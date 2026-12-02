@@ -12,6 +12,10 @@ namespace dftracer::utils::dstd {
 template <class T>
 using Vector = std::vector<T, memory::Allocator<T>>;
 
+/// resize() leaves new trivial elements unset.
+template <class T>
+using NoFillVector = std::vector<T, memory::NoFillAllocator<T>>;
+
 /// Charged to the pool its allocator names, on any thread.
 template <class T>
 using PoolVector = std::vector<T, memory::PoolAllocator<T>>;

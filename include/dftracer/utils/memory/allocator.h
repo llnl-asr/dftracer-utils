@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 namespace dftracer::utils::memory {
 
@@ -47,6 +48,28 @@ template <class T, class U>
 constexpr bool operator==(const Allocator<T>&, const Allocator<U>&) noexcept {
     return true;
 }
+
+/**
+ * @brief An Allocator whose new elements are default-initialized: a trivial
+ * one is left unset, so a buffer that a parallel pass fills whole skips the
+ * serial zero fill of resize().
+ */
+template <class T>
+class NoFillAllocator : public Allocator<T> {
+   public:
+    NoFillAllocator() noexcept = default;
+    template <class U>
+    constexpr NoFillAllocator(const NoFillAllocator<U>&) noexcept {}
+
+    template <class U>
+    void construct(U* p) noexcept(std::is_nothrow_default_constructible_v<U>) {
+        ::new (static_cast<void*>(p)) U;
+    }
+    template <class U, class... Args>
+    void construct(U* p, Args&&... args) {
+        ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    }
+};
 
 /**
  * @brief A standard allocator that charges every block to one pool, whatever

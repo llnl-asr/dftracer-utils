@@ -2205,6 +2205,257 @@ struct Grouped {
     Scratch<double> x, y;
 };
 
+// Each group's Kahan sum of the present cells of `rows` in row order, from
+// 0.0, and its present count; `ids(r)` is row r's group. The rows go a block
+// at a time, so the block's cells stay in cache. Each sub-chunk of a block
+// splits its own cells by range of groups into its own region (regions start
+// on whole lines), then each range adds its cells region by region, while
+// the next block splits into the other buffer. A group still adds its cells
+// in row order, so the sums do not depend on the blocks or the threads. With
+// `first`, each group's first row (with a value or not) goes there, -1 for a
+// group with no row.
+template <class T, class Ids>
+void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
+                            std::int64_t n, std::size_t groups,
+                            std::int64_t threads, double* sum,
+                            std::int64_t* cnt, std::int64_t* first) {
+    const T* v = reinterpret_cast<const T*>(rows.base->data.data());
+    const std::uint8_t* m =
+        rows.base->validity.block() ? rows.base->validity.data() : nullptr;
+    const std::int64_t* idx = rows.idx;
+    const auto G = static_cast<std::int64_t>(groups);
+    constexpr std::int64_t BLOCK = std::int64_t{1} << 20;
+    const std::int64_t block = std::min(BLOCK, n);
+    const std::int64_t blocks = (n + block - 1) / block;
+    const std::int64_t subs =
+        std::max<std::int64_t>(1, std::min<std::int64_t>(threads, block >> 14));
+    // About 4 ranges a thread, at most MAX_RANGES, each a power of two of
+    // groups: the offset tables stay a fixed size for any thread count.
+    constexpr std::int64_t MAX_RANGES = 256;
+    const std::int64_t want = std::min(MAX_RANGES, 4 * threads);
+    int shift = 0;
+    while ((G >> shift) > want) ++shift;
+    const std::int64_t ranges = ((G - 1) >> shift) + 1;
+    // A block's buffers: its cells, their groups, and for each sub-chunk s
+    // and range q the cells from[s * stride + q] .. to[s * stride + q] of
+    // the region of s. Each sub-chunk's row of a table fills whole lines.
+    constexpr std::int64_t LINE = 64 / sizeof(std::int32_t);
+    const std::int64_t stride = (ranges + LINE - 1) / LINE * LINE;
+    struct Buffers {
+        Scratch<double> y;
+        Scratch<std::int32_t> g;
+        dstd::Vector<std::int32_t> from, to;
+    };
+    Buffers buf[2];
+    for (Buffers& x : buf) {
+        x.y.resize(static_cast<std::size_t>(block));
+        x.g.resize(static_cast<std::size_t>(block));
+        x.from.resize(static_cast<std::size_t>(subs * stride));
+        x.to.resize(static_cast<std::size_t>(subs * stride));
+    }
+    if (first) std::fill(first, first + G, std::int64_t{-1});
+    // The groups still to see, the groups each step saw first, and whether
+    // the blocks still look for first rows.
+    std::int64_t unseen = G - ids.surely_absent();
+    std::atomic<std::int64_t> newly{0};
+    bool looking = first != nullptr && unseen > 0;
+    // A group's fold state in one line: its sum, compensation and count.
+    // Each range's states start a cache line, so no two threads folding
+    // two ranges write one line.
+    struct alignas(32) State {
+        double sum = 0.0;
+        double comp = 0.0;
+        std::int64_t cnt = 0;
+    };
+    constexpr std::int64_t PER_LINE = 64 / sizeof(State);
+    const std::int64_t span =
+        ((std::int64_t{1} << shift) + PER_LINE - 1) / PER_LINE * PER_LINE;
+    dstd::Vector<State> slots(static_cast<std::size_t>(ranges * span + 1));
+    State* const state =
+        slots.data() +
+        (reinterpret_cast<std::uintptr_t>(slots.data()) % 64 == 0 ? 0 : 1);
+    const std::int64_t mask = (std::int64_t{1} << shift) - 1;
+    auto slot = [&](std::int32_t g) -> State& {
+        return state[(g >> shift) * span + (g & mask)];
+    };
+    const bool plain_values = !idx && !m;
+    auto present = [&](std::int64_t r) {
+        const std::int64_t j = idx ? idx[r] : r;
+        return j >= 0 && bit_set(m, j);
+    };
+    auto rows_of = [&](std::int64_t k, std::int64_t s) {
+        const std::int64_t b0 = k * block;
+        const std::int64_t b1 = std::min(n, b0 + block);
+        // Sub-chunks of whole lines of cells and of ids.
+        constexpr std::int64_t ALIGN = 16;
+        const std::int64_t step =
+            ((b1 - b0 + subs - 1) / subs + ALIGN - 1) / ALIGN * ALIGN;
+        const std::int64_t r0 = std::min(b1, b0 + s * step);
+        return dstd::Pair<std::int64_t, std::int64_t>{r0,
+                                                      std::min(b1, r0 + step)};
+    };
+    auto split = [&](std::int64_t k, std::int64_t s) {
+        Buffers& x = buf[k & 1];
+        std::int32_t* f = x.from.data() + s * stride;
+        std::int32_t* c = x.to.data() + s * stride;
+        const auto [r0, r1] = rows_of(k, s);
+        double* out = x.y.data() + (r0 - k * block);
+        std::int32_t* out_g = x.g.data() + (r0 - k * block);
+        std::fill(c, c + ranges, 0);
+        if (looking) {
+            // Each group's first row is the least row any sub-chunk offers.
+            std::int64_t fresh = 0;
+            // The builtins, not std::atomic_ref: Apple's libc++ of the
+            // wheel toolchain does not have it.
+            for (std::int64_t r = r0; r < r1; ++r) {
+                std::int64_t* at = &first[ids(r)];
+                std::int64_t cur = __atomic_load_n(at, __ATOMIC_RELAXED);
+                while ((cur < 0 || r < cur) &&
+                       !__atomic_compare_exchange_n(at, &cur, r, true,
+                                                    __ATOMIC_RELAXED,
+                                                    __ATOMIC_RELAXED));
+                fresh += cur < 0 ? 1 : 0;
+            }
+            newly.fetch_add(fresh, std::memory_order_relaxed);
+        }
+        if (plain_values)
+            for (std::int64_t r = r0; r < r1; ++r) ++c[ids(r) >> shift];
+        else
+            for (std::int64_t r = r0; r < r1; ++r)
+                if (present(r)) ++c[ids(r) >> shift];
+        std::int32_t at = 0;
+        for (std::int64_t q = 0; q < ranges; ++q) {
+            const std::int32_t len = c[q];
+            f[q] = at;
+            c[q] = at;
+            at += len;
+        }
+        if (plain_values)
+            for (std::int64_t r = r0; r < r1; ++r) {
+                const std::int32_t g = ids(r);
+                const std::int32_t i = c[g >> shift]++;
+                out[i] = static_cast<double>(v[r]);
+                out_g[i] = g;
+            }
+        else
+            for (std::int64_t r = r0; r < r1; ++r) {
+                if (!present(r)) continue;
+                const std::int32_t g = ids(r);
+                const std::int32_t i = c[g >> shift]++;
+                out[i] = static_cast<double>(v[idx ? idx[r] : r]);
+                out_g[i] = g;
+            }
+    };
+    auto fold = [&](std::int64_t k, std::int64_t q) {
+        const Buffers& x = buf[k & 1];
+        for (std::int64_t s = 0; s < subs; ++s) {
+            const std::int64_t at = rows_of(k, s).first - k * block;
+            const double* cells = x.y.data() + at;
+            const std::int32_t* gs = x.g.data() + at;
+            const auto t = static_cast<std::size_t>(s * stride + q);
+            const std::int32_t e = x.to[t];
+            for (std::int32_t i = x.from[t]; i < e; ++i) {
+                State& st = slot(gs[i]);
+                kahan_add(st.sum, st.comp, cells[i], false);
+                ++st.cnt;
+            }
+        }
+    };
+    // Step k splits block k and folds block k - 1.
+    for (std::int64_t k = 0; k <= blocks; ++k) {
+        const std::int64_t splits = k < blocks ? subs : 0;
+        const std::int64_t folds = k > 0 ? ranges : 0;
+        parallel_for(splits + folds, 1, [&](std::int64_t t0, std::int64_t t1) {
+            for (std::int64_t t = t0; t < t1; ++t) {
+                if (t < splits)
+                    split(k, t);
+                else
+                    fold(k - 1, t - splits);
+            }
+        });
+        if (looking && k < blocks) {
+            unseen -= newly.exchange(0, std::memory_order_relaxed);
+            looking = unseen > 0;
+        }
+    }
+    for (std::int64_t g = 0; g < G; ++g) {
+        const State& st = slot(static_cast<std::int32_t>(g));
+        sum[g] = st.sum;
+        cnt[g] = st.cnt;
+    }
+}
+
+// blocked_row_order_sums for the value type of `c`.
+template <class Ids>
+void column_group_sums(const Series& c, const Ids& ids, std::int64_t n,
+                       std::size_t groups, std::int64_t threads, double* sum,
+                       std::int64_t* cnt, std::int64_t* first) {
+    const FlatRows rows = flat_rows(*c.handle());
+    auto go = [&](auto tag) {
+        using T = decltype(tag);
+        blocked_row_order_sums<T>(rows, ids, n, groups, threads, sum, cnt,
+                                  first);
+    };
+    switch (c.type()) {
+        case TypeId::Int8:
+            return go(std::int8_t{});
+        case TypeId::Int16:
+            return go(std::int16_t{});
+        case TypeId::Int32:
+            return go(std::int32_t{});
+        case TypeId::Int64:
+            return go(std::int64_t{});
+        case TypeId::Uint8:
+            return go(std::uint8_t{});
+        case TypeId::Uint16:
+            return go(std::uint16_t{});
+        case TypeId::Uint32:
+            return go(std::uint32_t{});
+        case TypeId::Uint64:
+            return go(std::uint64_t{});
+        case TypeId::Float32:
+            return go(float{});
+        default:
+            return go(double{});
+    }
+}
+
+// Row ids read from an id buffer.
+struct GidIds {
+    const std::int32_t* gid;
+    std::int32_t operator()(std::int64_t r) const { return gid[r]; }
+    std::int64_t surely_absent() const { return 0; }
+};
+
+// column_group_sums over the range ids of the key column of `kr`.
+void range_row_order_sums(const Series& c, const KeyRange& kr, std::int64_t n,
+                          std::int64_t threads, double* sum, std::int64_t* cnt,
+                          std::int64_t* first) {
+    auto go = [&](auto tag) {
+        using K = decltype(tag);
+        const RangeIds<K> ids(kr);
+        column_group_sums(c, ids, n, kr.width, threads, sum, cnt, first);
+    };
+    switch (kr.type) {
+        case TypeId::Int8:
+            return go(std::int8_t{});
+        case TypeId::Int16:
+            return go(std::int16_t{});
+        case TypeId::Int32:
+            return go(std::int32_t{});
+        case TypeId::Int64:
+            return go(std::int64_t{});
+        case TypeId::Uint8:
+            return go(std::uint8_t{});
+        case TypeId::Uint16:
+            return go(std::uint16_t{});
+        case TypeId::Uint32:
+            return go(std::uint32_t{});
+        default:
+            return go(std::uint64_t{});
+    }
+}
+
 // Exact quantiles and co-moments by group, which the row-by-row driver keeps
 // per group (a list of values, a CoStat). Here each row gets a group id, the
 // present cells go into one buffer grouped by id in row order, and each group
@@ -2288,18 +2539,46 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             if (specs[t].out == specs[s].out) return Maybe(dstd::nullopt);
     }
 
+    const auto threads = static_cast<std::int64_t>(std::max<std::size_t>(
+        1, dftracer::utils::common::hardware_concurrency()));
+    // One integer key of a short range and only Float64 sums and means: the
+    // folds read each row's id from the key itself, with no id buffer.
+    KeyRange range;
+    const bool by_range =
+        only_own && keys.size() == 1 &&
+        std::all_of(
+            specs.begin(), specs.end(),
+            [&](const AggSpec& sp) {
+                return by_ids_sum(sp, values) &&
+                       values[static_cast<std::size_t>(sp.value_col)]->type() ==
+                           TypeId::Float64;
+            }) &&
+        key_range(*keys[0]->handle(), n, range);
     std::size_t groups = 0;
-    dstd::Vector<std::int32_t> gid;
+    IdVector gid;
     dstd::Vector<std::int64_t> dense_first;
-    {
+    // by_range: the first summed column's sums and counts by id, folded
+    // first for each id's first row; the other columns fold one at a time
+    // below.
+    const std::int32_t first_col = specs.empty() ? -1 : specs[0].value_col;
+    dstd::Vector<double> first_sum;
+    dstd::Vector<std::int64_t> first_cnt;
+    dstd::Vector<std::int64_t> range_first;
+    if (by_range) {
+        groups = range.width;
+        range_first.resize(groups);
+        first_sum.resize(groups);
+        first_cnt.resize(groups);
+        range_row_order_sums(*values[static_cast<std::size_t>(first_col)],
+                             range, n, threads, first_sum.data(),
+                             first_cnt.data(), range_first.data());
+    } else {
         dstd::Vector<const dftu_series*> handles;
         for (const Series* k : keys) handles.push_back(k->handle());
         if (!key_group_ids(handles, n, gid, groups, &dense_first, true))
             return Maybe(dstd::nullopt);
     }
     const auto G = groups;
-    const auto threads = static_cast<std::int64_t>(std::max<std::size_t>(
-        1, dftracer::utils::common::hardware_concurrency()));
     // Per-chunk tables of groups cost chunks * groups words; at most n. The
     // count does not depend on the threads, so the co-moments that merge
     // chunk by chunk have the same bits for every thread count.
@@ -2316,8 +2595,22 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     DataFrame out;
     IdGroups og;
     if (only_own) {
-        og.first = dense_first.empty() ? first_rows_of_ids(gid, G)
-                                       : std::move(dense_first);
+        if (by_range) {
+            // The ids in the order of their first rows.
+            dstd::Vector<dstd::Pair<std::int64_t, std::int32_t>> order;
+            for (std::size_t g = 0; g < G; ++g)
+                if (range_first[g] >= 0)
+                    order.push_back(
+                        {range_first[g], static_cast<std::int32_t>(g)});
+            std::sort(order.begin(), order.end());
+            for (const auto& [r, g] : order) {
+                og.first.push_back(r);
+                og.id.push_back(g);
+            }
+        } else {
+            og.first = dense_first.empty() ? first_rows_of_ids(gid, G)
+                                           : std::move(dense_first);
+        }
         for (std::size_t k = 0; k < keys.size(); ++k) {
             out.names.push_back(dstd::SharedString{key_names[k]});
             Series key = keys[k]->take(og.first);
@@ -2365,9 +2658,11 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         out.names.erase(out.names.begin() + fr);
         out.columns.erase(out.columns.begin() + fr);
     }
-    og.id.reserve(og.first.size());
-    for (const std::int64_t r : og.first)
-        og.id.push_back(gid[static_cast<std::size_t>(r)]);
+    if (!by_range) {
+        og.id.reserve(og.first.size());
+        for (const std::int64_t r : og.first)
+            og.id.push_back(gid[static_cast<std::size_t>(r)]);
+    }
     const auto ng = static_cast<std::int64_t>(og.id.size());
     const std::int64_t grain = std::max<std::int64_t>(1, ng / (16 * threads));
     auto column_of = [&](dstd::StringView name) -> std::int64_t {
@@ -2511,45 +2806,27 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             }
             continue;
         }
-        Grouped cells = group_cells(vcol, nullptr);
+        // Each raw id's sum and count, then the output groups' in order.
+        dstd::Vector<double> gsum;
+        dstd::Vector<std::int64_t> gcnt;
+        if (by_range && sp.value_col == first_col) {
+            gsum = std::move(first_sum);
+            gcnt = std::move(first_cnt);
+        } else if (by_range) {
+            gsum.resize(G);
+            gcnt.resize(G);
+            range_row_order_sums(vcol, range, n, threads, gsum.data(),
+                                 gcnt.data(), nullptr);
+        } else {
+            gsum.resize(G);
+            gcnt.resize(G);
+            column_group_sums(vcol, GidIds{gid.data()}, n, G, threads,
+                              gsum.data(), gcnt.data(), nullptr);
+        }
         dstd::Vector<double> sums(static_cast<std::size_t>(ng), 0.0);
-        // A Kahan step waits on the one before it, so up to WAYS groups fold
-        // side by side over their common length, each still in its own row
-        // order. A task takes up to WAYS groups while the groups outnumber
-        // the threads, so few groups still spread over the threads.
-        constexpr std::int64_t WAYS = 8;
-        const std::int64_t fold_grain =
-            std::max(grain, std::min(WAYS, (ng + threads - 1) / threads));
-        parallel_for(ng, fold_grain, [&](std::int64_t g0, std::int64_t g1) {
-            for (std::int64_t r0 = g0; r0 < g1; r0 += WAYS) {
-                const std::int64_t m = std::min(WAYS, g1 - r0);
-                double sum[WAYS] = {};
-                double comp[WAYS] = {};
-                const double* y[WAYS] = {};
-                std::int64_t len[WAYS] = {};
-                std::int64_t common = std::numeric_limits<std::int64_t>::max();
-                for (std::int64_t w = 0; w < m; ++w) {
-                    const auto g = static_cast<std::size_t>(
-                        og.id[static_cast<std::size_t>(r0 + w)]);
-                    y[w] = cells.y.data() + cells.start[g];
-                    len[w] = cells.start[g + 1] - cells.start[g];
-                    common = std::min(common, len[w]);
-                }
-                if (m == WAYS)
-                    for (std::int64_t i = 0; i < common; ++i)
-                        for (std::int64_t w = 0; w < WAYS; ++w)
-                            kahan_add(sum[w], comp[w], y[w][i], false);
-                else
-                    for (std::int64_t i = 0; i < common; ++i)
-                        for (std::int64_t w = 0; w < m; ++w)
-                            kahan_add(sum[w], comp[w], y[w][i], false);
-                for (std::int64_t w = 0; w < m; ++w) {
-                    for (std::int64_t i = common; i < len[w]; ++i)
-                        kahan_add(sum[w], comp[w], y[w][i], false);
-                    sums[static_cast<std::size_t>(r0 + w)] = sum[w];
-                }
-            }
-        });
+        for (std::int64_t r = 0; r < ng; ++r)
+            sums[static_cast<std::size_t>(r)] = gsum[static_cast<std::size_t>(
+                og.id[static_cast<std::size_t>(r)])];
         for (const AggSpec& q : specs) {
             if (!by_ids_sum(q, values) || q.value_col != sp.value_col) continue;
             const std::int64_t oc = column_of(q.out);
@@ -2565,7 +2842,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             for (std::int64_t r = 0; r < ng; ++r) {
                 const auto g = static_cast<std::size_t>(
                     og.id[static_cast<std::size_t>(r)]);
-                const std::int64_t len = cells.start[g + 1] - cells.start[g];
+                const std::int64_t len = gcnt[g];
                 if (len == 0) continue;
                 v[static_cast<std::size_t>(r)] =
                     sums[static_cast<std::size_t>(r)] /
@@ -3082,7 +3359,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_lanes_by_ids(
     std::int64_t glo[LANE_KEYS] = {};
     std::uint64_t gspan[LANE_KEYS] = {1, 1, 1};
     std::size_t gwidth = 0;
-    dstd::Vector<std::int32_t> gid;
+    IdVector gid;
     if (by_value) {
         std::atomic<bool> wide{false};
         parallel_for(lanes, 1, [&](std::int64_t l0, std::int64_t l1) {

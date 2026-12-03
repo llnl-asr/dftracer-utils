@@ -247,6 +247,10 @@ std::int64_t index_of(const DataFrameObject* self,
 
 // A dataframe::DataFrame view over the struct's children (shared buffers,
 // zero-copy), for forwarding to the batch_ops frame kernels.
+// The references to each column's buffers a binding holds while it runs an
+// op: the frame object's own and the DataFrame to_dataframe makes of it.
+constexpr std::uint32_t FRAME_HELD = 2;
+
 DataFrame to_dataframe(const DataFrameObject* self) {
     DataFrame b;
     b.names = self->names;
@@ -518,7 +522,8 @@ PyObject* DataFrame_filter(PyObject* self, PyObject* mask) {
     }
     const Series mask_copy = m->share();
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::filter(frame, mask_copy);
+        // The frame object and this copy of it each hold every column.
+        return dataframe::filter(frame, mask_copy, FRAME_HELD);
     });
 }
 
@@ -544,7 +549,8 @@ PyObject* DataFrame_filter_positions(PyObject* self, PyObject* mask) {
         }
         Series positions;
         DataFrame out = without_gil(frame.num_rows(), [&] {
-            return dataframe::filter_raw(frame, mask_copy, positions);
+            return dataframe::filter_raw(frame, mask_copy, positions,
+                                         FRAME_HELD);
         });
         PyObject* rows = make_dataframe(std::move(out));
         if (!rows) return nullptr;

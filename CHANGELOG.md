@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make a group-by mean of an integer column by an integer key of a short range read each row's group from the key, in one pass that gives pandas' bits.
 - Make the null count of a filtered column count on every thread.
 - Make a filter that keeps under a quarter of a frame hand out views of the columns another frame still holds, so it copies only the columns no one else keeps alive.
+- Make a lazy filter over an in-memory frame hand out views of the kept rows on the same terms, so a lazy plan no longer copies the columns the filter keeps.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
 - Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
 - Compute a `Float64` group `sum` and `mean` of a long frame from one buffer of each group's values in row order, folding the groups in parallel, four at a time; the result keeps the bits pandas gives.

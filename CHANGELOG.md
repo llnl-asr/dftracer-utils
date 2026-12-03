@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make the null count of a filtered column count on every thread.
 - Make a filter that keeps under a quarter of a frame hand out views of the columns another frame still holds, so it copies only the columns no one else keeps alive.
 - Make a lazy filter over an in-memory frame hand out views of the kept rows on the same terms, so a lazy plan no longer copies the columns the filter keeps.
+- Make a lazy Float64 group sum or mean over an in-memory frame add fixed chunks of rows on all threads, with the same bits for any thread count.
+  The eager group-by keeps the bits pandas gives.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
 - Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
 - Compute a `Float64` group `sum` and `mean` of a long frame from one buffer of each group's values in row order, folding the groups in parallel, four at a time; the result keeps the bits pandas gives.
@@ -323,6 +325,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix `Series.sum` and `mean` of a float column to add in numpy's pairwise order, so the result has the bits pandas gives for a `Float64` column with numpy 2.3 and later: each run of values between two nulls is one pairwise sum.
   An older numpy adds a long run in blocks of 8192 values and can differ in the last bits.
 - Fix a `group_by` sum or mean of a float column with text or integer keys to add with Kahan compensation in row order, so it gives the bits pandas `groupby` gives.
+- Fix a group sum of one float column on a frame of up to about 130,000 rows to add with Kahan compensation, so it gives the bits pandas `groupby` gives.
 - Fix a `Float32` sum and mean to add in float32 as pandas and polars do, and keep a `group_by` sum, mean, minimum, maximum, first or last of a `Float32` column `Float32`.
 - Fix the memory that a `group_by` and other steps keep on Linux, where spare vector capacity was not freed when exceptions are off.
 - Fix a `group_by` variance and standard deviation of a group with an infinity to give NaN as pandas does, where it gave infinity.

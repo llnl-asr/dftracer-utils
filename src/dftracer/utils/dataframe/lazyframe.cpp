@@ -4590,7 +4590,7 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
             if (!more) return more.error();
             mask = mask & *more;
         }
-        sub = sub.filter(mask);
+        sub = dataframe::filter(sub, mask, 1);
     }
 
     // Bare columns pass through zero-copy, `col <op> col` over two numeric
@@ -5045,7 +5045,7 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                 [&](const FilterOp& o) -> dstd::Result<DataFrame> {
                     auto mask = eval(o.pred, column_ptrs(df.columns));
                     if (!mask) return mask.error();
-                    return df.filter(*mask);
+                    return dataframe::filter(df, *mask, 1);
                 },
                 [&](const WithColumnOp& o) -> dstd::Result<DataFrame> {
                     auto column = eval(o.expr, column_ptrs(df.columns));

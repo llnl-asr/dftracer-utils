@@ -11,7 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from dftracer.utils import DataFrame, Series
+from dftracer.utils import DataFrame, Series, col
 from dftracer.utils import dftracer_utils_ext as _ext
 
 ROWS = 400_000
@@ -150,3 +150,28 @@ def test_filter_keeping_under_a_sixteenth_copies_even_shared_columns() -> None:
     got = a[a["dur"] > 96]  # about three in a hundred rows
     assert _encoding(got, "ts") == FLAT
     assert got.to_pandas()["ts"].tolist() == p.query("dur > 96")["ts"].tolist()
+
+
+def test_lazy_filter_views_the_source_columns() -> None:
+    # The lazy source holds every column, so a lazy filter that keeps a
+    # sixteenth to a quarter views them, and the plan after it reads them.
+    rng = np.random.default_rng(12)
+    p = pd.DataFrame({"ts": rng.integers(0, 10**9, ROWS), "dur": rng.integers(0, 100, ROWS)})
+    t = _owned(p)
+    got = t.lazy().filter(col("dur") > 80).collect()
+    assert _encoding(got, "ts") == SELECTION
+    want = p.query("dur > 80")
+    out = got.to_pandas()
+    for c in ["ts", "dur"]:
+        assert out[c].tolist() == want[c].tolist()
+    summed = (
+        t.lazy()
+        .with_column("end", col("ts") + col("dur"))
+        .filter(col("dur") > 80)
+        .group_by("dur", "max:end")
+        .collect()
+        .to_pandas()
+        .sort_values("dur")
+    )
+    exp = want.assign(end=want["ts"] + want["dur"]).groupby("dur")["end"].max()
+    assert summed["max_end"].tolist() == exp.tolist()

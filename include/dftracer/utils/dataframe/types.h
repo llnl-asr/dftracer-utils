@@ -742,6 +742,16 @@ enum class QuantileForm : std::int32_t {
     Numpy = 1,
 };
 
+/// How a float group sum or mean adds its rows. `Row` is pandas' Kahan sum in
+/// row order. `Chunked` folds fixed chunks of rows with Kahan and adds the
+/// chunk sums in chunk order: the chunks follow the row and group counts
+/// only, so the bits do not change with the threads, but they can differ from
+/// pandas' in the last place.
+enum class SumOrder : std::int32_t {
+    Row = 0,
+    Chunked = 1,
+};
+
 /// Mirrors dftu_groupwise_op: the group-wise transforms (one value per input
 /// row, in input order) a @ref GroupBy / @ref LazyGroupBy runs.
 enum class GroupwiseOp : std::int32_t {

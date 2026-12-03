@@ -198,8 +198,8 @@ GroupFold::GroupFold(dstd::Vector<dataframe::DataType> key_types,
         dstd::String spec_name(name.data(), name.size());
         specs.push_back({aggs_[a].engine, aggs_[a].in, std::move(spec_name),
                          aggs_[a].param, -1, dataframe::Interpolation::Linear,
-                         dataframe::QuantileForm::PandasGroup, aggs_[a].fn,
-                         aggs_[a].args});
+                         dataframe::QuantileForm::PandasGroup,
+                         dataframe::SumOrder::Row, aggs_[a].fn, aggs_[a].args});
     }
     if (!specs.empty()) engine_ = dataframe::agg_new(std::move(specs));
 }

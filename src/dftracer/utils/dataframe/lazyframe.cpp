@@ -5120,7 +5120,15 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                                                o.aggs, o.origin, o.origin_min);
                 },
                 [&](const GroupByOp& o) -> dstd::Result<DataFrame> {
-                    if (o.dyn.empty()) return df.group_by(o.keys, o.aggs);
+                    if (o.dyn.empty()) {
+                        // A lazy float sum adds in fixed chunks, which reads
+                        // the rows on every thread at once.
+                        dstd::Vector<GroupAgg> aggs = o.aggs;
+                        for (GroupAgg& a : aggs)
+                            if (a.op == Agg::Sum || a.op == Agg::Mean)
+                                a.sum_order = SumOrder::Chunked;
+                        return df.group_by(o.keys, aggs);
+                    }
                     // DataFrame::group_by drops the dyn side-channel; run the
                     // same AggState path the streaming cursor uses.
                     LoweredGroupAggs lowered = lower_group_aggs(o.aggs);

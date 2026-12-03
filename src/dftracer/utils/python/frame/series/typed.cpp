@@ -486,6 +486,58 @@ PyObject* number_rows(PyObject*, PyObject* args) {
     return pair;
 }
 
+// _group_distinct(keys, value) -> (keys, count) | None: see
+// dataframe::group_distinct_counts.
+PyObject* group_distinct(PyObject*, PyObject* args) {
+    PyObject* keys_obj = nullptr;
+    PyObject* value_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &keys_obj, &value_obj)) return nullptr;
+    PyObject* seq =
+        PySequence_Fast(keys_obj, "_group_distinct: keys must be a list");
+    if (!seq) return nullptr;
+    dftracer::utils::dstd::Vector<Series> keys;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); ++i) {
+        Series* k = as_native_or_null<Series>(PySequence_Fast_GET_ITEM(seq, i));
+        if (!k) {
+            Py_DECREF(seq);
+            PyErr_SetString(PyExc_TypeError,
+                            "_group_distinct: expected Series");
+            return nullptr;
+        }
+        keys.push_back(k->share());
+    }
+    Py_DECREF(seq);
+    Series* v = as_native_or_null<Series>(value_obj);
+    if (!v) {
+        PyErr_SetString(PyExc_TypeError, "_group_distinct: expected Series");
+        return nullptr;
+    }
+    const Series value = v->share();
+    auto out = without_gil(value.length(), [&] {
+        return dataframe::group_distinct_counts(keys, value);
+    });
+    if (!out) Py_RETURN_NONE;
+    PyObject* list = PyList_New(static_cast<Py_ssize_t>(out->keys.size()));
+    if (!list) return nullptr;
+    for (std::size_t k = 0; k < out->keys.size(); ++k) {
+        PyObject* key = make_series(std::move(out->keys[k]));
+        if (!key) {
+            Py_DECREF(list);
+            return nullptr;
+        }
+        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(k), key);
+    }
+    PyObject* count = make_series(std::move(out->count));
+    if (!count) {
+        Py_DECREF(list);
+        return nullptr;
+    }
+    PyObject* pair = PyTuple_Pack(2, list, count);
+    Py_DECREF(list);
+    Py_DECREF(count);
+    return pair;
+}
+
 // _unstack_positions(rows, cols, row_count, col_count) -> Series: see
 // dataframe::unstack_positions.
 PyObject* unstack_positions(PyObject*, PyObject* args) {

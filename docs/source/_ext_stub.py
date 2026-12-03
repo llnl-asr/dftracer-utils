@@ -1860,6 +1860,14 @@ def _series_nulls(type_id: int, n: int) -> PublicSeries:
     ...
 
 
+def _group_distinct(
+    keys: Sequence[PublicSeries], value: PublicSeries
+) -> tuple[list[PublicSeries], PublicSeries] | None:
+    """Each group's keys, as a group-by gives them, and its count of distinct
+    non-null values, the groups in the order of their first rows; None when the
+    value or a key does not fit."""
+
+
 def _number_rows(keys: Sequence[PublicSeries], sorted: bool) -> tuple[PublicSeries, PublicSeries]:
     """The number of each row of the key columns (a null equals a null) and the
     first row of each number: by first appearance, or by ascending value, nulls
@@ -2652,6 +2660,7 @@ _EXPORTS = (
     "_series_from_arrow",
     "_tz_set_search_path",
     "_series_nulls",
+    "_group_distinct",
     "_number_rows",
     "_unstack_positions",
     "_unstack_columns",

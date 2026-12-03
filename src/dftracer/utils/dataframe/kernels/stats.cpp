@@ -743,7 +743,10 @@ std::int64_t nunique(const Series& v) {
     if (v.length() == 0) return 0;
     if (refuse_nested_value("nunique", v.type())) return 0;
     // One null counts once: a null dictionary entry is a null row too.
-    return unique(v).length() - (cell_null_count(*v.handle()) > 0 ? 1 : 0);
+    const std::int64_t null_one = cell_null_count(*v.handle()) > 0 ? 1 : 0;
+    if (std::size_t count = 0; short_text_distinct(*v.handle(), count))
+        return static_cast<std::int64_t>(count) - null_one;
+    return unique(v).length() - null_one;
 }
 
 // The first row of every distinct value, ascending: one null row stands for

@@ -91,11 +91,17 @@ struct ValueIds {
 /// Returns false, leaving `out` untouched, for a type with no per-row value.
 bool value_ids(const dftu_series& v, ValueIds& out);
 
+/// The count of distinct values of a long FLAT or VIEW string column whose
+/// values are all short, a null counted as one value, with no id per row.
+/// False when the column is short, of another kind, or holds many values.
+bool short_text_distinct(const dftu_series& h, std::size_t& count);
+
 /// Ids of the pairs (`comb[i]`, `next[i]`) in first-seen order, replacing
 /// `comb`; on entry `first` holds the first row of each id of `comb`, on
-/// return the first row of each pair.
+/// return the first row of each pair, ascending. With `ordered` false the
+/// ids are dense but not in first-seen order, which saves a pass.
 void combine_value_ids(IdVector& comb, dstd::Span<const std::int32_t> next,
-                       dstd::Vector<std::int64_t>& first);
+                       dstd::Vector<std::int64_t>& first, bool ordered = true);
 
 /// The first row of each id of `gid` (ids below `groups`) that occurs, in
 /// ascending order: the groups in first-seen order.

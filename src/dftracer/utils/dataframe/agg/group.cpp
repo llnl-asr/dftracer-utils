@@ -1988,10 +1988,9 @@ void scatter_column(const Series& c, const std::uint8_t* also,
 // Exact sums and present counts of an integer column by group id, when no
 // partial sum of a group can pass 2^53. pandas' Kahan fold in row order then
 // never rounds, so its sum is this exact one and the rows add in any order.
-template <class T>
-bool exact_int_sums(const FlatRows& rows, const std::int32_t* gid,
-                    std::int64_t n, std::size_t G,
-                    dstd::Vector<std::int64_t>& sum,
+template <class T, class Ids>
+bool exact_int_sums(const FlatRows& rows, const Ids& gid, std::int64_t n,
+                    std::size_t G, dstd::Vector<std::int64_t>& sum,
                     dstd::Vector<std::int64_t>& cnt) {
     const T* v = reinterpret_cast<const T*>(rows.base->data.data());
     const std::uint8_t* m =
@@ -2010,14 +2009,61 @@ bool exact_int_sums(const FlatRows& rows, const std::int32_t* gid,
             if (x < 0) return std::uint64_t{0} - static_cast<std::uint64_t>(x);
         return static_cast<std::uint64_t>(x);
     };
+    // The sums wrap (no overflow) while the largest magnitude is found, and
+    // they stand only when that magnitude keeps every partial sum within
+    // 2^53, where they are the exact ones. Large tables first check the
+    // magnitudes in a pass of their own: that read costs less than writing
+    // tables a column that falls back would throw away.
     dstd::Vector<std::uint64_t> big(static_cast<std::size_t>(parts), 0);
+    constexpr std::int64_t SMALL_TABLES = std::int64_t{1} << 16;
+    if (parts * g > SMALL_TABLES) {
+        parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
+            for (std::int64_t c = c0; c < c1; ++c) {
+                std::uint64_t b = 0;
+                const std::int64_t e = std::min(n, (c + 1) * step);
+                for (std::int64_t r = c * step; r < e; ++r) {
+                    const std::int64_t j = idx ? idx[r] : r;
+                    if (j < 0 || !bit_set(m, j)) continue;
+                    b = std::max(b, magnitude(v[j]));
+                }
+                big[static_cast<std::size_t>(c)] = b;
+            }
+        });
+        const std::uint64_t most = *std::max_element(big.begin(), big.end());
+        if (most != 0 &&
+            static_cast<std::uint64_t>(n) > (std::uint64_t{1} << 53) / most)
+            return false;
+    }
+    sum.assign(static_cast<std::size_t>(parts) * G, 0);
+    cnt.assign(static_cast<std::size_t>(parts) * G, 0);
     parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
-            std::uint64_t b = 0;
+            auto* s = reinterpret_cast<std::uint64_t*>(sum.data()) +
+                      static_cast<std::size_t>(c) * G;
+            std::int64_t* k = cnt.data() + static_cast<std::size_t>(c) * G;
             const std::int64_t e = std::min(n, (c + 1) * step);
+            std::uint64_t b = 0;
+            if constexpr (requires { gid.plain_id(0); }) {
+                // Every row present and read in place: no checks per row.
+                if (!idx && !m && gid.plain()) {
+                    for (std::int64_t r = c * step; r < e; ++r) {
+                        const std::int32_t gr = gid.plain_id(r);
+                        s[gr] += static_cast<std::uint64_t>(
+                            static_cast<std::int64_t>(v[r]));
+                        ++k[gr];
+                        b = std::max(b, magnitude(v[r]));
+                    }
+                    big[static_cast<std::size_t>(c)] = b;
+                    continue;
+                }
+            }
             for (std::int64_t r = c * step; r < e; ++r) {
                 const std::int64_t j = idx ? idx[r] : r;
                 if (j < 0 || !bit_set(m, j)) continue;
+                const std::int32_t gr = gid(r);
+                s[gr] +=
+                    static_cast<std::uint64_t>(static_cast<std::int64_t>(v[j]));
+                ++k[gr];
                 b = std::max(b, magnitude(v[j]));
             }
             big[static_cast<std::size_t>(c)] = b;
@@ -2027,21 +2073,6 @@ bool exact_int_sums(const FlatRows& rows, const std::int32_t* gid,
     if (most != 0 &&
         static_cast<std::uint64_t>(n) > (std::uint64_t{1} << 53) / most)
         return false;
-    sum.assign(static_cast<std::size_t>(parts) * G, 0);
-    cnt.assign(static_cast<std::size_t>(parts) * G, 0);
-    parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
-        for (std::int64_t c = c0; c < c1; ++c) {
-            std::int64_t* s = sum.data() + static_cast<std::size_t>(c) * G;
-            std::int64_t* k = cnt.data() + static_cast<std::size_t>(c) * G;
-            const std::int64_t e = std::min(n, (c + 1) * step);
-            for (std::int64_t r = c * step; r < e; ++r) {
-                const std::int64_t j = idx ? idx[r] : r;
-                if (j < 0 || !bit_set(m, j)) continue;
-                s[gid[r]] += static_cast<std::int64_t>(v[j]);
-                ++k[gid[r]];
-            }
-        }
-    });
     for (std::int64_t c = 1; c < parts; ++c)
         for (std::size_t i = 0; i < G; ++i) {
             sum[i] += sum[static_cast<std::size_t>(c) * G + i];
@@ -2052,9 +2083,9 @@ bool exact_int_sums(const FlatRows& rows, const std::int32_t* gid,
     return true;
 }
 
-bool exact_int_column_sums(const Series& c, const std::int32_t* gid,
-                           std::int64_t n, std::size_t G,
-                           dstd::Vector<std::int64_t>& sum,
+template <class Ids>
+bool exact_int_column_sums(const Series& c, const Ids& gid, std::int64_t n,
+                           std::size_t G, dstd::Vector<std::int64_t>& sum,
                            dstd::Vector<std::int64_t>& cnt) {
     const FlatRows rows = flat_rows(*c.handle());
     if (!rows.base) return false;
@@ -2077,6 +2108,94 @@ bool exact_int_column_sums(const Series& c, const std::int32_t* gid,
             return exact_int_sums<std::uint64_t>(rows, gid, n, G, sum, cnt);
         default:
             return false;
+    }
+}
+
+// The first row of each range id of the key column of `kr`, -1 for an id
+// no row takes. Each part marks its ids' first rows; the first part that
+// holds an id names its first row. Parts hold at most n / 8 entries past
+// the first, whatever the thread count.
+void range_first_rows(const KeyRange& kr, std::int64_t n, std::int64_t* first) {
+    const auto G = static_cast<std::int64_t>(kr.width);
+    const std::int64_t parts = std::max<std::int64_t>(
+        1, std::min<std::int64_t>(64, n / std::max<std::int64_t>(1, 8 * G)));
+    const std::int64_t step = (n + parts - 1) / parts;
+    dstd::Vector<std::int64_t> at(static_cast<std::size_t>(parts * G), -1);
+    auto go = [&](auto tag) {
+        using K = decltype(tag);
+        const RangeIds<K> ids(kr);
+        parallel_for(parts, 1, [&](std::int64_t c0, std::int64_t c1) {
+            for (std::int64_t c = c0; c < c1; ++c) {
+                std::int64_t* f = at.data() + c * G;
+                const std::int64_t e = std::min(n, (c + 1) * step);
+                for (std::int64_t r = e - 1; r >= c * step; --r)
+                    f[ids.plain() ? ids.plain_id(r) : ids(r)] = r;
+            }
+        });
+    };
+    switch (kr.type) {
+        case TypeId::Int8:
+            go(std::int8_t{});
+            break;
+        case TypeId::Int16:
+            go(std::int16_t{});
+            break;
+        case TypeId::Int32:
+            go(std::int32_t{});
+            break;
+        case TypeId::Int64:
+            go(std::int64_t{});
+            break;
+        case TypeId::Uint8:
+            go(std::uint8_t{});
+            break;
+        case TypeId::Uint16:
+            go(std::uint16_t{});
+            break;
+        case TypeId::Uint32:
+            go(std::uint32_t{});
+            break;
+        default:
+            go(std::uint64_t{});
+            break;
+    }
+    parallel_for(G, 1024, [&](std::int64_t b, std::int64_t e) {
+        for (std::int64_t g = b; g < e; ++g) {
+            first[g] = -1;
+            for (std::int64_t c = 0; c < parts; ++c)
+                if (at[static_cast<std::size_t>(c * G + g)] >= 0) {
+                    first[g] = at[static_cast<std::size_t>(c * G + g)];
+                    break;
+                }
+        }
+    });
+}
+
+// exact_int_column_sums over the range ids of the key column of `kr`.
+bool exact_int_range_sums(const Series& c, const KeyRange& kr, std::int64_t n,
+                          dstd::Vector<std::int64_t>& sum,
+                          dstd::Vector<std::int64_t>& cnt) {
+    auto go = [&](auto tag) {
+        using K = decltype(tag);
+        return exact_int_column_sums(c, RangeIds<K>(kr), n, kr.width, sum, cnt);
+    };
+    switch (kr.type) {
+        case TypeId::Int8:
+            return go(std::int8_t{});
+        case TypeId::Int16:
+            return go(std::int16_t{});
+        case TypeId::Int32:
+            return go(std::int32_t{});
+        case TypeId::Int64:
+            return go(std::int64_t{});
+        case TypeId::Uint8:
+            return go(std::uint8_t{});
+        case TypeId::Uint16:
+            return go(std::uint16_t{});
+        case TypeId::Uint32:
+            return go(std::uint32_t{});
+        default:
+            return go(std::uint64_t{});
     }
 }
 
@@ -2591,37 +2710,48 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
 
     const auto threads = static_cast<std::int64_t>(std::max<std::size_t>(
         1, dftracer::utils::common::hardware_concurrency()));
-    // One integer key of a short range and only Float64 sums and means: the
-    // folds read each row's id from the key itself, with no id buffer.
+    // One integer key of a short range and only sums and means (an integer
+    // column has means alone): the folds read each row's id from the key
+    // itself, with no id buffer.
     KeyRange range;
-    const bool by_range =
-        only_own && keys.size() == 1 &&
-        std::all_of(
-            specs.begin(), specs.end(),
-            [&](const AggSpec& sp) {
-                return by_ids_sum(sp, values) &&
-                       values[static_cast<std::size_t>(sp.value_col)]->type() ==
-                           TypeId::Float64;
-            }) &&
-        key_range(*keys[0]->handle(), n, range);
+    const bool by_range = only_own && keys.size() == 1 &&
+                          std::all_of(specs.begin(), specs.end(),
+                                      [&](const AggSpec& sp) {
+                                          return by_ids_sum(sp, values);
+                                      }) &&
+                          key_range(*keys[0]->handle(), n, range);
     std::size_t groups = 0;
     IdVector gid;
     dstd::Vector<std::int64_t> dense_first;
     // by_range: the first summed column's sums and counts by id, folded
     // first for each id's first row; the other columns fold one at a time
     // below.
-    const std::int32_t first_col = specs.empty() ? -1 : specs[0].value_col;
+    // A Float64 column first, if any: its fold gives each id's first row and
+    // its own sums at once. With none, the first rows come from the key
+    // alone and each integer column's exact sums come apart.
+    std::int32_t first_col = -1;
+    for (const AggSpec& sp : specs)
+        if (by_ids_sum(sp, values) &&
+            values[static_cast<std::size_t>(sp.value_col)]->type() ==
+                TypeId::Float64) {
+            first_col = sp.value_col;
+            break;
+        }
     dstd::Vector<double> first_sum;
     dstd::Vector<std::int64_t> first_cnt;
     dstd::Vector<std::int64_t> range_first;
     if (by_range) {
         groups = range.width;
         range_first.resize(groups);
-        first_sum.resize(groups);
-        first_cnt.resize(groups);
-        range_row_order_sums(*values[static_cast<std::size_t>(first_col)],
-                             range, n, threads, first_sum.data(),
-                             first_cnt.data(), range_first.data());
+        if (first_col < 0) {
+            range_first_rows(range, n, range_first.data());
+        } else {
+            first_sum.resize(groups);
+            first_cnt.resize(groups);
+            range_row_order_sums(*values[static_cast<std::size_t>(first_col)],
+                                 range, n, threads, first_sum.data(),
+                                 first_cnt.data(), range_first.data());
+        }
     } else {
         dstd::Vector<const dftu_series*> handles;
         for (const Series* k : keys) handles.push_back(k->handle());
@@ -2859,7 +2989,9 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         // An integer column here has only means (by_ids_sum).
         if (dstd::Vector<std::int64_t> isum, icnt;
             vcol.type() != TypeId::Float64 &&
-            exact_int_column_sums(vcol, gid.data(), n, G, isum, icnt)) {
+            (by_range ? exact_int_range_sums(vcol, range, n, isum, icnt)
+                      : exact_int_column_sums(vcol, GidIds{gid.data()}, n, G,
+                                              isum, icnt))) {
             dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
             dstd::Vector<std::uint8_t> valid(
                 (static_cast<std::size_t>(ng) + 7) / 8, 0);
@@ -2936,6 +3068,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     }
 
     if (counting) {
+        // by_range takes no Count spec; this keeps a later change honest.
         if (by_range) return Maybe(dstd::nullopt);
         const dstd::Vector<std::int64_t> rows =
             known_rows.empty()

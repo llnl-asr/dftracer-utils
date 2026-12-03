@@ -2553,14 +2553,91 @@ void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
                  });
 }
 
-// blocked_row_order_sums for the value type of `c`.
+// SumOrder::Chunked: each fixed chunk of rows folds its own Kahan sums, then
+// each group adds its chunks' sums in chunk order. The chunk count follows n
+// and groups only, so the bits are the same for any thread count. False when
+// the rows are too few or the groups too many for two chunks.
+template <class T, class Ids>
+bool chunked_group_sums(const FlatRows& rows, const Ids& ids, std::int64_t n,
+                        std::size_t groups, double* sum, std::int64_t* cnt,
+                        std::int64_t* first) {
+    const T* v = reinterpret_cast<const T*>(rows.base->data.data());
+    const std::uint8_t* m =
+        rows.base->validity.block() ? rows.base->validity.data() : nullptr;
+    const std::int64_t* idx = rows.idx;
+    const auto G = static_cast<std::int64_t>(groups);
+    struct State {
+        double sum;
+        double comp;
+        std::int64_t cnt;
+        std::int64_t first;
+    };
+    constexpr std::int64_t MAX_CHUNKS = 64;
+    constexpr std::int64_t CHUNK_ROWS = std::int64_t{1} << 17;
+    constexpr std::int64_t TABLE_BYTES = std::int64_t{64} << 20;
+    if (G < 1) return false;
+    std::int64_t chunks = std::min(MAX_CHUNKS, n / CHUNK_ROWS);
+    chunks = std::min<std::int64_t>(
+        chunks, TABLE_BYTES / (G * static_cast<std::int64_t>(sizeof(State))));
+    if (chunks < 2) return false;
+    Scratch<State> table(static_cast<std::size_t>(chunks * G));
+    parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+        for (std::int64_t c = c0; c < c1; ++c) {
+            State* st = table.data() + c * G;
+            std::fill(st, st + G, State{0.0, 0.0, 0, -1});
+            const std::int64_t r0 = n * c / chunks;
+            const std::int64_t r1 = n * (c + 1) / chunks;
+            for (std::int64_t r = r0; r < r1; ++r) {
+                State& g = st[ids(r)];
+                if (g.first < 0) g.first = r;
+                const std::int64_t j = idx ? idx[r] : r;
+                if (j < 0 || !bit_set(m, j)) continue;
+                kahan_add(g.sum, g.comp, static_cast<double>(v[j]), false);
+                ++g.cnt;
+            }
+        }
+    });
+    // A block of groups at a time, each chunk's states of the block in turn.
+    constexpr std::int64_t MERGE_GROUPS = 256;
+    parallel_for(G, MERGE_GROUPS, [&](std::int64_t g0, std::int64_t g1) {
+        double s[MERGE_GROUPS], comp[MERGE_GROUPS];
+        std::int64_t k[MERGE_GROUPS], f[MERGE_GROUPS];
+        for (std::int64_t a = g0; a < g1; a += MERGE_GROUPS) {
+            const std::int64_t w = std::min(MERGE_GROUPS, g1 - a);
+            std::fill(s, s + w, 0.0);
+            std::fill(comp, comp + w, 0.0);
+            std::fill(k, k + w, std::int64_t{0});
+            std::fill(f, f + w, std::int64_t{-1});
+            for (std::int64_t c = 0; c < chunks; ++c) {
+                const State* st = table.data() + c * G + a;
+                for (std::int64_t i = 0; i < w; ++i) {
+                    if (st[i].first < 0) continue;
+                    kahan_add(s[i], comp[i], st[i].sum, false);
+                    kahan_add(s[i], comp[i], -st[i].comp, false);
+                    k[i] += st[i].cnt;
+                    if (f[i] < 0) f[i] = st[i].first;
+                }
+            }
+            std::copy(s, s + w, sum + a);
+            std::copy(k, k + w, cnt + a);
+            if (first) std::copy(f, f + w, first + a);
+        }
+    });
+    return true;
+}
+
+// blocked_row_order_sums for the value type of `c`, or chunked_group_sums
+// when `chunked` and the rows allow it.
 template <class Ids>
 void column_group_sums(const Series& c, const Ids& ids, std::int64_t n,
                        std::size_t groups, std::int64_t threads, double* sum,
-                       std::int64_t* cnt, std::int64_t* first) {
+                       std::int64_t* cnt, std::int64_t* first, bool chunked) {
     const FlatRows rows = flat_rows(*c.handle());
     auto go = [&](auto tag) {
         using T = decltype(tag);
+        if (chunked &&
+            chunked_group_sums<T>(rows, ids, n, groups, sum, cnt, first))
+            return;
         blocked_row_order_sums<T>(rows, ids, n, groups, threads, sum, cnt,
                                   first);
     };
@@ -2598,11 +2675,12 @@ struct GidIds {
 // column_group_sums over the range ids of the key column of `kr`.
 void range_row_order_sums(const Series& c, const KeyRange& kr, std::int64_t n,
                           std::int64_t threads, double* sum, std::int64_t* cnt,
-                          std::int64_t* first) {
+                          std::int64_t* first, bool chunked) {
     auto go = [&](auto tag) {
         using K = decltype(tag);
         const RangeIds<K> ids(kr);
-        column_group_sums(c, ids, n, kr.width, threads, sum, cnt, first);
+        column_group_sums(c, ids, n, kr.width, threads, sum, cnt, first,
+                          chunked);
     };
     switch (kr.type) {
         case TypeId::Int8:
@@ -2729,6 +2807,16 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     // A Float64 column first, if any: its fold gives each id's first row and
     // its own sums at once. With none, the first rows come from the key
     // alone and each integer column's exact sums come apart.
+    // A column's sums fold in chunks only when each of its sums asks so.
+    auto chunked_col = [&](std::int32_t col) {
+        bool any = false;
+        for (const AggSpec& sp : specs) {
+            if (!by_ids_sum(sp, values) || sp.value_col != col) continue;
+            if (sp.sum_order != SumOrder::Chunked) return false;
+            any = true;
+        }
+        return any;
+    };
     std::int32_t first_col = -1;
     for (const AggSpec& sp : specs)
         if (by_ids_sum(sp, values) &&
@@ -2750,7 +2838,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             first_cnt.resize(groups);
             range_row_order_sums(*values[static_cast<std::size_t>(first_col)],
                                  range, n, threads, first_sum.data(),
-                                 first_cnt.data(), range_first.data());
+                                 first_cnt.data(), range_first.data(),
+                                 chunked_col(first_col));
         }
     } else {
         dstd::Vector<const dftu_series*> handles;
@@ -3026,12 +3115,14 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             gsum.resize(G);
             gcnt.resize(G);
             range_row_order_sums(vcol, range, n, threads, gsum.data(),
-                                 gcnt.data(), nullptr);
+                                 gcnt.data(), nullptr,
+                                 chunked_col(sp.value_col));
         } else {
             gsum.resize(G);
             gcnt.resize(G);
             column_group_sums(vcol, GidIds{gid.data()}, n, G, threads,
-                              gsum.data(), gcnt.data(), nullptr);
+                              gsum.data(), gcnt.data(), nullptr,
+                              chunked_col(sp.value_col));
         }
         Series sums_col{dftu_float64_column(ng, [&](std::int64_t r) {
             return gsum[static_cast<std::size_t>(

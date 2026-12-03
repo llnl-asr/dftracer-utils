@@ -15,6 +15,12 @@ Swap ``pandas`` (or ``polars``) for ``dftracer.utils`` and most code runs unchan
 Its pandas column and ours are the same code (``df[df["v"] > 0.5]``, ``groupby("k")["v"].agg(["sum", "mean"])``, ``nlargest``, ``.str.contains``).
 They are checked for the same result and timed side by side, see :doc:`../runtime/performance`.
 
+An eager float group ``sum`` or ``mean`` has the bits pandas gives.
+A lazy plan over a frame in memory adds a Float64 group sum or mean in fixed chunks of rows, so all threads read the rows at once.
+Its bits are the same for any thread count, but can differ from pandas' bits.
+Most often only the last place differs.
+When large values cancel, more digits can differ, and a sum can overflow to infinity where the row order does not.
+
 ``dftracer.utils.pandas`` and ``dftracer.utils.polars`` are compatibility namespaces.
 They re-export the same engine classes that ``dftracer.utils`` exports, with the pandas or polars module-level functions beside them.
 So ``import dftracer.utils.polars as pl`` reads like polars.

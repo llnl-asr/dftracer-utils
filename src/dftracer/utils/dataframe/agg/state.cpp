@@ -1107,12 +1107,24 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         std::uint64_t* sum = row + st.light_off[0];
         std::uint64_t bits;
         std::memcpy(&bits, v[0].data + static_cast<std::size_t>(i) * 8, 8);
+        // A float sum with a comp cell adds with Kahan, as light_add does.
+        double* comp = nullptr;
+        if constexpr (IsFloat)
+            if (st.light_comp_n != 0)
+                comp = st.light_comp.data() + g * st.light_comp_n +
+                       st.light_comp_slot[0];
         if ((row[0] & 1) == 0) {
             row[0] |= 1;
-            *sum = bits;
+            *sum = comp ? std::bit_cast<std::uint64_t>(
+                              0.0 + std::bit_cast<double>(bits))
+                        : bits;
         } else if constexpr (IsFloat) {
-            *sum = std::bit_cast<std::uint64_t>(std::bit_cast<double>(*sum) +
-                                                std::bit_cast<double>(bits));
+            double t = std::bit_cast<double>(*sum);
+            if (comp)
+                kahan_add(t, *comp, std::bit_cast<double>(bits), false);
+            else
+                t += std::bit_cast<double>(bits);
+            *sum = std::bit_cast<std::uint64_t>(t);
         } else {
             const auto x = std::bit_cast<std::int64_t>(bits);
             std::int64_t t = 0;

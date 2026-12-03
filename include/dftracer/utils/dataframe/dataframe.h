@@ -119,10 +119,11 @@ struct GroupAgg {
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
                                                     ///< between two ranks
+    SumOrder sum_order = SumOrder::Row;  ///< Sum, Mean: how a float sum adds
 };
 
-class LazyFrame;                                    // dataframe/lazyframe.h
-class GroupBy;                                      // below
+class LazyFrame;                         // dataframe/lazyframe.h
+class GroupBy;                           // below
 
 /// A named ordered set of columns (the RecordBatch / DataChunk analogue). The
 /// eager methods return a new DataFrame (move-only); projection ops share the

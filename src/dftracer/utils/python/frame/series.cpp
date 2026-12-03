@@ -1330,6 +1330,10 @@ int init_series(PyObject* m) {
          "of "
          "the key columns (a null equals a null) and the first row of each "
          "number; by first appearance, or by ascending value with `sorted`."},
+        {"_group_distinct", group_distinct, METH_VARARGS,
+         "_group_distinct(keys, value) -> (keys, count) | None: each group's "
+         "keys and its distinct non-null values, groups by first row; None "
+         "when the value or a key does not fit."},
         {"_unstack_positions", unstack_positions, METH_VARARGS,
          "_unstack_positions(rows, cols, row_count, col_count) -> Series: the "
          "row that fills each cell of an unstack, column by column, -1 for "

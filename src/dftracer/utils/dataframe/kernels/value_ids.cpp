@@ -818,9 +818,11 @@ struct ShortTextHash {
 // A string key column whose values are all 16 bytes or less (12 for views):
 // each chunk numbers its rows on its own table, and the chunks' few values
 // then meet one shared table, so equal values share an id. False, with no
-// ids, when a value is longer or a chunk holds many distinct values.
-bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
-                    std::size_t& width) {
+// ids, when a value is longer or a chunk holds many distinct values. With
+// IDS false, only `width` (a null counts as one value) and no ids.
+template <bool IDS>
+bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
+                          std::size_t& width) {
     switch (h.type) {
         case TypeId::String:
         case TypeId::Binary:
@@ -843,7 +845,7 @@ bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
         dstd::Vector<std::int32_t> global;
     };
     dstd::Vector<Local> locals(static_cast<std::size_t>(chunks));
-    gid.resize(static_cast<std::size_t>(n));
+    if constexpr (IDS) gid.resize(static_cast<std::size_t>(n));
     std::atomic<bool> long_value{false};
     std::atomic<bool> many{false};
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
@@ -901,15 +903,15 @@ bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
                         sl = Slot{k, id};
                     }
                 }
-                gid[static_cast<std::size_t>(r)] = id;
+                if constexpr (IDS) gid[static_cast<std::size_t>(r)] = id;
             }
         }
     });
-    if (long_value.load()) {
+    if (long_value.load() || (!IDS && many.load())) {
         gid.clear();
         return false;
     }
-    if (many.load()) {
+    if (IDS && many.load()) {
         dstd::Vector<std::int64_t> first;
         const bool keyed = partitioned_ids<KeyTable<ShortText, ShortTextHash>>(
             n,
@@ -931,15 +933,18 @@ bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
     // The null key is the length no value has, so it meets the table too.
     dstd::HashMap<ShortText, std::int32_t, ShortTextHash> shared;
     for (Local& loc : locals) {
-        loc.global.resize(loc.keys.size());
-        for (std::size_t j = 0; j < loc.keys.size(); ++j)
-            loc.global[j] =
+        if constexpr (IDS) loc.global.resize(loc.keys.size());
+        for (std::size_t j = 0; j < loc.keys.size(); ++j) {
+            const std::int32_t g =
                 shared
                     .try_emplace(loc.keys[j],
                                  static_cast<std::int32_t>(shared.size()))
                     .first->second;
+            if constexpr (IDS) loc.global[j] = g;
+        }
     }
     width = shared.size();
+    if constexpr (!IDS) return true;
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
             const Local& loc = locals[static_cast<std::size_t>(c)];
@@ -951,6 +956,11 @@ bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
         }
     });
     return true;
+}
+
+bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
+                    std::size_t& width) {
+    return short_text_numbering<true>(h, n, gid, width);
 }
 
 // The longest span a raw-id key column may have.
@@ -1074,12 +1084,21 @@ void combine_partitioned_wide(IdVector& comb,
 
 }  // namespace
 
+bool short_text_distinct(const dftu_series& h, std::size_t& count) {
+    if (h.length < FAST_ROWS ||
+        h.length > std::numeric_limits<std::int32_t>::max() ||
+        !parallel_backend_installed())
+        return false;
+    IdVector none;
+    return short_text_numbering<false>(h, h.length, none, count);
+}
+
 void combine_value_ids(IdVector& comb, dstd::Span<const std::int32_t> next,
-                       dstd::Vector<std::int64_t>& first) {
+                       dstd::Vector<std::int64_t>& first, bool ordered) {
     constexpr std::size_t PARTITION_ROWS = std::size_t{1} << 18;
     if (comb.size() >= PARTITION_ROWS && comb.size() < (std::size_t{1} << 31) &&
         parallel_backend_installed()) {
-        combine_partitioned(comb, next, first, true);
+        combine_partitioned(comb, next, first, ordered);
         return;
     }
     FixedTable table;

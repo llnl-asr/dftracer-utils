@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_RESHAPE_H
 
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -24,6 +25,20 @@ struct RowNumbers {
 /// a type with no per-row value.
 dstd::Result<RowNumbers> number_rows(dstd::Span<const Series> keys,
                                      bool sorted);
+
+/// The groups of `keys` and the distinct present values of `value` in each.
+struct GroupDistinct {
+    dstd::Vector<Series> keys;  ///< each group's key, as a group-by gives it
+    Series count;  ///< Int64, the distinct non-null values of each group
+};
+
+/// Groups the rows of `keys` (a null key is its own group) and counts the
+/// distinct non-null values of `value` in each group, the groups in the order
+/// of their first rows. Nullopt for a key a group-by by ids does not take, a
+/// value of a float type (a NaN is missing too) or one with no per-row value.
+/// Defined in agg/group.cpp, next to the group-by key rules it shares.
+dstd::Optional<GroupDistinct> group_distinct_counts(
+    dstd::Span<const Series> keys, const Series& value);
 
 /// For an unstack: the row that fills each cell of the result, column by
 /// column (cell `c * row_count + r` is result column `c`, row `r`), or -1 for

@@ -7,8 +7,10 @@
 #include <dftracer/utils/dataframe/batch_ops.h>     // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
+#include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
@@ -4152,6 +4154,120 @@ dstd::Result<DataFrame> group_agg(const Series& key,
     return group_agg(dstd::Span<const Series* const>(&key_ptr, 1), values,
                      std::move(specs),
                      dstd::Span<const dstd::String>(&name, 1));
+}
+
+dstd::Optional<GroupDistinct> group_distinct_counts(
+    dstd::Span<const Series> keys, const Series& value) {
+    const std::int64_t n = value.length();
+    if (keys.empty() || n > std::numeric_limits<std::int32_t>::max())
+        return dstd::nullopt;
+    const TypeId vt = value.type();
+    if (value_domain(vt) == ValueDomain::None || vt == TypeId::Float16 ||
+        vt == TypeId::Float32 || vt == TypeId::Float64)
+        return dstd::nullopt;
+    // Every key is checked here: the numbering stops at a key that already
+    // tells every row apart and would not read the rest.
+    dstd::Vector<const dftu_series*> handles;
+    for (const Series& k : keys) {
+        if (k.length() != n || value_domain(k.type()) == ValueDomain::None ||
+            !by_ids_key(k))
+            return dstd::nullopt;
+        handles.push_back(k.handle());
+    }
+    IdVector gid;
+    std::size_t groups = 0;
+    dstd::Vector<std::int64_t> first;
+    if (!key_group_ids(handles, n, gid, groups, &first, false))
+        return dstd::nullopt;
+    if (first.empty() && n > 0) first = first_rows_of_ids(gid, groups);
+    const dftu_series* vh = value.handle();
+    IdVector vid;
+    std::size_t width = 0;
+    if (!key_group_ids(dstd::Span<const dftu_series* const>(&vh, 1), n, vid,
+                       width, nullptr, false))
+        return dstd::nullopt;
+    // Every null row has the id of the first one.
+    std::int32_t null_id = -1;
+    if (cell_null_count(*vh) > 0) {
+        std::int64_t r = 0;
+        // A flat column skips whole bytes of present rows.
+        if (vh->encoding == Encoding::Flat && vh->validity.block()) {
+            const std::uint8_t* m = vh->validity.data();
+            while (r + 8 <= n && m[r >> 3] == 0xFF) r += 8;
+        }
+        for (; r < n; ++r)
+            if (cell_is_null(vh, r)) {
+                null_id = vid[static_cast<std::size_t>(r)];
+                break;
+            }
+    }
+    dstd::Vector<std::int64_t> counts(groups, 0);
+    const std::size_t words = (width + 63) / 64;
+    if (groups * words <= static_cast<std::size_t>(n) / 8 + 1024) {
+        // One bit per (group, value): read first and set once, so a hot word
+        // is mostly read and not written by every thread.
+        dstd::Vector<std::uint64_t> bits(groups * words, 0);
+        parallel_for(
+            n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
+                for (std::int64_t r = b; r < e; ++r) {
+                    const std::int32_t v = vid[static_cast<std::size_t>(r)];
+                    if (v == null_id) continue;
+                    std::uint64_t* w =
+                        &bits[static_cast<std::size_t>(
+                                  gid[static_cast<std::size_t>(r)]) *
+                                  words +
+                              static_cast<std::size_t>(v >> 6)];
+                    const std::uint64_t bit = std::uint64_t{1} << (v & 63);
+                    if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & bit))
+                        __atomic_fetch_or(w, bit, __ATOMIC_RELAXED);
+                }
+            });
+        parallel_for(static_cast<std::int64_t>(groups), 64,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t g = b; g < e; ++g) {
+                             std::int64_t c = 0;
+                             const std::uint64_t* w =
+                                 &bits[static_cast<std::size_t>(g) * words];
+                             for (std::size_t i = 0; i < words; ++i)
+                                 c += std::popcount(w[i]);
+                             counts[static_cast<std::size_t>(g)] = c;
+                         }
+                     });
+    } else {
+        // Many (group, value) pairs: number the pairs of the two id columns,
+        // then each pair of a present value adds one to its group.
+        IdVector pid(gid.begin(), gid.end());
+        dstd::Vector<std::int64_t> pfirst(first.begin(), first.end());
+        combine_value_ids(pid, vid, pfirst, false);
+        parallel_for(static_cast<std::int64_t>(pfirst.size()),
+                     std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t p = b; p < e; ++p) {
+                             const auto r = static_cast<std::size_t>(
+                                 pfirst[static_cast<std::size_t>(p)]);
+                             if (vid[r] == null_id) continue;
+                             __atomic_fetch_add(
+                                 &counts[static_cast<std::size_t>(gid[r])], 1,
+                                 __ATOMIC_RELAXED);
+                         }
+                     });
+    }
+    const auto ng = static_cast<std::int64_t>(first.size());
+    GroupDistinct out;
+    // Each key keeps its input type, as the other group folds give it.
+    DataFrame narrowed;
+    dstd::Vector<TypeId> types;
+    for (const Series& k : keys) {
+        narrowed.columns.push_back(group_key_column(k.take(first)));
+        types.push_back(k.type());
+    }
+    narrow_group_keys(types, narrowed);
+    for (Series& k : narrowed.columns) out.keys.push_back(std::move(k));
+    out.count = Series{dftu_int64_column(ng, [&](std::int64_t j) {
+        return counts[static_cast<std::size_t>(
+            gid[static_cast<std::size_t>(first[static_cast<std::size_t>(j)])])];
+    })};
+    return out;
 }
 
 }  // namespace dftracer::utils::dataframe

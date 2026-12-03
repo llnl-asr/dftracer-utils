@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dataframe/hooked_source.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
@@ -22,6 +23,26 @@ using test_types::frame;
 using test_types::i64s;
 
 namespace {
+
+// Counts schema() calls. A trace view can only answer them by reading its
+// whole input.
+class SchemaCountingSource final : public test_types::HookedSource {
+   public:
+    explicit SchemaCountingSource(std::int64_t* calls)
+        : HookedSource(
+              1, 4, {"a", "b"},
+              [](std::int64_t c, std::int64_t r) { return c * 10 + r; },
+              [](std::int64_t) {}),
+          calls_(calls) {}
+
+    Schema schema() const override {
+        ++*calls_;
+        return HookedSource::schema();
+    }
+
+   private:
+    std::int64_t* calls_;
+};
 
 DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
     return dftu_utils_test::ok(
@@ -52,6 +73,20 @@ dstd::Vector<LazyFrame> sample_plans(const LazyFrame& base) {
 }  // namespace
 
 TEST_SUITE("lazy_plan") {
+    TEST_CASE("a plan with no ops does not read its source schema") {
+        std::int64_t calls = 0;
+        LazyFrame lf =
+            LazyFrame::scan(dstd::make_shared<SchemaCountingSource>(&calls));
+        std::int64_t before = calls;
+        (void)dataframe::detail::optimize_plan(lf);
+        CHECK(calls == before);
+
+        LazyFrame filtered = lf.filter(col(0) > std::int64_t{1});
+        before = calls;
+        (void)dataframe::detail::optimize_plan(filtered);
+        CHECK(calls > before);
+    }
+
     TEST_CASE("pipeline runs predicate, projection, then source absorption") {
         REQUIRE(dataframe::detail::PLAN_PIPELINE.size() == 3);
         CHECK(dataframe::detail::PLAN_PIPELINE[0] ==

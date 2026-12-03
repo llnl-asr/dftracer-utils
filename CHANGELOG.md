@@ -276,6 +276,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `dftracer_server` startup reading every event of the traces into memory to learn their column names, which took about 25 GB for one 80 MB trace file and got the server killed.
 - Fix `str.slice`, `str.get`, `str.slice_replace`, `str.head` and `str.tail` to count characters, not bytes, as pandas and polars do, so a part never cuts a UTF-8 character and `to_list()` no longer raises `UnicodeDecodeError`; a negative `stop` of `str.slice` and a negative `str.get` position now count from the end of each row, `str.head(-n)` drops the last `n` characters and `str.slice_replace` takes `None` for `start` and `repl`, as pandas does.
   `DataFrame.eval` takes `x.str[i]` on text.
 - Raise `DFTUtilsNotFoundError` for a `TraceViewer` or a `LiveTraceViewer` whose file or folder does not exist on every read path, such as `time_bucket`, a plain `collect` and `snapshot`, where it raised `DFTUtilsIOError` with "Not a gzip trace" or "cannot stat".

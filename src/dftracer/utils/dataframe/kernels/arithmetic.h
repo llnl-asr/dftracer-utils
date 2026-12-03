@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/scalar.h>
 
+#include <cstdint>
+
 namespace dftracer::utils::dataframe {
 
 /// Elementwise a + b / a - b / a * b over two columns of one length: numeric,
@@ -15,6 +17,12 @@ namespace dftracer::utils::dataframe {
 Series add(const Series& a, const Series& b);
 Series sub(const Series& a, const Series& b);
 Series mul(const Series& a, const Series& b);
+
+/// How many add, sub or mul calls have read two SELECTION columns through
+/// their shared row list, with no copy of either first, since a test called
+/// @ref count_row_list_runs. For tests; nothing is counted before that.
+std::uint64_t row_list_runs() noexcept;
+void count_row_list_runs() noexcept;
 
 /// Elementwise a / b in the result type of @ref add. Floats divide with SIMD;
 /// integers use a scalar loop where a zero divisor gives 0 and the minimum over

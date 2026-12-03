@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -719,15 +720,126 @@ dftu_series* div_scalar_col(const dftu_series* a, dftu_scalar s) {
     return scalar_op(a, s, BinOp::Div);
 }
 
+namespace {
+
+// out[r] = x[idx[r]] op y[idx[r]] for the add, subtract and multiply of two
+// columns of one type and `len` rows. Integers wrap, as the flat kernels do.
+// False at an index outside the columns (a null row is negative), with `out`
+// partly written.
+template <class T>
+bool gather_binop(const T* x, const T* y, std::int64_t len,
+                  const std::int64_t* idx, std::int64_t n, TemporalOp op,
+                  T* out) {
+    std::atomic<bool> outside{false};
+    auto run = [&](auto f) {
+        parallel_for(n, std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t r = b; r < e; ++r) {
+                             const std::int64_t j = idx[r];
+                             if (static_cast<std::uint64_t>(j) >=
+                                 static_cast<std::uint64_t>(len)) {
+                                 outside.store(true, std::memory_order_relaxed);
+                                 return;
+                             }
+                             out[r] = f(x[j], y[j]);
+                         }
+                     });
+    };
+    switch (op) {
+        case TemporalOp::Add:
+            run([](T u, T v) { return wrap_add(u, v); });
+            break;
+        case TemporalOp::Sub:
+            run([](T u, T v) { return wrap_sub(u, v); });
+            break;
+        case TemporalOp::Mul:
+            run([](T u, T v) { return wrap_mul(u, v); });
+            break;
+        default:
+            return false;
+    }
+    return !outside.load(std::memory_order_relaxed);
+}
+
+std::atomic<bool> COUNT_ROW_LIST{false};
+std::atomic<std::uint64_t> ROW_LIST_RUNS{0};
+
+// Two SELECTION columns over one row list of FLAT columns of one type with
+// no nulls: the rows are read through the list once, with no copy of either
+// column first. Null when the shape does not fit.
+dftu_series* selection_binop(const dftu_series* a, const dftu_series* b,
+                             TemporalOp op) {
+    if (op != BinOp::Add && op != BinOp::Sub && op != BinOp::Mul)
+        return nullptr;
+    auto plain = [](const dftu_series* s) {
+        return s->encoding == Encoding::Selection && !s->arrow_dictionary &&
+               !s->validity.block() && s->child() &&
+               s->child()->encoding == Encoding::Flat &&
+               !s->child()->validity.block() && s->child()->data.block() &&
+               (s->length == 0 || s->data.block()) &&
+               s->data.size() >= static_cast<std::size_t>(s->length) * 8 &&
+               s->child()->data.size() >=
+                   static_cast<std::size_t>(s->child()->length) * 8 &&
+               reinterpret_cast<std::uintptr_t>(s->data.data()) % 8 == 0 &&
+               reinterpret_cast<std::uintptr_t>(s->child()->data.data()) % 8 ==
+                   0;
+    };
+    if (!plain(a) || !plain(b) || a->length != b->length ||
+        a->data.data() != b->data.data() || a->type != b->type ||
+        a->child()->length != b->child()->length ||
+        (a->type != TypeId::Int64 && a->type != TypeId::Float64))
+        return nullptr;
+    const std::int64_t n = a->length;
+    const auto* idx = reinterpret_cast<const std::int64_t*>(a->data.data());
+    auto* out = new dftu_series();
+    out->type = a->type;
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    out->data = new_buffer(static_cast<std::size_t>(n) * 8);
+    const bool ok =
+        a->type == TypeId::Int64
+            ? gather_binop(reinterpret_cast<const std::int64_t*>(
+                               a->child()->data.data()),
+                           reinterpret_cast<const std::int64_t*>(
+                               b->child()->data.data()),
+                           a->child()->length, idx, n, op,
+                           reinterpret_cast<std::int64_t*>(writable(out->data)))
+            : gather_binop(
+                  reinterpret_cast<const double*>(a->child()->data.data()),
+                  reinterpret_cast<const double*>(b->child()->data.data()),
+                  a->child()->length, idx, n, op,
+                  reinterpret_cast<double*>(writable(out->data)));
+    if (!ok) {
+        dftu_series_free(out);
+        return nullptr;
+    }
+    if (COUNT_ROW_LIST.load(std::memory_order_relaxed))
+        ROW_LIST_RUNS.fetch_add(1, std::memory_order_relaxed);
+    return out;
+}
+
+}  // namespace
+
+std::uint64_t row_list_runs() noexcept {
+    return ROW_LIST_RUNS.load(std::memory_order_relaxed);
+}
+
+void count_row_list_runs() noexcept {
+    COUNT_ROW_LIST.store(true, std::memory_order_relaxed);
+}
+
 }  // namespace dftracer::utils::dataframe
 
-#define DFTRACER_UTILS_ARITH_COLUMN_ENTRY(name, impl)                \
-    dftu_series* dftu_series_##name(const dftu_series* a,            \
-                                    const dftu_series* b) {          \
-        DFTU_PER_CHUNK_PAIR(a, b, dftu_series_##name(x_, y_));       \
-        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b)); \
-        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b)); \
-        return dftracer::utils::dataframe::impl(a, b);               \
+#define DFTRACER_UTILS_ARITH_COLUMN_ENTRY(name, impl, op)                    \
+    dftu_series* dftu_series_##name(const dftu_series* a,                    \
+                                    const dftu_series* b) {                  \
+        DFTU_PER_CHUNK_PAIR(a, b, dftu_series_##name(x_, y_));               \
+        if (dftu_series* r_ = ::dftracer::utils::dataframe::selection_binop( \
+                a, b, ::dftracer::utils::dataframe::TemporalOp::op))         \
+            return r_;                                                       \
+        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b));         \
+        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b));         \
+        return dftracer::utils::dataframe::impl(a, b);                       \
     }
 #define DFTRACER_UTILS_ARITH_SCALAR_ENTRY(name, impl)                         \
     dftu_series* dftu_series_##name##_scalar(const dftu_series* a,            \
@@ -738,10 +850,10 @@ dftu_series* div_scalar_col(const dftu_series* a, dftu_scalar s) {
         return dftracer::utils::dataframe::impl(a, s);                        \
     }
 
-DFTRACER_UTILS_ARITH_COLUMN_ENTRY(add, add_columns)
-DFTRACER_UTILS_ARITH_COLUMN_ENTRY(sub, sub_columns)
-DFTRACER_UTILS_ARITH_COLUMN_ENTRY(mul, mul_columns)
-DFTRACER_UTILS_ARITH_COLUMN_ENTRY(div, div_columns)
+DFTRACER_UTILS_ARITH_COLUMN_ENTRY(add, add_columns, Add)
+DFTRACER_UTILS_ARITH_COLUMN_ENTRY(sub, sub_columns, Sub)
+DFTRACER_UTILS_ARITH_COLUMN_ENTRY(mul, mul_columns, Mul)
+DFTRACER_UTILS_ARITH_COLUMN_ENTRY(div, div_columns, Div)
 DFTRACER_UTILS_ARITH_SCALAR_ENTRY(add, add_scalar_col)
 DFTRACER_UTILS_ARITH_SCALAR_ENTRY(sub, sub_scalar_col)
 DFTRACER_UTILS_ARITH_SCALAR_ENTRY(mul, mul_scalar_col)

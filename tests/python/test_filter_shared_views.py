@@ -4,11 +4,14 @@
 views of the columns another frame still holds, when the engine allocated
 them, and copies the rest."""
 
+import operator
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pytest
 
-from dftracer.utils import DataFrame
+from dftracer.utils import DataFrame, Series
 from dftracer.utils import dftracer_utils_ext as _ext
 
 ROWS = 400_000
@@ -60,6 +63,64 @@ def test_filter_of_a_frame_no_one_else_holds_copies_every_column() -> None:
     assert _encoding(got, "ts") == FLAT
     assert _encoding(got, "dur") == FLAT
     assert got.to_pandas()["ts"].tolist() == p.query("dur > 80")["ts"].tolist()
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float64"])
+@pytest.mark.parametrize("op", ["+", "-", "*"])
+def test_arithmetic_of_two_filtered_columns_matches_pandas(dtype: str, op: str) -> None:
+    # Both operands are views over one row list: the rows are read through it
+    # once, with wrapping integers as numpy gives.
+    rng = np.random.default_rng(5)
+    p = pd.DataFrame(
+        {
+            "x": rng.integers(-(2**62), 2**62, ROWS).astype(dtype),
+            "y": rng.integers(-(2**62), 2**62, ROWS).astype(dtype),
+            "k": rng.integers(0, 100, ROWS),
+        }
+    )
+    f = DataFrame.from_arrow(pa.Table.from_pandas(p, preserve_index=False))
+    sub = f[f["k"] > 40]
+    assert _encoding(sub, "x") == SELECTION
+    q = p[p["k"] > 40]
+    fn = {"+": operator.add, "-": operator.sub, "*": operator.mul}[op]
+    got = fn(sub["x"], sub["y"])
+    want = fn(q["x"], q["y"])
+    with np.errstate(over="ignore"):
+        assert np.array_equal(
+            np.asarray(got.to_numpy()).view(np.int64), np.asarray(want.to_numpy()).view(np.int64)
+        )
+
+
+def test_float_arithmetic_of_filtered_columns_keeps_nan_and_signed_zero() -> None:
+    rng = np.random.default_rng(6)
+    x = rng.standard_normal(ROWS)
+    y = rng.standard_normal(ROWS)
+    x[::7] = np.nan
+    x[1::11] = -0.0
+    y[2::13] = 0.0
+    y[3::17] = np.inf
+    k = rng.integers(0, 100, ROWS)
+    # NaN in both operands on one row, and signed zeros: the row-list kernel
+    # gives what the engine's own loop over plain columns gives.
+    bits = np.array([0x7FF8000000000001, 0x7FF8000000000002], dtype=np.int64).view(np.float64)
+    x[5::19] = bits[0]
+    y[5::19] = bits[1]
+    # from_pandas=False keeps a NaN a value, not a null, so the row-list
+    # kernel runs and not the fallback for columns with nulls.
+    f = DataFrame.from_arrow(
+        pa.table({"x": pa.array(x, from_pandas=False), "y": pa.array(y, from_pandas=False), "k": k})
+    )
+    sub = f[f["k"] > 40]
+    assert _encoding(sub, "x") == SELECTION
+    px = Series.from_numpy(np.asarray(sub["x"].to_numpy(), dtype=np.float64).copy())
+    py = Series.from_numpy(np.asarray(sub["y"].to_numpy(), dtype=np.float64).copy())
+    for fn in (operator.add, operator.sub, operator.mul):
+        g = np.asarray(fn(sub["x"], sub["y"]).to_numpy(), dtype=np.float64)
+        w = np.asarray(fn(px, py).to_numpy(), dtype=np.float64)
+        # IEEE leaves the payload of NaN op NaN open; the rest is exact.
+        nan = np.isnan(w)
+        assert np.array_equal(np.isnan(g), nan)
+        assert np.array_equal(g[~nan].view(np.int64), w[~nan].view(np.int64))
 
 
 def test_filter_copies_a_column_the_frame_uses_twice_or_masks_with() -> None:

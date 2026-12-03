@@ -52,11 +52,18 @@ DataFrame take(const DataFrame& b, dstd::Span<const std::int64_t> indices);
 DataFrame take(const DataFrame& b, const Series& indices);
 
 /// Keep the rows where the bit-packed Bool `mask` (length == b.num_rows()) is
-/// true, across every column.
-DataFrame filter(const DataFrame& b, const Series& mask);
+/// true, across every column. A filter that keeps a quarter of the rows or
+/// more hands out views. `held`, when not 0, is how many references to each
+/// use of a buffer the caller itself holds: a filter that keeps a sixteenth
+/// to a quarter of the rows also views a buffer this library allocated whose
+/// count, read once, is above that. Such a view keeps at most sixteen times
+/// its rows' bytes alive once the other holder lets go.
+DataFrame filter(const DataFrame& b, const Series& mask,
+                 std::uint32_t held = 0);
 /// The rows a Bool `mask` keeps with no index rule applied, and their
-/// positions in `b` as an Int64 column.
-DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions);
+/// positions in `b` as an Int64 column. `held` as for filter.
+DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
+                     std::uint32_t held = 0);
 
 /// The `len` rows starting at `offset` (clamped to the row count), across every
 /// column.

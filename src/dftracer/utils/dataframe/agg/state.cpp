@@ -1591,7 +1591,9 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 st.field_time_unit[fj] = dt.time_unit();
                 st.field_timezone[fj] = dt.timezone();
             }
-            st.field_is_str[fj] = vc->type() == TypeId::String ? 1 : 0;
+            const TypeId narrow = narrow_varwidth_type(vc->type());
+            st.field_is_str[fj] =
+                narrow == TypeId::String || narrow == TypeId::Binary ? 1 : 0;
         }
         // A String field keeps only its presence count (n) and its
         // first/last text; a numeric reducer over it would read the zeroed

@@ -42,6 +42,9 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>  // compute_memory_budget
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
 #include <cmath>
@@ -561,6 +564,28 @@ class RowFilterCursor : public Cursor {
 
 // ---- cursors ----------------------------------------------------------------
 
+// agg_merge grows the merged state's tables with no way to fail, so under a
+// hard cap their room is asked first: a table that doubles holds its old and
+// new arrays at once, so four times the bytes of both states. False when the
+// cap has no room.
+inline std::size_t merge_room_bytes(std::size_t state_bytes) {
+    return 4 * state_bytes;
+}
+
+inline bool admit_merge(memory::Reservation& room, std::size_t state_bytes) {
+    if (memory::config().hard_cap == 0) return true;
+    room = memory::detail::current_pool().try_reserve(
+        merge_room_bytes(state_bytes));
+    return static_cast<bool>(room);
+}
+
+inline dstd::Unexpected<dstd::Error> merge_out_of_memory(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"group by: no memory to merge partial "
+                                 "states ({} bytes)">(
+            dstd::Condition::OutOfMemory, bytes));
+}
+
 inline constexpr std::size_t MAX_ACCUMULATE_BATCH = 32;
 
 // How many morsels to accumulate at once into separate partial states: the
@@ -640,6 +665,11 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                 for (auto& p : partials)
                     if (p) partial_bytes += agg_approx_bytes(*p);
                 cap = accumulate_batch(budget, partial_bytes / partials.size());
+                const std::size_t merging =
+                    agg_approx_bytes(*state) + partial_bytes;
+                memory::Reservation merge_room;
+                if (!admit_merge(merge_room, merging))
+                    co_return merge_out_of_memory(merge_room_bytes(merging));
                 for (auto& p : partials)
                     if (p) agg_merge(*state, *p);
             }

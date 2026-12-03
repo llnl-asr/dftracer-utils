@@ -24,6 +24,12 @@ CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<AggDynSpec> dyn = {},
                            dstd::String dyn_prefix = {});
 
+/// How many collects of a plan that ends in a group by entered the streaming
+/// path since the process started, whether or not the stream then finished.
+/// For tests: a plan out of memory as one whole frame raises it when it
+/// streams instead.
+std::uint64_t group_by_streams();
+
 CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    dstd::Vector<dstd::String> sch,
                                    dstd::String time_col, std::int64_t every,

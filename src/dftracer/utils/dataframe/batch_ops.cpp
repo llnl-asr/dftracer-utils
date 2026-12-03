@@ -373,15 +373,11 @@ static dstd::Vector<Series> gather_rows(dstd::Span<const Series> columns,
     return take_all_ascending(columns, idx, count);
 }
 
-DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
-                     std::uint32_t held) {
-    positions = mask_index_column(mask);
-    const auto* idx = positions.data<std::int64_t>();
-    const std::int64_t count = positions.length();
-    const dftu_series& m = *mask.handle();
+// Which columns of `b` a filter keeping `count` rows by `m` hands out as
+// views; empty when it gathers them all.
+static dstd::Vector<bool> view_columns(const DataFrame& b, const dftu_series& m,
+                                       std::int64_t count, std::uint32_t held) {
     const std::int64_t rows = b.num_rows();
-    DataFrame out;
-    out.names = b.names;
     const bool quarter = count * 4 >= rows;
     const bool sparse_views =
         held > 0 && count > 0 && !quarter && count * VIEW_HELD_SHARE >= rows;
@@ -390,10 +386,7 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
         (quarter || sparse_views) &&
         std::none_of(b.columns.begin(), b.columns.end(),
                      [](const Series& c) { return has_lent(*c.handle()); });
-    if (!defer) {
-        out.columns = gather_rows(b.columns, m, rows, idx, count);
-        return out;
-    }
+    if (!defer) return {};
     // FLAT columns of fixed-width values and VIEW columns become views; the
     // rest are gathered. FLAT text is gathered: a view of it could keep the
     // long strings it dropped, which the share of rows does not bound. A
@@ -417,7 +410,21 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
                           held_elsewhere(h.validity, b, m, held);
         any_view = any_view || is_flat[i];
     }
-    if (!any_view) {
+    if (!any_view) return {};
+    return is_flat;
+}
+
+DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
+                     std::uint32_t held) {
+    positions = mask_index_column(mask);
+    const auto* idx = positions.data<std::int64_t>();
+    const std::int64_t count = positions.length();
+    const dftu_series& m = *mask.handle();
+    const std::int64_t rows = b.num_rows();
+    DataFrame out;
+    out.names = b.names;
+    const dstd::Vector<bool> is_flat = view_columns(b, m, count, held);
+    if (is_flat.empty()) {
         out.columns = gather_rows(b.columns, m, rows, idx, count);
         return out;
     }
@@ -433,6 +440,55 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
     for (std::size_t i = 0; i < b.columns.size(); ++i)
         out.columns.push_back(std::move(is_flat[i] ? views[v++] : copies[c++]));
     return out;
+}
+
+// The bytes of every buffer under `h`, a gather's bound for any column.
+static std::size_t column_bytes(const dftu_series& h) {
+    std::size_t bytes = h.data.size() + h.validity.size() + h.offsets.size();
+    if (h.blobs)
+        for (const BufferView& b : *h.blobs) bytes += b.size();
+    for (const dftu_nested& c : h.nested)
+        if (c.series) bytes += column_bytes(*c.series);
+    return bytes;
+}
+
+std::size_t held_bytes(const Series& s) {
+    return s.valid() ? column_bytes(*s.handle()) : 0;
+}
+
+std::size_t filter_bytes(const DataFrame& b, const Series& mask,
+                         std::uint32_t held) {
+    const dftu_series& m = *mask.handle();
+    const std::int64_t n = mask.length();
+    if (n <= 0) return 0;
+    std::int64_t count = n;
+    if (!m.is_chunked() && m.encoding == Encoding::Flat &&
+        m.type == TypeId::Bool && !m.validity.block() && m.data.block()) {
+        const std::uint8_t* bits = m.data.data();
+        count = 0;
+        const std::int64_t whole = n / 8;
+        for (std::int64_t i = 0; i < whole; ++i)
+            count += std::popcount(bits[i]);
+        for (std::int64_t r = whole * 8; r < n; ++r)
+            count += (bits[r >> 3] >> (r & 7)) & 1;
+    }
+    const dstd::Vector<bool> is_flat = view_columns(b, m, count, held);
+    // A fixed-width column gathers its share of rows. Text can keep most of
+    // its bytes in a few rows, so it counts whole.
+    double gathered = 0.0;
+    std::size_t whole = 0;
+    for (std::size_t i = 0; i < b.columns.size(); ++i) {
+        if (!is_flat.empty() && is_flat[i]) continue;
+        const dftu_series& h = *b.columns[i].handle();
+        if (h.encoding == Encoding::Flat && byte_width(h.type).has_value()) {
+            gathered += static_cast<double>(h.data.size() + h.validity.size());
+            continue;
+        }
+        whole += column_bytes(h);
+    }
+    return static_cast<std::size_t>(count) * sizeof(std::int64_t) + whole +
+           static_cast<std::size_t>(gathered * static_cast<double>(count) /
+                                    static_cast<double>(n));
 }
 
 DataFrame filter(const DataFrame& b, const Series& mask, std::uint32_t held) {
@@ -3348,6 +3404,58 @@ dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const GroupAgg> aggs) {
     dstd::Result<DataFrame> out = group_by_raw(b, keys, aggs);
     if (out) index_keys<"group_by">(b, keys, *out);
+    return out;
+}
+
+dstd::Result<dstd::Optional<DataFrame>> group_by_where(
+    const DataFrame& b, dstd::Span<const dstd::String> keys,
+    dstd::Span<const GroupAgg> aggs, std::int32_t x, CmpOp op, Scalar rhs) {
+    if (x < 0 || static_cast<std::size_t>(x) >= b.columns.size())
+        return dstd::Optional<DataFrame>{};
+    dstd::Vector<const Series*> key_cols;
+    for (const dstd::String& key : keys) {
+        const dstd::Result<std::int64_t> ki = require_index(b, key, "group_by");
+        if (!ki) return dstd::Optional<DataFrame>{};
+        key_cols.push_back(&b.columns[static_cast<std::size_t>(*ki)]);
+    }
+    dstd::Vector<const Series*> values;
+    auto specs = lower_group_aggs_with(
+        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+            const dstd::Result<std::int64_t> vi =
+                require_index(b, name, "group_by");
+            if (!vi) return vi.error();
+            values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
+            return static_cast<std::int32_t>(values.size() - 1);
+        });
+    if (!specs) return dstd::Optional<DataFrame>{};
+    auto out = group_agg_where(key_cols, values, *specs, keys,
+                               b.columns[static_cast<std::size_t>(x)], op, rhs);
+    if (out && *out) index_keys<"group_by">(b, keys, **out);
+    return out;
+}
+
+dstd::Result<dstd::Optional<DataFrame>> group_by_kept(
+    const DataFrame& b, dstd::Span<const dstd::String> keys,
+    dstd::Span<const GroupAgg> aggs, const Series& keep) {
+    using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
+    dstd::Vector<const Series*> key_cols;
+    for (const dstd::String& key : keys) {
+        const dstd::Result<std::int64_t> ki = require_index(b, key, "group_by");
+        if (!ki) return Maybe(dstd::nullopt);
+        key_cols.push_back(&b.columns[static_cast<std::size_t>(*ki)]);
+    }
+    dstd::Vector<const Series*> values;
+    auto specs = lower_group_aggs_with(
+        aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+            const dstd::Result<std::int64_t> vi =
+                require_index(b, name, "group_by");
+            if (!vi) return vi.error();
+            values.push_back(&b.columns[static_cast<std::size_t>(*vi)]);
+            return static_cast<std::int32_t>(values.size() - 1);
+        });
+    if (!specs) return Maybe(dstd::nullopt);
+    Maybe out = group_agg_kept(key_cols, values, std::move(*specs), keys, keep);
+    if (out && *out) index_keys<"group_by">(b, keys, **out);
     return out;
 }
 

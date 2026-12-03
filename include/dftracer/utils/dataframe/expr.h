@@ -69,6 +69,10 @@ std::int32_t expr_max_col(const Expr& e);
 /// planner run a trivial predicate as a direct Series kernel, skipping the
 /// expression compiler.
 bool expr_as_col_cmp(const Expr& e, std::int32_t* col, CmpOp* op, Scalar* rhs);
+/// As @ref expr_as_col_cmp, also for the compare of @ref expr_cmp_f64, which
+/// is the same compare on a Float64 column.
+bool expr_as_col_cmp_any(const Expr& e, std::int32_t* col, CmpOp* op,
+                         Scalar* rhs);
 
 /// If `e` is `col <binary> col`, fill *op/*a/*b and return true.
 bool expr_as_col_binary(const Expr& e, BinaryOp* op, std::int32_t* a,

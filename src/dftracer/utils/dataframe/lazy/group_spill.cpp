@@ -283,6 +283,14 @@ class GroupByCursor : public Cursor {
                                    dstd::Vector<dstd::ScopedFile>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
                                    int salt) const {
+        // Each piece and its blob are made with no way to fail, so under a
+        // hard cap their room, at most twice the state, is asked first.
+        memory::Reservation room;
+        if (memory::config().hard_cap != 0) {
+            const std::size_t need = 2 * agg_approx_bytes(state);
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room) return merge_out_of_memory(need);
+        }
         const auto split = agg_split_groups(state, out.size(), salt);
         for (std::size_t p = 0; p < split.size(); ++p) {
             if (split[p].empty()) continue;
@@ -443,7 +451,40 @@ class GroupByCursor : public Cursor {
         dstd::Optional<dstd::Error> write_failed;
         auto read = read_batches(
             part.path, batch_bytes(), [&](dstd::Vector<AggStatePtr>& batch) {
+                // With no room under the hard cap to merge the batch, the
+                // state so far is written first; with none even then, each
+                // state of the batch is split on its own, unmerged.
+                std::size_t batch_held = 0;
+                for (const AggStatePtr& st : batch)
+                    batch_held += agg_approx_bytes(*st);
+                memory::Reservation room;
+                if (!admit_merge(room, agg_approx_bytes(*acc) + batch_held)) {
+                    if (agg_group_count(*acc) > 0) {
+                        auto split =
+                            write_split(*acc, out, bytes, part.depth + 1);
+                        if (!split) {
+                            write_failed = split.error();
+                            return false;
+                        }
+                        acc = agg_new(specs_, dyn_specs_);
+                        gov_.spilled(0);
+                    }
+                    if (!admit_merge(room, batch_held)) {
+                        for (const AggStatePtr& st : batch) {
+                            auto split =
+                                write_split(*st, out, bytes, part.depth + 1);
+                            if (!split) {
+                                write_failed = split.error();
+                                return false;
+                            }
+                        }
+                        gov_.spilled(0);
+                        return true;
+                    }
+                }
                 acc = fold(std::move(acc), batch);
+                // The merge is done, so its room is free for the split.
+                room.release();
                 const std::uint64_t held = agg_approx_bytes(*acc);
                 if (held > budget_ / share::SPILL_STATE ||
                     (has_cap(budget_) && gov_.check(held) != 0)) {
@@ -488,9 +529,22 @@ class GroupByCursor : public Cursor {
             todo_.pop_back();
             AggStatePtr merged = agg_new(specs_, dyn_specs_);
             bool too_big = false;
+            dstd::Optional<std::size_t> no_room;
             auto read = read_batches(
                 part.path, batch_bytes(),
                 [&](dstd::Vector<AggStatePtr>& batch) {
+                    // With no room under the hard cap to merge the batch,
+                    // the part splits again, as a merged state past the
+                    // budget does.
+                    std::size_t merging = agg_approx_bytes(*merged);
+                    for (const AggStatePtr& st : batch)
+                        merging += agg_approx_bytes(*st);
+                    memory::Reservation room;
+                    if (!admit_merge(room, merging)) {
+                        too_big = part.depth < GROUP_SPILL_MAX_DEPTH;
+                        if (!too_big) no_room = merge_room_bytes(merging);
+                        return false;
+                    }
                     merged = fold(std::move(merged), batch);
                     const std::uint64_t held = agg_approx_bytes(*merged);
                     too_big = part.depth < GROUP_SPILL_MAX_DEPTH &&
@@ -499,6 +553,7 @@ class GroupByCursor : public Cursor {
                     return !too_big;
                 });
             if (!read) return read.error();
+            if (no_room) return merge_out_of_memory(*no_room);
             if (too_big) {
                 merged.reset();
                 gov_.spilled(0);

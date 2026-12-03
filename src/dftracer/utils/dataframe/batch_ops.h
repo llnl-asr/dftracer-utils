@@ -64,6 +64,12 @@ DataFrame filter(const DataFrame& b, const Series& mask,
 /// positions in `b` as an Int64 column. `held` as for filter.
 DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
                      std::uint32_t held = 0);
+/// All the bytes `s` holds: its data, bits, offsets, blobs and children.
+std::size_t held_bytes(const Series& s);
+/// The bytes filter(b, mask, held) takes: the kept rows' positions and the
+/// kept share of each column it gathers, not of those it views.
+std::size_t filter_bytes(const DataFrame& b, const Series& mask,
+                         std::uint32_t held = 0);
 
 /// The `len` rows starting at `offset` (clamped to the row count), across every
 /// column.
@@ -183,6 +189,17 @@ dstd::Result<DataFrame> group_by(const DataFrame& b, dstd::StringView key,
 dstd::Result<DataFrame> group_by(const DataFrame& b,
                                  dstd::Span<const dstd::String> keys,
                                  dstd::Span<const GroupAgg> aggs);
+/// group_by over the rows where column `x` compares true to `rhs`, in one
+/// pass (@ref group_agg_where). Nullopt when the frame does not fit; an
+/// OutOfMemory error when no memory is left for the fold.
+dstd::Result<dstd::Optional<DataFrame>> group_by_where(
+    const DataFrame& b, dstd::Span<const dstd::String> keys,
+    dstd::Span<const GroupAgg> aggs, std::int32_t x, CmpOp op, Scalar rhs);
+/// group_by over the rows where `keep` is true, read in place. Nullopt when
+/// the frame does not fit; the caller then filters and groups.
+dstd::Result<dstd::Optional<DataFrame>> group_by_kept(
+    const DataFrame& b, dstd::Span<const dstd::String> keys,
+    dstd::Span<const GroupAgg> aggs, const Series& keep);
 
 /// Int32 column (length num_rows): the part in [0, n_parts) each row lands in
 /// under a stable hash of the `keys` columns (rows with equal keys share a

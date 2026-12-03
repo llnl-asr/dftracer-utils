@@ -18,6 +18,7 @@ import datetime
 import operator
 import pickle
 import sys
+from types import ModuleType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -79,9 +80,12 @@ if TYPE_CHECKING:
 
 
 # What an `@name` of `eval` and `query` may hold: a number, a string, a bool or a
-# collection of them (a NumPy array or a Series also works).
+# collection of them (a NumPy array or a Series also works), or a function or a
+# module to call.
 EvalScalar = Union[int, float, str, bool]
-EvalVariable = Union[EvalScalar, Collection[EvalScalar], "Series[Any]"]
+EvalVariable = Union[
+    EvalScalar, Collection[EvalScalar], "Series[Any]", Callable[..., object], ModuleType
+]
 # Finite value sets for the viewer builder args (kept as reusable aliases so the
 # wrappers, the dask plan, and the stub share one definition).
 PhaseArg = Literal["events", "counters", "aggregated", "metadata", "any"]
@@ -308,8 +312,177 @@ def _lower_line(
     return target, column_expr, frame
 
 
+def _filled(column: Series) -> object:
+    """The NumPy array of ``column`` with its nulls filled as pandas stores them,
+    so an integer column keeps its exact values."""
+    dtype = column.dtype
+    if dtype == DType.BOOL:
+        return column.fill_null(False).to_numpy()
+    if dtype.is_float:
+        return column.fill_null(float("nan")).to_numpy()
+    if dtype.is_numeric:
+        return column.fill_null(1).to_numpy()
+    if dtype.is_text:
+        return column.fill_null("").to_numpy()
+    return column.to_numpy()
+
+
+def _is_bool(numpy: ModuleType, value: object) -> bool:
+    """Whether a ufunc argument holds Bools: a Bool column, array or scalar."""
+    if isinstance(value, Series):
+        return value.dtype == DType.BOOL
+    return bool(numpy.asarray(value).dtype == numpy.bool_)
+
+
+# pandas runs these ufuncs as its operators, which ignore NumPy float errors.
+_OPERATOR_UFUNCS = frozenset(
+    "add subtract multiply divide true_divide floor_divide power remainder"
+    " equal not_equal less less_equal greater greater_equal bitwise_and bitwise_or"
+    " bitwise_xor negative positive absolute".split()
+)
+# pandas takes a Python list only in its arithmetic and compare operators.
+_LIST_UFUNCS = _OPERATOR_UFUNCS - {"bitwise_and", "bitwise_or", "bitwise_xor"}
+
+
+def _check_ufunc(
+    numpy: ModuleType,
+    func: np.ufunc,
+    args: list[object],
+    kwargs: dict[str, object],
+    inputs: Sequence[Series[Any]],
+) -> None:
+    """Raise for the ufunc calls on a column where pandas and NumPy give
+    different answers."""
+    from .errors import DFTUtilsTranspileError
+
+    name = func.__name__
+    if kwargs or len(args) != func.nin:
+        raise DFTUtilsTranspileError(f"{name} takes only its {func.nin} inputs here")
+    if func.signature is not None or func.nout != 1:
+        raise DFTUtilsTranspileError(f"{name} does not give one value per row")
+    rows = len(inputs[0])
+    wide = (DType.BOOL, DType.INT64, DType.UINT64, DType.FLOAT64)
+    for a in args:
+        # Only Bools and 64-bit numbers of one type per value: pandas promotes a
+        # narrow type, a NumPy scalar, a mixed list, a null, a NaN, text or an
+        # index in other ways than NumPy.
+        if isinstance(a, Series):
+            # pandas reads a NaN that arithmetic made as null; ours keeps it.
+            plain = (
+                a.dtype in wide
+                and len(a) == rows
+                and not (
+                    a.dtype == DType.FLOAT64
+                    and bool(numpy.isnan(a.fill_null(0.0).to_numpy()).any())
+                )
+            )
+        elif isinstance(a, (list, tuple)):
+            if (
+                name not in _LIST_UFUNCS
+                or type(a).__name__ == "_Indexed"
+                or any(c.dtype == DType.UINT64 for c in inputs)
+            ):
+                raise DFTUtilsTranspileError(f"{name} of a list has no single answer")
+            plain = (
+                len(a) == rows
+                and len({type(v) for v in a}) == 1
+                and type(a[0]) in (bool, int, float)
+                and all(v == v and abs(v) < 2**63 for v in a)
+            )
+        elif isinstance(a, numpy.ndarray):
+            plain = (
+                not isinstance(a, numpy.ma.MaskedArray)
+                and a.shape == (rows,)
+                and a.dtype in (numpy.bool_, numpy.int64, numpy.uint64, numpy.float64)
+                and not (a.dtype.kind == "f" and bool(numpy.isnan(a).any()))
+            )
+        else:
+            plain = type(a) in (bool, int, float) and a == a
+        if not plain:
+            raise DFTUtilsTranspileError(f"{name} takes only Bool and 64-bit number values here")
+    kinds = {
+        ("u" if a.dtype == DType.UINT64 else "b" if a.dtype == DType.BOOL else "")
+        if isinstance(a, Series)
+        else a.dtype.kind
+        if isinstance(a, numpy.ndarray)
+        else ""
+        for a in args
+    } | {"i" for a in args if isinstance(a, Series) and a.dtype == DType.INT64}
+    kinds |= {"i" for a in args if isinstance(a, numpy.ndarray) and a.dtype.kind == "i"}
+    # NumPy turns a signed and an unsigned integer to float and a Bool and an
+    # unsigned one to unsigned; pandas gives other types.
+    if "u" in kinds and kinds & {"i", "b"}:
+        raise DFTUtilsTranspileError(
+            f"{name} of an unsigned integer and a signed or Bool value has no single answer"
+        )
+    if (
+        name in ("bitwise_and", "bitwise_or", "bitwise_xor")
+        and len({_is_bool(numpy, a) for a in args}) > 1
+    ):
+        # pandas gives a Bool for a Bool and an integer array and raises for an
+        # integer scalar; numpy gives an integer.
+        raise DFTUtilsTranspileError(f"{name} of a Bool and a number has no single answer")
+    # pandas raises for some of these forms and gives inf or 0 for others.
+    if name in ("divide", "true_divide", "floor_divide", "remainder", "power") and any(
+        a.dtype == DType.BOOL for a in inputs
+    ):
+        raise DFTUtilsTranspileError(f"{name} of a Bool column has no single answer")
+    if name not in ("floor_divide", "remainder", "fmod"):
+        return
+
+    def whole(a: object) -> bool:
+        if isinstance(a, Series):
+            return not a.dtype.is_float
+        return numpy.asarray(a).dtype.kind in "biu"
+
+    divisor = args[1]
+    if isinstance(divisor, Series):
+        divisor = divisor.fill_null(1).to_numpy()
+    # A zero in a whole number divisor column is 0 in NumPy and inf or null in
+    # pandas; a scalar zero is 0 in both, except in fmod.
+    if (
+        all(whole(a) for a in args)
+        and (numpy.ndim(divisor) or name == "fmod")
+        and bool((numpy.asarray(divisor) == 0).any())
+    ):
+        raise DFTUtilsTranspileError(f"{name} of whole numbers by zero has no single answer")
+
+
+def _known_anyway(numpy: ModuleType, func: object, args: list[object]) -> npt.NDArray[np.bool_]:
+    """The rows where pandas gives a value though an argument is null: ``x ** 0``
+    and ``1 ** x`` are 1, and on Bools ``True | NA`` is True and ``False & NA`` is
+    False (Kleene logic)."""
+    rows = len(next(a for a in args if isinstance(a, Series)))
+
+    def known(i: int, value: object) -> npt.NDArray[np.bool_]:
+        a = args[i]
+        if isinstance(a, Series):
+            return cast(
+                "npt.NDArray[np.bool_]",
+                numpy.logical_and(a.notna().to_numpy(), numpy.equal(_filled(a), value)),
+            )
+        if isinstance(a, (bool, int, float)):
+            return cast("npt.NDArray[np.bool_]", numpy.full(rows, a == value))
+        return cast("npt.NDArray[np.bool_]", numpy.equal(numpy.asarray(a), value))
+
+    out: npt.NDArray[np.bool_] = numpy.zeros(rows, dtype=bool)
+    if len(args) != 2:
+        return out
+    if func is numpy.power:
+        return known(1, 0) | known(0, 1)
+    bools = all(_is_bool(numpy, a) for a in args)
+    if bools and func in (numpy.bitwise_or, numpy.bitwise_and):
+        flag = func is numpy.bitwise_or
+        return known(0, flag) | known(1, flag)
+    return out
+
+
 def _lift_calls(
-    frame: DataFrame, line: str, variables: dict[str, Any], shown: dict[str, str]
+    frame: DataFrame,
+    line: str,
+    variables: dict[str, Any],
+    shown: dict[str, str],
+    originals: Mapping[str, object],
 ) -> tuple[str, DataFrame, dict[str, Any], dict[str, str]]:
     """``line`` with each ``@f(...)`` call of a Python function run, as pandas eval
     runs it: each argument is a constant, a variable or the Series of its eval
@@ -327,22 +500,110 @@ def _lift_calls(
     done = 0
     for call in calls:
 
-        def argument(text: str) -> object:
+        def argument(text: str, func: object = call.func) -> object:
             node = ast.parse(text.strip(), mode="eval").body
             if isinstance(node, ast.Name) and node.id in variables:
+                numpy = sys.modules.get("numpy")
+                original = originals.get(node.id)
+                # A NumPy ufunc gets a NumPy variable with its dtype, as in pandas.
+                if (
+                    numpy is not None
+                    and isinstance(func, numpy.ufunc)
+                    and node.id in originals
+                    and not isinstance(original, (bool, int, float, str, list, tuple))
+                ):
+                    return original
                 return variables[node.id]
             try:
                 return ast.literal_eval(node)
             except ValueError:
                 pass
-            inner, with_calls, names, inner_shown = _lift_calls(frame, text, variables, shown)
+            numpy = sys.modules.get("numpy")
+            if numpy is None or not isinstance(func, numpy.ufunc):
+                inner, with_calls, names, inner_shown = _lift_calls(
+                    frame, text, variables, shown, originals
+                )
+                _, column_expr, work = _lower_line(with_calls, inner, names, inner_shown)
+                return column_expr.apply(work)
+            from .errors import DFTUtilsTranspileError
+
+            try:
+                inner, with_calls, names, inner_shown = _lift_calls(
+                    frame, text, variables, shown, originals
+                )
+            except (TypeError, ValueError) as error:
+                raise DFTUtilsTranspileError(
+                    f"{func.__name__} of {text.strip()}: {error}"
+                ) from error
+            made = {
+                n.id
+                for n in ast.walk(ast.parse(inner.strip(), mode="eval"))
+                if isinstance(n, ast.Name)
+            }
+            # Only a ufunc on a column gives a nested result with pandas' nulls.
+            if any(n.startswith("__call_") and n not in shown for n in made & inner_shown.keys()):
+                raise DFTUtilsTranspileError(
+                    f"{func.__name__} of a call that is not a NumPy ufunc of a column"
+                    " has no single answer"
+                )
             _, column_expr, work = _lower_line(with_calls, inner, names, inner_shown)
             return column_expr.apply(work)
 
         args = [argument(a) for a in call.args]
         kwargs = {k: argument(v) for k, v in call.keywords.items()}
-        result = _scalar(call.func(*args, **kwargs))
-        name = f"__call_{len(shown)}"
+        numpy = sys.modules.get("numpy")
+        inputs = [a for a in [*args, *kwargs.values()] if isinstance(a, Series)]
+        missing = None
+        if numpy is not None and inputs and isinstance(call.func, numpy.ufunc):
+            _check_ufunc(numpy, call.func, args, kwargs, inputs)
+        if (
+            numpy is not None
+            and isinstance(call.func, numpy.ufunc)
+            and any(a.null_count for a in inputs)
+        ):
+            # A ufunc runs on the exact values and a row with a null argument is
+            # null, as pandas runs one on nullable dtypes.
+            missing = numpy.zeros(len(inputs[0]), dtype=bool)
+            for a in inputs:
+                missing |= a.is_null().to_numpy()
+            missing &= ~_known_anyway(numpy, call.func, args)
+            args = [_filled(a) if isinstance(a, Series) else a for a in args]
+            kwargs = {k: _filled(v) if isinstance(v, Series) else v for k, v in kwargs.items()}
+        if numpy is not None and inputs and isinstance(call.func, numpy.ufunc):
+            try:
+                if call.func.__name__ in _OPERATOR_UFUNCS:
+                    with numpy.errstate(all="ignore"):
+                        result = _scalar(call.func(*args, **kwargs))
+                else:
+                    result = _scalar(call.func(*args, **kwargs))
+            except (TypeError, ValueError, OverflowError) as error:
+                from .errors import DFTUtilsTranspileError
+
+                raise DFTUtilsTranspileError(
+                    f"{call.func.__name__} has no answer on these values: {error}"
+                ) from error
+            if isinstance(result, numpy.ndarray) and result.dtype.kind not in "biuf":
+                from .errors import DFTUtilsTranspileError
+
+                raise DFTUtilsTranspileError(f"{call.func.__name__} gave {result.dtype} values")
+        else:
+            result = _scalar(call.func(*args, **kwargs))
+        if numpy is not None and isinstance(result, numpy.ndarray) and result.ndim == 1:
+            if (
+                inputs
+                and isinstance(call.func, numpy.ufunc)
+                and call.func.__name__ not in ("negative", "positive", "absolute")
+                and result.dtype.kind == "f"
+            ):
+                # pandas reads a NaN result as null, except from its unary
+                # operators, which keep the NaN.
+                nan = numpy.isnan(result)
+                missing = nan if missing is None else missing | nan
+            result = Series.from_numpy(result)
+            if missing is not None and len(result) == len(missing) and missing.any():
+                result = result.mask(Series.from_numpy(missing))
+        lifted = numpy is not None and inputs and isinstance(call.func, numpy.ufunc)
+        name = f"__{'ufunc' if lifted else 'call'}_{len(shown)}"
         while name in variables or name in frame or name in columns:
             name += "_"
         call_text = line[call.start : call.end]
@@ -357,7 +618,13 @@ def _lift_calls(
         elif isinstance(result, (bool, int, float, str)) or result is None:
             variables[name] = result
         else:
-            raise TypeError(f"{call_text} gave a {type(result).__name__}, not a Series or a scalar")
+            module = type(result).__module__.split(".")[0]
+            kind = (
+                type(result).__name__
+                if module == "builtins"
+                else f"{module} {type(result).__name__}"
+            )
+            raise TypeError(f"{call_text} gave a {kind}, not a Series or a scalar")
         shown[name] = call_text
         # Spaces keep the name apart from a keyword next to it, such as `and`.
         pieces += [line[done : call.start], f" {name} "]
@@ -2154,8 +2421,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``and``, ``or``, ``not`` and the mask operators ``& | ~``; ``x if c else
         y``; ``in`` and ``not in`` a list of constants; ``x is None`` and ``x is
         not None``; ``abs``, ``min``, ``max``, ``int``, ``float``, ``round``
-        (whole numbers) and ``len``; ``math.sqrt``, ``log``, ``exp``, ``floor``,
-        ``ceil``; and the string methods ``lower``, ``upper``, ``strip``,
+        (whole numbers) and ``len``; the one-argument ``math`` functions
+        (``sqrt``, ``log1p``, ``sin``, ...); and the string methods ``lower``, ``upper``, ``strip``,
         ``lstrip``, ``rstrip``, ``startswith``, ``endswith`` and ``replace``
         with literal arguments; and the pandas methods ``fillna`` (a number, a
         column, or ``True`` or ``False`` on a Bool column), ``isna``,
@@ -2164,16 +2431,38 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         (with or without ``other``) and ``str.contains`` (``regex``, ``case``),
         with the keyword spellings pandas takes; any other keyword raises,
         naming it; ``isin`` with a list; ``str.split`` (a separator of one
-        character or with no regex character) and ``str.rsplit`` (a separator
-        that cannot overlap itself), and ``.str[i]`` for one part, null past the
-        end; ``True`` and ``False`` in a comparison (a Bool column, or 1 and 0
+        character or with no regex character) and ``str.rsplit``, each with
+        ``n``, and ``.str[i]`` for one part, null past the end; ``True`` and ``False`` in a comparison (a Bool column, or 1 and 0
         against a number); and ``@name`` for a Python variable, a number, a
         string, a bool or a list (a NumPy array or a Series too), read from
         ``local_dict``, then ``global_dict``; each one not given is the caller's
         locals or globals, as pandas. An unknown ``@name`` raises ``NameError``.
         ``@f(...)`` calls a Python function, as pandas does: each argument is a
         constant, a variable or the Series of its text, and the result is a
-        Series of the frame's length or a scalar. ``+`` joins two text values.
+        Series or a 1-D NumPy array of the frame's length, or a scalar.
+        ``@mod.f(...)`` calls a function of a module, such as ``@np.sqrt(x)``.
+        A bare ``f(...)`` or ``mod.f(...)`` of a function or a module in
+        ``local_dict`` is the same call, except that
+        ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and
+        ``math`` keep their engine forms. A NumPy ufunc such as ``np.equal``
+        runs on the exact values and gives null where an argument is null, as
+        pandas (``x ** 0`` is 1 and ``True | NA`` is True there too, and a
+        NaN result is null except from ``negative``, ``positive`` and
+        ``absolute``). On a column, a ufunc takes only Bool, Int64, UInt64
+        and Float64 columns and arrays with no NaN, Python Bools and real
+        numbers, lists or tuples of one Python type with values below 2**63 in
+        size in the arithmetic and compare ufuncs and nested NumPy ufuncs of a column, and raises where
+        pandas and NumPy give different answers, such as ``bitwise_or`` of a Bool and a number,
+        ``divide`` of a Bool column, ``floor_divide`` of whole numbers by a
+        divisor column with a zero, a keyword argument, ``matmul`` or
+        ``divmod``, or a list or array of another length than the frame.
+        Another function gets the Series, where NumPy reads a null as NaN. ``1 in [1, 2]`` with a number on the left is a Bool constant
+        inside a larger expression; a string constant ``in`` a constant raises,
+        as pandas gives an answer that depends on the container. A compare of
+        two number, Bool or string constants is a Bool constant inside a larger
+        expression, but ``==``
+        and ``!=`` of two string constants raise. ``+`` joins
+        two text values.
         Every answer is the answer of pandas ``eval`` on the nullable dtypes
         ``Int64``, ``Float64``, ``boolean`` and ``string`` with python storage:
         a null propagates, except that a null text cell is unequal under ``==``
@@ -2203,14 +2492,22 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         dict not given is the locals or globals of their caller, read only when
         the text has an ``@``. With ``predicate`` the text must be one expression
         with a Bool result."""
-        from ._transpile import eval_statements, has_at, resolve_at
+        from ._transpile import bare_calls, eval_statements, has_at, resolve_at
         from .errors import DFTUtilsTranspileError
 
+        # Only local_dict: a name from global_dict could lose to a caller local.
+        expr = bare_calls(expr, local_dict or {}, self._names())
         if (local_dict is None or global_dict is None) and has_at(expr):
             caller = sys._getframe(2)
             local_dict = caller.f_locals if local_dict is None else local_dict
             global_dict = caller.f_globals if global_dict is None else global_dict
         text, variables, shown = resolve_at(expr, local_dict or {}, global_dict or {})
+        originals = {
+            name: (local_dict or {})[spelled[1:]]
+            if spelled[1:] in (local_dict or {})
+            else (global_dict or {})[spelled[1:]]
+            for name, spelled in shown.items()
+        }
         statements = eval_statements(text)
         if not statements:
             raise DFTUtilsTranspileError(f"{'query' if predicate else 'eval'} needs an expression")
@@ -2220,7 +2517,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         for i, line in enumerate(statements):
             if predicate and isinstance(ast.parse(line.strip()).body[0], ast.Assign):
                 raise TypeError("query takes an expression, not an assignment")
-            lifted, with_calls, names, lifted_shown = _lift_calls(frame, line, variables, shown)
+            lifted, with_calls, names, lifted_shown = _lift_calls(
+                frame, line, variables, shown, originals
+            )
             target, column_expr, work = _lower_line(with_calls, lifted, names, lifted_shown)
             if target is None:
                 if i != len(statements) - 1:

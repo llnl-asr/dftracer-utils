@@ -1016,9 +1016,12 @@ class GroupBy(GroupTransforms[DataFrame]):
         group-by over the keys plus the column, then a count per key."""
         frame = self._frame()
         out: DataFrame | None = None
+        # Every column's counts hold every group, a null key too; keys with
+        # no null keep the join's direct lookup.
+        null_key = any(self._col(frame, k).null_count > 0 for k in self._keys)
         for c in [n for n in frame._names() if n not in self._keys]:
             counts = self._nunique_column(frame, c)
-            out = counts if out is None else out.join(counts, on=self._keys)
+            out = counts if out is None else out.join(counts, on=self._keys, nulls_equal=null_key)
         if out is None:
             raise ValueError("nunique: no columns besides the keys")
         return self._sorted(out)
@@ -1029,6 +1032,10 @@ class GroupBy(GroupTransforms[DataFrame]):
         per key."""
         if not self._keys:
             return DataFrame.from_dict({c: [int(self._col(frame, c).nunique())]})
+        got = _ext._group_distinct([self._col(frame, k) for k in self._keys], self._col(frame, c))
+        if got is not None:
+            keys, count = got
+            return DataFrame(_ext._dataframe_from_columns([*self._keys, c], [*keys, count]))
         present = frame.filter(self._col(frame, c).is_not_null())
         pairs = GroupBy(present, self._keys + [c])._size_frame()
         counts = GroupBy(pairs, self._keys).agg(Agg("count", None, c))

@@ -7,6 +7,7 @@
 #include <dataframe/selection_over.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -283,5 +284,30 @@ TEST_SUITE("distinct on ids") {
         CHECK(d[2] == 1.0);
         CHECK(d[3] == 7.0);
         CHECK(std::isnan(d[4]));
+    }
+}
+
+TEST_CASE("group distinct counts keep a narrow key's type") {
+    // The other group folds give an Int32 or Uint32 key back as it came, so
+    // a join of their results with these counts needs the same type.
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v(static_cast<std::size_t>(N));
+    for (std::int64_t i = 0; i < N; ++i) {
+        k[static_cast<std::size_t>(i)] = i % 5;
+        v[static_cast<std::size_t>(i)] = i % 7;
+    }
+    const Series value = Series::flat_i64(v.data(), N);
+    for (const TypeId t : {TypeId::Int32, TypeId::Uint32, TypeId::Int64}) {
+        CAPTURE(static_cast<int>(t));
+        const Series key = Series::flat_i64(k.data(), N).cast(t);
+        REQUIRE(key.type() == t);
+        dstd::Vector<Series> keys;
+        keys.push_back(key.share());
+        const auto got = group_distinct_counts(keys, value);
+        REQUIRE(got.has_value());
+        REQUIRE(got->keys.size() == 1);
+        CHECK(got->keys[0].type() == t);
+        CHECK(got->keys[0].length() == 5);
+        CHECK(got->count.length() == 5);
     }
 }

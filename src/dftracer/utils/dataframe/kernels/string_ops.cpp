@@ -2149,11 +2149,12 @@ class Wrapper {
    private:
     void munge(dftracer::utils::dstd::Span<const std::uint32_t> src) {
         t_.clear();
+        t_.reserve(src.size());
         std::uint32_t col = 0;
         for (const std::uint32_t c : src) {
             if (c == '\t' && expand_tabs_) {
                 const std::uint32_t k = 8 - col % 8;
-                t_.insert(t_.end(), k, std::uint32_t{' '});
+                t_.resize(t_.size() + k, std::uint32_t{' '});
                 col += k;
                 continue;
             }
@@ -2304,9 +2305,23 @@ class Wrapper {
             if (line_.empty()) continue;
             if (any_line) out.push_back('\n');
             any_line = true;
-            for (const WrapChunk& c : line_)
-                for (std::uint32_t k = c.s; k < c.e; ++k)
-                    encode_utf8(t_[k], out);
+            for (const WrapChunk& c : line_) put(c, out);
+        }
+    }
+
+    // Appends the text of `c`, a run of ASCII at a time.
+    void put(const WrapChunk& c, dftracer::utils::dstd::String& out) const {
+        std::uint32_t k = c.s;
+        while (k < c.e) {
+            std::uint32_t e = k;
+            while (e < c.e && t_[e] < 0x80) ++e;
+            if (e > k) {
+                const std::size_t at = out.size();
+                out.resize(at + (e - k));
+                char* dst = out.data() + at;
+                for (; k < e; ++k) *dst++ = static_cast<char>(t_[k]);
+            }
+            if (k < c.e) encode_utf8(t_[k++], out);
         }
     }
 

@@ -186,6 +186,7 @@ class Series {
         for (const auto& v : values) total += v.size();
         check_string_bytes(total);
         dstd::String data;
+        data.reserve(total);
         for (std::size_t i = 0; i < values.size(); ++i) {
             data += values[i];
             offsets[i + 1] = static_cast<std::int32_t>(data.size());

@@ -4544,6 +4544,7 @@ PlanParts run_plan_rule(detail::PlanRule rule,
 // Absorption is last, so the source names stay valid for every rule.
 PlanParts optimize_parts(dstd::SharedPtr<const Source> source,
                          dstd::Vector<dstd::SharedPtr<const LazyOp>> ops) {
+    if (ops.empty()) return PlanParts{std::move(source), std::move(ops)};
     const dstd::Vector<dstd::String> names = source->names();
     PlanParts plan{std::move(source), std::move(ops)};
     for (detail::PlanRule rule : detail::PLAN_PIPELINE)
@@ -7446,6 +7447,7 @@ LazyFrame rebuild(const LazyFrame& lf, PlanParts plan) {
 }  // namespace
 
 LazyFrame apply_plan_rule(const LazyFrame& lf, PlanRule rule) {
+    if (PlanAccess::ops(lf).empty()) return lf;
     return rebuild(
         lf, run_plan_rule(rule, PlanAccess::source(lf).names(),
                           {PlanAccess::source_ptr(lf), PlanAccess::ops(lf)}));

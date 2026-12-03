@@ -1300,6 +1300,9 @@ dstd::Optional<dataframe::DataFrame> try_serve_rollup(const ViewPlan& plan) {
     if (rdir.empty() ||
         !dftracer::utils::trace::index::cache::CacheStore::exists(rdir))
         return dstd::nullopt;
+    // The rollup signature hashes the record schema. A plan with no ops never
+    // had it resolved by planning.
+    if (!resolve_record_schema(plan)) return dstd::nullopt;
     // A materialize() query opens ReadWrite so a miss reuses the handle to
     // persist below (avoids a RO-then-RW conflict).
     const auto mode =

@@ -227,8 +227,11 @@ DataType agg_output_type(AggOp op, const DataType& value, double param) {
         case AggOp::First:
         case AggOp::Last:
             if (temporal) return value;
-            return value_type == TypeId::String ? scalar(TypeId::String)
-                                                : widened();
+            // Text keeps its own type: String, Binary or their Large forms.
+            return narrow_varwidth_type(value_type) == TypeId::String ||
+                           narrow_varwidth_type(value_type) == TypeId::Binary
+                       ? scalar(value_type)
+                       : widened();
         case AggOp::Mean:
             if (value_type == TypeId::Float32) return scalar(TypeId::Float32);
             return value_type == TypeId::Timestamp ||

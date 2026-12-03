@@ -66,6 +66,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/allocator.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 
 #include <algorithm>
@@ -4502,6 +4504,32 @@ PlanParts optimize_parts(dstd::SharedPtr<const Source> source,
     return plan;
 }
 
+namespace {
+// The mask of `pred` over `df`, admitted first at a byte a row at most.
+dstd::Result<Series> admitted_mask(const DataFrame& df, const Expr& pred) {
+    const auto rows = static_cast<std::size_t>(df.num_rows());
+    memory::Reservation room = memory::detail::current_pool().try_reserve(rows);
+    if (!room)
+        return dstd::Unexpected(
+            dstd::Error::from_format<"filter: no memory for {} bytes of mask">(
+                dstd::Condition::OutOfMemory, rows));
+    return eval(pred, column_ptrs(df.columns));
+}
+
+// The rows of `df` that `mask` keeps, the copy admitted first, so a frame
+// too large for the memory left says so and does not end the process.
+dstd::Result<DataFrame> admitted_filter(const DataFrame& df,
+                                        const Series& mask) {
+    const std::size_t need = dataframe::filter_bytes(df, mask, 1);
+    memory::Reservation room = memory::detail::current_pool().try_reserve(need);
+    if (!room)
+        return dstd::Unexpected(dstd::Error::from_format<
+                                "filter: no memory for {} bytes of kept rows">(
+            dstd::Condition::OutOfMemory, need));
+    return dataframe::filter(df, mask, 1);
+}
+}  // namespace
+
 // Fuse [filter]* [with_column]* [select] into one pass: one AND-ed mask, gather
 // only the columns the outputs read, one CSE-fused eval_many - no intermediate
 // frame. nullopt for any other shape, or a with_column that replaces a column
@@ -4582,6 +4610,16 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
                                                                         rhs);
             return eval(p, column_ptrs(src.columns));
         };
+        // The masks and the one they combine into, a byte a row each.
+        const std::size_t mask_bytes =
+            static_cast<std::size_t>(src.num_rows()) *
+            (filters.size() > 1 ? 3 : 1);
+        memory::Reservation masks_room =
+            memory::detail::current_pool().try_reserve(mask_bytes);
+        if (!masks_room)
+            return dstd::Unexpected(dstd::Error::from_format<
+                                    "filter: no memory for {} bytes of mask">(
+                dstd::Condition::OutOfMemory, mask_bytes));
         auto first = mask_of(filters[0]->pred);
         if (!first) return first.error();
         Series mask = std::move(*first);
@@ -4590,7 +4628,9 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
             if (!more) return more.error();
             mask = mask & *more;
         }
-        sub = dataframe::filter(sub, mask, 1);
+        auto kept = admitted_filter(sub, mask);
+        if (!kept) return kept.error();
+        sub = std::move(*kept);
     }
 
     // Bare columns pass through zero-copy, `col <op> col` over two numeric
@@ -4619,6 +4659,43 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
         BinaryOp op;
         if (expr_col_index(e) < 0 && !direct(e, op, a, b))
             computed.push_back(expr_remap_cols(e, old_to_new));
+    }
+    // Each new column: its width and a bit a row, or for text the text of
+    // the columns it reads and a few words a row, so a cast of a number to
+    // text fits too. The compiler's other temporaries are windows of a few
+    // rows.
+    dstd::Vector<DataType> types;
+    types.reserve(sub.columns.size());
+    for (const Series& c : sub.columns) types.push_back(c.data_type());
+    const auto rows = static_cast<std::size_t>(sub.num_rows());
+    constexpr std::size_t TEXT_ROW_BYTES = 32;
+    std::size_t out_bytes = 0;
+    for (const Expr& e : outs) {
+        if (expr_col_index(e) >= 0) continue;
+        const Expr local = expr_remap_cols(e, old_to_new);
+        const dstd::Result<DataType> t = infer_type(local, types);
+        const dstd::Optional<std::size_t> w =
+            t ? byte_width(t->id) : dstd::nullopt;
+        if (w) {
+            out_bytes += rows * *w + rows / 8 + 64;
+            continue;
+        }
+        std::size_t text = rows * TEXT_ROW_BYTES;
+        for (std::size_t c = 0; c < sub.columns.size(); ++c)
+            if (!byte_width(sub.columns[c].type()) &&
+                expr_references(local, static_cast<std::int32_t>(c)))
+                text += dataframe::held_bytes(sub.columns[c]);
+        // The windows' parts and the column they join into.
+        out_bytes += 2 * text;
+    }
+    memory::Reservation out_room;
+    if (out_bytes != 0) {
+        out_room = memory::detail::current_pool().try_reserve(out_bytes);
+        if (!out_room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<
+                    "lazy: no memory for {} bytes of new columns">(
+                    dstd::Condition::OutOfMemory, out_bytes));
     }
     dstd::Vector<Series> comp;
     if (!computed.empty()) {
@@ -4982,6 +5059,19 @@ namespace {
 dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
 }  // namespace
 
+namespace {
+// A lazy float sum adds in fixed chunks, which reads the rows on every thread
+// at once.
+dstd::Vector<GroupAgg> lazy_group_aggs(const GroupByOp& o) {
+    dstd::Vector<GroupAgg> aggs = o.aggs;
+    for (GroupAgg& a : aggs)
+        if (a.op == Agg::Sum || a.op == Agg::Mean)
+            a.sum_order = SumOrder::Chunked;
+    return aggs;
+}
+
+}  // namespace
+
 // Whole-column execution over a resident frame (map plans fuse via
 // try_fuse_map): an op with an eager form runs it; any other runs its own
 // cursor over the frame as one morsel, never spilling.
@@ -5008,9 +5098,46 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                                ops.data() + 1, ops.size() - 1));
     if (!fused) co_return fused.error();
     if (*fused) co_return std::move(**fused);
-    for (const auto& op : ops) {
+    for (std::size_t at = 0; at < ops.size(); ++at) {
+        const auto& op = ops[at];
         const bool stopping = co_await coro::this_coro::stop_requested;
         if (stopping) co_await coro::stop_here();
+        // A filter that a group-by reads next: the fold skips the dropped
+        // rows by the mask's bits, so the kept rows are never copied.
+        if (const auto* f = std::get_if<FilterOp>(&op->node);
+            f && at + 1 < ops.size() && !df.row_index && !has_rest(df.names)) {
+            if (const auto* g = std::get_if<GroupByOp>(&ops[at + 1]->node);
+                g && g->dyn.empty()) {
+                const dstd::Vector<GroupAgg> aggs = lazy_group_aggs(*g);
+                // A column compare runs inside the fold, with no mask.
+                std::int32_t x = -1;
+                CmpOp cmp{};
+                Scalar rhs{};
+                if (expr_as_col_cmp_any(f->pred, &x, &cmp, &rhs)) {
+                    auto one = dataframe::group_by_where(df, g->keys, aggs, x,
+                                                         cmp, rhs);
+                    if (!one) co_return one.error();
+                    if (*one) {
+                        df = std::move(**one);
+                        ++at;
+                        continue;
+                    }
+                }
+                auto mask = admitted_mask(df, f->pred);
+                if (!mask) co_return mask.error();
+                auto kept = dataframe::group_by_kept(df, g->keys, aggs, *mask);
+                if (!kept) co_return kept.error();
+                if (*kept) {
+                    df = std::move(**kept);
+                    ++at;
+                    continue;
+                }
+                auto filtered = admitted_filter(df, *mask);
+                if (!filtered) co_return filtered.error();
+                df = std::move(*filtered);
+                continue;
+            }
+        }
         // A registry frame op takes the frame as it is: a morsel would first
         // flatten every column, also the ones the op does not read.
         if (const auto* f = std::get_if<FrameOp>(&op->node);
@@ -5043,9 +5170,9 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
         dstd::Result<DataFrame> next = std::visit(
             Overloaded{
                 [&](const FilterOp& o) -> dstd::Result<DataFrame> {
-                    auto mask = eval(o.pred, column_ptrs(df.columns));
+                    auto mask = admitted_mask(df, o.pred);
                     if (!mask) return mask.error();
-                    return dataframe::filter(df, *mask, 1);
+                    return admitted_filter(df, *mask);
                 },
                 [&](const WithColumnOp& o) -> dstd::Result<DataFrame> {
                     auto column = eval(o.expr, column_ptrs(df.columns));
@@ -5120,15 +5247,8 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                                                o.aggs, o.origin, o.origin_min);
                 },
                 [&](const GroupByOp& o) -> dstd::Result<DataFrame> {
-                    if (o.dyn.empty()) {
-                        // A lazy float sum adds in fixed chunks, which reads
-                        // the rows on every thread at once.
-                        dstd::Vector<GroupAgg> aggs = o.aggs;
-                        for (GroupAgg& a : aggs)
-                            if (a.op == Agg::Sum || a.op == Agg::Mean)
-                                a.sum_order = SumOrder::Chunked;
-                        return df.group_by(o.keys, aggs);
-                    }
+                    if (o.dyn.empty())
+                        return df.group_by(o.keys, lazy_group_aggs(o));
                     // DataFrame::group_by drops the dyn side-channel; run the
                     // same AggState path the streaming cursor uses.
                     LoweredGroupAggs lowered = lower_group_aggs(o.aggs);
@@ -6724,9 +6844,14 @@ std::uint64_t read_bytes(const DataFrame& f,
     return bytes;
 }
 
+std::atomic<std::uint64_t> group_by_streams_{0};
+
 coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     PlanParts plan, std::uint64_t memory_budget, std::int64_t batch_size,
     dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty) {
+    const bool ends_in_group =
+        !plan.ops.empty() &&
+        std::holds_alternative<GroupByOp>(plan.ops.back()->node);
     // A resident source runs whole-column, matching eager, unless an op can
     // make more than it reads or the frame is past half the automatic budget
     // (a sort or a group-by holds about its input again). An explicit
@@ -6737,11 +6862,29 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
         if (const DataFrame* f = plan.source->as_frame();
             f && read_bytes(*f, plan.ops) <=
                      memory::resolve_spill_budget(0) / share::SPILL_STATE) {
+            // A plan that ends in a group by and is out of memory as one
+            // whole frame streams instead. Any other plan's result is as large
+            // as what it streams, so it keeps the error. The stream's budget is
+            // a share of the room left under the hard cap, which the automatic
+            // one ignores.
+            const bool spills = ends_in_group;
             auto running = detail::PlanAccess::run_in_memory(
-                share_frame(*f), std::move(plan.ops));
-            co_return co_await std::move(running);
+                share_frame(*f), spills ? plan.ops : std::move(plan.ops));
+            auto out = co_await std::move(running);
+            if (out || !spills ||
+                out.error().condition() != dstd::Condition::OutOfMemory)
+                co_return out;
+            if (const std::size_t cap = memory::config().hard_cap; cap != 0) {
+                // Live bytes, not the pages the failed run left cached.
+                const std::size_t used =
+                    memory::detail::Manager::get().stats().live;
+                memory_budget = std::max<std::uint64_t>(
+                    1, used < cap ? (cap - used) / 4 : 0);
+            }
         }
     }
+    if (ends_in_group)
+        group_by_streams_.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t budget = memory::resolve_spill_budget(memory_budget);
     const memory::JobBudgetScope idle_budget(budget);
     const bool whole = batch_size <= 0;
@@ -7500,5 +7643,13 @@ dstd::Optional<dstd::Pair<std::int64_t, std::int64_t>> sole_slice(
 }
 
 }  // namespace detail
+
+namespace lazy_internal {
+
+std::uint64_t group_by_streams() {
+    return group_by_streams_.load(std::memory_order_relaxed);
+}
+
+}  // namespace lazy_internal
 
 }  // namespace dftracer::utils::dataframe

@@ -16,10 +16,20 @@ Its pandas column and ours are the same code (``df[df["v"] > 0.5]``, ``groupby("
 They are checked for the same result and timed side by side, see :doc:`../runtime/performance`.
 
 An eager float group ``sum`` or ``mean`` has the bits pandas gives.
-A lazy plan over a frame in memory adds a Float64 group sum or mean in fixed chunks of rows, so all threads read the rows at once.
+A lazy plan over a frame in memory of 262,144 rows or more adds a Float64 group sum or mean in fixed chunks of rows, so all threads read the rows at once.
+A shorter frame adds in row order with the bits pandas gives, as does a frame whose key range needs two group tables past the memory bound.
 Its bits are the same for any thread count, but can differ from pandas' bits.
 Most often only the last place differs.
 When large values cancel, more digits can differ, and a sum can overflow to infinity where the row order does not.
+A lazy compare filter such as ``col("v") > 0.5`` that such a sum reads next is tested in the same fold, so its chunks hold the rows before the filter.
+Its bits can then differ in the last place from a plan that collects the filter first.
+A plan the fused fold does not take, such as keys spread too wide, collects the filter first and has those bits instead.
+Under a tight memory budget the fold takes fewer chunks at once, so it runs slower but gives the same bits.
+A plan the fold does not take admits its mask, its kept rows and the group-by's ids and tables first.
+When not even one chunk's table fits the budget, the group-by streams instead, which can spill groups to disk.
+When the memory left under the hard limit does not hold what the plan admits, the group-by streams instead.
+Its sums then add in another order, so their last bits can differ.
+It fails with an out-of-memory error when the streamed group-by has no room either.
 
 ``dftracer.utils.pandas`` and ``dftracer.utils.polars`` are compatibility namespaces.
 They re-export the same engine classes that ``dftracer.utils`` exports, with the pandas or polars module-level functions beside them.

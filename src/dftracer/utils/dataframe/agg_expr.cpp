@@ -2,14 +2,18 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
+#include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -25,6 +29,37 @@ using namespace dftracer::utils;
 #undef DFTU_AGG_OP
 
 namespace dftracer::utils::dataframe {
+
+namespace {
+
+// A computed key. Under a hard cap it is made a row window at a time into a
+// chunked column, each window admitted first, so no whole-length temporary
+// is made.
+dstd::Result<Series> computed_key(const Expr& key,
+                                  dstd::Span<const Series* const> inputs) {
+    constexpr std::int64_t WINDOW = std::int64_t{1} << 16;
+    const std::int64_t n = inputs.empty() ? 0 : inputs[0]->length();
+    if (memory::config().hard_cap == 0) return eval(key, inputs);
+    dstd::Result<ExprWindows> windows =
+        ExprWindows::compile(dstd::Span<const Expr>(&key, 1), inputs);
+    if (!windows) return windows.error();
+    if (n == 0) {
+        dstd::Result<dstd::Vector<Series>> none = windows->eval(0, 0);
+        if (!none) return none.error();
+        return std::move(none->front());
+    }
+    dstd::Vector<Series> parts;
+    for (std::int64_t b = 0; b < n; b += WINDOW) {
+        dstd::Result<dstd::Vector<Series>> made =
+            windows->eval_admitted(b, std::min(WINDOW, n - b));
+        if (!made) return made.error();
+        parts.push_back(std::move(made->front()));
+    }
+    if (parts.size() == 1) return std::move(parts.front());
+    return chunked_column(std::move(parts));
+}
+
+}  // namespace
 
 AggExprSpec agg_count(dstd::String out) {
     return {AggOp::Count, Expr{}, std::move(out)};
@@ -209,7 +244,7 @@ dstd::Result<DataFrame> group_agg_expr(
             key_cols.push_back(inputs[static_cast<std::size_t>(ki)]->share());
             continue;
         }
-        dstd::Result<Series> k = eval(key, inputs);
+        dstd::Result<Series> k = computed_key(key, inputs);
         if (!k) return k.error();
         key_cols.push_back(std::move(*k));
     }

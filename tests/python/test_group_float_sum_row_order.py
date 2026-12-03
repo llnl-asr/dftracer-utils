@@ -59,30 +59,49 @@ def test_nulls_count_out_of_the_mean_and_an_empty_group_sums_to_zero() -> None:
 _LAZY_SUMS = """
 import json
 import numpy as np, pyarrow as pa
-from dftracer.utils import DataFrame
+from dftracer.utils import DataFrame, col
 rng = np.random.default_rng(5)
 rows = 1_200_000
 k = rng.integers(0, 3000, rows)
 v = rng.standard_normal(rows) * 10.0 ** rng.integers(-8, 9, rows)
-out = DataFrame.from_arrow(pa.table({"k": k, "v": v})).lazy()
+w = rng.random(rows)
+if TEXT_KEY:
+    k = np.char.add("p", k.astype(str))
+frame = DataFrame.from_arrow(pa.table({"k": k, "v": v, "w": w}))
+out = frame.lazy()
+split = None
+if FILTERED:
+    out = out.filter(col("w") < 0.5)
+    first = frame.lazy().filter(col("w") < 0.5).collect().lazy()
+    split = first.group_by(["k"], "sum:v").collect().to_arrow().to_pydict()
+    split = [x.hex() for x in split["sum_v"]]
 out = out.group_by(["k"], "sum:v", "mean:v").collect().to_arrow().to_pydict()
-print(json.dumps([out["k"], [x.hex() for x in out["sum_v"]], [x.hex() for x in out["mean_v"]]]))
+print(json.dumps([out["k"], [x.hex() for x in out["sum_v"]], [x.hex() for x in out["mean_v"]], split]))
 """
 
 
-def test_lazy_float_sums_have_the_same_bits_for_any_thread_count() -> None:
+@pytest.mark.parametrize("text_key", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_lazy_float_sums_have_the_same_bits_for_any_thread_count(
+    filtered: bool, text_key: bool
+) -> None:
+    # A filter into the sum folds the kept rows where they lie.
     runs = []
     for threads in ("1", "4"):
         env = dict(os.environ, DFTRACER_UTILS_THREADS=threads)
         done = subprocess.run(
-            [sys.executable, "-c", _LAZY_SUMS],
+            [sys.executable, "-c", f"FILTERED = {filtered}\nTEXT_KEY = {text_key}\n" + _LAZY_SUMS],
             env=env,
             capture_output=True,
             text=True,
             check=True,
         )
         runs.append(json.loads(done.stdout.strip().splitlines()[-1]))
-    assert runs[0] == runs[1]
+    assert runs[0][:3] == runs[1][:3]
+    if filtered and not text_key:
+        # The filter ran inside the fold: its chunks split all rows, so some
+        # sum differs from the filter first in the last place.
+        assert runs[0][1] != runs[0][3]
 
 
 @pytest.mark.parametrize("scale", [5, 1 << 50])
@@ -250,3 +269,25 @@ def test_a_lazy_filter_into_a_chunked_sum_reads_the_kept_rows() -> None:
     np.testing.assert_allclose(
         out["mean_v"].to_numpy(), want["mean"].to_numpy(), rtol=1e-12, atol=1e-12
     )
+
+
+def test_a_lazy_filter_into_a_sum_matches_the_filter_first() -> None:
+    # The filter runs inside the fold, whose chunks split all rows, so the
+    # sums match a filter first to rounding, not to the bit.
+    from dftracer.utils import col
+
+    rng = np.random.default_rng(3)
+    rows = 1 << 21
+    k = rng.integers(0, 40, rows)
+    v = rng.standard_normal(rows)
+    w = rng.random(rows)
+    nulls = rng.random(rows) < 0.05
+    frame = DataFrame.from_arrow(pa.table({"k": k, "v": pa.array(v, mask=nulls), "w": w}))
+    fused = frame.lazy().filter(col("w") < 0.6).group_by(["k"], "sum:v", "mean:v").collect()
+    first = frame.lazy().filter(col("w") < 0.6).collect()
+    split = first.lazy().group_by(["k"], "sum:v", "mean:v").collect()
+    a = fused.to_arrow().to_pydict()
+    b = split.to_arrow().to_pydict()
+    assert a["k"] == b["k"]
+    for name in ("sum_v", "mean_v"):
+        np.testing.assert_allclose(a[name], b[name], rtol=1e-12, atol=1e-12)

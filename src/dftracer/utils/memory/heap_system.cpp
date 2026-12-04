@@ -123,7 +123,7 @@ void* system_allocate_in(std::size_t size, std::size_t align) {
         return nullptr;
     }
     if (size > static_cast<std::size_t>(ATTRIB_FLUSH_BYTES)) {
-        std::size_t cap = hard_cap();
+        std::size_t cap = Fatal ? hard_cap() : fallible_cap();
         if (cap != 0 && static_cast<std::size_t>(
                             std::max<std::ptrdiff_t>(attrib_live_total(), 0)) +
                                 size >

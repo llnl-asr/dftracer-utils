@@ -9,6 +9,7 @@
 #include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/memory/settings.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -217,6 +218,14 @@ std::size_t hard_cap() noexcept {
 
 void set_hard_cap(std::size_t bytes) noexcept {
     g_hard_cap.store(bytes, std::memory_order_relaxed);
+}
+
+std::size_t fallible_cap() noexcept {
+    // An eighth of the cap, at most 64 MiB, stays for the fatal allocations
+    // no reservation admits: the small blocks and the threads' spans.
+    constexpr std::size_t RESERVE_MAX = std::size_t{64} << 20;
+    const std::size_t cap = hard_cap();
+    return cap - std::min(cap / 8, RESERVE_MAX);
 }
 
 std::size_t map_budget() noexcept {

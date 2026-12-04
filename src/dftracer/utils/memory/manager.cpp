@@ -1761,15 +1761,49 @@ Reservation Pool::reserve(std::size_t bytes) noexcept {
     return Reservation{this, bytes, Status::Ok};
 }
 
+namespace {
+
+// Under a hard cap, a reservation is refused when the heap's backed bytes
+// and every open reservation would pass the fallible cap with it, so the work
+// it admits never ends the process. A reservation whose bytes are already
+// taken counts twice, which only refuses early.
+bool past_cap_now(Manager& m, std::size_t cap, std::size_t bytes) noexcept {
+    const std::size_t heap =
+        active_backend() == Backend::PageHeap
+            ? page_reserved()
+            : static_cast<std::size_t>(
+                  std::max<std::ptrdiff_t>(attrib_live_total(), 0));
+    const std::size_t open = ManagerAccess::slot(m, ROOT_POOL_ID).reserved();
+    return heap > cap || open > cap - heap || bytes > cap - heap - open;
+}
+
+// As past_cap_now, after the heap gives back the freed pages it still backs.
+bool past_cap(Manager& m, std::size_t bytes) noexcept {
+    const std::size_t cap = fallible_cap();
+    if (cap == 0 || !past_cap_now(m, cap, bytes)) return false;
+    if (active_backend() == Backend::PageHeap) page_trim(Mode::All);
+    return past_cap_now(m, cap, bytes);
+}
+
+}  // namespace
+
 Reservation Pool::try_reserve(std::size_t bytes) noexcept {
     if (bytes == 0) return Reservation{this, 0, Status::Ok};
     Manager& m = Manager::get();
+    if (past_cap(m, bytes)) return Reservation{nullptr, 0, Status::OverCap};
     const bool reclaiming = reclaiming_.load(std::memory_order_relaxed) != 0;
     const Admit admit = PoolInternals::add_reserved(
         m, *this, bytes, reclaiming ? m.spill_headroom() : 0);
     if (admit.status != Status::Ok) {
         ManagerAccess::wake(m);
         return Reservation{nullptr, 0, admit.status};
+    }
+    // Checked again with the bytes counted: of two reservations that passed
+    // the first check at once, the later sees both and gives way.
+    if (past_cap(m, 0)) {
+        PoolInternals::uncharge(m, *this, bytes);
+        ManagerAccess::wake(m);
+        return Reservation{nullptr, 0, Status::OverCap};
     }
     ManagerAccess::mark_dirty(m);
     return Reservation{this, bytes, Status::Ok};

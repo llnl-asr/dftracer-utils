@@ -91,10 +91,9 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
     // window but extend into it are included, without scanning to time 0.
     // lookback is in us; convert to native so scan_begin (native) is right.
     double lookback = params.get_double("lookback", 0);
-    if (lookback < 0) lookback = 0;
+    if (!(lookback > 0)) lookback = 0;
     if (lookback > 0 && index.time_metric() != TraceIndex::TimeMetric::Us)
-        lookback = static_cast<double>(
-            index.us_to_native(static_cast<std::uint64_t>(lookback)));
+        lookback = us_to_native_value(index, lookback);
     double scan_begin = begin - lookback;
     if (scan_begin < 0) scan_begin = 0;
 

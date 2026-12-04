@@ -212,8 +212,6 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // enclosers, whose ts precedes `begin`.
     const TraceFields fields(index.record_schema());
     ViewDefinition view = build_viz_view(params, 0.0, 4e18, 0, fields);
-    dstd::Vector<const TraceIndex::FileInfo*> target_files =
-        select_viz_target_files(index, params, begin, end);
 
     // Whole-run enclosers (started long before the window) are taken from the
     // summary long-event list; shorter ones from a scan back bounded by the
@@ -225,15 +223,25 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     auto to_native = [&](double us) {
         return index.time_metric() == TraceIndex::TimeMetric::Us
                    ? us
-                   : static_cast<double>(
-                         index.us_to_native(static_cast<std::uint64_t>(us)));
+                   : us_to_native_value(index, us);
     };
     double enc_threshold_native =
-        s && s->long_threshold_us > 0 ? to_native(s->long_threshold_us) : 0;
-    double interval_native =
-        s && s->agg_interval_us > 0 ? to_native(s->agg_interval_us) : 0;
-    double scan_begin = begin - enc_threshold_native;
-    if (scan_begin < 0) scan_begin = 0;
+        s && s->long_threshold_us > 0 ? s->long_threshold_us : 0;
+    AggWindows windows = agg_windows_of(
+        index, s,
+        s && s->agg_interval_us > 0 ? to_native(s->agg_interval_us) : 0);
+    const auto laid =
+        co_await apply_file_agg_windows(req, params, index, windows);
+    if (!laid) co_return HttpResponse::from_error(laid.error());
+    // Events open before `event_begin` are served from long_events below. An
+    // aggregate needs the scan to reach back one of its windows.
+    const double event_begin = std::max(0.0, begin - enc_threshold_native);
+    const double scan_begin =
+        std::min(event_begin, std::max(0.0, begin - windows.widest()));
+    // A file that ends before `begin` can still hold an aggregate that
+    // reaches into the view.
+    dstd::Vector<const TraceIndex::FileInfo*> target_files =
+        select_viz_target_files(index, params, scan_begin, end);
 
     const dstd::String gcol = group == GroupBy::Cat     ? "cat"
                               : group == GroupBy::Pid   ? fields.entity
@@ -259,7 +267,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                   .time_range(scan_begin, end);
     if (view.query) sv = sv.filter(*view.query);
 
-    auto fold_events = [begin, end, scan_begin, interval_native, &gcol, cov_bw,
+    auto fold_events = [begin, end, event_begin, &windows, &gcol, cov_bw,
                         &fields](StatMap& acc,
                                  dstd::Span<const dstd::StringView> events) {
         thread_local dftracer::utils::json::RecordParser parser;
@@ -281,10 +289,6 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
             auto tr = root["ts"];
             if (tr.error()) return;
             double ts = json_number(tr.value_unsafe());
-            // Events opening before the scan-back window are the whole-run
-            // enclosers served from long_events below; skip here to not
-            // double-count (chunk pruning still reads their chunk).
-            if (ts < scan_begin) return;
             bool is_agg = false;
             auto phr = root["ph"];
             if (!phr.error()) {
@@ -295,9 +299,17 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                 else if (phr.is_string())
                     is_agg = phr.get_string().value_unsafe() == "A";
             }
+            // Plain events opening before `event_begin` are served from
+            // long_events below; skip here to not double-count.
+            if (!is_agg && ts < event_begin) return;
             dstd::String key = extract_group_value(root, gcol);
             if (is_agg) {
-                if (interval_native <= 0) return;
+                std::int64_t pid = 0;
+                if (auto pr = root["pid"]; !pr.error())
+                    pid = static_cast<std::int64_t>(
+                        json_number(pr.value_unsafe()));
+                const double interval_native = windows.of(pid);
+                if (!(interval_native > 0)) return;
                 double lo = std::max(begin, ts);
                 double hi = std::min(end, ts + interval_native);
                 if (hi <= lo) return;
@@ -347,7 +359,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
         dftracer::utils::json::RecordParser lp;
         for (const auto& sp : s->long_events) {
             double sb = static_cast<double>(sp.begin);
-            if (sb >= scan_begin) continue;  // already covered by the scan
+            if (sb >= event_begin) continue;  // already covered by the scan
             double lo = std::max(begin, sb);
             double hi = std::min(end, static_cast<double>(sp.end));
             if (hi <= lo) continue;

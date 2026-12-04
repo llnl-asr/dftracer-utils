@@ -242,10 +242,30 @@ class AggregationFold : public trace::views::detail::UnitlessFold {
         std::uint32_t at;
     };
 
+    struct ThreadKey {
+        std::uint64_t pid;
+        std::uint64_t tid;
+
+        bool operator==(const ThreadKey&) const = default;
+    };
+
+    struct ThreadKeyHash {
+        using is_avalanching = void;
+        std::size_t operator()(const ThreadKey& k) const noexcept {
+            using dftracer::utils::dstd::hash::splitmix64;
+            return static_cast<std::size_t>(
+                splitmix64(splitmix64(k.pid) ^ k.tid));
+        }
+    };
+
     /// A slot is reused by every chunk and holds nothing until `used`.
     struct Slot {
         AggPartial partial;
         dftracer::utils::dstd::Vector<ThreadBin> threads;
+        /// Index into `threads`, filled only past a few threads, so a slot
+        /// with many threads finds one without a scan of all of them.
+        dftracer::utils::dstd::HashMap<ThreadKey, std::uint32_t, ThreadKeyHash>
+            thread_of;
         SlotKey key;
         std::uint32_t last_thread = 0;
         bool used = false;

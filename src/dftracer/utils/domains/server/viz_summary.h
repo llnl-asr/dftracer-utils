@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 #define DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -126,9 +127,10 @@ struct VizSummary {
     /// events are gone, so the pyramid (built from durations) cannot represent
     /// them; a density request live-scans instead, which is cheap because an
     /// aggregated trace is physically tiny. agg_interval_us is the aggregation
-    /// window.
+    /// window, and agg_interval_by_pid the window each process declares.
     bool has_aggregated = false;
     double agg_interval_us = 0;
+    dstd::Map<std::int64_t, double> agg_interval_by_pid;
 
     /// Per-process totals for the fork hierarchy. Exact (not bucketed), so the
     /// proctree answers from here identically to a live scan.
@@ -175,6 +177,7 @@ struct VizSummary {
     /// at least one pixel wide as real spans and folds the rest back into
     /// density blocks, which is what a live scan of the window would do.
     dstd::Vector<AppSpan> long_events;  ///< ascending by begin
+    /// In the trace's own time unit, as the summary reads ts and dur raw.
     double long_threshold_us = 0;
     static constexpr std::size_t MAX_LONG_EVENTS = 1'000'000;
     static constexpr std::size_t MAX_RESPONSE_SPANS = 100'000;

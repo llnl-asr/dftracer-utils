@@ -277,6 +277,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Fixed
 
 - Fix `dftracer_server` startup reading every event of the traces into memory to learn their column names, which took about 25 GB for one 80 MB trace file and got the server killed.
+- Fix the timeline of a trace with aggregated (`ph=3`) records keeping every record in memory, so a whole-run view of a large trace no longer gets the server killed.
+- Fix the `dftracer_server` viz endpoints taking a `begin` or `end` that is not a finite number, such as `nan` or `inf`; they now answer 400, and a negative or very large bound no longer overflows when it is converted.
+- Fix the timeline keeping every event at least one pixel wide in memory until the scan ended; it now keeps only the longest ones the response can carry and folds the rest into density blocks as it scans.
+- Fix the timeline and the stats of a trace whose processes declare different aggregation windows (`trace_interval_ms`); each process now draws and prorates over its own window, and a `?file=` view takes the declared window too.
+- Fix `dftracer_server` viz requests over a window outside the data failing with "time_range needs a time role" when the trace folder holds an empty trace file.
+- Fix a density response not saying it was cut short when only the look-back for aggregates before the view hit the `limit`.
+- Fix a `dftracer_server` density request hanging when more lanes than its block cap fall in one column.
+- Fix the timeline and the stats of a millisecond or second trace losing an event that opened shortly before the view.
 - Fix `str.slice`, `str.get`, `str.slice_replace`, `str.head` and `str.tail` to count characters, not bytes, as pandas and polars do, so a part never cuts a UTF-8 character and `to_list()` no longer raises `UnicodeDecodeError`; a negative `stop` of `str.slice` and a negative `str.get` position now count from the end of each row, `str.head(-n)` drops the last `n` characters and `str.slice_replace` takes `None` for `start` and `repl`, as pandas does.
   `DataFrame.eval` takes `x.str[i]` on text.
 - Raise `DFTUtilsNotFoundError` for a `TraceViewer` or a `LiveTraceViewer` whose file or folder does not exist on every read path, such as `time_bucket`, a plain `collect` and `snapshot`, where it raised `DFTUtilsIOError` with "Not a gzip trace" or "cannot stat".

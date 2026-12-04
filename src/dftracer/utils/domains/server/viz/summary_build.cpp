@@ -165,6 +165,8 @@ struct SumBuild {
     std::atomic<bool> has_aggregated{false};
     std::atomic<double> agg_interval_us{
         0};  // cfg.trace_interval_ms, if declared
+    // Per-worker window each process declares, us.
+    dstd::Vector<dstd::HashMap<std::int64_t, double>> agg_window;
 
     std::mutex name_mtx;
     dftracer::utils::dstd::StringViewMap<std::uint32_t> name_of;
@@ -402,6 +404,15 @@ static void fold_group(NameMap& m, dstd::StringView key, double dur) {
     it->second.total += dur;
 }
 
+// Record the window a process declares. Two processes on different hosts can
+// share a pid; a pid seen with two windows gets NaN and takes the trace's.
+static void note_agg_window(dstd::HashMap<std::int64_t, double>& windows,
+                            std::int64_t pid, double us) {
+    const auto [it, fresh] = windows.try_emplace(pid, us);
+    if (!fresh && !(it->second == us))
+        it->second = std::numeric_limits<double>::quiet_NaN();
+}
+
 static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     dftracer::utils::json::RecordParser& parser = b.parsers[w];
     dstd::String& buf = b.parse_bufs[w];
@@ -499,9 +510,17 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
                 auto ti = cfg["trace_interval_ms"];
                 if (!ti.error()) {
                     double ms = json_number(ti.value_unsafe());
-                    if (ms > 0)
-                        b.agg_interval_us.store(ms * 1000.0,
-                                                std::memory_order_relaxed);
+                    if (ms > 0 && std::isfinite(ms * 1000.0)) {
+                        // Keep the widest, so the trace window does not
+                        // depend on which file a worker read last.
+                        atomic_max(b.agg_interval_us, ms * 1000.0);
+                        auto pp = root["pid"];
+                        if (!pp.error())
+                            note_agg_window(b.agg_window[w],
+                                            static_cast<std::int64_t>(
+                                                json_number(pp.value_unsafe())),
+                                            ms * 1000.0);
+                    }
                 }
             }
         }
@@ -808,7 +827,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
     }(b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
       b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
       b.app_end, b.cm_app, b.long_evs, b.cols, b.col_seen, b.name_cat, b.io_fh,
-      b.procs, b.forks, b.hh_parts, b.c_series);
+      b.procs, b.forks, b.hh_parts, b.c_series, b.agg_window);
 
     // The summary reads the metadata records (hosts, file paths, ranks, app
     // names) along with the data events.
@@ -837,6 +856,15 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
     summary->has_aggregated = b.has_aggregated.load(std::memory_order_relaxed);
     summary->agg_interval_us =
         b.agg_interval_us.load(std::memory_order_relaxed);
+    {
+        dstd::HashMap<std::int64_t, double> windows;
+        for (const auto& part : b.agg_window)
+            for (const auto& [pid, us] : part)
+                note_agg_window(windows, pid, us);
+        for (const auto& [pid, us] : windows)
+            if (!std::isnan(us))
+                summary->agg_interval_by_pid.insert_or_assign(pid, us);
+    }
     summary->names = std::move(b.names);
     summary->long_threshold_us = b.enc_threshold_us;
     summary->fine_bucket_us = b.fine_bucket_us;

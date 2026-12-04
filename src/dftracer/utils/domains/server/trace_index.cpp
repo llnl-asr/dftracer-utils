@@ -445,6 +445,11 @@ void serialize_summary(BufWriter& w, const VizSummary& s) {
 
     w.u32(s.has_aggregated ? 1 : 0);
     w.dbl(s.agg_interval_us);
+    w.u64(s.agg_interval_by_pid.size());
+    for (const auto& [pid, us] : s.agg_interval_by_pid) {
+        w.i64(pid);
+        w.dbl(us);
+    }
 }
 
 bool deserialize_summary(BufReader& r, VizSummary& s) {
@@ -591,6 +596,12 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
 
     s.has_aggregated = r.u32() != 0;
     s.agg_interval_us = r.dbl();
+    std::uint64_t nwin = r.u64();
+    if (!r.fits(nwin, 8 + 8)) return false;
+    for (std::uint64_t i = 0; i < nwin; ++i) {
+        const std::int64_t pid = r.i64();
+        s.agg_interval_by_pid.insert_or_assign(pid, r.dbl());
+    }
 
     return r.ok;
 }

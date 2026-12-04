@@ -293,13 +293,58 @@ TEST_CASE("allocate with the cap spent by live blocks ends the process" *
     Settings settings(0, 64 * MIB);
     std::vector<void*> blocks;
     while (void* p = try_allocate(8 * MIB, 16)) blocks.push_back(p);
-    allocate(8 * MIB, 16);
+    // The fatal path keeps the reserve below the cap, then ends.
+    for (;;) blocks.push_back(allocate(8 * MIB, 16));
+}
+
+TEST_CASE("a fallible block leaves a reserve under the hard cap") {
+    Settings settings(0, 64 * MIB);
+    std::vector<void*> blocks;
+    while (void* p = try_allocate(8 * MIB, 16)) blocks.push_back(p);
+    CHECK(blocks.size() * 8 * MIB <= 64 * MIB - 8 * MIB);
+    // A fatal block of the reserve's size still fits.
+    void* small = allocate(4 * MIB, 16);
+    CHECK(small != nullptr);
+    deallocate(small);
+    for (void* p : blocks) deallocate(p);
 }
 
 TEST_CASE("allocate with the cap spent by live blocks aborts") {
     auto result = fresh_process::run(
         "allocate with the cap spent by live blocks ends the process");
     CHECK(result.aborted_with("out of memory allocating 8388608 bytes"));
+}
+
+TEST_CASE("a reservation past the fallible cap is refused") {
+    trim(Mode::All);
+    const std::size_t base = Manager::get().stats().reserved;
+    Settings settings(0, base + 64 * MIB);
+    // The fallible cap is the cap less an eighth of it.
+    Reservation big = root().try_reserve(60 * MIB);
+    CHECK_FALSE(big);
+    CHECK(big.status() == Status::OverCap);
+    Reservation fits = root().try_reserve(16 * MIB);
+    CHECK(fits);
+    // An open reservation counts: the next one sees it.
+    Reservation more = root().try_reserve(48 * MIB);
+    CHECK_FALSE(more);
+    fits.release();
+    Reservation after = root().try_reserve(48 * MIB);
+    CHECK(after);
+}
+
+TEST_CASE("a block at the hard cap first gives back cached runs") {
+    trim(Mode::All);
+    const std::size_t base = Manager::get().stats().reserved;
+    Settings settings(0, base + 64 * MIB);
+    // A freed run stays cached and backed; a block of another size then
+    // needs the room it holds.
+    void* first = allocate(40 * MIB, 16);
+    touch(static_cast<char*>(first), 40 * MIB);
+    deallocate(first);
+    void* second = allocate(44 * MIB, 16);
+    CHECK(second != nullptr);
+    deallocate(second);
 }
 
 TEST_CASE("no hard cap means large blocks are served") {

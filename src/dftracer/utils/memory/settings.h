@@ -23,6 +23,11 @@ bool exit_check_env() noexcept;
 std::size_t hard_cap() noexcept;
 void set_hard_cap(std::size_t bytes) noexcept;
 
+/// The cap a fallible allocation meets: the hard cap less a reserve, so a
+/// fallible request is refused while the fatal ones around it still fit.
+/// Zero is no cap.
+std::size_t fallible_cap() noexcept;
+
 /// The budget the page heap keeps its backed bytes under when it maps. Zero
 /// until the manager has resolved its budget.
 std::size_t map_budget() noexcept;

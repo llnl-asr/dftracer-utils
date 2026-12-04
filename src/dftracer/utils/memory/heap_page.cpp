@@ -469,8 +469,26 @@ void sample_used(std::size_t bytes) noexcept {
                                     bytes);
 }
 
+// Set while a fallible request runs on this thread, so a map it needs meets
+// the fallible cap.
+thread_local bool t_fallible = false;
+
+template <bool On>
+struct Fallible {};
+
+template <>
+struct Fallible<true> {
+    Fallible() noexcept : was_(t_fallible) { t_fallible = true; }
+    ~Fallible() { t_fallible = was_; }
+    Fallible(const Fallible&) = delete;
+    Fallible& operator=(const Fallible&) = delete;
+
+   private:
+    bool was_;
+};
+
 bool check_cap(std::size_t bytes) noexcept {
-    std::size_t cap = hard_cap();
+    std::size_t cap = t_fallible ? fallible_cap() : hard_cap();
     std::size_t after = page_reserved() + bytes;
     raise_peak(g_reserved_peak, after);
     sample_used(bytes);
@@ -1163,6 +1181,13 @@ bool before_map(std::size_t bytes) {
             g_budget_purged.fetch_add(freed, std::memory_order_relaxed);
         }
     }
+    if (check_cap(bytes)) return true;
+    // Cached runs no one uses still count as backed: give them back before
+    // a map is refused.
+    const std::size_t cap = t_fallible ? fallible_cap() : hard_cap();
+    const std::size_t backed = page_reserved();
+    if (backed + bytes > cap && purge_cached(backed + bytes - cap) == 0)
+        return false;
     return check_cap(bytes);
 }
 
@@ -1584,6 +1609,7 @@ void* allocate_in(std::size_t size, std::size_t align) {
         if (hp == nullptr) [[unlikely]]
             return nullptr;
     }
+    [[maybe_unused]] const Fallible<!Fatal> fallible;
     Heap& h = *hp;
     if (size <= SMALL_MAX && align <= SMALL_MAX_ALIGN) {
         return allocate_small<false, Fatal>(h, size, align, 0);
@@ -1605,6 +1631,7 @@ void* allocate_in_to(std::size_t size, std::size_t align, std::uint16_t pool) {
         if (hp == nullptr) [[unlikely]]
             return nullptr;
     }
+    [[maybe_unused]] const Fallible<!Fatal> fallible;
     Heap& h = *hp;
     if (size <= SMALL_MAX && align <= SMALL_MAX_ALIGN) {
         return allocate_small<true, Fatal>(h, size, align, pool);

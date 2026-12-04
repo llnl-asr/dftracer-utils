@@ -668,15 +668,25 @@ ComputedRun computed_run(std::int64_t n, std::int64_t groups, Aggs aggs) {
     const Expr keys[1] = {expr_col(0)};
     const dstd::String key_names[1] = {dstd::String("g")};
 
+    // A polled peak is at most the true one, and a busy machine can delay the
+    // poller past it: each side keeps the highest of a few runs.
+    constexpr int RUNS = 3;
     ComputedRun out;
-    const std::size_t before = live();
-    {
-        PeakSampler sampler;
-        const dstd::Vector<AggExprSpec> specs = specs_over(vals);
-        out.got =
-            dftu_utils_test::ok(group_agg_expr(keys, specs, inputs, key_names));
-        out.got_held = sampler.stop() - before;
-    }
+    out.got_held = 0;
+    out.want_held = 0;
+    auto best_of_runs = [&](DataFrame& result, std::size_t& held,
+                            std::size_t floor, dstd::Span<const Expr> over,
+                            dstd::Span<const Series* const> in) {
+        for (int r = 0; r < RUNS; ++r) {
+            result = DataFrame{};  // the last run's result is not counted again
+            PeakSampler sampler;
+            const dstd::Vector<AggExprSpec> specs = specs_over(over);
+            result =
+                dftu_utils_test::ok(group_agg_expr(keys, specs, in, key_names));
+            held = std::max(held, sampler.stop() - floor);
+        }
+    };
+    best_of_runs(out.got, out.got_held, live(), vals, inputs);
     dstd::Vector<Series> made;
     for (const Expr& v : vals)
         made.push_back(dftu_utils_test::ok(eval(v, inputs)));
@@ -684,14 +694,7 @@ ComputedRun computed_run(std::int64_t n, std::int64_t groups, Aggs aggs) {
     for (const Series& m : made) made_inputs.push_back(&m);
     dstd::Vector<Expr> bare;
     for (std::int32_t j = 0; j < K; ++j) bare.push_back(expr_col(1 + j));
-    const std::size_t made_before = live();
-    {
-        PeakSampler sampler;
-        const dstd::Vector<AggExprSpec> specs = specs_over(bare);
-        out.want = dftu_utils_test::ok(
-            group_agg_expr(keys, specs, made_inputs, key_names));
-        out.want_held = sampler.stop() - made_before;
-    }
+    best_of_runs(out.want, out.want_held, live(), bare, made_inputs);
     return out;
 }
 

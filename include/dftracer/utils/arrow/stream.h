@@ -78,6 +78,8 @@ dstd::Result<void> to_arrow_stream(dataframe::LazyFrame plan, Runtime& runtime,
 /**
  * @brief Imports every batch of `in` as a Series, one chunk per batch, and
  * takes ownership of `in`: this call releases it exactly once, on every path.
+ * A `string` or `binary` stream gives one VIEW column of 16-byte views into
+ * the batches' buffers, which exports as its plain type again.
  *
  * A stream that ends with no batch gives an empty Series of the stream type.
  * An InvalidArgument error for a null `in` and for a type the engine cannot
@@ -86,9 +88,13 @@ dstd::Result<void> to_arrow_stream(dataframe::LazyFrame plan, Runtime& runtime,
 dstd::Result<dataframe::Series> series_from_arrow_stream(ArrowArrayStream* in);
 
 /**
- * @brief Imports every struct batch of `in` as a DataFrame, one chunk per
- * batch per column, and takes ownership of `in`: this call releases it exactly
- * once, on every path.
+ * @brief Imports every struct batch of `in` as a DataFrame and takes
+ * ownership of `in`: this call releases it exactly once, on every path. A
+ * `string` or `binary` column becomes one VIEW column of 16-byte views into
+ * the batches' buffers (no text is copied), which exports as its plain type
+ * again. With `rechunk`, each other column that is not nested is joined into
+ * one buffer, as the kernels read one buffer fastest; a nested column, or
+ * every column without `rechunk`, keeps one chunk per batch.
  *
  * A stream that ends with no batch gives a frame of no rows with the stream
  * columns. An InvalidArgument error for a null `in` and for a batch that is
@@ -96,7 +102,7 @@ dstd::Result<dataframe::Series> series_from_arrow_stream(ArrowArrayStream* in);
  * error for a column type the engine cannot hold.
  */
 dstd::Result<dataframe::DataFrame> dataframe_from_arrow_stream(
-    ArrowArrayStream* in);
+    ArrowArrayStream* in, bool rechunk = true);
 
 /**
  * @brief Imports `in` as a lazy plan whose scan pulls one batch per morsel

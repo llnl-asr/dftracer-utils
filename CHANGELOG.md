@@ -16,8 +16,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make expression arithmetic in `DataFrame.eval`, `with_columns` and lazy plans take numpy's result type, such as Int16 for an Int8 and an Int16 column and Float64 for a UInt64 and an Int64 column, where it gave Int64 and could wrap.
 - Take part in a `DataFrame` arithmetic op with a Float16 column, which the op left out.
 - Take column buffers from the library heap, not the C library, so a lazy `filter` then `group_by` on glibc keeps no more memory at its peak than the eager steps, and the memory hard limit covers column buffers.
+- Hold `string` and `binary` text that `from_arrow` reads as 16-byte views into the Arrow buffers, as polars does, so a filter, take or sort moves one view a row and copies no text.
+  `to_arrow` still gives `string` or `binary`, and `large_string` stays as it is.
+- Compute the group `count`, `size`, `sum`, `mean`, `min` and `max` of Int64 and Float64 columns over a few thousand groups or fewer in up to 64 fixed lanes of rows, each with a table of every group, numbering small-range integer keys from their values and other integer and short text keys in a small dictionary per key.
+  A float sum or mean over more rows than one task takes still adds in row order, so it keeps the bits pandas gives.
+- Make `group_by_dynamic` with tumbling windows check the time order in parallel and group by the window number, so its windows fold in fixed lanes.
+- Read flat text group keys of up to 16 bytes as two whole words when they sit inside the byte buffer, in place of two copies of their length.
+- Reduce a whole flat column with no keys (sum, mean, var, std, min and max of floats and integers) in one parallel pass, in place of the per-row aggregate state, so lazy `sum` and `std` run as fast as the eager ones. A float sum, mean, var or std adds in a fixed pairwise order and can differ in its last bits.
+- Count the distinct values of a whole integer or text column with no keys exactly, as `nunique` does, when there are fewer than the sketch keeps; the sketch is exact there too.
+- Copy the fixed-width parts of a concat by ranges of output rows, so one long part, such as the kept rows of a lazy `shift`, copies on many threads.
+- Find the first row of each key of `drop_duplicates` and `unique` over up to four flat integer columns with small value ranges in a table per row chunk, in place of a group id for every row.
+- Run the group-wise `cumsum`, `cumprod`, `cummax`, `cummin`, `diff` and `ffill` of a long frame in parallel.
+  A float `cumsum` and `cumprod` keep the row loop, so their bits do not change.
+- Run column arithmetic of a long column in parallel, and convert an `Int64` or `Int32` column that meets a float block by block in the output, so `col * 1e-6` or `col / 1e6` makes no float copy first.
 - Keep a freed column buffer whose page heap run is larger than 1 MiB and smaller than 128 MiB backed in the page heap for the next op of its size, up to 256 MiB in all or a quarter of a job's memory budget, so an op on a long column does not fault its pages in again.
 - Refuse a memory reservation or a fallible block that would take the heap past the hard limit less an eighth of it, at most 64 MiB, and give idle cached runs back before a block is refused at the limit, so work that reserves its memory first fails with an out-of-memory error, not an abort.
+- Filter a frame's flat 4- and 8-byte columns straight from the mask bits, and find the kept positions once for all columns and the index.
+- Compute an exact group `quantile` and `median` of a long frame from one buffer of values grouped by key, with a selection in place of a sort, in parallel, and number small-range integer and short text keys without a hash of each row in `drop_duplicates`, `unique`, `nunique` and the group transforms.
 - Run string and math ops on a dictionary column once per distinct value and keep the codes, make `null_count` count null dictionary entries, and make `group_by` read a null dictionary entry as the null key, as the flat column does.
 - Make `DataFrame.eval` and `DataFrame.query` answer as pandas `eval` on the nullable dtypes `Int64`, `string` and `boolean`.
   A comparison of a null text cell with another column now gives null, `"v" in s` tests `s.isin(["v"])` and not a substring, a `None` in an `isin` list matches the null rows of a text column only, and `== None`, a text column against a number and a Bool against a number now give an answer where they raised.
@@ -365,6 +380,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a `DataFrame` arithmetic op on a frame with no numeric column to raise `TypeError` as pandas does, where it gave an empty frame.
 - Fix comparing a `Bool` Series with a number or another `Bool` Series, which raised, so a bool compares as 0 or 1 as in pandas.
 - Fix `DataFrame.eval` and `query` to match nothing for a list value of another type than the column's in an `isin` or `in` list.
+- Make `distinct`, `sample` and the other sketch aggregates read LargeString, Binary and LargeBinary cells as their bytes; they read each one as the integer 0, so every group counted one distinct value.
+- Fix `drop_duplicates([])` to raise `ValueError`, as pandas does; it kept every row.
+- Fix the `nearest` group `quantile` to send a half rank to the even one, as pandas does; it rounded the half up.
+- Fix `Series.min`, `max`, `arg_min` and `arg_max` of a float column, and group-by `min` and `max`, to skip NaN in every row, as polars and pandas do; a NaN in the first row of a column or a group gave NaN or row 0. A column or group of only NaN gives NaN, and its first non-null row for the arg ops.
+- Fix `DataFrame.eval` and `query` to give false for `==` and true for `!=` on a missing text cell, as a pandas `str` column does, and to match the missing rows for a `None` in an `isin` or `in` list.
 - Fix the group-wise transforms (`cumcount`, `cumsum`, `cummax`, `cummin`, `diff`, `ffill`, `shift`) of a frame with no rows to keep their typed columns.
 - Fix a scalar assigned to a new column of a frame with no rows to keep the type of the value, and `Series` of an empty NumPy array to keep its type.
 - Fix `Series.isin` of a list that mixes text with other values to match the values of the column's own type, where it raised.

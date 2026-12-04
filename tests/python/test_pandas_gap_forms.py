@@ -757,11 +757,13 @@ def _layered_columns():
     dict_chunked = DataFrame.from_arrow(
         pa.Table.from_batches(
             [pa.record_batch({"x": pa.array(c).dictionary_encode()}) for c in chunks]
-        )
+        ),
+        rechunk=False,
     )["x"]
     assert dict_chunked.encoding == 5
     plain_chunked = DataFrame.from_arrow(
-        pa.Table.from_batches([pa.record_batch({"x": pa.array(c)}) for c in chunks])
+        pa.Table.from_batches([pa.record_batch({"x": pa.array(c)}) for c in chunks]),
+        rechunk=False,
     )["x"]
     assert plain_chunked.encoding == 5
     kept = [v for v, k in zip(vals, keep) if k]

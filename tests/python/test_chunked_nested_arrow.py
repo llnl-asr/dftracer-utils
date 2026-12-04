@@ -287,3 +287,129 @@ def test_where_refuses_fixed_size_binary_of_different_widths():
     narrow = Series.from_arrow(pa.array([b"ab", b"cd"], pa.binary(2)))
     with pytest.raises(Exception):
         wide.where(Series([True, False]), narrow)
+
+
+def test_lazy_column_ops_over_a_chunked_text_column_keep_every_column():
+    table = pa.table(
+        {
+            "n": pa.chunked_array([pa.array([1, 2, 3]), pa.array([4, 5])]),
+            "s": _two(["a", LONG_A, "c"], [LONG_B, "e"], pa.string()),
+        }
+    )
+    frame = DataFrame.from_arrow(table)
+    from dftracer.utils import col
+
+    out = frame.lazy().with_column("c", col("n").cum_sum()).collect()
+    assert out["c"].to_list() == [1, 3, 6, 10, 15]
+    assert out["s"].to_list() == ["a", LONG_A, "c", LONG_B, "e"]
+    rolled = frame.lazy().select(col("n").rolling_sum(2).alias("r")).collect()
+    assert rolled["r"].to_list()[1:] == [3.0, 5.0, 7.0, 9.0]
+
+
+def test_a_group_by_over_chunks_that_split_a_morsel_matches_one_chunk():
+    from dftracer.utils import col
+
+    n = 600_000
+    cuts = [0, 100_001, 350_001, n]
+    keys = [i % 200_000 for i in range(n)]
+    xs = list(range(n))
+    sets = [[f"s{i % 7}"] for i in range(n)]
+
+    def chunked(values, type_=None):
+        return pa.chunked_array([pa.array(values[a:b], type=type_) for a, b in zip(cuts, cuts[1:])])
+
+    table = pa.table(
+        {"k": chunked(keys), "x": chunked(xs), "s": chunked(sets, pa.list_(pa.string()))}
+    )
+    frame = DataFrame.from_arrow(table, rechunk=False)
+    assert frame["k"].encoding == CHUNKED
+    flat = DataFrame.from_arrow(table.combine_chunks())
+
+    def run(f):
+        out = f.group_by("k").agg(t=col("x").sum(), u=col("s").set_union()).sort("k")
+        return out["k"].to_list(), out["t"].to_list(), [sorted(u) for u in out["u"].to_list()]
+
+    assert run(frame) == run(flat)
+
+    def by_key(f):
+        out = f.group_by("k").agg(t=col("x").sum(), m=col("x").max()).sort("k")
+        return out["t"].to_list(), out["m"].to_list()
+
+    assert by_key(frame) == by_key(flat)
+
+
+def test_from_arrow_joins_the_batches_of_a_column_unless_told_to_keep_them():
+    table = pa.table(
+        {
+            "n": pa.chunked_array([pa.array([1, 2, 3]), pa.array([4, 5])]),
+            "s": _two(["a", LONG_A, "c"], [LONG_B, "e"], pa.string()),
+            "l": _two([[1], [2, 3], []], [[4], None], pa.list_(pa.int64())),
+        }
+    )
+    joined = DataFrame.from_arrow(table)
+    assert joined["n"].encoding != CHUNKED
+    assert joined["s"].encoding != CHUNKED
+    assert joined["l"].encoding == CHUNKED
+    assert joined["n"].to_list() == [1, 2, 3, 4, 5]
+    assert joined["s"].to_list() == ["a", LONG_A, "c", LONG_B, "e"]
+    kept = DataFrame.from_arrow(table, rechunk=False)
+    assert kept["n"].encoding == CHUNKED
+    assert kept["s"].to_list() == joined["s"].to_list()
+
+
+def test_a_keyless_reduction_matches_the_same_reduction_by_one_group():
+    import math
+
+    from dftracer.utils import col
+
+    table = pa.table(
+        {
+            "i": pa.array([3, 1, None, 7, 5, -2], pa.int64()),
+            "w": pa.array([3, 1, None, 7, 5, -2], pa.int32()),
+            "u": pa.array([1, 2, 3, 4, 5, 6], pa.uint32()),
+            "U": pa.array([1, 2, 3, 4, 5, 6], pa.uint64()),
+            "d": pa.array([1.5, None, float("nan"), 0.5, 9.0, 2.0]),
+            "e": pa.array([None] * 6, pa.int64()),
+            "big": pa.array([2**62] * 6, pa.int64()),
+            "g": pa.array([0] * 6, pa.int64()),
+        }
+    )
+    frame = DataFrame.from_arrow(table)
+    ops = {
+        "sum": lambda c: col(c).sum(),
+        "min": lambda c: col(c).min(),
+        "max": lambda c: col(c).max(),
+        "count": lambda c: col(c).count(),
+        "med": lambda c: col(c).median(),
+        "q99": lambda c: col(c).quantile(0.99),
+        "q30": lambda c: col(c).quantile(0.3),
+    }
+    for c in ("i", "w", "u", "U", "d", "e", "big"):
+        for name, op in ops.items():
+            whole = frame.select(op(c).alias(name))
+            grouped = frame.group_by("g").agg(op(c).alias(name)).drop("g")
+            a, b = whole[name], grouped[name]
+            assert a.dtype == b.dtype, (c, name)
+            x, y = a.to_list(), b.to_list()
+            same = [
+                p == q or (isinstance(p, float) and math.isnan(p) and math.isnan(q))
+                for p, q in zip(x, y)
+            ]
+            assert all(same), (c, name, x, y)
+
+
+@pytest.mark.parametrize("interp", ["linear", "lower", "higher", "nearest", "midpoint"])
+def test_a_quantile_of_a_large_column_picks_the_rank_numpy_picks(interp):
+    np = pytest.importorskip("numpy")
+    n = 300_001
+    rng = np.random.default_rng(7)
+    ints = rng.integers(-(10**9), 10**9, n)
+    floats = rng.random(n) * 1e6
+    for values in (ints, floats):
+        s = Series(pa.array(values))
+        for q in (0.0, 0.013, 0.3, 0.5, 0.99, 1.0):
+            want = float(np.quantile(values, q, method=interp))
+            assert s.quantile(q, interpolation=interp) == pytest.approx(want, rel=1e-12), (
+                q,
+                interp,
+            )

@@ -1022,7 +1022,8 @@ DFTU_EXPORT dftu_series* dftu_series_list_join(const dftu_series* v,
  * A reduction the engine does not define (an op other than SUM/MIN/MAX, or a
  * type the op has no meaning for) returns an ERR scalar, never a value: check
  * `kind == DFTU_SCALAR_TAG_ERR` before reading the result. A column with no
- * valid value reduces to 0, as before. */
+ * valid value reduces to 0, as before. MIN and MAX skip a float NaN; a column
+ * of only NaN gives NaN. */
 /** Aggregation ops. A bitmask (power-of-two values) so group_by can compute
  * several in one pass; dftu_series_reduce takes a single flag (SUM/MIN/MAX). */
 typedef int32_t dftu_reduce_op;
@@ -1050,7 +1051,8 @@ DFTU_EXPORT int32_t dftu_series_all(const dftu_series* v);
 DFTU_EXPORT int32_t dftu_series_any(const dftu_series* v);
 
 /** Row index of the minimum / maximum non-null value (first on ties), or -1
- * when the column has no non-null rows. */
+ * when the column has no non-null rows. A float NaN is skipped; a column of
+ * only NaN gives its first non-null row. */
 DFTU_EXPORT int64_t dftu_series_arg_min(const dftu_series* v);
 DFTU_EXPORT int64_t dftu_series_arg_max(const dftu_series* v);
 

@@ -159,7 +159,8 @@ def test_to_pandas_nullable_strings(layout, chunked):
 
 
 def _selection():
-    base = Series(pa.array(VALUES + ["tail"]))
+    # A flat base: a filter of it is a selection (a view base gives views).
+    base = Series(VALUES + ["tail"])
     mask = Series([k not in (3, 5) for k in range(N + 1)])
     return base.filter(mask), [v for k, v in enumerate(VALUES + ["tail"]) if k not in (3, 5)]
 

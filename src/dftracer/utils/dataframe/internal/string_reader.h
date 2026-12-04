@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <numeric>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -64,6 +66,60 @@ inline bool str_flat_at(const dftu_series* c, std::int64_t row,
         out = dstd::StringView(
             d + off[row], static_cast<std::size_t>(off[row + 1] - off[row]));
     }
+    return true;
+}
+
+/// A string cell of up to 16 bytes as its length and two words of its bytes.
+struct ShortText {
+    std::uint64_t len, a, b;
+    bool operator==(const ShortText& o) const {
+        return len == o.len && a == o.a && b == o.b;
+    }
+};
+
+/// Row `r` of a String/Binary(/Large) column as a @ref ShortText, `views`
+/// its 16-byte views or null for flat text; false for a longer value.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool short_text(const dftu_series& h,
+                                                    const std::uint8_t* views,
+                                                    std::int64_t r,
+                                                    ShortText& k) {
+    std::uint64_t a = 0, b = 0;
+    if (views) {
+        // Whole words of the inline bytes, the ones past the length masked
+        // off: the same words a copy of `len` bytes gives, with no call.
+        const std::uint8_t* v = views + static_cast<std::size_t>(r) * 16;
+        std::uint32_t len = 0, tail = 0;
+        std::memcpy(&len, v, 4);
+        if (len > 12) return false;
+        std::memcpy(&a, v + 4, 8);
+        std::memcpy(&tail, v + 12, 4);
+        if (len < 8)
+            a = len == 0 ? 0 : a & (~std::uint64_t{0} >> (64 - 8 * len));
+        if (len > 8) b = tail & (~std::uint32_t{0} >> (32 - 8 * (len - 8)));
+        k = ShortText{len, a, b};
+        return true;
+    }
+    dstd::StringView sv;
+    if (!str_flat_at(&h, r, sv)) return false;
+    const std::size_t len = sv.size();
+    if (len > 16) return false;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
+    if (p != nullptr && h.data.data() + h.data.size() - p >= 16) {
+        // Two whole words inside the buffer, the bytes past the length
+        // masked off: the same words the copies below give, with no call.
+        std::memcpy(&a, p, 8);
+        std::memcpy(&b, p + 8, 8);
+        if (len < 8) {
+            a = len == 0 ? 0 : a & (~std::uint64_t{0} >> (64 - 8 * len));
+            b = 0;
+        } else if (len < 16) {
+            b = len == 8 ? 0 : b & (~std::uint64_t{0} >> (128 - 8 * len));
+        }
+    } else {
+        if (len) std::memcpy(&a, p, std::min<std::size_t>(len, 8));
+        if (len > 8) std::memcpy(&b, p + 8, len - 8);
+    }
+    k = ShortText{len, a, b};
     return true;
 }
 
@@ -265,13 +321,8 @@ template <class Pred>
 dftu_series* string_mask(const dftu_series* v, Pred pred) {
     DFTU_PER_CHUNK(v, string_mask, pred);
     if (!is_string_column(*v)) return nullptr;
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
+    auto* out = new_bool_series(v->length);
     const std::size_t bytes = buffer_bytes(TypeId::Bool, v->length);
-    out->data = new_buffer(bytes);
-    std::memset(writable(out->data), 0, bytes);
     std::uint8_t* bits = writable(out->data);
     auto set = [&](std::int64_t i) {
         bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
@@ -303,11 +354,186 @@ dftu_series* string_mask(const dftu_series* v, Pred pred) {
                         static_cast<std::size_t>(off[i + 1] - off[i]))))
                     set(i);
         });
+    } else if (v->encoding == Encoding::View && v->data.block()) {
+        dstd::Vector<const char*> blobs;
+        if (v->blobs)
+            for (const auto& blob : *v->blobs)
+                blobs.push_back(reinterpret_cast<const char*>(blob.data()));
+        const std::uint8_t* views = v->data.data();
+        const std::uint8_t* validity =
+            v->validity.block() ? v->validity.data() : nullptr;
+        parallel_for(v->length, GRAIN, [&](std::int64_t b, std::int64_t e) {
+            for (std::int64_t i = b; i < e; ++i) {
+                // A null row's view may point anywhere; it is never read.
+                if (validity && !((validity[i >> 3] >> (i & 7)) & 1)) continue;
+                const DecodedView d =
+                    decode_view(views + static_cast<std::size_t>(i) * 16);
+                const char* p = reinterpret_cast<const char*>(d.inline_data);
+                if (d.size > 12) {
+                    if (static_cast<std::size_t>(d.buffer_index) >=
+                        blobs.size())
+                        continue;
+                    p = blobs[static_cast<std::size_t>(d.buffer_index)] +
+                        d.offset;
+                }
+                if (pred(dstd::StringView(p, static_cast<std::size_t>(d.size))))
+                    set(i);
+            }
+        });
     } else {
         parallel_for(v->length, GRAIN, [&](std::int64_t b, std::int64_t e) {
             dstd::StringView s;
             for (std::int64_t i = b; i < e; ++i)
                 if (str_at(v, i, s) && pred(s)) set(i);
+        });
+    }
+    adopt_string_nulls(*out, *v);
+    if (out->validity.block())
+        for (std::size_t k = 0; k < bytes; ++k)
+            bits[k] &= out->validity.data()[k];
+    return out;
+}
+
+namespace string_eq_detail {
+// The rows of [b, e) whose text equals the N bytes at `r`, a 64-row word at a
+// time. A row reads N bytes at its start, so rows that end within N bytes of
+// the data end take the exact path; `b` is a multiple of 64.
+template <std::size_t N>
+void equal_rows(const std::int32_t* off, dstd::StringView data,
+                dstd::StringView r, bool negate, std::int64_t b, std::int64_t e,
+                std::uint8_t* bits) {
+    const char* d = data.data();
+    const auto dbytes = static_cast<std::int64_t>(data.size());
+    char want[N > 0 ? N : 1];
+    if constexpr (N > 0) std::memcpy(want, r.data(), N);
+    std::int64_t safe = e;
+    while (safe > b && off[safe - 1] + static_cast<std::int64_t>(N) > dbytes)
+        --safe;
+    auto row = [&](std::int64_t i) -> std::uint64_t {
+        const bool same_len =
+            off[i + 1] - off[i] == static_cast<std::int32_t>(N);
+        bool eq = same_len;
+        if constexpr (N > 0)
+            eq = same_len && std::memcmp(d + off[i], want, N) == 0;
+        return static_cast<std::uint64_t>(eq != negate);
+    };
+    std::int64_t i = b;
+    for (; i + 64 <= safe; i += 64) {
+        std::uint64_t w = 0;
+        for (int j = 0; j < 64; ++j) {
+            const std::int64_t k = i + j;
+            const bool same_len =
+                off[k + 1] - off[k] == static_cast<std::int32_t>(N);
+            bool body = true;
+            if constexpr (N > 0) body = std::memcmp(d + off[k], want, N) == 0;
+            w |= static_cast<std::uint64_t>((same_len && body) != negate) << j;
+        }
+        std::memcpy(bits + (i >> 3), &w, 8);
+    }
+    for (; i < e; ++i)
+        if (row(i)) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+}
+
+template <std::size_t... N>
+bool equal_rows_fixed(std::index_sequence<N...>, const std::int32_t* off,
+                      dstd::StringView data, dstd::StringView r, bool negate,
+                      std::int64_t b, std::int64_t e, std::uint8_t* bits) {
+    return ((r.size() == N
+                 ? (equal_rows<N>(off, data, r, negate, b, e, bits), true)
+                 : false) ||
+            ...);
+}
+
+// The rows of [b, e) of a VIEW column equal to `r`. A row matches only when
+// its first 8 view bytes (length and prefix) do, so a needle of up to 12
+// bytes, all inline, compares two words a row under a mask that skips the
+// padding; a longer one compares its data bytes only past that test.
+inline void equal_views(const std::uint8_t* views, const std::uint8_t* validity,
+                        dstd::Span<const char* const> blobs, dstd::StringView r,
+                        bool negate, std::int64_t b, std::int64_t e,
+                        std::uint8_t* bits) {
+    std::uint8_t want[16] = {};
+    const auto n = static_cast<std::uint32_t>(r.size());
+    std::memcpy(want, &n, 4);
+    std::memcpy(want + 4, r.data(), std::min<std::size_t>(r.size(), 12));
+    std::uint8_t keep[16] = {};
+    std::memset(keep, 0xff, 4 + std::min<std::size_t>(r.size(), 12));
+    std::uint64_t w0, w1, m0, m1;
+    std::memcpy(&w0, want, 8);
+    std::memcpy(&w1, want + 8, 8);
+    std::memcpy(&m0, keep, 8);
+    std::memcpy(&m1, keep + 8, 8);
+    const bool inline_only = r.size() <= 12;
+    auto row = [&](std::int64_t i) -> bool {
+        const std::uint8_t* v = views + static_cast<std::size_t>(i) * 16;
+        std::uint64_t a, c;
+        std::memcpy(&a, v, 8);
+        std::memcpy(&c, v + 8, 8);
+        if (inline_only) return (a & m0) == w0 && (c & m1) == w1;
+        // A null row's view is not read past its first words: it may point
+        // anywhere.
+        if (a != w0 || (validity && !((validity[i >> 3] >> (i & 7)) & 1)))
+            return false;
+        const DecodedView d = decode_view(v);
+        return static_cast<std::size_t>(d.buffer_index) < blobs.size() &&
+               std::memcmp(
+                   blobs[static_cast<std::size_t>(d.buffer_index)] + d.offset,
+                   r.data(), r.size()) == 0;
+    };
+    std::int64_t i = b;
+    for (; i + 64 <= e && (i & 63) == 0; i += 64) {
+        std::uint64_t w = 0;
+        for (int j = 0; j < 64; ++j)
+            w |= static_cast<std::uint64_t>(row(i + j) != negate) << j;
+        std::memcpy(bits + (i >> 3), &w, 8);
+    }
+    for (; i < e; ++i)
+        if (row(i) != negate)
+            bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+}
+}  // namespace string_eq_detail
+
+/// `v == r` (or `v != r` with `negate`) as a Bool column carrying `v`'s nulls.
+/// A flat column with 32-bit offsets and `r` of at most 16 bytes compares a
+/// fixed width per row without a branch; other columns take `string_mask`.
+inline dftu_series* string_equals_mask(const dftu_series* v, dstd::StringView r,
+                                       bool negate) {
+    DFTU_PER_CHUNK(v, string_equals_mask, r, negate);
+    constexpr std::size_t MAX_FIXED = 16;
+    const bool fixed = is_string_column(*v) && v->encoding == Encoding::Flat &&
+                       v->offsets.block() && !v->wide_offsets() &&
+                       v->data.block() && r.size() <= MAX_FIXED;
+    const bool views = is_string_column(*v) && v->encoding == Encoding::View &&
+                       v->data.block();
+    if (!fixed && !views) {
+        if (negate)
+            return string_mask(v, [r](dstd::StringView s) { return s != r; });
+        return string_mask(v, [r](dstd::StringView s) { return s == r; });
+    }
+    auto* out = new_bool_series(v->length);
+    const std::size_t bytes = buffer_bytes(TypeId::Bool, v->length);
+    std::uint8_t* bits = writable(out->data);
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 15;
+    if (views) {
+        dstd::Vector<const char*> blobs;
+        if (v->blobs)
+            for (const auto& blob : *v->blobs)
+                blobs.push_back(reinterpret_cast<const char*>(blob.data()));
+        const std::uint8_t* validity =
+            v->validity.block() ? v->validity.data() : nullptr;
+        parallel_for(v->length, GRAIN, [&](std::int64_t b, std::int64_t e) {
+            string_eq_detail::equal_views(v->data.data(), validity, blobs, r,
+                                          negate, b, e, bits);
+        });
+    } else {
+        const auto* off =
+            reinterpret_cast<const std::int32_t*>(v->offsets.data());
+        const dstd::StringView data(
+            reinterpret_cast<const char*>(v->data.data()), v->data.size());
+        parallel_for(v->length, GRAIN, [&](std::int64_t b, std::int64_t e) {
+            string_eq_detail::equal_rows_fixed(
+                std::make_index_sequence<MAX_FIXED + 1>{}, off, data, r, negate,
+                b, e, bits);
         });
     }
     adopt_string_nulls(*out, *v);

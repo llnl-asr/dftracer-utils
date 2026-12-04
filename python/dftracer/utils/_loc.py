@@ -529,7 +529,7 @@ def _apply_rows(df: DataFrame, rows: Rows) -> DataFrame:
         return df._selecting(lambda f: f.slice(rows.offset, rows.length), True)
     if rows.kind == "take":
         return df.take(rows.positions)
-    return df._selecting(lambda f: f.filter(_eager_mask(df, rows.mask)), True)
+    return df._masked(_eager_mask(df, rows.mask))
 
 
 def _mask_of(df: DataFrame, rows: Rows) -> Series | None:

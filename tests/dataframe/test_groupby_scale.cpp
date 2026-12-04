@@ -420,6 +420,203 @@ TEST_CASE("few groups give the same bits on every run and thread count") {
                          dftu_utils_test::span_of<dstd::String>({"t"}));
 }
 
+TEST_CASE("a few thousand groups over a long frame keep their bits") {
+    // Past 4 * AGG_GRAIN rows, the fixed lanes take up to LANE_CAP_GROUPS
+    // estimated groups: the bits hold on every run and thread count, and
+    // the values equal the one-thread fold.
+    const Input& in = input();
+    dstd::Vector<std::int64_t> mid(static_cast<std::size_t>(in.rows));
+    for (std::int64_t i = 0; i < in.rows; ++i)
+        mid[static_cast<std::size_t>(i)] = (i * 7919) % 5000;
+    const Series key = Series::flat_i64(mid.data(), in.rows);
+    const dstd::Vector<const Series*> keys{&key};
+    DataFrame got = group_equals_fold(in, keys, {"mid"});
+    CHECK(got.num_rows() == 5000);
+    expect_deterministic(dftu_utils_test::span_of<const Series*>({&key}), in,
+                         specs(),
+                         dftu_utils_test::span_of<dstd::String>({"mid"}));
+}
+
+namespace {
+
+// The aggregates the fixed lanes take: counts, sums, means, minima and maxima
+// of the float and the integer column.
+dstd::Vector<AggSpec> lane_specs() {
+    dstd::Vector<AggSpec> out;
+    for (const AggSpec& a : specs()) {
+        switch (a.op) {
+            case AggOp::Count:
+            case AggOp::CountValid:
+            case AggOp::Sum:
+            case AggOp::Mean:
+            case AggOp::Min:
+            case AggOp::Max:
+                // A float sum or mean adds in row order, off the lanes.
+                if ((a.op == AggOp::Sum || a.op == AggOp::Mean) &&
+                    a.value_col == X)
+                    break;
+                if (a.value_col < 0 || a.value_col == X || a.value_col == Y)
+                    out.push_back(a);
+                break;
+            default:
+                break;
+        }
+    }
+    return out;
+}
+
+// Integer keys with few groups: one of a small range, one whose range grows
+// along the rows (so a lane widens its table as it goes), the first as Int32,
+// one of two values, one of values far apart and the pair key with nulls.
+struct LaneKeys {
+    dstd::Vector<std::int64_t> small, grow, pair, far, step;
+    dstd::Vector<dstd::String> long_text;
+    dstd::Vector<dstd::StringView> long_views;
+    dstd::Vector<std::int32_t> small32;
+    dstd::Vector<std::uint8_t> valid;
+    Series ks, kg, kp, k32, kf, kn, kstep, klong;
+    explicit LaneKeys(std::int64_t rows) {
+        std::mt19937_64 rng(11);
+        const auto n = static_cast<std::size_t>(rows);
+        small.resize(n);
+        grow.resize(n);
+        pair.resize(n);
+        far.resize(n);
+        step.resize(n);
+        long_text.resize(n);
+        small32.resize(n);
+        valid.assign((n + 7) / 8, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            small[i] = static_cast<std::int64_t>(rng() % 200) - 100;
+            small32[i] = static_cast<std::int32_t>(small[i]);
+            grow[i] = static_cast<std::int64_t>(i) / (rows / 10) * 3;
+            pair[i] = static_cast<std::int64_t>(rng() % 2) - 7;
+            far[i] = static_cast<std::int64_t>(rng() % 100) * 1000003 - 5;
+            step[i] = static_cast<std::int64_t>(i) / (rows / 27) * 1000003;
+            long_text[i] =
+                dstd::fmt<"a_rather_long_function_name_{}">(rng() % 20);
+            if (rng() % 9 != 0)
+                valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
+        }
+        ks = Series::flat_i64(small.data(), rows);
+        kg = Series::flat_i64(grow.data(), rows);
+        kp = Series::flat_i64(pair.data(), rows);
+        k32 = Series::flat(TypeId::Int32, small32.data(), rows);
+        kf = Series::flat_i64(far.data(), rows);
+        kn = Series::flat_i64(pair.data(), rows, valid.data());
+        kstep = Series::flat_i64(step.data(), rows);
+        for (const dstd::String& t : long_text) long_views.push_back(t);
+        klong = Series::strings(dstd::Span<const dstd::StringView>(long_views));
+    }
+};
+
+}  // namespace
+
+TEST_CASE("few groups fold in fixed lanes by key value or by row id") {
+    const Input& in = input();
+    const LaneKeys lk(in.rows);
+    const dstd::Vector<AggSpec> with = lane_specs();
+    REQUIRE(with.size() >= 6);
+    SUBCASE("integer keys, numbered from their values") {
+        const std::uint64_t before =
+            dataframe::agg_lane_folds(LaneRoute::Value);
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.ks, &lk.kg}),
+            {"s", "g"}, with);
+        group_equals_fold(
+            in,
+            dftu_utils_test::span_of<const Series*>({&lk.k32, &lk.kg, &lk.kp}),
+            {"s", "g", "p"}, with);
+        group_equals_fold(in,
+                          dftu_utils_test::span_of<const Series*>({&in.tkey}),
+                          {"t"}, with);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Value) == before + 3);
+        expect_deterministic(
+            dftu_utils_test::span_of<const Series*>({&lk.k32, &lk.kg, &lk.kp}),
+            in, with, dftu_utils_test::span_of<dstd::String>({"s", "g", "p"}));
+    }
+    SUBCASE("text keys and far-apart integers, hashed in each lane") {
+        const std::uint64_t before = dataframe::agg_lane_folds(LaneRoute::Hash);
+        group_equals_fold(in, dftu_utils_test::span_of<const Series*>({&in.ss}),
+                          {"v"}, with);
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&in.ss, &in.tkey}),
+            {"v", "t"}, with);
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.kf, &in.ss}),
+            {"f", "v"}, with);
+        // A key far apart that takes new values along the rows: a lane's
+        // radix grows past its first block and its cells move.
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.kstep, &in.ss}),
+            {"st", "v"}, with);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Hash) == before + 4);
+        expect_deterministic(
+            dftu_utils_test::span_of<const Series*>({&lk.kstep, &in.ss}), in,
+            with, dftu_utils_test::span_of<dstd::String>({"st", "v"}));
+        expect_deterministic(
+            dftu_utils_test::span_of<const Series*>({&in.ss, &in.tkey}), in,
+            with, dftu_utils_test::span_of<dstd::String>({"v", "t"}));
+    }
+    SUBCASE("a key with nulls or long text, numbered by row ids") {
+        const std::uint64_t before = dataframe::agg_lane_folds(LaneRoute::Ids);
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.kn, &in.ss}),
+            {"kn", "kv"}, with);
+        // Text past 16 bytes leaves the dictionaries for the row ids.
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.klong, &lk.ks}),
+            {"lt", "s"}, with);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Ids) == before + 2);
+        // A float sum keeps pandas' row order, so the lanes leave it.
+        const std::uint64_t value = dataframe::agg_lane_folds(LaneRoute::Value);
+        dstd::Vector<AggSpec> float_sum = with;
+        AggSpec sx;
+        sx.op = AggOp::Sum;
+        sx.value_col = X;
+        sx.out = "sum_x";
+        float_sum.push_back(sx);
+        group_equals_fold(
+            in, dftu_utils_test::span_of<const Series*>({&lk.ks, &lk.kg}),
+            {"s", "g"}, float_sum);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Value) == value);
+        expect_deterministic(
+            dftu_utils_test::span_of<const Series*>({&lk.kn, &in.ss}), in, with,
+            dftu_utils_test::span_of<dstd::String>({"kn", "kv"}));
+    }
+    SUBCASE("tumbling time windows fold by window number") {
+        // Window starts far apart; their numbers are dense from 0.
+        dstd::Vector<std::int64_t> ts(static_cast<std::size_t>(in.rows));
+        for (std::size_t i = 0; i < ts.size(); ++i)
+            ts[i] = 1'000'003 + static_cast<std::int64_t>(i) * 3;
+        DataFrame df;
+        df.names.push_back(dstd::SharedString{"ts"});
+        df.columns.push_back(Series::flat_i64(ts.data(), in.rows));
+        const std::uint64_t before =
+            dataframe::agg_lane_folds(LaneRoute::Value);
+        const dstd::Vector<GroupAgg> aggs = {GroupAgg{Agg::Count, "ts", "n"}};
+        const DataFrame out = dftu_utils_test::ok(df.group_by_dynamic(
+            "ts", 1000, 0, dstd::Span<const GroupAgg>(aggs.data(), 1)));
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Value) == before + 1);
+        const std::int64_t windows = out.columns[0].length();
+        REQUIRE(windows > 1);
+        const std::int64_t* starts = out.columns[0].data<std::int64_t>();
+        CHECK(starts[0] == 1'000'000);
+        CHECK(starts[windows - 1] - starts[0] == (windows - 1) * 1000);
+    }
+    SUBCASE("many groups stay with the drivers") {
+        const std::uint64_t value = dataframe::agg_lane_folds(LaneRoute::Value);
+        const std::uint64_t hash = dataframe::agg_lane_folds(LaneRoute::Hash);
+        const std::uint64_t ids = dataframe::agg_lane_folds(LaneRoute::Ids);
+        group_equals_fold(in,
+                          dftu_utils_test::span_of<const Series*>({&in.bkey}),
+                          {"b"}, with);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Value) == value);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Hash) == hash);
+        CHECK(dataframe::agg_lane_folds(LaneRoute::Ids) == ids);
+    }
+}
+
 TEST_CASE("the group-by of many groups equals the serial one-pass sum") {
     // A sum in row order per group is what the serial fold computes; the
     // by-key driver keeps that order, so its sums are the fold's bits.
@@ -521,10 +718,20 @@ TEST_CASE("the in-place finalize writes the bits of the stitch path") {
             true);
     }
     SUBCASE("a single long string key") {
+        // More groups than the lanes take, so the by-key driver runs.
+        dstd::Vector<dstd::String> text(static_cast<std::size_t>(in.rows));
+        dstd::Vector<dstd::StringView> views(text.size());
+        for (std::int64_t i = 0; i < in.rows; ++i) {
+            const auto at = static_cast<std::size_t>(i);
+            text[at] =
+                dstd::fmt<"app#host#{}#{}">(i % in.groups, i % in.groups);
+            views[at] = text[at];
+        }
+        const Series wide =
+            Series::strings(dstd::Span<const dstd::StringView>(views));
         expect_in_place_equals_stitch(
-            dftu_utils_test::span_of<const Series*>({&in.skey}), in,
-            light_specs(), dftu_utils_test::span_of<dstd::String>({"proc"}),
-            true);
+            dftu_utils_test::span_of<const Series*>({&wide}), in, light_specs(),
+            dftu_utils_test::span_of<dstd::String>({"proc"}), true);
     }
     SUBCASE("every aggregate, text and list columns included, falls back") {
         expect_in_place_equals_stitch(

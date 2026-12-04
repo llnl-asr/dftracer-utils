@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Iterator,
     Mapping,
+    NamedTuple,
     Protocol,
     Sequence,
     Tuple,
@@ -18,7 +19,20 @@ from typing import (
 )
 
 from . import dftracer_utils_ext as _ext
-from ._expr import AGG_CODE, Agg, AggLeaf, Col, Expr, Lit, SelectItem, emit_ast, wrap
+from ._expr import (
+    AGG_CODE,
+    Agg,
+    AggLeaf,
+    Col,
+    ColumnOpNode,
+    Expr,
+    Lit,
+    Named,
+    SelectItem,
+    collect_columns,
+    emit_ast,
+    wrap,
+)
 
 if TYPE_CHECKING:
     from ._dataframe import DataFrame
@@ -34,16 +48,20 @@ class NamedAggLike(Protocol):
     def aggfunc(self) -> str: ...
 
 
-#: A pandas ``agg`` argument: a name, an ``Agg``, a list of them, or a dict
-#: from column to a name, an ``Agg`` or a list of names.
+#: A pandas ``agg`` argument: a name, an ``Agg``, an aliased expression over
+#: aggregates, a list of them, or a dict from column to a name, an ``Agg`` or a
+#: list of names. An ``Expr`` without ``.alias`` is refused when it runs.
 AggForm = Union[
     str,
     Agg,
-    Sequence[Union[str, Agg]],
+    Expr,
+    Named,
+    Sequence[Union[str, Agg, Expr, Named]],
     Mapping[str, Union[str, Agg, Sequence[str]]],
 ]
-#: A keyword ``agg(out=...)``: ``("column", name)``, ``NamedAgg`` or an ``Agg``.
-AggKeyword = Union[Agg, Tuple[str, str], NamedAggLike]
+#: A keyword ``agg(out=...)``: ``("column", name)``, ``NamedAgg``, an ``Agg``
+#: or an expression over aggregates.
+AggKeyword = Union[Agg, Expr, Named, Tuple[str, str], NamedAggLike]
 
 
 def select_aggs(items: Sequence[SelectItem]) -> list[Agg]:
@@ -64,14 +82,15 @@ def select_aggs(items: Sequence[SelectItem]) -> list[Agg]:
     return out
 
 
-def split_aggs(expr: Expr) -> tuple[Expr, list[Agg]]:
+def split_aggs(expr: Expr, start: int = 0) -> tuple[Expr, list[Agg]]:
     """The expression with every aggregate leaf replaced by a column
-    reference ``__dftu_agg_<i>__``, and the aggregates so aliased, in order."""
+    reference ``__dftu_agg_<i>__``, ``i`` counted from ``start``, and the
+    aggregates so aliased, in order."""
     aggs: list[Agg] = []
 
     def rewrite(e: Expr) -> Expr:
         if isinstance(e, AggLeaf):
-            aggs.append(e.agg.alias(f"__dftu_agg_{len(aggs)}__"))
+            aggs.append(e.agg.alias(f"__dftu_agg_{start + len(aggs)}__"))
             return Col(aggs[-1].out)
         if isinstance(e, Col) or isinstance(e, Lit):
             return e
@@ -79,15 +98,89 @@ def split_aggs(expr: Expr) -> tuple[Expr, list[Agg]]:
         for key, value in list(vars(node).items()):
             if isinstance(value, Expr):
                 setattr(node, key, rewrite(value))
+        if isinstance(node, ColumnOpNode) and node.spec.column2 is not None:
+            spec = copy.copy(node.spec)
+            spec.column2 = rewrite(node.spec.column2)
+            node.spec = spec
         return node
 
     return rewrite(expr), aggs
 
 
+def _operands(expr: Expr) -> Iterator[Expr]:
+    yield from (v for v in vars(expr).values() if isinstance(v, Expr))
+    if isinstance(expr, ColumnOpNode) and expr.spec.column2 is not None:
+        yield expr.spec.column2
+
+
 def has_agg_leaf(expr: Expr) -> bool:
-    if isinstance(expr, AggLeaf):
-        return True
-    return any(has_agg_leaf(v) for v in vars(expr).values() if isinstance(v, Expr))
+    return isinstance(expr, AggLeaf) or any(has_agg_leaf(e) for e in _operands(expr))
+
+
+# The column ops that give one value from one row, so they mean the same over
+# the aggregated frame as inside each group.
+_ROWWISE_COLUMN_OPS = frozenset(
+    f"dftu.series.{op}{form}" for op in ("pow", "floordiv", "mod") for form in ("", "_scalar")
+)
+
+
+def _check_computed(name: str, expr: Expr) -> None:
+    if not has_agg_leaf(expr):
+        raise TypeError(f"agg: {name!r} has no aggregate")
+    outside = collect_columns(expr)
+    if outside:
+        raise TypeError(f"agg: {name!r} reads the column {outside[0]!r} outside an aggregate")
+    pending = [expr]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ColumnOpNode) and node.spec.op not in _ROWWISE_COLUMN_OPS:
+            raise TypeError(
+                f"agg: {name!r}: {node.spec.op} is not taken over aggregates; "
+                "apply it to the aggregated frame"
+            )
+        pending.extend(_operands(node))
+
+
+class Computed(NamedTuple):
+    """An ``agg`` output computed from aggregates: ``expr`` reads the columns
+    ``hidden``, which the group-by makes first."""
+
+    name: str
+    expr: Expr
+    hidden: Sequence[str]
+
+
+def lower_computed(flat: Sequence[str | Agg | Named]) -> tuple[list[str | Agg], list[Computed]]:
+    """``flat`` with each aliased expression over aggregates replaced, in
+    place, by its aggregates under hidden names, and what to compute from
+    them."""
+    specs: list[str | Agg] = []
+    computed: list[Computed] = []
+    used = 0
+    for item in flat:
+        if not isinstance(item, Named):
+            specs.append(item)
+            continue
+        _check_computed(item.name, item.expr)
+        expr, aggs = split_aggs(item.expr, used)
+        used += len(aggs)
+        specs.extend(aggs)
+        computed.append(Computed(item.name, expr, [a.out for a in aggs]))
+    return specs, computed
+
+
+def computed_order(columns: Sequence[str], computed: Sequence[Computed]) -> list[str]:
+    """The result columns: the grouped ``columns`` with each computed name in
+    place of its hidden aggregates; two outputs under one name are refused."""
+    first = {c.hidden[0]: c.name for c in computed}
+    hidden = {h for c in computed for h in c.hidden}
+    order = [first.get(c, c) for c in columns if c in first or c not in hidden]
+    seen: set[str] = set()
+    for name in order:
+        if name in seen:
+            raise ValueError(f"agg: two outputs named {name!r}; use .alias(name)")
+        seen.add(name)
+    return order
 
 
 class Udaf:
@@ -280,12 +373,13 @@ def flatten_agg_specs(
     keys: Sequence[str],
     specs: Sequence[AggForm],
     named: Mapping[str, AggKeyword],
-) -> list[str | Agg]:
-    """The flat ``Agg`` and ``"op:column"`` specs of the positional and
-    keyword arguments of an ``agg`` call; at least one is required."""
-    flat: list[str | Agg] = []
+) -> list[str | Agg | Named]:
+    """The flat ``Agg``, ``"op:column"`` and aliased-expression specs of the
+    positional and keyword arguments of an ``agg`` call; at least one is
+    required."""
+    flat: list[str | Agg | Named] = []
     for spec in specs:
-        if isinstance(spec, Agg) or (isinstance(spec, str) and ":" in spec):
+        if isinstance(spec, (Agg, Named)) or (isinstance(spec, str) and ":" in spec):
             flat.append(spec)
         else:
             flat.extend(agg_specs_from_pandas_forms(frame, keys, spec, {}))
@@ -296,12 +390,17 @@ def flatten_agg_specs(
     return flat
 
 
+def _require_alias(item: object) -> None:
+    if isinstance(item, Expr) and has_agg_leaf(item):
+        raise TypeError("agg: an expression over aggregates needs .alias(name)")
+
+
 def agg_specs_from_pandas_forms(
     frame: DataFrame | LazyFrame,
     keys: Sequence[str],
     func: AggForm | None,
     named: Mapping[str, AggKeyword],
-) -> list[str | Agg]:
+) -> list[str | Agg | Named]:
     """Lower the pandas ``agg`` argument forms to engine specs, flat names.
     ``frame`` is a DataFrame or LazyFrame;
     only its ``reduce_specs`` is used.
@@ -312,11 +411,12 @@ def agg_specs_from_pandas_forms(
     - a dict ``{column: name | [names]}`` as ``<column>_<name>`` (a single
       name keeps the column's own name, as pandas does);
     - keywords ``out=("column", name)`` (also ``pd.NamedAgg``);
-    - :class:`Agg` expressions and ``"op:column"`` strings pass through.
+    - :class:`Agg` expressions, aliased expressions over aggregates and
+      ``"op:column"`` strings pass through.
     """
     if func is None and not named:
         raise TypeError("agg() needs at least one aggregate")
-    specs: list[str | Agg] = []
+    specs: list[str | Agg | Named] = []
     if isinstance(func, str):
         if func in _ELIGIBLE_AS:
             for spec in reduce_specs(frame, _agg_op_name(func), keys):
@@ -324,7 +424,7 @@ def agg_specs_from_pandas_forms(
                 specs.append(_named_agg(column, func, column))
         else:
             specs.extend(reduce_specs(frame, _agg_op_name(func), keys))
-    elif isinstance(func, Agg):
+    elif isinstance(func, (Agg, Named)):
         specs.append(func)
     elif isinstance(func, dict):
         for column, names in func.items():
@@ -338,19 +438,25 @@ def agg_specs_from_pandas_forms(
                     specs.append(_named_agg(column, name, f"{column}_{name}"))
     elif isinstance(func, (list, tuple)):
         for item in func:
-            if isinstance(item, Agg) or (isinstance(item, str) and ":" in item):
+            if isinstance(item, (Agg, Named)) or (isinstance(item, str) and ":" in item):
                 specs.append(item)
                 continue
+            _require_alias(item)
             if not isinstance(item, str):
                 raise TypeError(f"agg() list items must be names or Agg, got {type(item).__name__}")
             for spec in reduce_specs(frame, _agg_op_name(item), keys):
                 column = spec.split(":")[1]
                 specs.append(_named_agg(column, item, f"{column}_{item}"))
     elif func is not None:
+        _require_alias(func)
         raise TypeError(f"agg() takes a name, a list, a dict or an Agg, got {type(func).__name__}")
     for out, named_spec in named.items():
         if isinstance(named_spec, Agg):
             specs.append(named_spec.alias(out))
+        elif isinstance(named_spec, Expr):
+            specs.append(Named(out, named_spec))
+        elif isinstance(named_spec, Named):
+            specs.append(Named(out, named_spec.expr))
         elif (
             isinstance(named_spec, tuple)
             and len(named_spec) == 2

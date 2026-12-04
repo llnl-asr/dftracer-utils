@@ -294,15 +294,11 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
             rhs.value.s, static_cast<std::size_t>(rhs.len));
         switch (static_cast<CmpOp>(op)) {
             case CmpOp::Eq:
-                return dftracer::utils::dataframe::string_mask(
-                    v, [r](dftracer::utils::dstd::StringView s) {
-                        return s == r;
-                    });
+                return dftracer::utils::dataframe::string_equals_mask(v, r,
+                                                                      false);
             case CmpOp::Ne:
-                return dftracer::utils::dataframe::string_mask(
-                    v, [r](dftracer::utils::dstd::StringView s) {
-                        return s != r;
-                    });
+                return dftracer::utils::dataframe::string_equals_mask(v, r,
+                                                                      true);
             case CmpOp::Lt:
                 return dftracer::utils::dataframe::string_mask(
                     v,
@@ -415,6 +411,7 @@ void compare_series_impl(const void* pa, const void* pb, std::int64_t b,
 dftu_series* dftu_series_compare_series(const dftu_series* a,
                                         const dftu_series* b, dftu_cmp_op op) {
     if (!a || !b || a->length != b->length) return nullptr;
+    DFTU_PER_CHUNK_PAIR(a, b, dftu_series_compare_series(x_, y_, op));
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_compare_series(flat_a, b, op));
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_compare_series(a, flat_b, op));
     DFTU_HALF_OPERAND(a, wide_a, dftu_series_compare_series(wide_a, b, op));

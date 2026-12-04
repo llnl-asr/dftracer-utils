@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -254,8 +255,8 @@ dstd::Result<Series> join_chunks(const Series& c) {
 }
 
 // One gather per column, each fanning out over its rows. The result is
-// FLAT: a caller reads the buffers directly, and a frame that is filtered
-// once and read many times pays the gather once.
+// FLAT, so a frame that is filtered once and read many times pays the gather
+// once; a run of rising indices is a slice of each column instead.
 static DataFrame take_raw(const DataFrame& b,
                           dstd::Span<const std::int64_t> indices) {
     DataFrame out;
@@ -275,8 +276,29 @@ static DataFrame take_raw(const DataFrame& b, const Series& indices) {
     return out;
 }
 
+DataFrame filter_raw(const DataFrame& b, const Series& mask,
+                     Series& positions) {
+    positions = mask_index_column(mask);
+    const auto* idx = positions.data<std::int64_t>();
+    const dftu_series& m = *mask.handle();
+    DataFrame out;
+    out.names = b.names;
+    // A FLAT Bool mask of the frame's length with no nulls is its own bitmap.
+    if (!m.is_chunked() && m.encoding == Encoding::Flat &&
+        m.type == TypeId::Bool && m.length == b.num_rows() &&
+        !m.validity.block())
+        out.columns = filter_all(b.columns, m.data.data(), m.length, idx,
+                                 positions.length());
+    else
+        out.columns = take_all_ascending(b.columns, idx, positions.length());
+    return out;
+}
+
 DataFrame filter(const DataFrame& b, const Series& mask) {
-    return take(b, mask_index_column(mask));
+    Series positions;
+    DataFrame out = filter_raw(b, mask, positions);
+    index_keep<"take">(b, out);
+    return out;
 }
 
 static DataFrame slice_raw(const DataFrame& b, std::int64_t offset,
@@ -802,13 +824,33 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
     ViewBuilder builder;
     builder.reserve(total);
     for (const Series* p : parts) builder.append_column(*p->handle());
-    return builder.finish(fam, json);
+    Series out = builder.finish(fam, json);
+    // Imported text joined with imported or flat plain text exports as plain
+    // text too.
+    const bool plain =
+        std::any_of(
+            parts.begin(), parts.end(),
+            [](const Series* p) { return p->handle()->view_of_plain(); }) &&
+        std::all_of(parts.begin(), parts.end(), [](const Series* p) {
+            const dftu_series& h = *p->handle();
+            return h.view_of_plain() ||
+                   (h.encoding == Encoding::Flat &&
+                    (h.type == TypeId::String || h.type == TypeId::Binary));
+        });
+    if (plain && out.valid())
+        out.handle()->params.set_view_of_plain(out.handle()->type, true);
+    return out;
 }
 
 }  // namespace
 
 dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts) {
     return concat_parts(parts, false);
+}
+
+dstd::Result<Series> concat_flat_columns(
+    dstd::Span<const Series* const> parts) {
+    return concat_parts(parts, true);
 }
 
 dstd::Result<Series> concat_dictionaries(
@@ -1091,8 +1133,8 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         return out;
     }
 
-    // The value buffer is built in place, one part per task, and adopted by
-    // the result rather than copied into it a second time.
+    // The value buffer is built in place, by ranges of output rows, and adopted
+    // by the result rather than copied into it a second time.
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, *mats.front().handle());
     out->encoding = Encoding::Flat;
@@ -1120,18 +1162,20 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             : byte_width(t).value_or(0);
     out->data = new_buffer(static_cast<std::size_t>(total) * w);
     std::uint8_t* buf = writable(out->data);
+    // Ranges of output rows, so one long part copies on many threads.
     parallel_for(
-        static_cast<std::int64_t>(mats.size()), 1,
-        [&](std::int64_t b, std::int64_t e) {
-            for (std::int64_t i = b; i < e; ++i) {
-                const Series& m = mats[static_cast<std::size_t>(i)];
-                const std::size_t bytes =
-                    static_cast<std::size_t>(m.length()) * w;
-                if (bytes)
-                    std::memcpy(buf + static_cast<std::size_t>(
-                                          starts[static_cast<std::size_t>(i)]) *
-                                          w,
-                                m.data<std::uint8_t>(), bytes);
+        total, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
+            std::size_t i = static_cast<std::size_t>(
+                std::upper_bound(starts.begin(), starts.end(), b) -
+                starts.begin() - 1);
+            for (std::int64_t r = b; r < e; ++i) {
+                const std::int64_t part_end = std::min(e, starts[i + 1]);
+                if (part_end > r)
+                    std::memcpy(buf + static_cast<std::size_t>(r) * w,
+                                mats[i].data<std::uint8_t>() +
+                                    static_cast<std::size_t>(r - starts[i]) * w,
+                                static_cast<std::size_t>(part_end - r) * w);
+                r = part_end;
             }
         });
     return Series{out};
@@ -1692,15 +1736,22 @@ static DataFrame drop_nulls_raw(const DataFrame& b) {
     return take(b, idx);
 }
 
-static DataFrame fill_null_raw(const DataFrame& b, dftu_scalar value) {
+// `b` with each column replaced by `fill(column)`, or shared when `fill`
+// leaves it invalid.
+template <class Fill>
+static DataFrame fill_columns(const DataFrame& b, Fill fill) {
     DataFrame out;
     out.names = b.names;
     out.columns.reserve(b.columns.size());
     for (const Series& c : b.columns) {
-        Series f = c.fillna(value);
+        Series f = fill(c);
         out.columns.push_back(f.valid() ? std::move(f) : c.share());
     }
     return out;
+}
+
+static DataFrame fill_null_raw(const DataFrame& b, dftu_scalar value) {
+    return fill_columns(b, [&](const Series& c) { return c.fillna(value); });
 }
 
 static bool is_float_column(const Series& c) {
@@ -1723,17 +1774,101 @@ static dstd::Result<DataFrame> drop_nans_raw(const DataFrame& b) {
 }
 
 static DataFrame fill_nan_raw(const DataFrame& b, dftu_scalar value) {
-    DataFrame out;
-    out.names = b.names;
-    out.columns.reserve(b.columns.size());
-    for (const Series& c : b.columns) {
-        Series f = c.fill_nan(value);
-        out.columns.push_back(f.valid() ? std::move(f) : c.share());
+    return fill_columns(b, [&](const Series& c) { return c.fill_nan(value); });
+}
+
+// The first row of each distinct key on `subset` (every column when empty),
+// ascending.
+// The first row of each distinct key of a few flat null-free Int64 or Int32
+// columns whose value ranges multiply to a small table, ascending: each of a
+// fixed count of row chunks marks the first row of each key it meets, and the
+// chunks merge in row order. Nullopt for any other shape.
+static dstd::Optional<dstd::Vector<std::int64_t>> dense_first_rows(
+    dstd::Span<const Series* const> cols, std::int64_t n) {
+    constexpr std::size_t MAX_KEYS = 4;
+    constexpr std::int64_t MAX_CELLS = std::int64_t{1} << 14;
+    constexpr std::int64_t MAX_CHUNKS = 64;
+    constexpr std::int64_t MIN_CHUNK_ROWS = std::int64_t{1} << 16;
+    if (cols.empty() || cols.size() > MAX_KEYS || n < MIN_CHUNK_ROWS)
+        return dstd::nullopt;
+    struct Key {
+        const std::int64_t* i64 = nullptr;
+        const std::int32_t* i32 = nullptr;
+        std::int64_t lo = 0, stride = 1;
+    };
+    struct Range {
+        std::int64_t lo, hi;
+    };
+    dstd::Vector<Key> keys(cols.size());
+    std::int64_t cells = 1;
+    for (std::size_t k = 0; k < cols.size(); ++k) {
+        const Series& c = *cols[k];
+        if (c.encoding() != Encoding::Flat || c.null_count() != 0 ||
+            !c.handle()->data.block())
+            return dstd::nullopt;
+        if (c.type() == TypeId::Int64)
+            keys[k].i64 = c.data<std::int64_t>();
+        else if (c.type() == TypeId::Int32)
+            keys[k].i32 = c.data<std::int32_t>();
+        else
+            return dstd::nullopt;
+        const Key& key = keys[k];
+        const Range r = parallel_reduce<Range>(
+            n, std::int64_t{1} << 16, Range{INT64_MAX, INT64_MIN},
+            [&](std::int64_t b, std::int64_t e) {
+                Range out{INT64_MAX, INT64_MIN};
+                for (std::int64_t i = b; i < e; ++i) {
+                    const std::int64_t x = key.i64 ? key.i64[i] : key.i32[i];
+                    out.lo = x < out.lo ? x : out.lo;
+                    out.hi = x > out.hi ? x : out.hi;
+                }
+                return out;
+            },
+            [](const Range& l, const Range& r2) {
+                return Range{l.lo < r2.lo ? l.lo : r2.lo,
+                             l.hi > r2.hi ? l.hi : r2.hi};
+            });
+        // hi >= lo, so the unsigned difference is the exact span.
+        const std::uint64_t span =
+            static_cast<std::uint64_t>(r.hi) - static_cast<std::uint64_t>(r.lo);
+        if (span >= static_cast<std::uint64_t>(MAX_CELLS)) return dstd::nullopt;
+        keys[k].lo = r.lo;
+        keys[k].stride = cells;
+        cells *= static_cast<std::int64_t>(span) + 1;
+        if (cells > MAX_CELLS) return dstd::nullopt;
     }
+    const std::int64_t chunks =
+        std::min(MAX_CHUNKS, (n + MIN_CHUNK_ROWS - 1) / MIN_CHUNK_ROWS);
+    const std::int64_t per = (n + chunks - 1) / chunks;
+    dstd::Vector<std::int64_t> first(static_cast<std::size_t>(chunks * cells),
+                                     INT64_MAX);
+    parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
+        for (std::int64_t c = c0; c < c1; ++c) {
+            std::int64_t* row = first.data() + c * cells;
+            const std::int64_t end = std::min(n, (c + 1) * per);
+            for (std::int64_t i = c * per; i < end; ++i) {
+                std::int64_t code = 0;
+                for (const Key& key : keys)
+                    code += ((key.i64 ? key.i64[i] : key.i32[i]) - key.lo) *
+                            key.stride;
+                if (row[code] == INT64_MAX) row[code] = i;
+            }
+        }
+    });
+    dstd::Vector<std::int64_t> out;
+    for (std::int64_t code = 0; code < cells; ++code)
+        for (std::int64_t c = 0; c < chunks; ++c)
+            if (const std::int64_t at =
+                    first[static_cast<std::size_t>(c * cells + code)];
+                at != INT64_MAX) {
+                out.push_back(at);
+                break;
+            }
+    std::sort(out.begin(), out.end());
     return out;
 }
 
-static dstd::Result<DataFrame> unique_raw(
+static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
     const DataFrame& b, dstd::Span<const dstd::String> subset) {
     const std::int64_t n = b.num_rows();
     dstd::Vector<const Series*> cols;
@@ -1748,16 +1883,44 @@ static dstd::Result<DataFrame> unique_raw(
     }
     dstd::Vector<std::int64_t> idx;
     if (n > 0 && cols.empty()) idx.push_back(0);
-    dstd::Vector<std::int32_t> comb;
-    dstd::Vector<std::int64_t> first;
     for (const Series* col : cols)
         if (value_domain(col->type()) == ValueDomain::None)
             return cell_key_error(col->type());
-    for (std::size_t c = 0; n > 0 && c < cols.size(); ++c) {
-        if (add_value_ids_column(*cols[c]->handle(), c, n, comb, first)) break;
+    // Row numbers past int32 take the column-by-column ids.
+    if (n > std::numeric_limits<std::int32_t>::max()) {
+        dstd::Vector<std::int32_t> comb;
+        for (std::size_t c = 0; c < cols.size(); ++c)
+            if (add_value_ids_column(*cols[c]->handle(), c, n, comb, idx))
+                break;
+        return idx;
     }
-    if (!first.empty()) idx = std::move(first);
-    return take(b, idx);
+    if (dstd::Optional<dstd::Vector<std::int64_t>> few =
+            dense_first_rows(cols, n))
+        return std::move(*few);
+    if (n > 0 && !cols.empty()) {
+        dstd::Vector<const dftu_series*> handles;
+        for (const Series* col : cols) handles.push_back(col->handle());
+        dstd::Vector<std::int32_t> gid;
+        std::size_t groups = 0;
+        key_group_ids(handles, n, gid, groups, &idx);
+        if (idx.empty()) idx = first_rows_of_ids(gid, groups);
+    }
+    return idx;
+}
+
+static dstd::Result<DataFrame> unique_raw(
+    const DataFrame& b, dstd::Span<const dstd::String> subset) {
+    dstd::Result<dstd::Vector<std::int64_t>> idx = unique_positions(b, subset);
+    if (!idx) return idx.error();
+    return take(b, *idx);
+}
+
+dstd::Result<Series> unique_rows(const DataFrame& b,
+                                 dstd::Span<const dstd::String> subset) {
+    dstd::Result<dstd::Vector<std::int64_t>> idx = unique_positions(b, subset);
+    if (!idx) return idx.error();
+    return Series::flat_i64(idx->data(),
+                            static_cast<std::int64_t>(idx->size()));
 }
 
 namespace {
@@ -1869,6 +2032,14 @@ bool with_int_data(const Series& c, F&& f) {
     }
 }
 
+// The ranks of a text sort key, computed once by the caller: `ranks` null
+// when none were computed, and `tried` with null `ranks` when the key has too
+// many distinct values to rank.
+struct KeyRanks {
+    const dstd::Vector<std::int32_t>* ranks = nullptr;
+    bool tried = false;
+};
+
 // The row order of a multi-key sort of integer keys whose value ranges fit
 // together in 64 bits: each key becomes its offset from the end it sorts from
 // (a null one step past the end it goes to), the offsets pack first key
@@ -1876,22 +2047,30 @@ bool with_int_data(const Series& c, F&& f) {
 bool packed_order(dstd::Span<const Series* const> keys,
                   dstd::Span<const std::uint8_t> desc,
                   dstd::Span<const std::uint8_t> nulls_last, std::int64_t n,
-                  dstd::Vector<std::int64_t>& order) {
+                  dstd::Vector<std::int64_t>& order,
+                  dstd::Span<const KeyRanks> text) {
     if (keys.size() < 2 || n == 0) return false;
     dstd::Vector<std::uint64_t> codes(static_cast<std::size_t>(n), 0);
     unsigned used = 0;
     for (std::size_t k = 0; k < keys.size(); ++k) {
         const Series& c = *keys[k];
+        const KeyRanks* ranked =
+            k < text.size() && text[k].ranks ? &text[k] : nullptr;
         const bool has_nulls = c.null_count() > 0;
         const bool down = desc[k] != 0;
         const bool null_high = nulls_last[k] != 0;
-        const bool ok = with_int_data(c, [&](const auto* p) {
+        // A text key packs its ranks, a null rank being negative.
+        auto is_null = [&](std::int64_t i) {
+            return ranked ? (*ranked->ranks)[static_cast<std::size_t>(i)] < 0
+                          : c.is_null(i);
+        };
+        auto pack = [&](const auto* p) {
             using T = std::remove_cv_t<std::remove_pointer_t<decltype(p)>>;
             bool any = false;
             T lo{};
             T hi{};
             for (std::int64_t i = 0; i < n; ++i) {
-                if (has_nulls && c.is_null(i)) continue;
+                if (has_nulls && is_null(i)) continue;
                 if (!any || p[i] < lo) lo = p[i];
                 if (!any || p[i] > hi) hi = p[i];
                 any = true;
@@ -1908,7 +2087,7 @@ bool packed_order(dstd::Span<const Series* const> keys,
             const std::uint64_t null_code = null_high ? top : 0;
             for (std::int64_t i = 0; i < n; ++i) {
                 std::uint64_t code;
-                if (has_nulls && c.is_null(i)) {
+                if (has_nulls && is_null(i)) {
                     code = null_code;
                 } else {
                     const auto v = static_cast<std::uint64_t>(p[i]);
@@ -1920,7 +2099,9 @@ bool packed_order(dstd::Span<const Series* const> keys,
                 out = width == 64 ? code : (out << width) | code;
             }
             return true;
-        });
+        };
+        const bool ok =
+            ranked ? pack(ranked->ranks->data()) : with_int_data(c, pack);
         if (!ok) return false;
     }
     const Series packed = Series::flat(TypeId::Uint64, codes.data(), n);
@@ -1939,15 +2120,21 @@ bool packed_order(dstd::Span<const Series* const> keys,
 bool radix_order(dstd::Span<const Series* const> keys,
                  dstd::Span<const std::uint8_t> desc,
                  dstd::Span<const std::uint8_t> nulls_last, std::int64_t n,
-                 dstd::Vector<std::int64_t>& order) {
-    if (packed_order(keys, desc, nulls_last, n, order)) return true;
+                 dstd::Vector<std::int64_t>& order,
+                 dstd::Span<const KeyRanks> text) {
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        if (i < text.size() && text[i].tried && !text[i].ranks) return false;
+    if (packed_order(keys, desc, nulls_last, n, order, text)) return true;
     dstd::Vector<Series> passes(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const Series& c = *keys[i];
         if (is_string_column(*c.handle())) {
             dstd::Vector<std::int32_t> ranks;
             std::int32_t nranks = 0;
-            if (!string_ranks(c.handle(), ranks, nranks)) return false;
+            if (i < text.size() && text[i].ranks)
+                ranks = *text[i].ranks;
+            else if (!string_ranks(c.handle(), ranks, nranks))
+                return false;
             // A descending pass negates the rank, so the extreme that ends
             // last ascending ends first descending.
             const bool high = (nulls_last[i] != 0) != (desc[i] != 0);
@@ -2072,7 +2259,13 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
             desc[i] = reads[i].desc ? 1 : 0;
             last[i] = reads[i].nulls_last ? 1 : 0;
         }
-        if (radix_order(keys, desc, last, n, order)) return take(b, order);
+        dstd::Vector<KeyRanks> text(keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            text[i].tried = reads[i].text;
+            if (!reads[i].ranks.empty()) text[i].ranks = &reads[i].ranks;
+        }
+        if (radix_order(keys, desc, last, n, order, text))
+            return take(b, order);
     }
     for (std::int64_t i = 0; i < n; ++i) order[static_cast<std::size_t>(i)] = i;
     parallel_stable_sort_indices(order, [&](std::int64_t a, std::int64_t bb) {
@@ -2788,7 +2981,19 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     const std::int64_t* t = tcol.data<std::int64_t>();
     // The grid is anchored on the first time, so a time below the one before
     // would fall before the first window or into the wrong one.
-    {
+    bool descends = true;
+    if (tcol.null_count() == 0) {
+        std::atomic<bool> bad{false};
+        parallel_for(n, std::int64_t{1} << 16,
+                     [&](std::int64_t lo, std::int64_t hi) {
+                         bool down = false;
+                         for (std::int64_t i = lo > 0 ? lo : 1; i < hi; ++i)
+                             down |= t[i] < t[i - 1];
+                         if (down) bad.store(true, std::memory_order_relaxed);
+                     });
+        descends = bad.load(std::memory_order_relaxed);
+    }
+    if (descends) {
         bool seen = false;
         std::int64_t last = 0;
         for (std::int64_t i = 0; i < n; ++i) {
@@ -2831,9 +3036,14 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     // parallel and the value columns are the frame's own, no pair list and
     // no gather.
     if (have_anchor && period == every && tcol.null_count() == 0) {
+        // The window number, dense from 0, folds in fixed lanes by value;
+        // the window starts are put back on the few output rows. Unsigned:
+        // t[i] - start0 can pass INT64_MAX.
         Series keyc{dftu_int64_column(n, [&](std::int64_t i) {
-            return wrap_add(start0,
-                            wrap_mul(wrap_sub(t[i], start0) / every, every));
+            return static_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(t[i]) -
+                 static_cast<std::uint64_t>(start0)) /
+                static_cast<std::uint64_t>(every));
         })};
         dstd::Vector<const Series*> values;
         auto specs = lower_group_aggs_with(
@@ -2848,6 +3058,21 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
         dstd::Result<DataFrame> res =
             group_agg(keyc, values, std::move(*specs), time_col);
         if (!res) return res.error();
+        const dstd::Result<std::int64_t> out_index =
+            require_index(*res, time_col, "group_by_dynamic");
+        if (!out_index) return out_index.error();
+        Series& wcol = res->columns[static_cast<std::size_t>(*out_index)];
+        const Series wflat = flat_copy(wcol);
+        assert(wflat.type() == TypeId::Int64);
+        const std::int64_t windows = wflat.length();
+        const std::int64_t* w = wflat.data<std::int64_t>();
+        dstd::Vector<std::int64_t> starts(static_cast<std::size_t>(windows));
+        for (std::int64_t i = 0; i < windows; ++i)
+            starts[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(
+                static_cast<std::uint64_t>(start0) +
+                static_cast<std::uint64_t>(w[i]) *
+                    static_cast<std::uint64_t>(every));
+        wcol = Series::flat_i64(starts.data(), windows);
         return sort_by(*res, time_col, false);
     }
 

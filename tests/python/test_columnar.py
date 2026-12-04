@@ -557,6 +557,10 @@ def test_series_a2_shift_topk_sample():
     v = _series_from_arrow(pa.array([10, 20, 30, 40], pa.int64()))
     assert v.shift(1).to_arrow().to_pylist() == [None, 10, 20, 30]
     assert v.shift(-1).to_arrow().to_pylist() == [20, 30, 40, None]
+    # Past either end, and the one shift whose negation overflows int64.
+    for n in (4, -4, 9, -9, 2**63 - 1, -(2**63)):
+        assert v.shift(n).to_arrow().to_pylist() == [None] * 4, n
+    assert v.shift(0).to_arrow().to_pylist() == [10, 20, 30, 40]
 
     d = _series_from_arrow(pa.array([50, 10, 90, 30, 70], pa.int64()))
     assert d.top_k(2).to_arrow().to_pylist() == [90, 70]
@@ -1465,3 +1469,76 @@ def test_host_ops_registered_by_name(tmp_path):
     lines = _series_from_arrow(pa.array(["ERROR: full", "INFO: ok", "ERROR: slow"], pa.string()))
     kept = _ext.op_run("dftu.text.line_filter", lines, "ERROR")
     assert pa.array(kept).to_pylist() == ["ERROR: full", "ERROR: slow"]
+
+
+def test_float_min_max_skip_nan_at_any_position():
+    import math
+
+    from dftracer.utils import Series
+
+    for pos in (0, 1, 7, 63, 500, 999):
+        xs = [float(i) for i in range(1000)]
+        xs[pos] = math.nan
+        s = Series.from_list(xs)
+        assert s.min() == (1.0 if pos == 0 else 0.0)
+        assert s.max() == (998.0 if pos == 999 else 999.0)
+    assert math.isnan(Series.from_list([math.nan] * 100).min())
+
+
+def test_float_reductions_skip_nan_with_nulls_and_float32():
+    import math
+
+    from dftracer.utils import DType, Series
+
+    nan = math.nan
+    for xs in ([nan, 1.0, 2.0], [nan, 1.0, 2.0, None], [None, nan, 3.0, 1.0]):
+        for s in (Series.from_list(xs), Series.from_list(xs).cast(DType.FLOAT32)):
+            assert s.min() == 1.0
+            assert s.max() == (3.0 if 3.0 in xs else 2.0)
+            assert s.arg_min() == xs.index(1.0)
+            assert s.arg_max() == xs.index(3.0 if 3.0 in xs else 2.0)
+    # All NaN: the value is NaN and its row is the first valid one, as polars.
+    for xs, row in (([nan, nan], 0), ([None, nan, nan], 1)):
+        s = Series.from_list(xs)
+        assert math.isnan(s.min()) and math.isnan(s.max())
+        assert s.arg_min() == row and s.arg_max() == row
+
+
+def test_float_arg_ops_skip_nan_past_the_simd_blocks():
+    import math
+
+    from dftracer.utils import DType, Series
+
+    xs = [math.nan if i % 3 == 0 else float(i % 997) for i in range(5000)]
+    xs[4001] = -1.0
+    xs[2002] = 5000.0
+    for s in (Series.from_list(xs), Series.from_list(xs).cast(DType.FLOAT32)):
+        assert s.arg_min() == 4001 and s.arg_max() == 2002
+    nulls = [None] + xs
+    s = Series.from_list(nulls)
+    assert s.arg_min() == 4002 and s.arg_max() == 2003
+    only_nan = Series.from_list([math.nan] * 300).cast(DType.FLOAT32)
+    assert math.isnan(only_nan.min()) and only_nan.arg_min() == 0
+
+
+def test_group_min_max_skip_nan_in_the_first_row_of_a_group():
+    import math
+
+    from dftracer.utils import DataFrame
+
+    nan = math.nan
+    table = pa.table({"k": [1, 1, 1, 2, 2, 3, 3], "v": [nan, 2.0, 1.0, 5.0, nan, nan, nan]})
+    frame = DataFrame.from_arrow(table)
+    lazy = (
+        frame.lazy()
+        .group_by("k")
+        .agg(col("v").min().alias("lo"), col("v").max().alias("hi"))
+        .collect()
+        .sort("k")
+    )
+    assert lazy["lo"].to_list()[:2] == [1.0, 5.0]
+    assert lazy["hi"].to_list()[:2] == [2.0, 5.0]
+    assert math.isnan(lazy["lo"].to_list()[2]) and math.isnan(lazy["hi"].to_list()[2])
+    eager = frame.groupby("k")["v"].agg(["min", "max"])
+    assert eager["min"].to_list()[:2] == [1.0, 5.0]
+    assert eager["max"].to_list()[:2] == [2.0, 5.0]

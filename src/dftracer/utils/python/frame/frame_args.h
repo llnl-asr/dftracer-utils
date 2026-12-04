@@ -195,6 +195,19 @@ struct ReduceSpecsArgs {
     }
 };
 
+// unique(subset=None): None keeps `subset` empty, which keys on every column.
+struct SubsetArgs {
+    dstd::Vector<dstd::String> subset;
+
+    template <class Names>
+    bool parse(PyObject* args, PyObject* kwds, Names names_from_obj) {
+        PyObject* subset_obj = Py_None;
+        if (!core::parse_kw<"|O">(args, kwds, {"subset"}, &subset_obj))
+            return false;
+        return subset_obj == Py_None || names_from_obj(subset_obj, subset);
+    }
+};
+
 struct JoinArgs {
     PyObject* other = nullptr;
     dataframe::JoinHow how = dataframe::JoinHow::Inner;

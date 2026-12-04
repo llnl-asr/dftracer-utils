@@ -125,6 +125,11 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT ${peak_timeout}
                                                           RUN_SERIAL TRUE)
   endif()
+  # A thread polls live bytes for the peak; under a parallel run it gets too
+  # little CPU and misses the peak, so it runs serially.
+  if(bin_exec STREQUAL "test_group_by_memory")
+    set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
+  endif()
 endforeach()
 
 # ##############################################################################

@@ -1076,6 +1076,7 @@ using dftracer::utils::dataframe::TypeId;
 dftu_series* dftu_series_abs(const dftu_series* a) {
     // A bool is its own absolute value, as pandas gives, in any encoding.
     if (a && a->type == TypeId::Bool) return dftu_series_share(a);
+    DFTU_PER_CHUNK(a, dftu_series_abs);
     DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_abs);
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_abs(flat_a));
 
@@ -1092,6 +1093,7 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
                               dftu_scalar hi) {
     using namespace dftracer::utils::dataframe;
     if (!a) return nullptr;
+    DFTU_PER_CHUNK(a, dftu_series_clip, lo, hi);
     DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_clip, lo, hi);
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_clip(flat_a, lo, hi));
     DFTU_HALF_OPERAND(a, wide,
@@ -1111,6 +1113,7 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
 // the kernel and whether Bool is a valid input.
 #define DFTRACER_UTILS_FLAT_UNARY_ENTRY(entry, kernel, NOT_BOOL)     \
     dftu_series* entry(const dftu_series* a) {                       \
+        DFTU_PER_CHUNK(a, entry);                                    \
         DFTU_DICTIONARY_ELEMENTWISE(a, entry);                       \
         DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                 \
                                                                      \
@@ -1434,6 +1437,7 @@ static dftu_series* widen_numeric_f64(const dftu_series* a) {
 // place, so one body spells all three.
 #define DFTRACER_UTILS_F64_KERNEL_ENTRY(entry, kernel)   \
     dftu_series* entry(const dftu_series* a) {           \
+        DFTU_PER_CHUNK(a, entry);                        \
         DFTU_DICTIONARY_ELEMENTWISE(a, entry);           \
         DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));     \
                                                          \
@@ -1457,6 +1461,7 @@ DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_log, LogKernel)
 // lose every digit; libm gives them, one value at a time.
 #define DFTRACER_UTILS_F64_SCALAR_ENTRY(entry, fn)                    \
     dftu_series* entry(const dftu_series* a) {                        \
+        DFTU_PER_CHUNK(a, entry);                                     \
         DFTU_DICTIONARY_ELEMENTWISE(a, entry);                        \
         DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                  \
                                                                       \
@@ -1506,6 +1511,7 @@ dftu_series* math_unary(const dftu_series* a, F f) {
 // The libm unary ops differ only in the call they make on each value.
 #define DFTRACER_UTILS_MATH_UNARY(entry, expr)             \
     dftu_series* entry(const dftu_series* a) {             \
+        DFTU_PER_CHUNK(a, entry);                          \
         DFTU_DICTIONARY_ELEMENTWISE(a, entry);             \
         DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));       \
         return math_unary(a, [](auto x) { return expr; }); \

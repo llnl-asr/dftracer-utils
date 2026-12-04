@@ -550,7 +550,9 @@ class Series {
     /// string, sum of a timestamp) returns an InvalidArgument error naming the
     /// operation and the type; it never returns 0 for a refusal. A column with
     /// no valid row gives sum 0, and min and max a NULL scalar (no value); the
-    /// refusal of a type comes first.
+    /// refusal of a type comes first. min, max, arg_min and arg_max skip a
+    /// float NaN; only NaN gives NaN, and the first non-null row for the arg
+    /// ops.
     dstd::Result<Scalar> sum() const;
     dstd::Result<Scalar> min() const;
     dstd::Result<Scalar> max() const;
@@ -761,6 +763,12 @@ class Series {
     Series materialize() const;
     /// Keep the rows where the bit-packed Bool `mask` (same length) is true.
     Series filter(const Series& mask) const;
+    /// The rows where this Bool column is true, as an Int64 column of their
+    /// positions: the rows filter() keeps with it as the mask.
+    Series arg_true() const;
+    /// The positions of the `k` largest values (smallest when `largest` is
+    /// false), best first, as an Int64 column: the rows topk() keeps.
+    Series arg_topk(std::int64_t k, bool largest) const;
     /// Per row, this column's value where `mask` is true, else `other`'s
     /// (`mask ? this : other`); both must share a type and length. Columns
     /// that carry row labels must carry the same ones (@ref same_labels): an

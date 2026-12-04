@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
+#include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -411,6 +412,18 @@ Series Series::filter(const Series& mask) const {
     return through_frame(*this, [&](const DataFrame& f) {
         return dstd::Result<DataFrame>(f.filter(mask));
     });
+}
+
+Series Series::arg_true() const {
+    if (!valid() || type() != TypeId::Bool) return Series{};
+    if (has_index()) return mask_index_column(without_index());
+    return mask_index_column(*this);
+}
+
+Series Series::arg_topk(std::int64_t k, bool largest) const {
+    if (!valid()) return Series{};
+    if (has_index()) return topk_indices(without_index(), k, largest);
+    return topk_indices(*this, k, largest);
 }
 
 Series Series::drop_nulls() const {

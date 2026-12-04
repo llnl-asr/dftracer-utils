@@ -689,7 +689,8 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
 
     def to_arrow(self) -> pa.Array:
         """This column as a ``pyarrow.Array`` (zero-copy via the C Data
-        Interface)."""
+        Interface). Text that ``from_arrow`` read as ``string`` or ``binary``
+        is held as views and copied back into that type."""
         return _require_pyarrow().array(self)
 
     def to_pandas(self, *, arrow: bool = False, nullable: bool = False) -> pd.Series:

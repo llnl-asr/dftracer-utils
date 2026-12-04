@@ -382,7 +382,14 @@ static void check_quantile_against_series(std::int64_t n) {
             CAPTURE(n);
             CAPTURE(static_cast<int>(interp));
             CAPTURE(q);
-            CHECK(r.column("q").data<double>()[0] == sv.quantile(q, interp));
+            // pandas' group formula sends a half rank to the even one, where
+            // the Series form rounds it up; the values are 0 .. n-1.
+            if (interp == Interpolation::Nearest)
+                CHECK(r.column("q").data<double>()[0] ==
+                      std::nearbyint(q * static_cast<double>(n - 1)));
+            else
+                CHECK(r.column("q").data<double>()[0] ==
+                      sv.quantile(q, interp));
         }
     }
 }

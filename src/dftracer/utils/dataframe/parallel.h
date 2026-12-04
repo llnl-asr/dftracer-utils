@@ -18,7 +18,9 @@ namespace dftracer::utils::dataframe {
 
 /// A backend runs `body(body_ctx, begin, end)` over disjoint sub-ranges
 /// covering [0, n), possibly concurrently, and returns only when all have
-/// finished. `grain` is the chunk size the caller suggests.
+/// finished. `grain` is the chunk size the caller suggests. Each sub-range
+/// must start at a multiple of `grain`: callers index per-chunk slots by
+/// `begin / grain`.
 using ParallelForFn = void (*)(void* ctx, std::int64_t n, std::int64_t grain,
                                void (*body)(void* body_ctx, std::int64_t begin,
                                             std::int64_t end),

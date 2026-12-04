@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -412,7 +413,9 @@ dstd::Vector<DataFrame> frame_parts(const DataFrame& frame) {
             for (std::size_t i = 0; per_chunk && i < ncolumns; ++i) {
                 part.columns.emplace_back(
                     dftu_series_chunk(frame.columns[i].handle(), k));
-                per_chunk = part.columns.back().is_flat() &&
+                per_chunk = (part.columns.back().is_flat() ||
+                             part.columns.back().encoding() ==
+                                 dataframe::Encoding::View) &&
                             part.columns.back().length() ==
                                 part.columns.front().length();
                 // One stream schema describes every batch, so the chunks of a
@@ -486,6 +489,19 @@ dstd::Unexpected<dstd::Error> stream_error(ArrowArrayStream* in,
     if (text == nullptr || *text == '\0')
         return common::make_error(common::ErrorCode::Io, what);
     return common::make_error(common::ErrorCode::Io, text);
+}
+
+// Reads the schema of `in` into `schema`, an error naming `read_failed` when
+// the read fails, and `NotStruct` when the schema is not a struct.
+template <dstd::FixedString NotStruct>
+dstd::Result<void> read_struct_schema(ArrowArrayStream* in, SchemaOwner& schema,
+                                      dstd::StringView read_failed) {
+    if (in->get_schema(in, schema.get()) != 0)
+        return stream_error(in, read_failed);
+    if (!detail::is_struct(schema.get()))
+        return common::make_error<NotStruct>(
+            common::ErrorCode::InvalidArgument);
+    return {};
 }
 
 /// The indexes of the columns `projection` names, in its order.
@@ -842,21 +858,27 @@ dstd::Result<Series> series_from_arrow_stream(ArrowArrayStream* in) {
         if (!column.valid()) return series_type_error();
         return column;
     }
-    return dataframe::chunked_column(std::move(parts));
+    dstd::Result<Series> column = dataframe::chunked_column(std::move(parts));
+    if (!column) return column;
+    // Text is held as 16-byte views into the Arrow buffers, as polars holds
+    // it: a gather moves one view a row and no text bytes.
+    if (Series views = dataframe::text_views(*column); views.valid())
+        return views;
+    return column;
 }
 
-dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in) {
+dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
+                                                    bool rechunk) {
     if (in == nullptr)
         return common::make_error<"dataframe_from_arrow_stream: no stream">(
             common::ErrorCode::InvalidArgument);
     StreamOwner stream(in);
     SchemaOwner schema;
-    if (in->get_schema(in, schema.get()) != 0)
-        return stream_error(in, "dataframe_from_arrow_stream: read the schema");
-    if (!detail::is_struct(schema.get()))
-        return common::make_error<
+    if (auto read = read_struct_schema<
             "dataframe_from_arrow_stream: not a struct stream">(
-            common::ErrorCode::InvalidArgument);
+            in, schema, "dataframe_from_arrow_stream: read the schema");
+        !read)
+        return read.error();
     const std::int64_t columns = schema.get()->n_children;
     dstd::Vector<DataFrame> parts;
     for (;;) {
@@ -904,8 +926,38 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in) {
                     out.names[i]);
             chunks.push_back(std::move(part.columns[i]));
         }
+        const bool dictionary =
+            chunks.front().encoding() == dataframe::Encoding::Dictionary;
         auto column = dataframe::chunked_column(std::move(chunks));
         if (!column) return dstd::Unexpected<dstd::Error>(column.error());
+        // Text is held as 16-byte views into the Arrow buffers, as polars
+        // holds it: a gather moves one view a row and no text bytes, and the
+        // batches join with no copy of the text.
+        if (rechunk || column->encoding() != dataframe::Encoding::Chunked) {
+            if (Series views = dataframe::text_views(*column); views.valid()) {
+                out.columns.push_back(std::move(views));
+                continue;
+            }
+        }
+        // A nested column keeps its batches; joining its children costs more
+        // than the kernels lose reading it in chunks. Dictionaries join as one
+        // dictionary; any other column is copied into one buffer of its type.
+        if (rechunk && column->encoding() == dataframe::Encoding::Chunked &&
+            !dataframe::is_nested(column->type())) {
+            if (dictionary) {
+                auto joined = dataframe::join_chunks(*column);
+                if (!joined)
+                    return dstd::Unexpected<dstd::Error>(joined.error());
+                column = std::move(*joined);
+            } else {
+                column = column->materialize();
+                if (!column->valid())
+                    return common::make_error<
+                        "dataframe_from_arrow_stream: column {} '{}' could not "
+                        "be joined">(common::ErrorCode::InvalidArgument, i,
+                                     out.names[i]);
+            }
+        }
         out.columns.push_back(std::move(*column));
     }
     out.row_index = std::move(parts.front().row_index);
@@ -918,12 +970,11 @@ dstd::Result<LazyFrame> lazyframe_from_arrow_stream(ArrowArrayStream* in) {
             common::ErrorCode::InvalidArgument);
     StreamOwner stream(in);
     SchemaOwner declared;
-    if (in->get_schema(in, declared.get()) != 0)
-        return stream_error(in, "lazyframe_from_arrow_stream: read the schema");
-    if (!detail::is_struct(declared.get()))
-        return common::make_error<
+    if (auto read = read_struct_schema<
             "lazyframe_from_arrow_stream: not a struct stream">(
-            common::ErrorCode::InvalidArgument);
+            in, declared, "lazyframe_from_arrow_stream: read the schema");
+        !read)
+        return read.error();
     const std::int64_t columns = declared.get()->n_children;
     Schema schema;
     schema.fields.reserve(static_cast<std::size_t>(columns));

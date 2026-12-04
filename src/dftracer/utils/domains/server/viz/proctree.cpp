@@ -143,7 +143,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
             }
             if (!s.has_pid || !s.has_ts) return;
             const std::int64_t pid = s.pid;
-            const auto ts = static_cast<std::uint64_t>(s.ts);
+            const auto ts = saturate_u64(s.ts);
             auto it = acc.first_ts.find(pid);
             if (it == acc.first_ts.end())
                 acc.first_ts.emplace(pid, ts);
@@ -156,14 +156,13 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
             if (!args.error() && args.is_object()) {
                 auto ppr = args["ppid"];
                 if (!ppr.error()) {
-                    auto pp = static_cast<std::int64_t>(
-                        json_number(ppr.value_unsafe()));
+                    auto pp = saturate_i64(json_number(ppr.value_unsafe()));
                     if (pp > 0 && pp != pid) acc.ppid[pid] = pp;
                 }
                 auto rr = args["ret"];
                 if (!rr.error()) {
                     ret = json_number(rr.value_unsafe());
-                    child = static_cast<std::int64_t>(ret);
+                    child = saturate_i64(ret);
                 }
                 auto hr = args["hhash"];
                 if (!hr.error() && hr.is_string() &&

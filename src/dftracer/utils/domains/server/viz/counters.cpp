@@ -49,6 +49,36 @@ static dstd::String serve_counters_from_summary(
         write[oi] += level.write_bytes[f];
         ops[oi] += level.ops[f];
     }
+    // The levels cover the traced run; I/O records outside it are in
+    // long_events and count at their own time, as the summary build would.
+    simdjson::dom::parser parser;
+    for (const auto& sp : s.long_events) {
+        const auto ts = static_cast<double>(sp.begin);
+        if ((ts >= static_cast<double>(s.t_begin) &&
+             ts < static_cast<double>(s.t_end)) ||
+            ts < begin_abs || ts >= end_abs)
+            continue;
+        const long oi = static_cast<long>((ts - begin_abs) / bucket_us_out);
+        if (oi < 0 || oi >= buckets) continue;
+        auto root = parser.parse(simdjson::padded_string(sp.json));
+        if (root.error()) continue;
+        auto cr = root.value_unsafe()["cat"];
+        if (cr.error() || !cr.is_string()) continue;
+        const dstd::StringView cat = cr.get_string().value_unsafe();
+        if (cat != "POSIX" && cat != "STDIO" && cat != "IO") continue;
+        ops[oi] += 1;
+        auto ret = root.value_unsafe()["args"]["ret"];
+        const double bytes = ret.error() ? 0 : json_number(ret.value_unsafe());
+        if (!(bytes > 0)) continue;
+        auto nr = root.value_unsafe()["name"];
+        const dstd::StringView name = !nr.error() && nr.is_string()
+                                          ? nr.get_string().value_unsafe()
+                                          : dstd::StringView{};
+        if (name.find("write") != dstd::StringView::npos)
+            write[oi] += bytes;
+        else if (name.find("read") != dstd::StringView::npos)
+            read[oi] += bytes;
+    }
     return serialize_counters_body(
         read, write, ops, original_begin, original_end, buckets,
         bucket_us_out * dftracer::utils::trace::time_metric_us_scale(metric),

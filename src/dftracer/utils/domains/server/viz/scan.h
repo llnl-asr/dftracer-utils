@@ -154,6 +154,17 @@ inline std::uint64_t saturate_u64(double v) {
     return static_cast<std::uint64_t>(v);
 }
 
+/// @p v as an int64, for a pid or a tid: NaN gives 0 and values past the
+/// range give the nearest end.
+inline std::int64_t saturate_i64(double v) {
+    if (v != v) return 0;
+    if (v >= 9223372036854775808.0)
+        return std::numeric_limits<std::int64_t>::max();
+    if (v < -9223372036854775808.0)
+        return std::numeric_limits<std::int64_t>::min();
+    return static_cast<std::int64_t>(v);
+}
+
 /// @p us microseconds in the trace's native unit, as TraceIndex::us_to_native
 /// gives for a whole value, also for a negative or outsized one. A
 /// microsecond trace keeps the value as it is.

@@ -138,11 +138,26 @@ TimeBin& AggregationFold::bin_of(Slot& slot, std::uint64_t pid,
     std::uint32_t t = slot.last_thread;
     if (t >= slot.threads.size() || slot.threads[t].pid != pid ||
         slot.threads[t].tid != tid) {
-        t = 0;
-        while (t < slot.threads.size() &&
-               (slot.threads[t].pid != pid || slot.threads[t].tid != tid))
-            ++t;
+        // A scan per new thread is quadratic in the thread count.
+        constexpr std::size_t SCAN_THREADS = 16;
+        if (slot.threads.size() <= SCAN_THREADS) {
+            t = 0;
+            while (t < slot.threads.size() &&
+                   (slot.threads[t].pid != pid || slot.threads[t].tid != tid))
+                ++t;
+        } else {
+            if (slot.thread_of.empty())
+                for (std::uint32_t i = 0; i < slot.threads.size(); ++i)
+                    slot.thread_of.emplace(
+                        ThreadKey{slot.threads[i].pid, slot.threads[i].tid}, i);
+            auto it = slot.thread_of.find(ThreadKey{pid, tid});
+            t = it == slot.thread_of.end()
+                    ? static_cast<std::uint32_t>(slot.threads.size())
+                    : it->second;
+        }
         if (t == slot.threads.size()) {
+            if (!slot.thread_of.empty())
+                slot.thread_of.emplace(ThreadKey{pid, tid}, t);
             slot.threads.push_back(
                 {pid, tid, static_cast<std::uint32_t>(bins.size())});
             bins.push_back(TimeBin{pid, tid, bin});
@@ -216,6 +231,7 @@ void AggregationFold::close_slot(Slot& slot, dstd::Vector<Closed>& into) {
     into.push_back(std::move(closed));
     slot.partial.clear();
     slot.threads.clear();
+    slot.thread_of.clear();
     slot.last_thread = 0;
     slot.used = false;
 }

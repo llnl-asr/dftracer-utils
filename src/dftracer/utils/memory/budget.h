@@ -29,10 +29,11 @@ std::size_t detect_available_memory();
  * budget while the job runs.
  *
  * The smallest budget of the scopes alive, rounded down to a power of two,
- * sets the bound, which stays within detail::IDLE_BACKED_MIN and
- * detail::IDLE_BACKED_CAP. A budget whose quarter reaches
- * detail::IDLE_BACKED_CAP changes nothing. Thread-safe and lock-free, so a
- * scope may end on another thread than the one that made it.
+ * sets the bound of the heaps' freed pages, within detail::IDLE_BACKED_MIN and
+ * detail::IDLE_BACKED_CAP, and of the cached large runs, at most
+ * detail::LARGE_IDLE_CAP. A budget whose quarter
+ * reaches detail::LARGE_IDLE_CAP changes nothing. Thread-safe and lock-free, so
+ * a scope may end on another thread than the one that made it.
  */
 class JobBudgetScope {
    public:

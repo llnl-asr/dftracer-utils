@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/asan.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -37,6 +38,8 @@ const int DECAY_SET = ::setenv(constants::DECAY_MS_ENV, "1000", 0);
 
 constexpr std::size_t KIB = 1024;
 constexpr std::size_t MIB = 1024 * KIB;
+// Past LARGE_MAX, so it is mapped alone and unmapped when freed.
+constexpr std::size_t HUGE_RUN = LARGE_MAX + 36 * MIB;
 
 std::size_t live() { return page_stats().live; }
 std::size_t reserved() { return page_stats().reserved; }
@@ -115,9 +118,9 @@ TEST_CASE("counters scenario" * doctest::skip()) {
         snap();
         void* l = detail::page_allocate(2 * MIB, 16);
         snap();
-        void* h = detail::page_allocate(100 * MIB, 16);
+        void* h = detail::page_allocate(HUGE_RUN, 16);
         snap();
-        detail::page_deallocate(h, 100 * MIB);
+        detail::page_deallocate(h, HUGE_RUN);
         snap();
         detail::page_deallocate(m, 100000);
         snap();
@@ -142,7 +145,7 @@ TEST_CASE("counters scenario" * doctest::skip()) {
         CHECK(seen[i].reserved - seen[0].reserved == r);
     };
     const std::size_t span = detail::HEAP_SPAN_SIZE;
-    const std::size_t big = huge_bytes(100 * MIB);
+    const std::size_t big = huge_bytes(HUGE_RUN);
     const std::size_t run = 2 * MIB;
     const std::size_t mapped = run + HEAP_PAGE_SIZE;
     const std::size_t heap = HEAP_PAGE_SIZE;
@@ -152,7 +155,7 @@ TEST_CASE("counters scenario" * doctest::skip()) {
     expect(2, 224, heap + span);
     expect(3, small, heap + span);
     expect(4, small + run, heap + span + mapped);
-    expect(5, small + run + 100 * MIB, heap + span + mapped + big);
+    expect(5, small + run + HUGE_RUN, heap + span + mapped + big);
     expect(6, small + run, heap + span + mapped);
     expect(7, 224 + run, heap + span + mapped);
     expect(8, 224, heap + span + mapped);
@@ -239,7 +242,7 @@ TEST_CASE("the tier boundaries pick small, medium, large and huge") {
         CHECK(reserved() - before <= HEAP_PAGE_SIZE);
     }
     CHECK(large_run(MEDIUM_MAX + 1) == MIB + 128 * KIB);
-    CHECK(large_run(LARGE_MAX) == 64 * MIB);
+    CHECK(large_run(LARGE_MAX) == LARGE_MAX);
 
     std::size_t before_huge = reserved();
     void* huge = page_allocate(LARGE_MAX + 1, 16);
@@ -359,8 +362,8 @@ TEST_CASE("an emptied page serves another class") {
 TEST_CASE("a huge block grows and keeps its contents") {
     std::size_t base_live = live();
     std::size_t base_reserved = reserved();
-    std::size_t old_size = 80 * MIB;
-    std::size_t new_size = 160 * MIB;
+    std::size_t old_size = HUGE_RUN;
+    std::size_t new_size = 2 * HUGE_RUN;
     auto* p = static_cast<unsigned char*>(page_allocate(old_size, 64));
     for (std::size_t i = 0; i < old_size; i += 1 * MIB) p[i] = 0x11;
     p[old_size - 1] = 0x22;
@@ -760,7 +763,7 @@ TEST_CASE("budget purge scenario" * doctest::skip()) {
     fresh_process::announce();
     // Runs below the purge size stay backed when freed, so the budget check
     // is what purges them.
-    constexpr std::size_t RUN = LARGE_PURGE_SIZE / 2;
+    constexpr std::size_t RUN = 4 * MIB;
     constexpr std::size_t CACHED = 32 * MIB;
     constexpr std::size_t NEXT = 8 * MIB;
     std::vector<void*> runs;
@@ -775,13 +778,129 @@ TEST_CASE("budget purge scenario" * doctest::skip()) {
     configure(c);
     const std::size_t purged_before = page_budget_purged();
 
-    // The cached runs are classes below 8 MiB, so the map is new.
+    // The cached runs are a class below 8 MiB, so the map is new.
     void* next = page_allocate(NEXT, 16);
     CHECK(page_budget_purged() > purged_before);
     CHECK(reserved() <= budget);
     CHECK(reserved() <= budget + large_run(NEXT));
     page_deallocate(next, NEXT);
     configure(Config{});
+}
+
+TEST_CASE("freed large runs stay backed only under their cap") {
+    // No decay may purge a cached run while the child runs.
+    ::setenv(constants::DECAY_MS_ENV, "86400000", 1);
+    fresh_process::Result result = fresh_process::run("large idle scenario");
+    ::setenv(constants::DECAY_MS_ENV, "1000", 1);
+    CHECK(result.ok());
+}
+
+TEST_CASE("large idle scenario" * doctest::skip()) {
+    fresh_process::announce();
+    // A whole size class, so a cached run holds exactly RUN backed bytes.
+    constexpr std::size_t RUN = 32 * MIB;
+    constexpr std::size_t FIT = LARGE_IDLE_CAP / RUN;
+    REQUIRE(large_run(RUN) == RUN);
+    REQUIRE(RUN < LARGE_PURGE_SIZE);
+    // No heap block is freed between the reads, so only the runs move the sum.
+    void* runs[FIT + 2];
+    const std::size_t base = page_idle_backed();
+    auto idle = [&] { return page_idle_backed() - base; };
+    auto fill = [&runs](std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i) {
+            runs[i] = page_allocate(RUN, 16);
+            touch(runs[i], RUN);
+        }
+        for (std::size_t i = 0; i < count; ++i) page_deallocate(runs[i], RUN);
+    };
+    // Two runs past the cap are purged when freed.
+    fill(FIT + 2);
+    CHECK(idle() == FIT * RUN);
+    // A run taken from the cache is no longer idle, and comes back. A warm
+    // run is the same mapping, and taking it backs no new page.
+    const std::size_t held = reserved();
+    void* p = page_allocate(RUN, 16);
+    CHECK(idle() == (FIT - 1) * RUN);
+    CHECK(reserved() == held);
+    bool cached = false;
+    for (void* r : runs) cached |= r == p;
+    CHECK(cached);
+    page_deallocate(p, RUN);
+    CHECK(idle() == FIT * RUN);
+    CHECK(reserved() == held);
+    // A lower cap purges the cached runs past it at once, and keeps only what
+    // fits under it after.
+    page_set_idle_cap(RUN);
+    CHECK(idle() == RUN);
+    fill(FIT + 2);
+    CHECK(idle() == RUN);
+    page_set_idle_cap(LARGE_IDLE_CAP);
+    // A job budget caps them at a quarter of it, from the scope's start.
+    fill(FIT);
+    CHECK(idle() == FIT * RUN);
+    {
+        const dftracer::utils::memory::JobBudgetScope job(4 * RUN);
+        CHECK(idle() == RUN);
+    }
+    // Trim purges the cached runs and their count.
+    page_trim(Mode::All);
+    CHECK(page_idle_backed() <= base);
+}
+
+TEST_CASE("a cold cached run passes the hard cap as a new map does") {
+    CHECK(fresh_process::run("cold run cap scenario").ok());
+}
+
+TEST_CASE("cold run cap scenario" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t RUN = 32 * MIB;
+    REQUIRE(large_run(RUN) == RUN);
+    void* p = page_allocate(RUN, 16);
+    touch(p, RUN);
+    page_deallocate(p, RUN);
+    // The trim leaves the run cached cold, with its header page backed.
+    page_trim(Mode::All);
+    Config c;
+    c.hard_cap = reserved() + RUN / 2;
+    configure(c);
+    CHECK(page_try_allocate(RUN, 16) == nullptr);
+    CHECK(reserved() <= c.hard_cap);
+    configure(Config{});
+    void* q = page_allocate(RUN, 16);
+    CHECK(q == p);
+    page_deallocate(q, RUN);
+}
+
+TEST_CASE("freed small pages past their cap leave warm large runs cached") {
+    ::setenv(constants::DECAY_MS_ENV, "86400000", 1);
+    fresh_process::Result result = fresh_process::run("small relief scenario");
+    ::setenv(constants::DECAY_MS_ENV, "1000", 1);
+    CHECK(result.ok());
+}
+
+TEST_CASE("small relief scenario" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t RUN = 32 * MIB;
+    constexpr std::size_t BLOCK = 512 * KIB;
+    constexpr std::size_t BLOCKS = 2 * IDLE_BACKED_CAP / BLOCK;
+    void* run = page_allocate(RUN, 16);
+    touch(run, RUN);
+    page_deallocate(run, RUN);
+    REQUIRE(page_idle_backed() >= RUN);
+    std::vector<void*> blocks;
+    for (std::size_t i = 0; i < BLOCKS; ++i) {
+        blocks.push_back(page_allocate(BLOCK, 16));
+        touch(blocks.back(), BLOCK);
+    }
+    // Past the relief age, so a relief pass would purge any cache entry.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    for (void* b : blocks) page_deallocate(b, BLOCK);
+    // A warm run leaves the idle count when taken; a purged one is not in it.
+    const std::size_t idle = page_idle_backed();
+    void* again = page_allocate(RUN, 16);
+    CHECK(again == run);
+    CHECK(idle - page_idle_backed() == RUN);
+    page_deallocate(again, RUN);
 }
 
 TEST_CASE("mapping under the budget purges nothing") {

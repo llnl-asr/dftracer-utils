@@ -71,8 +71,7 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
             if (ti.error() || pp.error()) continue;
             const double us = json_number(ti.value_unsafe()) * 1000.0;
             if (!(us > 0) || !std::isfinite(us)) continue;
-            const auto pid =
-                static_cast<std::int64_t>(json_number(pp.value_unsafe()));
+            const auto pid = saturate_i64(json_number(pp.value_unsafe()));
             const auto [it, fresh] = found.try_emplace(pid, us);
             if (!fresh && !(it->second == us))
                 clash.insert_or_assign(pid, true);
@@ -108,8 +107,7 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
             us_to_native_value(index, json_number(us.value_unsafe()));
         if (native > 0 && std::isfinite(native))
             windows.by_pid.insert_or_assign(
-                static_cast<std::int64_t>(json_number(pid.value_unsafe())),
-                native);
+                saturate_i64(json_number(pid.value_unsafe())), native);
     }
     co_return dstd::Result<void>{};
 }
@@ -298,7 +296,11 @@ static dstd::String serve_density_from_summary(
             if (cell.name_id < s.names.size()) a.name = s.names[cell.name_id];
         }
     };
+    // The levels cover the traced run; long_events hold the records outside.
+    const bool in_levels = end_abs > static_cast<double>(s.t_begin) &&
+                           begin_abs < static_cast<double>(s.t_end);
     for (const auto& lane : level.lanes) {
+        if (!in_levels) break;
         if (has_pid && lane.pid != want_pid) continue;
         if (has_tid && lane.tid != want_tid) continue;
         auto lo = std::lower_bound(lane.buckets.begin(), lane.buckets.end(),
@@ -353,8 +355,10 @@ static dstd::String serve_density_from_summary(
     for (const auto& sp : s.long_events) {
         if (has_pid && sp.pid != want_pid) continue;
         if (has_tid && sp.tid != want_tid) continue;
-        if (static_cast<double>(sp.end) <= begin_abs ||
-            static_cast<double>(sp.begin) >= end_abs)
+        // A record of no length at the window's start still lies in it.
+        if (static_cast<double>(sp.begin) >= end_abs ||
+            (static_cast<double>(sp.end) <= begin_abs &&
+             static_cast<double>(sp.begin) < begin_abs))
             continue;
         if (static_cast<double>(sp.end - sp.begin) >= threshold)
             wide.push_back(&sp);

@@ -306,8 +306,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
             if (is_agg) {
                 std::int64_t pid = 0;
                 if (auto pr = root["pid"]; !pr.error())
-                    pid = static_cast<std::int64_t>(
-                        json_number(pr.value_unsafe()));
+                    pid = saturate_i64(json_number(pr.value_unsafe()));
                 const double interval_native = windows.of(pid);
                 if (!(interval_native > 0)) return;
                 double lo = std::max(begin, ts);

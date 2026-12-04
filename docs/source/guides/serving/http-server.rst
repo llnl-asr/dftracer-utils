@@ -257,7 +257,7 @@ Most routes take a required ``begin`` and ``end`` microsecond window and a ``sum
      - Sub-pixel events bucketed into density blocks. Extra: ``width``
        (default ``1920``); ``summary`` defaults to ``2`` here.
    * - ``/api/viz/breaks``
-     - Globally-idle time gaps and multi-run detection. Param:
+     - Globally-idle time gaps, multi-run detection and the traced run. Param:
        ``ts_normalize`` (default ``1``).
    * - ``/api/viz/counters``
      - Read/write bytes and I/O op counts per time bucket.

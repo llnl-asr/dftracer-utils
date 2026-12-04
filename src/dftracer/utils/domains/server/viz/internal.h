@@ -59,10 +59,10 @@ inline bool parse_event_scalars(simdjson::dom::element root,
             out.dur = json::json_number(v);
             out.has_dur = true;
         } else if (k == "pid") {
-            out.pid = static_cast<std::int64_t>(json::json_number(v));
+            out.pid = saturate_i64(json::json_number(v));
             out.has_pid = true;
         } else if (k == "tid") {
-            out.tid = static_cast<std::int64_t>(json::json_number(v));
+            out.tid = saturate_i64(json::json_number(v));
         } else if (k == "name") {
             if (v.is_string()) out.name = v.get_string().value_unsafe();
         } else if (k == "cat") {
@@ -106,12 +106,12 @@ inline bool parse_event_scalars(json::Value& root, EventScalars& out) {
             out.has_dur = true;
         } else if (k == "pid") {
             if (out.has_pid) return;
-            out.pid = static_cast<std::int64_t>(value_number(v));
+            out.pid = saturate_i64(value_number(v));
             out.has_pid = true;
         } else if (k == "tid") {
             if (seen_tid) return;
             seen_tid = true;
-            out.tid = static_cast<std::int64_t>(value_number(v));
+            out.tid = saturate_i64(value_number(v));
         } else if (k == "name") {
             if (seen_name) return;
             seen_name = true;

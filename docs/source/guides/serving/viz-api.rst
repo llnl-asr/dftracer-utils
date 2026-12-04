@@ -96,7 +96,8 @@ Other visualization routes
        ``ts_normalize`` as ``/events``.
    * - ``/api/viz/breaks``
      - Globally-idle time gaps and multi-run detection, for drawing "run"
-       boundaries. Param: ``ts_normalize`` (default ``1``). No time window
+       boundaries, plus the traced ``run`` and the count of events
+       ``outside`` it. Param: ``ts_normalize`` (default ``1``). No time window
        needed; it looks at the whole trace.
    * - ``/api/viz/counters``
      - Read/write bytes and I/O op counts per time bucket (``ph=2``

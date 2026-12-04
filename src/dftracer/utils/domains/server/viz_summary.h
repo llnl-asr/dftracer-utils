@@ -75,8 +75,11 @@ struct VizSummary {
         double max = 0;
     };
 
-    std::uint64_t t_begin = 0;  ///< absolute us (global min)
-    std::uint64_t t_end = 0;    ///< absolute us (global max)
+    /// The range [t_begin, t_end) the levels cover, in the trace's unit: the
+    /// traced run when the trace has start records, else the whole trace.
+    /// @ref long_events holds the records outside it.
+    std::uint64_t t_begin = 0;
+    std::uint64_t t_end = 0;
     std::size_t nbuckets = 0;   ///< level 0, also the counter grid
     double bucket_us = 0;       ///< level 0
     std::uint64_t max_dur = 0;  ///< longest event seen anywhere
@@ -172,10 +175,12 @@ struct VizSummary {
     };
     dstd::Vector<AppSpan> app_spans;
 
-    /// Events at least `long_threshold_us` (the finest bucket width) wide, kept
-    /// whole and excluded from every level's cells. A request serves the ones
+    /// Events at least `long_threshold_us` wide and events outside [@ref
+    /// t_begin, @ref t_end), kept whole and excluded from every level's cells.
+    /// A request serves the ones
     /// at least one pixel wide as real spans and folds the rest back into
     /// density blocks, which is what a live scan of the window would do.
+    /// Whole-trace records past the outside cap fold into the first cell.
     dstd::Vector<AppSpan> long_events;  ///< ascending by begin
     /// In the trace's own time unit, as the summary reads ts and dur raw.
     double long_threshold_us = 0;

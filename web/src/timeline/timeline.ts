@@ -11,6 +11,7 @@ import {
   formatTime,
   niceStep,
 } from "./format";
+import { timingBounds } from "./bounds";
 import { buildTimeAxis, type TimeAxis } from "./timeaxis";
 import { vizTheme, type ThemeMode, type VizTheme } from "./theme";
 
@@ -751,6 +752,18 @@ export class Timeline {
     return this.hideMalformed && this.hasValidWindow ? this.validEnd : this.totalSpan;
   }
 
+  // Opens the view on [begin, end] in real us, such as the traced run, with
+  // no easing.
+  showRealRange(begin: number, end: number): void {
+    const b = clamp(this.toDisplay(begin), 0, this.totalSpan);
+    const e = clamp(this.toDisplay(end), 0, this.totalSpan);
+    if (e <= b) return;
+    this.target = { begin: b, end: e };
+    this.live = { begin: b, end: e };
+    this.invalidate();
+    this.emitRange(false);
+  }
+
   // Fit the viewport to [t0, t1] with a little padding.
   focusRange(t0: number, t1: number): void {
     const pad = Math.max((t1 - t0) * 0.3, 1);
@@ -900,35 +913,12 @@ export class Timeline {
     this.invalidate();
   }
 
-  // Ground-truth timing bounds from the per-process app-span markers the server
-  // appends (cat "dftracer", args.num_events): the earliest any process began
-  // and the longest any ran. An event that starts before the former or lasts
-  // longer than the latter is physically impossible, so its timing is malformed.
-  private timingBounds(
-    events: TraceEvent[],
-  ): { validStart: number; validEnd: number; maxLife: number } | null {
-    let validStart = Infinity;
-    let validEnd = -Infinity;
-    let maxLife = 0;
-    for (const ev of events) {
-      const a = ev.args as Record<string, unknown> | undefined;
-      if (ev.cat !== "dftracer" || !a || a.num_events === undefined) continue;
-      const ts = num(ev.ts);
-      const dur = num(ev.dur);
-      if (!Number.isFinite(ts) || !Number.isFinite(dur)) continue;
-      if (ts < validStart) validStart = ts;
-      if (ts + dur > validEnd) validEnd = ts + dur;
-      if (dur > maxLife) maxLife = dur;
-    }
-    return maxLife > 0 && Number.isFinite(validStart) ? { validStart, validEnd, maxLife } : null;
-  }
-
   setData(
     events: TraceEvent[],
     density: DensityBlock[] = [],
     groupNames?: Record<string, string>,
   ): void {
-    const bounds = this.timingBounds(events);
+    const bounds = timingBounds(events);
     this.procMaxLife = bounds?.maxLife ?? 0;
     this.validStart = bounds?.validStart ?? 0;
     this.validEnd = bounds?.validEnd ?? 0;

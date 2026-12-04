@@ -34,9 +34,12 @@ from ._agg import (
     PANDAS_AGG_NAMES,
     AggForm,
     AggKeyword,
+    Computed,
     UdafAgg,
+    computed_order,
     flatten_agg_specs,
     has_agg_leaf,
+    lower_computed,
     select_aggs,
     split_aggs,
 )
@@ -923,7 +926,14 @@ def agg_spec_strings(
     pandas ``agg`` forms (a name, a list, a dict, ``out=("column", name)``). A
     UDAF ``Agg`` becomes the tuple ``(udaf_name, out, [column, ...])``."""
 
-    flat = flatten_agg_specs(frame, keys, specs, named)
+    return _spec_strings(flatten_agg_specs(frame, keys, specs, named))
+
+
+def _spec_strings(
+    flat: Sequence[str | Agg | Named], computed: Sequence[Computed] = ()
+) -> list[str | tuple[str, str, list[str]]]:
+    # An error names the output the caller wrote, not its hidden aggregate.
+    shown = {h: c.name for c in computed for h in c.hidden}
     strings: list[str | tuple[str, str, list[str]]] = []
     for spec in flat:
         if isinstance(spec, str):
@@ -931,9 +941,10 @@ def agg_spec_strings(
             continue
         if not isinstance(spec, Agg):
             raise TypeError(f"agg() takes Agg or str specs, got {type(spec).__name__}")
+        out = shown.get(spec.out, spec.out)
         if spec.op == NUNIQUE_OP:
             raise ValueError(
-                f"lazy group_by: {spec.out!r} asks for an exact nunique, which a streaming "
+                f"lazy group_by: {out!r} asks for an exact nunique, which a streaming "
                 "group-by has no aggregate for; collect first, or use col(...).distinct() "
                 "(a sketch, exact below 1024 values)"
             )
@@ -947,7 +958,7 @@ def agg_spec_strings(
             continue
         if spec.by is not None and not isinstance(spec.by, Col):
             raise ValueError(
-                f"lazy group_by: aggregate {spec.out!r} has a computed second column; "
+                f"lazy group_by: aggregate {out!r} has a computed second column; "
                 "the streaming group-by aggregates columns by name"
             )
         tail = ""
@@ -967,7 +978,7 @@ def agg_spec_strings(
             strings.append(f"{spec.op}:{spec.value.name}:{spec.out}{tail}")
         else:
             raise ValueError(
-                f"lazy group_by: aggregate {spec.out!r} has a computed value; the "
+                f"lazy group_by: aggregate {out!r} has a computed value; the "
                 "streaming group-by aggregates columns by name"
             )
     return strings
@@ -987,9 +998,11 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     whole plan one group). Every method appends one streaming group-by step.
     ``.agg(...)`` takes ``"op:column[:out]"`` strings, the pandas forms (a
     name, a list of names, a ``{column: name}`` dict, ``out=("column", name)``
-    keywords) and bare-column aggregate expressions (``col("x").sum()``); an
-    expression with a computed value, a second column or a parameter has no
-    string spec and is refused here (collect first, then :meth:`DataFrame.group_by`)."""
+    keywords), bare-column aggregate expressions (``col("x").sum()``) and
+    aliased arithmetic over them
+    (``(col("x").max() - col("y").min()).alias("r")``); an aggregate of a
+    computed value or of a computed second column has no string spec and is
+    refused here (collect first, then :meth:`DataFrame.group_by`)."""
 
     def __init__(self, plan: LazyFrame, keys: Sequence[str], dropna: bool = True) -> None:
         # A reduction groups the whole plan and drops the null-key groups from
@@ -1017,8 +1030,15 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         return list(self._keys)
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> LazyFrame:
-        strings = agg_spec_strings(self._source, self._keys, specs, named)
-        return self._grouped(_ext.LazyFrame.group_by(self._source, self._keys, strings))
+        flat, computed = lower_computed(flatten_agg_specs(self._source, self._keys, specs, named))
+        strings = _spec_strings(flat, computed)
+        out = self._grouped(_ext.LazyFrame.group_by(self._source, self._keys, strings))
+        if not computed:
+            return out
+        order = computed_order(out.columns, computed)
+        for name, expr, _ in computed:
+            out = out.with_column(name, expr)
+        return out.select(*order)
 
     def reduce(self, agg: str) -> LazyFrame:
         native = self._source

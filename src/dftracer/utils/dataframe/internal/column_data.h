@@ -101,6 +101,10 @@ struct dftu_series : dftracer::utils::dstd::HeapObject {
     /// none, the positional RangeIndex. A copy of a handle shares them.
     dftracer::utils::dstd::SharedPtr<const dftu_labels> labels;
     dftracer::utils::dataframe::TypeParams params;
+    /// SELECTION imported from an Arrow dictionary with int64 indices: it
+    /// exports as that dictionary. Any other SELECTION exports as the plain
+    /// type of its base.
+    bool arrow_dictionary = false;
 
     /// Whether `nested` holds Struct fields.
     bool has_fields() const noexcept {

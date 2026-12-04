@@ -319,8 +319,31 @@ void export_fixed_size_list(const dftu_series& col, ArrowArray* array) {
 }
 
 bool is_dict_encoded(const dftu_series& col) {
-    return col.encoding == Encoding::Selection ||
+    return (col.encoding == Encoding::Selection && col.arrow_dictionary) ||
            col.encoding == Encoding::Dictionary;
+}
+
+// A SELECTION the engine made (a filter, a take) exports its rows gathered.
+bool exports_gathered(const dftu_series& col) {
+    return col.encoding == Encoding::Selection && !col.arrow_dictionary;
+}
+
+Series gathered(const dftu_series& col) {
+    // The selected rows in the base's own layout, so a view stays a view.
+    if (!col.validity.block() && col.child() &&
+        (col.length == 0 || col.data.block())) {
+        Series rows{dftu_series_take(
+            col.child().get(),
+            reinterpret_cast<const std::int64_t*>(col.data.data()),
+            col.length)};
+        if (rows.valid()) {
+            rows.handle()->params = col.params;  // a JSON mark on the outer
+            return rows;
+        }
+    }
+    Series out{dftu_series_materialize(&col)};
+    if (!out.valid()) dstd::fatal("to_arrow: cannot gather a selection");
+    return out;
 }
 
 void export_array(const dftu_series& col, ArrowArray* array) {
@@ -330,6 +353,10 @@ void export_array(const dftu_series& col, ArrowArray* array) {
         if (!joined.valid())
             dstd::fatal("to_arrow: cannot join a chunked column");
         export_array(*joined.handle(), array);
+        return;
+    }
+    if (exports_gathered(col)) {
+        export_array(*gathered(col).handle(), array);
         return;
     }
     if (is_dict_encoded(col))
@@ -377,7 +404,9 @@ void set_json_extension(ArrowSchema* schema) {
 // Map's pre-built "entries"/"key"/"value" nodes) and re-initing it would
 // orphan that name allocation.
 void set_type_in_place(const dftu_series& col, ArrowSchema* schema) {
-    if (is_dict_encoded(col)) {
+    if (exports_gathered(col)) {
+        set_type_in_place(*gathered(col).handle(), schema);
+    } else if (is_dict_encoded(col)) {
         // SELECTION indices are int64; DICTIONARY codes are int32.
         ArrowSchemaSetType(schema, col.encoding == Encoding::Selection
                                        ? NANOARROW_TYPE_INT64
@@ -463,6 +492,13 @@ bool type_depends_on_join(const dftu_series& col) {
 // base of a SELECTION or DICTIONARY. False, leaving `out` alone, when `col`
 // has none.
 bool join_for_export(const dftu_series& col, Series& out) {
+    if (exports_gathered(col)) {
+        Series rows = gathered(col);
+        Series joined;
+        out = join_for_export(*rows.handle(), joined) ? std::move(joined)
+                                                      : std::move(rows);
+        return true;
+    }
     if (type_depends_on_join(col)) {
         if (is_text(col.type)) {
             dstd::Vector<Series> owned;
@@ -502,6 +538,7 @@ bool join_for_export(const dftu_series& col, Series& out) {
 // encodings, parameters and field names down to the last child.
 bool same_layout_of(const dftu_series& a, const dftu_series& b) {
     if (a.type != b.type || a.encoding != b.encoding ||
+        a.arrow_dictionary != b.arrow_dictionary ||
         !a.params.same(a.type, b.params) ||
         (a.encoding == Encoding::View &&
          a.view_of_plain() != b.view_of_plain()) ||
@@ -558,6 +595,8 @@ bool is_text_column(TypeId t) {
 dstd::Result<Series> conform_column(const Series& col,
                                     const ArrowSchema& target, bool by_name) {
     const dftu_series& c = *col.handle();
+    if (exports_gathered(c))
+        return conform_column(gathered(c), target, by_name);
     const bool want_dict = target.dictionary != nullptr;
     const bool want_selection =
         want_dict && std::strcmp(target.format, "l") == 0;
@@ -1075,6 +1114,7 @@ Series import_dict(const ArrowSchema* schema, const ArrowArray* arr,
 
     if (index_type == TypeId::Int64) {
         col->encoding = Encoding::Selection;
+        col->arrow_dictionary = true;
         col->data = borrow_buffer(
             static_cast<std::uint8_t*>(const_cast<void*>(arr->buffers[1])) +
                 off * sizeof(std::int64_t),

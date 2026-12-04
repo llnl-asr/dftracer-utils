@@ -72,17 +72,26 @@ BufferView resolve_through(const dftu_series& sel, const Idx* idx,
 }
 
 // Build a column over `base` from row indices. A SELECTION base composes its
-// indices (still zero copy over the flat root); any other non-FLAT base is
-// gathered by its own layout, so a selection is always one level over a FLAT
-// column. `indices` is the index buffer the selection adopts, shared between
-// every column of one frame filter; a composed base gets its own.
+// indices (still zero copy over the root); any other non-FLAT base is gathered
+// by its own layout, except a VIEW base with `keep_view` (a frame filter's
+// text), so a selection is always one level over a FLAT or VIEW column.
+// `indices` is the index buffer the selection adopts, shared between every
+// column of one frame filter; a composed base gets its own.
 dftu_series* make_selection(const dftu_series& base, BufferView indices,
-                            std::int64_t n) {
+                            std::int64_t n, bool keep_view = false) {
     const std::int64_t* sel =
         reinterpret_cast<const std::int64_t*>(indices.data());
-    if (base.encoding == Encoding::Selection && base.child())
-        return make_selection(*base.child(), resolve_through(base, sel, n), n);
-    if (base.encoding != Encoding::Flat) return dftu_series_take(&base, sel, n);
+    if (base.encoding == Encoding::Selection && base.child()) {
+        // Rows of an imported int64 dictionary stay that dictionary.
+        dftu_series* out = make_selection(
+            *base.child(), resolve_through(base, sel, n), n, keep_view);
+        if (out->encoding == Encoding::Selection)
+            out->arrow_dictionary = base.arrow_dictionary;
+        return out;
+    }
+    if (base.encoding != Encoding::Flat &&
+        !(keep_view && base.encoding == Encoding::View))
+        return dftu_series_take(&base, sel, n);
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, base);
     out->encoding = Encoding::Selection;
@@ -139,7 +148,8 @@ namespace dftracer::utils::dataframe {
 // output offset, then every chunk writes its indices in place, in parallel.
 BufferView mask_to_indices(const std::uint8_t* bits, std::int64_t n,
                            std::int64_t& count) {
-    constexpr std::int64_t GRAIN = std::int64_t{1} << 16;  // whole words
+    // Whole words, 256Ki rows a chunk: enough chunks to use every thread.
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 12;
     const std::int64_t words = n / 64;
     const std::int64_t chunks = (words + GRAIN - 1) / GRAIN;
     dstd::Vector<std::int64_t> counts(static_cast<std::size_t>(chunks) + 1, 0);
@@ -348,6 +358,33 @@ static IdxInfo scan_indices(const Idx* idx, std::int64_t n) {
         n, std::int64_t{1} << 16, Acc{},
         [&](std::int64_t b, std::int64_t e) {
             Acc a;
+            if (b >= e) return a;
+            // With no negative index, one branch-free pass the compiler
+            // vectorizes: the bounds, and the count of steps that fall or
+            // skip.
+            std::int64_t lo = static_cast<std::int64_t>(idx[b]);
+            std::int64_t hi = lo;
+            std::int64_t falls = 0;
+            std::int64_t skips = 0;
+            for (std::int64_t i = b + 1; i < e; ++i) {
+                const auto v = static_cast<std::int64_t>(idx[i]);
+                const auto p = static_cast<std::int64_t>(idx[i - 1]);
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+                falls += v < p;
+                // Unsigned, so a negative index cannot overflow the step.
+                skips += static_cast<std::uint64_t>(v) -
+                             static_cast<std::uint64_t>(p) !=
+                         1;
+            }
+            if (lo >= 0) {
+                a.top = hi;
+                a.first = static_cast<std::int64_t>(idx[b]);
+                a.last = static_cast<std::int64_t>(idx[e - 1]);
+                a.sorted = falls == 0;
+                a.run = skips == 0;
+                return a;
+            }
             for (std::int64_t i = b; i < e; ++i) {
                 const auto v = static_cast<std::int64_t>(idx[i]);
                 a.top = std::max(a.top, v);
@@ -1361,6 +1398,17 @@ dftu_series* dftu_series_materialize(const dftu_series* v) {
         return nullptr;
 
     const dftu_series& base = *v->child();
+    // The selected views first, then only those rows are flattened.
+    if (base.encoding == Encoding::View && v->encoding == Encoding::Selection &&
+        !v->validity.block() && (v->length == 0 || v->data.block())) {
+        const dftracer::utils::dstd::SharedPtr<dftu_series> rows =
+            adopt_series(gather_column(
+                base, reinterpret_cast<const std::int64_t*>(v->data.data()),
+                v->length));
+        if (!rows) return nullptr;
+        rows->params = v->params;  // a JSON mark set on the selection
+        return dftu_series_materialize(rows.get());
+    }
     if (base.encoding != Encoding::Flat) {
         dftracer::utils::dstd::SharedPtr<dftu_series> flat_base =
             adopt_series(dftu_series_materialize(&base));
@@ -1438,6 +1486,28 @@ dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,
     out.reserve(columns.size());
     for (const Series& c : columns)
         out.emplace_back(make_selection(*c.handle(), shared, n));
+    return out;
+}
+Series view_rows(const Series& c) {
+    const dftu_series& h = *c.handle();
+    if (h.encoding != Encoding::Selection || h.validity.block() || !h.child() ||
+        h.child()->encoding != Encoding::View ||
+        (h.length > 0 && !h.data.block()))
+        return c.share();
+    Series out{gather_column(
+        *h.child(), reinterpret_cast<const std::int64_t*>(h.data.data()),
+        h.length)};
+    if (out.valid()) out.handle()->params = h.params;
+    return out;
+}
+
+dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,
+                                 const Series& positions) {
+    const dftu_series& p = *positions.handle();
+    dstd::Vector<Series> out;
+    out.reserve(columns.size());
+    for (const Series& c : columns)
+        out.emplace_back(make_selection(*c.handle(), p.data, p.length, true));
     return out;
 }
 }  // namespace dftracer::utils::dataframe

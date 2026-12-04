@@ -38,8 +38,10 @@ constexpr bool within() {
 
 // 3 BufferViews of 24 B replace 3 shared_ptrs of 16 B; the name is one more,
 // an 8 B dstd::SharedString, and the optional row labels are one more shared
-// pointer of 16 B: an unlabelled column pays that pointer, nothing else.
-constexpr std::size_t SERIES_BUDGET = 168;
+// pointer of 16 B: an unlabelled column pays that pointer, nothing else. The
+// flag that keeps an imported int64 dictionary a dictionary on export takes
+// 8 B with padding, as no union of the column has a slot for every type.
+constexpr std::size_t SERIES_BUDGET = 176;
 constexpr std::size_t DATA_TYPE_BUDGET = 40;
 // dstd::String is 24 bytes in libc++ and 32 in libstdc++, so a budget counts
 // its strings by sizeof and stays tight on both.

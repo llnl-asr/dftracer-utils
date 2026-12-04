@@ -276,21 +276,91 @@ static DataFrame take_raw(const DataFrame& b, const Series& indices) {
     return out;
 }
 
+// A filter keeping at least a quarter of a frame of this many rows or more
+// hands out SELECTION views over the kept positions, so a column that is
+// never read is never gathered. A smaller share would keep a parent many
+// times the result's size alive.
+constexpr std::int64_t DEFER_MIN_ROWS = std::int64_t{1} << 16;
+
+static bool lent(const BufferView& b) {
+    return b.block() && b.block().kind() == memory::Block::Kind::Lent;
+}
+
+// Whether any buffer under `c` is memory a caller may still write.
+static bool has_lent(const dftu_series& c) {
+    if (lent(c.data) || lent(c.offsets) || lent(c.validity)) return true;
+    if (c.blobs)
+        for (const BufferView& b : *c.blobs)
+            if (lent(b)) return true;
+    for (const dftu_nested& n : c.nested)
+        if (n.series && has_lent(*n.series)) return true;
+    return false;
+}
+
+// Whether a view of `count` of `rows` rows over `data` keeps alive at most
+// four times the bytes of those rows: `data` can be a slice of a larger block.
+static bool keeps_little(const BufferView& data, std::int64_t count,
+                         std::int64_t rows) {
+    if (!data.block() || rows == 0) return true;
+    const double kept = static_cast<double>(data.size()) *
+                        static_cast<double>(count) / static_cast<double>(rows);
+    return static_cast<double>(data.block().size()) <= 4.0 * kept;
+}
+
+// The rows of `columns` at the ascending positions `idx`, gathered.
+static dstd::Vector<Series> gather_rows(dstd::Span<const Series> columns,
+                                        const dftu_series& m, std::int64_t n,
+                                        const std::int64_t* idx,
+                                        std::int64_t count) {
+    // A FLAT Bool mask of the frame's length with no nulls is its own bitmap.
+    if (!m.is_chunked() && m.encoding == Encoding::Flat &&
+        m.type == TypeId::Bool && m.length == n && !m.validity.block())
+        return filter_all(columns, m.data.data(), m.length, idx, count);
+    return take_all_ascending(columns, idx, count);
+}
+
 DataFrame filter_raw(const DataFrame& b, const Series& mask,
                      Series& positions) {
     positions = mask_index_column(mask);
     const auto* idx = positions.data<std::int64_t>();
+    const std::int64_t count = positions.length();
     const dftu_series& m = *mask.handle();
+    const std::int64_t rows = b.num_rows();
     DataFrame out;
     out.names = b.names;
-    // A FLAT Bool mask of the frame's length with no nulls is its own bitmap.
-    if (!m.is_chunked() && m.encoding == Encoding::Flat &&
-        m.type == TypeId::Bool && m.length == b.num_rows() &&
-        !m.validity.block())
-        out.columns = filter_all(b.columns, m.data.data(), m.length, idx,
-                                 positions.length());
-    else
-        out.columns = take_all_ascending(b.columns, idx, positions.length());
+    const bool defer =
+        rows >= DEFER_MIN_ROWS && m.length == rows && count * 4 >= rows &&
+        std::none_of(b.columns.begin(), b.columns.end(),
+                     [](const Series& c) { return has_lent(*c.handle()); });
+    if (!defer) {
+        out.columns = gather_rows(b.columns, m, rows, idx, count);
+        return out;
+    }
+    // FLAT columns of fixed-width values and VIEW columns become views; the
+    // rest are gathered.
+    dstd::Vector<Series> flat;
+    dstd::Vector<Series> rest;
+    dstd::Vector<bool> is_flat(b.columns.size());
+    for (std::size_t i = 0; i < b.columns.size(); ++i) {
+        const dftu_series& h = *b.columns[i].handle();
+        // FLAT text is gathered: a view of it could keep the long strings it
+        // dropped, which the share of rows does not bound. A VIEW column's
+        // strings sit in blobs that its gather shares too, so a view of it
+        // keeps no more text alive than the copy would.
+        is_flat[i] =
+            ((h.encoding == Encoding::Flat && byte_width(h.type).has_value()) ||
+             h.encoding == Encoding::View) &&
+            keeps_little(h.data, count, rows) &&
+            keeps_little(h.validity, count, rows);
+        (is_flat[i] ? flat : rest).push_back(b.columns[i].share());
+    }
+    dstd::Vector<Series> views = select_rows(flat, positions);
+    dstd::Vector<Series> copies = gather_rows(rest, m, rows, idx, count);
+    out.columns.reserve(b.columns.size());
+    std::size_t v = 0;
+    std::size_t c = 0;
+    for (std::size_t i = 0; i < b.columns.size(); ++i)
+        out.columns.push_back(std::move(is_flat[i] ? views[v++] : copies[c++]));
     return out;
 }
 
@@ -1260,7 +1330,9 @@ dstd::Result<Series> partition_id(const DataFrame& b,
             require_index(b, k, "partition_id");
         if (!ki) return ki.error();
         const Series& c = b.columns[static_cast<std::size_t>(*ki)];
-        if (c.encoding() == Encoding::Chunked && c.type() != TypeId::String) {
+        // The hash reads a number key through its data pointer.
+        if ((c.encoding() == Encoding::Chunked && c.type() != TypeId::String) ||
+            c.encoding() == Encoding::Selection) {
             joined.push_back(c.materialize());
             key_cols.push_back(&joined.back());
         } else {
@@ -1401,10 +1473,14 @@ Series build_string_series(std::int64_t n, Fill&& fill) {
 // part is String: dftu_series_cast has no numeric->String path, so the numeric
 // parts are stringified here (numbers as text) to unify the column on String.
 Series to_string_series(const Series& s) {
-    return build_string_series(s.length(),
+    // The cells are read through the data pointer of a FLAT column.
+    const Series flat = s.encoding() == Encoding::Flat
+                            ? s.share()
+                            : Series{dftu_series_materialize(s.handle())};
+    return build_string_series(flat.length(),
                                [&](std::int64_t i, dstd::String& cell) {
-                                   if (s.is_null(i)) return false;
-                                   cell = scalar_cell_to_string(s, i);
+                                   if (flat.is_null(i)) return false;
+                                   cell = scalar_cell_to_string(flat, i);
                                    return true;
                                });
 }

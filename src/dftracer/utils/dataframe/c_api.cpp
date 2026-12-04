@@ -60,6 +60,9 @@ dftracer::utils::dstd::SharedPtr<void> borrow_owner(BorrowRelease release,
         nullptr, [held](void*) { release_borrowed(held); });
 }
 
+// Memory lent through the C ABI: the caller may still write it.
+constexpr auto LENT = dftracer::utils::memory::Block::Kind::Lent;
+
 constexpr std::int64_t VIEW_BYTES = 16;
 constexpr std::int32_t VIEW_INLINE_BYTES = 12;
 
@@ -132,14 +135,14 @@ dftu_series* dftu_series_new_flat_borrowed(dftu_dtype type, const void* data,
     if (validity == nullptr) {
         col->data = BufferView(dftracer::utils::memory::Block::borrow(
             base, bytes, release_borrowed,
-            make_borrow_owner(release, release_ctx).release()));
+            make_borrow_owner(release, release_ctx).release(), LENT));
         return col;
     }
     dftracer::utils::dstd::SharedPtr<void> owner =
         borrow_owner(release, release_ctx);
-    col->data = borrow_buffer(base, bytes, owner);
+    col->data = borrow_buffer(base, bytes, owner, LENT);
     col->validity = borrow_buffer(
-        validity, static_cast<std::size_t>(validity_bytes(n)), owner);
+        validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
     col->null_count = count_nulls(validity, n);
     return col;
 }
@@ -181,20 +184,20 @@ dftu_series* dftu_series_new_string_view(
     col->encoding = Encoding::View;
     col->length = n;
     col->data =
-        borrow_buffer(v, static_cast<std::size_t>(n * VIEW_BYTES), owner);
+        borrow_buffer(v, static_cast<std::size_t>(n * VIEW_BYTES), owner, LENT);
     auto blobs = dftracer::utils::dstd::make_shared<
         dftracer::utils::dstd::Vector<BufferView>>();
     blobs->reserve(static_cast<std::size_t>(n_buffers));
     for (std::int32_t k = 0; k < n_buffers; ++k)
         blobs->push_back(borrow_buffer(
             static_cast<std::uint8_t*>(const_cast<void*>(buffers[k])),
-            static_cast<std::size_t>(sizes[k]), owner));
+            static_cast<std::size_t>(sizes[k]), owner, LENT));
     col->blobs = std::move(blobs);
 
     if (validity != nullptr) {
         // Borrowed under the same owner as the views and the data buffers.
         col->validity = borrow_buffer(
-            validity, static_cast<std::size_t>(validity_bytes(n)), owner);
+            validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
         col->null_count = count_nulls(validity, n);
     }
     return col;
@@ -261,13 +264,13 @@ dftu_series* dftu_series_new_string_borrowed(
             offsets,
             static_cast<std::size_t>(n + 1) *
                 (wide ? sizeof(std::int64_t) : sizeof(std::int32_t)),
-            owner);
+            owner, LENT);
     if (data != nullptr)
-        col->data =
-            borrow_buffer(data, static_cast<std::size_t>(data_size), owner);
+        col->data = borrow_buffer(data, static_cast<std::size_t>(data_size),
+                                  owner, LENT);
     if (validity != nullptr) {
         col->validity = borrow_buffer(
-            validity, static_cast<std::size_t>(validity_bytes(n)), owner);
+            validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
         col->null_count = count_nulls(validity, n);
     }
     return col;
@@ -317,7 +320,36 @@ std::int32_t dftu_series_encoding(const dftu_series* col) {
 
 std::int64_t dftu_series_length(const dftu_series* col) { return col->length; }
 
+namespace {
+// The nulls of a SELECTION with no bitmap of its own over a FLAT or VIEW base
+// (one validity bit a row in both): the outer-fill rows and the rows that pick
+// a null of the base, read in place.
+std::int64_t selection_nulls(const dftu_series& col) {
+    const dftu_series& base = *col.child();
+    const auto* idx = reinterpret_cast<const std::int64_t*>(col.data.data());
+    const std::uint8_t* bits =
+        base.validity.block() ? base.validity.data() : nullptr;
+    std::int64_t n = 0;
+    if (bits == nullptr) {
+        for (std::int64_t i = 0; i < col.length; ++i) n += idx[i] < 0;
+        return n;
+    }
+    for (std::int64_t i = 0; i < col.length; ++i) {
+        const std::int64_t k = idx[i];
+        n += k < 0 || !((bits[k >> 3] >> (k & 7)) & 1);
+    }
+    return n;
+}
+}  // namespace
+
 std::int64_t dftu_series_null_count(const dftu_series* col) {
+    if (col->encoding == dftracer::utils::dataframe::Encoding::Selection &&
+        col->child() && !col->validity.block() &&
+        (col->child()->encoding == dftracer::utils::dataframe::Encoding::Flat ||
+         col->child()->encoding ==
+             dftracer::utils::dataframe::Encoding::View) &&
+        (col->length == 0 || col->data.block()))
+        return selection_nulls(*col);
     // A SELECTION view holds no count of its own; its nulls are the base's
     // at the selected rows plus the outer-fill sentinels. A DICTIONARY keeps
     // its own nulls in `null_count`; rows that point at a null entry add to it.
@@ -879,6 +911,7 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, *col);
     out->encoding = col->encoding;
+    out->arrow_dictionary = col->arrow_dictionary;
     out->length = len;
     out->nested = col->nested;
     out->blobs = col->blobs;

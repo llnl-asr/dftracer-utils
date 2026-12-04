@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Make a frame filter that keeps at least a quarter of the rows of a frame of 65536 rows or more hand each fixed-width column out as a view of the kept rows, so a column the caller never reads is never copied; a frame over NumPy memory still copies its rows.
+- Make a group by on integer keys over a filtered frame read the kept rows of its columns in place for a sum, mean or quantile, with no copy of the rows.
+- Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.
+- Make the row list of a large Bool mask build on every thread; a frame filter of millions of rows used only a few.
+- Make a group mean of an integer column take the parallel route that gives pandas' bits, with an exact integer sum where no partial sum can round; a mean of integer and float columns together no longer falls to the row-by-row route.
+- Compute a `Float64` group `sum` and `mean` of a long frame from one buffer of each group's values in row order, folding the groups in parallel, four at a time; the result keeps the bits pandas gives.
 - Make `Series` and `DataFrame` arithmetic take numpy's result type, such as Int8 for `int8 // 3`, Int16 for an Int8 and a UInt8 column, Float32 for a Float32 and an Int16 column and Float16 for Float16 arithmetic, where it widened to Int64, Float64 or Float32.
   An int outside a narrow integer column's range raises `OverflowError`, and an integer to a negative integer power raises `ValueError`, as in numpy, where they wrapped or gave a missing value.
 - Make an expression refuse an int literal outside a narrow integer column, such as `col("u8") + -1`, where it wrapped.
@@ -297,6 +303,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
 - Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
 - Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.
 - Fix a pandas `groupby(...).median()` and `quantile()`, which dropped the null key group with `dropna=False` and sorted the keys with `sort=False`, to keep the null group and the first-seen key order, as `sum` does.

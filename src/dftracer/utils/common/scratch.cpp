@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/scratch.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -116,33 +117,28 @@ dstd::String current_user() {
 std::atomic<std::uint64_t> g_session_counter{0};
 
 dstd::Path compute_local_spill_root() {
-    dstd::Path best;
-    std::uint64_t best_avail = 0;
-    for (const auto& m : list_mounts()) {
-        if (m.kind != FilesystemKind::Local) continue;
-        if (!writable_dir(m.mountpoint.view())) continue;
-        const auto space = dstd::fs::space(m.mountpoint.view());
-        if (!space || space->available <= best_avail) continue;
-        best_avail = space->available;
-        best = m.mountpoint;
+    // Mount roots and the per-user places on disk compete on free space: a
+    // small writable mount must not win over /var/tmp on a large disk.
+    dstd::Vector<detail::SpillBase> bases;
+    auto add = [&](dstd::Path dir) {
+        if (!writable_dir(dir.view())) return;
+        const auto space = dstd::fs::space(dir.view());
+        if (!space) return;
+        bases.push_back({std::move(dir), space->available});
+    };
+    for (const auto& m : list_mounts())
+        if (m.kind == FilesystemKind::Local) add(m.mountpoint);
+    if (filesystem_kind(dstd::Path("/var/tmp")) == FilesystemKind::Local)
+        add(dstd::Path("/var/tmp"));
+    // ~/.cache is made only when nothing else can hold spill files.
+    if (const dstd::String home = env_str("HOME"); !home.empty()) {
+        dstd::Path cache = dstd::PathView(home) / ".cache";
+        const auto exists = dstd::fs::is_directory(cache.view());
+        if ((bases.empty() || (exists.has_value() && *exists)) &&
+            filesystem_kind(cache) == FilesystemKind::Local)
+            add(std::move(cache));
     }
-    // No mount root is writable by an ordinary user (the usual case: users
-    // own directories under a mount, not the mount itself), so try the
-    // per-user places that live on disk: /var/tmp, then ~/.cache.
-    if (best.empty()) {
-        dstd::Vector<dstd::Path> candidates;
-        candidates.emplace_back("/var/tmp");
-        const dstd::String home = env_str("HOME");
-        if (!home.empty())
-            candidates.push_back(dstd::PathView(home) / ".cache");
-        for (const auto& c : candidates) {
-            if (filesystem_kind(c) == FilesystemKind::Local &&
-                writable_dir(c.view())) {
-                best = c;
-                break;
-            }
-        }
-    }
+    const dstd::Path best = detail::pick_spill_base(bases);
     if (best.empty()) return {};
     dstd::Path joined = best;
     joined /= current_user();
@@ -172,6 +168,17 @@ Roots& roots() {
 }
 
 }  // namespace
+
+namespace detail {
+
+dstd::Path pick_spill_base(dstd::Span<const SpillBase> bases) {
+    const SpillBase* best = nullptr;
+    for (const auto& b : bases)
+        if (!best || b.available > best->available) best = &b;
+    return best ? best->dir : dstd::Path();
+}
+
+}  // namespace detail
 
 const dstd::Path& scratch_root() noexcept {
     [[maybe_unused]] static const bool computed = [] {

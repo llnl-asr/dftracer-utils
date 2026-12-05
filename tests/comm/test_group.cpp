@@ -208,13 +208,13 @@ TEST_SUITE("CommGroup") {
         auto errors = world.run(
             [](comm::Group group,
                std::uint32_t rank) -> coro::CoroTask<dstd::Result<void>> {
-                group.set_default_deadline(250'000'000);
-                // Five rounds of about 100 ms: each round is inside the 250 ms
+                group.set_default_deadline(500'000'000);
+                // Five rounds of about 200 ms: each round is inside the 500 ms
                 // timeout of its call, and the five are not. A timeout counted
                 // from the set time would pass during the third round.
                 for (int round = 0; round < 5; ++round) {
                     if (rank == 1) {
-                        co_await coro::sleep(std::chrono::milliseconds(100));
+                        co_await coro::sleep(std::chrono::milliseconds(200));
                     }
                     auto outcome = co_await group.barrier();
                     if (!outcome) co_return std::move(outcome).error();

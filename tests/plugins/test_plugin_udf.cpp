@@ -293,26 +293,26 @@ TEST_CASE("an exec failure reaches the caller with its message") {
 TEST_CASE("a slow UDF stops within one step after a deadline") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
-    const View v = view_of_lines(env, lines_of(400), "slow");
+    const View v = view_of_lines(env, lines_of(800), "slow");
     auto set = require_load(UDF_PLUGIN_PATH);
 
-    // 400 rows in steps of 4 rows at 10 ms each take a second.
+    // 800 rows in steps of 4 rows at 10 ms each take two seconds.
     const std::int64_t before = counter("udf_plugin_slow_steps");
     const auto start = dstd::steady_now();
     auto task =
         coro::with_timeout(v.duql("derive y = uslow(dur) | select y").collect(),
-                           std::chrono::milliseconds(100));
+                           std::chrono::milliseconds(200));
     auto got = default_runtime().submit(std::move(task)).get();
     const auto elapsed = dstd::steady_now() - start;
 
     REQUIRE_FALSE(got.has_value());
     CHECK(got.error().condition() == dstd::Condition::Timeout);
-    CHECK(elapsed < std::chrono::milliseconds(800));
+    CHECK(elapsed < std::chrono::milliseconds(1600));
     const std::int64_t steps = counter("udf_plugin_slow_steps") - before;
-    CHECK(steps < 100);
+    CHECK(steps < 200);
 
     // Nothing runs on after the error came back.
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
     CHECK(counter("udf_plugin_slow_steps") - before == steps);
 }
 

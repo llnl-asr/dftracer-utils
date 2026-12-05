@@ -3,10 +3,12 @@
 #include <dftracer/utils/dataframe/internal/borrow_release_pin.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstring>
 
 using dftracer::utils::dataframe::borrow_buffer;
@@ -329,15 +331,33 @@ std::int64_t selection_nulls(const dftu_series& col) {
     const auto* idx = reinterpret_cast<const std::int64_t*>(col.data.data());
     const std::uint8_t* bits =
         base.validity.block() ? base.validity.data() : nullptr;
-    std::int64_t n = 0;
-    if (bits == nullptr) {
-        for (std::int64_t i = 0; i < col.length; ++i) n += idx[i] < 0;
+    auto count = [&](std::int64_t b, std::int64_t e) {
+        std::int64_t n = 0;
+        if (bits == nullptr) {
+            for (std::int64_t i = b; i < e; ++i) n += idx[i] < 0;
+            return n;
+        }
+        for (std::int64_t i = b; i < e; ++i) {
+            const std::int64_t k = idx[i];
+            n += k < 0 || !((bits[k >> 3] >> (k & 7)) & 1);
+        }
         return n;
-    }
-    for (std::int64_t i = 0; i < col.length; ++i) {
-        const std::int64_t k = idx[i];
-        n += k < 0 || !((bits[k >> 3] >> (k & 7)) & 1);
-    }
+    };
+    // Parts of a fixed size; each worker sums the parts it takes.
+    constexpr std::int64_t PART = std::int64_t{1} << 16;
+    const std::int64_t parts = (col.length + PART - 1) / PART;
+    if (parts < 2 || !dftracer::utils::dataframe::parallel_backend_installed())
+        return count(0, col.length);
+    dftracer::utils::dstd::Vector<std::int64_t> part(
+        static_cast<std::size_t>(parts), 0);
+    dftracer::utils::dataframe::parallel_for(
+        parts, 1, [&](std::int64_t p0, std::int64_t p1) {
+            for (std::int64_t p = p0; p < p1; ++p)
+                part[static_cast<std::size_t>(p)] =
+                    count(p * PART, std::min(col.length, (p + 1) * PART));
+        });
+    std::int64_t n = 0;
+    for (const std::int64_t x : part) n += x;
     return n;
 }
 }  // namespace

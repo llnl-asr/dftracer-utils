@@ -298,14 +298,68 @@ static bool has_lent(const dftu_series& c) {
 }
 
 // Whether a view of `count` of `rows` rows over `data` keeps alive at most
-// four times the bytes of those rows: `data` can be a slice of a larger block.
+// `times` the bytes of those rows: `data` can be a slice of a larger block.
 static bool keeps_little(const BufferView& data, std::int64_t count,
-                         std::int64_t rows) {
+                         std::int64_t rows, double times = 4.0) {
     if (!data.block() || rows == 0) return true;
     const double kept = static_cast<double>(data.size()) *
                         static_cast<double>(count) / static_cast<double>(rows);
-    return static_cast<double>(data.block().size()) <= 4.0 * kept;
+    return static_cast<double>(data.block().size()) <= times * kept;
 }
+
+// Whether `v` is in a block this library allocated. A borrowed block keeps
+// its whole source alive, such as every column of an imported Arrow batch,
+// which its own size does not show.
+static bool owned(const BufferView& v) {
+    return !v.block() || v.block().kind() == memory::Block::Kind::Owned;
+}
+
+// How many data and validity buffers of the columns under `h` sit in the
+// block of `v` (offsets and blobs are not counted). A copy of a handle
+// copies its own buffers but shares the columns under it, so each of these
+// is one reference however many copies hold it: `seen` keeps each once.
+static std::uint32_t nested_uses(const BufferView& v, const dftu_series& h,
+                                 dstd::Vector<const dftu_series*>& seen) {
+    std::uint32_t n = 0;
+    auto add = [&](const dftu_series& c) {
+        if (std::find(seen.begin(), seen.end(), &c) != seen.end()) return;
+        seen.push_back(&c);
+        n += (c.data.block() == v.block()) + (c.validity.block() == v.block()) +
+             nested_uses(v, c, seen);
+    };
+    for (const dftu_nested& c : h.nested)
+        if (c.series) add(*c.series);
+    if (h.labels)
+        for (const dftu_nested& c : h.labels->levels)
+            if (c.series) add(*c.series);
+    return n;
+}
+
+// Whether something outside the caller holds the block of `v`. The caller
+// holds `held` copies of each column and of the mask, each with its own
+// references to their buffers, and one reference per use below them. The
+// count is a snapshot; the other holder can drop it later, so the views
+// this allows still keep a bounded share alive (VIEW_HELD_SHARE).
+static bool held_elsewhere(const BufferView& v, const DataFrame& b,
+                           const dftu_series& m, std::uint32_t held) {
+    if (!v.block()) return true;
+    std::uint32_t own = 0;
+    dstd::Vector<const dftu_series*> seen;
+    auto add = [&](const dftu_series& h) {
+        own += held * ((h.data.block() == v.block()) +
+                       (h.validity.block() == v.block())) +
+               nested_uses(v, h, seen);
+    };
+    add(m);
+    for (const Series& c : b.columns) add(*c.handle());
+    return v.block().use_count() > own;
+}
+
+// A filter keeping under a quarter but at least this share of the rows
+// views a column held elsewhere: such a view keeps at most this many times
+// its rows' bytes alive if the other holder lets go.
+constexpr std::int64_t VIEW_HELD_SHARE = 16;
+constexpr double HELD_TIMES = static_cast<double>(VIEW_HELD_SHARE);
 
 // The rows of `columns` at the ascending positions `idx`, gathered.
 static dstd::Vector<Series> gather_rows(dstd::Span<const Series> columns,
@@ -319,8 +373,8 @@ static dstd::Vector<Series> gather_rows(dstd::Span<const Series> columns,
     return take_all_ascending(columns, idx, count);
 }
 
-DataFrame filter_raw(const DataFrame& b, const Series& mask,
-                     Series& positions) {
+DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
+                     std::uint32_t held) {
     positions = mask_index_column(mask);
     const auto* idx = positions.data<std::int64_t>();
     const std::int64_t count = positions.length();
@@ -328,8 +382,12 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask,
     const std::int64_t rows = b.num_rows();
     DataFrame out;
     out.names = b.names;
+    const bool quarter = count * 4 >= rows;
+    const bool sparse_views =
+        held > 0 && count > 0 && !quarter && count * VIEW_HELD_SHARE >= rows;
     const bool defer =
-        rows >= DEFER_MIN_ROWS && m.length == rows && count * 4 >= rows &&
+        rows >= DEFER_MIN_ROWS && m.length == rows &&
+        (quarter || sparse_views) &&
         std::none_of(b.columns.begin(), b.columns.end(),
                      [](const Series& c) { return has_lent(*c.handle()); });
     if (!defer) {
@@ -337,23 +395,36 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask,
         return out;
     }
     // FLAT columns of fixed-width values and VIEW columns become views; the
-    // rest are gathered.
-    dstd::Vector<Series> flat;
-    dstd::Vector<Series> rest;
-    dstd::Vector<bool> is_flat(b.columns.size());
+    // rest are gathered. FLAT text is gathered: a view of it could keep the
+    // long strings it dropped, which the share of rows does not bound. A
+    // VIEW column's strings sit in blobs that its gather shares too, so a
+    // view of it keeps no more text alive than the copy would.
+    dstd::Vector<bool> is_flat(b.columns.size(), false);
+    bool any_view = false;
     for (std::size_t i = 0; i < b.columns.size(); ++i) {
         const dftu_series& h = *b.columns[i].handle();
-        // FLAT text is gathered: a view of it could keep the long strings it
-        // dropped, which the share of rows does not bound. A VIEW column's
-        // strings sit in blobs that its gather shares too, so a view of it
-        // keeps no more text alive than the copy would.
+        if (!((h.encoding == Encoding::Flat &&
+               byte_width(h.type).has_value()) ||
+              h.encoding == Encoding::View))
+            continue;
         is_flat[i] =
-            ((h.encoding == Encoding::Flat && byte_width(h.type).has_value()) ||
-             h.encoding == Encoding::View) &&
-            keeps_little(h.data, count, rows) &&
-            keeps_little(h.validity, count, rows);
-        (is_flat[i] ? flat : rest).push_back(b.columns[i].share());
+            quarter ? keeps_little(h.data, count, rows) &&
+                          keeps_little(h.validity, count, rows)
+                    : owned(h.data) && owned(h.validity) &&
+                          keeps_little(h.data, count, rows, HELD_TIMES) &&
+                          keeps_little(h.validity, count, rows, HELD_TIMES) &&
+                          held_elsewhere(h.data, b, m, held) &&
+                          held_elsewhere(h.validity, b, m, held);
+        any_view = any_view || is_flat[i];
     }
+    if (!any_view) {
+        out.columns = gather_rows(b.columns, m, rows, idx, count);
+        return out;
+    }
+    dstd::Vector<Series> flat;
+    dstd::Vector<Series> rest;
+    for (std::size_t i = 0; i < b.columns.size(); ++i)
+        (is_flat[i] ? flat : rest).push_back(b.columns[i].share());
     dstd::Vector<Series> views = select_rows(flat, positions);
     dstd::Vector<Series> copies = gather_rows(rest, m, rows, idx, count);
     out.columns.reserve(b.columns.size());
@@ -364,9 +435,9 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask,
     return out;
 }
 
-DataFrame filter(const DataFrame& b, const Series& mask) {
+DataFrame filter(const DataFrame& b, const Series& mask, std::uint32_t held) {
     Series positions;
-    DataFrame out = filter_raw(b, mask, positions);
+    DataFrame out = filter_raw(b, mask, positions, held);
     index_keep<"take">(b, out);
     return out;
 }

@@ -10,12 +10,14 @@
 #include <dataframe/selection_over.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/kernels/arithmetic.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -40,6 +42,7 @@
 #include <task_result.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -3697,5 +3700,131 @@ TEST_CASE("a quantile of negative zeros is 0.0 in every layout") {
         const double m = dftu_series_quantile_interp(values->handle(), 0.5,
                                                      DFTU_INTERP_NEAREST);
         CHECK_FALSE(std::signbit(m));
+    }
+}
+
+TEST_CASE("two selections over one row list with a null row add through it") {
+    // A null row (-1) is outside the base, so the row-list kernel gives way
+    // to the gather path, which keeps the row null.
+    const std::int64_t xs[] = {1, 2, INT64_MAX, 4};
+    const std::int64_t ys[] = {10, 20, 1, 40};
+    Series x = Series::flat_i64(xs, 4);
+    Series y = Series::flat_i64(ys, 4);
+    Series a = selection_over(x, {3, -1, 2, 0});
+    auto* bh = new dftu_series(*a.handle());
+    bh->set_child(dstd::make_shared<dftu_series>(*y.handle()));
+    Series b{bh};
+    REQUIRE(a.handle()->data.data() == b.handle()->data.data());
+    for (int op = 0; op < 3; ++op) {
+        Series got = op == 0 ? add(a, b) : op == 1 ? sub(a, b) : mul(a, b);
+        REQUIRE(got.valid());
+        REQUIRE(got.length() == 4);
+        CHECK(got.is_null(1));
+        CHECK_FALSE(got.is_null(0));
+        CHECK_FALSE(got.is_null(2));
+    }
+    const std::int64_t want[3][3] = {{44, INT64_MIN, 11},  // wraps as numpy
+                                     {-36, INT64_MAX - 1, -9},
+                                     {160, INT64_MAX, 10}};
+    for (int op = 0; op < 3; ++op) {
+        Series got = op == 0 ? add(a, b) : op == 1 ? sub(a, b) : mul(a, b);
+        REQUIRE(got.type() == TypeId::Int64);
+        const auto v = got.values<std::int64_t>();
+        REQUIRE(v.size() == 4);
+        CHECK(v[0] == want[op][0]);
+        CHECK(v[2] == want[op][1]);
+        CHECK(v[3] == want[op][2]);
+    }
+}
+
+TEST_CASE(
+    "two selections over one row list add, subtract and multiply through it "
+    "with no copy") {
+    count_row_list_runs();
+    const std::int64_t xs[] = {1, 2, INT64_MAX, 4};
+    const std::int64_t ys[] = {10, 20, 1, 40};
+    const double fx[] = {1.5, -0.0, 3.0, 4.0};
+    const double fy[] = {0.5, 0.0, -2.0, 8.0};
+    auto pair = [](Series x, Series y) {
+        Series a = selection_over(x, {3, 1, 2, 0});
+        auto* bh = new dftu_series(*a.handle());
+        bh->set_child(dstd::make_shared<dftu_series>(*y.handle()));
+        return dstd::Pair<Series, Series>{std::move(a), Series{bh}};
+    };
+    auto ints = pair(Series::flat_i64(xs, 4), Series::flat_i64(ys, 4));
+    auto flts = pair(Series::flat_f64(fx, 4), Series::flat_f64(fy, 4));
+    const std::int64_t want_i[3][4] = {{44, 22, INT64_MIN, 11},
+                                       {-36, -18, INT64_MAX - 1, -9},
+                                       {160, 40, INT64_MAX, 10}};
+    const double want_f[3][4] = {{12.0, 0.0, 1.0, 2.0},
+                                 {-4.0, -0.0, 5.0, 1.0},
+                                 {32.0, -0.0, -6.0, 0.75}};
+    for (int op = 0; op < 3; ++op) {
+        auto run = [op](const Series& a, const Series& b) {
+            return op == 0 ? add(a, b) : op == 1 ? sub(a, b) : mul(a, b);
+        };
+        const std::uint64_t before = row_list_runs();
+        Series gi = run(ints.first, ints.second);
+        Series gf = run(flts.first, flts.second);
+        CHECK(row_list_runs() == before + 2);
+        const auto vi = gi.values<std::int64_t>();
+        const auto vf = gf.values<double>();
+        REQUIRE(vi.size() == 4);
+        REQUIRE(vf.size() == 4);
+        for (std::size_t r = 0; r < 4; ++r) {
+            CHECK(vi[r] == want_i[op][r]);
+            CHECK(std::bit_cast<std::uint64_t>(vf[r]) ==
+                  std::bit_cast<std::uint64_t>(want_f[op][r]));
+        }
+    }
+}
+
+TEST_CASE("a sparse filter counts a column's uses through a selection base") {
+    // Column 0 is x; column 1 selects all of x, so its base holds x's block
+    // once more. With nothing else holding x, the filter copies it; with an
+    // outside copy, it views it.
+    constexpr std::int64_t N = std::int64_t{1} << 17;
+    dstd::Vector<std::int64_t> vals(N);
+    dstd::Vector<std::int64_t> all(N);
+    dstd::Vector<int> keep(N);
+    for (std::int64_t i = 0; i < N; ++i) {
+        vals[i] = i * 3;
+        all[i] = i;
+        keep[i] = i % 5 == 0;  // a fifth: under the quarter, over a sixteenth
+    }
+    auto frame = [&] {
+        Series x = Series::flat_i64(vals.data(), N);
+        Series sel = selection_over(x, dstd::Span<const std::int64_t>(all));
+        DataFrame df;
+        df.names = dstd::make_shared_strings({"x", "s"});
+        df.columns.push_back(std::move(x));
+        df.columns.push_back(std::move(sel));
+        return df;
+    };
+    const Series mask = bool_column(keep);
+    {
+        DataFrame df = frame();
+        Series positions;
+        DataFrame out = filter_raw(df, mask, positions, 1);
+        CHECK(out.columns[0].handle()->encoding == Encoding::Flat);
+        CHECK(out.columns[0].values<std::int64_t>()[1] == 15);
+    }
+    {
+        DataFrame df = frame();
+        Series outside = df.columns[0].share();
+        Series positions;
+        DataFrame out = filter_raw(df, mask, positions, 1);
+        CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
+    }
+    {
+        // A copy of the selection shares its base: one reference, counted
+        // once, so the outside copy still makes x held elsewhere.
+        DataFrame df = frame();
+        df.names = dstd::make_shared_strings({"x", "s", "t"});
+        df.columns.push_back(df.columns[1].share());
+        Series outside = df.columns[0].share();
+        Series positions;
+        DataFrame out = filter_raw(df, mask, positions, 1);
+        CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
     }
 }

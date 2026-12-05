@@ -96,9 +96,9 @@ TEST_SUITE("ExecutorWakeups") {
         // median of the rounds keeps one slow wake-up from deciding the check.
         constexpr std::size_t THREADS = 4;
         constexpr int ROUNDS = 5;
-        constexpr auto WAIT = 40ms;
-        constexpr auto MAX_CPU = 40ms;
-        [[maybe_unused]] constexpr std::int64_t MAX_SWITCHES = 150;
+        constexpr auto WAIT = 80ms;
+        constexpr auto MAX_CPU = 80ms;
+        [[maybe_unused]] constexpr std::int64_t MAX_SWITCHES = 300;
         constexpr auto MAX_MEDIAN_LATENCY = 2ms;
 
         Runtime rt(THREADS);

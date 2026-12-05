@@ -29,7 +29,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_join_null_keys.cpp test_join_contract.cpp
                            test_concat_large_string.cpp test_concat_nested.cpp test_nested_chunk_join.cpp
                            test_nested_take_where.cpp test_nested_view.cpp
-                           test_groupby_scale.cpp
+                           test_groupby_scale.cpp test_group_kept.cpp
                            test_group_by_memory.cpp
                            test_group_transform_unknown_types.cpp
                            test_float16_transforms.cpp
@@ -124,6 +124,14 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     endif()
     set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT ${peak_timeout}
                                                           RUN_SERIAL TRUE)
+  endif()
+  # Sweeps hard caps over ops that make hundreds of MiB each, which a debug
+  # sanitizer build runs many times slower.
+  if(bin_exec STREQUAL "test_group_kept")
+    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
+       OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
+      set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT 1800)
+    endif()
   endif()
   # A thread polls live bytes for the peak; under a parallel run it gets too
   # little CPU and misses the peak, so it runs serially.

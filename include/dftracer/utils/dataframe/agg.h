@@ -186,7 +186,8 @@ inline bool agg_uses_raw_value(AggOp op) {
 /// - Min, Max, First and Last keep a temporal column's whole type (Timestamp
 ///   with its unit and zone, Date32, Date64, Time32, Time64, Duration); Sum
 ///   keeps a Duration; Mean keeps a Timestamp or a Duration (the mean is
-///   truncated to the unit). A String column passes First/Last through.
+///   truncated to the unit). A String or Binary column, narrow or Large,
+///   passes First/Last through.
 /// - Any other column widens through the integer/unsigned/float domain
 ///   agg_finalize keys on (Int64/Uint64/Float64) for Sum/Min/Max/First/Last.
 /// - Every other op's type is fixed regardless of `value_type`.
@@ -221,6 +222,7 @@ struct AggSpec {
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
                                                     ///< between two ranks
+    SumOrder sum_order = SumOrder::Row;  ///< Sum, Mean: how a float sum adds
     dstd::String fn{};  ///< Udaf: the registered name of the aggregate
     dstd::Vector<std::int32_t> args{};  ///< Udaf: the arguments after
                                         ///< `value_col`, which is argument 0
@@ -483,6 +485,26 @@ dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::Span<const dstd::String> key_names);
+/// @ref group_agg over the rows where the FLAT Bool `keep` with no nulls is
+/// true, as if a filter had dropped the others, without the filter's copy.
+/// Nullopt when the keys, values or specs do not fit this route; the caller
+/// then filters and groups.
+dstd::Result<dstd::Optional<DataFrame>> group_agg_kept(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
+    dstd::Span<const dstd::String> key_names, const Series& keep);
+/// @ref group_agg of chunked Float64 sums and means by one Int64 key over the
+/// rows where the Float64 column `x` compares true to `rhs` (Gt, Ge, Lt or
+/// Le; a null or NaN `x` fails), in one pass with no mask. The bits are the
+/// same for any thread count and any memory free, not those of a filter
+/// first: under a tight memory budget fewer chunks fold at once. Nullopt when
+/// the shape does not fit, and the caller then filters and groups; an
+/// OutOfMemory error when not even one chunk's table fits.
+dstd::Result<dstd::Optional<DataFrame>> group_agg_where(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::String> key_names, const Series& x, CmpOp op,
+    Scalar rhs);
 /// Single-key convenience: forwards to the N-key form.
 dstd::Result<DataFrame> group_agg(const Series& key,
                                   dstd::Span<const Series* const> values,

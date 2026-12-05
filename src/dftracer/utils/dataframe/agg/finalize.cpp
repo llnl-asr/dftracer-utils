@@ -140,19 +140,21 @@ Series bytes_key(TypeId type, dstd::Span<const dstd::String> values) {
     col->type = type;
     col->encoding = Encoding::Flat;
     col->length = static_cast<std::int64_t>(values.size());
-    dstd::Vector<std::int32_t> off(values.size() + 1, 0);
-    dstd::String data;
+    std::size_t total = 0;
+    for (const dstd::String& v : values) total += v.size();
+    Series::check_string_bytes(total);
+    col->offsets = new_buffer((values.size() + 1) * sizeof(std::int32_t));
+    auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    off[0] = 0;
+    std::size_t end = 0;
     for (std::size_t i = 0; i < values.size(); ++i) {
-        data += values[i];
-        Series::check_string_bytes(data.size());
-        off[i + 1] = static_cast<std::int32_t>(data.size());
+        if (!values[i].empty())
+            std::memcpy(at + end, values[i].data(), values[i].size());
+        end += values[i].size();
+        off[i + 1] = static_cast<std::int32_t>(end);
     }
-    col->offsets = new_buffer(off.size() * sizeof(std::int32_t));
-    std::memcpy(writable(col->offsets), off.data(),
-                off.size() * sizeof(std::int32_t));
-    col->data = new_buffer(data.size());
-    if (!data.empty())
-        std::memcpy(writable(col->data), data.data(), data.size());
     return Series{col};
 }
 
@@ -165,18 +167,20 @@ Series wide_bytes_key(TypeId type, dstd::Span<const dstd::String> values) {
     col->type = type;
     col->encoding = Encoding::Flat;
     col->length = static_cast<std::int64_t>(values.size());
-    dstd::Vector<std::int64_t> off(values.size() + 1, 0);
-    dstd::String data;
+    std::size_t total = 0;
+    for (const dstd::String& v : values) total += v.size();
+    col->offsets = new_buffer((values.size() + 1) * sizeof(std::int64_t));
+    auto* off = reinterpret_cast<std::int64_t*>(writable(col->offsets));
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    off[0] = 0;
+    std::size_t end = 0;
     for (std::size_t i = 0; i < values.size(); ++i) {
-        data += values[i];
-        off[i + 1] = static_cast<std::int64_t>(data.size());
+        if (!values[i].empty())
+            std::memcpy(at + end, values[i].data(), values[i].size());
+        end += values[i].size();
+        off[i + 1] = static_cast<std::int64_t>(end);
     }
-    col->offsets = new_buffer(off.size() * sizeof(std::int64_t));
-    std::memcpy(writable(col->offsets), off.data(),
-                off.size() * sizeof(std::int64_t));
-    col->data = new_buffer(data.size());
-    if (!data.empty())
-        std::memcpy(writable(col->data), data.data(), data.size());
     return Series{col};
 }
 
@@ -196,24 +200,147 @@ Series bytes_flat_key(TypeId type, std::int32_t fixed_size,
     col->length = static_cast<std::int64_t>(values.size());
     col->set_fixed_size(fixed_size);
     col->set_decimal(decimal_precision, decimal_scale);
-    dstd::String bytes;
-    for (const dstd::String& v : values) bytes += v;
-    col->data = new_buffer(bytes.size());
-    if (!bytes.empty())
-        std::memcpy(writable(col->data), bytes.data(), bytes.size());
+    std::size_t total = 0;
+    for (const dstd::String& v : values) total += v.size();
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    for (const dstd::String& v : values) {
+        if (!v.empty()) std::memcpy(at, v.data(), v.size());
+        at += v.size();
+    }
     return Series{col};
 }
 
-// One list<string> column from a per-group vector of already-ordered reprs.
-Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
-    dstd::Vector<std::int32_t> off{0};
-    dstd::Vector<dstd::String> flat;
-    off.reserve(rows.size() + 1);
-    for (const dstd::Vector<dstd::String>& row : rows) {
-        flat.insert(flat.end(), row.begin(), row.end());
-        off.push_back(static_cast<std::int32_t>(flat.size()));
+// A FLAT text column of `type` (String, Binary or their Large forms) from
+// `values`, the text written once in place; a null row (bit 0 of `validity`)
+// holds no bytes.
+Series text_column(TypeId type, dstd::Span<const dstd::StringView> values,
+                   const std::uint8_t* validity) {
+    const bool wide =
+        type == TypeId::LargeString || type == TypeId::LargeBinary;
+    const std::size_t n = values.size();
+    auto valid = [&](std::size_t i) {
+        return !validity || ((validity[i >> 3] >> (i & 7)) & 1u) != 0;
+    };
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < n; ++i)
+        if (valid(i)) total += values[i].size();
+    if (!wide) Series::check_string_bytes(total);
+    auto* col = new dftu_series();
+    col->type = type;
+    col->encoding = Encoding::Flat;
+    col->length = static_cast<std::int64_t>(n);
+    col->offsets = new_buffer(
+        (n + 1) * (wide ? sizeof(std::int64_t) : sizeof(std::int32_t)));
+    std::uint8_t* off = writable(col->offsets);
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    auto set_off = [&](std::size_t i, std::size_t end) {
+        if (wide)
+            reinterpret_cast<std::int64_t*>(off)[i] =
+                static_cast<std::int64_t>(end);
+        else
+            reinterpret_cast<std::int32_t*>(off)[i] =
+                static_cast<std::int32_t>(end);
+    };
+    set_off(0, 0);
+    std::size_t end = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (valid(i) && !values[i].empty()) {
+            std::memcpy(at + end, values[i].data(), values[i].size());
+            end += values[i].size();
+        }
+        set_off(i + 1, end);
     }
-    return Series::list(off, Series::strings(flat));
+    if (validity) {
+        const std::size_t bytes = (n + 7) / 8;
+        col->validity = new_buffer(bytes);
+        std::memcpy(writable(col->validity), validity, bytes);
+        std::int64_t set = 0;
+        for (std::size_t i = 0; i < n; ++i) set += valid(i) ? 1 : 0;
+        col->null_count = static_cast<std::int64_t>(n) - set;
+    }
+    return Series{col};
+}
+
+// The sets of spec `s` as one String column, each group's members sorted
+// and joined by AGG_SET_SEP, the text written once in place.
+Series set_text_column(const AggState& st, std::size_t s, std::int64_t ng) {
+    const int slot = st.spec_set[s];
+    const auto groups = static_cast<std::size_t>(ng);
+    auto set_of = [&](std::size_t g) -> const AggState::StringSet& {
+        return st.sets[g * st.n_set + static_cast<std::size_t>(slot)];
+    };
+    // The joined length takes no order: the members and a separator between
+    // each two.
+    std::size_t total = 0;
+    for (std::size_t g = 0; g < groups && slot >= 0; ++g) {
+        const AggState::StringSet& gset = set_of(g);
+        for (const dstd::StringView x : gset) total += x.size();
+        if (!gset.empty()) total += gset.size() - 1;
+    }
+    Series::check_string_bytes(total);
+    auto* col = new dftu_series();
+    col->type = TypeId::String;
+    col->encoding = Encoding::Flat;
+    col->length = ng;
+    col->offsets = new_buffer((groups + 1) * sizeof(std::int32_t));
+    auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    std::size_t end = 0;
+    off[0] = 0;
+    dstd::Vector<dstd::StringView> sorted;
+    for (std::size_t g = 0; g < groups; ++g) {
+        if (slot >= 0) {
+            const AggState::StringSet& gset = set_of(g);
+            sorted.assign(gset.begin(), gset.end());
+            std::sort(sorted.begin(), sorted.end());
+            // An empty string is a member, so the separator goes by position.
+            for (std::size_t i = 0; i < sorted.size(); ++i) {
+                if (i > 0) at[end++] = static_cast<std::uint8_t>(AGG_SET_SEP);
+                if (!sorted[i].empty())
+                    std::memcpy(at + end, sorted[i].data(), sorted[i].size());
+                end += sorted[i].size();
+            }
+        }
+        off[g + 1] = static_cast<std::int32_t>(end);
+    }
+    return Series{col};
+}
+
+// One list<string> column from a per-group vector of already-ordered reprs,
+// the text written once into the child column.
+Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
+    dstd::Vector<std::int32_t> off;
+    off.reserve(rows.size() + 1);
+    off.push_back(0);
+    std::size_t items = 0;
+    std::size_t total = 0;
+    for (const dstd::Vector<dstd::String>& row : rows) {
+        items += row.size();
+        for (const dstd::String& v : row) total += v.size();
+        off.push_back(static_cast<std::int32_t>(items));
+    }
+    Series::check_string_bytes(total);
+    auto* col = new dftu_series();
+    col->type = TypeId::String;
+    col->encoding = Encoding::Flat;
+    col->length = static_cast<std::int64_t>(items);
+    col->offsets = new_buffer((items + 1) * sizeof(std::int32_t));
+    auto* text_off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
+    col->data = new_buffer(total);
+    std::uint8_t* at = writable(col->data);
+    text_off[0] = 0;
+    std::size_t item = 0;
+    std::size_t end = 0;
+    for (const dstd::Vector<dstd::String>& row : rows)
+        for (const dstd::String& v : row) {
+            if (!v.empty()) std::memcpy(at + end, v.data(), v.size());
+            end += v.size();
+            text_off[++item] = static_cast<std::int32_t>(end);
+        }
+    return Series::list(off, Series{col});
 }
 
 }  // namespace
@@ -586,7 +713,8 @@ static DataFrame finalize_impl(const AggState& st_in,
                 dstd::Vector<dstd::StringView> v(static_cast<std::size_t>(ng));
                 for (std::int64_t g = 0; g < ng; ++g)
                     v[static_cast<std::size_t>(g)] = strs[slot(g)];
-                out.columns.push_back(Series::strings(
+                out.columns.push_back(text_column(
+                    st.field_type[static_cast<std::size_t>(fi)],
                     dstd::Span<const dstd::StringView>(v.data(), v.size()),
                     validity));
             } else if (dom == FieldStatDomain::F64) {
@@ -829,28 +957,7 @@ static DataFrame finalize_impl(const AggState& st_in,
         } else if (sp.op == AggOp::SetUnion && set_typed(sp)) {
             out.columns.push_back(set_list_column(st, s, ng));
         } else if (sp.op == AggOp::SetUnion) {
-            const int slot = st.spec_set[s];
-            dstd::Vector<dstd::String> v(static_cast<std::size_t>(ng));
-            for (std::int64_t g = 0; g < ng; ++g) {
-                dstd::String joined;
-                if (slot >= 0) {
-                    const AggState::StringSet& gset =
-                        st.sets[static_cast<std::size_t>(g) * st.n_set +
-                                static_cast<std::size_t>(slot)];
-                    dstd::Vector<dstd::StringView> sorted(gset.begin(),
-                                                          gset.end());
-                    std::sort(sorted.begin(), sorted.end());
-                    bool first =
-                        true;  // an empty string is a value, so test position
-                    for (const dstd::StringView x : sorted) {
-                        if (!first) joined.push_back(AGG_SET_SEP);
-                        first = false;
-                        joined += x;
-                    }
-                }
-                v[static_cast<std::size_t>(g)] = std::move(joined);
-            }
-            out.columns.push_back(Series::strings(v));
+            out.columns.push_back(set_text_column(st, s, ng));
         } else if (sp.op == AggOp::Busy || sp.op == AggOp::Concurrency ||
                    sp.op == AggOp::Utilization || sp.op == AggOp::Active) {
             const int slot = st.spec_occ[s];

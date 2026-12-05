@@ -46,6 +46,16 @@ namespace detail {
 void parallel_for_dispatch(std::int64_t n, std::int64_t grain,
                            void (*body)(void*, std::int64_t, std::int64_t),
                            void* body_ctx);
+
+/// While alive with `on` set, parallel_for on this thread runs serial, so
+/// work started inside stays on this thread.
+struct SerialScope {
+    explicit SerialScope(bool on);
+    ~SerialScope();
+    SerialScope(const SerialScope&) = delete;
+    SerialScope& operator=(const SerialScope&) = delete;
+    bool prev;
+};
 }  // namespace detail
 
 /// Run `body(begin, end)` over [0, n) in grain-sized chunks. Blocks until all

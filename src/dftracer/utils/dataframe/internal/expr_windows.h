@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace dftracer::utils::dataframe {
@@ -36,7 +37,20 @@ class ExprWindows {
     dstd::Result<dstd::Vector<Series>> eval(std::int64_t offset,
                                             std::int64_t len) const;
 
+    /// @ref eval under the hard cap: before each op of the program runs, it
+    /// admits a bound made from that op's operands and parameters, and a
+    /// result that is not flat is admitted and made flat. An OutOfMemory
+    /// error when it finds no room, also after a second try with no other
+    /// window in flight. A UDF's output has no bound. With no hard cap,
+    /// @ref eval.
+    dstd::Result<dstd::Vector<Series>> eval_admitted(std::int64_t offset,
+                                                     std::int64_t len) const;
+
    private:
+    // One admitted try of eval_admitted.
+    dstd::Result<dstd::Vector<Series>> eval_room(std::int64_t offset,
+                                                 std::int64_t len) const;
+
     struct Impl;
     explicit ExprWindows(dstd::UniquePtr<Impl> impl) noexcept;
     dstd::UniquePtr<Impl> impl_;

@@ -18,6 +18,7 @@
 #include <dftracer/utils/dataframe/kernels/string_ops.h>  // str_pattern
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
@@ -31,12 +32,17 @@
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/runtime/runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,6 +52,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 
@@ -196,6 +203,17 @@ bool expr_as_col_cmp(const Expr& e, std::int32_t* col, CmpOp* op, Scalar* rhs) {
     // A Float64 compare is not the compare a source pushes down.
     if (!n || n->kind != ExprKind::Cmp || n->wide || !n->a ||
         n->a->kind != ExprKind::Col)
+        return false;
+    *col = n->a->i;
+    *op = static_cast<CmpOp>(n->i);
+    *rhs = n->scalar;
+    return true;
+}
+
+bool expr_as_col_cmp_any(const Expr& e, std::int32_t* col, CmpOp* op,
+                         Scalar* rhs) {
+    const auto& n = e.node();
+    if (!n || n->kind != ExprKind::Cmp || !n->a || n->a->kind != ExprKind::Col)
         return false;
     *col = n->a->i;
     *op = static_cast<CmpOp>(n->i);
@@ -2472,6 +2490,125 @@ Series load_slice(const Series& in, std::int64_t offset, std::int64_t len) {
     return in.take(idx);
 }
 
+// The bytes of rows [b, b + len) of `c` alone: a slice shares its parent's
+// buffers, so held_bytes would count the whole parent.
+std::size_t rows_bytes(const Series& c, std::int64_t b, std::int64_t len) {
+    if (len <= 0 || !c.valid()) return 0;
+    if (b < 0) return held_bytes(c);
+    const auto rows = static_cast<std::size_t>(len);
+    const std::size_t bits = (rows + 7) / 8;
+    if (const dstd::Optional<std::size_t> w = byte_width(c.type()))
+        return rows * *w + bits;
+    const dftu_series& h = *c.handle();
+    const TypeId t = c.type();
+    const bool wide = t == TypeId::LargeString || t == TypeId::LargeBinary;
+    const bool text = wide || t == TypeId::String || t == TypeId::Binary;
+    const auto at = static_cast<std::size_t>(b);
+    if (text && h.encoding == Encoding::Flat && h.offsets.block() &&
+        b + len <= h.length) {
+        const std::size_t width = wide ? 8 : 4;
+        std::int64_t lo = 0;
+        std::int64_t hi = 0;
+        if (wide) {
+            const auto* off =
+                reinterpret_cast<const std::int64_t*>(h.offsets.data());
+            lo = off[at];
+            hi = off[at + rows];
+        } else {
+            const auto* off =
+                reinterpret_cast<const std::int32_t*>(h.offsets.data());
+            lo = off[at];
+            hi = off[at + rows];
+        }
+        return static_cast<std::size_t>(std::max<std::int64_t>(hi - lo, 0)) +
+               (rows + 1) * width + bits;
+    }
+    if (text && h.encoding == Encoding::View && h.data.block() &&
+        b + len <= h.length) {
+        constexpr std::size_t VIEW_BYTES = 16;
+        std::size_t total = rows * VIEW_BYTES + bits;
+        for (std::size_t i = at; i < at + rows; ++i) {
+            std::int32_t size = 0;
+            std::memcpy(&size, h.data.data() + i * VIEW_BYTES, sizeof(size));
+            total += size > 0 ? static_cast<std::size_t>(size) : 0;
+        }
+        return total;
+    }
+    // A flat list: its offsets and the child rows they span.
+    if ((t == TypeId::List || t == TypeId::LargeList) &&
+        h.encoding == Encoding::Flat && h.offsets.block() && h.child() &&
+        b + len <= h.length) {
+        const bool large = t == TypeId::LargeList;
+        std::int64_t lo = 0;
+        std::int64_t hi = 0;
+        if (large) {
+            const auto* off =
+                reinterpret_cast<const std::int64_t*>(h.offsets.data());
+            lo = off[at];
+            hi = off[at + rows];
+        } else {
+            const auto* off =
+                reinterpret_cast<const std::int32_t*>(h.offsets.data());
+            lo = off[at];
+            hi = off[at + rows];
+        }
+        const Series child{dftu_series_share(h.child().get())};
+        return rows_bytes(child, lo, hi - lo) + (rows + 1) * (large ? 8 : 4) +
+               bits;
+    }
+    // A struct: each field's share of the rows, when the fields line up.
+    if (t == TypeId::Struct && h.encoding == Encoding::Flat &&
+        b + len <= h.length &&
+        std::all_of(h.nested.begin(), h.nested.end(),
+                    [&](const dftu_nested& f) {
+                        return f.series && f.series->length == h.length;
+                    })) {
+        std::size_t total = bits;
+        for (const dftu_nested& f : h.nested)
+            total +=
+                rows_bytes(Series{dftu_series_share(f.series.get())}, b, len);
+        return total;
+    }
+    // A chunked column: each part's share of the rows, exact.
+    if (h.encoding == Encoding::Chunked && b + len <= h.length) {
+        std::size_t total = 0;
+        std::int64_t start = 0;
+        for (const dftu_nested& part : h.nested) {
+            if (!part.series) continue;
+            const std::int64_t n = part.series->length;
+            const std::int64_t lo = std::max(b, start);
+            const std::int64_t hi = std::min(b + len, start + n);
+            if (lo < hi)
+                total +=
+                    rows_bytes(Series{dftu_series_share(part.series.get())},
+                               lo - start, hi - lo);
+            start += n;
+        }
+        return total;
+    }
+    // A dictionary or selection of text writes each row's own value.
+    if (text &&
+        (h.encoding == Encoding::Dictionary ||
+         h.encoding == Encoding::Selection) &&
+        h.child() && h.data.block() && b + len <= h.length) {
+        const Series child{dftu_series_share(h.child().get())};
+        const std::int64_t values = child.length();
+        const bool dict = h.encoding == Encoding::Dictionary;
+        std::size_t total = rows * 8 + bits;
+        for (std::size_t r = at; r < at + rows; ++r) {
+            const std::int64_t v =
+                dict ? reinterpret_cast<const std::int32_t*>(h.data.data())[r]
+                     : reinterpret_cast<const std::int64_t*>(h.data.data())[r];
+            if (v >= 0 && v < values) total += rows_bytes(child, v, 1);
+        }
+        return total;
+    }
+    // Anything else: its share of what the column holds, rounded up.
+    const auto n =
+        static_cast<std::size_t>(std::max<std::int64_t>(c.length(), 1));
+    return (held_bytes(c) / n + 1) * rows;
+}
+
 // A failure a worker raises for the calling thread (index / rindex finding no
 // match); require_evaluated returns it, since a parallel worker cannot. One
 // per eval call, shared by its workers; the first message is kept.
@@ -3946,6 +4083,348 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
     return Series{};
 }
 
+constexpr std::size_t MOST_BYTES = std::numeric_limits<std::size_t>::max();
+
+std::size_t add_bytes(std::size_t a, std::size_t b) {
+    return a > MOST_BYTES - b ? MOST_BYTES : a + b;
+}
+
+std::size_t mul_bytes(std::size_t a, std::size_t b) {
+    return b != 0 && a > MOST_BYTES / b ? MOST_BYTES : a * b;
+}
+
+std::size_t count_of(std::int64_t v) {
+    return v > 0 ? static_cast<std::size_t>(v) : 0;
+}
+
+// What a kernel spends to read the rows of `c`: nothing for a flat column it
+// views, else the rows made flat.
+std::size_t read_bytes(const Series* c, std::int64_t len) {
+    if (c == nullptr || !c->valid() || c->encoding() == Encoding::Flat)
+        return 0;
+    std::size_t total = rows_bytes(*c, 0, len);
+    // A selection over a dictionary, or one with its own nulls over any
+    // column that is not flat, makes that column flat whole before it gathers.
+    const dftu_series& h = *c->handle();
+    if (h.encoding == Encoding::Selection && h.child() &&
+        (h.child()->encoding == Encoding::Dictionary ||
+         (h.child()->encoding != Encoding::Flat && h.validity.block()))) {
+        const Series child{dftu_series_share(h.child().get())};
+        total = add_bytes(total, rows_bytes(child, 0, child.length()));
+    }
+    return total;
+}
+
+// What a list kernel spends to make the whole child of a flat list flat.
+std::size_t list_child_read(const Series* c) {
+    if (c == nullptr) return 0;
+    const dftu_series* h = c->handle();
+    if (h == nullptr || !h->child() || h->child()->encoding == Encoding::Flat)
+        return 0;
+    const Series child{dftu_series_share(h->child().get())};
+    return rows_bytes(child, 0, child.length());
+}
+
+// The text a kernel writes back for the rows of `c`: a dictionary kernel maps
+// every value of the dictionary, which a slice keeps whole.
+std::size_t text_bytes(const Series* c, std::int64_t len) {
+    if (c == nullptr) return 0;
+    const std::size_t rows = rows_bytes(*c, 0, len);
+    const dftu_series* h = c->handle();
+    if (h == nullptr || h->encoding != Encoding::Dictionary || !h->child())
+        return rows;
+    const std::size_t dict =
+        held_bytes(Series{dftu_series_share(h->child().get())});
+    return std::max(rows, add_bytes(dict, count_of(len) * 4));
+}
+
+// The elements a list kernel makes numeric: list_parts casts the whole child
+// of a flat list, else at most a byte of the rows an element.
+std::size_t list_elements(const Series* c, std::int64_t len) {
+    if (c == nullptr) return 0;
+    const dftu_series* h = c->handle();
+    if (h != nullptr && h->encoding == Encoding::Flat && h->child() &&
+        (h->type == TypeId::List || h->type == TypeId::LargeList))
+        return count_of(h->child()->length);
+    return rows_bytes(*c, 0, len);
+}
+
+// The values of a dictionary operand, a byte each; zero for any other.
+std::size_t dict_values(const Series* c) {
+    const dftu_series* h = c != nullptr ? c->handle() : nullptr;
+    if (h == nullptr || h->encoding != Encoding::Dictionary || !h->child())
+        return 0;
+    return count_of(h->child()->length);
+}
+
+// The longest text a row of `c` holds, at most.
+std::size_t longest_row(const Series* c, std::int64_t len) {
+    std::size_t most = 0;
+    if (c == nullptr) return 0;
+    // A dictionary kernel maps every value, not only the rows'.
+    const dftu_series* h = c->handle();
+    if (h != nullptr && h->encoding == Encoding::Dictionary && h->child()) {
+        const Series child{dftu_series_share(h->child().get())};
+        return longest_row(&child, child.length());
+    }
+    for (std::int64_t r = 0; r < len; ++r)
+        most = std::max(most, rows_bytes(*c, r, 1));
+    return most;
+}
+
+// The longest replacement of a translate table, in bytes.
+std::size_t longest_translation(const SlotOp& op) {
+    Series from;
+    Series to;
+    if (!decode_translate_table(op.text, op.text2, from, to))
+        return op.text2.size();
+    const dftu_series* h = to.handle();
+    if (h == nullptr || !h->offsets.block()) return op.text2.size();
+    const auto* off = reinterpret_cast<const std::int32_t*>(h->offsets.data());
+    std::int32_t most = 0;
+    for (std::int64_t r = 0; r < h->length; ++r)
+        most = std::max(most, off[r + 1] - off[r]);
+    return static_cast<std::size_t>(most);
+}
+
+// A bound on what op `op` allocates over `len` rows, from its operands and
+// its parameters, taken before its kernel runs. A text output counts three
+// times: the kernels grow their buffers by doubling. A UDF has no bound.
+std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
+                    dstd::Span<const Series> inputs, std::int64_t offset,
+                    std::int64_t len) {
+    constexpr std::size_t GROWTH = 3;
+    // Offsets, a bit and a string object a row.
+    constexpr std::size_t ROW_BYTES = 48;
+    constexpr std::size_t NUMBER_TEXT = 48;
+    // A part split and partition size in two passes: its offset and a hit,
+    // the hits in a vector that grows by doubling.
+    constexpr std::size_t SPLIT_PART = 32;
+    // A part a list kernel keeps: a string object in a growing vector, and
+    // its offset.
+    constexpr std::size_t LIST_ELEMENT = 64;
+    constexpr std::size_t MOST_NORMALIZED = 18;
+    constexpr std::size_t JSON_ESCAPE_MOST = 6;
+    // A tab expands to up to eight spaces, each on its own line at width one;
+    // a row is decoded to four bytes a codepoint twice, once expanded.
+    constexpr std::size_t TAB_SPACES = 8;
+    // Its word chunks take up to sixteen bytes a codepoint more, and each
+    // buffer grows by doubling.
+    constexpr std::size_t WRAP_ROW_TIMES = GROWTH * (4 + 4 * TAB_SPACES + 16);
+    auto slot = [&](int i) -> const Series* {
+        return i >= 0 ? &s[static_cast<std::size_t>(i)] : nullptr;
+    };
+    const Series* a = slot(op.a);
+    const Series* b = slot(op.b);
+    const Series* c = slot(op.c);
+    const std::size_t rows = count_of(len);
+    const std::size_t base =
+        add_bytes(mul_bytes(rows, ROW_BYTES), (rows + 7) / 8 + 64);
+    // A text kernel that maps a dictionary runs once a value of the
+    // dictionary, which can be more than the window's rows.
+    const std::size_t values = std::max(rows, dict_values(a));
+    const std::size_t dict_base = mul_bytes(values - rows, ROW_BYTES);
+    const std::size_t read = add_bytes(
+        add_bytes(read_bytes(a, len), read_bytes(b, len)), read_bytes(c, len));
+    const std::size_t ta = text_bytes(a, len);
+    const std::size_t tb = text_bytes(b, len);
+    auto made = [&](std::size_t out) {
+        return add_bytes(read, add_bytes(mul_bytes(out, GROWTH), base));
+    };
+    // A string method, which can map a dictionary's values.
+    auto made_text = [&](std::size_t out) {
+        return add_bytes(made(out), dict_base);
+    };
+    switch (op.opcode) {
+        case OpUdf:
+            return 0;
+        case OpLoad: {
+            // A flat, view, dictionary or selection slice is shared; chunks
+            // are joined and a nested column is taken, both copies.
+            const Series& in = inputs[static_cast<std::size_t>(op.param)];
+            const Encoding e = in.encoding();
+            const bool shared =
+                !is_nested(in.type()) &&
+                (e == Encoding::Flat || e == Encoding::View ||
+                 e == Encoding::Dictionary || e == Encoding::Selection);
+            return shared ? 0 : add_bytes(rows_bytes(in, offset, len), base);
+        }
+        case OpConst:
+        case OpFillna:
+            return made(add_bytes(ta, mul_bytes(rows, op.scalar.len)));
+        case OpConcat:
+        case OpExtreme:
+        case OpSelect:
+            return made(add_bytes(ta, tb));
+        case OpCast:
+            return add_bytes(
+                made(add_bytes(ta, mul_bytes(values, NUMBER_TEXT))), dict_base);
+        case OpConvert:
+            // JSON escapes a control byte as six.
+            return made(add_bytes(mul_bytes(ta, static_cast<ConvertOp>(
+                                                    op.param) == ConvertOp::Json
+                                                    ? JSON_ESCAPE_MOST
+                                                    : 1),
+                                  mul_bytes(rows, NUMBER_TEXT)));
+        case OpIsIn:
+            // A hash set of the needles: a view or a number in a slot each.
+            // A dictionary operand also gets a flag a value.
+            if (op.values == nullptr) return add_bytes(made(0), dict_values(a));
+            return add_bytes(
+                add_bytes(made(0), dict_values(a)),
+                mul_bytes(count_of(op.values->length), 2 * LIST_ELEMENT));
+        case OpListSum:
+        case OpListContains:
+            // The child cast to eight bytes an element, and wide offsets
+            // made narrow.
+            return add_bytes(made(add_bytes(mul_bytes(list_elements(a, len), 8),
+                                            mul_bytes(rows + 1, 4))),
+                             list_child_read(a));
+        case OpStrMap: {
+            // Lower, upper and the strips fold ASCII in place or shrink; the
+            // case changes can grow a UTF-8 row up to three times.
+            const auto map = static_cast<StrMapOp>(op.param);
+            const bool grows = map == StrMapOp::Capitalize ||
+                               map == StrMapOp::Title ||
+                               map == StrMapOp::Swapcase;
+            return add_bytes(made(grows ? mul_bytes(ta, 3) : ta), dict_base);
+        }
+        case OpStrSlice:
+            return made_text(ta);
+        case OpStrSubstr:
+        case OpStrExtract:
+        case OpStrSubstrCol:
+        case OpStrExtractCol:
+            return made(ta);
+        case OpListGet:
+            return add_bytes(made(ta), list_child_read(a));
+        case OpStrReplace: {
+            const std::size_t from = op.text.size();
+            const std::size_t to = op.text2.size();
+            // An empty pattern leaves the row as it is.
+            return made_text(
+                from == 0 ? ta : add_bytes(ta, mul_bytes(ta / from, to)));
+        }
+        case OpStrReplaceCol: {
+            // Each row: a hit per byte of the row and one more, each writing
+            // that row's replacement.
+            if (a == nullptr || c == nullptr) return made(0);
+            std::size_t out = 0;
+            for (std::int64_t r = 0; r < len; ++r)
+                out = add_bytes(out, mul_bytes(rows_bytes(*a, r, 1) + 1,
+                                               rows_bytes(*c, r, 1) + 1));
+            return made(out);
+        }
+        case OpStrRegexReplace: {
+            std::size_t literal = 0;
+            std::size_t groups = 0;
+            if (op.subst != nullptr)
+                for (const duql::Substitution::Piece& p : op.subst->pieces) {
+                    if (p.is_group)
+                        ++groups;
+                    else
+                        literal += p.text.size();
+                }
+            // A match per byte and one more a row; the groups of disjoint
+            // matches hold each byte once.
+            return made(add_bytes(
+                add_bytes(ta, mul_bytes(add_bytes(ta, rows), literal)),
+                mul_bytes(ta, groups)));
+        }
+        case OpFormatTime:
+            return made(mul_bytes(rows, op.text.size() * 16 + 64));
+        case OpStrFn: {
+            const std::size_t i0 = count_of(op.scalar.value.i);
+            const std::size_t t1 = op.text.size();
+            const std::size_t t2 = op.text2.size();
+            switch (static_cast<StrFn>(op.param)) {
+                case StrFn::PadStart:
+                case StrFn::PadEnd:
+                case StrFn::Center:
+                case StrFn::Zfill:
+                    return made_text(add_bytes(ta, mul_bytes(values, i0)));
+                case StrFn::RemovePrefix:
+                case StrFn::RemoveSuffix:
+                case StrFn::Extract:
+                    return made_text(ta);
+                case StrFn::Repeat:
+                    return made_text(
+                        mul_bytes(ta, std::max<std::size_t>(i0, 1)));
+                case StrFn::SliceReplace:
+                    // Five slices, the lengths, the mask, the text and two
+                    // joins.
+                    return made_text(
+                        mul_bytes(add_bytes(ta, mul_bytes(rows, t1)), 8));
+                case StrFn::Split: {
+                    // The parts hold the row's bytes at most; a separator of
+                    // t1 bytes ends a part every t1 bytes, and a row has one
+                    // more.
+                    // Two passes size the parts: an offset a part and a hit.
+                    const std::size_t parts =
+                        add_bytes(t1 == 0 ? 0 : ta / t1, rows);
+                    return add_bytes(made(ta), mul_bytes(parts, SPLIT_PART));
+                }
+                case StrFn::Partition:
+                case StrFn::RPartition:
+                    // Three parts a row, the row's bytes and the separator.
+                    return add_bytes(made(add_bytes(ta, mul_bytes(rows, t1))),
+                                     mul_bytes(rows, 3 * SPLIT_PART));
+                case StrFn::Findall: {
+                    // A pattern can match at every byte, even empty, and once
+                    // more at a row's end; a match is a byte at most here.
+                    const std::size_t parts = add_bytes(ta, rows);
+                    return made(add_bytes(ta, mul_bytes(parts, LIST_ELEMENT)));
+                }
+                case StrFn::RegexReplace:
+                    return made_text(
+                        add_bytes(mul_bytes(add_bytes(ta, rows), t2 + 1),
+                                  mul_bytes(ta, t2)));
+                case StrFn::Normalize:
+                    // A row is decoded to four bytes a codepoint, each up to
+                    // eighteen codepoints.
+                    return add_bytes(made_text(mul_bytes(ta, MOST_NORMALIZED)),
+                                     mul_bytes(longest_row(a, len),
+                                               GROWTH * 4 * MOST_NORMALIZED));
+                case StrFn::Translate:
+                    // A codepoint is a byte at least and becomes one
+                    // replacement at most.
+                    // The table is built first: a string a key and a value.
+                    return add_bytes(made_text(mul_bytes(
+                                         ta, std::max<std::size_t>(
+                                                 longest_translation(op), 1))),
+                                     mul_bytes(t1 + t2, 2 * LIST_ELEMENT));
+                case StrFn::Wrap:
+                    return add_bytes(
+                        made_text(
+                            add_bytes(mul_bytes(ta, 2 * TAB_SPACES), rows)),
+                        mul_bytes(longest_row(a, len), WRAP_ROW_TIMES));
+                case StrFn::Join:
+                    // The elements' text and a separator an element; a child
+                    // that is not flat is made flat whole first.
+                    return add_bytes(
+                        made(add_bytes(ta,
+                                       mul_bytes(list_elements(a, len), t1))),
+                        list_child_read(a));
+                case StrFn::Get:
+                    return made_text(mul_bytes(ta, 2));
+                case StrFn::Cat:
+                    return made(mul_bytes(
+                        add_bytes(add_bytes(ta, tb), mul_bytes(rows, t1)), 2));
+                default:
+                    // Finds and case tests scan the text with up to two bits a
+                    // byte (candidate and case bits); a length or find over a
+                    // dictionary keeps a number a value.
+                    return add_bytes(made_text(0), add_bytes(ta, tb) / 4 + 1);
+            }
+        }
+        default:
+            // A scan of text operands keeps two bits a byte at most; an
+            // arithmetic, length or find kernel over a dictionary makes a
+            // number a value.
+            return add_bytes(made_text(0), add_bytes(ta, tb) / 4 + 1);
+    }
+}
+
 // Evaluate the slot program over rows [offset, offset+len) and extract one
 // column per requested final slot (shared, so distinct outputs that resolved to
 // the same slot alias the one buffer).
@@ -3953,10 +4432,27 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                                 dstd::Span<const Series> inputs,
                                 dstd::Span<const int> finals,
                                 std::int64_t offset, std::int64_t len,
-                                EvalError& error) {
+                                EvalError& error, bool admit = false) {
     dstd::Vector<Series> s(prog.size());
+    // Every slot lives to the end, so each op's room is held to the end too.
+    dstd::Vector<memory::Reservation> rooms;
+    if (admit) rooms.reserve(prog.size());
     for (std::size_t k = 0; k < prog.size(); ++k) {
         const SlotOp& op = prog[k];
+        if (admit) {
+            const std::size_t need = op_room(op, s, inputs, offset, len);
+            if (need != 0) {
+                memory::Reservation room =
+                    memory::detail::current_pool().try_reserve(need);
+                if (!room) {
+                    error.set(dstd::fmt<"expr: no memory for {} bytes of a "
+                                        "row window">(need),
+                              dstd::Condition::OutOfMemory);
+                    return {};
+                }
+                rooms.push_back(std::move(room));
+            }
+        }
         auto A = [&]() { return s[static_cast<std::size_t>(op.a)].handle(); };
         auto B = [&]() { return s[static_cast<std::size_t>(op.b)].handle(); };
         auto SA = [&]() -> const Series& {
@@ -3970,6 +4466,12 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                 dstd::Vector<const Series*> columns;
                 for (const int slot : op.udf_args)
                     columns.push_back(&s[static_cast<std::size_t>(slot)]);
+                // An admitted window keeps a UDF's parallel loops (ours and
+                // the runtime's) on this thread, where a group it runs skips
+                // the admission gate.
+                const detail::SerialScope serial(admit);
+                dstd::Optional<utils::detail::ParallelRegionGuard> region;
+                if (admit) region.emplace();
                 auto ran = op.udf->run(dstd::Span<const Series* const>(
                                            columns.data(), columns.size()),
                                        len);
@@ -4630,6 +5132,97 @@ dstd::Result<dstd::Vector<Series>> ExprWindows::eval(std::int64_t offset,
         eval_chunk(p.c.program, p.flat, p.finals, offset, len, error);
     if (dstd::Result<void> ok = require_evaluated(outs, error); !ok)
         return ok.error();
+    return outs;
+}
+
+namespace {
+// Windows that evaluate under a cap at once, and whether one runs alone.
+std::atomic<std::int64_t> ADMITTED_IN_FLIGHT{0};
+std::atomic<bool> ADMITTED_ALONE{false};
+// Set while this thread evaluates an admitted window, so a group a UDF runs
+// inside it skips the gate and cannot wait on its own window.
+thread_local bool ADMITTED_HERE = false;
+// How long a gate wait lasts before the window goes on anyway: work a UDF
+// hands to another thread (a submit, a Python lane) can wait on a window
+// that waits for it, and reservations still guard every allocation.
+constexpr std::uint64_t GATE_WAIT_NS = std::uint64_t{5} * 1000 * 1000 * 1000;
+
+// Polls `ready` until it holds or the gate wait ends; false when it ended.
+template <class Ready>
+bool gate_wait(Ready ready) {
+    if (ready()) return true;
+    const std::uint64_t end = dstd::steady_now_ns() + GATE_WAIT_NS;
+    while (!ready()) {
+        if (dstd::steady_now_ns() > end) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+}  // namespace
+
+// A window refused while other windows hold room waits until they finish,
+// then runs once alone, so a refusal does not depend on thread timing.
+// Nested parallel loops and a UDF's work run serial on the window's thread,
+// so a waiting thread blocks no window; a wait that still lasts too long
+// gives up the order and keeps the clean refusal.
+// The enter and the take of the alone flag each write one atomic and read
+// the other, which needs sequential order.
+dstd::Result<dstd::Vector<Series>> ExprWindows::eval_admitted(
+    std::int64_t offset, std::int64_t len) const {
+    if (memory::config().hard_cap == 0 || len <= 0) return eval(offset, len);
+    if (ADMITTED_HERE) return eval_room(offset, len);
+    ADMITTED_HERE = true;
+    for (;;) {
+        const bool clear = gate_wait(
+            [] { return !ADMITTED_ALONE.load(std::memory_order_acquire); });
+        ADMITTED_IN_FLIGHT.fetch_add(1, std::memory_order_seq_cst);
+        if (!clear || !ADMITTED_ALONE.load(std::memory_order_seq_cst)) break;
+        ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    dstd::Result<dstd::Vector<Series>> outs = eval_room(offset, len);
+    ADMITTED_IN_FLIGHT.fetch_sub(1, std::memory_order_seq_cst);
+    if (!outs && outs.error().condition() == dstd::Condition::OutOfMemory &&
+        gate_wait([] {
+            bool idle = false;
+            return ADMITTED_ALONE.compare_exchange_strong(
+                idle, true, std::memory_order_seq_cst);
+        })) {
+        gate_wait([] {
+            return ADMITTED_IN_FLIGHT.load(std::memory_order_seq_cst) == 0;
+        });
+        outs = eval_room(offset, len);
+        ADMITTED_ALONE.store(false, std::memory_order_release);
+    }
+    ADMITTED_HERE = false;
+    return outs;
+}
+
+dstd::Result<dstd::Vector<Series>> ExprWindows::eval_room(
+    std::int64_t offset, std::int64_t len) const {
+    const Program& p = *impl_->program;
+    dstd::Vector<Series> outs;
+    {
+        const UdfCancelScope cancel_scope(impl_->cancel);
+        EvalError error;
+        outs =
+            eval_chunk(p.c.program, p.flat, p.finals, offset, len, error, true);
+        if (dstd::Result<void> ok = require_evaluated(outs, error); !ok)
+            return ok.error();
+    }
+    // A result that is not flat (a dictionary a kernel mapped, a selection)
+    // becomes flat here, admitted, so no caller expands it on its own.
+    for (Series& out : outs) {
+        if (out.encoding() == Encoding::Flat) continue;
+        const std::size_t need = rows_bytes(out, 0, out.length());
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"expr: no memory for {} bytes of a "
+                                         "row window">(
+                    dstd::Condition::OutOfMemory, need));
+        out = out.materialize();
+    }
     return outs;
 }
 

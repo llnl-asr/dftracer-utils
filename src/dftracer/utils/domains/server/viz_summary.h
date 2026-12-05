@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 #define DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -74,8 +75,11 @@ struct VizSummary {
         double max = 0;
     };
 
-    std::uint64_t t_begin = 0;  ///< absolute us (global min)
-    std::uint64_t t_end = 0;    ///< absolute us (global max)
+    /// The range [t_begin, t_end) the levels cover, in the trace's unit: the
+    /// traced run when the trace has start records, else the whole trace.
+    /// @ref long_events holds the records outside it.
+    std::uint64_t t_begin = 0;
+    std::uint64_t t_end = 0;
     std::size_t nbuckets = 0;   ///< level 0, also the counter grid
     double bucket_us = 0;       ///< level 0
     std::uint64_t max_dur = 0;  ///< longest event seen anywhere
@@ -126,9 +130,10 @@ struct VizSummary {
     /// events are gone, so the pyramid (built from durations) cannot represent
     /// them; a density request live-scans instead, which is cheap because an
     /// aggregated trace is physically tiny. agg_interval_us is the aggregation
-    /// window.
+    /// window, and agg_interval_by_pid the window each process declares.
     bool has_aggregated = false;
     double agg_interval_us = 0;
+    dstd::Map<std::int64_t, double> agg_interval_by_pid;
 
     /// Per-process totals for the fork hierarchy. Exact (not bucketed), so the
     /// proctree answers from here identically to a live scan.
@@ -170,11 +175,14 @@ struct VizSummary {
     };
     dstd::Vector<AppSpan> app_spans;
 
-    /// Events at least `long_threshold_us` (the finest bucket width) wide, kept
-    /// whole and excluded from every level's cells. A request serves the ones
+    /// Events at least `long_threshold_us` wide and events outside [@ref
+    /// t_begin, @ref t_end), kept whole and excluded from every level's cells.
+    /// A request serves the ones
     /// at least one pixel wide as real spans and folds the rest back into
     /// density blocks, which is what a live scan of the window would do.
+    /// Whole-trace records past the outside cap fold into the first cell.
     dstd::Vector<AppSpan> long_events;  ///< ascending by begin
+    /// In the trace's own time unit, as the summary reads ts and dur raw.
     double long_threshold_us = 0;
     static constexpr std::size_t MAX_LONG_EVENTS = 1'000'000;
     static constexpr std::size_t MAX_RESPONSE_SPANS = 100'000;

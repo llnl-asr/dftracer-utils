@@ -8,6 +8,7 @@
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
+#include <cmath>
 #include <numeric>
 
 namespace dftracer::utils::domains::server {
@@ -22,6 +23,93 @@ static dstd::Result<duql::Query> parsed_query(dstd::StringView text) {
         return common::make_error(duql::DuqlErrc::Parse,
                                   parsed.error().format());
     return std::move(*parsed);
+}
+
+coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
+    const HttpRequest& req, const QueryParams& params, TraceIndex& index,
+    AggWindows& windows) {
+    const dstd::StringView file = params.get("file");
+    if (file.empty() || !(windows.fallback > 0)) co_return dstd::Result<void>{};
+    // [[pid, us], ...] from the file's end records; a pid with two windows
+    // in one file keeps none, as in the summary.
+    const dstd::String key = dstd::fmt<"agg_windows?file={}">(file);
+    dstd::String body;
+    if (auto hit = index.viz_cache().get(key)) {
+        body = std::move(*hit);
+    } else {
+        auto query = parsed_query("name == \"end\" and cat == \"dftracer\"");
+        if (!query) co_return query.error();
+        const auto files = collect_candidate_files(index, params);
+        if (files.empty()) co_return dstd::Result<void>{};
+        const View v =
+            View::from_files(to_view_files(files))
+                .filter(*query)
+                .cancel_when([&req]() { return req.cancel_token.cancelled(); });
+        using Ends = dstd::Vector<dstd::String>;
+        // Named callbacks, not temporaries in the co_await: GCC 11-12 destroy
+        // such temporaries twice.
+        dstd::Function<void(Ends&, dstd::Span<const dstd::StringView>)> fold =
+            [](Ends& a, dstd::Span<const dstd::StringView> evs) {
+                for (auto ev : evs) a.emplace_back(ev);
+            };
+        dstd::Function<Ends(Ends&&, Ends&&)> combine = [](Ends&& x, Ends&& y) {
+            for (auto& e : y) x.push_back(std::move(e));
+            return std::move(x);
+        };
+        auto mapped = co_await v.map_batches<Ends>(
+            std::move(fold), std::move(combine),
+            std::max<std::size_t>(1, index.max_concurrent()));
+        if (!mapped) co_return mapped.error();
+        dstd::Map<std::int64_t, double> found;
+        dstd::Map<std::int64_t, bool> clash;
+        simdjson::dom::parser parser;
+        for (const auto& ev : mapped->value) {
+            auto root = parser.parse(simdjson::padded_string(ev));
+            if (root.error()) continue;
+            auto ti = root.value_unsafe()["args"]["cfg"]["trace_interval_ms"];
+            auto pp = root.value_unsafe()["pid"];
+            if (ti.error() || pp.error()) continue;
+            const double us = json_number(ti.value_unsafe()) * 1000.0;
+            if (!(us > 0) || !std::isfinite(us)) continue;
+            const auto pid = saturate_i64(json_number(pp.value_unsafe()));
+            const auto [it, fresh] = found.try_emplace(pid, us);
+            if (!fresh && !(it->second == us))
+                clash.insert_or_assign(pid, true);
+        }
+        auto& b = scratch_json_builder();
+        b.start_array();
+        bool first = true;
+        for (const auto& [pid, us] : found) {
+            if (clash.count(pid) != 0) continue;
+            if (!first) b.append_comma();
+            first = false;
+            b.start_array();
+            b.append(pid);
+            b.append_comma();
+            b.append(us);
+            b.end_array();
+        }
+        b.end_array();
+        body = json_string(b);
+        if (!req.cancel_token.cancelled()) index.viz_cache().put(key, body);
+    }
+    simdjson::dom::parser parser;
+    auto root = parser.parse(simdjson::padded_string(body));
+    // A named array: the one value_unsafe() gives belongs to a temporary.
+    simdjson::dom::array pairs;
+    if (root.error() || root.value_unsafe().get_array().get(pairs))
+        co_return dstd::Result<void>{};
+    for (auto pair : pairs) {
+        auto pid = pair.at(0);
+        auto us = pair.at(1);
+        if (pid.error() || us.error()) continue;
+        const double native =
+            us_to_native_value(index, json_number(us.value_unsafe()));
+        if (native > 0 && std::isfinite(native))
+            windows.by_pid.insert_or_assign(
+                saturate_i64(json_number(pid.value_unsafe())), native);
+    }
+    co_return dstd::Result<void>{};
 }
 
 // A density block as it appears in the response: the map key/aggregate pair
@@ -173,7 +261,8 @@ coro::CoroTask<dstd::Result<void>> append_app_spans(
 }
 
 // Re-aggregate one pyramid level's buckets over [begin_abs, end_abs] into
-// pixel-column density blocks. `begin_abs`/`end_abs` are absolute us.
+// pixel-column density blocks. `begin_abs`/`end_abs` are absolute, in the
+// trace unit.
 static dstd::String serve_density_from_summary(
     const VizSummary& s, const VizSummary::Level& level,
     const QueryParams& params, double begin_abs, double end_abs,
@@ -207,7 +296,11 @@ static dstd::String serve_density_from_summary(
             if (cell.name_id < s.names.size()) a.name = s.names[cell.name_id];
         }
     };
+    // The levels cover the traced run; long_events hold the records outside.
+    const bool in_levels = end_abs > static_cast<double>(s.t_begin) &&
+                           begin_abs < static_cast<double>(s.t_end);
     for (const auto& lane : level.lanes) {
+        if (!in_levels) break;
         if (has_pid && lane.pid != want_pid) continue;
         if (has_tid && lane.tid != want_tid) continue;
         auto lo = std::lower_bound(lane.buckets.begin(), lane.buckets.end(),
@@ -262,8 +355,10 @@ static dstd::String serve_density_from_summary(
     for (const auto& sp : s.long_events) {
         if (has_pid && sp.pid != want_pid) continue;
         if (has_tid && sp.tid != want_tid) continue;
-        if (static_cast<double>(sp.end) <= begin_abs ||
-            static_cast<double>(sp.begin) >= end_abs)
+        // A record of no length at the window's start still lies in it.
+        if (static_cast<double>(sp.begin) >= end_abs ||
+            (static_cast<double>(sp.end) <= begin_abs &&
+             static_cast<double>(sp.begin) < begin_abs))
             continue;
         if (static_cast<double>(sp.end - sp.begin) >= threshold)
             wide.push_back(&sp);
@@ -446,13 +541,17 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // zooms finer than the pyramid's finest level.
     double cfg_agg_interval = 0;  // trace-declared aggregation window, us
     bool trace_has_agg = false;
+    const VizSummary* agg_summary = nullptr;  // declared windows
+    bool summary_read = false;
     if (threshold > 0 && viz_summary_eligible(params, fields)) {
         const auto ensured = co_await ensure_viz_summary(index);
         if (!ensured) co_return HttpResponse::from_error(ensured.error());
         const VizSummary* s = *ensured;
+        summary_read = true;
         if (s && s->t_end > s->t_begin) {
             cfg_agg_interval = s->agg_interval_us;
             trace_has_agg = s->has_aggregated;
+            agg_summary = s;
             // ph=3 aggregates are absent from the duration-built pyramid, so an
             // aggregated trace falls through to the (cheap) live scan.
             if (!s->has_aggregated) {
@@ -471,6 +570,17 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         }
     }
 
+    // A filtered or ?file= view still takes the windows the trace declares.
+    if (!summary_read) {
+        const auto ensured = co_await ensure_viz_summary(index);
+        if (!ensured) co_return HttpResponse::from_error(ensured.error());
+        if (const VizSummary* s = *ensured) {
+            cfg_agg_interval = s->agg_interval_us;
+            trace_has_agg = s->has_aggregated;
+            agg_summary = s;
+        }
+    }
+
     // summary=1 means "no aggregation", but the viewport is still finite.
     // Fold sub-pixel events into density blocks instead of dropping them.
     if (threshold <= 0 && end > begin)
@@ -482,10 +592,9 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // - otherwise on non-us traces the scan-back is off by the unit scale and
     // long events that enclose the window are never read.
     double lookback = params.get_double("lookback", 0);
-    if (lookback < 0) lookback = 0;
+    if (!(lookback > 0)) lookback = 0;
     if (lookback > 0 && index.time_metric() != TraceIndex::TimeMetric::Us)
-        lookback = static_cast<double>(
-            index.us_to_native(static_cast<std::uint64_t>(lookback)));
+        lookback = us_to_native_value(index, lookback);
 
     // The client feeds back the longest event in the trace as `lookback`, so
     // honoring it literally rescans everything before the window. Anything that
@@ -498,7 +607,6 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // uses below share this one threshold so there is no gap and no
     // double-serve.
     const VizSummary* enc_summary = nullptr;
-    double enc_threshold_us = 0;
     double enc_threshold_native = 0;
     if (lookback > 0 && viz_summary_eligible(params, fields)) {
         const auto ensured = co_await ensure_viz_summary(index);
@@ -506,12 +614,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         const VizSummary* s = *ensured;
         if (s != nullptr && s->long_threshold_us > 0) {
             enc_summary = s;
-            enc_threshold_us = s->long_threshold_us;
-            enc_threshold_native =
-                index.time_metric() == TraceIndex::TimeMetric::Us
-                    ? enc_threshold_us
-                    : static_cast<double>(index.us_to_native(
-                          static_cast<std::uint64_t>(enc_threshold_us)));
+            enc_threshold_native = s->long_threshold_us;
             lookback = std::min(lookback, enc_threshold_native);
         }
     }
@@ -527,15 +630,19 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     struct Acc {
         dstd::Vector<dstd::String> big;
         dstd::Vector<double> big_dur;  // parallel to `big`
+        dstd::Vector<BigRec> pending;  // in-window events for `big_sample`
+        bool folded_big = false;       // a whole event went to the blocks
         DensityMap dens;
         double max_dur = 0;
-        dstd::Vector<AggRec> agg;      // ph=3 records, kept whole
+        AggPart agg;                   // ph=3 records only
     };
     auto merge_acc = [](Acc&& x, Acc&& y) {
         if (y.max_dur > x.max_dur) x.max_dur = y.max_dur;
+        x.agg.merge_from(y.agg);
+        for (auto& r : y.pending) x.pending.push_back(std::move(r));
+        x.folded_big = x.folded_big || y.folded_big;
         for (auto& d : y.big_dur) x.big_dur.push_back(d);
         for (auto& s : y.big) x.big.emplace_back(std::move(s));
-        for (auto& r : y.agg) x.agg.emplace_back(std::move(r));
         for (auto& kv : y.dens) {
             auto it = x.dens.find(kv.first);
             if (it == x.dens.end())
@@ -588,16 +695,36 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     if (!aggregates_query)
         co_return HttpResponse::from_error(aggregates_query.error());
     Acc ev_out, cs_out, ag_out;
+    AggSampler agg_sample;
+    // The longest in-window events stay whole, up to the response's cap; the
+    // rest fold into blocks as the scan goes, so memory stays bounded.
+    const std::size_t event_cap =
+        limit > 0 ? static_cast<std::size_t>(limit) : MAX_DENSITY_EVENTS;
+    BigSampler big_sample(event_cap);
     bool truncated = false;
-    auto fold_event = [&group_col, threshold, begin](
+    auto offer_big = [&big_sample, &group_col, threshold, begin](Acc& acc) {
+        dstd::Vector<BigRec> dropped;
+        big_sample.add_all(acc.pending, &dropped);
+        if (!dropped.empty()) acc.folded_big = true;
+        fold_dropped_events(dropped, threshold, begin, acc.dens, group_col);
+    };
+    auto fold_event = [&group_col, &big_sample, &offer_big, threshold, begin](
                           Acc& acc, json::Value& root, dstd::StringView raw) {
         double dur = 0;
         const DensityFold folded =
             fold_density(root, threshold, begin, acc.dens, &dur, group_col);
         if (folded == DensityFold::Broken) return;
         if (folded == DensityFold::Individual) {
-            acc.big.emplace_back(raw);
-            acc.big_dur.push_back(dur);
+            if (!big_sample.admits(dur)) {
+                acc.folded_big = true;
+                fold_individual(root, dur, threshold, begin, acc.dens,
+                                group_col);
+            } else {
+                acc.pending.push_back(
+                    BigRec{dstd::String(raw), dur,
+                           dstd::hash::xxh3_64(raw.data(), raw.size())});
+                if (acc.pending.size() >= AGG_FLUSH_SIZE) offer_big(acc);
+            }
         }
         if (dur > acc.max_dur) acc.max_dur = dur;
     };
@@ -633,8 +760,10 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         // window is known.
         auto ag_h = p1run.fold<Acc>(
             *aggregates_query,
-            [](Acc& acc, json::Value& jv, dstd::StringView raw) {
-                collect_aggregated(jv, raw, acc.agg);
+            // A ?file= view reads the whole file, so the window is kept here.
+            [&agg_sample, begin, end](Acc& acc, json::Value& jv,
+                                      dstd::StringView raw) {
+                collect_aggregated(jv, raw, agg_sample, acc.agg, begin, end);
             },
             merge_acc);
         return dstd::Function<void(const views::ExportStats&)>(
@@ -651,6 +780,18 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     const auto pass1_done = co_await p1.collect();
     if (!pass1_done) co_return HttpResponse::from_error(pass1_done.error());
 
+    offer_big(ev_out);
+    {
+        dstd::Vector<BigRec> kept = big_sample.take();
+        std::sort(kept.begin(), kept.end(), BigOrder::before);
+        ev_out.big.reserve(kept.size());
+        ev_out.big_dur.reserve(kept.size());
+        for (BigRec& r : kept) {
+            ev_out.big.push_back(std::move(r.raw));
+            ev_out.big_dur.push_back(r.dur);
+        }
+        if (ev_out.folded_big) truncated = true;
+    }
     DensityMap dens = std::move(ev_out.dens);
     // Fold the counter blocks into the same density map (disjoint keys:
     // counters carry the series identity in the density key's group).
@@ -668,21 +809,17 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     double max_dur = ev_out.max_dur;
 
     // Aggregation window, from the ts spacing of the in-window aggregates, with
-    // the trace-declared cfg as cross-check and single-window fallback.
+    // the trace-declared cfg as cross-check and fallback.
     double agg_interval = 0;
-    if (trace_has_agg || !ag_out.agg.empty()) {
-        dstd::Vector<double> ats;
-        ats.reserve(ag_out.agg.size());
-        for (const auto& r : ag_out.agg) ats.push_back(r.ts);
-        agg_interval = infer_agg_interval(std::move(ats));
+    agg_sample.add_all(ag_out.agg.pending);
+    dstd::Vector<AggRec> aggs = agg_sample.take();
+    if (trace_has_agg || !aggs.empty()) {
         double cfg_native = cfg_agg_interval;
         if (cfg_agg_interval > 0 &&
             index.time_metric() != TraceIndex::TimeMetric::Us)
-            cfg_native = static_cast<double>(index.us_to_native(
-                static_cast<std::uint64_t>(cfg_agg_interval)));
-        if (agg_interval <= 0) {
-            agg_interval = cfg_native;
-        } else if (cfg_native > 0) {
+            cfg_native = us_to_native_value(index, cfg_agg_interval);
+        agg_interval = choose_agg_interval(ag_out.agg.times, cfg_native);
+        if (cfg_native > 0) {
             double diff = agg_interval > cfg_native ? agg_interval - cfg_native
                                                     : cfg_native - agg_interval;
             if (diff > 0.5 * cfg_native)
@@ -693,6 +830,13 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         }
     }
 
+    // A process that declares its own window draws over it.
+    AggWindows windows = agg_windows_of(index, agg_summary, agg_interval);
+    const auto laid =
+        co_await apply_file_agg_windows(req, params, index, windows);
+    if (!laid) co_return HttpResponse::from_error(laid.error());
+    const double widest_window = windows.widest();
+
     // Two look-back reads before `begin`, fused into one scan over the union of
     // their windows; each branch keeps only its own window.
     // - An aggregate's ts is its window start, so one that opened before
@@ -701,8 +845,8 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // - Enclosers: events still open at `begin` (ts < begin <= ts + dur) set
     //   containment depth. Whole-run enclosers come from the summary below;
     //   excluding them here keeps them from being served twice.
-    const double agg_lo = agg_interval > 0 && begin > 0
-                              ? std::max(0.0, begin - agg_interval)
+    const double agg_lo = widest_window > 0 && begin > 0
+                              ? std::max(0.0, begin - widest_window)
                               : begin;
     const bool want_agg = agg_lo < begin;
     const bool want_enc = scan_begin < begin;
@@ -712,16 +856,24 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
                                      ? enc_threshold_native
                                      : std::numeric_limits<double>::infinity();
         Acc agg_back, enc;
+        // The look-back aggregates join the in-window ones in one sample.
+        if (want_agg) agg_sample.add_all(aggs);
         bool back_truncated = false;
         auto back = [&](views::ViewSession& s) {
             dstd::Optional<views::Deferred<Acc>> agg_h, enc_h;
             if (want_agg)
                 agg_h = s.fold<Acc>(
                     *aggregates_query,
-                    [agg_lo](Acc& acc, json::Value& jv, dstd::StringView raw) {
-                        double ts = 0, dur = 0;
-                        if (!parse_ts_dur(jv, ts, dur) || ts < agg_lo) return;
-                        collect_aggregated(jv, raw, acc.agg);
+                    // Only a window with an event in the view draws there;
+                    // one starting at `begin` is the main pass's.
+                    // agg_lo is clamped at 0, the window start is not.
+                    [widest_window, begin, end, &windows, &agg_sample](
+                        Acc& acc, json::Value& jv, dstd::StringView raw) {
+                        const double open = begin - widest_window;
+                        collect_aggregated(jv, raw, agg_sample, acc.agg,
+                                           std::nextafter(open, begin),
+                                           std::nextafter(begin, open),
+                                           &windows, begin, end);
                     },
                     merge_acc);
             auto enclose = [begin, enc_lo, skip_from](Acc& acc,
@@ -764,9 +916,12 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         dataframe::LazyFrame lb = capped(back_view).branch(back);
         const auto back_done = co_await lb.collect();
         if (!back_done) co_return HttpResponse::from_error(back_done.error());
-        for (auto& r : agg_back.agg) ag_out.agg.emplace_back(std::move(r));
+        truncated = truncated || back_truncated;
+        if (want_agg) {
+            agg_sample.add_all(agg_back.agg.pending);
+            aggs = agg_sample.take();
+        }
         if (want_enc) {
-            truncated = truncated || back_truncated;
             if (enc.max_dur > max_dur) max_dur = enc.max_dur;
             for (auto d : enc.big_dur) big_dur.push_back(d);
             for (auto& ev : enc.big) big.emplace_back(std::move(ev));
@@ -781,7 +936,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
             auto dur = static_cast<double>(sp.end - sp.begin);
             // Shorter enclosers are caught by the live scan above; serving them
             // here too would double them (and the quota may have dropped some).
-            if (dur < enc_threshold_us) continue;
+            if (dur < enc_threshold_native) continue;
             if (static_cast<double>(sp.begin) >= begin ||
                 static_cast<double>(sp.end) <= begin)
                 continue;
@@ -798,9 +953,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // (e.g. a whole trace compressed into a sliver by bad timestamps) would
     // otherwise return every event whole. Keep the longest - the slices wide
     // enough to see - and fold the rest into density blocks so none are lost.
-    constexpr std::size_t MAX_DENSITY_EVENTS = 30000;
-    const std::size_t cap =
-        limit > 0 ? static_cast<std::size_t>(limit) : MAX_DENSITY_EVENTS;
+    const std::size_t cap = event_cap;
     if (big.size() > cap) {
         dstd::Vector<std::uint32_t> idx(big.size());
         std::iota(idx.begin(), idx.end(), std::uint32_t{0});
@@ -835,11 +988,18 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // makes, applied here for the live path; block ts/width use eff_threshold.
     constexpr std::size_t MAX_DENSITY_BLOCKS = 120000;
     double eff_threshold = threshold;
-    while (dens.size() > MAX_DENSITY_BLOCKS && eff_threshold > 0) {
+    // A huge finite span can double the width past the double range, also
+    // once the response scales it to us.
+    const double width_scale = std::max(
+        1.0, dftracer::utils::trace::time_metric_us_scale(index.time_metric()));
+    while (dens.size() > MAX_DENSITY_BLOCKS && eff_threshold > 0 &&
+           std::isfinite(eff_threshold * 2 * width_scale)) {
+        bool wider = false;
         DensityMap merged;
         merged.reserve(dens.size() / 2 + 1);
         for (auto& [k, a] : dens) {
             DensityKey nk{k.pid, k.tid, k.col >> 1, k.group};
+            if (nk.col > 0 || nk.col < -1) wider = true;
             auto it = merged.find(nk);
             if (it == merged.end())
                 merged.emplace(std::move(nk), std::move(a));
@@ -849,6 +1009,9 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         dens = std::move(merged);
         eff_threshold *= 2;
         truncated = true;
+        // With every block in column 0 or -1, blocks that differ in group or
+        // lane cannot merge further.
+        if (!wider) break;
     }
 
     drop_unreferenced_hash_records(big);
@@ -867,20 +1030,20 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // by containment like real events. This is the representation at EVERY zoom
     // - the view never re-skins between a merged block and individual events as
     // the user zooms. A per-request budget bounds the count: split it across
-    // the aggregates, subsampling them when there are more than the budget so a
+    // the aggregates; the scan already sampled them down to the budget so a
     // full-trace view never floods the response.
-    if (agg_interval > 0 && !ag_out.agg.empty()) {
-        constexpr std::size_t SYNTHETIC_BUDGET = 40000;
-        std::size_t nagg = ag_out.agg.size();
+    if (agg_interval > 0 && !aggs.empty()) {
+        std::sort(aggs.begin(), aggs.end(),
+                  [](const AggRec& x, const AggRec& y) {
+                      return x.ts != y.ts ? x.ts < y.ts : x.key < y.key;
+                  });
         std::size_t per_agg_cap =
             std::min(static_cast<std::size_t>(std::max(1, width)),
-                     std::max<std::size_t>(1, SYNTHETIC_BUDGET / nagg));
-        std::size_t step =
-            nagg > SYNTHETIC_BUDGET ? nagg / SYNTHETIC_BUDGET : 1;
-        for (std::size_t i = 0; i < nagg; i += step)
-            extrapolate_aggregate(ag_out.agg[i], agg_interval, begin, end,
-                                  per_agg_cap, big, big_dur);
-        if (agg_interval > max_dur) max_dur = agg_interval;
+                     std::max<std::size_t>(1, AGG_SAMPLE_SIZE / aggs.size()));
+        for (const AggRec& r : aggs)
+            extrapolate_aggregate(r, windows.of(r.pid), begin, end, per_agg_cap,
+                                  big, big_dur);
+        if (widest_window > max_dur) max_dur = widest_window;
     }
 
     // Resolve hash group values (fhash -> path, hhash -> host, ...) for the

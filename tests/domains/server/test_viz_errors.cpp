@@ -9,6 +9,7 @@
 #include <dftracer/utils/domains/server/http_response.h>
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/trace_index.h>
+#include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -22,6 +23,10 @@
 #include <domains/server/viz_serve.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
@@ -99,6 +104,87 @@ TEST_SUITE("viz_errors") {
             CHECK_MESSAGE(resp.body.find("Invalid duql") != dstd::String::npos,
                           endpoint, ": ", resp.body);
         }
+    }
+
+    TEST_CASE("a window bound that is not a finite number is a 400") {
+        auto s = serve("viz_errors_window");
+        for (const char* endpoint :
+             {"/api/viz/density?begin=nan&end=100000&width=1000&summary=0",
+              "/api/viz/density?begin=0&end=inf&width=1000&summary=0",
+              "/api/viz/events?begin=-inf&end=100000&summary=0",
+              "/api/viz/events?begin=0&end=nan&summary=0",
+              "/api/viz/density?begin=-1e308&end=1e308&width=1000&summary=1"}) {
+            const auto resp = respond(s->router, endpoint);
+            CHECK_MESSAGE(resp.status_code == 400, endpoint, ": ", resp.body);
+        }
+    }
+
+    // A fork that wrote no event leaves an empty trace file. A window that
+    // holds no event of the other files still answers.
+    TEST_CASE("an empty trace file beside the data keeps a window answering") {
+        dftu_utils_test::ScopedTestDir dir("viz_errors_empty_file");
+        dstd::String content = "[\n";
+        for (int i = 0; i < 6; ++i)
+            content += R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)" +
+                       dstd::to_string(1000 + i * 10) +
+                       R"(,"dur":100,"ph":1,"args":{"ret":4096}})" + "\n";
+        content += "]\n";
+        gzip_member_helpers::write_single_member(dir.path() / "a.pfw.gz",
+                                                 content);
+        REQUIRE(dstd::fs::write_file(dir.path() / "b.pfw.gz", "").has_value());
+        auto index = index_over(dir.path());
+        Router router;
+        register_viz_api(router, *index);
+        for (const char* endpoint :
+             {"/api/viz/density?begin=500000&end=600000&width=1000&summary=0",
+              "/api/viz/density?begin=500000&end=600000&width=1000",
+              "/api/viz/events?begin=500000&end=600000&summary=0",
+              "/api/viz/density?begin=0&end=100000&width=1000&summary=0"}) {
+            const auto resp = respond(router, endpoint);
+            CHECK_MESSAGE(resp.status_code == 200, endpoint, ": ", resp.body);
+        }
+    }
+
+    // On a millisecond trace the native span of huge bounds is finite but the
+    // span the client sent is not.
+    TEST_CASE("huge bounds on a millisecond trace are a 400") {
+        dftu_utils_test::ScopedTestDir dir("viz_errors_ms_span");
+        dstd::String content =
+            "[\n"
+            R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,"ph":4,"args":{"name":"time_metric","value":"MS"}})"
+            "\n";
+        for (int i = 0; i < 6; ++i)
+            content += R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)" +
+                       dstd::to_string(1000 + i * 10) +
+                       R"(,"dur":5,"ph":1,"args":{"ret":4096}})" + "\n";
+        content += "]\n";
+        gzip_member_helpers::write_single_member(dir.path() / "a.pfw.gz",
+                                                 content);
+        auto index = index_over(dir.path());
+        REQUIRE(index->time_metric() == TraceIndex::TimeMetric::Ms);
+        Router router;
+        register_viz_api(router, *index);
+        for (const char* endpoint :
+             {"/api/viz/stats?begin=-1e308&end=1e308&summary=1",
+              "/api/viz/density?begin=-1e308&end=1e308&width=1000&summary=1"}) {
+            const auto resp = respond(router, endpoint);
+            CHECK_MESSAGE(resp.status_code == 400, endpoint, ": ", resp.body);
+        }
+    }
+
+    TEST_CASE("request bounds convert without an out-of-range cast") {
+        CHECK(saturate_u64(std::nan("")) == 0);
+        CHECK(saturate_u64(-5) == 0);
+        CHECK(saturate_u64(42.9) == 42);
+        CHECK(saturate_u64(1e300) == std::numeric_limits<std::uint64_t>::max());
+
+        auto s = serve("viz_errors_bounds");
+        CHECK(us_to_native_value(*s->index, -100.5) == -100.5);
+        CHECK(us_to_native_value(*s->index, 1e300) == 1e300);
+        const auto resp = respond(
+            s->router,
+            "/api/viz/density?begin=-1e300&end=1e300&width=1000&summary=0");
+        CHECK_MESSAGE(resp.status_code == 200, resp.body);
     }
 
     TEST_CASE("a duql param that ends in a sink is a 400 and writes nothing") {

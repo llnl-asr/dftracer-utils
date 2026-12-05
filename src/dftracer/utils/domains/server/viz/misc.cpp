@@ -96,9 +96,68 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
     co_return HttpResponse::ok(json_string(b));
 }
 
-coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& /*req*/,
+// Data events that start before `begin` or after `end` (raw), such as records
+// with a bad clock. Metadata records are not windowed, so each data phase is
+// counted apart.
+static coro::CoroTask<dstd::Result<std::uint64_t>> count_outside(
+    const HttpRequest& req, TraceIndex& index, double begin, double end) {
+    dstd::Vector<const TraceIndex::FileInfo*> files;
+    files.reserve(index.files().size());
+    for (const auto& f : index.files()) files.push_back(&f);
+    const std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
+    constexpr double LOWEST = std::numeric_limits<double>::lowest();
+    // Past the latest start the index holds, and below 2^64: the chunk
+    // pruning casts the bound to uint64.
+    constexpr double BELOW_2_64 = 18446744073709549568.0;
+    const double latest = std::min(
+        std::nextafter(
+            std::max(static_cast<double>(index.global_max_timestamp_us()), end),
+            std::numeric_limits<double>::infinity()),
+        BELOW_2_64);
+    const double after =
+        std::nextafter(end, std::numeric_limits<double>::infinity());
+    const dstd::Pair<double, double> ranges[] = {{LOWEST, begin},
+                                                 {after, latest}};
+    std::uint64_t total = 0;
+    for (const Phase phase :
+         {Phase::Events, Phase::Counters, Phase::Aggregated}) {
+        for (const auto& range : ranges) {
+            // No start precedes 0, and a window that ends at 0 turns chunk
+            // pruning off.
+            if (!(range.first < range.second) || range.second <= 0) continue;
+            const View v = View::from_files(to_view_files(files))
+                               .phase(phase)
+                               .time_range(range.first, range.second)
+                               .cancel_when([&req]() {
+                                   return req.cancel_token.cancelled();
+                               });
+            // Named callbacks, not temporaries in the co_await: GCC 11-12
+            // destroy such temporaries twice.
+            dstd::Function<void(std::uint64_t&,
+                                dstd::Span<const dstd::StringView>)>
+                fold = [](std::uint64_t& n,
+                          dstd::Span<const dstd::StringView> evs) {
+                    n += evs.size();
+                };
+            dstd::Function<std::uint64_t(std::uint64_t&&, std::uint64_t&&)>
+                combine =
+                    [](std::uint64_t&& x, std::uint64_t&& y) { return x + y; };
+            auto counted = co_await v.map_batches<std::uint64_t>(
+                std::move(fold), std::move(combine), slots);
+            if (!counted) co_return counted.error();
+            total += counted->value;
+        }
+    }
+    co_return total;
+}
+
+coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& req,
                                                const QueryParams& params,
                                                TraceIndex& index) {
+    const dstd::String cache_key =
+        dstd::fmt<"{}?{}">(req.path, params.canonical_key());
+    if (auto hit = index.viz_cache().get(cache_key))
+        co_return HttpResponse::ok(std::move(*hit));
     auto ts_norm_param = params.get("ts_normalize");
     bool normalize = ts_norm_param.empty() || ts_norm_param != "0";
     std::uint64_t global_min = 0;
@@ -110,6 +169,25 @@ coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& /*req*/,
     const auto ensured = co_await ensure_viz_summary(index);
     if (!ensured) co_return HttpResponse::from_error(ensured.error());
     const VizSummary* s = *ensured;
+
+    // The run: from the first process start to the last process end.
+    std::uint64_t run_begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t run_end = 0;
+    if (s)
+        for (const auto& sp : s->app_spans) {
+            run_begin = std::min(run_begin, sp.begin);
+            run_end = std::max(run_end, sp.end);
+        }
+    const bool has_run = run_end > run_begin;
+    std::uint64_t outside = 0;
+    if (has_run) {
+        auto counted =
+            co_await count_outside(req, index, static_cast<double>(run_begin),
+                                   static_cast<double>(run_end));
+        if (!counted) co_return HttpResponse::from_error(counted.error());
+        outside = *counted;
+    }
+
     auto& b = scratch_json_builder();
     b.start_object();
     append_key(b, "gaps");
@@ -125,8 +203,24 @@ coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& /*req*/,
     b.end_array();
     b.append_comma();
     b.append_key_value("multi_run", s && !s->idle_gaps.empty());
+    if (has_run) {
+        b.append_comma();
+        append_key(b, "run");
+        b.start_object();
+        // A start at 0 can precede the index's first nonzero time.
+        auto rel = [global_min](std::uint64_t t) {
+            return t > global_min ? t - global_min : 0;
+        };
+        append_members(b, "begin", index.native_to_us(rel(run_begin)), "end",
+                       index.native_to_us(rel(run_end)));
+        b.end_object();
+        b.append_comma();
+        b.append_key_value("outside", outside);
+    }
     b.end_object();
-    co_return HttpResponse::ok(json_string(b));
+    dstd::String body = json_string(b);
+    if (!req.cancel_token.cancelled()) index.viz_cache().put(cache_key, body);
+    co_return HttpResponse::ok(std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

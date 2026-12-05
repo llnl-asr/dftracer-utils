@@ -101,7 +101,8 @@ const BOTTOM_TABS: [string, string, AnGroup][] = [
 
 // One-line explanations shown as hover tooltips on metric labels.
 const METRIC_HELP: Record<string, string> = {
-  "wall time": "Elapsed time from the first to the last event in the trace.",
+  "wall time":
+    "Elapsed time of the traced run, or from the first to the last event when the trace has no start records.",
   "total i/o": "Total bytes read + written across all POSIX/STDIO/IO operations.",
   "i/o share": "Share of total event time spent in I/O (POSIX/STDIO/IO) categories.",
   processes: "Number of distinct processes (pids) in the trace.",
@@ -363,6 +364,8 @@ export default function App() {
   const [showGaps, setShowGaps] = createSignal(false);
   const [showIoCols, setShowIoCols] = createSignal(false); // I/O UTIL/OPS/BYTES gutter columns
   const [multiRun, setMultiRun] = createSignal(false);
+  // Data events that start outside the traced run (see /api/viz/breaks).
+  const [outsideRun, setOutsideRun] = createSignal(0);
   const [timelapse, setTimelapse] = createSignal(false);
   const [hideMalformed, setHideMalformed] = createSignal(false);
   const [showDisplayMenu, setShowDisplayMenu] = createSignal(false);
@@ -726,6 +729,8 @@ export default function App() {
   // only refetch when the viewport leaves the buffer, zooms in far enough that
   // the buffer is coarse, changes LOD, or the query changes.
   let totalSpan = 1;
+  // The traced run's length when records lie outside it; 0 otherwise.
+  let runSpan = 0;
   let loaded = { begin: 0, end: 0, summary: -1 };
   // Longest event duration seen so far; sent as `lookback` so the server also
   // returns events that started before the window but extend into it, without
@@ -834,7 +839,7 @@ export default function App() {
     } catch {
       /* best-effort */
     }
-    setKpis({ wall: totalSpan, totalIO, ioShare, procs });
+    setKpis({ wall: runSpan > 0 ? runSpan : totalSpan, totalIO, ioShare, procs });
   }
 
   function loadInspHist(name: string) {
@@ -1356,6 +1361,19 @@ export default function App() {
             .then((br) => {
               setMultiRun(br.multi_run);
               timeline?.setBreaks(br.gaps, false);
+              // Records with a bad clock can sit days away from the run. Open
+              // on the run; zoom out or Reset still shows them.
+              const outside = br.outside ?? 0;
+              setOutsideRun(outside);
+              // A single-file view fits itself to the file instead.
+              if (br.run && outside > 0) {
+                const run = br.run;
+                if (!SINGLE_FILE) {
+                  runSpan = run.end - run.begin;
+                  setKpis((k) => (k ? { ...k, wall: runSpan } : k));
+                  timeline?.showRealRange(run.begin, run.end);
+                }
+              }
             })
             .catch(() => {});
           loadOverview();
@@ -1641,6 +1659,14 @@ export default function App() {
                       }}
                     />
                     Hide malformed
+                    <Show when={outsideRun() > 0}>
+                      <span
+                        class="muted"
+                        title="Events that start before the first process start or after the last process end"
+                      >
+                        ({outsideRun().toLocaleString()} outside the run)
+                      </span>
+                    </Show>
                   </label>
                   <label class="tb-menu-item">
                     <input

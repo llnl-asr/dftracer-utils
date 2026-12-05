@@ -27,6 +27,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -144,12 +145,43 @@ inline dstd::Optional<HttpResponse> refuse_duql(dstd::StringView query,
     return HttpResponse::bad_request(dstd::fmt<"Invalid duql: {}">(query));
 }
 
+/// @p v as a uint64: NaN and values below 0 give 0, values past the range
+/// give the largest uint64.
+inline std::uint64_t saturate_u64(double v) {
+    if (!(v > 0)) return 0;
+    if (v >= 18446744073709551616.0)
+        return std::numeric_limits<std::uint64_t>::max();
+    return static_cast<std::uint64_t>(v);
+}
+
+/// @p v as an int64, for a pid or a tid: NaN gives 0 and values past the
+/// range give the nearest end.
+inline std::int64_t saturate_i64(double v) {
+    if (v != v) return 0;
+    if (v >= 9223372036854775808.0)
+        return std::numeric_limits<std::int64_t>::max();
+    if (v < -9223372036854775808.0)
+        return std::numeric_limits<std::int64_t>::min();
+    return static_cast<std::int64_t>(v);
+}
+
+/// @p us microseconds in the trace's native unit, as TraceIndex::us_to_native
+/// gives for a whole value, also for a negative or outsized one. A
+/// microsecond trace keeps the value as it is.
+inline double us_to_native_value(const TraceIndex& index, double us) {
+    const double unit = static_cast<double>(
+        dftracer::utils::trace::time_metric_ns_per_unit(index.time_metric()));
+    if (unit == 1000) return us;
+    const double whole = std::trunc(us);
+    return unit <= 1000 ? whole * (1000 / unit)
+                        : std::floor(whole / (unit / 1000));
+}
+
 inline dftracer::utils::dstd::Expected<VizWindow, HttpResponse>
 parse_viz_window(const QueryParams& params, TraceIndex& index,
                  dstd::StringView endpoint) {
     double begin = params.get_double("begin", 0);
     double end = params.get_double("end", 0);
-
     auto query = params.get("duql");
     if (auto refused = refuse_duql(query, endpoint))
         return dftracer::utils::dstd::Unexpected(std::move(*refused));
@@ -165,15 +197,20 @@ parse_viz_window(const QueryParams& params, TraceIndex& index,
     double original_begin = begin;
     double original_end = end;
     if (index.time_metric() != TraceIndex::TimeMetric::Us) {
-        begin = static_cast<double>(
-            index.us_to_native(static_cast<std::uint64_t>(begin)));
-        end = static_cast<double>(
-            index.us_to_native(static_cast<std::uint64_t>(end)));
+        begin = us_to_native_value(index, begin);
+        end = us_to_native_value(index, end);
     }
     if (normalize && global_min > 0) {
         begin += static_cast<double>(global_min);
         end += static_cast<double>(global_min);
     }
+    // Checked after the unit change, which can scale a large bound past the
+    // double range.
+    if (!std::isfinite(begin) || !std::isfinite(end) ||
+        !std::isfinite(end - begin) ||
+        !std::isfinite(original_end - original_begin))
+        return dftracer::utils::dstd::Unexpected(HttpResponse::bad_request(
+            "begin and end must be finite numbers with a finite span"));
     return VizWindow{begin,        end,        original_begin,
                      original_end, global_min, normalize};
 }
@@ -408,12 +445,12 @@ inline ViewDefinition build_viz_view(const QueryParams& params, double begin,
 
     if (!fields.by_path) {
         dsl += "ts >= ";
-        append_u64(static_cast<std::uint64_t>(begin));
+        append_u64(saturate_u64(begin));
         dsl += " and ts <= ";
-        append_u64(static_cast<std::uint64_t>(end));
+        append_u64(saturate_u64(end));
         if (min_dur > 0) {
             dsl += " and dur >= ";
-            append_u64(static_cast<std::uint64_t>(min_dur));
+            append_u64(saturate_u64(min_dur));
         }
     } else if (min_dur > 0 && !fields.duration.empty()) {
         dsl += fields.duration;
@@ -460,20 +497,29 @@ inline dstd::Vector<const TraceIndex::FileInfo*> select_viz_target_files(
     // cached time bounds (which can be wrong, e.g. multi-node clock skew).
     if (!params.get("file").empty()) return target_files;
 
+    dstd::Vector<const TraceIndex::FileInfo*> filtered;
+    filtered.reserve(target_files.size());
+    for (auto* fi : target_files) {
+        // An empty file has no time role to window on.
+        if (fi->compressed_size == 0) continue;
+        filtered.push_back(fi);
+    }
+    target_files = std::move(filtered);
+
     if (begin > 0 || end > 0) {
-        dstd::Vector<const TraceIndex::FileInfo*> filtered;
-        filtered.reserve(target_files.size());
+        dstd::Vector<const TraceIndex::FileInfo*> in_window;
+        in_window.reserve(target_files.size());
         for (auto* fi : target_files) {
             if (fi->min_timestamp_us == 0 && fi->max_timestamp_us == 0) {
-                filtered.push_back(fi);
+                in_window.push_back(fi);
                 continue;
             }
             double fi_min = static_cast<double>(fi->min_timestamp_us);
             double fi_max = static_cast<double>(fi->max_timestamp_us);
             if (fi_max < begin || fi_min > end) continue;
-            filtered.push_back(fi);
+            in_window.push_back(fi);
         }
-        target_files = std::move(filtered);
+        target_files = std::move(in_window);
     }
     return target_files;
 }

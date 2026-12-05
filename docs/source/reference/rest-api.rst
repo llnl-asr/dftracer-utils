@@ -299,6 +299,9 @@ GET /api/viz/breaks
 
 Return globally idle time gaps and multi-run detection for several distinct app runs stored back-to-back in one trace.
 No time window is required.
+When the trace has dftracer ``start`` records, ``run`` is the span from the first process start to the last process end.
+A process with no ``end`` record ends at its last event.
+``outside`` counts the data events that start outside ``run``, such as records with a bad clock.
 
 **Query Parameters:**
 
@@ -310,7 +313,8 @@ No time window is required.
 
 .. code-block:: json
 
-    {"gaps": [{"begin": 50000, "end": 900000}], "multi_run": true}
+    {"gaps": [{"begin": 50000, "end": 900000}], "multi_run": true,
+     "run": {"begin": 0, "end": 1800000}, "outside": 2}
 
 GET /api/viz/density
 ~~~~~~~~~~~~~~~~~~~~

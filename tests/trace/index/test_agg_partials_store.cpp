@@ -474,6 +474,60 @@ TEST_SUITE("AggPartialsStore") {
         CHECK(got_dur == want_dur);
     }
 
+    // Past a few threads a slot finds a thread by a map. Threads that take
+    // turns, in two processes that share thread ids and over many chunks,
+    // must still count each event in its own thread and window.
+    TEST_CASE("chunks with many threads count each thread's windows") {
+        dftu_utils_test::TestEnvironment env(10);
+        constexpr int THREADS = 40;
+        constexpr int ROUNDS = 30;
+        using Bin =
+            dstd::Pair<dstd::Pair<std::uint64_t, std::uint64_t>, std::uint64_t>;
+        dstd::Map<Bin, std::uint64_t> want;
+        dstd::String text = "[\n";
+        int id = 0;
+        for (int r = 0; r < ROUNDS; ++r)
+            for (int t = 0; t < THREADS; ++t) {
+                const std::uint64_t pid = 1 + t % 2;
+                const std::uint64_t tid = 1 + t / 2;
+                const std::uint64_t ts = 1000 + r * (INTERVAL_US / 2) + t;
+                dstd::fmt_append<
+                    "{\"id\":{},\"name\":\"read\",\"cat\":\"POSIX\","
+                    "\"pid\":{},\"tid\":{},\"ph\":1,\"ts\":{},\"dur\":1,"
+                    "\"args\":{\"hhash\":\"a1b2c3d4e5f60718\"}}\n">(
+                    text, id++, pid, tid, ts);
+                ++want[{{pid, tid}, ts / INTERVAL_US}];
+            }
+        text += "]\n";
+        const dstd::Path pfw = env.dir() / "f.pfw";
+        dstd::fs::write_file(pfw, text).discard();
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        REQUIRE(dftu_utils_test::compress_file_to_gzip_multimember(
+            pfw, gz, CHECKPOINT_SIZE));
+        dstd::fs::remove(pfw).discard();
+        const auto index_dir = index_dir_of(env);
+        build_seconds({gz}, index_dir.str());
+
+        const auto snapshot = open_index(
+            trace::internal::determine_index_path(gz, index_dir.str()));
+        dstd::Map<Bin, std::uint64_t> got;
+        dstd::Set<std::uint32_t> chunks;
+        dftu_utils_test::ok(trace::index::for_each_agg_partial(
+            snapshot, file_of(snapshot, gz),
+            [&](std::uint32_t chunk, std::uint32_t, std::uint32_t,
+                std::uint32_t, std::uint32_t, schemas::dft::agg::PartialKind,
+                dstd::Span<const std::uint8_t> bytes) {
+                chunks.insert(chunk);
+                auto p = schemas::dft::agg::AggPartial::deserialize(bytes);
+                REQUIRE(p.has_value());
+                for (const auto& b : p->bins)
+                    got[{{b.pid, b.tid}, b.bin}] += b.count;
+                return true;
+            }));
+        CHECK(chunks.size() > 1);
+        CHECK(got == want);
+    }
+
     TEST_CASE("an index without partials is built again") {
         dftu_utils_test::TestEnvironment env(10);
         BuiltFiles built(env, true);

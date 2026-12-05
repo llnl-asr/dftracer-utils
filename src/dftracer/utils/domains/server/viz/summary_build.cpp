@@ -12,6 +12,7 @@
 #include <dftracer/utils/domains/server/viz/summary_build.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -22,6 +23,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/json_doc_guard.h>
 #include <dftracer/utils/json/json_value.h>
@@ -35,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -152,6 +155,21 @@ struct SumBuild {
     std::size_t fine_cell_cap = 0;  // per worker
     std::size_t long_cap = 0;       // per worker
     std::uint64_t t0 = 0;
+    // The levels cover [t0, t1), the traced run when one is known. A record
+    // whose whole time is before t0 or at t1 or later is kept whole in
+    // `long_evs` instead.
+    std::uint64_t t1 = 0;
+
+    bool outside_levels(double ts) const {
+        const double whole = std::floor(ts);
+        return whole < static_cast<double>(t0) ||
+               whole >= static_cast<double>(t1);
+    }
+    bool narrowed = false;
+    // Past this many records outside the levels, the build starts again over
+    // the whole trace.
+    std::size_t outside_cap = 0;
+    std::atomic<std::size_t> outside_count{0};
 
     std::mutex lane_mtx;
     dstd::HashMap<PidTid, std::uint32_t, PidTidHash> lane_of;
@@ -165,6 +183,11 @@ struct SumBuild {
     std::atomic<bool> has_aggregated{false};
     std::atomic<double> agg_interval_us{
         0};  // cfg.trace_interval_ms, if declared
+    // Per-worker window each process declares, us.
+    dstd::Vector<dstd::HashMap<std::int64_t, double>> agg_window;
+    // Per-worker latest event end of each pid, raw. It ends the span of a
+    // process whose end record is missing.
+    dstd::Vector<dstd::HashMap<std::int64_t, double>> pid_last;
 
     std::mutex name_mtx;
     dftracer::utils::dstd::StringViewMap<std::uint32_t> name_of;
@@ -203,6 +226,7 @@ struct SumBuild {
     // Per-worker events at least one finest-level bucket wide, kept whole (see
     // VizSummary::long_events).
     dstd::Vector<dstd::Vector<VizSummary::AppSpan>> long_evs;
+    dstd::Vector<std::size_t> long_outside;  // per worker, in long_evs
 
     // Per-worker column discovery: distinct column names, and the event names
     // already harvested (schema is per event name).
@@ -306,11 +330,13 @@ struct SumBuild {
             });
     }
 
-    // The fine bucket of `ts`, clamped to the last one; -1 before the first.
+    // The fine bucket of `ts`, clamped to the first and last ones; -1 for a
+    // negative time or NaN.
     std::int64_t fine_bucket_of(double ts) const {
-        const auto bucket = static_cast<std::int64_t>(
-            (ts - static_cast<double>(t0)) / fine_bucket_us);
-        if (bucket < 0) return -1;
+        if (!(ts >= 0)) return -1;
+        const auto bucket = saturate_i64(
+            std::floor((ts - static_cast<double>(t0)) / fine_bucket_us));
+        if (bucket < 0) return 0;
         return std::min(bucket, static_cast<std::int64_t>(nb_fine) - 1);
     }
 
@@ -335,33 +361,39 @@ struct SumBuild {
         return bk >= nb ? nb - 1 : bk;
     }
 
-    // long_evs holds only enclosers >= enc_threshold_us (>= 1/K of the span),
-    // so it is naturally small (~K per lane per depth) and needs no per-bucket
-    // quota. This is only a backstop for a pathological trace with too many:
-    // keep the widest, fold the rest into cells.
-    void compact_long(std::size_t w) {
-        auto& lv = long_evs[w];
-        if (lv.size() <= long_cap) return;
+    // A backstop for a trace with too many enclosers: keep the `cap` widest
+    // records of `lv` that lie inside the levels and fold the rest into
+    // worker `w`'s cells. Records outside the levels stay; `outside_cap`
+    // bounds them.
+    void keep_widest_long(std::size_t w, dstd::Vector<VizSummary::AppSpan>& lv,
+                          std::size_t cap) {
+        const auto inside = std::partition(
+            lv.begin(), lv.end(), [this](const VizSummary::AppSpan& a) {
+                return outside_levels(static_cast<double>(a.begin));
+            });
+        if (static_cast<std::size_t>(lv.end() - inside) <= cap) return;
+        const auto keep = inside + static_cast<std::ptrdiff_t>(cap);
         std::nth_element(
-            lv.begin(), lv.begin() + static_cast<std::ptrdiff_t>(long_cap),
-            lv.end(),
+            inside, keep, lv.end(),
             [](const VizSummary::AppSpan& a, const VizSummary::AppSpan& x) {
                 return a.end - a.begin > x.end - x.begin;
             });
-        for (std::size_t i = long_cap; i < lv.size(); ++i) {
-            auto lane = get_lane(w, lv[i].pid, lv[i].tid);
+        for (auto it = keep; it != lv.end(); ++it) {
+            auto lane = get_lane(w, it->pid, it->tid);
             if (lane != NO_LANE)
-                fold_cell(w, lane, static_cast<double>(lv[i].begin),
-                          static_cast<double>(lv[i].end - lv[i].begin),
-                          lv[i].name_id);
+                fold_cell(w, lane, static_cast<double>(it->begin),
+                          static_cast<double>(it->end - it->begin),
+                          it->name_id);
         }
-        lv.resize(long_cap);
+        lv.erase(keep, lv.end());
     }
 
-    void push_long(std::size_t w, VizSummary::AppSpan&& span) {
+    void push_long(std::size_t w, VizSummary::AppSpan&& span, bool outside) {
         auto& lv = long_evs[w];
         lv.push_back(std::move(span));
-        if (lv.size() > long_cap * 2) compact_long(w);
+        if (outside) ++long_outside[w];
+        if (lv.size() - long_outside[w] > long_cap * 2)
+            keep_widest_long(w, lv, long_cap);
     }
 
     std::uint32_t intern(std::size_t w, dstd::StringView name) {
@@ -402,6 +434,21 @@ static void fold_group(NameMap& m, dstd::StringView key, double dur) {
     it->second.total += dur;
 }
 
+// Record the window a process declares. Two processes on different hosts can
+// share a pid; a pid seen with two windows gets NaN and takes the trace's.
+static void note_agg_window(dstd::HashMap<std::int64_t, double>& windows,
+                            std::int64_t pid, double us) {
+    const auto [it, fresh] = windows.try_emplace(pid, us);
+    if (!fresh && !(it->second == us))
+        it->second = std::numeric_limits<double>::quiet_NaN();
+}
+
+static void note_last(dstd::HashMap<std::int64_t, double>& last,
+                      std::int64_t pid, double t) {
+    const auto [it, fresh] = last.try_emplace(pid, t);
+    if (!fresh) it->second = std::max(it->second, t);
+}
+
 static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     dftracer::utils::json::RecordParser& parser = b.parsers[w];
     dstd::String& buf = b.parse_bufs[w];
@@ -432,9 +479,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             read_phase(phr.value_unsafe()) == RecordPhase::Counter) {
             auto tr = root["ts"];
             if (tr.error()) return;
-            const std::int64_t bucket =
-                b.fine_bucket_of(json_number(tr.value_unsafe()));
-            if (bucket < 0) return;
+            const double cts = json_number(tr.value_unsafe());
+            const std::int64_t bucket = b.fine_bucket_of(cts);
             dstd::StringView ccat;
             auto ccr = root["cat"];
             if (!ccr.error() && ccr.is_string())
@@ -444,13 +490,13 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             {
                 auto pr = root["pid"];
                 if (!pr.error())
-                    cpid = static_cast<std::int64_t>(
-                        json_number(pr.value_unsafe()));
+                    cpid = saturate_i64(json_number(pr.value_unsafe()));
                 auto tr2 = root["tid"];
                 if (!tr2.error())
-                    ctid = static_cast<std::int64_t>(
-                        json_number(tr2.value_unsafe()));
+                    ctid = saturate_i64(json_number(tr2.value_unsafe()));
             }
+            note_last(b.pid_last[w], cpid, cts);
+            if (bucket < 0) return;
             auto args = root["args"];
             if (!args.error() && args.is_object()) {
                 simdjson::dom::object items = args.get_object().value_unsafe();
@@ -484,6 +530,12 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         if (!phr.error() &&
             read_phase(phr.value_unsafe()) == RecordPhase::Aggregated) {
             b.has_aggregated.store(true, std::memory_order_relaxed);
+            auto ar = root["ts"];
+            auto apr = root["pid"];
+            if (!ar.error() && !apr.error())
+                note_last(b.pid_last[w],
+                          saturate_i64(json_number(apr.value_unsafe())),
+                          json_number(ar.value_unsafe()));
             return;
         }
     }
@@ -499,9 +551,17 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
                 auto ti = cfg["trace_interval_ms"];
                 if (!ti.error()) {
                     double ms = json_number(ti.value_unsafe());
-                    if (ms > 0)
-                        b.agg_interval_us.store(ms * 1000.0,
-                                                std::memory_order_relaxed);
+                    if (ms > 0 && std::isfinite(ms * 1000.0)) {
+                        // Keep the widest, so the trace window does not
+                        // depend on which file a worker read last.
+                        atomic_max(b.agg_interval_us, ms * 1000.0);
+                        auto pp = root["pid"];
+                        if (!pp.error())
+                            note_agg_window(
+                                b.agg_window[w],
+                                saturate_i64(json_number(pp.value_unsafe())),
+                                ms * 1000.0);
+                    }
                 }
             }
         }
@@ -517,8 +577,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             auto pp = root["pid"];
             auto hr = args["hhash"];
             if (!pp.error() && !hr.error() && hr.is_string()) {
-                auto pid =
-                    static_cast<std::int64_t>(json_number(pp.value_unsafe()));
+                auto pid = saturate_i64(json_number(pp.value_unsafe()));
                 auto& row = b.proc_of(w, pid);
                 if (row.hhash.empty())
                     row.hhash = dstd::String(hr.get_string().value_unsafe());
@@ -545,8 +604,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             if (!an.error() && an.is_string() &&
                 an.get_string().value_unsafe() == key && !av.error() &&
                 av.is_string()) {
-                auto pid =
-                    static_cast<std::int64_t>(json_number(pp.value_unsafe()));
+                auto pid = saturate_i64(json_number(pp.value_unsafe()));
                 dstd::String text(av.get_string().value_unsafe());
                 if (name0 == "PR") {
                     auto& row = b.proc_of(w, pid);
@@ -569,10 +627,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         auto pr = root["pid"];
         auto tr = root["ts"];
         if (!pr.error() && !tr.error()) {
-            auto pid =
-                static_cast<std::int64_t>(json_number(pr.value_unsafe()));
-            auto ts =
-                static_cast<std::uint64_t>(json_number(tr.value_unsafe()));
+            auto pid = saturate_i64(json_number(pr.value_unsafe()));
+            auto ts = saturate_u64(json_number(tr.value_unsafe()));
             auto& row = b.proc_of(w, pid);
             if (row.first_ts == 0 || ts < row.first_ts) row.first_ts = ts;
             // A path record's entity that is not a number names its lane.
@@ -590,8 +646,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             if (!args.error() && args.is_object()) {
                 auto ppr = args["ppid"];
                 if (!ppr.error()) {
-                    auto pp = static_cast<std::int64_t>(
-                        json_number(ppr.value_unsafe()));
+                    auto pp = saturate_i64(json_number(ppr.value_unsafe()));
                     if (pp > 0 && pp != pid) row.ppid = pp;
                 }
                 auto rr = args["ret"];
@@ -614,7 +669,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             }
             if (!name0.empty() && is_fork_syscall(name0))
                 b.forks[w].push_back(VizSummary::ForkEdge{
-                    ts, pid, ret > 0 ? static_cast<std::int64_t>(ret) : -1});
+                    ts, pid, ret > 0 ? saturate_i64(ret) : -1});
         }
     }
 
@@ -643,7 +698,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         auto pp = root["pid"];
         if (!cr.error() && cr.is_string() &&
             cr.get_string().value_unsafe() == "dftracer" && !pp.error()) {
-            auto p = static_cast<std::int64_t>(json_number(pp.value_unsafe()));
+            auto p = saturate_i64(json_number(pp.value_unsafe()));
             (name0 == "start" ? b.app_start[w] : b.app_end[w])
                 .emplace(p, dstd::String(event));
         }
@@ -651,8 +706,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
 
     std::int64_t pid = 0, tid = 0;
     auto pr = root["pid"];
-    if (!pr.error())
-        pid = static_cast<std::int64_t>(json_number(pr.value_unsafe()));
+    if (!pr.error()) pid = saturate_i64(json_number(pr.value_unsafe()));
 
     // A path record without a time falls in no window of a live scan.
     if (b.fields.by_path && root["ts"].error()) return;
@@ -694,6 +748,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     auto tr = root["ts"];
     if (tr.error()) return;  // bucketing/counters below need a timestamp
     double ts = json_number(tr.value_unsafe());
+    note_last(b.pid_last[w], pid, ts + dur);
     const std::int64_t bucket = b.fine_bucket_of(ts);
     if (bucket < 0) return;
     // Counters live at the finest resolution and are folded down to the coarser
@@ -701,8 +756,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     auto bi = static_cast<std::size_t>(bucket);
 
     auto tir = root["tid"];
-    if (!tir.error())
-        tid = static_cast<std::int64_t>(json_number(tir.value_unsafe()));
+    if (!tir.error()) tid = saturate_i64(json_number(tir.value_unsafe()));
 
     std::uint32_t name_id;
     {
@@ -713,14 +767,29 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         name_id = b.intern(w, name);
     }
 
-    if (dur >= b.enc_threshold_us && dur > 0) {
+    bool outside = b.outside_levels(ts);
+    bool to_cell = false;
+    if (outside) {
+        const bool over = b.outside_count.fetch_add(
+                              1, std::memory_order_relaxed) >= b.outside_cap;
+        // Past the cap a pass over the run is dropped, so it stops keeping
+        // records. Over the whole trace only records at time 0 lie outside;
+        // past the cap they fold into the first cell.
+        if (over && b.narrowed) return;
+        if (over) {
+            outside = false;
+            to_cell = true;
+        }
+    }
+    if (!to_cell && ((dur >= b.enc_threshold_us && dur > 0) || outside)) {
         // Wide enough to enclose many windows: keep it whole so a deep zoom can
         // find it without an unbounded scan back. Narrower events fold into
         // cells (and a request finds them with a short scan back).
         b.push_long(
-            w, VizSummary::AppSpan{static_cast<std::uint64_t>(ts),
-                                   static_cast<std::uint64_t>(ts + dur), pid,
-                                   tid, name_id, dstd::String(event)});
+            w,
+            VizSummary::AppSpan{saturate_u64(ts), saturate_u64(ts + dur), pid,
+                                tid, name_id, dstd::String(event)},
+            outside);
     } else {
         auto lane = b.get_lane(w, pid, tid);
         if (lane != SumBuild::NO_LANE) b.fold_cell(w, lane, ts, dur, name_id);
@@ -732,7 +801,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     if (cat_r.error() || !cat_r.is_string()) return;
     dstd::StringView cat = cat_r.get_string().value_unsafe();
     if (cat != "POSIX" && cat != "STDIO" && cat != "IO") return;
-    atomic_add_double(b.cops[bi], 1.0);
+    // A request counts the I/O of a record outside the levels from
+    // long_events, at its own time.
+    if (!outside) atomic_add_double(b.cops[bi], 1.0);
     double bytes = 0;
     auto args = root["args"];
     if (!args.error() && args.is_object()) {
@@ -745,9 +816,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     if (!nr.error() && nr.is_string()) name = nr.get_string().value_unsafe();
     bool is_write = name.find("write") != dstd::StringView::npos;
     bool is_read = name.find("read") != dstd::StringView::npos;
-    if (is_write)
+    if (!outside && is_write)
         atomic_add_double(b.cwrite[bi], bytes);
-    else if (is_read)
+    else if (!outside && is_read)
         atomic_add_double(b.cread[bi], bytes);
     if ((is_read || is_write) && !args.error() && args.is_object()) {
         auto fr = args["fhash"];
@@ -756,17 +827,111 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     }
 }
 
+// The traced run, [first start record, last end record], from the dftracer
+// start and end records. The end is the trace's last time when a process
+// that starts has no end record. Null without start records.
+static coro::CoroTask<dstd::Result<dstd::Optional<dstd::Pair<double, double>>>>
+traced_run(dstd::Span<const TraceIndex::FileInfo* const> files, double last,
+           std::size_t slots) {
+    using Run = dstd::Optional<dstd::Pair<double, double>>;
+    auto query = duql::Query::from_string(
+        "cat == \"dftracer\" and (name == \"start\" or name == \"end\")");
+    if (!query)
+        co_return common::make_error(duql::DuqlErrc::Parse,
+                                     query.error().format());
+    const views::View v = views::View::from_files(to_view_files(files))
+                              .phase(views::Phase::Any)
+                              .filter(std::move(*query));
+    using Records = dstd::Vector<dstd::String>;
+    // Named callbacks, not temporaries in the co_await: GCC 11-12 destroy
+    // such temporaries twice.
+    dstd::Function<void(Records&, dstd::Span<const dstd::StringView>)> fold =
+        [](Records& a, dstd::Span<const dstd::StringView> evs) {
+            for (auto ev : evs) a.emplace_back(ev);
+        };
+    dstd::Function<Records(Records&&, Records&&)> combine = [](Records&& x,
+                                                               Records&& y) {
+        for (auto& e : y) x.push_back(std::move(e));
+        return std::move(x);
+    };
+    auto mapped = co_await v.map_batches<Records>(std::move(fold),
+                                                  std::move(combine), slots);
+    if (!mapped) co_return mapped.error();
+    // Per pid, each record's time and whether it is a start.
+    dstd::HashMap<std::int64_t, dstd::Vector<dstd::Pair<double, bool>>> marks;
+    simdjson::dom::parser parser;
+    for (const auto& rec : mapped->value) {
+        auto root = parser.parse(simdjson::padded_string(rec));
+        if (root.error()) continue;
+        auto nr = root.value_unsafe()["name"];
+        auto pr = root.value_unsafe()["pid"];
+        auto tr = root.value_unsafe()["ts"];
+        if (nr.error() || pr.error() || tr.error() || !nr.is_string()) continue;
+        const double ts = json_number(tr.value_unsafe());
+        if (!std::isfinite(ts)) continue;
+        const auto pid = saturate_i64(json_number(pr.value_unsafe()));
+        marks[pid].emplace_back(ts, nr.get_string().value_unsafe() == "start");
+    }
+    // In time order, an end record closes one open start of its pid. A start
+    // left open runs to the trace's last time.
+    double lo = std::numeric_limits<double>::infinity();
+    double hi = 0;
+    for (auto& [pid, ms] : marks) {
+        std::sort(ms.begin(), ms.end());
+        std::size_t open = 0;
+        for (const auto& [ts, start] : ms) {
+            if (start) {
+                lo = std::min(lo, ts);
+                ++open;
+            } else if (open > 0) {
+                --open;
+                hi = std::max(hi, ts);
+            }
+        }
+        if (open > 0) hi = std::max(hi, last);
+    }
+    if (!(hi > lo)) co_return Run{};
+    co_return Run{dstd::Pair<double, double>{lo, hi}};
+}
+
 }  // namespace
 
 // Build the activity summary by scanning every event once. Blocks the caller
 // (the first overview request) for the scan; cached for the server's lifetime.
-static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
+static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
+    TraceIndex& index, bool narrow) {
     auto summary = dstd::make_unique<VizSummary>();
     std::uint64_t gmin = index.global_min_timestamp_us();
     std::uint64_t gmax = index.global_max_timestamp_us();
     if (gmin == std::numeric_limits<std::uint64_t>::max() || gmax <= gmin) {
         index.set_viz_summary(std::move(summary));
-        co_return dstd::Result<void>{};
+        co_return true;
+    }
+
+    // The summary reads the metadata records (hosts, file paths, ranks, app
+    // names) along with the data events.
+    dstd::Vector<const TraceIndex::FileInfo*> files;
+    files.reserve(index.files().size());
+    for (const auto& f : index.files()) files.push_back(&f);
+    std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
+
+    // The levels cover the traced run, so a few records with a broken clock
+    // days away do not make every bucket coarse.
+    const std::uint64_t trace_min = gmin;
+    const std::uint64_t trace_max = gmax;
+    if (narrow) {
+        auto run = co_await traced_run(files, static_cast<double>(gmax), slots);
+        if (!run) co_return run.error();
+        if (*run) {
+            const std::uint64_t lo = saturate_u64(std::floor((*run)->first));
+            const std::uint64_t hi = saturate_u64(std::ceil((*run)->second));
+            // The index leaves time 0 out of its minimum, so a run may start
+            // before it.
+            if (hi <= gmax && hi > lo) {
+                gmin = lo;
+                gmax = hi;
+            }
+        }
     }
 
     std::size_t est_lanes = std::max<std::size_t>(1, index.file_count()) * 8;
@@ -785,36 +950,34 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
     SumBuild b(fields);
     b.nb = nb;
     b.t0 = gmin;
-    b.bucket_us = static_cast<double>(gmax - gmin) / static_cast<double>(nb);
+    // An end bound past the last time keeps a record at gmax in the cells.
+    const std::uint64_t level_end =
+        gmax < std::numeric_limits<std::uint64_t>::max() ? gmax + 1 : gmax;
+    b.t1 = level_end;
+    const double span = static_cast<double>(level_end - gmin);
+    b.narrowed = gmin != trace_min || gmax != trace_max;
+    b.outside_cap = VizSummary::MAX_LONG_EVENTS / 4;
+    b.bucket_us = span / static_cast<double>(nb);
     b.max_lanes = VizSummary::MAX_LANES;
     b.nb_fine = nb << (2 * VizSummary::EXTRA_LEVELS);
-    b.fine_bucket_us =
-        static_cast<double>(gmax - gmin) / static_cast<double>(b.nb_fine);
+    b.fine_bucket_us = span / static_cast<double>(b.nb_fine);
     // Whole-run enclosers span >= 1/K of the trace: there are at most ~K of
     // them per lane per depth, so the list stays bounded with no quota.
     constexpr double ENC_THRESHOLD_FRACTION = 32.0;
     b.enc_threshold_us =
-        std::max(b.fine_bucket_us,
-                 static_cast<double>(gmax - gmin) / ENC_THRESHOLD_FRACTION);
+        std::max(b.fine_bucket_us, span / ENC_THRESHOLD_FRACTION);
     b.cread = dstd::Vector<std::atomic<double>>(b.nb_fine);
     b.cwrite = dstd::Vector<std::atomic<double>>(b.nb_fine);
     b.cops = dstd::Vector<std::atomic<double>>(b.nb_fine);
-    std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
     b.fine_cell_cap =
         std::max<std::size_t>(1, VizSummary::MAX_FINE_CELLS / slots);
     b.long_cap = std::max<std::size_t>(2, VizSummary::MAX_LONG_EVENTS / slots);
-    [&](auto&... v) {
-        (v.resize(slots), ...);
-    }(b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
-      b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
-      b.app_end, b.cm_app, b.long_evs, b.cols, b.col_seen, b.name_cat, b.io_fh,
-      b.procs, b.forks, b.hh_parts, b.c_series);
-
-    // The summary reads the metadata records (hosts, file paths, ranks, app
-    // names) along with the data events.
-    dstd::Vector<const TraceIndex::FileInfo*> files;
-    files.reserve(index.files().size());
-    for (const auto& f : index.files()) files.push_back(&f);
+    [&](auto&... v) { (v.resize(slots), ...); }(
+        b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
+        b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
+        b.app_end, b.cm_app, b.long_evs, b.long_outside, b.cols, b.col_seen,
+        b.name_cat, b.io_fh, b.procs, b.forks, b.hh_parts, b.c_series,
+        b.agg_window, b.pid_last);
 
     const auto scanned =
         co_await views::View::from_files(to_view_files(files))
@@ -828,15 +991,27 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
                 },
                 slots);
     if (!scanned) co_return scanned.error();
+    if (b.narrowed &&
+        b.outside_count.load(std::memory_order_relaxed) > b.outside_cap)
+        co_return false;
 
     summary->t_begin = gmin;
-    summary->t_end = gmax;
+    summary->t_end = level_end;
     summary->nbuckets = nb;
     summary->bucket_us = b.bucket_us;
     summary->max_dur = b.gmax_dur.load(std::memory_order_relaxed);
     summary->has_aggregated = b.has_aggregated.load(std::memory_order_relaxed);
     summary->agg_interval_us =
         b.agg_interval_us.load(std::memory_order_relaxed);
+    {
+        dstd::HashMap<std::int64_t, double> windows;
+        for (const auto& part : b.agg_window)
+            for (const auto& [pid, us] : part)
+                note_agg_window(windows, pid, us);
+        for (const auto& [pid, us] : windows)
+            if (!std::isnan(us))
+                summary->agg_interval_by_pid.insert_or_assign(pid, us);
+    }
     summary->names = std::move(b.names);
     summary->long_threshold_us = b.enc_threshold_us;
     summary->fine_bucket_us = b.fine_bucket_us;
@@ -896,25 +1071,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
     }
     // Backstop only: keep the widest if a pathological trace somehow exceeds
     // the budget (the enc_threshold keep-rule already bounds this in practice).
-    if (b.long_evs[0].size() > VizSummary::MAX_LONG_EVENTS) {
-        auto& lv = b.long_evs[0];
-        std::nth_element(
-            lv.begin(),
-            lv.begin() +
-                static_cast<std::ptrdiff_t>(VizSummary::MAX_LONG_EVENTS),
-            lv.end(),
-            [](const VizSummary::AppSpan& a, const VizSummary::AppSpan& x) {
-                return a.end - a.begin > x.end - x.begin;
-            });
-        for (std::size_t i = VizSummary::MAX_LONG_EVENTS; i < lv.size(); ++i) {
-            auto lane = b.get_lane(0, lv[i].pid, lv[i].tid);
-            if (lane != SumBuild::NO_LANE)
-                b.fold_cell(0, lane, static_cast<double>(lv[i].begin),
-                            static_cast<double>(lv[i].end - lv[i].begin),
-                            lv[i].name_id);
-        }
-        lv.resize(VizSummary::MAX_LONG_EVENTS);
-    }
+    b.keep_widest_long(0, b.long_evs[0], VizSummary::MAX_LONG_EVENTS);
     summary->long_events = std::move(b.long_evs[0]);
 
     // Workers that outgrew their cell budget coarsened independently; the
@@ -998,8 +1155,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
 
             VizSummary::Level level;
             level.nbuckets = nb_fine;
-            level.bucket_us =
-                static_cast<double>(gmax - gmin) / static_cast<double>(nb_fine);
+            level.bucket_us = span / static_cast<double>(nb_fine);
             level.read_bytes = cread;
             level.write_bytes = cwrite;
             level.ops = cops;
@@ -1076,6 +1232,12 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
             for (auto& kv : part) starts.emplace(kv.first, kv.second);
         for (auto& part : b.app_end)
             for (auto& kv : part) ends.emplace(kv.first, kv.second);
+        dstd::HashMap<std::int64_t, double> last;
+        for (const auto& part : b.pid_last)
+            for (const auto& [pid, t] : part) {
+                const auto [it, fresh] = last.try_emplace(pid, t);
+                if (!fresh) it->second = std::max(it->second, t);
+            }
         dstd::HashMap<std::int64_t, dstd::String> cm_apps;
         for (auto& part : b.cm_app)
             for (auto& kv : part) cm_apps.emplace(kv.first, kv.second);
@@ -1088,16 +1250,22 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
         };
         dftracer::utils::json::RecordParser sp, ep;
         for (auto& [pid, sjson] : starts) {
+            // A process cut off before its end record runs to its last event.
             auto eit = ends.find(pid);
-            if (eit == ends.end()) continue;
-            dstd::String sbuf(sjson), ebuf(eit->second);
+            const bool open = eit == ends.end();
+            dstd::String sbuf(sjson), ebuf;
             auto sr = parse_string(sp, sbuf);
             if (sr.error()) sr = json::parse_refused(sp, sjson);
-            auto er = parse_string(ep, ebuf);
-            if (er.error()) er = json::parse_refused(ep, eit->second);
-            if (sr.error() || er.error()) continue;
+            if (sr.error()) continue;
             auto se = sr.value_unsafe();
-            auto ee = er.value_unsafe();
+            simdjson::dom::element ee;
+            if (!open) {
+                ebuf = eit->second;
+                auto er = parse_string(ep, ebuf);
+                if (er.error()) er = json::parse_refused(ep, eit->second);
+                if (er.error()) continue;
+                ee = er.value_unsafe();
+            }
 
             auto num = [](simdjson::dom::element r,
                           dstd::StringView k) -> double {
@@ -1121,18 +1289,25 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
                 return v.error() ? 0.0 : json_number(v.value_unsafe());
             };
 
-            auto start_ts = static_cast<std::uint64_t>(num(se, "ts"));
-            auto end_ts = static_cast<std::uint64_t>(num(ee, "ts"));
+            const std::uint64_t start_ts = saturate_u64(num(se, "ts"));
+            std::uint64_t end_ts = 0;
+            if (open) {
+                const auto lit = last.find(pid);
+                if (lit == last.end() ||
+                    !(lit->second > static_cast<double>(start_ts)))
+                    continue;
+                end_ts = saturate_u64(lit->second);
+            } else {
+                end_ts = saturate_u64(num(ee, "ts"));
+            }
             if (end_ts <= start_ts) continue;
-            auto tid = static_cast<std::int64_t>(num(se, "tid"));
+            auto tid = saturate_i64(num(se, "tid"));
             dstd::String app = resolve(sh, sarg(se, "exec_hash"));
             dstd::String cmd = resolve(sh, sarg(se, "cmd_hash"));
             dstd::String cwd = resolve(fh, sarg(se, "cwd"));
             dstd::String version = sarg(se, "version");
             dstd::String date = sarg(se, "date");
-            auto ppid = static_cast<std::int64_t>(narg(se, "ppid"));
-            auto event_count =
-                static_cast<std::int64_t>(narg(ee, "num_events"));
+            auto ppid = saturate_i64(narg(se, "ppid"));
             if (app.empty()) {
                 auto ci = cm_apps.find(pid);
                 if (ci != cm_apps.end()) app = ci->second;
@@ -1150,8 +1325,13 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
             jb.append_colon();
             jb.start_object();
             append_members(jb, "app", app, "cmd", cmd, "cwd", cwd, "ppid", ppid,
-                           "version", version, "date", date, "num_events",
-                           event_count);
+                           "version", version, "date", date);
+            jb.append_comma();
+            if (open)
+                append_members(jb, "open", true);
+            else
+                append_members(jb, "num_events",
+                               saturate_i64(narg(ee, "num_events")));
             jb.end_object();
             jb.end_object();
             summary->app_spans.push_back(
@@ -1285,7 +1465,7 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
 
     if (g_shutdown_requested.load(std::memory_order_acquire)) {
         DFTRACER_UTILS_LOG_INFO("viz: summary build abandoned (shutting down)");
-        co_return dstd::Result<void>{};
+        co_return true;
     }
 
     std::size_t cells = 0;
@@ -1298,6 +1478,20 @@ static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
         summary->levels.back().bucket_us, cells, summary->long_events.size(),
         summary->idle_gaps.size());
     index.set_viz_summary(std::move(summary));
+    co_return true;
+}
+
+// Build over the traced run, or over the whole trace when too many records
+// lie outside the run to keep whole.
+static coro::CoroTask<dstd::Result<void>> build_viz_summary(TraceIndex& index) {
+    auto over_run = co_await build_viz_summary_once(index, true);
+    if (!over_run.has_value()) co_return over_run.error();
+    if (over_run.value()) co_return dstd::Result<void>{};
+    DFTRACER_UTILS_LOG_INFO(
+        "viz: too many records outside the traced run, building the summary "
+        "over the whole trace");
+    auto whole = co_await build_viz_summary_once(index, false);
+    if (!whole.has_value()) co_return whole.error();
     co_return dstd::Result<void>{};
 }
 

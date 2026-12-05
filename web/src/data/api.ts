@@ -149,6 +149,11 @@ export function fetchVizDensity(q: VizQuery, signal?: AbortSignal): Promise<VizD
 export interface VizBreaks {
   gaps: { begin: number; end: number }[];
   multi_run: boolean;
+  // From the first dftracer start record to the last process end. Absent
+  // when the trace has no start records.
+  run?: { begin: number; end: number };
+  // Data events that start outside `run`, such as records with a bad clock.
+  outside?: number;
 }
 
 export function fetchVizBreaks(signal?: AbortSignal): Promise<VizBreaks> {

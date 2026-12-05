@@ -112,6 +112,16 @@ TEST_CASE("without a variable or a local disk the first usable fallback wins") {
     CHECK(dstd::fs::is_directory(good).value());
 }
 
+TEST_CASE("a small writable mount does not win over a large per-user disk") {
+    using dftracer::utils::common::detail::pick_spill_base;
+    using dftracer::utils::common::detail::SpillBase;
+    const SpillBase bases[] = {{dstd::Path("/small"), 30ULL << 20},
+                               {dstd::Path("/var/tmp"), 41ULL << 30},
+                               {dstd::Path("/home/u/.cache"), 41ULL << 30}};
+    CHECK(pick_spill_base(bases).str() == "/var/tmp");
+    CHECK(pick_spill_base({}).empty());
+}
+
 TEST_CASE("a RAM-backed fallback is never the spill directory") {
     if (dftracer::utils::common::filesystem_kind("/dev/shm") !=
         dftracer::utils::common::FilesystemKind::Tmpfs) {

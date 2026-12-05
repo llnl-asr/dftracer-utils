@@ -51,10 +51,13 @@ dstd::Result<void> SpillFile::write_at(std::uint64_t offset, const void* data,
                                        std::size_t n) {
     auto written = file_.write_all_at(
         offset, dstd::ByteView(static_cast<const char*>(data), n));
-    if (!written)
+    if (!written) {
+        const auto dir = spill_dir();
         return make_error<
-            "spill: write failed ({}); the spill directory may be full">(
-            ErrorCode::Io, written.error().format());
+            "spill: write failed ({}); the spill directory '{}' may be full">(
+            ErrorCode::Io, written.error().format(),
+            dir ? dstd::StringView(dir->str()) : dstd::StringView("?"));
+    }
     return {};
 }
 

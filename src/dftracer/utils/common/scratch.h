@@ -22,12 +22,12 @@ namespace dftracer::utils::common {
 /// test availability.
 const dstd::Path& scratch_root() noexcept;
 
-/// `<mount>/<user>/dftracer-utils/spill` on the node-local disk mount with the
-/// most free space that the user can write, created if missing. When no mount
-/// root is writable, the same under /var/tmp, then ~/.cache, if they are on a
-/// local disk. "" when there is none. RAM-backed (tmpfs) and network mounts
-/// never qualify: spill files there would count against the memory limit or be
-/// slow. Cached. Independent of $DFTRACER_UTILS_INDEX_SCRATCH.
+/// `<base>/<user>/dftracer-utils/spill`, created if missing. The base is the
+/// writable place on a local disk with the most free space: a mount root,
+/// /var/tmp or an existing ~/.cache. A new ~/.cache is made only when nothing
+/// else is writable. "" when there is none. RAM-backed (tmpfs) and network
+/// mounts never qualify: spill files there would count against the memory
+/// limit or be slow. Cached. Independent of $DFTRACER_UTILS_INDEX_SCRATCH.
 const dstd::Path& local_spill_root() noexcept;
 
 /// Whether an artifact whose final home is `dest` should be built on local

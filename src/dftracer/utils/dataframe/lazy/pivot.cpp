@@ -204,13 +204,14 @@ class PivotCursor : public Cursor {
         if (!index_proto_.valid() && fields_.size() == 3) {
             // No row came in: take the types from the plan when it has them.
             auto index = null_column_of(fields_[0], 1, "pivot", "no row");
+            if (!index) co_return index.error();
             auto on = null_column_of(fields_[1], 1, "pivot", "no row");
+            if (!on) co_return on.error();
             auto value = null_column_of(fields_[2], 1, "pivot", "no row");
-            if (index && on && value) {
-                index_proto_ = std::move(*index);
-                on_proto_ = std::move(*on);
-                value_proto_ = std::move(*value);
-            }
+            if (!value) co_return value.error();
+            index_proto_ = std::move(*index);
+            on_proto_ = std::move(*on);
+            value_proto_ = std::move(*value);
         }
 
         if (!distinct.empty()) {
@@ -250,20 +251,29 @@ class PivotCursor : public Cursor {
         const dstd::String v_name = "__dftu_pivot_value__";
         auto reader = spool_.reader();
         if (!reader) co_return reader.error();
-        auto agg = agg_from_string(agg_);
-        if (!agg) co_return agg.error();
-        auto grouped =
-            make_group_by(std::move(*reader),
-                          dstd::Vector<dstd::String>{i_name, o_name, v_name},
-                          dstd::Vector<dstd::String>{i_name, o_name},
-                          dstd::Vector<GroupAgg>{GroupAgg{*agg, v_name, "v"}},
-                          budget_ / share::SPOOL);
-        if (!grouped) co_return grouped.error();
-        auto sorted =
-            make_sort_merge(std::move(*grouped),
-                            dstd::Vector<dstd::String>{i_name, o_name, "v"},
-                            dstd::Vector<dstd::String>{i_name},
-                            dstd::Vector<bool>{false}, budget_ / share::SPOOL);
+        // first and last take a cell's row as it is, null or not, as the
+        // eager op does: the stable sort keeps each index value's rows in
+        // input order and widen picks the row. A group-by first skips nulls.
+        first_only_ = agg_ == "first";
+        dstd::UniquePtr<Cursor> cells = std::move(*reader);
+        dstd::String v_out = v_name;
+        if (!first_only_ && agg_ != "last") {
+            auto agg = agg_from_string(agg_);
+            if (!agg) co_return agg.error();
+            auto grouped = make_group_by(
+                std::move(cells),
+                dstd::Vector<dstd::String>{i_name, o_name, v_name},
+                dstd::Vector<dstd::String>{i_name, o_name},
+                dstd::Vector<GroupAgg>{GroupAgg{*agg, v_name, "v"}},
+                budget_ / share::SPOOL);
+            if (!grouped) co_return grouped.error();
+            cells = std::move(*grouped);
+            v_out = "v";
+        }
+        auto sorted = make_sort_merge(
+            std::move(cells), dstd::Vector<dstd::String>{i_name, o_name, v_out},
+            dstd::Vector<dstd::String>{i_name}, dstd::Vector<bool>{false},
+            budget_ / share::SPOOL);
         if (!sorted) co_return sorted.error();
         sorted_ = std::move(*sorted);
         built_ = true;
@@ -296,9 +306,11 @@ class PivotCursor : public Cursor {
             }
             if (oc.is_null(i)) continue;
             auto it = col_of_.find(row_key(cone, i, refusal));
-            if (it != col_of_.end())
+            if (it == col_of_.end()) continue;
+            std::int64_t& slot =
                 cell_src[(first_row.size() - 1) * static_cast<std::size_t>(C) +
-                         static_cast<std::size_t>(it->second)] = i;
+                         static_cast<std::size_t>(it->second)];
+            if (!first_only_ || slot < 0) slot = i;
         }
         if (refusal.refused()) return refusal.error();
         const std::size_t R = first_row.size();
@@ -307,6 +319,10 @@ class PivotCursor : public Cursor {
         Series index = ic.take(first_row).materialize();
         if (index_out_.valid() && index.type() != index_out_.type())
             index = index.cast(index_out_.type());
+        if (!index.valid())
+            return invalid_argument<
+                "pivot: cannot give index column '{}' its "
+                "eager type">(index_);
         out.columns.push_back(std::move(index));
         dstd::Vector<std::int64_t> ti(R);
         for (std::int64_t c = 0; c < C; ++c) {
@@ -318,6 +334,10 @@ class PivotCursor : public Cursor {
             Series cells = vc.take(ti).materialize();
             if (value_out_.valid() && cells.type() != value_out_.type())
                 cells = cells.cast(value_out_.type());
+            if (!cells.valid())
+                return invalid_argument<
+                    "pivot: cannot give the cells of column "
+                    "'{}' their eager type">(values_);
             out.columns.push_back(std::move(cells));
         }
         return MorselResult(morsel_of(std::move(out)));
@@ -384,6 +404,7 @@ class PivotCursor : public Cursor {
     // output columns of the eager pivot.
     Series index_proto_, on_proto_, value_proto_, index_out_, value_out_;
     bool emitted_ = false;
+    bool first_only_ = false;
     dstd::HashMap<dstd::String, std::int64_t> col_of_;
     dstd::Vector<Series> pending_;
     std::int64_t pending_rows_ = 0;

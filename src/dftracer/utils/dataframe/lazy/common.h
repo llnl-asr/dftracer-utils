@@ -152,15 +152,22 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                                            dstd::StringView who,
                                            dstd::StringView why) {
     const DataType& dt = f.type;
+    const bool large =
+        dt.id == TypeId::LargeString || dt.id == TypeId::LargeBinary;
     const bool rebuildable =
         dt.fields.empty() &&
         (byte_width(dt.id).has_value() || dt.id == TypeId::String ||
-         dt.id == TypeId::Binary);
+         dt.id == TypeId::Binary || large);
     if (!rebuildable)
         return common::make_error<
             "{}: cannot build a null column of type {} for column '{}' when "
             "{}">(common::ErrorCode::Internal, who, type_name(dt.id), f.name,
                   why);
+    if (large)
+        return Series::nulls(dt.id == TypeId::LargeString ? TypeId::String
+                                                          : TypeId::Binary,
+                             rows)
+            .cast(dt.id);
     Series s = Series::nulls(dt.id, rows);
     dftu_series* h = s.handle();
     h->set_time_unit(dt.time_unit());

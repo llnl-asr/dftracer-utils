@@ -1193,6 +1193,30 @@ def test_a_lazy_pivot_of_no_rows_gives_the_index_alone():
     assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
 
 
+@pytest.mark.parametrize("column", ["x", "on", "v"])
+def test_a_lazy_pivot_of_no_rows_keeps_a_large_string_column(column):
+    types = {"x": pa.string(), "on": pa.string(), "v": pa.int32()}
+    types[column] = pa.large_string()
+    df = DataFrame({c: Series.from_arrow(pa.array([], t)) for c, t in types.items()})
+    lazy = df.lazy().pivot("x", "on", "v").collect()
+    assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
+
+
+@pytest.mark.parametrize("agg", ["first", "last"])
+def test_a_lazy_pivot_takes_a_null_cell_as_eager_does(agg):
+    df = DataFrame({"x": [1, 1, 1, 2], "on": ["a"] * 4, "v": [None, 7, None, 5]})
+    lazy = df.lazy().pivot("x", "on", "v", agg).collect()
+    assert lazy.to_dict() == df.pivot("x", "on", "v", agg).to_dict() == {"x": [1, 2], "a": [None, 5]}
+
+
+def test_a_lazy_pivot_keeps_a_decimal_first_value():
+    v = Series.from_arrow(pa.array([decimal.Decimal("2.00")], pa.decimal128(6, 2)))
+    df = DataFrame({"x": [1], "on": ["a"], "v": v})
+    lazy = df.lazy().pivot("x", "on", "v").collect()
+    assert lazy["a"].dtype == df["v"].dtype
+    assert lazy.to_dict() == df.pivot("x", "on", "v").to_dict()
+
+
 def test_a_lazy_pivot_joins_back_on_a_narrow_index():
     x = Series.from_arrow(pa.array([1, 2], pa.int8()))
     df = DataFrame({"x": x, "on": ["a", "b"], "v": [7, 9]})

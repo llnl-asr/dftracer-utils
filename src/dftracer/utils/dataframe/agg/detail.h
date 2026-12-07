@@ -65,6 +65,9 @@ AggStatePtr agg_in_first_seen_order(AggStatePtr st);
 /// agg_finalize writes after its keys, for a caller that writes the keys
 /// itself.
 DataFrame agg_finalize_values(const AggState& st);
+// Give the leading key columns of `out` their input `types` back where the
+// fold keyed a narrow number by its 64-bit form.
+void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
 
 /// The readout of a co-moment op (Corr, CovarPop, CovarSamp, RegrSlope,
 /// RegrIntercept, RegrR2) from one group's co-moments.

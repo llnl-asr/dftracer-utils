@@ -1109,6 +1109,20 @@ _KEY_TYPES = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"]
 
 
 @pytest.mark.parametrize("dtype", [*_KEY_TYPES, "float16", "float32", "float64"])
+def test_a_group_by_keeps_the_key_type(dtype):
+    key = np.array([1, 2, 1], dtype=dtype)
+    df = DataFrame({"k": Series.from_numpy(key), "v": [1, 2, 3]})
+    for frame, run in _both(df):
+        got = run(frame.group_by("k").agg(col("v").sum().alias("s")))
+        assert got["k"].dtype == df["k"].dtype
+        assert sorted(zip(got["k"].to_list(), got["s"].to_list())) == [(1, 4), (2, 2)]
+        assert run(frame.group_by("k").transform("mean"))["v"].to_list() == [2.0, 2.0, 2.0]
+        applied = run(frame.group_by("k").apply(lambda g: g["v"] - g["v"].mean()))
+        values = applied.to_list() if isinstance(applied, Series) else applied["value"].to_list()
+        assert values == [-1.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("dtype", [*_KEY_TYPES, "float16", "float32", "float64"])
 def test_an_over_aggregate_groups_by_every_key_width(dtype):
     key = np.array([1, 2, 1], dtype=dtype)
     df = DataFrame({"k": Series.from_numpy(key), "v": [1, 2, 3]})

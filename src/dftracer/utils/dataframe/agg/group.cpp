@@ -556,6 +556,9 @@ dstd::Optional<DataFrame> finalize_in_place(
         }
     }
 
+    const dstd::Vector<TypeId> key_types(
+        s0.key_type.begin(),
+        s0.key_type.begin() + static_cast<std::ptrdiff_t>(kinds.size()));
     // The aggregate columns' schema, from the first partition's cells.
     DataFrame piece0 = agg_finalize_values(s0);
     const std::size_t ncols = piece0.columns.size();
@@ -817,6 +820,7 @@ dstd::Optional<DataFrame> finalize_in_place(
         handle[c]->null_count = nulls;
     }
     in_place_finalizes.fetch_add(1, std::memory_order_relaxed);
+    narrow_group_keys(key_types, out);
     return out;
 }
 
@@ -3368,20 +3372,34 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     return fold(std::move(specs));
 }
 
+// The by-id and lane folds key a narrow number by its 64-bit form too. Each
+// key column keeps its input type, as polars does and the plan schema says.
+dstd::Result<DataFrame> keep_key_types(dstd::Span<const Series* const> keys,
+                                       dstd::Result<DataFrame> out) {
+    if (!out) return out;
+    dstd::Vector<TypeId> types;
+    for (const Series* k : keys)
+        types.push_back(k == nullptr ? TypeId::Unknown : k->type());
+    narrow_group_keys(types, *out);
+    return out;
+}
+
 }  // namespace
 
 dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::Span<const dstd::String> key_names) {
-    return group_agg_impl(keys, values, std::move(specs), key_names, nullptr);
+    return keep_key_types(keys, group_agg_impl(keys, values, std::move(specs),
+                                               key_names, nullptr));
 }
 
 dstd::Result<DataFrame> group_agg_computed(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed& computed) {
-    return group_agg_impl(keys, values, std::move(specs), key_names, &computed);
+    return keep_key_types(keys, group_agg_impl(keys, values, std::move(specs),
+                                               key_names, &computed));
 }
 
 dstd::Result<DataFrame> group_agg(const Series& key,

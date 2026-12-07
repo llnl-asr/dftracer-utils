@@ -377,10 +377,9 @@ Series filled_column(TypeId type, std::int64_t n, const std::uint8_t* validity,
 
 // The finalized columns of one state. `with_keys` false leaves the key columns
 // out, for a caller that writes them itself (the in-place group-by).
-static DataFrame finalize_impl(const AggState& st_in,
-                               dstd::Span<const dstd::String> key_names,
-                               bool with_keys,
-                               const AggDynLayout* layout = nullptr) {
+static DataFrame finalize_columns(const AggState& st_in,
+                                  dstd::Span<const dstd::String> key_names,
+                                  bool with_keys, const AggDynLayout* layout) {
     // A light state is read cell by cell, never expanded into field stats.
     const AggState& st =
         st_in.has_sketch || st_in.has_dyn ? settled(st_in) : st_in;
@@ -1157,6 +1156,36 @@ static DataFrame finalize_impl(const AggState& st_in,
             }
         }
     }
+    return out;
+}
+
+void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out) {
+    for (std::size_t k = 0; k < types.size() && k < out.columns.size(); ++k) {
+        const TypeId from = types[k];
+        const TypeId got = out.columns[k].type();
+        const bool widened =
+            (got == TypeId::Int64 &&
+             (from == TypeId::Int8 || from == TypeId::Int16 ||
+              from == TypeId::Int32)) ||
+            (got == TypeId::Uint64 &&
+             (from == TypeId::Uint8 || from == TypeId::Uint16 ||
+              from == TypeId::Uint32)) ||
+            (got == TypeId::Float64 &&
+             (from == TypeId::Float16 || from == TypeId::Float32));
+        if (widened) out.columns[k] = out.columns[k].cast(from);
+    }
+}
+
+static DataFrame finalize_impl(const AggState& st,
+                               dstd::Span<const dstd::String> key_names,
+                               bool with_keys,
+                               const AggDynLayout* layout = nullptr) {
+    DataFrame out = finalize_columns(st, key_names, with_keys, layout);
+    if (with_keys)
+        narrow_group_keys(
+            dstd::Span<const TypeId>(st.key_type.data(),
+                                     std::min(st.nkeys, st.key_type.size())),
+            out);
     return out;
 }
 

@@ -1206,7 +1206,9 @@ def test_a_lazy_pivot_of_no_rows_keeps_a_large_string_column(column):
 def test_a_lazy_pivot_takes_a_null_cell_as_eager_does(agg):
     df = DataFrame({"x": [1, 1, 1, 2], "on": ["a"] * 4, "v": [None, 7, None, 5]})
     lazy = df.lazy().pivot("x", "on", "v", agg).collect()
-    assert lazy.to_dict() == df.pivot("x", "on", "v", agg).to_dict() == {"x": [1, 2], "a": [None, 5]}
+    assert (
+        lazy.to_dict() == df.pivot("x", "on", "v", agg).to_dict() == {"x": [1, 2], "a": [None, 5]}
+    )
 
 
 def test_a_lazy_pivot_keeps_a_decimal_first_value():

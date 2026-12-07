@@ -36,7 +36,7 @@ from typing import (
 )
 
 from . import dftracer_utils_ext as _ext
-from ._agg import AggForm, AggKeyword, select_aggs
+from ._agg import AggForm, AggKeyword, free_name, select_aggs
 from ._aliases import install as _install_aliases
 from ._convert import (
     _apply_index,
@@ -461,9 +461,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         found on the key columns alone."""
         if len(by) == 1:
             return self[by[0]].argsort(descending[0], nulls_last)
-        label = "__dftu_pos__"
-        while label in by:
-            label += "_"
+        label = free_name("__dftu_pos__", by)
         keys = _ext.DataFrame.select(self, *by)
         numbered = _ext.DataFrame.with_row_index(keys, label)
         ordered = _ext.DataFrame.sort_by_multi(numbered, list(by), list(descending), nulls_last)
@@ -1290,7 +1288,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return self.pivot(keys[0], columns, values, cast("PivotAgg", aggfunc))
         picked = self[keys + [columns, values]]
         cells: DataFrame = getattr(picked.groupby(keys + [columns], as_index=False), aggfunc)()
-        row = "__dftu_pivot_row__"
+        row = free_name("__dftu_pivot_row__", [*keys, columns, values])
         cells = cells.assign(**{row: cells.groupby(keys, as_index=False).ngroup()["ngroup"]})
         wide = cells[[row, columns, values]].pivot(row, columns, values, "first")
         names = cells[[row] + keys].unique()
@@ -2118,9 +2116,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             seed = random_state
         if _ext.DataFrame.index_names(self):
             return self._selecting(lambda f: _bound(_ext.DataFrame.sample(f, n, seed)))
-        label = "__dftu_pos__"
-        while label in self.columns:
-            label += "_"
+        label = free_name("__dftu_pos__", self.columns)
         numbered = _ext.DataFrame.with_row_index(self, label)
         rows = _ext.DataFrame.sample(_ext.DataFrame.select(numbered, label), n, seed)
         return self._taking(_ext.DataFrame.__getitem__(rows, label))

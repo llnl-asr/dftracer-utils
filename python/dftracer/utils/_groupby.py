@@ -29,6 +29,8 @@ from ._agg import (
     AggKeyword,
     computed_order,
     flatten_agg_specs,
+    free_name,
+    free_names,
     has_agg_leaf,
     lower_computed,
     reduce_specs,
@@ -351,7 +353,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         # The engine's row positions ride along as a column: the rows that
         # survive (head, tail, nth) get their own index labels back, and a
         # shift's vacated rows are the ones where the position is null.
-        pos = "__dftu_pos__"
+        pos = free_name("__dftu_pos__", self._batch._names())
         picks = kind in ("head", "tail", "nth")
         if picks:
             counted = self._counted_pick(kind, int(n), pos)
@@ -674,9 +676,10 @@ class GroupBy(GroupTransforms[DataFrame]):
         frame = self._frame().select(*self._keys, col)
         distinct = frame.unique([*self._keys, col])
         ordered = distinct.sort_by_multi(self._keys, nulls_last=True) if self._keys else distinct
-        counts = GroupBy(ordered, self._keys).agg(Agg("count", None, "__dftu_n__"))
+        n = free_name("__dftu_n__", ordered._names())
+        counts = GroupBy(ordered, self._keys).agg(Agg("count", None, n))
         counts = counts.sort_by_multi(self._keys, nulls_last=True) if self._keys else counts
-        sizes = self._col(counts, "__dftu_n__")
+        sizes = self._col(counts, n)
         lists = _ext._series_list_of(self._col(ordered, col), cast("Series[int]", sizes.cumsum()))
         return counts.select(*self._keys).with_column(col, lists)
 
@@ -700,17 +703,26 @@ class GroupBy(GroupTransforms[DataFrame]):
         value = self._col(frame, col)
         if value.dtype in (DType.FLOAT32, DType.FLOAT64):
             value = value.where(value.is_nan().logical_not())
-        helper = "__dftu_mono_v__"
+        helper, flag, n_rows, n_present, n_bad = free_names(
+            (
+                "__dftu_mono_v__",
+                "__dftu_mono_bad__",
+                "__dftu_rows__",
+                "__dftu_present__",
+                "__dftu_bad__",
+            ),
+            self._keys,
+        )
         framed = frame.select(*self._keys).with_column(helper, value)
         previous = self._col(GroupBy(framed, self._keys).shift(1), helper)
         step = value.compare_series(previous, _CMP_LT if increasing else _CMP_GT)
-        framed = framed.with_column("__dftu_mono_bad__", step.astype("int64"))
+        framed = framed.with_column(flag, step.astype("int64"))
         out = GroupBy(framed, self._keys).agg(
-            Agg("count", None, "__dftu_rows__"),
-            Agg("count_valid", Col(helper), "__dftu_present__"),
-            Agg("max", Col("__dftu_mono_bad__"), "__dftu_bad__"),
+            Agg("count", None, n_rows),
+            Agg("count_valid", Col(helper), n_present),
+            Agg("max", Col(flag), n_bad),
         )
-        rows, present, bad = (self._col(out, f"__dftu_{p}__") for p in ("rows", "present", "bad"))
+        rows, present, bad = (self._col(out, n) for n in (n_rows, n_present, n_bad))
         ok = (rows - present).eq(0).logical(0, bad.fill_null(0).eq(0))
         result = out.select(*self._keys).with_column(col, ok)
         return result.sort_by_multi(self._keys) if self._keys else result
@@ -753,23 +765,29 @@ class GroupBy(GroupTransforms[DataFrame]):
         # constant side; pandas gives NaN, so the pair count and both variances
         # (over the rows where both sides are present) come along.
         specs = []
+        taken = set(frame._names())
+        temps: dict[str, tuple[str, str, str]] = {}
         for c, s in pairs.items():
-            y_name, xm, ym = f"__dftu_with_{c}__", f"__dftu_x_{c}__", f"__dftu_y_{c}__"
+            y_name, xm, ym, vx, vy, n = free_names(
+                (f"__dftu_{p}_{c}__" for p in ("with", "x", "y", "vx", "vy", "n")), taken
+            )
+            taken.update((y_name, xm, ym, vx, vy, n))
+            temps[c] = (n, vx, vy)
             frame = frame.with_column(y_name, s)
             x = self._col(frame, c).astype("float64")
             y = self._col(frame, y_name).astype("float64")
             frame = frame.with_column(xm, x + (y - y)).with_column(ym, y + (x - x))
             specs += [
                 Agg("corr", Col(xm), c, by=Col(ym)),
-                Agg("var", Col(xm), f"__dftu_vx_{c}__"),
-                Agg("var", Col(ym), f"__dftu_vy_{c}__"),
-                Agg("count_valid", Col(xm), f"__dftu_n_{c}__"),
+                Agg("var", Col(xm), vx),
+                Agg("var", Col(ym), vy),
+                Agg("count_valid", Col(xm), n),
             ]
         out = self._sorted(GroupBy(frame, self._keys).agg(*specs))
         nan = Series.from_list([float("nan")] * len(out))
         for c in pairs:
-            n, vx, vy = (self._col(out, f"__dftu_{p}_{c}__") for p in ("n", "vx", "vy"))
-            ok = n.ge(2).logical(0, vx.gt(0)).logical(0, vy.gt(0))
+            pairs_n, var_x, var_y = (self._col(out, name) for name in temps[c])
+            ok = pairs_n.ge(2).logical(0, var_x.gt(0)).logical(0, var_y.gt(0))
             out = out.with_column(c, self._col(out, c).where(ok, nan))
         out = out.select(*self._keys, *pairs)
         if not drop:
@@ -787,14 +805,19 @@ class GroupBy(GroupTransforms[DataFrame]):
 
     def _pairwise(self, agg: str) -> DataFrame:
         cols = self._value_columns()
-        specs = [Agg(agg, Col(b), f"__dftu_{a}__{b}__", by=Col(a)) for a in cols for b in cols]
+        pairs = [(a, b) for a in cols for b in cols]
+        names = dict(
+            zip(
+                pairs,
+                free_names((f"__dftu_{a}__{b}__" for a, b in pairs), self._frame()._names()),
+            )
+        )
+        specs = [Agg(agg, Col(b), names[a, b], by=Col(a)) for a, b in pairs]
         wide = self.agg(*specs)
         parts: list[DataFrame] = []
         for a in cols:
             for b in cols:
-                one = wide.select(*self._keys, f"__dftu_{a}__{b}__").rename(
-                    {f"__dftu_{a}__{b}__": "value"}
-                )
+                one = wide.select(*self._keys, names[a, b]).rename({names[a, b]: "value"})
                 n = len(one)
                 one = one.with_columns(a=Series.from_list([a] * n), b=Series.from_list([b] * n))
                 parts.append(one.select(*self._keys, "a", "b", "value"))
@@ -812,7 +835,7 @@ class GroupBy(GroupTransforms[DataFrame]):
 
     def _take_rows(self, indices: Sequence[int]) -> DataFrame:
         frame = self._frame()
-        row = "__dftu_group_row__"
+        row = free_name("__dftu_group_row__", frame._names())
         indexed = frame.with_row_index(row)
         picked = [GroupBy(indexed, self._keys).nth(int(i)) for i in indices]
         if not picked:
@@ -829,7 +852,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         if random_state is not None:
             seed = random_state
         frame = self._frame()
-        row, key = "__dftu_group_row__", "__dftu_hash__"
+        row, key = free_names(("__dftu_group_row__", "__dftu_hash__"), frame._names())
         indexed = frame.with_row_index(row)
         hashed = indexed.with_column(key, (Col(row) + int(seed)).mix64().apply(indexed))
         ordered = hashed.sort_by_multi(self._keys + [key])
@@ -968,11 +991,14 @@ class GroupBy(GroupTransforms[DataFrame]):
     def sem(self) -> DataFrame:
         """Standard error of the mean per group: ``std / sqrt(count)``."""
         cols = self._value_columns("std")
+        counted = dict(
+            zip(cols, free_names((f"__dftu_n_{c}__" for c in cols), self._frame()._names()))
+        )
         specs = [Agg("std", Col(c), c) for c in cols]
-        specs += [Agg("count_valid", Col(c), f"__dftu_n_{c}__") for c in cols]
+        specs += [Agg("count_valid", Col(c), counted[c]) for c in cols]
         out = self.agg(*specs)
         for c in cols:
-            n = self._col(out, f"__dftu_n_{c}__").astype("float64").sqrt()
+            n = self._col(out, counted[c]).astype("float64").sqrt()
             out = out.with_column(c, self._col(out, c) / n)
         return out.select(*(self._keys + cols))
 
@@ -1005,9 +1031,10 @@ class GroupBy(GroupTransforms[DataFrame]):
 
     def _arg(self, op: str) -> DataFrame:
         frame = self._frame()
-        label = "__dftu_pos__"
+        label = free_name("__dftu_pos__", frame._names())
         index = frame.index_names()
-        if len(index) == 1:
+        numbered = len(index) != 1
+        if not numbered:
             label = index[0]
         else:
             frame = frame.with_row_index(label)
@@ -1021,7 +1048,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             for c in cols:
                 out = out.with_column(c, self._col(out, c).astype(dtype))
         origin_index = _ext.DataFrame.index_names(self._origin) if self._origin is not None else []
-        if label == "__dftu_pos__" and len(origin_index) == 1:
+        if numbered and len(origin_index) == 1:
             # A column selection dropped the index: the positions are rows of
             # the grouped frame, whose labels are the answer.
             labels = self._col(cast(DataFrame, self._origin), origin_index[0])
@@ -1089,7 +1116,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             )
         else:
             # Pandas orders the combinations by count, ties in order of first appearance.
-            row, first = "__dftu_row__", "__dftu_first__"
+            row, first = free_names(("__dftu_row__", "__dftu_first__"), frame._names())
             indexed = frame.with_row_index(row)
             out = GroupBy(indexed, self._keys + cols).agg(
                 Agg("count", None, "count"), Agg("min", Col(row), first)
@@ -1109,14 +1136,17 @@ class GroupBy(GroupTransforms[DataFrame]):
         cols = self._value_columns(agg)
         if self._all_dropped():
             return self._labelled(self._missing_frame(cols), None, True)
-        row = "__dftu_row__"
+        row, *temps = free_names(
+            ("__dftu_row__", *(f"__dftu_t_{c}__" for c in cols)), frame._names()
+        )
+        held = dict(zip(cols, temps))
         indexed = frame.with_row_index(row)
-        specs = [Agg(agg, Col(c), f"__dftu_t_{c}__") for c in cols]
+        specs = [Agg(agg, Col(c), held[c]) for c in cols]
         grouped = GroupBy(indexed, self._keys).agg(*specs)
         if not self._keys:
             out = indexed
             for c in cols:
-                agg_col = self._col(grouped, f"__dftu_t_{c}__")
+                agg_col = self._col(grouped, held[c])
                 v = agg_col[0]
                 assert isinstance(v, (int, float))
                 broadcast = self._col(frame, c).full_like(v).cast(agg_col.type)
@@ -1124,7 +1154,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             return self._labelled(out.select(*cols), None)
         joined = indexed.join(grouped, on=self._keys, nulls_equal=True)._sort_values(row)
         for c in cols:
-            joined = joined.with_column(c, self._col(joined, f"__dftu_t_{c}__"))
+            joined = joined.with_column(c, self._col(joined, held[c]))
         return self._labelled(joined.select(*cols), self._col(joined, row), spread=True)
 
     # -- user functions: traced into the engine, else run per group -----------
@@ -1207,7 +1237,7 @@ class GroupBy(GroupTransforms[DataFrame]):
                 grouped.with_column("value", value).select(*(self._keys + ["value"]))
             )
         # Row leaves too: the aggregates broadcast back onto the rows.
-        row = "__dftu_row__"
+        row = free_name("__dftu_row__", [*frame._names(), *grouped.columns])
         indexed = frame.with_row_index(row)
         joined = (
             indexed.join(grouped, on=self._keys, nulls_equal=True)._sort_values(row)
@@ -1257,7 +1287,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         keep = grouped.filter(rewritten.apply(grouped))
         if not self._keys:
             return list(range(len(frame))) if len(keep) else []
-        row = "__dftu_row__"
+        row = free_name("__dftu_row__", frame._names())
         indexed = frame.with_row_index(row)
         out = indexed.join(keep.select(*self._keys), on=self._keys, nulls_equal=True)._sort_values(
             row
@@ -1556,7 +1586,7 @@ class GroupRolling:
         g = self._grouped
         frame = g._frame()
         cols = g._value_columns()
-        row = "__dftu_group_row__"
+        row = free_name("__dftu_group_row__", frame._names())
         ordered = frame.with_row_index(row).sort_by_multi(g._keys + [row])
         # The engine's rolling sum is null exactly where the window is short
         # of present values, so it masks the kernel's value.
@@ -1583,7 +1613,7 @@ class _GroupSeriesWindow:
         g = self._grouped
         frame = g._frame()
         cols = g._value_columns()
-        row = "__dftu_group_row__"
+        row = free_name("__dftu_group_row__", frame._names())
         parts: list[DataFrame] = []
         for _, rows in g._groups_in_order():
             part = frame.gather(rows).with_column(row, Series.from_list(rows))

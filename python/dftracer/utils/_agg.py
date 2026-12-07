@@ -10,6 +10,7 @@ import copy
 from typing import (
     TYPE_CHECKING,
     Collection,
+    Iterable,
     Iterator,
     Mapping,
     NamedTuple,
@@ -80,6 +81,24 @@ def select_aggs(items: Sequence[SelectItem]) -> list[Agg]:
             raise ValueError(f"select: two outputs named {item.out!r}; use .alias(name)")
         seen.add(item.out)
         out.append(item)
+    return out
+
+
+def free_name(base: str, taken: Collection[str]) -> str:
+    """``base``, or ``base`` with ``_`` appended until no name in ``taken`` holds it."""
+    while base in taken:
+        base += "_"
+    return base
+
+
+def free_names(bases: Iterable[str], taken: Collection[str]) -> list[str]:
+    """One free name for each of ``bases`` (see :func:`free_name`), apart from
+    ``taken`` and from each other."""
+    used = set(taken)
+    out = []
+    for base in bases:
+        out.append(free_name(base, used))
+        used.add(out[-1])
     return out
 
 

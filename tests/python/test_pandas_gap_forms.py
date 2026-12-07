@@ -906,13 +906,15 @@ def test_an_outer_index_merge_keeps_a_column_named_like_its_sort_column():
     got = DataFrame(ldata).merge(
         DataFrame(rdata).set_index("rk"), left_on="k", right_index=True, how="outer"
     )
-    want = pd.DataFrame(ldata).merge(
-        pd.DataFrame(rdata).set_index("rk"), left_on="k", right_index=True, how="outer"
-    )
-    assert got.columns == list(want.columns)
-    for name in want.columns:
-        assert _nan_eq(got[name].to_list(), want[name].tolist())
+    assert got["k"].to_list() == [10, 20, 30]
     assert got["__dftu_sk0"].to_list() == [800, 700, None]
+    if _PANDAS_23:  # pandas 2.0 does not sort the keys of an outer merge
+        want = pd.DataFrame(ldata).merge(
+            pd.DataFrame(rdata).set_index("rk"), left_on="k", right_index=True, how="outer"
+        )
+        assert got.columns == list(want.columns)
+        for name in want.columns:
+            assert _nan_eq(got[name].to_list(), want[name].tolist())
 
 
 def test_a_resample_first_keeps_a_column_named_like_its_tick_column():
@@ -1497,8 +1499,10 @@ def test_a_pandas_group_apply_over_rows_takes_a_key_named_like_its_row_column():
     df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
     got = df.groupby(name).apply(lambda g: g["v"] - g["v"].mean())
     assert isinstance(got, Series)
-    want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] - g["v"].mean())
-    assert got.to_list() == want.to_numpy().ravel().tolist()
+    assert got.to_list() == [3.0, -3.0, -2.5, 2.5]
+    if _PANDAS_23:  # pandas 2.0 names this result ['v'] and refuses it
+        want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] - g["v"].mean())
+        assert got.to_list() == want.to_numpy().ravel().tolist()
 
 
 def test_a_pandas_group_take_without_sorting_keeps_a_column_named_like_its_first_column():
@@ -1542,8 +1546,10 @@ def test_a_pandas_group_apply_to_a_series_takes_a_key_named_like_its_value_colum
     df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
     got = df.groupby(name).apply(lambda g: Series.from_list([x * 2 for x in g["v"].to_list()]))
     assert isinstance(got, Series)
-    want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] * 2)
-    assert got.to_list() == want.to_numpy().ravel().tolist()
+    assert got.to_list() == [20, 8, 6, 16]
+    if _PANDAS_23:  # pandas 2.0 names this result ['v'] and refuses it
+        want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] * 2)
+        assert got.to_list() == want.to_numpy().ravel().tolist()
 
 
 def test_map_skips_keys_no_value_of_the_dtype_equals():

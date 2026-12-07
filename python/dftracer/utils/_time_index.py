@@ -606,46 +606,49 @@ class TimeResampler:
             single,
         )
 
-    def _frame(self, ordered: bool) -> DataFrame:
-        """The rows with their bin; ``ordered`` puts them in time order (a stable
-        sort), which ``first`` and ``last`` read."""
+    def _frame(self, ordered: bool, bin_: str, tick: str) -> DataFrame:
+        """The rows with their bin (column ``bin_``); ``ordered`` puts them in
+        time order (a stable sort, through column ``tick``), which ``first`` and
+        ``last`` read."""
         from ._dataframe import DataFrame
 
         ids = self._bins.ids
-        frame = DataFrame.from_dict({**self._data, _BIN: ids})
+        frame = DataFrame.from_dict({**self._data, bin_: ids})
         ticks = self._bins.ticks
         if ordered and not ticks.is_sorted():
-            frame = frame.with_column(_TICK, ticks)
+            frame = frame.with_column(tick, ticks)
         keep = ids.is_not_null() if ids.null_count else None
         frame = frame if keep is None else frame.filter(keep)
-        return frame.sort_by(_TICK) if _TICK in frame else frame
+        return frame.sort_by(tick) if tick in frame else frame
 
     def _run(self, specs: list[_Spec], as_series: bool = False) -> Series | DataFrame:
         """The aggregates ``(out, column, func)`` per bin, empty bins listed."""
+        from ._agg import free_names
         from ._dataframe import DataFrame
         from ._groupby import GroupBy
 
-        frame = self._frame(any(f in ("first", "last") for _, _, f in specs))
+        bin_, tick = free_names((_BIN, _TICK), [*self._data, self._name, *(o for o, _, _ in specs)])
+        frame = self._frame(any(f in ("first", "last") for _, _, f in specs), bin_, tick)
         plain = [_spec(f, c, o) for o, c, f in specs if f != "nunique"]
-        grouped = GroupBy(frame, [_BIN])
+        grouped = GroupBy(frame, [bin_])
         if plain:
             counted = grouped.agg(*plain)
         else:
             sized = grouped.size()
             if not isinstance(sized, DataFrame):
                 raise TypeError("group size is not a frame")
-            counted = sized.select(_BIN)
+            counted = sized.select(bin_)
         for out, source, func in specs:
             if func == "nunique":
-                distinct = GroupBy(frame.select(_BIN, cast(str, source)), [_BIN]).nunique()
+                distinct = GroupBy(frame.select(bin_, cast(str, source)), [bin_]).nunique()
                 counted = counted.join(
-                    distinct.rename({cast(str, source): out}), on=_BIN, how="left"
+                    distinct.rename({cast(str, source): out}), on=bin_, how="left"
                 )
         count = self._bins.count
         grid = DataFrame(
-            {_BIN: positions(count) if count else _series().from_list([], DType.INT64)}
+            {bin_: positions(count) if count else _series().from_list([], DType.INT64)}
         )
-        full = grid.join(counted, on=_BIN, how="left")
+        full = grid.join(counted, on=bin_, how="left")
         for out, _, func in specs:
             if func in _ZERO or func == "prod":
                 filled = _ext.DataFrame.__getitem__(full, out).fill_null(1 if func == "prod" else 0)

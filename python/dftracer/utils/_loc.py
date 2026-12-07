@@ -19,7 +19,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
-from ._agg import AggForm, AggKeyword, reduce_specs
+from ._agg import AggForm, AggKeyword, free_name, reduce_specs
 from ._apply import Row
 from ._convert import temporal_from_values, values_like
 from ._enums import DType, unit_letters
@@ -513,7 +513,6 @@ def _split(key: object, levels: int = 1, names: Sequence[str] = ()) -> tuple[obj
 
 
 def _eager_mask(df: DataFrame, mask: object) -> Series:
-
     if isinstance(mask, Expr):
         return mask.apply(df)
     assert isinstance(mask, Series)
@@ -982,7 +981,6 @@ def series_by_label(
 
 
 def _lazy_rows(lf: LazyFrame, rows: Rows) -> LazyFrame:
-
     if rows.kind == "all":
         return lf
     if rows.kind == "slice":
@@ -1054,10 +1052,16 @@ def lazy_rows_by_label(lf: LazyFrame, key: object) -> Rows:
     return Rows.masked(label(key))
 
 
-def _reads_row(mask: object) -> bool:
+def row_name(lf: LazyFrame) -> str:
+    """The hidden row position column of ``lf``, apart from its columns."""
+
+    return free_name(_ROW, lf.columns)
+
+
+def _reads_row(lf: LazyFrame, mask: object) -> bool:
     """Whether a label mask is over the row position (no index column set)."""
 
-    return isinstance(mask, Expr) and _ROW in collect_columns(mask)
+    return isinstance(mask, Expr) and row_name(lf) in collect_columns(mask)
 
 
 def _numbered(lf: LazyFrame) -> LazyFrame:
@@ -1065,10 +1069,11 @@ def _numbered(lf: LazyFrame) -> LazyFrame:
     that numbers rows drops the index and its columns)."""
 
     names = lf.index_names()
+    row = row_name(lf)
     if not names:
-        return lf.with_row_index(_ROW)
+        return lf.with_row_index(row)
     plain = lf._new(_ext.LazyFrame.with_index(lf, []))
-    return plain.with_row_index(_ROW).set_index(names)
+    return plain.with_row_index(row).set_index(names)
 
 
 def _lazy_mask_expr(lf: LazyFrame, rows: Rows) -> tuple[LazyFrame, Expr | None]:
@@ -1079,11 +1084,11 @@ def _lazy_mask_expr(lf: LazyFrame, rows: Rows) -> tuple[LazyFrame, Expr | None]:
         return lf, None
     if rows.kind == "slice":
         last = rows.offset + rows.length - 1
-        return _numbered(lf), col(_ROW).is_between(rows.offset, last)
+        return _numbered(lf), col(row_name(lf)).is_between(rows.offset, last)
     if rows.kind == "take":
-        return _numbered(lf), col(_ROW).is_in(rows.positions)
+        return _numbered(lf), col(row_name(lf)).is_in(rows.positions)
     if isinstance(rows.mask, Expr):
-        return (_numbered(lf) if _reads_row(rows.mask) else lf), rows.mask
+        return (_numbered(lf) if _reads_row(lf, rows.mask) else lf), rows.mask
     raise TypeError("a lazy assignment takes its rows as labels or an expression, not a Series")
 
 
@@ -1189,7 +1194,7 @@ class LazyLoc:
         cols, _ = columns_by_name(lf.columns, ck)
         # With no index column the labels are row positions: a hidden row
         # index feeds the mask and is projected away again.
-        needs_row = rows.kind == "mask" and _reads_row(rows.mask)
+        needs_row = rows.kind == "mask" and _reads_row(lf, rows.mask)
         plan = _numbered(lf) if needs_row else lf
         out = _lazy_rows(plan, rows)
         return out.select(*cols) if (ck is not None or needs_row) else out
@@ -1228,7 +1233,6 @@ class Resampler:
     aggregate = agg
 
     def reduce(self, agg: str) -> DataFrame | LazyFrame:
-
         return self._run(reduce_specs(self._frame, agg, [self._time]))
 
     def sum(self) -> DataFrame | LazyFrame:

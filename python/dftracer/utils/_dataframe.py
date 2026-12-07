@@ -1288,7 +1288,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return self.pivot(keys[0], columns, values, cast("PivotAgg", aggfunc))
         picked = self[keys + [columns, values]]
         cells: DataFrame = getattr(picked.groupby(keys + [columns], as_index=False), aggfunc)()
-        row = free_name("__dftu_pivot_row__", [*keys, columns, values])
+        # The pivot values become column names, so the row name keeps off them too.
+        labels = [str(v) for v in picked[columns].unique().to_list()]
+        row = free_name("__dftu_pivot_row__", [*keys, columns, values, *labels])
         cells = cells.assign(**{row: cells.groupby(keys, as_index=False).ngroup()["ngroup"]})
         wide = cells[[row, columns, values]].pivot(row, columns, values, "first")
         names = cells[[row] + keys].unique()

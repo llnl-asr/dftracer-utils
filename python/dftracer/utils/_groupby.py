@@ -1109,27 +1109,32 @@ class GroupBy(GroupTransforms[DataFrame]):
         ``as_index=False`` give a frame with the keys and values as columns."""
         frame = self._frame()
         cols = [c for c in frame._names() if c not in self._keys]
+        # The pandas series holds the counts apart from the values (named
+        # "count"); a frame holds both as columns, so a "count" there clashes.
+        count = free_name("count", [*self._keys, *cols])
+        if count != "count" and self._as_index is not True:
+            raise ValueError("a column named 'count' clashes with the value_counts output column")
         for c in cols:  # pandas drops a row with a null value (dropna=True)
             frame = frame.filter(self._col(frame, c).is_not_null())
             if pandas_named(self) and self._col(frame, c).dtype.is_float:
                 frame = frame.filter(self._col(frame, c).is_nan().logical_not())
         if self._sort or not pandas_named(self):
             every = GroupBy(frame, self._keys + cols)
-            out = every._size_frame().rename({every._count_name(): "count"})
+            out = every._size_frame().rename({every._count_name(): count})
             out = out._sort_values(
-                self._keys + ["count"], ascending=[True] * len(self._keys) + [ascending]
+                self._keys + [count], ascending=[True] * len(self._keys) + [ascending]
             )
         else:
             # Pandas orders the combinations by count, ties in order of first appearance.
-            row, first = free_names(("__dftu_row__", "__dftu_first__"), frame._names())
+            row, first = free_names(("__dftu_row__", "__dftu_first__"), [*frame._names(), count])
             indexed = frame.with_row_index(row)
             out = GroupBy(indexed, self._keys + cols).agg(
-                Agg("count", None, "count"), Agg("min", Col(row), first)
+                Agg("count", None, count), Agg("min", Col(row), first)
             )
-            out = out._sort_values(["count", first], ascending=[ascending, True])
-            out = out.select(*self._keys, *cols, "count")
+            out = out._sort_values([count, first], ascending=[ascending, True])
+            out = out.select(*self._keys, *cols, count)
         if self._as_index is True:
-            return out.set_index(self._keys + cols)["count"]
+            return out.set_index(self._keys + cols)[count].rename("count")
         return out
 
     def transform(self, func: str) -> DataFrame:
@@ -1237,6 +1242,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         grouped, rewritten = self._group_values(traced)
         row_cols = [c for c in collect_columns(traced) if c in frame]
         if not row_cols:
+            refuse_value_key(self._keys)
             value = rewritten.apply(grouped)
             return self._scalars(
                 grouped.with_column("value", value).select(*(self._keys + ["value"]))
@@ -1341,6 +1347,7 @@ class GroupBy(GroupTransforms[DataFrame]):
                 assert isinstance(r, Series)
                 pieces.append(to_frame(r, "value"))
             return pieces[0].concat(*pieces[1:])["value"].rename(None)
+        refuse_value_key(self._keys)
         keys: dict[str, list[object]] = {k: [] for k in self._keys}
         for label, _ in results:
             parts = label if isinstance(label, tuple) else (label,)
@@ -1759,6 +1766,13 @@ class _GroupTrace:
 
     def __len__(self) -> int:
         raise TypeError("len(group) is a Python value; use group.size() for the aggregate")
+
+
+def refuse_value_key(keys: Sequence[str]) -> None:
+    """``apply`` names its result column ``value``: a group key of that name
+    would be written over or repeated."""
+    if "value" in keys:
+        raise ValueError("group key 'value' clashes with the value output column of apply")
 
 
 def trace_group(

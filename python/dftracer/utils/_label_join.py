@@ -9,9 +9,10 @@ then puts the label side's index and the key column as pandas does."""
 from __future__ import annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence, Tuple, cast
 
 from . import dftracer_utils_ext as _ext
+from ._agg import free_names
 from ._enums import DType
 from ._series import Series
 from ._series_index import default_name, public_name
@@ -39,6 +40,39 @@ _NUMBERS = frozenset(
 )
 _LID = "__dftu_lid"
 _RID = "__dftu_rid"
+
+
+class _Temps(NamedTuple):
+    ltag: list[str]
+    rtag: list[str]
+    lid: str
+    rid: str
+    lk: list[str]
+    rk: list[str]
+    sk: list[str]
+
+
+def _temp_names(levels: tuple[int, int], pairs: int, taken: Sequence[str]) -> _Temps:
+    """The temporary column names of a keyed join, none in ``taken`` or alike:
+    a tag for each index level of the left and of the right (``levels``), the
+    left and right row ids, and a left, right and sort key for each of
+    ``pairs`` key pairs."""
+    nl, nr = levels
+    bases = [f"__dftu_l{j}" for j in range(nl)] + [f"__dftu_r{j}" for j in range(nr)]
+    bases += [_LID, _RID]
+    for prefix in ("lk", "rk", "sk"):
+        bases += [f"__dftu_{prefix}{i}" for i in range(pairs)]
+    n = free_names(bases, taken)
+    head = nl + nr + 2
+    return _Temps(
+        n[:nl],
+        n[nl : head - 2],
+        n[head - 2],
+        n[head - 1],
+        n[head : head + pairs],
+        n[head + pairs : head + 2 * pairs],
+        n[head + 2 * pairs :],
+    )
 
 
 def _frame(native: _ext.DataFrame) -> DataFrame:
@@ -127,12 +161,8 @@ def _named_levels_join(
     ``"outer"`` orders the rows by the shared labels."""
     lint, rint = list(left.index_names()), list(right.index_names())
     lpub, rpub = _level_names(left), _level_names(right)
-    ltag = {n: f"__dftu_l{j}" for j, n in enumerate(lint)}
-    rtag = {n: f"__dftu_r{j}" for j, n in enumerate(rint)}
-    lside = [(n, ltag[i]) for n, i in zip(lpub, lint)] if lint else [(None, _LID)]
-    rside = [(n, rtag[i]) for n, i in zip(rpub, rint)] if rint else [(None, _RID)]
     if positional:
-        pairs = list(zip(range(len(lside)), range(len(rside))))
+        pairs = list(zip(range(len(lint) or 1), range(len(rint) or 1)))
     else:
         if None in lpub and None in rpub:
             raise ValueError(
@@ -142,14 +172,25 @@ def _named_levels_join(
         if not pairs:
             raise ValueError("cannot join with no overlapping index names")
     lmap, rmap = suffix_maps(left.columns, right.columns, suffixes)
+    taken = [
+        *(lmap.get(c, c) for c in left.columns),
+        *(rmap.get(c, c) for c in right.columns),
+        *lint,
+        *rint,
+        *(n for n in (*lpub, *rpub) if n is not None),
+    ]
+    tmp = _temp_names((len(lint), len(rint)), len(pairs), taken)
+    ltag, rtag = dict(zip(lint, tmp.ltag)), dict(zip(rint, tmp.rtag))
+    lside = [(n, ltag[i]) for n, i in zip(lpub, lint)] if lint else [(None, tmp.lid)]
+    rside = [(n, rtag[i]) for n, i in zip(rpub, rint)] if rint else [(None, tmp.rid)]
 
     def flat(frame: DataFrame, mapping: dict[str, str]) -> _ext.DataFrame:
         columns = frame._names()
         plain = _ext.DataFrame.with_index(_ext.DataFrame.select(frame, *columns), [])
         return _ext.DataFrame.rename(plain, mapping)
 
-    lf = _ext.DataFrame.with_row_index(flat(left, {**lmap, **ltag}), _LID)
-    rf = _ext.DataFrame.with_row_index(flat(right, {**rmap, **rtag}), _RID)
+    lf = _ext.DataFrame.with_row_index(flat(left, {**lmap, **ltag}), tmp.lid)
+    rf = _ext.DataFrame.with_row_index(flat(right, {**rmap, **rtag}), tmp.rid)
     ltmp = [lside[i][1] for i, _ in pairs]
     rtmp = [rside[j][1] for _, j in pairs]
     retype: dict[int, DType] = {}
@@ -160,7 +201,7 @@ def _named_levels_join(
                 retype[m] = DType(lt)
             elif how == "right":
                 retype[m] = DType(rt)
-            ltmp[m], rtmp[m] = f"__dftu_lk{m}", f"__dftu_rk{m}"
+            ltmp[m], rtmp[m] = tmp.lk[m], tmp.rk[m]
             lf = _ext.DataFrame.with_column(
                 lf,
                 ltmp[m],
@@ -183,7 +224,7 @@ def _named_levels_join(
         levels = [(n, t, None) for n, t in (lside if lmulti else rside)]
     else:
         joined = _keyed_join(lf, rf, how, ltmp, rtmp)
-        lhas = joined[_LID].notna()
+        lhas = joined[tmp.lid].notna()
         keys = {k: joined[ltmp[k]].where(lhas, joined[rtmp[k]]) for k in range(len(pairs))}
         for slot, kind in retype.items():
             keys[slot] = keys[slot].astype(kind)
@@ -203,8 +244,8 @@ def _named_levels_join(
         out = out.with_column(name, joined[tag] if k is None else keys[k])
     if how in ("outer", "full") and keys:
         for k in keys:
-            out = out.with_column(f"__dftu_sk{k}", keys[k])
-        out = out.sort_by_multi([f"__dftu_sk{k}" for k in keys], nulls_last=True)
+            out = out.with_column(tmp.sk[k], keys[k])
+        out = out.sort_by_multi([tmp.sk[k] for k in keys], nulls_last=True)
     picked = _ext.DataFrame.select(out, *names_out, *final)
     return _frame(_ext.DataFrame.with_index(picked, final))
 
@@ -289,19 +330,23 @@ def index_merge(
         raise ValueError(
             f'len({side}_on) must equal the number of levels in the index of "{other}"'
         )
-    ltmp = [f"__dftu_lk{i}" for i in range(len(lkeys))]
-    rtmp = [f"__dftu_rk{i}" for i in range(len(rkeys))]
-    lf = _ext.DataFrame.with_row_index(_plain(left, lmap), _LID)
-    rf = _ext.DataFrame.with_row_index(_plain(right, rmap), _RID)
+    names_out = [lmap.get(c, c) for c in lcols] + [rmap.get(c, c) for c in rcols]
+    tmp = _temp_names(
+        (0, 0),
+        len(lkeys),
+        [*names_out, *names, *left.index_names(), *right.index_names()],
+    )
+    ltmp, rtmp = tmp.lk, tmp.rk
+    lf = _ext.DataFrame.with_row_index(_plain(left, lmap), tmp.lid)
+    rf = _ext.DataFrame.with_row_index(_plain(right, rmap), tmp.rid)
     for name, key in zip(ltmp, lkeys):
         lf = _ext.DataFrame.with_column(lf, name, key)
     for name, key in zip(rtmp, rkeys):
         rf = _ext.DataFrame.with_column(rf, name, key)
     joined = _keyed_join(lf, rf, how, ltmp, rtmp)
 
-    lid, rid = joined[_LID], joined[_RID]
+    lid, rid = joined[tmp.lid], joined[tmp.rid]
     lhas = lid.notna()
-    names_out = [lmap.get(c, c) for c in lcols] + [rmap.get(c, c) for c in rcols]
     replaced: dict[str, Series] = {}
     inserted: list[tuple[int, str, Series]] = []
     for i, name in enumerate(names):
@@ -325,7 +370,7 @@ def index_merge(
         raise ValueError(f"merge: the index level {clash[0]!r} is also a column name")
     out = joined
     if how in ("outer", "full"):
-        sort_keys = [f"__dftu_sk{i}" for i in range(len(names))]
+        sort_keys = tmp.sk
         for i, sort_name in enumerate(sort_keys):
             out = out.with_column(sort_name, joined[ltmp[i]].where(lhas, joined[rtmp[i]]))
     for name, series in {**replaced, **{k: s for _, k, s in inserted}}.items():

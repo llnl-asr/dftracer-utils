@@ -837,6 +837,170 @@ def test_a_group_cov_refuses_a_key_named_like_its_output_columns():
                 getattr(df.group_by(key), method)()
 
 
+def test_a_pivot_table_keeps_a_pivot_value_named_like_its_row_column():
+    data = {
+        "x": ["a", "a"],
+        "y": [0, 0],
+        "metric": ["__dftu_pivot_row__", "other"],
+        "v": [7, 8],
+    }
+    got = DataFrame(data).pivot_table("v", ["x", "y"], "metric")
+    want = pd.DataFrame(data).pivot_table(index=["x", "y"], columns="metric", values="v")
+    want = want.reset_index()
+    assert got.columns == list(want.columns)
+    for name in want.columns:
+        assert got[name].to_list() == want[name].tolist()
+
+
+def test_an_over_aggregate_keeps_a_column_named_like_its_value_column():
+    data = {"k": [0, 0, 1], "v": [3, 1, 9], "__dftu_over_v__": [90, 91, 92]}
+    want = pd.DataFrame(data).groupby("k")["v"].transform("sum").tolist()
+    for frame, done in _both(DataFrame(data)):
+        got = done(frame.with_columns(total=col("v").sum().over("k")))
+        assert got["total"].to_list() == want == [4, 4, 9]
+        assert got["__dftu_over_v__"].to_list() == [90, 91, 92]
+
+
+def test_an_over_aggregate_keeps_a_key_named_like_its_row_column():
+    data = {"__dftu_over_row__": [0, 0, 1], "v": [3, 1, 9]}
+    want = pd.DataFrame(data).groupby("__dftu_over_row__")["v"].transform("sum").tolist()
+    for frame, done in _both(DataFrame(data)):
+        got = done(frame.with_columns(total=col("v").sum().over("__dftu_over_row__")))
+        assert got["total"].to_list() == want == [4, 4, 9]
+        assert got["__dftu_over_row__"].to_list() == [0, 0, 1]
+
+
+def test_a_column_op_keeps_a_column_named_like_its_temporary_column():
+    data = {"v": [3, 1, 9], "__dftu_cop_0__": [20, 30, 40]}
+    want = (pd.DataFrame(data)["v"].cumsum() + pd.DataFrame(data)["__dftu_cop_0__"]).tolist()
+    for frame, done in _both(DataFrame(data)):
+        got = done(frame.with_columns(r=col("v").cum_sum() + col("__dftu_cop_0__")))
+        assert got["r"].to_list() == want == [23, 34, 53]
+        assert got["__dftu_cop_0__"].to_list() == [20, 30, 40]
+
+
+def test_a_lazy_loc_slice_keeps_a_column_named_like_its_row_column():
+    data = {"__dftu_loc_row__": [10, 11, 12], "v": [3, 1, 9]}
+    got = DataFrame(data).lazy().loc[1:2].collect()
+    want = pd.DataFrame(data).loc[1:2]
+    assert got["v"].to_list() == want["v"].tolist() == [1, 9]
+    assert got["__dftu_loc_row__"].to_list() == want["__dftu_loc_row__"].tolist() == [11, 12]
+
+
+def test_an_index_merge_keeps_a_column_named_like_its_row_id_column():
+    ldata = {"k": [20, 10], "__dftu_lid": [700, 800]}
+    rdata = {"rk": [10, 30], "v": [3, 9]}
+    got = DataFrame(ldata).merge(DataFrame(rdata).set_index("rk"), left_on="k", right_index=True)
+    want = pd.DataFrame(ldata).merge(
+        pd.DataFrame(rdata).set_index("rk"), left_on="k", right_index=True
+    )
+    assert got.columns == list(want.columns)
+    for name in want.columns:
+        assert got[name].to_list() == want[name].tolist()
+    assert got["__dftu_lid"].to_list() == [800]
+
+
+def test_an_outer_index_merge_keeps_a_column_named_like_its_sort_column():
+    ldata = {"k": [20, 10], "__dftu_sk0": [700, 800]}
+    rdata = {"rk": [10, 30], "v": [3, 9]}
+    got = DataFrame(ldata).merge(
+        DataFrame(rdata).set_index("rk"), left_on="k", right_index=True, how="outer"
+    )
+    want = pd.DataFrame(ldata).merge(
+        pd.DataFrame(rdata).set_index("rk"), left_on="k", right_index=True, how="outer"
+    )
+    assert got.columns == list(want.columns)
+    for name in want.columns:
+        assert _nan_eq(got[name].to_list(), want[name].tolist())
+    assert got["__dftu_sk0"].to_list() == [800, 700, None]
+
+
+def test_a_resample_first_keeps_a_column_named_like_its_tick_column():
+    ts = [datetime.datetime(2026, 1, 1, 12, 30), datetime.datetime(2026, 1, 1, 12)]
+    data = {"ts": ts, "__dftu_tick__": [7, 8]}
+    got = DataFrame(data).resample("1h", on="ts").first()
+    want = pd.DataFrame(data).resample("1h", on="ts").first()
+    assert isinstance(got, DataFrame)
+    assert got["__dftu_tick__"].to_list() == want["__dftu_tick__"].tolist() == [8]
+
+
+def test_a_resample_sum_keeps_a_column_named_like_its_bin_column():
+    ts = [datetime.datetime(2026, 1, 1, 12, 30), datetime.datetime(2026, 1, 1, 12)]
+    data = {"ts": ts, "__dftu_bin__": [7, 8]}
+    got = DataFrame(data).resample("1h", on="ts").sum()
+    want = pd.DataFrame(data).resample("1h", on="ts").sum()
+    assert isinstance(got, DataFrame)
+    assert got["__dftu_bin__"].to_list() == want["__dftu_bin__"].tolist() == [15]
+
+
+def test_a_group_apply_refuses_a_key_named_like_its_value_column():
+    frame = DataFrame({"value": [8, 8, 9], "v": [3, 1, 9]})
+    with pytest.raises(ValueError, match="clashes"):
+        frame.group_by("value").apply(lambda g: g["v"].max() + 1)
+    with pytest.raises(ValueError, match="clashes"):
+        frame.group_by("value").apply(lambda g: float(g["v"].to_list()[0]))
+    with pytest.raises(ValueError, match="clashes"):
+        frame.lazy().group_by("value").apply(lambda g: g["v"].max() + 1)
+
+
+def test_a_label_join_keeps_columns_named_like_its_level_tags():
+    right = DataFrame({"w": [10, 20], "v": [1, 2]}).set_index("v")
+    pright = pd.DataFrame({"w": [10, 20], "v": [1, 2]}).set_index("v")
+    for name in ("__dftu_l0", "__dftu_lid"):
+        data = {name: [100, 200], "v": [1, 2]}
+        got = DataFrame(data).set_index("v").join(right)
+        want = pd.DataFrame(data).set_index("v").join(pright)
+        assert got.columns == list(want.columns)
+        for column in want.columns:
+            assert got[column].to_list() == want[column].tolist()
+        assert got[name].to_list() == [100, 200]
+        assert got["w"].to_list() == [10, 20]
+
+
+def test_an_over_keeps_a_group_key_named_like_its_value_column():
+    data = {"__dftu_v__": [1, 1, 2], "v": [1, 2, 3]}
+    pandas_frame = pd.DataFrame(data)
+    by = pandas_frame.groupby("__dftu_v__")["v"]
+    for name, want in (("sum", by.transform("sum")), ("cum_sum", by.cumsum())):
+        for frame, done in _both(DataFrame(data)):
+            expr = getattr(col("v"), name)().over("__dftu_v__")
+            got = done(frame.with_columns(out=expr))
+            assert got["out"].to_list() == want.tolist()
+            assert got["__dftu_v__"].to_list() == [1, 1, 2]
+
+
+def test_a_lazy_rank_over_keeps_a_column_named_like_its_row_column():
+    data = {"k": [1, 1, 2], "v": [3, 1, 2], "__dftu_over_row__": [7, 8, 9]}
+    eager = DataFrame(data).with_columns(r=col("v").rank().over("k"))
+    got = DataFrame(data).lazy().with_columns(r=col("v").rank().over("k")).collect()
+    assert got["__dftu_over_row__"].to_list() == [7, 8, 9]
+    assert got["r"].to_list() == eager["r"].to_list()
+    assert got["r"].to_list() == pd.DataFrame(data).groupby("k")["v"].rank().tolist()
+
+
+def test_a_group_value_counts_keeps_a_column_named_count_apart_from_its_counts():
+    for data, by in (
+        ({"k": [1, 1, 2], "count": [5, 6, 7], "v": [1.0, 2.0, 3.0]}, "k"),
+        ({"count": [1, 1, 2], "v": [1.0, 2.0, 3.0]}, "count"),
+    ):
+        got = DataFrame(data).groupby(by).value_counts()
+        want = pd.DataFrame(data).groupby(by).value_counts()
+        assert isinstance(got, Series)
+        assert got.name == want.name == "count"
+        assert got.to_list() == want.tolist() == [1, 1, 1]
+        assert got.index_names() == list(want.index.names)
+        index = got.index
+        levels = [index[c] for c in index.columns] if isinstance(index, DataFrame) else [index]
+        assert [lv.to_list() for lv in levels] == [
+            want.index.get_level_values(i).tolist() for i in range(want.index.nlevels)
+        ]
+        frame = DataFrame(data)
+        with pytest.raises(ValueError, match="clashes"):
+            frame.group_by(by).value_counts()
+        with pytest.raises(ValueError, match="clashes"):
+            frame.lazy().group_by(by).value_counts()
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

@@ -38,6 +38,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     ContextManager,
     Generator,
     Iterator,
@@ -728,7 +729,6 @@ class Expr(_Namespaces):
         n: int = 0,
         unit: str | None = None,
     ) -> Expr:
-
         return ColumnOpNode(self, ColumnOp(op, None, a, b, text, None, kind, n, None, unit))
 
     def cum_sum(self) -> Expr:
@@ -752,7 +752,6 @@ class Expr(_Namespaces):
         return self._op("dftu.series.shift", a=int(n), n=int(n))
 
     def rank(self, method: str = "average", descending: bool = False) -> Expr:
-
         if method not in RANK_METHODS:
             raise ValueError(f"rank: unknown method {method!r}")
         return self._op("dftu.series.rank", a=RANK_METHODS[method], b=1 if descending else 0)
@@ -779,7 +778,6 @@ class Expr(_Namespaces):
         return self._rolling("max", window_size)
 
     def _rolling(self, op: str, window_size: int) -> Expr:
-
         if window_size < 1:
             raise ValueError("rolling: window_size must be at least 1")
         return self._op(
@@ -2479,7 +2477,6 @@ class _ExprDt:
         return self.tz_convert(time_zone)
 
     def _round(self, every: int | str, mode: int) -> Expr:
-
         # A rule is a count of the unit of the column it runs on, known only
         # then; reject a rule that no unit could read now.
         count = rule_to_units(every, "ns")
@@ -3386,14 +3383,19 @@ def has_column_op(expr: Expr) -> bool:
     return any(has_column_op(v) for v in vars(expr).values() if isinstance(v, Expr))
 
 
-def split_column_ops(expr: Expr) -> tuple[Expr, list[tuple[str, Expr, ColumnOp]]]:
+def split_column_ops(
+    expr: Expr, taken: Collection[str] = ()
+) -> tuple[Expr, list[tuple[str, Expr, ColumnOp]]]:
     """The expression with every column op replaced by a column reference
-    ``__dftu_cop_<i>__``, and the ops so named in evaluation order (an op's
-    argument has its own ops replaced first, so each entry's argument is a
-    plain expression over columns, the earlier temporaries included)."""
+    ``__dftu_cop_<i>__`` that is not in ``taken``, and the ops so named in
+    evaluation order (an op's argument has its own ops replaced first, so
+    each entry's argument is a plain expression over columns, the earlier
+    temporaries included)."""
     ops: list[tuple[str, Expr, ColumnOp]] = []
+    n = 0
 
     def rewrite(e: Expr) -> Expr:
+        nonlocal n
         if isinstance(e, (Col, Lit)):
             return e
         if isinstance(e, ColumnOpNode):
@@ -3403,7 +3405,10 @@ def split_column_ops(expr: Expr) -> tuple[Expr, list[tuple[str, Expr, ColumnOp]]
             if column2 is not None:
                 spec = copy.copy(spec)
                 spec.column2 = rewrite(column2)
-            name = f"__dftu_cop_{len(ops)}__"
+            while f"__dftu_cop_{n}__" in taken:
+                n += 1  # a user column holds that name
+            name = f"__dftu_cop_{n}__"
+            n += 1
             ops.append((name, arg, spec))
             return Col(name)
         node = copy.copy(e)

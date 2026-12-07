@@ -238,6 +238,9 @@ def _eager_agg_over(columns: dict[str, Series], spec: ColumnOp, temps: Collectio
         first = next(iter(columns.values()))
         return first.full_like(float(v))
     row = free_name("__dftu_over_row__", [*frame._names(), value])
+    for k in keys:  # the group-by widens a Float32 key, the join wants it back
+        if frame[k].dtype == DType.FLOAT32 and grouped[k].dtype != DType.FLOAT32:
+            grouped = grouped.with_column(k, grouped[k].cast(DType.FLOAT32))
     # A null key is a group of its own, as in polars, so its rows match it.
     joined = (
         frame.with_row_index(row)

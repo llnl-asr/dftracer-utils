@@ -1105,6 +1105,14 @@ def test_a_lazy_pivot_finds_the_cells_of_every_float_width(dtype, values):
     assert sorted(cells) == [7, 8]
 
 
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+def test_an_eager_over_aggregate_groups_by_every_float_width(dtype):
+    key = np.array([1.5, 2.5, 1.5], dtype=dtype)
+    df = DataFrame({"k": Series.from_numpy(key), "v": [1, 2, 3]})
+    got = df.with_columns(t=col("v").sum().over("k"))
+    assert got["t"].to_list() == [4, 2, 4]
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

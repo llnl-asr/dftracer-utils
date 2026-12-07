@@ -1001,6 +1001,61 @@ def test_a_group_value_counts_keeps_a_column_named_count_apart_from_its_counts()
             frame.lazy().group_by(by).value_counts()
 
 
+def test_a_lazy_column_op_keeps_an_output_named_like_its_temporary_column():
+    df = DataFrame({"v": [3, 1, 9], "__dftu_cop_0__": [20, 30, 40]})
+    got = df.lazy().with_columns(**{"__dftu_cop_1__": col("v").cum_sum()}).collect()
+    assert got["__dftu_cop_1__"].to_list() == [3, 4, 13]
+    assert got["__dftu_cop_0__"].to_list() == [20, 30, 40]
+    plain = DataFrame({"v": [3, 1, 9]}).lazy()
+    got = plain.select(col("v").cum_sum().alias("__dftu_cop_0__")).collect()
+    assert got["__dftu_cop_0__"].to_list() == [3, 4, 13]
+
+
+def test_a_pivot_refuses_a_value_named_like_its_index_column():
+    one = DataFrame({"x": ["a", "b"], "metric": ["x", "other"], "v": [7, 8]})
+    two = DataFrame({"x": ["a", "a"], "y": [0, 0], "metric": ["x", "other"], "v": [7, 8]})
+    calls = (
+        lambda: one.pivot("x", "metric", "v"),
+        lambda: one.lazy().pivot("x", "metric", "v").collect(),
+        lambda: one.pivot_table("v", "x", "metric"),
+        lambda: one.pivot_table("v", "x", "metric", aggfunc="median"),
+        lambda: two.pivot_table("v", ["x", "y"], "metric", aggfunc="mean"),
+    )
+    for call in calls:
+        with pytest.raises(ValueError, match="clashes"):
+            call()
+
+
+def test_a_pandas_group_apply_keeps_a_key_named_value():
+    data = {"value": [8, 8, 9], "v": [3, 1, 9]}
+    want = pd.DataFrame(data).groupby("value").apply(lambda g: g["v"].max() + 1)
+    got = DataFrame(data).groupby("value").apply(lambda g: g["v"].max() + 1)
+    assert isinstance(got, Series)
+    assert got.name is None
+    assert got.to_list() == want.tolist() == [4, 10]
+    assert got.index.to_list() == want.index.tolist()
+    got = DataFrame(data).groupby("value").apply(lambda g: g["v"].max())
+    assert got.to_list() == [3, 9]
+    got = DataFrame(data).groupby("value").apply(lambda g: float(g["v"].to_list()[0]))
+    assert got.to_list() == [3.0, 9.0]
+
+
+def test_a_list_aggregate_keeps_its_hidden_names_apart_from_the_stripped_names():
+    df = DataFrame({"k": [1, 1], "v": [1, 3]})
+    got = df.groupby("k", as_index=False)["v"].agg(
+        [col("v").max().alias("v___dftu_agg_0__"), (col("v").min() - 1).alias("delta")]
+    )
+    assert got["__dftu_agg_0__"].to_list() == [3]
+    assert got["delta"].to_list() == [0]
+
+
+def test_a_pivot_table_keeps_a_bytes_pivot_value_named_like_its_row_column():
+    df = DataFrame({"x": ["a"], "y": [0], "metric": [b"__dftu_pivot_row__"], "v": [7]})
+    got = df.pivot_table("v", ["x", "y"], "metric")
+    assert got["__dftu_pivot_row__"].to_list() == [7]
+    assert got["x"].to_list() == ["a"]
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

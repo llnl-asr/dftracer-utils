@@ -260,12 +260,15 @@ def _ascending(spec: ColumnOp) -> bool:
 # ---- lazy ------------------------------------------------------------------
 
 
-def lower_column_ops(plan: LazyFrame, expr: Expr) -> tuple[LazyFrame, Expr, list[str]]:
+def lower_column_ops(
+    plan: LazyFrame, expr: Expr, keep: Collection[str] = ()
+) -> tuple[LazyFrame, Expr, list[str]]:
     """The plan with every column op of ``expr`` appended as steps (each
     argument computed into a temporary column, the op run over it in
     place), the expression rewritten over those temporaries, and the
-    temporaries to drop once the caller has used the expression."""
-    rewritten, ops = split_column_ops(expr, plan.columns)
+    temporaries to drop once the caller has used the expression. No
+    temporary takes a name in ``keep`` (the caller's output names)."""
+    rewritten, ops = split_column_ops(expr, [*plan.columns, *keep])
     temps: list[str] = []
     for name, arg, spec in ops:
         if spec.agg is not None:
@@ -279,7 +282,7 @@ def lower_column_ops(plan: LazyFrame, expr: Expr) -> tuple[LazyFrame, Expr, list
             if isinstance(spec.column2, Col):
                 column2 = spec.column2.name
             else:
-                column2 = free_name(f"{name}b", plan.columns)
+                column2 = free_name(f"{name}b", [*plan.columns, *keep])
                 plan = plan.with_column(column2, spec.column2)
                 temps.append(column2)
         if is_epoch(spec):

@@ -200,8 +200,14 @@ class PivotCursor : public Cursor {
             col_of_.emplace(row_key(one, c, refusal), c);
         if (refusal.refused()) co_return refusal.error();
         produced_.push_back(index_);
-        for (std::int64_t c = 0; c < C; ++c)
-            produced_.push_back(cell_to_string(uniq_col_, c));
+        for (std::int64_t c = 0; c < C; ++c) {
+            dstd::String label = cell_to_string(uniq_col_, c);
+            if (label == index_)
+                co_return invalid_argument<
+                    "pivot: the value '{}' of column '{}' clashes with the "
+                    "index column of that name">(index_, on_);
+            produced_.push_back(std::move(label));
+        }
 
         const dstd::String i_name = "__dftu_pivot_index__";
         const dstd::String o_name = "__dftu_pivot_on__";

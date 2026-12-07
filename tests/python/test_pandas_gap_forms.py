@@ -1056,6 +1056,32 @@ def test_a_pivot_table_keeps_a_bytes_pivot_value_named_like_its_row_column():
     assert got["x"].to_list() == ["a"]
 
 
+def test_a_pivot_table_retry_keeps_off_the_input_columns():
+    row = "__dftu_pivot_row__"
+    one = DataFrame({"x": ["a"], "y": [42], "metric": [row], row + "_": [7]})
+    assert one.pivot_table(row + "_", ["x", "y"], "metric").to_dict() == {
+        "x": ["a"],
+        "y": [42],
+        row: [7],
+    }
+    key = DataFrame({"x": ["a"], row + "_": [5], "metric": [row], "v": [7]})
+    assert key.pivot_table("v", ["x", row + "_"], "metric").to_dict() == {
+        "x": ["a"],
+        row + "_": [5],
+        row: [7],
+    }
+    on = DataFrame({"x": ["a"], "y": [0], row + "_": [row], "v": [7]})
+    assert on.pivot_table("v", ["x", "y"], row + "_").to_dict() == {"x": ["a"], "y": [0], row: [7]}
+
+
+def test_a_pivot_refuses_two_values_that_give_one_column_name():
+    df = DataFrame({"x": ["a", "a"], "on": [1.0000001, 1.0000002], "v": [7, 8]})
+    with pytest.raises(ValueError, match="same column name"):
+        df.pivot("x", "on", "v")
+    with pytest.raises(ValueError, match="same column name"):
+        df.lazy().pivot("x", "on", "v").collect()
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

@@ -2951,6 +2951,7 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     out.columns.reserve(static_cast<std::size_t>(C) + 1);
     out.names.push_back(dstd::SharedString{index_name});
     out.columns.push_back(uniq_idx.share());
+    dstd::HashSet<dstd::String> seen;
     for (std::int64_t c = 0; c < C; ++c) {
         dstd::Vector<std::int64_t> take_idx(static_cast<std::size_t>(R));
         for (std::int64_t r = 0; r < R; ++r)
@@ -2961,6 +2962,10 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
             return invalid_argument<
                 "pivot: the value '{}' of column '{}' clashes with the index "
                 "column of that name">(index_name, columns_name);
+        if (!seen.insert(label).second)
+            return invalid_argument<
+                "pivot: two values of column '{}' give the same column name "
+                "'{}'">(columns_name, label);
         out.names.push_back(dstd::SharedString{std::move(label)});
         out.columns.push_back(source.take(take_idx));
     }

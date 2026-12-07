@@ -1219,6 +1219,26 @@ def test_a_lazy_pivot_keeps_a_decimal_first_value():
     assert lazy.to_dict() == df.pivot("x", "on", "v").to_dict()
 
 
+@pytest.mark.parametrize("dropna", [True, False])
+def test_a_lazy_group_keeps_its_null_key_rows_as_eager_does(dropna):
+    df = DataFrame({"k": [1, None, 1, None], "v": [10, 20, 70, 100]})
+
+    def forms(frame):
+        g = frame.group_by("k", dropna=dropna)
+        return (
+            g.transform("mean"),
+            g.apply(lambda x: x["v"] - x["v"].mean()),
+            g.filter(lambda x: x["v"].sum() > 0),
+        )
+
+    for eager, lazy in zip(forms(df), forms(df.lazy())):
+        got = lazy.collect()
+        if isinstance(eager, Series):
+            assert got["value"].to_list() == eager.to_list()
+        else:
+            assert got.to_dict() == eager.to_dict()
+
+
 def test_a_lazy_pivot_joins_back_on_a_narrow_index():
     x = Series.from_arrow(pa.array([1, 2], pa.int8()))
     df = DataFrame({"x": x, "on": ["a", "b"], "v": [7, 9]})

@@ -1279,10 +1279,13 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         )
         held = dict(zip(cols, temps))
         indexed = self._plan.with_row_index(row)
-        grouped = indexed.group_by(self._keys).agg(*[f"{agg}:{c}:{held[c]}" for c in cols])
+        grouped = indexed.group_by(self._keys, dropna=self._dropna).agg(
+            *[f"{agg}:{c}:{held[c]}" for c in cols]
+        )
         if not self._keys:
             raise ValueError("transform: the group-by has no keys; use reduce")
-        joined = indexed.join(grouped, on=self._keys).sort_by(row)
+        # A null key is a group of its own when dropna is off, as in pandas.
+        joined = indexed.join(grouped, on=self._keys, nulls_equal=True).sort_by(row)
         for c in cols:
             joined = joined.with_column(c, col(held[c]))
         return joined.select(*cols)
@@ -1315,8 +1318,8 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
             )
         row = free_name("__dftu_row__", [*self._plan.columns, *(a.out for a in aggs)])
         indexed = self._plan.with_row_index(row)
-        grouped = LazyGroupBy(indexed, self._keys).agg(*aggs)
-        joined = indexed.join(grouped, on=self._keys).sort_by(row)
+        grouped = LazyGroupBy(indexed, self._keys, dropna=self._dropna).agg(*aggs)
+        joined = indexed.join(grouped, on=self._keys, nulls_equal=True).sort_by(row)
         return joined.with_column("value", rewritten).select("value")
 
     def filter(self, func: Callable[[LazyFrame], object]) -> LazyFrame:
@@ -1340,7 +1343,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         row = free_name("__dftu_row__", self._plan.columns)
         indexed = self._plan.with_row_index(row)
         schema = self._plan.columns
-        return indexed.join(keep, on=self._keys).sort_by(row).select(*schema)
+        return indexed.join(keep, on=self._keys, nulls_equal=True).sort_by(row).select(*schema)
 
 
 def lazy(frame: DataFrame) -> LazyFrame:

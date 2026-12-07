@@ -36,6 +36,8 @@ from ._agg import (
     AggKeyword,
     UdafAgg,
     flatten_agg_specs,
+    free_name,
+    free_names,
     has_agg_leaf,
     select_aggs,
     split_aggs,
@@ -484,7 +486,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         """Every ``n``-th row from ``offset`` (polars ``gather_every``)."""
         if n < 1:
             raise ValueError("gather_every: n must be at least 1")
-        index = "__dftu_row__"
+        index = free_name("__dftu_row__", self.columns)
         step = (col(index) - offset) / n
         keep = (col(index) >= offset) & (step == step.floor())
         return self.with_row_index(index).filter(keep).drop(index)
@@ -1082,7 +1084,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     def take(self, indices: Sequence[int]) -> LazyFrame:
         """:meth:`GroupBy.take` as plan steps: the ``nth`` plans of each
         position, concatenated, deduplicated and sorted back to input order."""
-        row = "__dftu_group_row__"
+        row = free_name("__dftu_group_row__", self._plan.columns)
         indexed = self._plan.with_row_index(row)
         picked = [LazyGroupBy(indexed, self._keys).nth(int(i)) for i in indices]
         if not picked:
@@ -1095,7 +1097,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         whose salted row hash (``mix64``) ranks lowest, in input order."""
         if random_state is not None:
             seed = random_state
-        row, key = "__dftu_group_row__", "__dftu_hash__"
+        row, key = free_names(("__dftu_group_row__", "__dftu_hash__"), self._plan.columns)
         indexed = self._plan.with_row_index(row)
         hashed = indexed.with_column(key, (Col(row) + int(seed)).mix64())
         ordered = hashed.sort_by_multi(self._keys + [key])
@@ -1150,10 +1152,11 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     def sem(self) -> LazyFrame:
         """Standard error of the mean per group: ``std / sqrt(count)``."""
         cols = self._value_columns("std")
-        specs = [f"std:{c}:{c}" for c in cols] + [f"count_valid:{c}:__dftu_n_{c}__" for c in cols]
+        counted = dict(zip(cols, free_names((f"__dftu_n_{c}__" for c in cols), self._plan.columns)))
+        specs = [f"std:{c}:{c}" for c in cols] + [f"count_valid:{c}:{counted[c]}" for c in cols]
         out = self.agg(*specs)
         for c in cols:
-            out = out.with_column(c, col(c) / col(f"__dftu_n_{c}__").cast("float64").sqrt())
+            out = out.with_column(c, col(c) / col(counted[c]).cast("float64").sqrt())
         return out.select(*(self._keys + cols))
 
     def any(self) -> LazyFrame:
@@ -1185,7 +1188,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
 
     def _arg(self, op: str) -> LazyFrame:
         plan = self._plan
-        label = "__dftu_pos__"
+        label = free_name("__dftu_pos__", plan.columns)
         index = plan.index_names()
         if len(index) == 1:
             label = index[0]
@@ -1260,14 +1263,17 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
 
         agg = PANDAS_AGG_NAMES.get(func, func)
         cols = self._value_columns(agg)
-        row = "__dftu_row__"
+        row, *temps = free_names(
+            ("__dftu_row__", *(f"__dftu_t_{c}__" for c in cols)), self._plan.columns
+        )
+        held = dict(zip(cols, temps))
         indexed = self._plan.with_row_index(row)
-        grouped = indexed.group_by(self._keys).agg(*[f"{agg}:{c}:__dftu_t_{c}__" for c in cols])
+        grouped = indexed.group_by(self._keys).agg(*[f"{agg}:{c}:{held[c]}" for c in cols])
         if not self._keys:
             raise ValueError("transform: the group-by has no keys; use reduce")
         joined = indexed.join(grouped, on=self._keys).sort_by(row)
         for c in cols:
-            joined = joined.with_column(c, col(f"__dftu_t_{c}__"))
+            joined = joined.with_column(c, col(held[c]))
         return joined.select(*cols)
 
     # -- user functions, traced into the plan (no Python tier on a plan) -------
@@ -1295,7 +1301,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
             raise TypeError(
                 "apply: a row expression over whole-plan aggregates needs keys on a plan"
             )
-        row = "__dftu_row__"
+        row = free_name("__dftu_row__", [*self._plan.columns, *(a.out for a in aggs)])
         indexed = self._plan.with_row_index(row)
         grouped = LazyGroupBy(indexed, self._keys).agg(*aggs)
         joined = indexed.join(grouped, on=self._keys).sort_by(row)
@@ -1319,7 +1325,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         if not self._keys:
             raise TypeError("filter: the group-by has no keys; use LazyFrame.filter")
         keep = self.agg(*aggs).filter(rewritten).select(*self._keys)
-        row = "__dftu_row__"
+        row = free_name("__dftu_row__", self._plan.columns)
         indexed = self._plan.with_row_index(row)
         schema = self._plan.columns
         return indexed.join(keep, on=self._keys).sort_by(row).select(*schema)
@@ -1449,7 +1455,6 @@ class BoundColumn(Col):
         return self._scalar(Col(self.name).last())
 
     def count(self) -> LazyScalar:
-
         return self._scalar(Agg("count_valid", Col(self.name)))
 
 

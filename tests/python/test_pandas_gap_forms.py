@@ -831,6 +831,244 @@ def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
         assert values == [-4.0, 4.0, 0.0]
 
 
+def _clash(extra):
+    return DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], **extra})
+
+
+def _both(frame):
+    """The frame as it is and as a lazy plan, with a collect for each."""
+    return ((frame, lambda x: x), (frame.lazy(), lambda x: x.collect()))
+
+
+def test_a_group_transform_keeps_a_column_named_like_its_temporary_value():
+    for frame, done in _both(_clash({"__dftu_t_v__": [100] * 3})):
+        got = done(frame.group_by("k").transform("mean"))
+        assert got["v"].to_list() == [6.0, 6.0, 5.0]
+        assert got["__dftu_t_v__"].to_list() == [100.0, 100.0, 100.0]
+
+
+def test_a_group_transform_keeps_a_column_named_like_its_row_column():
+    for frame, done in _both(_clash({"__dftu_row__": [7, 8, 9]})):
+        got = done(frame.group_by("k").transform("mean"))
+        assert got["__dftu_row__"].to_list() == [7.5, 7.5, 9.0]
+
+
+def test_a_group_apply_keeps_a_column_named_like_its_row_column():
+    for frame, done in _both(_clash({"__dftu_row__": [7, 8, 9]})):
+        got = done(
+            frame.group_by("k").apply(lambda g: g["__dftu_row__"] - g["__dftu_row__"].mean())
+        )
+        values = got.to_list() if isinstance(got, Series) else got["value"].to_list()
+        assert values == [-0.5, 0.5, 0.0]
+
+
+def test_a_lazy_group_filter_keeps_a_column_named_like_its_row_column():
+    frame = _clash({"__dftu_row__": [7, 8, 9]})
+    for f in (frame, frame.lazy()):
+        got = f.group_by("k").filter(lambda g: g["v"].sum() > 3)
+        got = got.collect() if hasattr(got, "collect") else got
+        assert got["__dftu_row__"].to_list() == [7, 8, 9]
+
+
+def test_a_group_take_keeps_a_column_named_like_its_row_column():
+    for frame, done in _both(_clash({"__dftu_group_row__": [7, 8, 9]})):
+        got = done(frame.group_by("k").take([0]))
+        assert got["__dftu_group_row__"].to_list() == [7, 9]
+
+
+def test_a_group_sample_keeps_columns_named_like_its_row_and_hash_columns():
+    extra = {"__dftu_hash__": [7, 8, 9], "__dftu_group_row__": [4, 5, 6]}
+    for frame, done in _both(_clash(extra)):
+        got = done(frame.group_by("k").sample(1))
+        rows = list(zip(got["k"].to_list(), got["__dftu_hash__"].to_list()))
+        assert [r for r in rows if r[0] == 2] == [(2, 9)]
+        assert len(rows) == 2
+        assert dict(rows)[1] in (7, 8)
+        assert got["__dftu_group_row__"].to_list() == [
+            {7: 4, 8: 5}[h] if k == 1 else 6 for k, h in rows
+        ]
+
+
+def test_a_lazy_gather_every_keeps_a_column_named_like_its_row_column():
+    lazy = _clash({"__dftu_row__": [7, 8, 9]}).lazy()
+    got = lazy.gather_every(2).collect()
+    assert got["k"].to_list() == [1, 2]
+    assert got["v"].to_list() == [2, 5]
+    assert got["__dftu_row__"].to_list() == [7, 9]
+
+
+def test_a_group_sem_keeps_a_column_named_like_its_count_column():
+    frame = _clash({"__dftu_n_v__": [2.0, 4.0, 5.0]})
+    for f, done in _both(frame):
+        got = done(f.group_by("k").sem())
+        assert got["__dftu_n_v__"].to_list() == [1.0, None]
+
+
+def test_a_group_corrwith_keeps_a_column_named_like_its_temporary_columns():
+    other = [1.0, 5.0, 2.0]
+    for name in (
+        "__dftu_x_v__",
+        "__dftu_with_v__",
+        "__dftu_n_v__",
+        "__dftu_vx_v__",
+        "__dftu_vy_v__",
+    ):
+        extra = [9.0, 1.0, 4.0]
+        df = DataFrame({"k": [1, 1, 1], "v": [2.0, 10.0, 5.0], name: extra})
+        got = df.group_by("k").corrwith(Series(other))
+        assert got["v"].to_list()[0] == pytest.approx(np.corrcoef([2.0, 10.0, 5.0], other)[0, 1])
+        assert got[name].to_list()[0] == pytest.approx(np.corrcoef(extra, other)[0, 1])
+    assert got[name].to_list()[0] == pytest.approx(-0.911, abs=1e-3)
+
+
+def test_a_group_monotonic_check_takes_a_key_named_like_its_temporary_column():
+    for key in ("__dftu_mono_v__", "__dftu_mono_bad__", "__dftu_rows__", "__dftu_bad__"):
+        df = DataFrame({key: [1, 1, 2], "v": [5, 2, 9]})
+        got = df.groupby(key)["v"].is_monotonic_increasing
+        want = df.to_pandas().groupby(key)["v"].is_monotonic_increasing
+        assert got[key].to_list() == list(want.index)
+        assert got["v"].to_list() == list(want.values)
+
+
+def test_a_group_shift_with_a_fill_keeps_a_column_named_like_its_position_column():
+    df = _clash({"__dftu_pos__": [7, 8, 9]})
+    got = df.group_by("k").shift(1, fill_value=0)
+    want = df.to_pandas().groupby("k").shift(1, fill_value=0)
+    assert got["__dftu_pos__"].to_list() == want["__dftu_pos__"].to_list() == [0, 7, 0]
+    assert got["v"].to_list() == [0, 2, 0]
+
+
+def test_a_group_unique_takes_a_key_named_like_its_count_column():
+    df = DataFrame({"__dftu_n__": [1, 1, 2], "v": [5, 2, 9]})
+    got = df.groupby("__dftu_n__")["v"].unique()
+    assert got["__dftu_n__"].to_list() == [1, 2]
+    assert got["v"].to_list() == [[5, 2], [9]]
+
+
+def test_a_group_cov_keeps_two_pairs_whose_temporary_names_would_meet():
+    df = DataFrame(
+        {
+            "k": [1, 1, 1, 2, 2, 2],
+            "p": [1.0, 2.0, 4.0, 1.0, 5.0, 2.0],
+            "q__r": [2.0, 1.0, 3.0, 1.0, 3.0, 9.0],
+            "p__q": [3.0, 1.0, 8.0, 2.0, 2.0, 7.0],
+            "r": [5.0, 3.0, 1.0, 4.0, 9.0, 2.0],
+        }
+    )
+    got = df.group_by("k").cov()
+    want = df.to_pandas().groupby("k").cov()
+    rows = {(k, a, b): v for k, a, b, v in got.to_pandas().itertuples(index=False)}
+    assert len(rows) == want.size
+    for key, v in want.stack().to_dict().items():
+        assert rows[key] == pytest.approx(v)
+
+
+def test_a_group_idxmax_keeps_a_column_named_like_its_position_column():
+    df = _clash({"__dftu_pos__": [8, 7, 9]})
+    for frame, done in _both(df):
+        got = done(frame.group_by("k").idxmax())
+        assert got["v"].to_list() == [1, 2]
+        assert got["__dftu_pos__"].to_list() == [0, 2]
+
+
+def test_a_pivot_table_keeps_a_column_named_like_its_row_column():
+    df = DataFrame(
+        {
+            "__dftu_pivot_row__": ["a", "a", "b", "b"],
+            "r": ["u", "u", "u", "v"],
+            "c": ["x", "y", "x", "y"],
+            "v": [1, 2, 3, 4],
+        }
+    )
+    got = df.pivot_table("v", ["__dftu_pivot_row__", "r"], "c")
+    want = (
+        df.to_pandas()
+        .pivot_table(index=["__dftu_pivot_row__", "r"], columns="c", values="v", aggfunc="first")
+        .reset_index()
+    )
+    assert got["__dftu_pivot_row__"].to_list() == want["__dftu_pivot_row__"].to_list()
+    assert got["x"].to_list()[0] == 1
+    assert got["y"].to_list()[0] == 2
+
+
+def _frame_with(name):
+    return DataFrame({"k": [2, 1, 2, 1], "v": [3, 10, 8, 4], name: [7, 8, 9, 6]})
+
+
+def test_a_pandas_group_take_keeps_a_column_named_like_its_row_column():
+    df = _frame_with("__dftu_group_row__")
+    got = df.groupby("k").take([0])
+    want = df.to_pandas().groupby("k").take([0])
+    assert got["__dftu_group_row__"].to_list() == want["__dftu_group_row__"].to_list() == [8, 7]
+    assert got["v"].to_list() == want["v"].to_list()
+
+
+def test_a_pandas_group_nlargest_takes_a_key_and_a_value_named_like_its_row_column():
+    name = "__dftu_group_row__"
+    df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
+    got = df.groupby(name)["v"].nlargest(1)
+    want = df.to_pandas().groupby(name)["v"].nlargest(1)
+    assert got.to_list() == want.tolist()
+    df = DataFrame({"k": [2, 1, 2, 1], name: [3, 10, 8, 4]})
+    got = df.groupby("k")[name].nlargest(1)
+    want = df.to_pandas().groupby("k")[name].nlargest(1)
+    assert got.to_list() == want.tolist()
+
+
+def test_a_pandas_group_apply_over_rows_takes_a_key_named_like_its_row_column():
+    name = "__dftu_group_row__"
+    df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
+    got = df.groupby(name).apply(lambda g: g["v"] - g["v"].mean())
+    assert isinstance(got, Series)
+    want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] - g["v"].mean())
+    assert got.to_list() == want.to_numpy().ravel().tolist()
+
+
+def test_a_pandas_group_take_without_sorting_keeps_a_column_named_like_its_first_column():
+    df = _frame_with("__dftu_group_first__")
+    got = df.groupby("k", sort=False).take([0, 1])
+    want = df.to_pandas().groupby("k", sort=False).take([0, 1])
+    assert got["__dftu_group_first__"].to_list() == want["__dftu_group_first__"].to_list()
+    assert got["v"].to_list() == want["v"].to_list()
+
+
+def test_a_pandas_group_nlargest_without_sorting_takes_a_key_and_a_value_named_like_its_first_column():
+    name = "__dftu_group_first__"
+    df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
+    got = df.groupby(name, sort=False)["v"].nlargest(2)
+    want = df.to_pandas().groupby(name, sort=False)["v"].nlargest(2)
+    assert got.to_list() == want.tolist()
+    df = DataFrame({"k": [2, 1, 2, 1], name: [3, 10, 8, 4]})
+    got = df.groupby("k", sort=False)[name].nlargest(2)
+    want = df.to_pandas().groupby("k", sort=False)[name].nlargest(2)
+    assert got.to_list() == want.tolist()
+
+
+def test_a_pandas_group_take_keeps_a_column_named_like_its_order_column():
+    df = _frame_with("__dftu_group_ord__")
+    got = df.groupby("k").take([1, 0])
+    want = df.to_pandas().groupby("k").take([1, 0])
+    assert got["__dftu_group_ord__"].to_list() == want["__dftu_group_ord__"].to_list()
+    assert got["v"].to_list() == want["v"].to_list()
+
+
+def test_a_pandas_group_nlargest_takes_a_key_named_like_its_rank_column():
+    name = "__dftu_rank__"
+    df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
+    got = df.groupby(name)["v"].nlargest(1)
+    want = df.to_pandas().groupby(name)["v"].nlargest(1)
+    assert got.to_list() == want.tolist()
+
+
+def test_a_pandas_group_apply_to_a_series_takes_a_key_named_like_its_value_column():
+    name = "__dftu_group_value__"
+    df = DataFrame({name: [2, 1, 2, 1], "v": [3, 10, 8, 4]})
+    got = df.groupby(name).apply(lambda g: Series.from_list([x * 2 for x in g["v"].to_list()]))
+    assert isinstance(got, Series)
+    want = df.to_pandas().groupby(name)[["v"]].apply(lambda g: g["v"] * 2)
+    assert got.to_list() == want.to_numpy().ravel().tolist()
+
+
 def test_map_skips_keys_no_value_of_the_dtype_equals():
     pa = pytest.importorskip("pyarrow")
     assert Series(["1", "a"]).map({1: "ONE", "a": "A"}).to_list() == [None, "A"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
+from ._agg import free_name, free_names
 from ._enums import DType
 from ._expr import Agg, Col
 from ._series import Series
@@ -36,6 +37,7 @@ ROW = "__dftu_group_row__"
 FIRST = "__dftu_group_first__"
 ORD = "__dftu_group_ord__"
 VALUE = "__dftu_group_value__"
+RANK = "__dftu_rank__"
 
 
 def pandas_named(g: GroupBy) -> bool:
@@ -92,31 +94,32 @@ def attach(frame: DataFrame, names: Sequence[str], levels: Sequence[Series]) -> 
     return frame.set_index(list(names))
 
 
-def first_appearance(g: GroupBy, indexed: DataFrame) -> DataFrame:
-    """``indexed`` (the grouped frame with the row column ``ROW``) with the
-    column ``FIRST``: the first row of each row's group."""
+def first_appearance(g: GroupBy, indexed: DataFrame, row: str, first: str) -> DataFrame:
+    """``indexed`` (the grouped frame with the row column ``row``) with the
+    column ``first``: the first row of each row's group."""
     from ._groupby import GroupBy as _GroupBy
 
-    firsts = _GroupBy(indexed, g._keys).agg(Agg("min", Col(ROW), FIRST))
+    firsts = _GroupBy(indexed, g._keys).agg(Agg("min", Col(row), first))
     return indexed.join(firsts, on=g._keys)
 
 
-def group_sorted(g: GroupBy, frame: DataFrame, *tie: str) -> DataFrame:
-    """``frame`` (with the key columns, and ``FIRST`` when ``g`` does not sort)
+def group_sorted(g: GroupBy, frame: DataFrame, first: str, *tie: str) -> DataFrame:
+    """``frame`` (with the key columns, and ``first`` when ``g`` does not sort)
     in group order, then in the order of the ``tie`` columns."""
     if g._sort:
         return frame.sort_by_multi([*g._keys, *tie])
-    return frame.sort_by_multi([FIRST, *tie])
+    return frame.sort_by_multi([first, *tie])
 
 
 def group_order(g: GroupBy) -> Series:
     """The row positions of the grouped frame in group order, each group's rows
     in input order."""
     frame = g._frame()
-    indexed = frame.with_row_index(ROW)
+    row, first = free_names((ROW, FIRST), frame._names())
+    indexed = frame.with_row_index(row)
     if not g._sort:
-        indexed = first_appearance(g, indexed)
-    return _column(group_sorted(g, indexed, ROW), ROW)
+        indexed = first_appearance(g, indexed, row, first)
+    return _column(group_sorted(g, indexed, first, row), row)
 
 
 def labelled_series(g: GroupBy, values: Series) -> Series:
@@ -160,17 +163,18 @@ def take(g: GroupBy, indices: Sequence[int]) -> DataFrame:
     for i in indices:
         if not -smallest <= int(i) < smallest:
             raise IndexError("indices are out-of-bounds")
-    indexed = frame.with_row_index(ROW)
+    row, first, order = free_names((ROW, FIRST, ORD), frame._names())
+    indexed = frame.with_row_index(row)
     parts = []
     for j, i in enumerate(indices):
         part = _GroupBy(indexed, g._keys).nth(int(i))
-        parts.append(part.with_column(ORD, _column(part, ROW).full_like(j)))
+        parts.append(part.with_column(order, _column(part, row).full_like(j)))
     out = parts[0].concat(*parts[1:]) if len(parts) > 1 else parts[0]
     if not g._sort:
-        firsts = first_appearance(g, indexed).select(*g._keys, FIRST).unique(g._keys)
+        firsts = first_appearance(g, indexed, row, first).select(*g._keys, first).unique(g._keys)
         out = out.join(firsts, on=g._keys)
-    out = group_sorted(g, out, ORD)
-    names, levels = leading_levels(g, _column(out, ROW))
+    out = group_sorted(g, out, first, order)
+    names, levels = leading_levels(g, _column(out, row))
     return attach(out.select(*rest), names, levels)
 
 
@@ -182,25 +186,25 @@ def top(g: GroupBy, value: str, n: int, largest: bool) -> Series:
     from ._groupby import GroupBy as _GroupBy
 
     frame = g._frame()
-    indexed = frame.with_row_index(ROW)
+    row, first, rank = free_names((ROW, FIRST, RANK), frame._names())
+    indexed = frame.with_row_index(row)
     if n <= 0:
         picked = indexed.head(0)
     else:
         # A null or NaN ranks last, so it fills a group that has fewer than
         # ``n`` numbers, as pandas.
-        rank = "__dftu_rank__"
         column = _column(indexed, value)
         if column.dtype in (DType.FLOAT32, DType.FLOAT64):
             column = column.where(column.is_nan().logical_not())
         ranked = indexed.with_column(rank, column)
         if not g._sort:
-            ranked = first_appearance(g, ranked)
-        lead = list(g._keys) if g._sort else [FIRST]
+            ranked = first_appearance(g, ranked, row, first)
+        lead = list(g._keys) if g._sort else [first]
         ranked = ranked.sort_by_multi(
             [*lead, rank], [False] * len(lead) + [largest], nulls_last=True
         )
         picked = _GroupBy(ranked, g._keys).head(n)
-    names, levels = leading_levels(g, _column(picked, ROW))
+    names, levels = leading_levels(g, _column(picked, row))
     return with_levels(_column(picked, value), names, levels)
 
 
@@ -221,11 +225,15 @@ def apply_pieces(g: GroupBy, results: list[tuple[object, object]]) -> DataFrame 
             return wide
     pieces: list[DataFrame] = []
     names: list[str] = []
+    value = free_name(
+        VALUE,
+        [*frame._names(), *(n for _, r in results if isinstance(r, Series) for n in names_of(r))],
+    )
     for label, result in results:
         body: dict[str, Series]
         if isinstance(result, Series):
             level_names, levels = names_of(result), levels_of(result)
-            body = {VALUE: drop_levels(result)}
+            body = {value: drop_levels(result)}
             length = len(result)
         else:
             assert isinstance(result, DataFrame)
@@ -252,7 +260,7 @@ def apply_pieces(g: GroupBy, results: list[tuple[object, object]]) -> DataFrame 
     out = pieces[0].concat(*pieces[1:]) if len(pieces) > 1 else pieces[0]
     out = out.set_index(names)
     if isinstance(first, Series):
-        return out[VALUE].rename(first.name)
+        return out[value].rename(first.name)
     return out
 
 

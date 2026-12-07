@@ -11,6 +11,10 @@ import pytest
 from dftracer.utils import DataFrame, DType, Series
 from dftracer.utils.errors import DFTUtilsTranspileError
 
+# pandas 2 reads np.ndim as a size on @np and keeps NaN where pandas 3 gives NA.
+_IS_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+_PANDAS_3 = pytest.mark.skipif(not _IS_PANDAS_3, reason="the reference needs pandas 3")
+
 DATA = {
     "cat": ["posix", "stdio", "app", "app.x", "posix", "mpi"],
     "func_name": ["open", "read", "write", "open64", "close", "open"],
@@ -580,7 +584,7 @@ def test_a_function_that_gives_an_ndarray_and_a_numpy_module_call_equal_pandas()
     names = {"np": np, "fmax0": lambda s: np.fmax(s, 0)}
     # Both sides run the same numpy call on the same float64 values, so the check is exact.
     exprs = ["@fmax0(a)", "@fmax0(a) + x"]
-    exprs += ["@np.sqrt(x)", "@np.fmax(a, x) > 1"]
+    exprs += ["@np.sqrt(x)", "@np.fmax(a, x) > 1"] if _IS_PANDAS_3 else []
     for expr in exprs:
         want = theirs.eval(expr, engine="python", local_dict=names).tolist()
         assert _values(ours.eval(expr, local_dict=names)) == want, expr
@@ -793,8 +797,8 @@ def test_a_string_in_a_number_or_a_list_of_columns_is_not_folded():
         ('b and "a" in @v', {"v": 1}),
         ('b and "a" in [s]', {}),
     ):
-        # pandas raises TypeError for a number and AttributeError for a list of columns.
-        with pytest.raises((TypeError, AttributeError)):
+        # pandas raises TypeError for a number and AttributeError (pandas 2: ValueError) for a list.
+        with pytest.raises((TypeError, AttributeError, ValueError)):
             pd.DataFrame(data).eval(expr, local_dict=names)
         with pytest.raises((DFTUtilsTranspileError, ValueError)):
             ours.eval(expr, local_dict=names)
@@ -835,6 +839,7 @@ def _cells_of(values):
     return [None if v is pd.NA or (isinstance(v, float) and math.isnan(v)) else v for v in values]
 
 
+@_PANDAS_3
 @pytest.mark.parametrize("expr", ["@np.isfinite(x)", "@np.fmax(x, y)", "@np.sqrt(y)"])
 def test_a_numpy_call_keeps_the_null_rows_as_pandas(expr):
     np = pytest.importorskip("numpy")
@@ -912,7 +917,7 @@ def test_a_numpy_ufunc_sees_the_exact_integers_and_a_function_its_own_nulls():
     theirs = pd.DataFrame({"x": pd.array([2**53 + 1, 2**53, None], dtype="Int64")})
     ours = DataFrame.from_pandas(theirs)
     names = {"np": np, "ones": lambda s: np.ones(len(s), dtype="int64")}
-    for expr in ["@np.equal(x, 9007199254740992)", "@ones(x)"]:
+    for expr in ["@np.equal(x, 9007199254740992)", "@ones(x)"][0 if _IS_PANDAS_3 else 1 :]:
         want = _cells_of(theirs.eval(expr, local_dict=names).tolist())
         assert _values(ours.eval(expr, local_dict=names)) == want, expr
     got = _values(ours.eval("@np.equal(x, 9007199254740992)", local_dict=names))
@@ -960,6 +965,7 @@ def test_a_string_compare_of_two_constants_raises(expr):
         DataFrame.from_dict({"b": [True, False]}).eval(expr)
 
 
+@_PANDAS_3
 @pytest.mark.parametrize(
     "expr",
     [
@@ -1003,6 +1009,7 @@ def test_an_apply_string_compare_of_two_constants_is_python():
     assert transpile(f, ["v"]) is not None
 
 
+@_PANDAS_3
 def test_a_numpy_ufunc_reads_an_array_argument_on_a_null_row():
     np = pytest.importorskip("numpy")
     theirs = pd.DataFrame(
@@ -1088,6 +1095,7 @@ def test_a_numpy_ufunc_takes_only_64_bit_types():
             ours.eval(expr, local_dict=names)
 
 
+@_PANDAS_3
 def test_a_numpy_ufunc_does_not_raise_on_the_value_in_a_null_row():
     np = pytest.importorskip("numpy")
     theirs = pd.DataFrame({"f": pd.array([2.0, None, 3.0], dtype="Float64")})
@@ -1141,6 +1149,7 @@ _UFUNC_GRID = (
 ).split()
 
 
+@_PANDAS_3
 @pytest.mark.parametrize("name", _UFUNC_GRID)
 def test_a_numpy_ufunc_gives_the_pandas_answer_or_raises(name):
     np = pytest.importorskip("numpy")
@@ -1166,6 +1175,8 @@ def test_a_numpy_ufunc_gives_the_pandas_answer_or_raises(name):
     operands = ["b", "x", "u", "f", "0", "2", "-1", "True", "1.5"]
     operands += ["[1, 0, 2, 3]", "[True, False, True, False]", "[1, 2]", "@i4", "@b4", "@i1"]
     operands += ["@u4", "@s0", "@z0", "@big"]
+    if not hasattr(np, name):
+        pytest.skip(f"numpy {np.__version__} has no {name}")
     func = getattr(np, name)
     if func.nin == 2:
         forms = [
@@ -1215,6 +1226,7 @@ def test_a_numpy_ufunc_refuses_a_nan_in_a_column():
     assert _values(frame.eval("@np.add(x__call_y, 1)", local_dict=names)) == [2, None, 3]
 
 
+@_PANDAS_3
 def test_a_numpy_ufunc_takes_a_nested_call_only_from_a_ufunc_of_a_column():
     np = pytest.importorskip("numpy")
     theirs = pd.DataFrame({"x": pd.array([3, None, -2], dtype="Int64")})

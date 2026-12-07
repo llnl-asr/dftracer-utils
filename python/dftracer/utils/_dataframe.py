@@ -1296,7 +1296,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         picked = self[keys + [columns, values]]
         cells: DataFrame = getattr(picked.groupby(keys + [columns], as_index=False), aggfunc)()
         ids = cells.groupby(keys, as_index=False).ngroup()["ngroup"]
-        row = free_name("__dftu_pivot_row__", [*keys, columns, values])
+        taken = [*keys, columns, values]
+        row = free_name("__dftu_pivot_row__", taken)
         while True:
             # Only the engine knows how it names a pivot value, so a clash with
             # the row name shows as its error and the row takes another name.
@@ -1308,7 +1309,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             except _ext.DFTUtilsValueError as e:
                 if "clashes with the index column" not in str(e) or f"'{row}'" not in str(e):
                     raise
-                row += "_"
+                taken.append(row)
+                row = free_name(row, taken)
         refuse_label_clash(wide.columns[1:], keys)
         cells = cells.assign(**{row: ids})
         names = cells[[row] + keys].unique()

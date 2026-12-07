@@ -144,11 +144,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         return out
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> DataFrame:
-        flat = flatten_agg_specs(self._batch, self._keys, specs, named)
+        given = flatten_agg_specs(self._batch, self._keys, specs, named)
         # The list form strips its prefix later, so a hidden name keeps off the
         # stripped output names too.
-        taken = [*self._keys, *self._strip_single_names(flat, specs)]
-        flat, computed = lower_computed(flat, taken)
+        taken = [*self._keys, *self._strip_single_names(given, specs)]
+        flat, computed = lower_computed(given, taken)
         aggs = [to_agg(s) for s in flat]
         for a in aggs:
             if a.out in self._keys:

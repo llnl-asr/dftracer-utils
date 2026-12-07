@@ -1202,13 +1202,23 @@ def test_a_lazy_pivot_of_no_rows_keeps_a_large_string_column(column):
     assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
 
 
-@pytest.mark.parametrize("column", ["on", "v"])
-def test_a_lazy_pivot_of_no_rows_takes_a_list_column(column):
+def _no_rows(column, dtype):
     types = {"x": pa.string(), "on": pa.string(), "v": pa.int32()}
-    types[column] = pa.list_(pa.int64())
-    df = DataFrame({c: Series.from_arrow(pa.array([], t)) for c, t in types.items()})
-    lazy = df.lazy().pivot("x", "on", "v").collect()
-    assert lazy.to_dict() == {"x": []}
+    types[column] = dtype
+    return DataFrame({c: Series.from_arrow(pa.array([], t)) for c, t in types.items()})
+
+
+def test_a_lazy_pivot_of_no_rows_takes_a_list_value_column():
+    df = _no_rows("v", pa.list_(pa.int64()))
+    assert df.lazy().pivot("x", "on", "v").collect().to_dict() == {"x": []}
+
+
+def test_a_lazy_pivot_of_no_rows_refuses_a_list_on_column_as_eager_does():
+    df = _no_rows("on", pa.list_(pa.int64()))
+    with pytest.raises(DFTUtilsValueError):
+        df.pivot("x", "on", "v")
+    with pytest.raises(DFTUtilsError):
+        df.lazy().pivot("x", "on", "v").collect()
 
 
 @pytest.mark.parametrize(

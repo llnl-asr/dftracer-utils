@@ -9,6 +9,7 @@ import functools
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Collection,
     List,
     Mapping,
     Optional,
@@ -141,7 +142,9 @@ class GroupBy(GroupTransforms[DataFrame]):
         return out
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> DataFrame:
-        flat, computed = lower_computed(flatten_agg_specs(self._batch, self._keys, specs, named))
+        flat, computed = lower_computed(
+            flatten_agg_specs(self._batch, self._keys, specs, named), self._keys
+        )
         aggs = [to_agg(s) for s in flat]
         for a in aggs:
             if a.out in self._keys:
@@ -154,11 +157,13 @@ class GroupBy(GroupTransforms[DataFrame]):
         # The keys stay columns until the expressions are computed.
         flat_keys = copy.copy(self)
         flat_keys._sort, flat_keys._as_index = False, None
-        out = flat_keys._run_aggs(aggs, specs)
+        # The list form strips its prefix only after the expressions read the hidden columns.
+        out = flat_keys._run_aggs(aggs, ())
         order = computed_order(out.columns, computed)
         for name, expr, _ in computed:
             out = out.with_column(name, expr.apply(out))
-        return self._sorted(out.select(*order))
+        out = self._strip_single(out.select(*order), specs, {c.name for c in computed})
+        return self._sorted(out)
 
     def _run_aggs(self, aggs: list[Agg], specs: Sequence[AggForm]) -> DataFrame:
         exact = [a for a in aggs if a.op == NUNIQUE_OP]
@@ -191,15 +196,17 @@ class GroupBy(GroupTransforms[DataFrame]):
         out = self._sorted(out.select(*self._keys, *[a.out for a in aggs]))
         return self._strip_single(out, specs)
 
-    def _strip_single(self, out: DataFrame, specs: Sequence[AggForm]) -> DataFrame:
+    def _strip_single(
+        self, out: DataFrame, specs: Sequence[AggForm], keep: Collection[str] = ()
+    ) -> DataFrame:
         """A one-column group-by with a list of functions names each result
-        by the function alone, as pandas."""
+        by the function alone, as pandas; the names in ``keep`` stay."""
         if self._single is not None and any(isinstance(sp, (list, tuple)) for sp in specs):
             prefix = f"{self._single}_"
             names = {
                 c: c[len(prefix) :]
                 for c in out.columns
-                if c.startswith(prefix) and c not in self._keys
+                if c.startswith(prefix) and c not in self._keys and c not in keep
             }
             for name in names.values():
                 if name in self._keys:
@@ -220,14 +227,19 @@ class GroupBy(GroupTransforms[DataFrame]):
             and (a.value is None or type(a.value) is Col)
             for a in aggs
         )
+        engine_names = (
+            ["count" if a.value is None else f"{a.op}_{cast(Col, a.value).name}" for a in aggs]
+            if plain
+            else []
+        )
+        # The engine names each result itself; a key or a second result under
+        # that name would hide it.
+        plain = plain and len({*engine_names, *self._keys}) == len(engine_names) + len(self._keys)
         if plain:
             legacy = [
                 "count" if a.value is None else f"{a.op}:{cast(Col, a.value).name}" for a in aggs
             ]
             out = _ext.DataFrame.group_by(native, *self._keys, *legacy)
-            engine_names = [
-                "count" if a.value is None else f"{a.op}_{cast(Col, a.value).name}" for a in aggs
-            ]
             if engine_names != [a.out for a in aggs]:
                 out = DataFrame.from_dict(
                     {
@@ -1168,7 +1180,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         """The per-group frame holding every aggregate leaf of ``expr`` (keys
         plus ``__dftu_agg_<i>__`` columns) and the expression rewritten over
         it."""
-        rewritten, aggs = split_aggs(expr)
+        rewritten, aggs = split_aggs(expr, self._frame()._names())
         if not aggs:
             raise TypeError("the group function must reduce (sum, mean, ...) at least once")
         return self.agg(*aggs), rewritten

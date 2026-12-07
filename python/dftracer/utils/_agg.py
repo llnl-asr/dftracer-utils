@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from typing import (
     TYPE_CHECKING,
+    Collection,
     Iterator,
     Mapping,
     NamedTuple,
@@ -82,15 +83,20 @@ def select_aggs(items: Sequence[SelectItem]) -> list[Agg]:
     return out
 
 
-def split_aggs(expr: Expr, start: int = 0) -> tuple[Expr, list[Agg]]:
+def split_aggs(expr: Expr, taken: Collection[str] = ()) -> tuple[Expr, list[Agg]]:
     """The expression with every aggregate leaf replaced by a column
-    reference ``__dftu_agg_<i>__``, ``i`` counted from ``start``, and the
+    reference ``__dftu_agg_<i>__`` that is not in ``taken``, and the
     aggregates so aliased, in order."""
     aggs: list[Agg] = []
+    n = 0
 
     def rewrite(e: Expr) -> Expr:
+        nonlocal n
         if isinstance(e, AggLeaf):
-            aggs.append(e.agg.alias(f"__dftu_agg_{start + len(aggs)}__"))
+            while f"__dftu_agg_{n}__" in taken:
+                n += 1  # a user output or key holds that name
+            aggs.append(e.agg.alias(f"__dftu_agg_{n}__"))
+            n += 1
             return Col(aggs[-1].out)
         if isinstance(e, Col) or isinstance(e, Lit):
             return e
@@ -150,20 +156,23 @@ class Computed(NamedTuple):
     hidden: Sequence[str]
 
 
-def lower_computed(flat: Sequence[str | Agg | Named]) -> tuple[list[str | Agg], list[Computed]]:
+def lower_computed(
+    flat: Sequence[str | Agg | Named], keys: Sequence[str] = ()
+) -> tuple[list[str | Agg], list[Computed]]:
     """``flat`` with each aliased expression over aggregates replaced, in
-    place, by its aggregates under hidden names, and what to compute from
-    them."""
+    place, by its aggregates under hidden names that no key or output holds,
+    and what to compute from them."""
     specs: list[str | Agg] = []
     computed: list[Computed] = []
-    used = 0
+    taken = set(keys)
+    taken.update(item.name if isinstance(item, Named) else to_agg(item).out for item in flat)
     for item in flat:
         if not isinstance(item, Named):
             specs.append(item)
             continue
         _check_computed(item.name, item.expr)
-        expr, aggs = split_aggs(item.expr, used)
-        used += len(aggs)
+        expr, aggs = split_aggs(item.expr, taken)
+        taken.update(a.out for a in aggs)
         specs.extend(aggs)
         computed.append(Computed(item.name, expr, [a.out for a in aggs]))
     return specs, computed

@@ -803,6 +803,34 @@ def test_an_aggregate_named_as_a_key_is_refused():
             df.groupby("g").agg(g=spec)
 
 
+def test_a_computed_aggregate_keeps_its_hidden_columns_apart_from_user_names():
+    df = DataFrame({"k": [1, 1], "v": [2, 10]})
+    got = df.group_by("k").agg(
+        (col("v").max() + 1).alias("__dftu_agg_1__"),
+        (col("v").min() + 2).alias("b"),
+    )
+    assert got["__dftu_agg_1__"].to_list() == [11]
+    assert got["b"].to_list() == [4]
+    keyed = DataFrame({"__dftu_agg_0__": [1, 1], "v": [2, 10]})
+    got = keyed.group_by("__dftu_agg_0__").agg((col("v").min() + 2).alias("b"))
+    assert got["b"].to_list() == [4]
+    named = DataFrame({"max_v": [1, 1, 2], "v": [2, 10, 5]})  # the engine's own name for max(v)
+    assert named.group_by("max_v").agg(col("v").max().alias("b"))["b"].to_list() == [10, 5]
+    assert named.group_by("max_v").agg((col("v").max() + 1).alias("b"))["b"].to_list() == [11, 6]
+    single = DataFrame({"k": [1, 1, 2], "_": [2, 10, 5]})  # the list form strips "_" + "_"
+    got = single.groupby("k", as_index=False)["_"].agg([(col("_").max() + 1).alias("b")])
+    assert got["b"].to_list() == [11, 6]
+
+
+def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
+    df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
+    for frame in (df, df.lazy()):
+        got = frame.group_by("k").apply(lambda g: g["v"] - g["v"].mean())
+        got = got.collect() if hasattr(got, "collect") else got
+        values = got.to_list() if isinstance(got, Series) else got["value"].to_list()
+        assert values == [-4.0, 4.0, 0.0]
+
+
 def test_map_skips_keys_no_value_of_the_dtype_equals():
     pa = pytest.importorskip("pyarrow")
     assert Series(["1", "a"]).map({1: "ONE", "a": "A"}).to_list() == [None, "A"]

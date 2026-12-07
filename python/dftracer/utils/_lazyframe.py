@@ -62,7 +62,14 @@ from ._expr import (
 )
 from ._expr_ops import lower_column_ops
 from ._group_transforms import GroupTransforms
-from ._groupby import GroupKey, GroupResample, GroupRolling, group_quantile, trace_group
+from ._groupby import (
+    GroupKey,
+    GroupResample,
+    GroupRolling,
+    group_quantile,
+    refuse_value_key,
+    trace_group,
+)
 from ._series import Series
 from ._series_index import default_name
 from ._sink_verbs import SinkVerbs
@@ -184,9 +191,9 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
     # -- the index: named columns, or the row position -------------------------
     def _index_names(self) -> list[str]:
-        from ._loc import _ROW
+        from ._loc import row_name
 
-        return self.index_names() or [_ROW]
+        return self.index_names() or [row_name(self)]
 
     def set_index(self, names: str | Sequence[str], *, append: bool = False) -> LazyFrame:
         """Name the column(s) ``loc`` / ``resample`` read labels from; the
@@ -1248,10 +1255,12 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         """Distinct rows of the non-key columns within each group with their
         count, most frequent first."""
         cols = [c for c in self._plan.columns if c not in self._keys]
+        if "count" in self._keys or "count" in cols:
+            raise ValueError("a column named 'count' clashes with the value_counts output column")
         plan = self._plan
         for c in cols:
             plan = plan.filter(col(c).is_not_null())
-        out = LazyGroupBy(plan, self._keys + cols).size().rename({"size": "count"})
+        out = LazyGroupBy(plan, self._keys + cols).agg(Agg("count", None, "count"))
         return out.sort_values(
             self._keys + ["count"], ascending=[True] * len(self._keys) + [ascending]
         )
@@ -1295,6 +1304,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         rewritten, aggs = split_aggs(traced, self._plan.columns)
         row_cols = [c for c in collect_columns(traced) if c in self._plan.columns]
         if not row_cols:
+            refuse_value_key(self._keys)
             grouped = self.agg(*aggs)
             return grouped.with_column("value", rewritten).select(*(self._keys + ["value"]))
         if not self._keys:

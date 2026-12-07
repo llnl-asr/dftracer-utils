@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Collection, cast
 
 from . import dftracer_utils_ext as _ext
+from ._agg import free_name
 from ._dataframe import DataFrame
 from ._enums import DIFF_TAKES, DURATION_ONLY, EPOCH_NS, DType, dt_unit, refuse_scan, rule_to_units
 from ._eval import Columnar, Source, unwrap_source_columns
@@ -189,10 +190,11 @@ def eval_with_column_ops(expr: Expr, source: object) -> Series:
     """``Expr.apply`` for an expression holding column ops: each op's value
     joins the source under its temporary name, then the rest evaluates."""
     columns = _as_columns(source)
-    rewritten, ops = split_column_ops(expr)
+    rewritten, ops = split_column_ops(expr, columns)
+    temps = {name for name, _, _ in ops}
     for name, arg, spec in ops:
         if spec.agg is not None:
-            columns[name] = _eager_agg_over(columns, spec)
+            columns[name] = _eager_agg_over(columns, spec, temps)
             continue
         value = columns[arg.name] if isinstance(arg, Col) else Columnar(arg).apply(columns)
         second = None
@@ -218,25 +220,24 @@ def _eager_over(
     keys = spec.over or []
     if spec.kind is None:
         raise TypeError(f"{spec.op}: over() has no group-wise form for this op")
-    frame = DataFrame.from_dict({**{k: columns[k] for k in keys}, "__dftu_v__": value})
+    name = free_name("__dftu_v__", keys)
+    frame = DataFrame.from_dict({**{k: columns[k] for k in keys}, name: value})
     out = GroupBy(frame, keys)._transform(spec.kind, spec.n, _rank_name(spec), _ascending(spec))
-    return out["__dftu_v__"]
+    return out[name]
 
 
-def _eager_agg_over(columns: dict[str, Series], spec: ColumnOp) -> Series:
+def _eager_agg_over(columns: dict[str, Series], spec: ColumnOp, temps: Collection[str]) -> Series:
     assert spec.agg is not None
     keys = spec.over or []
-    frame = DataFrame.from_dict(
-        {k: v for k, v in columns.items() if not k.startswith("__dftu_cop_")}
-    )
-    value = "__dftu_over_v__"
+    frame = DataFrame.from_dict({k: v for k, v in columns.items() if k not in temps})
+    value = free_name("__dftu_over_v__", frame._names())
     grouped = GroupBy(frame, keys).agg(spec.agg.alias(value))
     if not keys:
         v = grouped[value][0]
         assert isinstance(v, (int, float))
         first = next(iter(columns.values()))
         return first.full_like(float(v))
-    row = "__dftu_over_row__"
+    row = free_name("__dftu_over_row__", [*frame._names(), value])
     # A null key is a group of its own, as in polars, so its rows match it.
     joined = (
         frame.with_row_index(row)
@@ -264,7 +265,7 @@ def lower_column_ops(plan: LazyFrame, expr: Expr) -> tuple[LazyFrame, Expr, list
     argument computed into a temporary column, the op run over it in
     place), the expression rewritten over those temporaries, and the
     temporaries to drop once the caller has used the expression."""
-    rewritten, ops = split_column_ops(expr)
+    rewritten, ops = split_column_ops(expr, plan.columns)
     temps: list[str] = []
     for name, arg, spec in ops:
         if spec.agg is not None:
@@ -278,7 +279,7 @@ def lower_column_ops(plan: LazyFrame, expr: Expr) -> tuple[LazyFrame, Expr, list
             if isinstance(spec.column2, Col):
                 column2 = spec.column2.name
             else:
-                column2 = f"{name}b"
+                column2 = free_name(f"{name}b", plan.columns)
                 plan = plan.with_column(column2, spec.column2)
                 temps.append(column2)
         if is_epoch(spec):
@@ -306,12 +307,12 @@ def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
     keys = spec.over or []
     if not keys:
         raise TypeError("over: an aggregate's over() needs keys on a plan")
-    row = "__dftu_over_row__"
+    row = free_name("__dftu_over_row__", plan.columns)
     indexed = plan.with_row_index(row)
     agg = spec.agg
     # The streaming group-by aggregates columns by name, so a computed value
     # becomes a column first.
-    value = f"{name}_value"
+    value = free_name(f"{name}_value", [*plan.columns, row])
     computed = agg.value is not None and not isinstance(agg.value, Col)
     if computed:
         indexed = indexed.with_column(value, cast("Expr", agg.value))
@@ -326,7 +327,7 @@ def _lazy_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
     if spec.kind is None:
         raise TypeError(f"{spec.op}: over() has no group-wise form for this op")
     keys = spec.over or []
-    row = "__dftu_over_row__"
+    row = free_name("__dftu_over_row__", plan.columns)
     indexed = plan.with_row_index(row)
     part = indexed.select(*(keys + [row, name]))
     # Null keys stay a group: the result lines up with the input by position.

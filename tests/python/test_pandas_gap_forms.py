@@ -1213,6 +1213,13 @@ def test_a_lazy_pivot_of_no_rows_takes_a_list_value_column():
     assert df.lazy().pivot("x", "on", "v").collect().to_dict() == {"x": []}
 
 
+@pytest.mark.parametrize("column", ["x", "on", "v"])
+def test_a_lazy_pivot_of_no_rows_takes_a_fixed_size_binary_column(column):
+    df = _no_rows(column, pa.binary(3))
+    lazy = df.lazy().pivot("x", "on", "v").collect()
+    assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
+
+
 def test_a_lazy_pivot_of_no_rows_refuses_a_list_on_column_as_eager_does():
     df = _no_rows("on", pa.list_(pa.int64()))
     with pytest.raises(DFTUtilsValueError):

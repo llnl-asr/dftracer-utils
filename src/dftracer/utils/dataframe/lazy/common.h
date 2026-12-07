@@ -154,15 +154,32 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
     const DataType& dt = f.type;
     const bool large =
         dt.id == TypeId::LargeString || dt.id == TypeId::LargeBinary;
+    const bool fixed = dt.id == TypeId::FixedSizeBinary && dt.fixed_size() > 0;
     const bool rebuildable =
         dt.fields.empty() &&
         (byte_width(dt.id).has_value() || dt.id == TypeId::String ||
-         dt.id == TypeId::Binary || large);
+         dt.id == TypeId::Binary || large || fixed);
     if (!rebuildable)
         return common::make_error<
             "{}: cannot build a null column of type {} for column '{}' when "
             "{}">(common::ErrorCode::Internal, who, type_name(dt.id), f.name,
                   why);
+    if (fixed) {
+        // byte_width has no width for FixedSizeBinary; the type carries it.
+        const std::size_t w = static_cast<std::size_t>(dt.fixed_size());
+        const std::size_t n = static_cast<std::size_t>(rows);
+        auto* col = new dftu_series();
+        col->type = dt.id;
+        col->encoding = Encoding::Flat;
+        col->length = rows;
+        col->set_fixed_size(dt.fixed_size());
+        col->data = new_buffer(n * w == 0 ? 1 : n * w);
+        std::memset(writable(col->data), 0, col->data.size());
+        const dstd::Vector<std::uint8_t> none((n + 7) / 8, 0);
+        if (rows > 0) col->validity = copy_bitmap(none.data(), rows);
+        col->null_count = rows;
+        return Series{col};
+    }
     if (large)
         return Series::nulls(dt.id == TypeId::LargeString ? TypeId::String
                                                           : TypeId::Binary,

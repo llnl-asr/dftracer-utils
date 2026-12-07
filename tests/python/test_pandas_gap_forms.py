@@ -822,6 +822,21 @@ def test_a_computed_aggregate_keeps_its_hidden_columns_apart_from_user_names():
     assert got["b"].to_list() == [11, 6]
 
 
+def test_a_list_aggregate_keeps_the_names_a_computed_entry_gives():
+    df = DataFrame({"k": [1, 1], "v": [1, 3]})
+    got = df.groupby("k", as_index=False)["v"].agg(["max", (col("v").min() - 1).alias("v_max")])
+    assert got["max"].to_list() == [3]
+    assert got["v_max"].to_list() == [0]
+
+
+def test_a_group_cov_refuses_a_key_named_like_its_output_columns():
+    for key in ("a", "b", "value"):
+        df = DataFrame({key: [10, 10, 20, 20], "v": [3, 1, 5, 8], "w": [1, 2, 3, 5]})
+        for method in ("cov", "corr"):
+            with pytest.raises(ValueError, match="clashes"):
+                getattr(df.group_by(key), method)()
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

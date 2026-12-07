@@ -159,13 +159,13 @@ class GroupBy(GroupTransforms[DataFrame]):
         # The keys stay columns until the expressions are computed.
         flat_keys = copy.copy(self)
         flat_keys._sort, flat_keys._as_index = False, None
-        # The list form strips its prefix only after the expressions read the hidden columns.
-        out = flat_keys._run_aggs(aggs, ())
+        # The list form strips its prefix from every output but the hidden columns.
+        hidden = {h for c in computed for h in c.hidden}
+        out = self._strip_single(flat_keys._run_aggs(aggs, ()), specs, hidden)
         order = computed_order(out.columns, computed)
         for name, expr, _ in computed:
             out = out.with_column(name, expr.apply(out))
-        out = self._strip_single(out.select(*order), specs, {c.name for c in computed})
-        return self._sorted(out)
+        return self._sorted(out.select(*order))
 
     def _run_aggs(self, aggs: list[Agg], specs: Sequence[AggForm]) -> DataFrame:
         exact = [a for a in aggs if a.op == NUNIQUE_OP]
@@ -804,6 +804,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         return self._pairwise("covar_samp")
 
     def _pairwise(self, agg: str) -> DataFrame:
+        clash = [k for k in self._keys if k in ("a", "b", "value")]
+        if clash:
+            raise ValueError(
+                f"group key {clash[0]!r} clashes with the a, b and value output columns"
+            )
         cols = self._value_columns()
         pairs = [(a, b) for a in cols for b in cols]
         names = dict(

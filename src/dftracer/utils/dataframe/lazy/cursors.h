@@ -43,7 +43,8 @@ CursorResult make_unique_rows(dstd::UniquePtr<Cursor> in,
 
 CursorResult make_pivot(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
                         dstd::Vector<dstd::String> sch, dstd::String index,
-                        dstd::String on, dstd::String values, dstd::String agg);
+                        dstd::String on, dstd::String values, dstd::String agg,
+                        dstd::Vector<Field> fields);
 
 CursorResult make_compare_agg(dstd::UniquePtr<Cursor> in,
                               dstd::Vector<dstd::String> sch, LazyFrame other,

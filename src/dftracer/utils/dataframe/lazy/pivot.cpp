@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -25,7 +26,8 @@ class PivotCursor : public Cursor {
    public:
     PivotCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
                 dstd::Vector<dstd::String> sch, dstd::String index,
-                dstd::String on, dstd::String values, dstd::String agg)
+                dstd::String on, dstd::String values, dstd::String agg,
+                dstd::Vector<Field> fields)
         : first_(std::move(in)),
           spool_(budget / share::SPOOL),
           budget_(budget),
@@ -33,7 +35,8 @@ class PivotCursor : public Cursor {
           index_(std::move(index)),
           on_(std::move(on)),
           values_(std::move(values)),
-          agg_(std::move(agg)) {}
+          agg_(std::move(agg)),
+          fields_(std::move(fields)) {}
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
@@ -69,7 +72,12 @@ class PivotCursor : public Cursor {
                 ahead_ = co_await std::move(task).or_fail();
                 if (!ahead_) eof_ = true;
             }
-            if (!m && pending_rows_ == 0) co_return MorselResult(dstd::nullopt);
+            if (!m && pending_rows_ == 0) {
+                if (emitted_ || !index_out_.valid())
+                    co_return MorselResult(dstd::nullopt);
+                emitted_ = true;
+                co_return empty_output();
+            }
             dstd::Vector<Series> idx, on, val;
             if (pending_rows_ > 0) {
                 idx.push_back(pending_[0].share());
@@ -118,6 +126,7 @@ class PivotCursor : public Cursor {
             }
             pending_rows_ = rest;
             if (done == 0) continue;
+            emitted_ = true;
             co_return widen(ic, oc, vc, done);
         }
     }
@@ -160,6 +169,12 @@ class PivotCursor : public Cursor {
             const Series& ic = m->columns[static_cast<std::size_t>(ii)];
             const Series& oc = m->columns[static_cast<std::size_t>(ci)];
             const Series& vc = m->columns[static_cast<std::size_t>(vi)];
+            if (!index_proto_.valid()) {
+                const dstd::Vector<std::int64_t> null_row{-1};
+                index_proto_ = ic.take(null_row);
+                on_proto_ = oc.take(null_row);
+                value_proto_ = vc.take(null_row);
+            }
             auto distinct_ok = distinct_into(oc, seen, distinct);
             if (!distinct_ok) co_return distinct_ok;
             dstd::Vector<std::int64_t> keep;
@@ -186,6 +201,17 @@ class PivotCursor : public Cursor {
             }
         }
         first_.reset();
+        if (!index_proto_.valid() && fields_.size() == 3) {
+            // No row came in: take the types from the plan when it has them.
+            auto index = null_column_of(fields_[0], 1, "pivot", "no row");
+            auto on = null_column_of(fields_[1], 1, "pivot", "no row");
+            auto value = null_column_of(fields_[2], 1, "pivot", "no row");
+            if (index && on && value) {
+                index_proto_ = std::move(*index);
+                on_proto_ = std::move(*on);
+                value_proto_ = std::move(*value);
+            }
+        }
 
         if (!distinct.empty()) {
             auto all = concat_columns(column_ptrs(distinct));
@@ -213,6 +239,10 @@ class PivotCursor : public Cursor {
                     "pivot: two values of column '{}' give the same column "
                     "name '{}'">(on_, label);
             produced_.push_back(std::move(label));
+        }
+        if (index_proto_.valid()) {
+            auto shaped = output_shape(C);
+            if (!shaped) co_return shaped;
         }
 
         const dstd::String i_name = "__dftu_pivot_index__";
@@ -274,7 +304,10 @@ class PivotCursor : public Cursor {
         const std::size_t R = first_row.size();
         DataFrame out;
         out.names.push_back(dstd::SharedString{index_});
-        out.columns.push_back(ic.take(first_row).materialize());
+        Series index = ic.take(first_row).materialize();
+        if (index_out_.valid() && index.type() != index_out_.type())
+            index = index.cast(index_out_.type());
+        out.columns.push_back(std::move(index));
         dstd::Vector<std::int64_t> ti(R);
         for (std::int64_t c = 0; c < C; ++c) {
             for (std::size_t r = 0; r < R; ++r)
@@ -282,7 +315,41 @@ class PivotCursor : public Cursor {
                                  static_cast<std::size_t>(c)];
             out.names.push_back(
                 dstd::SharedString{produced_[static_cast<std::size_t>(c) + 1]});
-            out.columns.push_back(vc.take(ti).materialize());
+            Series cells = vc.take(ti).materialize();
+            if (value_out_.valid() && cells.type() != value_out_.type())
+                cells = cells.cast(value_out_.type());
+            out.columns.push_back(std::move(cells));
+        }
+        return MorselResult(morsel_of(std::move(out)));
+    }
+
+    // The eager pivot of one null-index row gives the output column types:
+    // the group-by widens narrow keys and values, the eager op does not.
+    dstd::Result<void> output_shape(std::int64_t C) {
+        DataFrame probe;
+        probe.names.push_back(dstd::SharedString{index_});
+        probe.columns.push_back(index_proto_.share());
+        probe.names.push_back(dstd::SharedString{index_ + "_on"});
+        probe.columns.push_back(
+            C > 0 ? uniq_col_.take(dstd::Vector<std::int64_t>{0})
+                  : on_proto_.share());
+        probe.names.push_back(dstd::SharedString{index_ + "_values"});
+        probe.columns.push_back(value_proto_.share());
+        auto shape =
+            pivot(probe, index_, index_ + "_on", index_ + "_values", agg_);
+        if (!shape) return shape.error();
+        index_out_ = shape->columns[0].materialize();
+        if (C > 0) value_out_ = shape->columns[1].materialize();
+        return {};
+    }
+
+    // No index value survived: the index column and the value columns, empty.
+    MorselResult empty_output() const {
+        DataFrame out;
+        for (std::size_t c = 0; c < produced_.size(); ++c) {
+            out.names.push_back(dstd::SharedString{produced_[c]});
+            out.columns.push_back(c == 0 ? index_out_.share()
+                                         : value_out_.share());
         }
         return MorselResult(morsel_of(std::move(out)));
     }
@@ -311,7 +378,12 @@ class PivotCursor : public Cursor {
     dstd::String index_, on_, values_, agg_;
     bool built_ = false;
     bool eof_ = false;
+    dstd::Vector<Field> fields_;
     Series uniq_col_;
+    // One null row of the index, on and value columns, and the empty
+    // output columns of the eager pivot.
+    Series index_proto_, on_proto_, value_proto_, index_out_, value_out_;
+    bool emitted_ = false;
     dstd::HashMap<dstd::String, std::int64_t> col_of_;
     dstd::Vector<Series> pending_;
     std::int64_t pending_rows_ = 0;
@@ -325,11 +397,11 @@ namespace lazy_internal {
 
 CursorResult make_pivot(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
                         dstd::Vector<dstd::String> sch, dstd::String index,
-                        dstd::String on, dstd::String values,
-                        dstd::String agg) {
-    return dstd::make_unique<PivotCursor>(std::move(in), budget, std::move(sch),
-                                          std::move(index), std::move(on),
-                                          std::move(values), std::move(agg));
+                        dstd::String on, dstd::String values, dstd::String agg,
+                        dstd::Vector<Field> fields) {
+    return dstd::make_unique<PivotCursor>(
+        std::move(in), budget, std::move(sch), std::move(index), std::move(on),
+        std::move(values), std::move(agg), std::move(fields));
 }
 
 }  // namespace lazy_internal

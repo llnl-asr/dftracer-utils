@@ -247,7 +247,11 @@ class PivotCursor : public Cursor {
         const std::int64_t C = static_cast<std::int64_t>(col_of_.size());
         dstd::Vector<Series> ione, cone;
         ione.push_back(ic.share());
-        cone.push_back(oc.share());
+        // The group-by may widen the key (Float32 comes back Float64), and
+        // col_of_ keys the bytes of the pivot column's own type.
+        cone.push_back(oc.type() == uniq_col_.type()
+                           ? oc.share()
+                           : oc.cast(uniq_col_.type()));
         dstd::Vector<std::int64_t> first_row;
         dstd::Vector<std::int64_t> cell_src;
         dstd::String prev;

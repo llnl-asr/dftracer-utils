@@ -192,7 +192,8 @@ class PivotCursor : public Cursor {
             if (!all) co_return all.error();
             uniq_col_ = all->drop_nulls().unique().materialize();
         }
-        const std::int64_t C = uniq_col_.length();
+        // Every pivot value null: no value columns, as in the eager pivot.
+        const std::int64_t C = uniq_col_.valid() ? uniq_col_.length() : 0;
         dstd::Vector<Series> one;
         one.push_back(uniq_col_.share());
         KeyRefusal refusal;
@@ -249,7 +250,7 @@ class PivotCursor : public Cursor {
         ione.push_back(ic.share());
         // The group-by may widen the key (Float32 comes back Float64), and
         // col_of_ keys the bytes of the pivot column's own type.
-        cone.push_back(oc.type() == uniq_col_.type()
+        cone.push_back(!uniq_col_.valid() || oc.type() == uniq_col_.type()
                            ? oc.share()
                            : oc.cast(uniq_col_.type()));
         dstd::Vector<std::int64_t> first_row;

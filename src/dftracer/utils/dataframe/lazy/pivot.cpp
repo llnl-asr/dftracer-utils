@@ -205,13 +205,14 @@ class PivotCursor : public Cursor {
             // No row came in: take the types from the plan when it has them.
             auto index = null_column_of(fields_[0], 1, "pivot", "no row");
             if (!index) co_return index.error();
+            // With no row there is no value column, so an on or value type
+            // that cannot be rebuilt does not reach the output.
             auto on = null_column_of(fields_[1], 1, "pivot", "no row");
-            if (!on) co_return on.error();
             auto value = null_column_of(fields_[2], 1, "pivot", "no row");
-            if (!value) co_return value.error();
             index_proto_ = std::move(*index);
-            on_proto_ = std::move(*on);
-            value_proto_ = std::move(*value);
+            on_proto_ = on ? std::move(*on) : Series::nulls(TypeId::Int64, 1);
+            value_proto_ =
+                value ? std::move(*value) : Series::nulls(TypeId::Int64, 1);
         }
 
         if (!distinct.empty()) {

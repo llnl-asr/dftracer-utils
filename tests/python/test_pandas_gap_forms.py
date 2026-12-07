@@ -1202,6 +1202,32 @@ def test_a_lazy_pivot_of_no_rows_keeps_a_large_string_column(column):
     assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
 
 
+@pytest.mark.parametrize("column", ["on", "v"])
+def test_a_lazy_pivot_of_no_rows_takes_a_list_column(column):
+    types = {"x": pa.string(), "on": pa.string(), "v": pa.int32()}
+    types[column] = pa.list_(pa.int64())
+    df = DataFrame({c: Series.from_arrow(pa.array([], t)) for c, t in types.items()})
+    lazy = df.lazy().pivot("x", "on", "v").collect()
+    assert lazy.to_dict() == {"x": []}
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        pa.array([None, b"bb", b"aa"], pa.binary(2)),
+        pa.array([None, decimal.Decimal("2.0"), decimal.Decimal("1.0")], pa.decimal128(4, 1)),
+    ],
+    ids=["fixed-binary", "decimal"],
+)
+def test_a_group_keeps_the_keys_after_a_null_fixed_width_key(keys):
+    df = DataFrame({"k": Series.from_arrow(keys), "v": [20, 21, -71]})
+    for frame, run in _both(df):
+        got = run(frame.group_by("k", dropna=True).filter(lambda g: g["v"].sum() > 0))
+        assert got["v"].to_list() == [21]
+        sums = run(frame.group_by("k", dropna=False).agg(col("v").sum().alias("s")))
+        assert sorted(sums["s"].to_list()) == [-71, 20, 21]
+
+
 @pytest.mark.parametrize("agg", ["first", "last"])
 def test_a_lazy_pivot_takes_a_null_cell_as_eager_does(agg):
     df = DataFrame({"x": [1, 1, 1, 2], "on": ["a"] * 4, "v": [None, 7, None, 5]})

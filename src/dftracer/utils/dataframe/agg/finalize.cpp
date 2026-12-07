@@ -196,8 +196,15 @@ Series bytes_flat_key(TypeId type, std::int32_t fixed_size,
     col->length = static_cast<std::int64_t>(values.size());
     col->set_fixed_size(fixed_size);
     col->set_decimal(decimal_precision, decimal_scale);
+    // A null key group holds no bytes; it still takes its slot of zeros so
+    // the groups after it stay at their own offsets.
+    const std::size_t width = static_cast<std::size_t>(fixed_size);
     dstd::String bytes;
-    for (const dstd::String& v : values) bytes += v;
+    bytes.reserve(values.size() * width);
+    for (const dstd::String& v : values) {
+        bytes += v;
+        if (v.size() < width) bytes.append(width - v.size(), '\0');
+    }
     col->data = new_buffer(bytes.size());
     if (!bytes.empty())
         std::memcpy(writable(col->data), bytes.data(), bytes.size());

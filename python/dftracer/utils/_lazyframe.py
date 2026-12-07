@@ -329,13 +329,15 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         index = {name: i for i, name in enumerate(names)}
         return index.__getitem__
 
-    def _lowered(self, expr: Expr, op: str) -> tuple[LazyFrame, Expr, list[str]]:
+    def _lowered(
+        self, expr: Expr, op: str, keep: Sequence[str] = ()
+    ) -> tuple[LazyFrame, Expr, list[str]]:
         # A column op (cum_sum, rolling_*, sort, .dt.*, over, ...) reads the
         # whole column: it becomes its own plan step over a temporary column,
         # and the expression continues over that column.
         if not has_column_op(expr):
             return self, expr, []
-        return lower_column_ops(self, expr)
+        return lower_column_ops(self, expr, keep)
 
     def filter(self, predicate: Expr) -> LazyFrame:
         """Keep rows where ``predicate`` holds."""
@@ -347,7 +349,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
     def with_column(self, name: str, expr: Expr) -> LazyFrame:
         """Add or replace column ``name`` with ``expr``."""
-        plan, expr, temps = self._lowered(as_expr(expr), "with_column")
+        plan, expr, temps = self._lowered(as_expr(expr), "with_column", (name,))
         ast: list[tuple[object, ...]] = []
         emit_ast(expr, plan._resolve("with_column"), ast)
         out = plan._new(_ext.LazyFrame.with_column(plan, name, ast))

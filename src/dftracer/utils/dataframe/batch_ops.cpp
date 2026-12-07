@@ -2956,7 +2956,12 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
         for (std::int64_t r = 0; r < R; ++r)
             take_idx[static_cast<std::size_t>(r)] =
                 cell_src[static_cast<std::size_t>(r * C + c)];
-        out.names.push_back(dstd::SharedString{cell_to_string(uniq_col, c)});
+        dstd::String label = cell_to_string(uniq_col, c);
+        if (dstd::StringView(label) == index_name)
+            return invalid_argument<
+                "pivot: the value '{}' of column '{}' clashes with the index "
+                "column of that name">(index_name, columns_name);
+        out.names.push_back(dstd::SharedString{std::move(label)});
         out.columns.push_back(source.take(take_idx));
     }
     return out;

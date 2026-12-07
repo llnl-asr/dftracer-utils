@@ -41,7 +41,7 @@ from ._aliases import install as _install_aliases
 from ._apply import trace_errors, uses_identity_test, warn_fallback
 from ._dataframe import DataFrame, single_index
 from ._enums import DType, rule_to_units
-from ._expr import Agg, AggLeaf, Col, Expr, check_quantile, collect_columns
+from ._expr import Agg, AggLeaf, Col, Expr, Named, check_quantile, collect_columns
 from ._group_labels import (
     apply_pieces,
     group_frame,
@@ -144,9 +144,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         return out
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> DataFrame:
-        flat, computed = lower_computed(
-            flatten_agg_specs(self._batch, self._keys, specs, named), self._keys
-        )
+        flat = flatten_agg_specs(self._batch, self._keys, specs, named)
+        # The list form strips its prefix later, so a hidden name keeps off the
+        # stripped output names too.
+        taken = [*self._keys, *self._strip_single_names(flat, specs)]
+        flat, computed = lower_computed(flat, taken)
         aggs = [to_agg(s) for s in flat]
         for a in aggs:
             if a.out in self._keys:
@@ -197,6 +199,16 @@ class GroupBy(GroupTransforms[DataFrame]):
             )
         out = self._sorted(out.select(*self._keys, *[a.out for a in aggs]))
         return self._strip_single(out, specs)
+
+    def _strip_single_names(
+        self, flat: Sequence[str | Agg | Named], specs: Sequence[AggForm]
+    ) -> list[str]:
+        """The output names of ``flat`` as :meth:`_strip_single` leaves them."""
+        if self._single is None or not any(isinstance(sp, (list, tuple)) for sp in specs):
+            return []
+        prefix = f"{self._single}_"
+        outs = (i.name if isinstance(i, Named) else to_agg(i).out for i in flat)
+        return [n[len(prefix) :] for n in outs if n.startswith(prefix)]
 
     def _strip_single(
         self, out: DataFrame, specs: Sequence[AggForm], keep: Collection[str] = ()
@@ -1230,7 +1242,8 @@ class GroupBy(GroupTransforms[DataFrame]):
         if isinstance(traced, _AggSet):
             return self.agg(*traced.aggs)
         if isinstance(traced, Agg):
-            return self._scalars(self.agg(traced.alias("value")))
+            name = self._value_name()
+            return self._scalars(self.agg(traced.alias(name)), name)
         if not isinstance(traced, Expr):
             raise TypeError(
                 f"the group function returned {type(traced).__name__}; expected an "
@@ -1242,10 +1255,10 @@ class GroupBy(GroupTransforms[DataFrame]):
         grouped, rewritten = self._group_values(traced)
         row_cols = [c for c in collect_columns(traced) if c in frame]
         if not row_cols:
-            refuse_value_key(self._keys)
+            name = self._value_name()
             value = rewritten.apply(grouped)
             return self._scalars(
-                grouped.with_column("value", value).select(*(self._keys + ["value"]))
+                grouped.with_column(name, value).select(*(self._keys + [name])), name
             )
         # Row leaves too: the aggregates broadcast back onto the rows.
         row = free_name("__dftu_row__", [*frame._names(), *grouped.columns])
@@ -1264,15 +1277,23 @@ class GroupBy(GroupTransforms[DataFrame]):
                 joined = joined.with_column(name, constant)
         return self._rows_series(rewritten.apply(joined), traced)
 
-    def _scalars(self, out: DataFrame) -> DataFrame | Series:
-        """One value for each group (``out`` holds the keys and ``value``): for
+    def _value_name(self) -> str:
+        """The column of a per-group value next to the keys: ``value``, which
+        the pandas Series form holds apart from the keys."""
+        if pandas_named(self) and self._as_index is True:
+            return free_name("value", self._keys)
+        refuse_value_key(self._keys)
+        return "value"
+
+    def _scalars(self, out: DataFrame, name: str = "value") -> DataFrame | Series:
+        """One value for each group (``out`` holds the keys and ``name``): for
         the pandas ``groupby`` a Series with no name under the keys, as pandas 3
         gives; else the frame of keys and ``value``."""
         if not (pandas_named(self) and self._as_index is True):
             return out
         if not out.index_names():
             out = out.set_index(self._keys)
-        return out["value"].rename(None)
+        return out[name].rename(None)
 
     def _rows_series(self, out: Series, expr: Expr) -> Series:
         """``out``, one value for each row of the grouped frame in input order,
@@ -1347,13 +1368,13 @@ class GroupBy(GroupTransforms[DataFrame]):
                 assert isinstance(r, Series)
                 pieces.append(to_frame(r, "value"))
             return pieces[0].concat(*pieces[1:])["value"].rename(None)
-        refuse_value_key(self._keys)
+        name = self._value_name()
         keys: dict[str, list[object]] = {k: [] for k in self._keys}
         for label, _ in results:
             parts = label if isinstance(label, tuple) else (label,)
             for k, v in zip(self._keys, parts):
                 keys[k].append(v)
-        return self._scalars(DataFrame.from_dict({**keys, "value": [r for _, r in results]}))
+        return self._scalars(DataFrame.from_dict({**keys, name: [r for _, r in results]}), name)
 
     def _filter_python(self, func: Callable[[DataFrame], object]) -> list[int]:
         frame = self._frame()

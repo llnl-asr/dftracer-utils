@@ -383,6 +383,13 @@ def _present_count(column: Series) -> int:
     return int(column.notna().astype("int64").sum())
 
 
+def refuse_label_clash(labels: Sequence[str], keys: Sequence[str]) -> None:
+    """A pivot's flat output holds the keys and the pivot values as columns."""
+    clash = [k for k in keys if k in labels]
+    if clash:
+        raise ValueError(f"pivot value {clash[0]!r} clashes with the index column of that name")
+
+
 class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     """A named set of columns: native frame ops plus Arrow conversion.
 
@@ -1288,11 +1295,22 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return self.pivot(keys[0], columns, values, cast("PivotAgg", aggfunc))
         picked = self[keys + [columns, values]]
         cells: DataFrame = getattr(picked.groupby(keys + [columns], as_index=False), aggfunc)()
-        # The pivot values become column names, so the row name keeps off them too.
-        labels = [str(v) for v in picked[columns].unique().to_list()]
-        row = free_name("__dftu_pivot_row__", [*keys, columns, values, *labels])
-        cells = cells.assign(**{row: cells.groupby(keys, as_index=False).ngroup()["ngroup"]})
-        wide = cells[[row, columns, values]].pivot(row, columns, values, "first")
+        ids = cells.groupby(keys, as_index=False).ngroup()["ngroup"]
+        row = free_name("__dftu_pivot_row__", [*keys, columns, values])
+        while True:
+            # Only the engine knows how it names a pivot value, so a clash with
+            # the row name shows as its error and the row takes another name.
+            try:
+                wide = cells.assign(**{row: ids})[[row, columns, values]].pivot(
+                    row, columns, values, "first"
+                )
+                break
+            except _ext.DFTUtilsValueError as e:
+                if "clashes with the index column" not in str(e) or f"'{row}'" not in str(e):
+                    raise
+                row += "_"
+        refuse_label_clash(wide.columns[1:], keys)
+        cells = cells.assign(**{row: ids})
         names = cells[[row] + keys].unique()
         out = names.merge(wide, on=row)._sort_values(keys)
         return out.drop(columns=[row])

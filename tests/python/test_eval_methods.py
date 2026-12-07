@@ -220,8 +220,8 @@ def test_an_unknown_keyword_is_named():
 
 def test_a_method_without_an_engine_form_is_named():
     d = DataFrame.from_dict({"proc_name": ["app#host#1#2"]})
-    with pytest.raises(DFTUtilsTranspileError, match="split"):
-        d.eval('proc_name.str.split("#", n=1).str[1]')
+    with pytest.raises(DFTUtilsTranspileError, match="'expand' has no engine form for .split"):
+        d.eval('proc_name.str.split("#", expand=False).str[1]')
 
 
 def test_round_matches_numpy_on_halves():

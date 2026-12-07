@@ -7,7 +7,8 @@ The frames subclass the native types, so a method that keeps the type returns
 ``Expr``; ``Expr`` becomes generic in a later step.
 """
 
-from typing import Dict, List, Optional, Tuple, cast
+import math
+from typing import Dict, List, Optional, Tuple, Union, cast
 
 from typing_extensions import assert_type
 
@@ -85,3 +86,14 @@ assert_type(tv.sort("ts"), LazyFrame)
 assert_type(tv.join(lf, on="name"), LazyFrame)
 assert_type(tv.columns, List[str])
 assert_type(tv.explain(), str)
+
+
+# eval: a local_dict holds values, functions and modules.
+def _clip01(x: "Series[Scalar]") -> "Series[Scalar]":
+    return x
+
+
+assert_type(
+    df.eval("clip01(a) + math.log1p(b)", local_dict={"clip01": _clip01, "math": math, "k": 1}),
+    Union[Series, DataFrame],
+)

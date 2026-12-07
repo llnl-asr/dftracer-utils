@@ -221,6 +221,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Added
 
 - Add `@f(...)` calls of a Python function to `DataFrame.eval` and `query`, as pandas `eval` runs them: each argument is a constant, a variable or the Series of its text, and the function gives a Series or a scalar.
+- Make `DataFrame.eval` and `query` call a function that gives a 1-D NumPy array, a module function such as `@np.sqrt(x)`, and a bare `f(...)` or `np.sqrt(...)` of a function or a module in `local_dict`, as the `@` form.
+  `abs`, `min`, `max`, `int`, `float`, `len`, `round` and `math` keep their engine forms.
+- Add every one-argument `math` function, such as `math.log1p`, `math.sin` and `math.erf`, to `DataFrame.eval`, `query` and the source tier of `apply`.
+- Add `n` to `str.split(...).str[i]` and `str.rsplit(...).str[i]` in `DataFrame.eval` and `query`, and take an `rsplit` separator that overlaps itself, such as `"##"`.
+- Fold a number constant `in` a list, such as `x > 1 and 1 in [1, 2]`, and a compare of two number or Bool constants or an order of two strings, such as `"a" < "b"`, in `DataFrame.eval` and `query`, and read `s in @v` with a string `v` as `s.isin([v])`, as pandas.
+  A string constant `in` a constant and `==` of two string constants raise, as pandas gives an answer that depends on the container.
+- Run a NumPy ufunc in `DataFrame.eval` and `query`, such as `@np.equal(x, 3)`, on the exact values, with null where an argument is null and pandas' known values (`x ** 0` is 1, `True | NA` is True), and raise where pandas and NumPy give different answers, such as a bitwise ufunc of a Bool and a number, an integer `floor_divide` by a column with a zero or a keyword argument.
 - Add per-element counts to `Series.repeat`, as `np.repeat(values, counts)` takes.
 - Add a cast of a value column to a `list<T>` type, which gives one-value lists, and `list<T>` names for every scalar item type (`large_string`, `large_binary`, `float16`, dates, times, `timestamp[unit, tz=zone]`, `duration[unit]`, `decimal128`).
 - Make `Series.where` and `mask` take an arm of empty lists of another item type.
@@ -339,6 +346,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Fix a `group_by` variance and standard deviation of a group with an infinity to give NaN as pandas does, where it gave infinity.
 - Fix `rolling(1).var()` and `rolling(1).std()`, which gave 0, to give a missing value as pandas and polars do.
 - Fix `Series.where` and `Series.mask` with an int outside the column's range to widen the type as pandas does, where a positive int wrapped and a negative one raised.
+- Fix a Bool compared with an Int64 or UInt64 value in `DataFrame.eval` and `query`, and `min` and `max` of the two, which gave a wrong answer near the integer limits, such as `b > x` for `x` of `-2**63`.
 - Fix `Series.where` and `Series.mask` on a Float32 column with a float `other`, which raised `ValueError`, and keep Float16 there as pandas does.
 - Fix `Series.rdiv`, `Series.full_like` and a group-by transform with an int outside the column's range, which wrapped (`300 / a uint8 Series` gave 44.0), to widen the type as pandas does.
   A group-by transform with no keys now gives the aggregate's own type, such as Int64 for the sum of an Int8 column.

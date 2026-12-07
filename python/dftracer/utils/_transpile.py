@@ -7,8 +7,9 @@ it cannot see a Python ``if``. This tier reads the function's source instead
 and lowers the AST: ``x if c else y`` and ``if`` / ``elif`` / ``else`` with
 ``return`` in every arm become a per-row select, ``and`` / ``or`` / ``not``
 become the mask operators, ``min`` / ``max`` / ``abs`` / ``int`` / ``float``
-and ``math.sqrt`` / ``log`` / ``exp`` / ``floor`` / ``ceil`` map to the engine
-kernels, and a string method on a value maps to the string kernels. Locals
+and the one-argument ``math`` functions (``sqrt``, ``log1p``, ``sin``, ...)
+map to the engine kernels, which give NaN or an infinity outside the domain as
+numpy, and a string method on a value maps to the string kernels. Locals
 assigned once are inlined; closure and global scalars are constants.
 
 Anything outside that subset raises :class:`DFTUtilsTranspileError` with the exact
@@ -20,13 +21,27 @@ from __future__ import annotations
 import ast
 import enum
 import io
+import keyword
 import math
 import operator
 import sys
 import textwrap
 import tokenize
+import types
 import unicodedata
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence, Union, cast
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    Iterable,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    Sequence,
+    Union,
+    cast,
+)
 
 from ._convert import missing as is_missing_value
 from ._eval import COMPARE_NAME, ENGINE_ARITH_SYMBOL
@@ -53,7 +68,17 @@ def _missing(method: str) -> ast.expr:
 NULL_COLUMN = "__eval_null__"
 
 _FLIP = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq", "ne": "ne"}
-_MATH = {"sqrt": "sqrt", "log": "log", "exp": "exp", "floor": "floor", "ceil": "ceil"}
+_MATH = {
+    **{
+        name: name
+        for name in (
+            "sqrt cbrt log log1p log10 exp expm1 floor ceil trunc"
+            " sin cos tan sinh cosh tanh erf erfc degrees radians"
+        ).split()
+    },
+    **{f"a{name}": f"arc{name}" for name in ("sin", "cos", "tan", "sinh", "cosh", "tanh")},
+}
+_MATH_TESTS = {"isnan": "is_nan", "isinf": "is_infinite", "isfinite": "is_finite"}
 _NULL_TESTS = {"isna": True, "isnull": True, "notna": False, "notnull": False}  # True: is missing
 _STR_MAP = {
     "lower": "lower",
@@ -162,7 +187,7 @@ class _Lowering:
             self.bound = dict(bound)
         self.locals: dict[str, Expr] = {}
         if func is None:  # a source string (transpile_expr): only the names it is given
-            self.consts: dict[str, Any] = dict(consts or {})
+            self.consts: dict[str, Any] = _Consts(consts or {})
         else:
             import inspect
 
@@ -260,6 +285,10 @@ class _Lowering:
         number or text value next to a constant raises, as pandas raises."""
         is_and = isinstance(n.op, ast.And)
         flags = [self.bool_value(v) for v in n.values]
+        if any(f is None and self.constant(v) is not None for v, f in zip(n.values, flags)):
+            raise DFTUtilsTranspileError(
+                f"{'and' if is_and else 'or'} with a constant takes only Bool values"
+            )
         parts = [self.expr(v) for v, flag in zip(n.values, flags) if flag is None]
         if not parts:
             raise DFTUtilsTranspileError(f"{'and' if is_and else 'or'} of two constants")
@@ -389,6 +418,9 @@ class _Lowering:
                 return -v if isinstance(n.op, ast.USub) else v
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Invert):
             flag = self.bool_value(n.operand)
+            if flag is not None and any(isinstance(m, ast.Name) for m in ast.walk(n.operand)):
+                # Python gives ~True as -2 and NumPy as False; a variable's type is lost here.
+                raise DFTUtilsTranspileError("~ of a Bool variable has no single answer")
             v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, int):
                 return ~v
@@ -408,6 +440,10 @@ class _Lowering:
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return lit(v)
             shown = self.shown.get(ident, ident)
+            if isinstance(v, _Opaque):
+                raise DFTUtilsTranspileError(
+                    f"{shown!r} is {v.what}, which only a function call takes"
+                )
             raise DFTUtilsTranspileError(f"{shown!r} is a {type(v).__name__}, not a number")
         raise DFTUtilsTranspileError(f"unknown name {ident!r}")
 
@@ -454,7 +490,182 @@ class _Lowering:
         if flag is None and isinstance(n, ast.Name) and n.id not in self.locals:
             v = self.consts.get(n.id)
             flag = v if isinstance(v, bool) else None
+        if (
+            flag is None
+            and isinstance(n, ast.Compare)
+            and len(n.ops) == 1
+            and isinstance(n.ops[0], (ast.In, ast.NotIn))
+        ):
+            found = self.constant_membership(n.left, n.comparators[0])
+            if found is not None:
+                flag = found != isinstance(n.ops[0], ast.NotIn)
+        if flag is None and isinstance(n, ast.Compare) and len(n.ops) == 1:
+            flag = self.constant_compare(n.left, n.ops[0], n.comparators[0])
+        if flag is None and isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            inner = self.bool_value(n.operand)
+            flag = None if inner is None else not inner
+        if flag is None and isinstance(n, ast.BoolOp):
+            flags = [self.bool_value(v) for v in n.values]
+            if None not in flags:
+                flag = all(flags) if isinstance(n.op, ast.And) else any(flags)
         return flag
+
+    def constant_compare(self, left: ast.expr, op: ast.cmpop, right: ast.expr) -> bool | None:
+        """``left op right`` for two number or Bool constants or an order of two
+        strings, else None. pandas eval reads ``==`` and ``!=`` of strings as a
+        membership test, so those do not fold."""
+        code = COMPARE_NAME.get(type(op))
+        if code is None:
+            return None
+        sides = []
+        for side in (left, right):
+            flag = self.bool_value(side)
+            sides.append(flag if flag is not None else self.constant(side))
+        a, b = sides
+        if a is None or b is None or isinstance(a, str) != isinstance(b, str):
+            return None
+        self.refuse_numpy(left, right)
+        if isinstance(a, str) and code in ("eq", "ne") and self.pandas:
+            return None
+        return bool(getattr(operator, code)(a, b))
+
+    def constant_membership(self, left: ast.expr, right: ast.expr) -> bool | None:
+        """``left in right`` for a constant ``left``, else None. A number or a
+        Bool is in a list when it equals a member that is not missing. A string
+        is in nothing in eval text, as pandas eval (it compares one-item lists),
+        and is a substring test in a Python function."""
+        flag = self.bool_value(left)
+        value = flag if flag is not None else self.constant(left)
+        if value is None:
+            return None
+        raw = dict.get(self.consts, right.id) if isinstance(right, ast.Name) else None
+        if isinstance(raw, _Unread) and left in raw.found:
+            return raw.found[left]
+        unread = isinstance(raw, _Unread) and not isinstance(value, str)
+        if unread:
+            # Python's `in` of the iterator itself, as pandas runs it: its own
+            # __contains__, or a read only up to the first match. An iterator an
+            # earlier line read is used up, as in pandas.
+            name = cast(ast.Name, right).id
+            uses = [
+                n
+                for n in ast.walk(self.node)
+                if isinstance(n, ast.Name) and isinstance(dict.get(self.consts, n.id), _Unread)
+            ]
+            taken = any(isinstance(v, _Unread) and v.taken for v in dict.values(self.consts))
+            if len(uses) > 1 or taken:
+                # Iterators can share a source (an alias, a map over another), and each
+                # use reads on from the last, in an order the lowering does not keep.
+                raise DFTUtilsTranspileError(
+                    f"`in` {self.shown.get(name, name)} with another iterator use has no single answer"
+                )
+            self.refuse_numpy(left)
+        else:
+            if isinstance(value, str):
+                text = self.constant(right)
+                if self.pandas and (isinstance(text, str) or self.is_list(right)):
+                    # pandas compares a list and a string by `==` and an array row by
+                    # row, so no one answer holds.
+                    raise DFTUtilsTranspileError(
+                        "a string constant `in` a constant has no engine form"
+                    )
+                return value in text if isinstance(text, str) else None
+            if not self.is_list(right):
+                return None
+            self.refuse_numpy(left, right)
+        if isinstance(value, float) and math.isnan(value):
+            # Python's `in` finds the same NaN object by identity, lost here.
+            raise DFTUtilsTranspileError("NaN `in` a constant has no single answer")
+        if unread:
+            held: Any = _Held([], cast(_Unread, raw).items)
+        else:
+            held = self.consts[right.id] if isinstance(right, ast.Name) else None
+        if isinstance(held, (_Held, Mapping)):
+            # Python's `in` of the container itself, as pandas eval runs it.
+            original = getattr(held, "original", None)
+            dtype: Any = getattr(original, "dtype", None)
+            dtype = getattr(dtype, "subtype", dtype)  # a SparseArray's values
+            variable = any(isinstance(n, ast.Name) for n in ast.walk(left))
+            if (
+                variable
+                and not isinstance(held, _Indexed)  # a Series' `in` reads its index
+                and getattr(dtype, "kind", "") == "f"
+                and getattr(dtype, "itemsize", 8) < 8
+            ):
+                # NumPy rounds a NumPy scalar by its own type, which is lost here.
+                raise DFTUtilsTranspileError(f"`in` a {dtype} array has no single answer")
+            container = held.original if isinstance(held, _Held) else held
+            maker = type(container).__module__.split(".")[0]
+            if variable and maker not in ("builtins", "numpy", "pandas"):
+                # A user type's own `in` may read the variable's type, also lost.
+                raise DFTUtilsTranspileError(
+                    f"`in` a {type(container).__name__} of a variable has no single answer"
+                )
+            flat = container.ravel() if maker == "numpy" and hasattr(container, "ravel") else ()
+            if any(type(v).__name__ == "NAType" for v in flat):
+                # NumPy compares every element and pd.NA has no truth value (older
+                # NumPy only warns and answers False).
+                raise DFTUtilsTranspileError("`in` a NumPy array with pd.NA has no answer")
+            try:
+                found = bool(value in container)
+                if unread:  # the lowering asks again, and the iterator moved on
+                    cast(_Unread, raw).found[left] = found
+                return found
+            except (TypeError, ValueError) as error:
+                shown = self.shown.get(cast(ast.Name, right).id, "a constant")
+                raise DFTUtilsTranspileError(f"`in` {shown} has no answer: {error}") from error
+        if (
+            not self.pandas
+            and isinstance(right, ast.Name)
+            and not isinstance(self.consts[right.id], (list, tuple, set, frozenset))
+        ):
+            return None  # Python's `in` on another collection, such as a Series, differs
+        for m in self.members(right, "`in`"):
+            if m is _Missing.NA:
+                # Python's `in` asks pd.NA == value, which has no truth value.
+                raise DFTUtilsTranspileError("`in` a constant reached pd.NA before a match")
+            if isinstance(m, (_Narrow, _Whole)):
+                # NumPy compares the member in its own type, lost here.
+                raise DFTUtilsTranspileError(
+                    f"`in` a list with a {m.dtype} member has no engine form"
+                )
+            if not isinstance(m, _Missing) and m == value:
+                return True
+        return False
+
+    def refuse_numpy(self, *nodes: ast.expr) -> None:
+        """Raise when a constant in ``nodes`` is a NumPy integer or a NumPy float
+        narrower than float64, whose compare NumPy runs in its own types."""
+        for node in nodes:
+            for n in ast.walk(node):
+                if not isinstance(n, ast.Name) or n.id in self.locals:
+                    continue
+                v = self.consts.get(n.id)
+                if isinstance(v, (_Narrow, _Whole)):
+                    raise DFTUtilsTranspileError(
+                        f"a compare of a {v.dtype} constant has no engine form"
+                    )
+
+    def is_none(self, n: ast.expr) -> bool:
+        """Whether ``n`` is ``None`` or a variable that holds it."""
+        if isinstance(n, ast.Constant):
+            return n.value is None
+        return (
+            isinstance(n, ast.Name)
+            and n.id in self.consts
+            and n.id not in self.locals
+            and self.consts[n.id] is None
+        )
+
+    def is_list(self, n: ast.expr) -> bool:
+        """Whether ``n`` is a literal list, tuple or set or a variable that holds
+        a collection that is not text."""
+        if isinstance(n, (ast.List, ast.Tuple, ast.Set)):
+            return True
+        if not (isinstance(n, ast.Name) and n.id in self.consts and n.id not in self.locals):
+            return False
+        given = self.consts[n.id]
+        return isinstance(given, Iterable) and not isinstance(given, (str, bytes, bytearray))
 
     def kind(self, n: ast.expr) -> str | None:
         """``"num"``, ``"text"`` or ``"bool"`` when the value type of a subtree is
@@ -477,23 +688,28 @@ class _Lowering:
                 return inner if inner == "bool" else None
             return inner if inner == "num" else None
         if isinstance(n, ast.BinOp):
-            sides = _same([self.kind(n.left), self.kind(n.right)])
-            if sides == "text" and isinstance(n.op, ast.Add):
+            sides = [self.kind(n.left), self.kind(n.right)]
+            if sides == ["text", "text"] and isinstance(n.op, ast.Add):
                 return "text"
-            return "num" if sides == "num" else None
+            joined = _joined(sides)
+            if joined == "bool" and isinstance(n.op, (ast.Add, ast.Mult)):
+                return "bool"  # the engine adds and multiplies Bools as or and and
+            return "num" if joined == "num" else None
         if isinstance(n, ast.IfExp):
             return _same([self.kind(n.body), self.kind(n.orelse)])
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
             args = [self.kind(a) for a in n.args]
             if n.func.id in ("int", "float", "len"):
                 return "num"
-            if n.func.id in ("abs", "round", "min", "max"):
+            if n.func.id in ("abs", "round"):
                 return _same(args)
+            if n.func.id in ("min", "max"):
+                return _joined(args)
             return None
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
             attr, target = n.func.attr, n.func.value
             if isinstance(target, ast.Name) and self.consts.get(target.id) is math:
-                return "num"
+                return "bool" if attr in _MATH_TESTS else "num"
             if attr in _BOOL_METHODS:
                 return "bool"
             if attr == _STR_PART or attr in _STR_MAP or attr == "replace":
@@ -639,6 +855,12 @@ class _Lowering:
     def compare_values(lv: Expr, code: str, rv: Expr, left: str | None, right: str | None) -> Expr:
         if left is not None and left == right:
             return _cmp(lv, code, rv)
+        # A Bool is 0 or 1 against a number; a difference could overflow at the
+        # Int64 and UInt64 limits.
+        if "bool" in (left, right) and "text" not in (left, right):
+            if left == "bool":
+                return _cmp(lv.cast("int64"), code, rv)
+            return _cmp(lv, code, rv.cast("int64"))
         # a < b  <=>  (a - b) < 0
         return _cmp(lv - rv, code, 0)
 
@@ -677,6 +899,8 @@ class _Lowering:
         return value.is_not_null() if negate else value.is_null()
 
     def membership(self, left: ast.expr, right: ast.expr, negate: bool) -> Expr:
+        if self.constant_membership(left, right) is not None:
+            raise DFTUtilsTranspileError("`in` of two constants")
         lv = self.scalar_or_expr(left)
         if isinstance(lv, str) and self.pandas:
             # pandas eval reads `"v" in s` as `s.isin(["v"])`.
@@ -687,7 +911,12 @@ class _Lowering:
             return ~self.expr(right).contains(lv) if negate else self.expr(right).contains(lv)
         if not isinstance(lv, Expr):
             raise DFTUtilsTranspileError("`in` needs a value on the left")
-        found = self.member_test(lv, self.kind(left), self.members(right, "`in`"))
+        if self.pandas and isinstance(self.constant(right), str):
+            # pandas eval reads `s in @v` with a string `v` as `s.isin([v])`.
+            members: list[_Member] = [cast(str, self.constant(right))]
+        else:
+            members = self.members(right, "`in`")
+        found = self.member_test(lv, self.kind(left), members)
         return ~found if negate else found
 
     def member_test(self, value: Expr, kind: str | None, members: list[_Member]) -> Expr:
@@ -739,6 +968,13 @@ class _Lowering:
             for v in given:
                 gap = _missing_kind(v)
                 values.append(v if gap is None else gap)
+            pandas_held = isinstance(given, _Held) and type(given.original).__module__.startswith(
+                "pandas"
+            )
+            if pandas_held and any(isinstance(v, _Missing) for v in values):
+                # pandas isin matches a null row by pd.NA in a pandas container
+                # by the dtypes of both sides, which the engine does not keep.
+                raise DFTUtilsTranspileError(f"{what} a pandas container with a missing value")
         else:
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
         if any(not isinstance(v, (_Missing, str, int, float)) for v in values):
@@ -821,19 +1057,33 @@ class _Lowering:
                 )
             return self.expr(split).str.get(at)
         method = split.func.attr
-        pat = self.constant(self._bind(method, split, ("pat",)).get("pat") or _missing(method))
+        args = self._bind(method, split, ("pat", "n"))
+        pat = self.constant(args.get("pat") or _missing(method))
+        # pandas takes None for no limit and a bool as 0 or 1.
+        limit = args.get("n")
+        flag = None if limit is None else self.bool_value(limit)
+        if limit is None or self.is_none(limit):
+            most: object = -1
+        else:
+            most = int(flag) if flag is not None else self.constant(limit)
+        if not isinstance(most, int):
+            raise DFTUtilsTranspileError(f"{method} n= needs a whole number")
         if not isinstance(pat, str) or not pat:
             raise DFTUtilsTranspileError(f"{method} needs a literal, non-empty separator")
-        # pandas reads a longer split separator as a regex, and an rsplit separator
-        # that overlaps itself finds other parts than a split from the left.
+        # pandas reads a longer split separator as a regex.
+        if method == "split" and len(pat) > 1 and most < -1:
+            # pandas splits a longer separator by a regex, which reads n < -1 as no split.
+            raise DFTUtilsTranspileError(
+                f"split n={most} with a longer separator has no engine form"
+            )
         if method == "split" and len(pat) > 1 and any(c in _REGEX_CHARS for c in pat):
             raise DFTUtilsTranspileError("split needs a separator with no regex character")
-        if method == "rsplit" and any(pat[:k] == pat[-k:] for k in range(1, len(pat))):
-            raise DFTUtilsTranspileError("rsplit needs a separator that cannot overlap itself")
         at = self.constant(index)
         if not isinstance(at, int):
             raise DFTUtilsTranspileError(".str[i] needs a literal whole number")
-        return self.expr(split.func.value).split(pat).get(at)
+        value = self.expr(split.func.value)
+        parts = value.rsplit(pat, n=most) if method == "rsplit" else value.split(pat, n=most)
+        return parts.get(at)
 
     def method(self, target: Expr, method: str, n: ast.Call) -> Expr | None:
         """The pandas methods with an engine form beyond the string and null
@@ -942,11 +1192,26 @@ class _Lowering:
                 if not any(isinstance(v, Expr) for v in vals):
                     raise DFTUtilsTranspileError(f"{name} of constants only")
                 kinds = [self.kind(a) for a in args]
-                same = kinds[0] if all(k == kinds[0] for k in kinds) else None
+                if _joined(kinds) == "num" and "bool" in kinds:
+                    # A Bool is 1 or 0 here, in the integer type a UInt64 column needs.
+                    wide = any(
+                        self.field_name(x) in self.unsigned
+                        for a in args
+                        for x in ast.walk(a)
+                        if isinstance(x, ast.expr)
+                    )
+                    vals = [
+                        v.cast("uint64" if wide else "int64")
+                        if k == "bool" and isinstance(v, Expr)
+                        else v
+                        for v, k in zip(vals, kinds)
+                    ]
+                    kinds = ["num" if k == "bool" else k for k in kinds]
                 out = vals[0] if isinstance(vals[0], Expr) else lit(vals[0])
-                for v in vals[1:]:
+                for i, v in enumerate(vals[1:], 1):
                     ve = v if isinstance(v, Expr) else lit(v)
-                    cond = self.compare_values(out, "lt" if name == "min" else "gt", ve, same, same)
+                    code = "lt" if name == "min" else "gt"
+                    cond = self.compare_values(out, code, ve, _joined(kinds[:i]), kinds[i])
                     out = Select(cond, out, ve)
                 return out
             if name == "int" and len(args) == 1:
@@ -965,10 +1230,13 @@ class _Lowering:
             )
         if isinstance(f, ast.Attribute):
             if isinstance(f.value, ast.Name) and self.consts.get(f.value.id) is math:
-                op = _MATH.get(f.attr)
-                if op is None or len(n.args) != 1:
+                op = _MATH.get(f.attr) or _MATH_TESTS.get(f.attr)
+                if (op is None and f.attr != "fabs") or len(n.args) != 1:
                     raise DFTUtilsTranspileError(f"math.{f.attr} has no engine form")
-                return cast("Expr", getattr(self.expr(n.args[0]), op)())
+                value = self.expr(n.args[0])
+                if op is None:
+                    return value.cast("float64").abs()
+                return cast("Expr", getattr(value, op)())
             if f.attr == _STR_PART and self.func is None and len(n.args) == 1:
                 return self.split_part(f.value, n.args[0])
             if f.attr == _STR_PART:
@@ -1050,6 +1318,14 @@ def _cmp(e: Expr, code: str, value: Expr | int | float | str) -> Expr:
     return {"lt": e.__lt__, "le": e.__le__, "gt": e.__gt__, "ge": e.__ge__, "eq": e.eq, "ne": e.ne}[
         code
     ](value)
+
+
+def _joined(kinds: list[str | None]) -> str | None:
+    """The kind of a value made from values of ``kinds``: a number when Bools
+    meet numbers (they are 1 and 0), else the one kind of all, else None."""
+    if "num" in kinds and set(kinds) <= {"num", "bool"}:
+        return "num"
+    return _same(kinds)
 
 
 def _same(kinds: list[str | None]) -> str | None:
@@ -1163,12 +1439,110 @@ def _tokens(source: str) -> list[tokenize.TokenInfo]:
         raise SyntaxError(str(e.args[0])) from None
 
 
+class _Narrow(float):
+    """A NumPy float scalar narrower than float64, as a Python float that keeps
+    its type name, since NumPy compares it with a Python float in its own type."""
+
+    def __new__(cls, value: float, dtype: str) -> _Narrow:
+        out = super().__new__(cls, value)
+        out.dtype = dtype
+        return out
+
+    dtype: str
+
+
+class _Whole(int):
+    """A NumPy integer scalar as a Python int that keeps its type name, since
+    NumPy compares it with a Python float in float64, not exactly."""
+
+    def __new__(cls, value: int, dtype: str) -> _Whole:
+        out = super().__new__(cls, value)
+        out.dtype = dtype
+        return out
+
+    dtype: str
+
+
 def _scalar(value: object) -> object:
     """A NumPy scalar as the Python value it holds; anything else as it is."""
     if isinstance(value, (bool, int, float, str)):
         return value
+    _refuse_masked(value)
     item = getattr(value, "item", None)
-    return item() if callable(item) and getattr(value, "shape", None) == () else value
+    if not (callable(item) and getattr(value, "shape", None) == ()):
+        return value
+    if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
+        # A 0-d array as its NumPy scalar, which keeps NumPy's compare rules.
+        value = cast(Any, value)[()]
+        _refuse_masked(value)
+        item = getattr(value, "item", None)
+        if isinstance(value, (bool, int, float, str)) or not (
+            callable(item) and getattr(value, "shape", None) == ()
+        ):
+            return value  # a Python object from an object array, such as a Decimal
+    dtype: Any = getattr(value, "dtype", None)
+    kind = getattr(dtype, "kind", "")
+    if kind == "f" and getattr(dtype, "itemsize", 8) < 8:
+        return _Narrow(item(), str(dtype))
+    if kind in ("i", "u"):
+        return _Whole(item(), str(dtype))
+    return item()
+
+
+class _Held(list):  # type: ignore[type-arg]
+    """The values of a container that is not a list or a tuple, with the
+    container, whose own ``in`` (an index lookup, a hash, a NumPy compare)
+    differs from a list's."""
+
+    def __init__(self, values: Iterable[object], original: object) -> None:
+        super().__init__(values)
+        self.original: Any = original
+
+
+class _Indexed(_Held):
+    """The values of a pandas Series, whose ``in`` looks up its index."""
+
+
+def _refuse_masked(value: object) -> None:
+    """Raise for a NumPy masked array or the masked constant, whose masked items
+    pandas reads by their data and NumPy by the mask."""
+    if type(value).__module__.startswith("numpy.ma"):
+        raise DFTUtilsTranspileError("a NumPy masked array has no engine form")
+
+
+class _Unread:
+    """An iterator variable left unread, so a function call gets it as given; the
+    engine reads it once, on its first use, into the list form."""
+
+    def __init__(self, items: Iterator[object]) -> None:
+        self.items = items
+        self.read: object = None
+        self.found: dict[ast.expr, bool] = {}  # each `in` of a constant, by its left node
+        self.taken = False  # a function call got it, before the lowering ran
+
+    def value(self) -> object:
+        if self.read is None:
+            listed = list(self.items)
+            self.read = _Held([_scalar(v) for v in listed], listed)
+        return self.read
+
+
+class _Consts(Dict[str, object]):
+    """The lowering's constants, which read an :class:`_Unread` iterator on use."""
+
+    def __getitem__(self, key: str) -> object:
+        v = super().__getitem__(key)
+        return v.value() if isinstance(v, _Unread) else v
+
+    def get(self, key: str, default: object = None) -> object:  # ty: ignore[incompatible-method-override]
+        return self[key] if key in self else default
+
+
+class _Opaque:
+    """A variable only a function call can take, as given; the engine refuses it."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
 
 
 def _plain(value: object) -> object:
@@ -1176,10 +1550,30 @@ def _plain(value: object) -> object:
     list of them. A NumPy scalar or array, a Series and a pandas Index become one."""
     if isinstance(value, (bool, int, float, str, bytes, bytearray, Mapping)):
         return value
-    for to_list in ("to_list", "tolist"):
+    _refuse_masked(value)
+    if type(value).__name__ == "Series" and type(value).__module__.startswith("pandas"):
+        return _Indexed(cast(Any, value).to_list(), value)
+    if isinstance(value, (list, tuple)):
+        listed = [_scalar(v) for v in value]
+        return listed if type(value) in (list, tuple) else _Held(listed, value)
+    if isinstance(value, Iterator):
+        return _Unread(value)  # read on first engine use, as pandas reads it
+    if getattr(value, "shape", None) == ():
+        out = _scalar(value)  # a NumPy scalar or 0-d array
+        if out is not value and isinstance(out, Iterable) and not isinstance(out, (str, bytes)):
+            # Its `in` and compares run on the boxed array, not on the container.
+            return _Opaque("a 0-d array that holds a container")
+        return out
+    for to_list in ("tolist", "to_list"):
         fn = getattr(value, to_list, None)
         if callable(fn):
-            return fn()
+            listed = fn()
+            return _Held(listed, value) if isinstance(listed, list) else listed
+    if isinstance(value, (set, frozenset)):
+        return _Held([_scalar(v) for v in value], value)
+    if isinstance(value, Iterable) and hasattr(type(value), "__contains__"):
+        # Its own `in` may differ from a list's, such as a UserList subclass.
+        return _Held([_scalar(v) for v in value], value)
     if isinstance(value, Iterable):
         return [_scalar(v) for v in value]
     return _scalar(value)
@@ -1239,6 +1633,71 @@ def resolve_at(
     return str(tokenize.untokenize(out)), values, shown
 
 
+# The calls the lowering maps to engine kernels, so a Python function of the same
+# name in local_dict does not replace them.
+_ENGINE_CALLS = frozenset({"abs", "min", "max", "int", "float", "len", "round"})
+
+
+def bare_calls(source: str, names: Mapping[str, Any], columns: Collection[str]) -> str:
+    """``source`` with an ``@`` before each bare call ``f(...)`` or
+    ``mod.f(...)`` of a function or a module in ``names``, so it runs as the
+    ``@`` call does; ``@math.f`` keeps its engine form. A column, a name an
+    earlier line assigns and a call the lowering maps (``abs``, ``max``, ...) are
+    left as they are."""
+    if not names:
+        return source
+    starts = [0]
+    for line in io.StringIO(source).readlines():
+        starts.append(starts[-1] + len(line))
+    tokens = [t for t in _tokens(source) if t.type not in (tokenize.NL, tokenize.COMMENT)]
+    offsets = []
+
+    def op(i: int, text: str) -> bool:
+        return 0 <= i < len(tokens) and tokens[i].type == tokenize.OP and tokens[i].string == text
+
+    assigned: set[str] = set()  # columns an earlier line made
+    head: list[str] = []  # names before a top-level `=` of this line
+    targets: list[str] = []  # names this line assigns, columns after it runs
+    in_head, depth = True, 0
+    for i, tok in enumerate(tokens):
+        if tok.type == tokenize.NEWLINE or op(i, ";"):
+            assigned.update(targets)
+            head, targets, in_head, depth = [], [], True, 0
+        elif op(i, "(") or op(i, "["):
+            depth += 1
+        elif op(i, ")") or op(i, "]"):
+            depth -= 1
+        elif in_head and depth == 0 and op(i, "="):
+            targets, in_head = head, False
+        elif in_head and tok.type == tokenize.NAME:
+            head.append(unicodedata.normalize("NFKC", tok.string))
+        if (
+            tok.type != tokenize.NAME
+            or keyword.iskeyword(tok.string)
+            or tok.string in _ENGINE_CALLS
+            or tok.string in columns
+            or unicodedata.normalize("NFKC", tok.string) in assigned
+            or op(i - 1, "@")
+            or op(i - 1, ".")
+        ):
+            continue
+        value = names.get(tok.string)
+        if op(i + 1, "(") and callable(value):
+            pass
+        elif not (
+            isinstance(value, types.ModuleType)
+            and op(i + 1, ".")
+            and i + 2 < len(tokens)
+            and tokens[i + 2].type == tokenize.NAME
+            and op(i + 3, "(")
+        ):
+            continue
+        offsets.append(starts[tok.start[0] - 1] + tok.start[1])
+    for at in reversed(offsets):
+        source = source[:at] + "@" + source[at:]
+    return source
+
+
 class PythonCall(NamedTuple):
     """An ``@f(...)`` call in eval text: its span in the text, the function and
     the source text of each positional and keyword argument."""
@@ -1270,12 +1729,20 @@ def python_calls(source: str, variables: Mapping[str, Any]) -> list[PythonCall]:
 
     found: list[PythonCall] = []
 
+    def callee(n: ast.Call) -> object:
+        """The function of ``@f(...)``, or of ``@mod.f(...)`` for a module other
+        than ``math``, whose functions lower to engine kernels."""
+        if isinstance(n.func, ast.Name):
+            return variables.get(n.func.id)
+        if isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+            owner = variables.get(n.func.value.id)
+            if isinstance(owner, types.ModuleType) and owner is not math:
+                return getattr(owner, n.func.attr, None)
+        return None
+
     def visit(n: ast.AST) -> None:
-        if (
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and callable(variables.get(n.func.id))
-        ):
+        func = callee(n) if isinstance(n, ast.Call) else None
+        if isinstance(n, ast.Call) and callable(func):
             if any(isinstance(a, ast.Starred) for a in n.args) or any(
                 k.arg is None for k in n.keywords
             ):
@@ -1287,7 +1754,7 @@ def python_calls(source: str, variables: Mapping[str, Any]) -> list[PythonCall]:
                 PythonCall(
                     offset(n.lineno, n.col_offset),
                     offset(n.end_lineno, n.end_col_offset),
-                    cast("Callable[..., object]", variables[n.func.id]),
+                    func,
                     [text(a) for a in n.args],
                     {cast(str, k.arg): text(k.value) for k in n.keywords},
                 )

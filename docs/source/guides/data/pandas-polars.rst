@@ -433,13 +433,37 @@ These forms are supported.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
 - ``x is None``.
 - ``abs``, ``min``, ``max``, ``int``, ``float``, ``round`` (whole numbers) and ``len``.
-- ``math.sqrt``, ``log``, ``exp``, ``floor`` and ``ceil``.
+- The one-argument ``math`` functions, such as ``math.sqrt``, ``log1p``, ``sin`` and ``floor``.
+  Outside the domain they give NaN or an infinity, as numpy.
 - The string methods ``lower``, ``upper``, ``strip``, ``lstrip``, ``rstrip``, ``startswith``, ``endswith``, ``replace`` and ``contains``.
-- ``x.str.split(sep).str[i]`` and ``rsplit`` for one part, null past the end.
+- ``x.str.split(sep).str[i]`` and ``rsplit`` for one part, null past the end, each with ``n``.
   A ``split`` separator of two or more characters has no regex character, where pandas reads it as a regex.
-  An ``rsplit`` separator cannot overlap itself, such as ``"##"``.
 - ``@name`` for a Python variable.
   It can be a number, a string, a bool, a list, a NumPy array or a Series.
+- ``@f(...)`` and ``@np.sqrt(...)`` call a Python function on the Series of their arguments.
+  The function gives a Series or a 1-D NumPy array of the frame's length, or a scalar.
+- A bare ``f(...)`` or ``np.sqrt(...)`` of a function or a module in ``local_dict`` is the same call.
+  ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and ``math`` keep their engine forms.
+- A number constant ``in`` a list, such as ``x > 1 and 1 in [1, 2]``, inside a larger expression.
+  A string constant ``in`` a constant raises, as pandas gives an answer that depends on the container.
+- A compare of two number, Bool or string constants, such as ``b and "a" < "b"``, is a Bool constant inside a larger expression.
+  ``==`` and ``!=`` of two string constants raise, as pandas gives False for ``"a" == "a"``.
+- A NumPy ufunc such as ``@np.equal(x, 3)`` runs on the exact values and gives null where an argument is null.
+  As in pandas, ``@np.power(x, 0)`` is 1 and ``@np.bitwise_or(b, True)`` is True on a null row.
+  A NaN result is null, as pandas reads it on a nullable column, except from ``negative``, ``positive`` and ``absolute``.
+  A null row runs on the value pandas stores there (NaN, 1 or False), and an operator ufunc such as ``np.divide`` ignores NumPy float errors, as in pandas.
+  On a column, a ufunc takes only Bool, Int64, UInt64 and Float64 columns with no NaN, Python Bools and real numbers, NumPy arrays of these four types with one value per row and no NaN, lists or tuples of one Python Bool or real number type, each below 2**63 in size, in the arithmetic and compare ufuncs, and a nested call only when it is a NumPy ufunc of a column.
+  It raises for other values, such as a narrower column type, a NumPy scalar, text, a null, a NaN or a pandas Series, as pandas promotes them in other ways, and where pandas and NumPy give different answers:
+  ``bitwise_and``, ``bitwise_or`` or ``bitwise_xor`` of a Bool and a number,
+  ``divide``, ``floor_divide``, ``remainder`` or ``power`` of a Bool column,
+  ``floor_divide`` or ``remainder`` of whole numbers by a divisor column, array or list that holds a zero, and ``fmod`` of whole numbers by any zero,
+  an unsigned integer column or array with a signed or Bool column or array, a list on an unsigned column, a result that is not Bools or numbers,
+  a keyword argument such as ``out=``, a ufunc that does not give one value per row such as ``matmul`` or ``divmod``,
+  and a list or array of another length than the frame.
+  A variable reaches the function as given, so a NumPy array keeps its own dtype, as in pandas.
+  On NumPy arrays alone it gives the NumPy answer, as pandas does.
+  An argument is a constant, a variable or column text; a constant phrase such as ``1 in [1]`` raises.
+  Another function gets the Series, where NumPy reads a null as NaN.
 - ``x.isna()``, ``isnull()``, ``notna()`` and ``notnull()``.
 
 Nulls propagate as the column operators

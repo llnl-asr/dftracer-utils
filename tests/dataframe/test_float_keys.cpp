@@ -89,10 +89,10 @@ TEST_CASE("group_agg keys a Float32 as 0.0 and every NaN as one value") {
                              static_cast<std::int64_t>(k.size()));
     const DataFrame r = count_by(sk);
     CHECK(r.num_rows() == 3);
-    // The group-by writes a float key as Float64.
-    REQUIRE(r.column("k").type() == TypeId::Float64);
-    CHECK(count_where<double>(r, [](double x) { return x == 0.0; }) == 3);
-    CHECK(count_where<double>(r, [](double x) { return std::isnan(x); }) == 3);
+    // The group-by keeps the key's own type.
+    REQUIRE(r.column("k").type() == TypeId::Float32);
+    CHECK(count_where<float>(r, [](float x) { return x == 0.0f; }) == 3);
+    CHECK(count_where<float>(r, [](float x) { return std::isnan(x); }) == 3);
 }
 
 TEST_CASE(

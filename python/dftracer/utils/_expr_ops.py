@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import TYPE_CHECKING, Collection, cast
+from typing import TYPE_CHECKING, Collection, Literal, cast
 
 from . import dftracer_utils_ext as _ext
-from ._agg import free_name
+from ._agg import free_name, free_names
 from ._dataframe import DataFrame
 from ._enums import DIFF_TAKES, DURATION_ONLY, EPOCH_NS, DType, dt_unit, refuse_scan, rule_to_units
 from ._eval import Columnar, Source, unwrap_source_columns
@@ -238,9 +238,9 @@ def _eager_agg_over(columns: dict[str, Series], spec: ColumnOp, temps: Collectio
         first = next(iter(columns.values()))
         return first.full_like(float(v))
     row = free_name("__dftu_over_row__", [*frame._names(), value])
-    for k in keys:  # the group-by widens a Float32 key, the join wants it back
-        if frame[k].dtype == DType.FLOAT32 and grouped[k].dtype != DType.FLOAT32:
-            grouped = grouped.with_column(k, grouped[k].cast(DType.FLOAT32))
+    for k in keys:  # the group-by widens a narrow key, the join wants it back
+        if grouped[k].dtype != frame[k].dtype:
+            grouped = grouped.with_column(k, grouped[k].cast(frame[k].dtype))
     # A null key is a group of its own, as in polars, so its rows match it.
     joined = (
         frame.with_row_index(row)
@@ -308,6 +308,18 @@ def lower_column_ops(
     return plan, rewritten, temps
 
 
+# The key type a group-by gives back for each narrow key type.
+_WIDE: dict[DType, Literal["int64", "uint64", "float64"]] = {
+    DType.INT8: "int64",
+    DType.INT16: "int64",
+    DType.INT32: "int64",
+    DType.UINT8: "uint64",
+    DType.UINT16: "uint64",
+    DType.UINT32: "uint64",
+    DType.FLOAT32: "float64",
+}
+
+
 def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
     assert spec.agg is not None
     keys = spec.over or []
@@ -325,8 +337,20 @@ def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
         agg = copy.copy(agg)
         agg.value = Col(value)
     grouped = cast("LazyGroupBy", indexed.group_by(keys, dropna=False)).agg(agg.alias(name))
-    joined = indexed.join(grouped, on=keys, how="left", nulls_equal=True).sort_by(row)
-    return joined.drop(row, value) if computed else joined.drop(row)
+    # The group-by gives a narrow key back widened while the plan schema keeps
+    # the narrow type, so the join meets it on a widened copy.
+    schema = indexed.schema
+    wide = {k: _WIDE[schema[k]] for k in keys if schema.get(k) in _WIDE}
+    temps = dict(
+        zip(wide, free_names((f"__dftu_over_{k}__" for k in wide), [*indexed.columns, name]))
+    )
+    if temps:
+        indexed = indexed.with_columns(**{t: Col(k).cast(wide[k]) for k, t in temps.items()})
+        # A copy, not rename(): a join cannot find a renamed key of this group-by.
+        grouped = grouped.with_columns(**{t: Col(k) for k, t in temps.items()}).drop(*temps)
+    on = [temps.get(k, k) for k in keys]
+    joined = indexed.join(grouped, on=on, how="left", nulls_equal=True).sort_by(row)
+    return joined.drop(row, *temps.values(), *([value] if computed else []))
 
 
 def _lazy_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:

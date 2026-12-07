@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -17,7 +18,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -137,10 +137,10 @@ inline bool try_append_struct_cell(dstd::String& key, const Series& c,
 
 /// Append an exact byte encoding of cell `i` of `c` to `key`: a null flag then
 /// the raw bytes (length-prefixed for byte-domain cells), so distinct cells
-/// never collide and equal cells always match (-0.0 matches 0.0). The building
-/// block for row dedupe keys. A flat Struct keys by field name
-/// (try_append_struct_cell). Returns false, with the column type in `refused`,
-/// for any other nested column; `key` is then unfinished.
+/// never collide and equal cells always match (-0.0 matches 0.0, NaN matches
+/// any NaN). The building block for row dedupe keys. A flat Struct keys by
+/// field name (try_append_struct_cell). Returns false, with the column type in
+/// `refused`, for any other nested column; `key` is then unfinished.
 inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
                             TypeId& refused) {
     if (c.handle()->is_chunked()) {
@@ -183,26 +183,11 @@ inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
     }
     const std::size_t w = byte_width(t).value_or(0);
     const std::uint8_t* cell = d + static_cast<std::size_t>(i) * w;
-    // -0.0 keys as 0.0, the one value unique() and group_by see.
-    if (t == TypeId::Float64) {
-        double v;
-        std::memcpy(&v, cell, sizeof(v));
-        if (v == 0.0) v = 0.0;
-        key.append(reinterpret_cast<const char*>(&v), sizeof(v));
-        return true;
-    }
-    if (t == TypeId::Float32) {
-        float v;
-        std::memcpy(&v, cell, sizeof(v));
-        if (v == 0.0f) v = 0.0f;
-        key.append(reinterpret_cast<const char*>(&v), sizeof(v));
-        return true;
-    }
-    if (t == TypeId::Float16) {
-        std::uint16_t h;
-        std::memcpy(&h, cell, sizeof(h));
-        if ((h & 0x7fffu) == 0) h = 0;
-        key.append(reinterpret_cast<const char*>(&h), sizeof(h));
+    if (t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64) {
+        // Keyed as unique() and group_by key it: -0.0 is 0.0, NaNs are one.
+        const std::uint64_t bits =
+            canonical_float_at(cell, static_cast<unsigned>(w));
+        key.append(reinterpret_cast<const char*>(&bits), w);
         return true;
     }
     key.append(reinterpret_cast<const char*>(cell), w);

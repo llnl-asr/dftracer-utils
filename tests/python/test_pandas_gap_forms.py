@@ -1105,12 +1105,42 @@ def test_a_lazy_pivot_finds_the_cells_of_every_float_width(dtype, values):
     assert sorted(cells) == [7, 8]
 
 
-@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
-def test_an_eager_over_aggregate_groups_by_every_float_width(dtype):
-    key = np.array([1.5, 2.5, 1.5], dtype=dtype)
+_KEY_TYPES = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32"]
+
+
+@pytest.mark.parametrize("dtype", [*_KEY_TYPES, "float16", "float32", "float64"])
+def test_an_over_aggregate_groups_by_every_key_width(dtype):
+    key = np.array([1, 2, 1], dtype=dtype)
     df = DataFrame({"k": Series.from_numpy(key), "v": [1, 2, 3]})
-    got = df.with_columns(t=col("v").sum().over("k"))
-    assert got["t"].to_list() == [4, 2, 4]
+    for frame, run in _both(df):
+        got = run(frame.with_columns(t=col("v").sum().over("k"), u=(col("v") * 2).sum().over("k")))
+        assert got.columns == ["k", "v", "t", "u"]
+        assert got["k"].dtype == df["k"].dtype
+        assert got["t"].to_list() == [4, 2, 4]
+        assert got["u"].to_list() == [8, 4, 8]
+
+
+def test_an_over_aggregate_groups_a_null_narrow_key():
+    key = Series.from_arrow(pa.array([1, None, 1, None], type=pa.int8()))
+    df = DataFrame({"k": key, "v": [1, 2, 3, 4]})
+    for frame, run in _both(df):
+        assert run(frame.with_columns(t=col("v").sum().over("k")))["t"].to_list() == [4, 6, 4, 6]
+
+
+def test_a_lazy_pivot_keys_every_nan_as_one_value():
+    payload = np.array([0x7FC00123], dtype=np.uint32).view(np.float32)[0]
+    on = np.array([payload, np.float32(1.5), -np.float32("nan")], dtype=np.float32)
+    df = DataFrame({"x": ["a", "b", "b"], "on": Series.from_numpy(on), "v": [7, 8, 9]})
+    want = df.pivot("x", "on", "v").to_dict()
+    assert want["nan"] == [7, 9]
+    assert df.lazy().pivot("x", "on", "v").collect().to_dict() == want
+
+
+def test_a_lazy_pivot_of_only_null_values_gives_the_index_alone():
+    on = Series.from_arrow(pa.array([None, None], type=pa.string()))
+    df = DataFrame({"x": ["a", "b"], "on": on, "v": [7, 9]})
+    assert df.pivot("x", "on", "v").to_dict() == {"x": ["a", "b"]}
+    assert df.lazy().pivot("x", "on", "v").collect().to_dict() == {"x": ["a", "b"]}
 
 
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():

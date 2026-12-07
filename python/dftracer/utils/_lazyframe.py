@@ -1286,7 +1286,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         assert isinstance(traced, Expr)
         if not has_agg_leaf(traced):
             return self._plan.with_column("value", traced).select("value")
-        rewritten, aggs = split_aggs(traced)
+        rewritten, aggs = split_aggs(traced, self._plan.columns)
         row_cols = [c for c in collect_columns(traced) if c in self._plan.columns]
         if not row_cols:
             grouped = self.agg(*aggs)
@@ -1315,7 +1315,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
             c for c in collect_columns(traced) if c in self._plan.columns
         ]:
             raise TypeError("filter: the group function must return a condition over aggregates")
-        rewritten, aggs = split_aggs(traced)
+        rewritten, aggs = split_aggs(traced, self._plan.columns)
         if not self._keys:
             raise TypeError("filter: the group-by has no keys; use LazyFrame.filter")
         keep = self.agg(*aggs).filter(rewritten).select(*self._keys)

@@ -1082,6 +1082,18 @@ def test_a_pivot_refuses_two_values_that_give_one_column_name():
         df.lazy().pivot("x", "on", "v").collect()
 
 
+def test_a_pivot_keys_negative_zero_as_zero():
+    for data in (
+        {"x": ["a", "b"], "on": [-0.0, 0.0], "v": [7, 8]},
+        {"x": ["a", "a"], "on": [0.0, -0.0], "v": [7, 8]},
+    ):
+        df = DataFrame(data)
+        want = pd.DataFrame(data).pivot_table("v", "x", "on", aggfunc="first").reset_index()
+        for got in (df.pivot("x", "on", "v"), df.lazy().pivot("x", "on", "v").collect()):
+            assert got["x"].to_list() == want["x"].tolist()
+            assert got[got.columns[1]].to_list() == want[want.columns[1]].tolist()
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

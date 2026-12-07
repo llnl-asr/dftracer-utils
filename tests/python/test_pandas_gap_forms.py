@@ -1143,6 +1143,49 @@ def test_a_lazy_pivot_of_only_null_values_gives_the_index_alone():
     assert df.lazy().pivot("x", "on", "v").collect().to_dict() == {"x": ["a", "b"]}
 
 
+def _pivot_shape(frame, agg):
+    out = frame.pivot("x", "on", "v", agg)
+    return out.to_dict(), [out[c].dtype for c in out.columns]
+
+
+@pytest.mark.parametrize("agg", ["first", "last", "sum", "mean", "count", "max"])
+@pytest.mark.parametrize(
+    "index",
+    [pa.nulls(2, pa.int8()), pa.nulls(2, pa.string()), pa.array([1, 2], pa.int8())],
+    ids=["null-int8", "null-string", "int8"],
+)
+@pytest.mark.parametrize("on", [[None, None], ["a", "b"]], ids=["null-on", "on"])
+def test_a_lazy_pivot_gives_the_eager_columns_and_types(index, on, agg):
+    df = DataFrame(
+        {
+            "x": Series.from_arrow(index),
+            "on": on,
+            "v": Series.from_arrow(pa.array([7, 9], pa.int32())),
+        }
+    )
+    lazy = df.lazy().pivot("x", "on", "v", agg).collect()
+    assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, agg)
+
+
+def test_a_lazy_pivot_of_no_rows_gives_the_index_alone():
+    df = DataFrame(
+        {
+            "x": Series.from_arrow(pa.array([], pa.int8())),
+            "on": Series.from_arrow(pa.array([], pa.string())),
+            "v": Series.from_arrow(pa.array([], pa.int32())),
+        }
+    )
+    lazy = df.lazy().pivot("x", "on", "v").collect()
+    assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
+
+
+def test_a_lazy_pivot_joins_back_on_a_narrow_index():
+    x = Series.from_arrow(pa.array([1, 2], pa.int8()))
+    df = DataFrame({"x": x, "on": ["a", "b"], "v": [7, 9]})
+    wide = df.lazy().pivot("x", "on", "v").collect()
+    assert df.join(wide, on="x")["a"].to_list() == [7, None]
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

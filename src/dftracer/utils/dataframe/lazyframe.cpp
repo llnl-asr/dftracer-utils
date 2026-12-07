@@ -2982,6 +2982,9 @@ struct GroupByDynamicOp {
 };
 struct PivotOp {
     dstd::String index, on, values, agg;
+    // The planned index, on and values fields, for typed output when no row
+    // reaches the pivot; empty when one of them is not in the schema.
+    dstd::Vector<Field> fields;
 };
 struct ToDummiesOp {
     dstd::String column;
@@ -4882,7 +4885,7 @@ CursorResult make_cursor(const LazyOp& op, dstd::UniquePtr<Cursor> in,
             },
             [&](const PivotOp& o) -> CursorResult {
                 return make_pivot(std::move(in), budget, own_sch(), o.index,
-                                  o.on, o.values, o.agg);
+                                  o.on, o.values, o.agg, o.fields);
             },
             [&](const ToDummiesOp& o) -> CursorResult {
                 return dstd::make_unique<ToDummiesCursor>(std::move(in), budget,
@@ -5874,8 +5877,14 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
 
 LazyFrame LazyFrame::pivot(dstd::String index, dstd::String on,
                            dstd::String values, dstd::String agg) const {
-    return with_op(LazyOp{PivotOp{std::move(index), std::move(on),
-                                  std::move(values), std::move(agg)}});
+    const Schema in = output_schema();
+    dstd::Vector<Field> fields;
+    for (const dstd::String* name : {&index, &on, &values})
+        if (const Field* f = find_field(in, *name)) fields.push_back(*f);
+    if (fields.size() != 3) fields.clear();
+    return with_op(
+        LazyOp{PivotOp{std::move(index), std::move(on), std::move(values),
+                       std::move(agg), std::move(fields)}});
 }
 
 LazyFrame LazyFrame::to_dummies(dstd::String column) const {

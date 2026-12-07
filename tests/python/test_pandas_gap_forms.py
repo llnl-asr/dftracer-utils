@@ -1094,6 +1094,17 @@ def test_a_pivot_keys_negative_zero_as_zero():
             assert got[got.columns[1]].to_list() == want[want.columns[1]].tolist()
 
 
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("values", [[-0.0, 0.0], [1.0, 2.0]])
+def test_a_lazy_pivot_finds_the_cells_of_every_float_width(dtype, values):
+    on = Series.from_numpy(np.array(values, dtype=dtype))
+    df = DataFrame({"x": ["a", "b"], "on": on, "v": [7, 8]})
+    want = df.pivot("x", "on", "v").to_dict()
+    assert df.lazy().pivot("x", "on", "v").collect().to_dict() == want
+    cells = [v for name, column in want.items() if name != "x" for v in column if v is not None]
+    assert sorted(cells) == [7, 8]
+
+
 def test_a_group_apply_keeps_its_hidden_columns_apart_from_frame_columns():
     df = DataFrame({"k": [1, 1, 2], "v": [2, 10, 5], "__dftu_agg_0__": [7, 7, 7]})
     for frame in (df, df.lazy()):

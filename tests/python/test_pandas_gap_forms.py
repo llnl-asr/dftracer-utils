@@ -1220,6 +1220,16 @@ def test_a_lazy_pivot_of_no_rows_takes_a_fixed_size_binary_column(column):
     assert (lazy.to_dict(), [lazy[c].dtype for c in lazy.columns]) == _pivot_shape(df, "first")
 
 
+@pytest.mark.parametrize("dtype", [pa.binary(3), pa.binary(), pa.large_string()])
+def test_a_lazy_join_of_no_matches_keeps_its_typed_columns(dtype):
+    left = DataFrame({"k": [1], "v": Series.from_arrow(pa.array([b"abc"], pa.binary(3)))})
+    right = DataFrame({"k": [2], "w": Series.from_arrow(pa.array([None], dtype))})
+    eager = left.join(right, on="k")
+    lazy = left.lazy().join(right.lazy(), on="k").collect()
+    assert lazy.to_dict() == eager.to_dict() == {"k": [], "v": [], "w": []}
+    assert [lazy[c].dtype for c in lazy.columns] == [eager[c].dtype for c in eager.columns]
+
+
 def test_a_lazy_pivot_of_no_rows_refuses_a_list_on_column_as_eager_does():
     df = _no_rows("on", pa.list_(pa.int64()))
     with pytest.raises(DFTUtilsValueError):

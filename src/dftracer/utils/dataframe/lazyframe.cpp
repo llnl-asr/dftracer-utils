@@ -6352,23 +6352,13 @@ dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf) {
     DataFrame frame;
     for (const Field& field : schema.fields) {
         const DataType& dt = field.type;
-        static constexpr std::uint64_t NO_BYTES = 0;
-        if (field.name == REST_COLUMN || !dt.fields.empty())
+        if (field.name == REST_COLUMN || !dt.fields.empty() ||
+            dt.id == TypeId::Unknown)
             return dstd::nullopt;
-        Series column;
-        if (dt.id != TypeId::Unknown && byte_width(dt.id).has_value())
-            column = Series::flat(dt.id, &NO_BYTES, 0);
-        else if (dt.id == TypeId::String)
-            column = Series::strings(dstd::Span<const dstd::StringView>());
-        else
-            return dstd::nullopt;
-        dftu_series* h = column.handle();
-        h->set_time_unit(dt.time_unit());
-        h->set_timezone(dt.timezone());
-        h->set_decimal(dt.decimal_precision(), dt.decimal_scale());
-        h->set_fixed_size(dt.fixed_size());
+        auto column = null_column_of(field, 0, "collect", "no row came");
+        if (!column) return dstd::nullopt;
         frame.names.push_back(dstd::SharedString(field.name));
-        frame.columns.push_back(std::move(column));
+        frame.columns.push_back(std::move(*column));
     }
     return frame;
 }

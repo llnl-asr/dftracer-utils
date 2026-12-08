@@ -372,6 +372,28 @@ TEST_CASE("path-only sets come from each process's PAPI counters") {
           dstd::String::npos);
 }
 
+TEST_CASE("path-only sets that differ only in GPU counters stay apart") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_gpu");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + papi(1, 0, "PAPI_A", 0) +
+                 papi(1, 0, "rocp_sdk:::X:device=0", 0) +
+                 call(1, 1, "a", 0, 10) + rank(2, 200, 300) +
+                 papi(2, 200, "PAPI_A", 0) +
+                 papi(2, 200, "rocp_sdk:::Y:device=0", 0) +
+                 call(2, 2, "b", 200, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    CHECK(r.runs[0].lines().find(
+              R"("papi_set":"PAPI_A+rocp_sdk:::X:device=0")") !=
+          dstd::String::npos);
+    CHECK(r.runs[1].lines().find(
+              R"("papi_set":"PAPI_A+rocp_sdk:::Y:device=0")") !=
+          dstd::String::npos);
+}
+
 TEST_CASE("a matrix summary without app and system takes them from the path") {
     dftu_utils_test::ScopedTestDir d("genesis_v1path");
     const dstd::Path dir =
@@ -784,6 +806,47 @@ TEST_CASE("processing the same group twice gives identical output") {
     auto b = process_only(d);
     REQUIRE(a.runs.size() == 1);
     CHECK(a.runs[0].lines() == b.runs[0].lines());
+}
+
+TEST_CASE("variorum power records become per-device gauges") {
+    dftu_utils_test::ScopedTestDir d("genesis_power");
+    dstd::String trace = rank(1, 0, 1000);
+    const int ts[] = {0, 100, 200};
+    const int node[] = {400, 500, 200};
+    const int cpu[] = {100, 120, 140};
+    const int gpu[] = {80, 90, 100};
+    const int mem[] = {10, 20, 30};
+    const int user[] = {1, 50, 70};
+    for (int i = 0; i < 3; ++i) {
+        trace +=
+            host("node", "power", ts[i], dstd::fmt<"\"total\":{}">(node[i]));
+        trace +=
+            host("cpu", "power", ts[i], dstd::fmt<"\"socket_0\":{}">(cpu[i]));
+        trace +=
+            host("gpu", "power", ts[i],
+                 dstd::fmt<"\"socket_0.GPU_0\":{},\"num_gpus_per_socket\":1">(
+                     gpu[i]));
+        trace += host("memory", "power", ts[i],
+                      dstd::fmt<"\"socket_0\":{}">(mem[i]));
+        trace +=
+            host("sys", "cpu", ts[i], dstd::fmt<"\"user_pct\":{}">(user[i]));
+    }
+    matrix_run(d, 1, trace + call(1, 1, "work", 0, 200));
+    auto r = process_only(d);
+    REQUIRE(r.runs.size() == 1);
+    CHECK(num(counter(r, "work", "node.power.total"), "/v/avg") ==
+          doctest::Approx(350));
+    CHECK(num(counter(r, "work", "cpu.power.socket_0"), "/v/avg") ==
+          doctest::Approx(130));
+    CHECK(num(counter(r, "work", "gpu.power.socket_0.GPU_0"), "/v/avg") ==
+          doctest::Approx(95));
+    CHECK(num(counter(r, "work", "memory.power.socket_0"), "/v/avg") ==
+          doctest::Approx(25));
+    CHECK(num(counter(r, "work", "cpu.user_pct"), "/v/avg") ==
+          doctest::Approx(60));
+    CHECK(str(counter(r, "work", "node.power.total"), "/kind") == "gauge");
+    CHECK(str(counter(r, "work", "node.power.total"), "/scope") == "host");
+    CHECK(counter(r, "work", "gpu.power.num_gpus_per_socket").empty());
 }
 
 TEST_CASE("an unknown host counter category skips the run") {

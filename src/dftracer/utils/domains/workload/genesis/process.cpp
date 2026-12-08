@@ -822,8 +822,11 @@ class GroupReader {
                         if (!num) continue;
                         static constexpr dstd::StringView SUFFIX = "_delta";
                         if (k.size() > SUFFIX.size() && k.ends_with(SUFFIX)) {
-                            auto& s = p.papi[dstd::String(
-                                k.substr(0, k.size() - SUFFIX.size()))];
+                            const dstd::StringView base =
+                                k.substr(0, k.size() - SUFFIX.size());
+                            auto& s = p.papi[dstd::String(base)];
+                            // GPU counters such as rocp_sdk:::X name sets too.
+                            if (s.samples.empty()) add_papi_name(p, base);
                             if (auto st = add_sample(s, ts, *num); !st)
                                 return st;
                         } else if (k.starts_with("PAPI_")) {
@@ -851,8 +854,11 @@ class GroupReader {
         const bool sys = cat == "sys";
         const bool net = cat == "net";
         const bool io = cat == "io";
-        const bool gpu = cat == "gpu";
-        if (!sys && !net && !io && !gpu)
+        // Variorum power records use the device family as the category.
+        const bool device = cat == "gpu" || cat == "cpu" || cat == "node" ||
+                            cat == "memory" || cat == "network" ||
+                            cat == "other";
+        if (!sys && !net && !io && !device)
             return fail(dstd::String(file),
                         dstd::fmt<"unknown host counter category {}">(cat));
         const dstd::String series_name = strip_spaces(name);
@@ -862,7 +868,11 @@ class GroupReader {
             if (k == "hhash" || k == "num_gpus_per_socket") continue;
             const auto num = get_number(v);
             if (!num) continue;
-            dstd::String key = gpu ? "gpu." : "";
+            dstd::String key;
+            if (device) {
+                key += cat;
+                key += '.';
+            }
             key += series_name;
             key += '.';
             key += k;

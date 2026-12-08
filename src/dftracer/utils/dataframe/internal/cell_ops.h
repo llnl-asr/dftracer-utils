@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -90,13 +91,22 @@ inline dstd::String cell_to_string(const Series& c, std::int64_t i) {
             return dstd::to_string(c.data<std::uint32_t>()[i]);
         case TypeId::Uint64:
             return dstd::to_string(c.data<std::uint64_t>()[i]);
+        // The shortest text that reads back as the value, so two close
+        // floats keep two names.
         case TypeId::Float32:
-            return dstd::to_string(c.data<float>()[i]);
+            return dstd::float_text(c.data<float>()[i]);
         case TypeId::Float64:
         case TypeId::Float16:
-        case TypeId::Decimal128:
         case TypeId::Decimal256:
-            return dstd::to_string(read_f64(c, i));
+            return dstd::double_text(read_f64(c, i));
+        case TypeId::Decimal128: {
+            dstd::String text;
+            append_decimal128(text,
+                              load_i128(c.data<std::uint8_t>() +
+                                        static_cast<std::size_t>(i) * 16),
+                              c.data_type().decimal_scale());
+            return text;
+        }
         case TypeId::Date32:
         case TypeId::Date64:
         case TypeId::Time32:

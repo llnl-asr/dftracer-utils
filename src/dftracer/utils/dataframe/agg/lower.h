@@ -21,18 +21,32 @@ namespace dftracer::utils::dataframe {
 /// state of those specs to one thread at a time.
 bool agg_specs_serial(dstd::Span<const AggSpec> specs);
 
-/// The engine spec of `a`. `resolve` maps a column name to its index among the
-/// value columns the engine reads, and returns that index or a Result of it;
+/// The key a resolver dedups a value column by. A column read both as a
+/// number and as its raw value takes two slots, so a Decimal one is cast to
+/// Float64 for the number ops only.
+inline dstd::String agg_value_key(dstd::StringView name, bool raw) {
+    dstd::String key;
+    key.reserve(name.size() + 1);
+    key.push_back(raw ? 'r' : 'n');
+    key.append(name.data(), name.size());
+    return key;
+}
+
+/// The engine spec of `a`. `resolve(name, raw)` maps a column name to its
+/// index among the value columns the engine reads (`raw` when the op reads the
+/// value itself, see @ref agg_value_key), and returns that index or a Result of
+/// it;
 /// the lowering fails only with the error of a `resolve` that fails. A Udaf
 /// takes `a.column` and then `a.args` as its arguments; its name is not looked
 /// up here, the state reports an unknown name at the first accumulate.
 template <class Resolve>
 dstd::Result<AggSpec> lower_group_agg(const GroupAgg& a, Resolve&& resolve) {
-    auto index = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-        return resolve(name);
-    };
     AggSpec sp;
     sp.op = to_agg_op(a.op);
+    const bool raw = sp.op == AggOp::Udaf || agg_uses_raw_value(sp.op);
+    auto index = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
+        return resolve(name, raw);
+    };
     sp.out = a.out;
     sp.param = a.param;
     sp.interp = a.interp;
@@ -56,7 +70,7 @@ dstd::Result<AggSpec> lower_group_agg(const GroupAgg& a, Resolve&& resolve) {
         sp.value_col = *value;
     }
     if (agg_uses_by_col(sp.op)) {
-        const dstd::Result<std::int32_t> by = index(a.by);
+        const dstd::Result<std::int32_t> by = resolve(a.by, false);
         if (!by) return by.error();
         sp.by_col = *by;
     }
@@ -70,12 +84,14 @@ template <class Add>
 dstd::Result<dstd::Vector<AggSpec>> lower_group_aggs_with(
     dstd::Span<const GroupAgg> aggs, Add&& add) {
     dstd::HashMap<dstd::String, std::int32_t> col_idx;
-    auto resolve = [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
-        auto it = col_idx.find(name);
+    auto resolve = [&](dstd::StringView name,
+                       bool raw) -> dstd::Result<std::int32_t> {
+        dstd::String key = agg_value_key(name, raw);
+        auto it = col_idx.find(key);
         if (it != col_idx.end()) return it->second;
         const dstd::Result<std::int32_t> idx = add(name);
         if (!idx) return idx.error();
-        col_idx.emplace(name, *idx);
+        col_idx.emplace(std::move(key), *idx);
         return *idx;
     };
     dstd::Vector<AggSpec> specs;

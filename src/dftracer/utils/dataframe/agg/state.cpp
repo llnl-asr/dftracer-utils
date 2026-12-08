@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_i64/u64/f64
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -185,6 +186,14 @@ dstd::String cell_repr(const Series& c, std::int64_t i) {
         case TypeId::Binary:
         case TypeId::LargeBinary:
             return dstd::String(c.string_at(i));
+        case TypeId::Decimal128: {
+            dstd::String text;
+            append_decimal128(text,
+                              load_i128(c.data<std::uint8_t>() +
+                                        static_cast<std::size_t>(i) * 16),
+                              c.data_type().decimal_scale());
+            return text;
+        }
         // A nested cell has no integer to read; the integer reader would give
         // 0 for every row.
         case TypeId::List:
@@ -1502,6 +1511,20 @@ dstd::Result<void> agg_accumulate(AggState& st,
     if (!st.init_error.empty())
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   st.init_error);
+    dstd::Vector<Series> as_f64;
+    dstd::Vector<const Series*> cast_values;
+    for (std::size_t i = 0; i < values.size(); ++i)
+        if (values[i] != nullptr &&
+            agg_decimal_as_f64(st.specs, static_cast<std::int32_t>(i),
+                               values[i]->type())) {
+            if (cast_values.empty()) {
+                as_f64.reserve(values.size());
+                cast_values.assign(values.begin(), values.end());
+            }
+            as_f64.push_back(values[i]->cast(TypeId::Float64));
+            cast_values[i] = &as_f64.back();
+        }
+    if (!cast_values.empty()) values = cast_values;
     dstd::String sketch_bytes;
     if (st.has_dyn) {
         // Resolve every dyn input once, before the row loop.

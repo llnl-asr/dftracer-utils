@@ -203,6 +203,9 @@ DataType agg_output_type(AggOp op, const DataType& value, double param) {
     const bool temporal = is_temporal_type(value_type);
     auto widened = [&] {
         if (value_type == TypeId::Unknown) return scalar(TypeId::Unknown);
+        if (value_type == TypeId::Decimal128 ||
+            value_type == TypeId::Decimal256)
+            return scalar(TypeId::Float64);
         switch (col_domain(value_type)) {
             case FieldStatDomain::U64:
                 return scalar(TypeId::Uint64);

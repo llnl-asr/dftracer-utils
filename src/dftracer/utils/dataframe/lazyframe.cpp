@@ -3540,7 +3540,8 @@ dstd::Vector<Field> group_agg_fields(const Schema& in,
     dstd::Vector<Field> out;
     out.reserve(aggs.size());
     for (const GroupAgg& a : aggs) {
-        const Field* vf = a.column.empty() ? nullptr : find_field(in, a.column);
+        const Field* vf =
+            a.op == Agg::Count ? nullptr : find_field(in, a.column);
         const DataType vtype = vf ? vf->type : scalar(TypeId::Unknown);
         const TypeId vt = vtype.id;
         if (a.op == Agg::Udaf) {
@@ -4198,8 +4199,11 @@ dstd::Vector<dstd::SharedPtr<const LazyOp>> pushdown_projections(
     } else {
         for (const dstd::String& nm : gb->keys) add(nm);
         for (const GroupAgg& a : gb->aggs) {
-            if (!a.column.empty()) add(a.column);
-            if (!a.by.empty()) add(a.by);
+            // A column named "" is a column; only a count and a udaf with
+            // no value read none.
+            if (a.op != Agg::Count && (a.op != Agg::Udaf || !a.column.empty()))
+                add(a.column);
+            if (agg_uses_by_col(to_agg_op(a.op))) add(a.by);
             for (const dstd::String& arg : a.args) add(arg);
         }
     }
@@ -4302,7 +4306,7 @@ dstd::Optional<AggregateSpec> aggregate_spec(
             if (!in) return dstd::nullopt;
             e.input = std::move(*in);
         }
-        if (!a.by.empty()) {
+        if (agg_uses_by_col(to_agg_op(a.op))) {
             dstd::Optional<Expr> b = expr_of(a.by);
             if (!b) return dstd::nullopt;
             e.by = std::move(*b);
@@ -7294,13 +7298,14 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
 LoweredGroupAggs lower_group_aggs(dstd::Span<const GroupAgg> aggs) {
     LoweredGroupAggs out;
     dstd::HashMap<dstd::String, std::int32_t> dedup;
-    auto resolve = [&](dstd::StringView name) -> std::int32_t {
-        auto it = dedup.find(name);
+    auto resolve = [&](dstd::StringView name, bool raw) -> std::int32_t {
+        dstd::String key = agg_value_key(name, raw);
+        auto it = dedup.find(key);
         if (it != dedup.end()) return it->second;
         const std::int32_t idx =
             static_cast<std::int32_t>(out.value_names.size());
         out.value_names.emplace_back(name);
-        dedup.emplace(name, idx);
+        dedup.emplace(std::move(key), idx);
         return idx;
     };
     out.specs.reserve(aggs.size());

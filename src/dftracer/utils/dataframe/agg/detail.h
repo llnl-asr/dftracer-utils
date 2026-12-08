@@ -50,6 +50,23 @@ inline constexpr char AGG_SET_SEP = '\x1e';
 inline bool set_typed(const AggSpec& sp) { return sp.param != 0.0; }
 
 FieldStatDomain col_domain(TypeId t);
+
+/// Whether value column `col` of type `t` is a Decimal that every spec reading
+/// it reads as a number: it is folded as Float64, as Series reductions promote
+/// it. The state has no exact decimal sum, and the ops that read a value's text
+/// keep the decimal's own text.
+inline bool agg_decimal_as_f64(dstd::Span<const AggSpec> specs,
+                               std::int32_t col, TypeId t) {
+    if (t != TypeId::Decimal128 && t != TypeId::Decimal256) return false;
+    for (const AggSpec& sp : specs) {
+        if (sp.op == AggOp::Udaf &&
+            (sp.value_col == col ||
+             std::find(sp.args.begin(), sp.args.end(), col) != sp.args.end()))
+            return false;
+        if (sp.value_col == col && agg_uses_raw_value(sp.op)) return false;
+    }
+    return true;
+}
 std::uint64_t read_bits(const Series& c, std::int64_t i, FieldStatDomain d);
 bool is_bytes_key_type(TypeId t);
 
@@ -155,15 +172,15 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
 inline constexpr std::size_t AGG_DISTINCT_DEFAULT_K = 1024;
 inline constexpr std::size_t AGG_LIST_DEFAULT_K = 8;
 
-/// A width read from AggSpec::param; a value that no std::size_t holds (NaN,
-/// too large) takes `fallback`, where a cast would be undefined.
+/// A width read from AggSpec::param; a value below 1 (a sketch of no width)
+/// or one that no std::size_t holds (NaN, too large) takes `fallback`.
 inline std::size_t agg_param_k(double param, std::size_t fallback) {
     // 2^bits of std::size_t, exact in a double.
     constexpr double LIMIT =
         static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) *
         2.0;
-    return param > 0.0 && param < LIMIT ? static_cast<std::size_t>(param)
-                                        : fallback;
+    return param >= 1.0 && param < LIMIT ? static_cast<std::size_t>(param)
+                                         : fallback;
 }
 
 /// Whether `op` is one of the three bitwise reductions.

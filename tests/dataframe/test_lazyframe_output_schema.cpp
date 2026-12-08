@@ -407,8 +407,8 @@ TEST_SUITE("LazyFrame output_schema") {
     }
 
     TEST_CASE(
-        "group_by widens a Decimal128 or Timestamp value column through the "
-        "Int64 domain") {
+        "group_by reads a Decimal128 value as Float64 and widens a Timestamp "
+        "sum to Int64") {
         DataFrame df = test_types::frame(
             {"cat", "dec", "ts"},
             Series::strings(
@@ -425,12 +425,12 @@ TEST_SUITE("LazyFrame output_schema") {
                                   GroupAgg{Agg::First, "ts", "first_ts"}});
         Schema s = lf.output_schema();
         REQUIRE(s.fields.size() == 5);
-        // Decimal128 falls through col_domain's default branch to I64, so its
-        // scale is lost; a Timestamp keeps its unit and zone under First and
-        // widens to Int64 under Sum.
+        // A Decimal128 is folded as Float64, as a Series reduction promotes
+        // it; a Timestamp keeps its unit and zone under First and widens to
+        // Int64 under Sum.
         check_scalar_fields(s, 1,
-                            {{"sum_dec", TypeId::Int64},
-                             {"first_dec", TypeId::Int64},
+                            {{"sum_dec", TypeId::Float64},
+                             {"first_dec", TypeId::Float64},
                              {"sum_ts", TypeId::Int64}});
         CHECK(s.fields[4] ==
               Field{"first_ts", timestamp(TimeUnit::Micro, "America/Chicago"),

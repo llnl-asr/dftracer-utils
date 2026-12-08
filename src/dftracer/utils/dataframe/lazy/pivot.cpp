@@ -332,9 +332,7 @@ class PivotCursor : public Cursor {
         const std::size_t R = first_row.size();
         DataFrame out;
         out.names.push_back(dstd::SharedString{index_});
-        Series index = ib.take(first_row).materialize();
-        if (index_out_.valid() && index.type() != index_out_.type())
-            index = index.cast(index_out_.type());
+        Series index = take_as(ib, first_row, index_out_);
         if (!index.valid())
             return invalid_argument<
                 "pivot: cannot give index column '{}' its "
@@ -347,9 +345,7 @@ class PivotCursor : public Cursor {
                                  static_cast<std::size_t>(c)];
             out.names.push_back(
                 dstd::SharedString{produced_[static_cast<std::size_t>(c) + 1]});
-            Series cells = vc.take(ti).materialize();
-            if (value_out_.valid() && cells.type() != value_out_.type())
-                cells = cells.cast(value_out_.type());
+            Series cells = take_as(vc, ti, value_out_);
             if (!cells.valid())
                 return invalid_argument<
                     "pivot: cannot give the cells of column "
@@ -357,6 +353,15 @@ class PivotCursor : public Cursor {
             out.columns.push_back(std::move(cells));
         }
         return MorselResult(morsel_of(std::move(out)));
+    }
+
+    // The rows `at` of `src`, cast to the type of `like` when it is known.
+    static Series take_as(const Series& src, dstd::Span<const std::int64_t> at,
+                          const Series& like) {
+        Series out = src.take(at).materialize();
+        if (like.valid() && out.type() != like.type())
+            out = out.cast(like.type());
+        return out;
     }
 
     // The eager pivot of one null-index row gives the output column types:

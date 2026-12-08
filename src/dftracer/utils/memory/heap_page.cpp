@@ -1598,17 +1598,21 @@ void* finish_allocate(void* p, std::size_t size) {
     return p;
 }
 
+// The calling thread's heap; null only for a fallible call with none.
+template <bool Fatal>
+Heap* heap_for() {
+    if constexpr (Fatal)
+        return &local_heap();
+    else
+        return local_heap_or_null();
+}
+
 template <bool Fatal>
 void* allocate_in(std::size_t size, std::size_t align) {
     check_align(align);
-    Heap* hp;
-    if constexpr (Fatal) {
-        hp = &local_heap();
-    } else {
-        hp = local_heap_or_null();
-        if (hp == nullptr) [[unlikely]]
-            return nullptr;
-    }
+    Heap* hp = heap_for<Fatal>();
+    if (!Fatal && hp == nullptr) [[unlikely]]
+        return nullptr;
     [[maybe_unused]] const Fallible<!Fatal> fallible;
     Heap& h = *hp;
     if (size <= SMALL_MAX && align <= SMALL_MAX_ALIGN) {
@@ -1623,14 +1627,9 @@ void* allocate_in(std::size_t size, std::size_t align) {
 template <bool Fatal>
 void* allocate_in_to(std::size_t size, std::size_t align, std::uint16_t pool) {
     check_align(align);
-    Heap* hp;
-    if constexpr (Fatal) {
-        hp = &local_heap();
-    } else {
-        hp = local_heap_or_null();
-        if (hp == nullptr) [[unlikely]]
-            return nullptr;
-    }
+    Heap* hp = heap_for<Fatal>();
+    if (!Fatal && hp == nullptr) [[unlikely]]
+        return nullptr;
     [[maybe_unused]] const Fallible<!Fatal> fallible;
     Heap& h = *hp;
     if (size <= SMALL_MAX && align <= SMALL_MAX_ALIGN) {

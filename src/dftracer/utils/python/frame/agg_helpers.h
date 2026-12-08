@@ -88,12 +88,31 @@ inline dftracer::utils::dataframe::GroupAgg group_agg_from_spec(
 inline PyObject* agg_spec_tuple(const dftracer::utils::dataframe::GroupAgg& a) {
     const dftracer::utils::dstd::String op =
         dftracer::utils::dataframe::to_string(a.op);
-    return Py_BuildValue("(s#s#s#s#dii)", op.data(),
-                         static_cast<Py_ssize_t>(op.size()), a.column.data(),
-                         static_cast<Py_ssize_t>(a.column.size()), a.out.data(),
-                         static_cast<Py_ssize_t>(a.out.size()), a.by.data(),
-                         static_cast<Py_ssize_t>(a.by.size()), a.param,
-                         static_cast<int>(a.interp), static_cast<int>(a.form));
+    const dftracer::utils::dstd::StringView names[4] = {op, a.column, a.out,
+                                                        a.by};
+    PyObject* t = PyTuple_New(7);
+    if (!t) return nullptr;
+    for (Py_ssize_t i = 0; i < 4; ++i) {
+        PyObject* s = PyUnicode_FromStringAndSize(
+            names[i].data(), static_cast<Py_ssize_t>(names[i].size()));
+        if (!s) {
+            Py_DECREF(t);
+            return nullptr;
+        }
+        PyTuple_SET_ITEM(t, i, s);
+    }
+    PyObject* rest[3] = {PyFloat_FromDouble(a.param),
+                         PyLong_FromLong(static_cast<long>(a.interp)),
+                         PyLong_FromLong(static_cast<long>(a.form))};
+    for (Py_ssize_t i = 0; i < 3; ++i) {
+        if (!rest[i]) {
+            for (PyObject* r : rest) Py_XDECREF(r);
+            Py_DECREF(t);
+            return nullptr;
+        }
+    }
+    for (Py_ssize_t i = 0; i < 3; ++i) PyTuple_SET_ITEM(t, 4 + i, rest[i]);
+    return t;
 }
 
 // The spec tuples of a broadcast, for the Python GroupBy to hand back to the

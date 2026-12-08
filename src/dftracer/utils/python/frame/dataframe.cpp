@@ -202,6 +202,14 @@ struct dftracer::utils::python::core::NativeTraits<DataFrameObject> {
 namespace {
 
 PyObject* make_dataframe(DataFrame&& b) {
+    // The struct of the columns names its fields by C string, which ends a
+    // name at a NUL.
+    for (const dftracer::utils::dstd::SharedString& name : b.names)
+        if (name.view().find('\0') != dftracer::utils::dstd::StringView::npos) {
+            PyErr_SetString(PyExc_ValueError,
+                            "a column name holds an embedded null character");
+            return nullptr;
+        }
     // A column of a frame is labelled by the frame's row index alone.
     for (Series& column : b.columns)
         if (column.has_index()) column = column.without_index();
@@ -370,7 +378,7 @@ PyObject* DataFrame_subscript(PyObject* self, PyObject* key) {
         Py_DECREF(names);
         return out;
     }
-    const char* name = PyUnicode_AsUTF8(key);
+    const char* name = as_utf8(key);
     if (!name) return nullptr;
     std::int64_t i = index_of(b, name);
     if (i < 0) {
@@ -404,7 +412,7 @@ int DataFrame_contains(PyObject* self, PyObject* key) {
     // Only a name can be a column; anything else is simply not in the
     // frame, with no error left behind.
     if (!PyUnicode_Check(key)) return 0;
-    const char* name = PyUnicode_AsUTF8(key);
+    const char* name = as_utf8(key);
     if (!name) return -1;
     return index_of(b, name) >= 0 ? 1 : 0;
 }
@@ -458,8 +466,7 @@ PyObject* DataFrame_with_index(PyObject* self, PyObject* names) {
     const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
     for (Py_ssize_t k = 0; k < n; ++k) {
         PyObject* item = PySequence_Fast_GET_ITEM(seq, k);
-        const char* text =
-            PyUnicode_Check(item) ? PyUnicode_AsUTF8(item) : nullptr;
+        const char* text = PyUnicode_Check(item) ? as_utf8(item) : nullptr;
         if (!text) {
             if (!PyErr_Occurred())
                 PyErr_SetString(PyExc_TypeError,
@@ -607,7 +614,7 @@ PyObject* DataFrame_query(PyObject* self, PyObject* args, PyObject* kwds) {
                     aggs_obj, "aggs must be a sequence of strings", plan.aggs,
                     [](PyObject* item,
                        dftracer::utils::dstd::Vector<dataframe::GroupAgg>& o) {
-                        const char* s = PyUnicode_AsUTF8(item);
+                        const char* s = as_utf8(item);
                         if (!s) return false;
                         return guard([&] {
                             o.push_back(group_agg_from_spec(s));
@@ -643,11 +650,13 @@ PyObject* DataFrame_select(PyObject* self, PyObject* args) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
     Py_ssize_t n = PyTuple_GET_SIZE(args);
     for (Py_ssize_t i = 0; i < n; ++i) {
-        const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, i));
-        if (!s) {
+        PyObject* item = PyTuple_GET_ITEM(args, i);
+        if (!PyUnicode_Check(item)) {
             PyErr_SetString(PyExc_TypeError, "select() names must be strings");
             return nullptr;
         }
+        const char* s = as_utf8(item);
+        if (!s) return nullptr;
         names.emplace_back(s);
     }
     return run_batch_op(b, [&](const DataFrame& frame) {
@@ -667,12 +676,14 @@ PyObject* DataFrame_rename(PyObject* self, PyObject* mapping) {
     for (const dftracer::utils::dstd::SharedString& name : b->names) {
         PyObject* v = PyDict_GetItemString(mapping, name.c_str());
         if (v) {
-            const char* s = PyUnicode_AsUTF8(v);
+            Py_ssize_t len = 0;
+            const char* s =
+                PyUnicode_Check(v) ? PyUnicode_AsUTF8AndSize(v, &len) : nullptr;
             if (!s) {
                 PyErr_SetString(PyExc_TypeError, "rename() values must be str");
                 return nullptr;
             }
-            new_names.emplace_back(s);
+            new_names.emplace_back(s, static_cast<std::size_t>(len));
         } else {
             new_names.emplace_back(name.view());
         }
@@ -899,8 +910,9 @@ PyObject* DataFrame_sample(PyObject* self, PyObject* args, PyObject* kwds) {
 PyObject* DataFrame_with_row_index(PyObject* self, PyObject* arg) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const char* name = PyUnicode_AsUTF8(arg);
+    const char* name = as_utf8(arg);
     if (!name) {
+        if (PyUnicode_Check(arg)) return nullptr;
         PyErr_SetString(PyExc_TypeError, "with_row_index() expects a str");
         return nullptr;
     }
@@ -914,7 +926,7 @@ PyObject* DataFrame_with_row_index(PyObject* self, PyObject* arg) {
 PyObject* DataFrame_reduce(PyObject* self, PyObject* arg) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const char* agg = PyUnicode_AsUTF8(arg);
+    const char* agg = as_utf8(arg);
     if (!agg) return nullptr;
     return run_batch_op(b,
                         [&](const DataFrame& frame)
@@ -958,8 +970,7 @@ PyObject* DataFrame_reduce_specs(PyObject* self, PyObject* args) {
         dftracer::utils::python::core::set_py_error(found.error());
         return nullptr;
     }
-    return str_list_from(
-        dftracer::utils::python::frame::reduce_spec_strings(*found));
+    return dftracer::utils::python::frame::reduce_spec_tuples(*found);
 }
 
 PyObject* DataFrame_is_duplicated(PyObject* self, PyObject*) {
@@ -987,8 +998,9 @@ PyObject* DataFrame_is_unique(PyObject* self, PyObject*) {
 PyObject* DataFrame_column_index(PyObject* self, PyObject* arg) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const char* name = PyUnicode_AsUTF8(arg);
+    const char* name = as_utf8(arg);
     if (!name) {
+        if (PyUnicode_Check(arg)) return nullptr;
         PyErr_SetString(PyExc_TypeError, "column_index() expects a str");
         return nullptr;
     }
@@ -1114,7 +1126,7 @@ bool agg_expr_spec_from_tuple(
                             "a udaf spec is (name, [arg_ast, ...])");
             return false;
         }
-        const char* fn_name = PyUnicode_AsUTF8(fn);
+        const char* fn_name = as_utf8(fn);
         if (!fn_name) return false;
         s.fn = fn_name;
         for (Py_ssize_t j = 0; j < PyList_GET_SIZE(arg_asts); ++j) {
@@ -1144,7 +1156,7 @@ bool agg_expr_spec_from_tuple(
         }
         s.form = static_cast<dataframe::QuantileForm>(form);
     }
-    const char* out_name = PyUnicode_AsUTF8(PyTuple_GET_ITEM(t, 2));
+    const char* out_name = as_utf8(PyTuple_GET_ITEM(t, 2));
     if (!out_name) return false;
     s.out = out_name;
     out.push_back(std::move(s));
@@ -1250,12 +1262,22 @@ PyObject* DataFrame_group_by(PyObject* self, PyObject* args) {
         PyErr_SetString(PyExc_TypeError, "group_by(*keys, *aggs) needs a key");
         return nullptr;
     }
+    // Before a spec tuple a str that names a column is a key, "count" and
+    // "a:b" too; otherwise a key ends at the first str that reads as a spec.
     Py_ssize_t nk = 0;
+    const bool tuple_specs = [&] {
+        for (Py_ssize_t i = 0; i < n; ++i)
+            if (!PyUnicode_Check(PyTuple_GET_ITEM(args, i)))
+                return PyTuple_Check(PyTuple_GET_ITEM(args, i)) &&
+                       PyTuple_GET_SIZE(PyTuple_GET_ITEM(args, i)) == 7;
+        return false;
+    }();
     for (; nk < n; ++nk) {
         PyObject* a = PyTuple_GET_ITEM(args, nk);
         if (!PyUnicode_Check(a)) break;
-        const char* s = PyUnicode_AsUTF8(a);
+        const char* s = as_utf8(a);
         if (!s) return nullptr;
+        if (tuple_specs && to_dataframe(b).column_index(s) >= 0) continue;
         const dftracer::utils::dstd::String sv(s);
         if (sv == "count" ||
             sv.find(':') != dftracer::utils::dstd::String::npos)
@@ -1263,29 +1285,30 @@ PyObject* DataFrame_group_by(PyObject* self, PyObject* args) {
     }
     if (nk == 0) nk = 1;  // args[0] is always at least one key
     bool rest_legacy = n > nk;
-    for (Py_ssize_t i = nk; i < n && rest_legacy; ++i)
-        rest_legacy = PyUnicode_Check(PyTuple_GET_ITEM(args, i)) != 0;
+    for (Py_ssize_t i = nk; i < n && rest_legacy; ++i) {
+        PyObject* item = PyTuple_GET_ITEM(args, i);
+        rest_legacy = PyUnicode_Check(item) ||
+                      (PyTuple_Check(item) && PyTuple_GET_SIZE(item) == 7);
+    }
     if (n == nk || !rest_legacy) return delegate_groupby(self, args, nk);
 
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys;
     keys.reserve(static_cast<std::size_t>(nk));
     for (Py_ssize_t i = 0; i < nk; ++i) {
-        const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, i));
+        const char* s = as_utf8(PyTuple_GET_ITEM(args, i));
         if (!s) return nullptr;
         keys.emplace_back(s);
     }
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> specs;
-    specs.reserve(static_cast<std::size_t>(n - nk));
+    dftracer::utils::dstd::Vector<dataframe::GroupAgg> aggs;
+    aggs.reserve(static_cast<std::size_t>(n - nk));
     for (Py_ssize_t i = nk; i < n; ++i) {
-        const char* s = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, i));
-        if (!s) return nullptr;
-        specs.emplace_back(s);
+        dataframe::GroupAgg a;
+        if (!dftracer::utils::python::frame::group_agg_from_item(
+                PyTuple_GET_ITEM(args, i), a))
+            return nullptr;
+        aggs.push_back(std::move(a));
     }
     return run_batch_op(b, [&](const DataFrame& frame) {
-        dftracer::utils::dstd::Vector<dataframe::GroupAgg> aggs;
-        aggs.reserve(specs.size());
-        for (const dftracer::utils::dstd::String& spec : specs)
-            aggs.push_back(group_agg_from_spec(spec));
         return dataframe::group_by(frame, keys, aggs);
     });
 }
@@ -1338,8 +1361,9 @@ PyObject* DataFrame_unpivot(PyObject* self, PyObject* args, PyObject* kwds) {
 PyObject* DataFrame_explode(PyObject* self, PyObject* arg) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const char* name = PyUnicode_AsUTF8(arg);
+    const char* name = as_utf8(arg);
     if (!name) {
+        if (PyUnicode_Check(arg)) return nullptr;
         PyErr_SetString(PyExc_TypeError, "explode() expects a column name");
         return nullptr;
     }
@@ -1412,8 +1436,9 @@ PyObject* DataFrame_unnest(PyObject* self, PyObject* args, PyObject* kwds) {
 PyObject* DataFrame_to_dummies(PyObject* self, PyObject* arg) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const char* name = PyUnicode_AsUTF8(arg);
+    const char* name = as_utf8(arg);
     if (!name) {
+        if (PyUnicode_Check(arg)) return nullptr;
         PyErr_SetString(PyExc_TypeError, "to_dummies() expects a column name");
         return nullptr;
     }
@@ -1462,7 +1487,7 @@ PyObject* DataFrame_group_by_dynamic(PyObject* self, PyObject* args,
     bool origin_min = false;
     if (origin_obj && origin_obj != Py_None) {
         if (PyUnicode_Check(origin_obj)) {
-            const char* s = PyUnicode_AsUTF8(origin_obj);
+            const char* s = as_utf8(origin_obj);
             if (!s) return nullptr;
             if (dftracer::utils::dstd::String(s) != "min") {
                 PyErr_SetString(PyExc_ValueError,
@@ -1493,7 +1518,7 @@ PyObject* DataFrame_concat(PyObject* self, PyObject* args, PyObject* kwds) {
     dataframe::ConcatHow how = dataframe::ConcatHow::Vertical;
     if (kwds) {
         if (PyObject* h = PyDict_GetItemString(kwds, "how")) {
-            const char* s = PyUnicode_AsUTF8(h);
+            const char* s = as_utf8(h);
             if (!s) return nullptr;
             if (std::strcmp(s, "diagonal") == 0)
                 how = dataframe::ConcatHow::Diagonal;
@@ -2066,7 +2091,7 @@ PyObject* vec_batch_from_arrow(PyObject* /*self*/, PyObject* args) {
     DataFrame b;
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* nm = PySequence_GetItem(names, i);
-        const char* s = nm ? PyUnicode_AsUTF8(nm) : nullptr;
+        const char* s = nm ? as_utf8(nm) : nullptr;
         PyObject* ca = s ? PyObject_CallMethod(obj, "column", "n", i) : nullptr;
         Series col = ca ? dftracer::utils::python::frame::column_from_arrow(ca)
                         : Series{};

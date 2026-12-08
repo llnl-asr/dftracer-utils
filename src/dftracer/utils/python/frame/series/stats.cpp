@@ -318,7 +318,7 @@ PyObject* Series_duplicated(PyObject* self, PyObject* args, PyObject* kwds) {
     if (keep_obj == Py_False) {
         keep = 2;
     } else if (keep_obj && PyUnicode_Check(keep_obj)) {
-        const char* text = PyUnicode_AsUTF8(keep_obj);
+        const char* text = as_utf8(keep_obj);
         if (!text) return nullptr;
         const dftracer::utils::dstd::StringView which = text;
         if (which == "last")

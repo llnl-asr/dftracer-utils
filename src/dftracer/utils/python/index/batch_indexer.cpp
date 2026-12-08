@@ -347,8 +347,9 @@ indexer_options(IndexerObject* self) {
         while (PyDict_Next(self->summaries, &pos, &key, &value)) {
             const char* path = PyUnicode_Check(key) ? as_utf8(key) : nullptr;
             if (!path) {
-                PyErr_SetString(PyExc_TypeError,
-                                "summaries keys must be str paths");
+                if (!PyErr_Occurred())
+                    PyErr_SetString(PyExc_TypeError,
+                                    "summaries keys must be str paths");
                 return dftracer::utils::dstd::nullopt;
             }
             dftracer::utils::trace::index::SummaryChoice choice;

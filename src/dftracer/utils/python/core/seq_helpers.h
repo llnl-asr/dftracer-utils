@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -80,8 +81,7 @@ inline bool parse_string_seq(
     out.reserve(out.size() + static_cast<std::size_t>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
         Py_ssize_t len = 0;
-        const char* s =
-            PyUnicode_AsUTF8AndSize(PySequence_Fast_GET_ITEM(seq, i), &len);
+        const char* s = utf8_name(PySequence_Fast_GET_ITEM(seq, i), &len);
         if (!s) {
             Py_DECREF(seq);
             return false;
@@ -113,9 +113,10 @@ inline bool parse_str_or_seq(
     PyObject* obj, const char* msg,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& out) {
     if (PyUnicode_Check(obj)) {
-        const char* s = PyUnicode_AsUTF8(obj);
+        Py_ssize_t len = 0;
+        const char* s = utf8_name(obj, &len);
         if (!s) return false;
-        out.emplace_back(s);
+        out.emplace_back(s, static_cast<std::size_t>(len));
         return true;
     }
     return parse_string_seq(obj, msg, out);

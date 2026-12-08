@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
 #include <dlfcn.h>
@@ -511,7 +512,7 @@ PyObject* udf_register_batch(PyObject* /*self*/, PyObject* args) {
 
 // udf_register_library(path) -> None
 PyObject* udf_register_library(PyObject* /*self*/, PyObject* arg) {
-    const char* path = PyUnicode_AsUTF8(arg);
+    const char* path = as_utf8(arg);
     if (path == nullptr) return nullptr;
     dftracer::utils::plugins::host::expose_dataframe_abi();
     void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);

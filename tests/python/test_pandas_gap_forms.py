@@ -913,8 +913,8 @@ def test_an_aggregate_over_a_column_named_with_a_colon_reads_that_column():
     assert df.group_by("k").agg(col("x:__dftu_agg_0__").sum())[
         "sum_x:__dftu_agg_0__"
     ].to_list() == [18]
-    with pytest.raises(ValueError, match="rename it first"):
-        df.lazy().group_by("k").agg(span, "sum:x:q").collect()
+    lazy = df.lazy().group_by("k").agg(span, "sum:x:q").collect()
+    assert lazy.to_dict() == {"k": [1], "span": [10], "q": [3]}
 
 
 def test_a_list_aggregate_keeps_the_names_a_computed_entry_gives():
@@ -1171,12 +1171,11 @@ def test_a_pivot_table_retry_keeps_off_the_input_columns():
     assert on.pivot_table("v", ["x", "y"], row + "_").to_dict() == {"x": ["a"], "y": [0], row: [7]}
 
 
-def test_a_pivot_refuses_two_values_that_give_one_column_name():
+def test_a_pivot_names_two_close_floats_apart():
     df = DataFrame({"x": ["a", "a"], "on": [1.0000001, 1.0000002], "v": [7, 8]})
-    with pytest.raises(ValueError, match="same column name"):
-        df.pivot("x", "on", "v")
-    with pytest.raises(ValueError, match="same column name"):
-        df.lazy().pivot("x", "on", "v").collect()
+    want = {"x": ["a"], "1.0000001": [7], "1.0000002": [8]}
+    assert df.pivot("x", "on", "v").to_dict() == want
+    assert df.lazy().pivot("x", "on", "v").collect().to_dict() == want
 
 
 def test_a_pivot_keys_negative_zero_as_zero():

@@ -83,18 +83,73 @@ inline dftracer::utils::dataframe::GroupAgg group_agg_from_spec(
     return a;
 }
 
-// The "op:column:out" spec strings of a broadcast, for the Python GroupBy
-// to hand back to the string group_by.
-inline dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>
-reduce_spec_strings(
+// An aggregate as the spec tuple (op, column, out, by, param, interp, form):
+// the fields of a spec string, with no ':' to keep out of a name.
+inline PyObject* agg_spec_tuple(const dftracer::utils::dataframe::GroupAgg& a) {
+    const dftracer::utils::dstd::String op =
+        dftracer::utils::dataframe::to_string(a.op);
+    return Py_BuildValue("(s#s#s#s#dii)", op.data(),
+                         static_cast<Py_ssize_t>(op.size()), a.column.data(),
+                         static_cast<Py_ssize_t>(a.column.size()), a.out.data(),
+                         static_cast<Py_ssize_t>(a.out.size()), a.by.data(),
+                         static_cast<Py_ssize_t>(a.by.size()), a.param,
+                         static_cast<int>(a.interp), static_cast<int>(a.form));
+}
+
+// The spec tuples of a broadcast, for the Python GroupBy to hand back to the
+// group_by.
+inline PyObject* reduce_spec_tuples(
     dftracer::utils::dstd::Span<const dftracer::utils::dataframe::GroupAgg>
         aggs) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> out;
-    out.reserve(aggs.size());
-    for (const auto& a : aggs)
-        out.push_back(dftracer::utils::dstd::fmt<"{}:{}:{}">(
-            dftracer::utils::dataframe::to_string(a.op), a.column, a.out));
-    return out;
+    PyObject* list = PyList_New(static_cast<Py_ssize_t>(aggs.size()));
+    if (!list) return nullptr;
+    for (std::size_t i = 0; i < aggs.size(); ++i) {
+        PyObject* t = agg_spec_tuple(aggs[i]);
+        if (!t) {
+            Py_DECREF(list);
+            return nullptr;
+        }
+        PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), t);
+    }
+    return list;
+}
+
+// Parse a spec tuple (op, column, out, by, param, interp, form), as
+// @ref agg_spec_tuple gives, into a GroupAgg.
+inline bool group_agg_from_tuple(PyObject* item,
+                                 dftracer::utils::dataframe::GroupAgg& out) {
+    PyObject* fields[4] = {};
+    double param = 0.0;
+    int interp = 0, form = 0;
+    if (!PyArg_ParseTuple(item, "UUUUdii:aggregate spec", &fields[0],
+                          &fields[1], &fields[2], &fields[3], &param, &interp,
+                          &form))
+        return false;
+    const char* text[4] = {};
+    Py_ssize_t len[4] = {};
+    for (int i = 0; i < 4; ++i)
+        if (!(text[i] = utf8_name(fields[i], &len[i]))) return false;
+    const char* op = text[0];
+    const Py_ssize_t nop = len[0];
+    const auto parsed = dataframe::agg_from_string(
+        dftracer::utils::dstd::StringView(op, static_cast<std::size_t>(nop)));
+    if (!parsed) {
+        PyErr_SetString(PyExc_ValueError, parsed.error().c_str());
+        return false;
+    }
+    if (interp < 0 || interp > 4 || (form != 0 && form != 1)) {
+        PyErr_SetString(PyExc_ValueError, "bad quantile code in an agg spec");
+        return false;
+    }
+    out.op = *parsed;
+    out.column.assign(text[1], static_cast<std::size_t>(len[1]));
+    out.out.assign(text[2], static_cast<std::size_t>(len[2]));
+    out.by.assign(text[3], static_cast<std::size_t>(len[3]));
+    out.param = param;
+    out.interp = static_cast<dataframe::Interpolation>(interp);
+    out.form = form == 1 ? dataframe::QuantileForm::Numpy
+                         : dataframe::QuantileForm::PandasGroup;
+    return true;
 }
 
 // Parse a UDAF spec (name, out, [column, ...]) into a GroupAgg: `column` is the
@@ -108,15 +163,14 @@ inline bool udaf_agg_from_tuple(PyObject* item,
         return false;
     }
     PyObject* columns = PyTuple_GET_ITEM(item, 2);
-    const char* fn = PyUnicode_AsUTF8(PyTuple_GET_ITEM(item, 0));
-    const char* name =
-        fn ? PyUnicode_AsUTF8(PyTuple_GET_ITEM(item, 1)) : nullptr;
+    const char* fn = as_utf8(PyTuple_GET_ITEM(item, 0));
+    const char* name = fn ? as_utf8(PyTuple_GET_ITEM(item, 1)) : nullptr;
     if (!name) return false;
     out.op = dftracer::utils::dataframe::Agg::Udaf;
     out.fn = fn;
     out.out = name;
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(columns); ++i) {
-        const char* c = PyUnicode_AsUTF8(PyList_GET_ITEM(columns, i));
+        const char* c = as_utf8(PyList_GET_ITEM(columns, i));
         if (!c) return false;
         if (i == 0)
             out.column = c;
@@ -126,28 +180,35 @@ inline bool udaf_agg_from_tuple(PyObject* item,
     return true;
 }
 
-// Parse a sequence of agg specs into GroupAgg records: a string ("count" or
-// "<op>:<column>"), mirroring the group_by string-spec form, or a UDAF tuple.
+// One aggregate of a native group_by: a spec string, a spec tuple or a UDAF
+// tuple (name, out, [column, ...]).
+inline bool group_agg_from_item(PyObject* item,
+                                dftracer::utils::dataframe::GroupAgg& out) {
+    if (PyTuple_Check(item))
+        return PyTuple_GET_SIZE(item) == 7 ? group_agg_from_tuple(item, out)
+                                           : udaf_agg_from_tuple(item, out);
+    const char* s = as_utf8(item);
+    if (!s) return false;
+    return core::guard([&] {
+        out = group_agg_from_spec(s);
+        return true;
+    });
+}
+
+// Parse a sequence of agg specs into GroupAgg records, each as
+// @ref group_agg_from_item reads it.
 inline bool aggs_from_seq(
     PyObject* obj,
     dftracer::utils::dstd::Vector<dftracer::utils::dataframe::GroupAgg>& out) {
     return core::parse_seq<dftracer::utils::dataframe::GroupAgg>(
-        obj, "aggs must be a sequence of str or udaf tuples", out,
+        obj, "aggs must be a sequence of str or spec tuples", out,
         [](PyObject* item,
            dftracer::utils::dstd::Vector<dftracer::utils::dataframe::GroupAgg>&
                o) {
-            if (PyTuple_Check(item)) {
-                dftracer::utils::dataframe::GroupAgg a;
-                if (!udaf_agg_from_tuple(item, a)) return false;
-                o.push_back(std::move(a));
-                return true;
-            }
-            const char* s = PyUnicode_AsUTF8(item);
-            if (!s) return false;
-            return core::guard([&] {
-                o.push_back(group_agg_from_spec(s));
-                return true;
-            });
+            dftracer::utils::dataframe::GroupAgg a;
+            if (!group_agg_from_item(item, a)) return false;
+            o.push_back(std::move(a));
+            return true;
         });
 }
 

@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/frame/ops.h>
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/python/frame/series_detail.h>
@@ -70,7 +71,7 @@ PyObject* op_run(PyObject*, PyObject* args) {
                         "op_run(name, *args): name is required");
         return nullptr;
     }
-    const char* name = PyUnicode_AsUTF8(PyTuple_GET_ITEM(args, 0));
+    const char* name = as_utf8(PyTuple_GET_ITEM(args, 0));
     if (!name) return nullptr;
     const dftu_op_desc* op = dftu_op_find(name);
     if (!op) {

@@ -36,7 +36,7 @@ from typing import (
 )
 
 from . import dftracer_utils_ext as _ext
-from ._agg import AggForm, AggKeyword, free_name, select_aggs
+from ._agg import AggForm, AggKeyword, AggTuple, free_name, select_aggs
 from ._aliases import install as _install_aliases
 from ._convert import (
     _apply_index,
@@ -2238,7 +2238,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         time_col: str,
         every: int,
         period: int | None = None,
-        aggs: Sequence[str | Agg | tuple[str, str, list[str]]] | None = None,
+        aggs: Sequence[str | Agg | AggTuple | tuple[str, str, list[str]]] | None = None,
         origin: int | Literal["min"] | None = None,
     ) -> DataFrame:
         """Tumbling/sliding time-window aggregation. ``origin`` anchors the
@@ -2438,12 +2438,15 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                     present = source._col(k).is_not_null()
                     rows = rows.filter(present)
                     source = source.filter(present)
-        if not aggs:
+        # The native varargs form reads "count" or a name with ':' as a spec,
+        # unless a spec tuple follows the keys.
+        tuples = any(isinstance(a, tuple) and len(a) == 7 for a in aggs)
+        if not aggs or not (tuples or all(_is_key_name(k, source) for k in keys)):
             # The Python object over this wrapper, so the index names carry.
             grouped = GroupBy(source, keys)
             grouped._rows = rows
             grouped._total = total
-            return grouped
+            return grouped.agg(*aggs) if aggs else grouped
         return _ext.DataFrame.group_by(source, *[k for k in keys], *[a for a in aggs])
 
     def reduce(self, agg: str) -> DataFrame:

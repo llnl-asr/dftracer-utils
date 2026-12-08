@@ -1041,7 +1041,8 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         return list(self._keys)
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> LazyFrame:
-        flat, computed = lower_computed(flatten_agg_specs(self._source, self._keys, specs, named))
+        given = flatten_agg_specs(self._source, self._keys, specs, named)
+        flat, computed = lower_computed(given, self._keys)
         strings = _spec_strings(flat, computed)
         out = self._grouped(_ext.LazyFrame.group_by(self._source, self._keys, strings))
         if not computed:

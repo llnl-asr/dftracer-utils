@@ -14,6 +14,7 @@
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reshape.h>      // dictionary_of
 #include <dftracer/utils/dataframe/internal/rest_column.h>  // struct_of_length
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
@@ -26,6 +27,7 @@
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>  // row/cell hashing
@@ -38,6 +40,9 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
 #include <atomic>
@@ -3192,6 +3197,13 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     return out;
 }
 
+static dstd::Unexpected<dstd::Error> windows_out_of_memory(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"group_by_dynamic: no memory for {} bytes "
+                                 "of windows">(dstd::Condition::OutOfMemory,
+                                               bytes));
+}
+
 static dstd::Result<DataFrame> group_by_dynamic_raw(
     const DataFrame& b, dstd::StringView time_col, std::int64_t every,
     std::int64_t period, dstd::Span<const GroupAgg> aggs, std::int64_t origin,
@@ -3312,10 +3324,12 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     }
 
     // (window start, source row) pairs: a row belongs to every window whose
-    // start S = start0 + k*every satisfies S <= t < S + period.
-    dstd::Vector<std::int64_t> keyv;
-    dstd::Vector<std::int64_t> rowsv;
-    if (have_anchor) {
+    // start S = start0 + k*every satisfies S <= t < S + period. Under a hard
+    // cap the pairs are counted, then admitted before they are listed, and
+    // each value column before it is gathered; with no room the caller gets
+    // OutOfMemory, and a lazy plan streams the windows instead.
+    const bool capped = memory::config().hard_cap != 0;
+    const auto for_each_pair = [&](auto&& emit) {
         for (std::int64_t i = 0; i < n; ++i) {
             if (tcol.is_null(i)) continue;
             const std::int64_t ts = t[i];
@@ -3324,14 +3338,36 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
                 std::int64_t s = wrap_add(start0, wrap_mul(k, every));
                 if (s <= wrap_sub(ts, period))
                     break;  // smaller k only makes s smaller
-                keyv.push_back(s);
-                rowsv.push_back(i);
+                emit(s, i);
             }
         }
+    };
+    std::size_t pair_count = 0;
+    if (capped && have_anchor)
+        for_each_pair([&](std::int64_t, std::int64_t) { ++pair_count; });
+    // A row is in at most this many windows.
+    const auto row_windows =
+        static_cast<std::size_t>((period - 1) / every + 1) + 1;
+    memory::Reservation list_room;
+    if (capped) {
+        const std::size_t need = dstd::bits::mul_sat<std::size_t>(
+            pair_count, 3 * sizeof(std::int64_t));
+        list_room = memory::detail::current_pool().try_reserve(need);
+        if (!list_room) return windows_out_of_memory(need);
     }
-
+    dstd::Vector<std::int64_t> keyv;
+    dstd::Vector<std::int64_t> rowsv;
+    keyv.reserve(pair_count);
+    rowsv.reserve(pair_count);
+    if (have_anchor)
+        for_each_pair([&](std::int64_t s, std::int64_t i) {
+            keyv.push_back(s);
+            rowsv.push_back(i);
+        });
     const std::int64_t pairs = static_cast<std::int64_t>(keyv.size());
     Series keyc = Series::flat_i64(keyv.data(), pairs);
+    // The lists and the key column are made: the heap counts them now.
+    list_room.release();
 
     // Lower aggs to specs + deduped value columns, gathered at the emitted rows
     // (mirrors dfops::group_by's lowering).
@@ -3341,8 +3377,15 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
             const dstd::Result<std::int64_t> vidx =
                 require_index(b, name, "group_by_dynamic");
             if (!vidx) return vidx.error();
-            gathered.push_back(
-                b.columns[static_cast<std::size_t>(*vidx)].take(rowsv));
+            const Series& src = b.columns[static_cast<std::size_t>(*vidx)];
+            memory::Reservation take_room;
+            if (capped) {
+                const std::size_t need = dstd::bits::mul_sat<std::size_t>(
+                    spill::flat_bytes(src), row_windows);
+                take_room = memory::detail::current_pool().try_reserve(need);
+                if (!take_room) return windows_out_of_memory(need);
+            }
+            gathered.push_back(src.take(rowsv));
             return static_cast<std::int32_t>(gathered.size() - 1);
         });
     if (!specs) return specs.error();

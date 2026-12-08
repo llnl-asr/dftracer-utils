@@ -44,6 +44,18 @@ dstd::Result<Series> get_series(const std::uint8_t*& p,
 
 /// Approximate in-memory bytes of FLAT columns.
 std::size_t columns_bytes(dstd::Span<const Series> cols);
+/// What making `c` FLAT allocates, at most: a dictionary, view or selection
+/// writes one value a row, so a repeated long value counts once a row.
+std::size_t flat_bytes(const Series& c);
+/// The most a fresh state of the shape of `state` grows to when it folds
+/// `rows` rows of `keys` and `values` with `dyn_names` dyn columns: a new
+/// group a row, as its tables grow, a growing sketch at its full size, and
+/// the key and kept value text the new groups copy, a dictionary or view
+/// value once a row, and the Float64 copy of a Decimal value.
+std::size_t fold_bytes(const AggState& state, std::int64_t rows,
+                       dstd::Span<const Series* const> keys,
+                       dstd::Span<const Series* const> values,
+                       std::size_t dyn_names);
 /// Bytes of the buffers of `cols` not already in `seen`, which it records:
 /// the memory a frame part adds when parts share buffers. The data buffers a
 /// view column points into are not counted.

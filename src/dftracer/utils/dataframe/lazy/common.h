@@ -31,6 +31,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>  // parallel_for (parallel sinks)
 #include <dftracer/utils/dataframe/types.h>     // byte_width, buffer_bytes
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash/hash.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -306,7 +307,25 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     Morsel out;
     out.rows = len;
     out.columns.reserve(s.columns.size());
-    for (const Series& c : s.columns) out.columns.push_back(c.materialize());
+    const bool capped = memory::config().hard_cap != 0;
+    for (const Series& c : s.columns) {
+        // Under the hard cap a text or binary dictionary or view slice is made
+        // FLAT only when the room is there; else it stays a slice of the same
+        // buffers, and the op that reads it admits its own copy. Other types
+        // are read as FLAT, so they are always made FLAT.
+        if (capped &&
+            (c.type() == TypeId::String || c.type() == TypeId::LargeString ||
+             c.type() == TypeId::Binary || c.type() == TypeId::LargeBinary) &&
+            (c.encoding() == Encoding::Dictionary ||
+             c.encoding() == Encoding::View)) {
+            const memory::Reservation room =
+                memory::detail::current_pool().try_reserve(
+                    spill::flat_bytes(c));
+            out.columns.push_back(room ? c.materialize() : c.share());
+            continue;
+        }
+        out.columns.push_back(c.materialize());
+    }
     return out;
 }
 
@@ -606,16 +625,20 @@ class RowFilterCursor : public Cursor {
 
 // agg_merge grows the merged state's tables with no way to fail, so under a
 // hard cap their room is asked first: a table that doubles holds its old and
-// new arrays at once, so four times the bytes of both states. False when the
-// cap has no room.
-inline std::size_t merge_room_bytes(std::size_t state_bytes) {
-    return 4 * state_bytes;
+// new arrays at once, so four times the bytes of both states, and a growing
+// sketch can widen to its full size (`sketch_growth`). False when the cap has
+// no room.
+inline std::size_t merge_room_bytes(std::size_t state_bytes,
+                                    std::size_t sketch_growth = 0) {
+    return dstd::bits::add_sat(dstd::bits::mul_sat(state_bytes, std::size_t{4}),
+                               sketch_growth);
 }
 
-inline bool admit_merge(memory::Reservation& room, std::size_t state_bytes) {
+inline bool admit_merge(memory::Reservation& room, std::size_t state_bytes,
+                        std::size_t sketch_growth = 0) {
     if (memory::config().hard_cap == 0) return true;
     room = memory::detail::current_pool().try_reserve(
-        merge_room_bytes(state_bytes));
+        merge_room_bytes(state_bytes, sketch_growth));
     return static_cast<bool>(room);
 }
 
@@ -624,6 +647,13 @@ inline dstd::Unexpected<dstd::Error> merge_out_of_memory(std::size_t bytes) {
         dstd::Error::from_format<"group by: no memory to merge partial "
                                  "states ({} bytes)">(
             dstd::Condition::OutOfMemory, bytes));
+}
+
+inline dstd::Unexpected<dstd::Error> fold_out_of_memory(std::size_t bytes) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"group by: no memory to fold a morsel ({} "
+                                 "bytes)">(dstd::Condition::OutOfMemory,
+                                           bytes));
 }
 
 inline constexpr std::size_t MAX_ACCUMULATE_BATCH = 32;
@@ -640,21 +670,51 @@ inline std::size_t accumulate_batch(std::uint64_t budget,
                                    1, MAX_ACCUMULATE_BATCH);
 }
 
+// Cuts batch[at] in two halves that share its buffers, so a morsel the
+// room cannot fold at once folds in parts.
+inline void split_morsel(dstd::Vector<Morsel>& batch,
+                         dstd::Vector<std::int64_t>& row_base, std::size_t at) {
+    const std::int64_t rows = batch[at].rows;
+    const std::int64_t half = rows / 2;
+    Morsel head = slice_morsel(batch[at], 0, half);
+    Morsel tail = slice_morsel(batch[at], half, rows - half);
+    for (Morsel* part : {&head, &tail}) {
+        if (batch[at].dyn)
+            part->dyn = dstd::make_unique<MorselDyn>(*batch[at].dyn);
+        part->batch_index = batch[at].batch_index;
+        part->ordering = batch[at].ordering;
+        part->ordered_column = batch[at].ordered_column;
+        part->ordered_descending = batch[at].ordered_descending;
+    }
+    batch[at] = std::move(head);
+    batch.insert(batch.begin() + static_cast<std::ptrdiff_t>(at) + 1,
+                 std::move(tail));
+    row_base.insert(row_base.begin() + static_cast<std::ptrdiff_t>(at) + 1,
+                    row_base[at] + half);
+}
+
 // Pulls morsels in batches (a bounded parallel sink), folds each batch into
-// `state`, and calls `after(batch, state)` once per batch. A batch of one folds
-// straight into `state`; a larger one is folded morsel by morsel into partial
-// states in parallel (the mergeable agg IR) that are then merged, so the batch
-// size follows the size of a partial and memory stays near the budget. A state
-// that holds a UDAF which two threads must not feed at once takes the morsels
-// one at a time, with no partials.
+// `state`, and calls `after(batch, state)` once per batch. With no hard cap a
+// batch of one folds straight into `state`, as do the morsels of a state that
+// holds a UDAF which two threads must not feed at once. Otherwise each morsel
+// folds into a partial state, in parallel where it may (the mergeable agg IR),
+// and the partials are then merged, so the batch size follows the size of a
+// partial and memory stays near the budget.
 // `accumulate(state, morsel, row_base)` folds one morsel and returns a
 // dstd::Result<void>, as does `after`; `make()` makes a
 // fresh state, `active()` says whether folding is still wanted and
 // `cut(batch)`, called per morsel taken, ends the batch early when true.
-template <class Make, class Accumulate, class After, class Active, class Cut>
+// `spill(state)` writes a state out of memory and returns false when the
+// caller cannot spill; it runs when the hard cap has no room to merge the
+// partials, first on `state` and then, with still no room, on each partial.
+// `fold_need(state, morsel)` is the most a fresh partial of the shape of
+// `state` grows to when it folds `morsel`, asked first under the hard cap.
+template <class Make, class Accumulate, class After, class Active, class Cut,
+          class Spill, class Need>
 inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
     Cursor& in, std::int64_t max_rows, std::uint64_t budget, AggStatePtr& state,
-    Make make, Accumulate accumulate, After after, Active active, Cut cut) {
+    Make make, Accumulate accumulate, After after, Active active, Cut cut,
+    Spill spill, Need fold_need) {
     std::size_t cap = accumulate_batch(budget, 0);
     dstd::Vector<Morsel> batch;
     batch.reserve(MAX_ACCUMULATE_BATCH);
@@ -679,39 +739,122 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
             row_base.push_back(rows_seen);
             rows_seen += m.rows;
         }
+        // Under the hard cap even one morsel folds into a fresh partial, so
+        // a full state is merged into, or spilled, only after the room is
+        // asked; a UDAF that two threads must not feed folds its partials in
+        // turn.
         if (active()) {
-            if (batch.size() == 1 || agg_serial_only(*state)) {
+            const bool serial = agg_serial_only(*state);
+            if (memory::config().hard_cap == 0 &&
+                (batch.size() == 1 || serial)) {
                 for (std::size_t z = 0; z < batch.size(); ++z) {
                     auto folded = accumulate(*state, batch[z], row_base[z]);
                     if (!folded) co_return folded.error();
                 }
             } else {
-                dstd::Vector<AggStatePtr> partials(batch.size());
-                dstd::Vector<dstd::Optional<dstd::Error>> failed(batch.size());
-                parallel_for(static_cast<std::int64_t>(batch.size()), 1,
-                             [&](std::int64_t bi, std::int64_t ei) {
-                                 for (std::int64_t j = bi; j < ei; ++j) {
-                                     const auto z = static_cast<std::size_t>(j);
-                                     AggStatePtr st = make();
-                                     auto folded =
-                                         accumulate(*st, batch[z], row_base[z]);
-                                     if (!folded) failed[z] = folded.error();
-                                     partials[z] = std::move(st);
-                                 }
-                             });
-                for (auto& f : failed)
-                    if (f) co_return *f;
-                std::uint64_t partial_bytes = 0;
-                for (auto& p : partials)
-                    if (p) partial_bytes += agg_approx_bytes(*p);
-                cap = accumulate_batch(budget, partial_bytes / partials.size());
-                const std::size_t merging =
-                    agg_approx_bytes(*state) + partial_bytes;
-                memory::Reservation merge_room;
-                if (!admit_merge(merge_room, merging))
-                    co_return merge_out_of_memory(merge_room_bytes(merging));
-                for (auto& p : partials)
-                    if (p) agg_merge(*state, *p);
+                // Under the hard cap the partials are admitted before they
+                // fold, at a new group a row: a batch the room cannot take
+                // folds in halves, and a lone morsel first spills the state,
+                // then folds in halves too.
+                const bool capped = memory::config().hard_cap != 0;
+                std::size_t lo = 0;
+                while (lo < batch.size()) {
+                    std::size_t hi = batch.size();
+                    memory::Reservation fold_room;
+                    while (capped) {
+                        std::size_t need = 0;
+                        for (std::size_t z = lo; z < hi; ++z)
+                            need = dstd::bits::add_sat(
+                                need, fold_need(*state, batch[z]));
+                        fold_room =
+                            memory::detail::current_pool().try_reserve(need);
+                        if (fold_room) break;
+                        if (hi - lo > 1) {
+                            hi = lo + (hi - lo) / 2;
+                            continue;
+                        }
+                        if (agg_group_count(*state) > 0) {
+                            auto out = spill(*state);
+                            if (!out.has_value()) co_return out.error();
+                            if (*out) {
+                                state = make();
+                                continue;
+                            }
+                        }
+                        if (batch[lo].rows < 2)
+                            co_return fold_out_of_memory(need);
+                        split_morsel(batch, row_base, lo);
+                        hi = lo + 1;
+                    }
+                    const auto count = static_cast<std::int64_t>(hi - lo);
+                    dstd::Vector<AggStatePtr> partials(hi - lo);
+                    dstd::Vector<dstd::Optional<dstd::Error>> failed(hi - lo);
+                    auto fold_range = [&](std::int64_t bi, std::int64_t ei) {
+                        for (std::int64_t j = bi; j < ei; ++j) {
+                            const auto z = static_cast<std::size_t>(j);
+                            AggStatePtr st = make();
+                            auto folded = accumulate(*st, batch[lo + z],
+                                                     row_base[lo + z]);
+                            if (!folded) failed[z] = folded.error();
+                            partials[z] = std::move(st);
+                        }
+                    };
+                    if (serial || count == 1)
+                        fold_range(0, count);
+                    else
+                        parallel_for(count, 1, fold_range);
+                    // The partials are made: the heap counts them now.
+                    fold_room.release();
+                    for (auto& f : failed)
+                        if (f) co_return *f;
+                    std::uint64_t partial_bytes = 0;
+                    std::size_t partial_growth = 0;
+                    for (auto& p : partials) {
+                        if (!p) continue;
+                        partial_bytes += agg_approx_bytes(*p);
+                        partial_growth = dstd::bits::add_sat(
+                            partial_growth, agg_sketch_growth_bytes(*p));
+                    }
+                    cap = accumulate_batch(budget,
+                                           partial_bytes / partials.size());
+                    // A lone partial into an empty state is taken as it is.
+                    if (partials.size() == 1 && partials[0] &&
+                        agg_group_count(*state) == 0) {
+                        state = std::move(partials[0]);
+                        lo = hi;
+                        continue;
+                    }
+                    const std::size_t merging =
+                        agg_approx_bytes(*state) + partial_bytes;
+                    const std::size_t growth = dstd::bits::add_sat(
+                        agg_sketch_growth_bytes(*state), partial_growth);
+                    memory::Reservation merge_room;
+                    bool merge = admit_merge(merge_room, merging, growth);
+                    if (!merge && agg_group_count(*state) > 0) {
+                        auto out = spill(*state);
+                        if (!out.has_value()) co_return out.error();
+                        if (!*out)
+                            co_return merge_out_of_memory(
+                                merge_room_bytes(merging, growth));
+                        state = make();
+                        merge = admit_merge(merge_room, partial_bytes,
+                                            partial_growth);
+                    }
+                    if (!merge) {
+                        for (auto& p : partials) {
+                            if (!p || agg_group_count(*p) == 0) continue;
+                            auto out = spill(*p);
+                            if (!out.has_value()) co_return out.error();
+                            if (!*out)
+                                co_return merge_out_of_memory(
+                                    merge_room_bytes(merging, growth));
+                            p.reset();
+                        }
+                    }
+                    for (auto& p : partials)
+                        if (p) agg_merge(*state, *p);
+                    lo = hi;
+                }
             }
         }
         auto after_ok = after(batch, state);

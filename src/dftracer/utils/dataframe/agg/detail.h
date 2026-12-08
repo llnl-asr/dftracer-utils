@@ -20,6 +20,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
 
 #include <algorithm>
 #include <bit>
@@ -85,6 +86,21 @@ DataFrame agg_finalize_values(const AggState& st);
 // Give the leading key columns of `out` their input `types` back where the
 // fold keyed a narrow number by its 64-bit form.
 void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
+
+/// The bytes one more group takes in the per-group arrays that
+/// AggState::grow_group extends for a state of `specs`, before it holds any
+/// value. The key columns and the key index are not in it.
+std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
+
+/// The part of agg_group_bytes in objects a group holds a spec, such as a
+/// sketch, a set, a map or a list, before they hold any value; 0 for specs
+/// that keep only numbers.
+std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs);
+
+/// The copies of agg_group_bytes a group may hold while the state grows: its
+/// arrays keep up to twice the groups they hold, and they grow one at a time,
+/// so only one also holds its old copy.
+inline constexpr std::size_t AGG_GROWTH_COPIES = 2;
 
 /// The readout of a co-moment op (Corr, CovarPop, CovarSamp, RegrSlope,
 /// RegrIntercept, RegrR2) from one group's co-moments.
@@ -1504,6 +1520,11 @@ class AggState : public dstd::HeapObject {
     /// Rows a caller folds in several calls, so the direct table is sized as
     /// for one call over all of them. Zero: the rows of each call.
     std::int64_t rows_hint = 0;
+    template <typename V>
+    static void reserve_ahead(V& v, std::size_t n, bool all) {
+        if (all || sizeof(typename V::value_type) <= sizeof(FieldStat))
+            v.reserve(n);
+    }
     void reserve_groups(std::size_t h) {
         counts.reserve(h);
         group_first_row.reserve(h);
@@ -1521,6 +1542,53 @@ class AggState : public dstd::HeapObject {
             light_comp.reserve(h * light_comp_n);
         } else {
             fstats.reserve(h * nf);
+        }
+        // Every array a group grows, so a table sized up front does not
+        // double while it fills. A large slot, such as a sketch, is reserved
+        // ahead only under a hard cap, where the table was admitted first: a
+        // probe can foresee many more groups than come.
+        const bool all = memory::config().hard_cap != 0;
+        if (has_fl) {
+            reserve_ahead(fl_first, h * nf, all);
+            reserve_ahead(fl_last, h * nf, all);
+            reserve_ahead(fl_first_s, h * nf, all);
+            reserve_ahead(fl_last_s, h * nf, all);
+            reserve_ahead(fl_first_idx, h * nf, all);
+            reserve_ahead(fl_last_idx, h * nf, all);
+        }
+        if (has_sketch) reserve_ahead(sketches, h * n_sketch, all);
+        if (has_arg) {
+            reserve_ahead(arg_by, h * n_arg, all);
+            reserve_ahead(arg_has, h * n_arg, all);
+            reserve_ahead(arg_repr, h * n_arg_repr, all);
+        }
+        if (has_apos) {
+            reserve_ahead(apos_bits, h * n_apos, all);
+            reserve_ahead(apos_rank, h * n_apos, all);
+            reserve_ahead(apos_dom, h * n_apos, all);
+        }
+        if (has_bw) {
+            reserve_ahead(bw_acc, h * n_bw, all);
+            reserve_ahead(bw_seen, h * n_bw, all);
+        }
+        if (has_bitor) reserve_ahead(bitor_acc, h * n_bitor, all);
+        if (has_prod) reserve_ahead(prod_acc, h * n_prod, all);
+        if (has_qv) reserve_ahead(qv, h * n_qv, all);
+        if (has_msk) reserve_ahead(msk, h * n_msk, all);
+        if (has_kmv) reserve_ahead(kmv, h * n_kmv, all);
+        if (has_lst) reserve_ahead(lst, h * n_lst, all);
+        if (has_ss) reserve_ahead(ss_counters, h * n_ss, all);
+        if (has_co) reserve_ahead(co, h * n_co, all);
+        if (has_set) reserve_ahead(sets, h * n_set, all);
+        if (has_occ) {
+            reserve_ahead(occ_deltas, h * n_occ, all);
+            reserve_ahead(occ_total, h * n_occ, all);
+            reserve_ahead(occ_ts, h * n_occ, all);
+            reserve_ahead(occ_te, h * n_occ, all);
+        }
+        if (has_dyn) {
+            if (!dyn_light_on) reserve_ahead(dyn_fs, h, all);
+            if (dyn_has_sketch) reserve_ahead(dyn_sketch, h, all);
         }
         if (dyn_light_on) dyn_light.reserve(h);
     }

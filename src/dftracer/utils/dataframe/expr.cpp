@@ -3754,6 +3754,16 @@ Series to_text_kernel(const dftu_series* a, bool json) {
         }
     } else if (is_text_type(a->type)) {
         const TextCol ta(a);
+        if (json && memory::config().hard_cap != 0) {
+            // Sized first under a cap: a doubling buffer holds three times
+            // its text at the last growth, past what the op admits.
+            std::size_t size = 0;
+            for (std::int64_t i = 0; i < n; ++i)
+                size += valid_at(a, i) ? json::escaped_json_size(ta.at(i)) + 2
+                                       : dstd::StringView("null").size();
+            Series::check_string_bytes(size);
+            c.buf().reserve(size);
+        }
         for (std::int64_t i = 0; i < n; ++i) {
             if (!valid_at(a, i)) {
                 missing();

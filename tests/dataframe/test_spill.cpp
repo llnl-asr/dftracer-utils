@@ -120,6 +120,18 @@ TEST_SUITE("spill") {
             CHECK(mapped[0].string_at(i) == values[5000 + i]);
     }
 
+    TEST_CASE("a list column counts the bytes of its items") {
+        // The items of a list live in its child, which the count reaches.
+        dstd::Vector<dstd::String> items;
+        for (int i = 0; i < 1000; ++i) items.push_back(dstd::String(100, 'x'));
+        const Series child = Series::strings(items);
+        const dstd::Vector<std::int32_t> offsets{0, 500, 1000};
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::list(offsets, child.share()));
+        CHECK(spill::columns_bytes(cols) >=
+              spill::columns_bytes(dstd::Span<const Series>(&child, 1)));
+    }
+
     TEST_CASE("round-trip mixed-type morsels through a run file") {
         dstd::Vector<std::int64_t> a{1, 2, 3, 4};
         std::uint8_t bm = 0b1011;  // row 2 null

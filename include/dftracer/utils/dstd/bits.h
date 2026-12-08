@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace dftracer::utils::dstd::bits {
@@ -75,6 +76,20 @@ inline bool add_overflow(T a, T b, T* out) {
 template <typename T>
 inline bool mul_overflow(T a, T b, T* out) {
     return __builtin_mul_overflow(a, b, out);
+}
+
+/// `a * b`, or the largest `T` when the product does not fit.
+template <typename T>
+inline T mul_sat(T a, T b) {
+    T r{};
+    return __builtin_mul_overflow(a, b, &r) ? std::numeric_limits<T>::max() : r;
+}
+
+/// `a + b`, or the largest `T` when the sum does not fit.
+template <typename T>
+inline T add_sat(T a, T b) {
+    T r{};
+    return __builtin_add_overflow(a, b, &r) ? std::numeric_limits<T>::max() : r;
 }
 
 /// Hints that the cache line at `p` will be read soon.

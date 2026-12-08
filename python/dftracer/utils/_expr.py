@@ -455,10 +455,16 @@ class Expr(_Namespaces):
     def __rtruediv__(self, other: Expr | Agg | int | float) -> Expr:
         return Bin("/", wrap(other), self)
 
+    def __neg__(self) -> Expr:
+        # Unary negate refuses a duration or a decimal column, a product takes both.
+        return self * -1
+
     def _series_arith(self, name: str, other: object, reverse: bool = False) -> Expr:
         """The Python-semantics ``floordiv`` / ``mod`` / ``pow`` of the Series
         kernels, as a column op: ``other`` is an expression or a number."""
 
+        if isinstance(other, Agg):
+            other = AggLeaf(other)
         if isinstance(other, Expr):
             first, second = (other, self) if reverse else (self, other)
             return ColumnOpNode(first, ColumnOp(f"dftu.series.{name}", second))
@@ -3137,7 +3143,7 @@ class Agg:
         return ColumnOpNode(Lit(0), spec)
 
     # Arithmetic and comparisons over aggregates build an Expr whose leaves
-    # are the aggregates (GroupBy.apply / filter evaluate it per group).
+    # are the aggregates (group_by agg / apply / filter evaluate it per group).
     def __add__(self, other: object) -> Expr:
         return AggLeaf(self) + other
 
@@ -3161,6 +3167,15 @@ class Agg:
 
     def __rtruediv__(self, other: object) -> Expr:
         return wrap(other) / AggLeaf(self)
+
+    def __pow__(self, other: object) -> Expr:
+        return AggLeaf(self) ** other
+
+    def __rpow__(self, other: object) -> Expr:
+        return AggLeaf(self).__rpow__(other)
+
+    def __neg__(self) -> Expr:
+        return -AggLeaf(self)
 
     def _cmp(self, op: str, other: object) -> Expr:
         # Against another aggregate or an expression: (self - other) <op> 0.

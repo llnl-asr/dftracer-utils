@@ -38,6 +38,9 @@ dstd::Vector<LazyFrame> sample_plans(const LazyFrame& base) {
         base,
         base.with_column("d", col(0) + col(1)).filter(col(0) > std::int64_t{2}),
         base.filter(col(0) > std::int64_t{2}).select({"a"}),
+        base.with_column("d", col(0) + col(2))
+            .filter(col(3) > std::int64_t{8})
+            .select({"d"}),
         base.sort_by("b", true).filter(col(1) > std::int64_t{15}),
         base.filter(col(2) > std::int64_t{7})
             .group_by(dstd::Vector<dstd::String>{"c"},
@@ -142,6 +145,40 @@ TEST_SUITE("lazy_plan") {
         DataFrame want = run(lf.collect());
         REQUIRE(got.num_rows() == want.num_rows());
         CHECK(got.names == want.names);
+    }
+
+    TEST_CASE("projection pushdown keeps only what each with_column reads") {
+        // a and c reach the group-by through d and the filter; b is never
+        // read. The filter reads the old c, the with_column replaces it.
+        LazyFrame lf =
+            make_df()
+                .lazy()
+                .filter(col(2) > std::int64_t{7})
+                .with_column("d", col(0) + col(0))
+                .with_column("c", col(2) + col(2))
+                .group_by(dstd::Vector<dstd::String>{"c"},
+                          {{dftracer::utils::dataframe::Agg::Max, "d", "m"}});
+        LazyFrame pruned = dataframe::detail::apply_plan_rule(
+            lf, dataframe::detail::PlanRule::ProjectionPushdown);
+        CHECK(dataframe::detail::plan_fingerprint(pruned) !=
+              dataframe::detail::plan_fingerprint(lf));
+        const dstd::String plan = pruned.explain();
+        CHECK(plan.find("select") < plan.find("filter"));
+        DataFrame got = run(pruned.collect());
+        DataFrame want = run(make_df()
+                                 .lazy()
+                                 .filter(col(2) > std::int64_t{7})
+                                 .with_column("d", col(0) + col(0))
+                                 .with_column("c", col(2) + col(2))
+                                 .collect());
+        REQUIRE(got.num_rows() == 2);
+        const std::int64_t want_keys[] = {16, 18};
+        const std::int64_t want_max[] = {8, 12};
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(got.column("c").data<std::int64_t>()[i] == want_keys[i]);
+            CHECK(got.column("m").data<std::int64_t>()[i] == want_max[i]);
+        }
+        CHECK(want.num_rows() == 4);
     }
 
     TEST_CASE("optimize_plan equals the pipeline applied rule by rule") {

@@ -36,6 +36,7 @@ from ._agg import (
     AggKeyword,
     Computed,
     UdafAgg,
+    check_unique_outputs,
     computed_order,
     flatten_agg_specs,
     free_name,
@@ -44,6 +45,7 @@ from ._agg import (
     lower_computed,
     select_aggs,
     split_aggs,
+    to_agg,
 )
 from ._aliases import install as _install_aliases
 from ._dataframe import DataFrame, JoinHow, WindowSpec, as_names, single_index
@@ -972,6 +974,12 @@ def _spec_strings(
                 f"lazy group_by: aggregate {out!r} has a computed second column; "
                 "the streaming group-by aggregates columns by name"
             )
+        names = [spec.out, *(a.name for a in (spec.value, spec.by) if isinstance(a, Col))]
+        if any(":" in n or "\0" in n for n in names):
+            raise ValueError(
+                f"lazy group_by: aggregate {out!r} names a column with ':' or a NUL, "
+                "which the streaming group-by's spec string cannot hold; rename it first"
+            )
         tail = ""
         if spec.op == "quantile":
             code = check_quantile(spec.param, spec.interpolation)
@@ -1043,6 +1051,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     def agg(self, *specs: AggForm, **named: AggKeyword) -> LazyFrame:
         given = flatten_agg_specs(self._source, self._keys, specs, named)
         flat, computed = lower_computed(given, self._keys)
+        check_unique_outputs((to_agg(s) for s in flat), self._keys)
         strings = _spec_strings(flat, computed)
         out = self._grouped(_ext.LazyFrame.group_by(self._source, self._keys, strings))
         if not computed:

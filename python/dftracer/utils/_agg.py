@@ -35,6 +35,7 @@ from ._expr import (
     emit_ast,
     wrap,
 )
+from .errors import DFTUtilsValueError
 
 if TYPE_CHECKING:
     from ._dataframe import DataFrame
@@ -184,7 +185,11 @@ def lower_computed(
     specs: list[str | Agg] = []
     computed: list[Computed] = []
     taken = set(keys)
-    taken.update(item.name if isinstance(item, Named) else to_agg(item).out for item in flat)
+    outs = [item.name if isinstance(item, Named) else to_agg(item).out for item in flat]
+    for out in outs:
+        if "\0" in out:
+            raise ValueError(f"agg: the output name {out!r} holds a NUL character")
+    taken.update(outs)
     for item in flat:
         if not isinstance(item, Named):
             specs.append(item)
@@ -195,6 +200,20 @@ def lower_computed(
         specs.extend(aggs)
         computed.append(Computed(item.name, expr, [a.out for a in aggs]))
     return specs, computed
+
+
+def check_unique_outputs(aggs: Iterable[Agg], keys: Collection[str] = ()) -> None:
+    """Refuse two aggregates under one output name, or one under a key's name,
+    which the group-by would otherwise give as one column or two of the same name."""
+    seen: set[str] = set()
+    for a in aggs:
+        if a.out in keys:
+            raise DFTUtilsValueError(
+                f"agg: the output name {a.out!r} is a group key; give the aggregate another name"
+            )
+        if a.out in seen:
+            raise ValueError(f"agg: two outputs named {a.out!r}; use .alias(name)")
+        seen.add(a.out)
 
 
 def computed_order(columns: Sequence[str], computed: Sequence[Computed]) -> list[str]:
@@ -338,14 +357,37 @@ def to_agg(spec: str | Agg) -> Agg:
     if isinstance(spec, Agg):
         return spec
     if isinstance(spec, str):
-        if ":" in spec:
-            op, column = spec.split(":", 1)
-            if ":" in column:
-                column, out = column.split(":", 1)
-                return Agg(op, Col(column), out)
-            return Agg(op, Col(column), f"{op}_{column}")
-        return Agg(spec, None, spec)  # e.g. "count"
+        return _agg_from_string(spec)
     raise TypeError(f"agg spec must be an Agg or string, got {type(spec).__name__}")
+
+
+_INTERPOLATION_NAMES = ("linear", "nearest", "lower", "higher", "midpoint")
+
+
+def _agg_from_string(spec: str) -> Agg:
+    """``op[:column[:out[:by[:param[:interp[:form]]]]]]``. The engine reads a
+    spec of 4 or more fields, so both give the same output name and numbers;
+    a shorter one may name an op only Python knows, such as ``NUNIQUE_OP``."""
+    if "\0" in spec:
+        raise ValueError(f"agg spec {spec!r} holds a NUL character")
+    parts = spec.split(":")
+    if len(parts) == 1:
+        return Agg(spec, None, spec)  # e.g. "count"
+    if len(parts) <= 3:
+        op, name = parts[0], parts[1]
+        out = parts[2] if len(parts) == 3 else f"{op}_{name}"
+        # Only a row count may leave its column empty, as the engine reads it.
+        return Agg(op, None if op == "count" and not name else Col(name), out)
+    op, column, out, by, param, interp, form = _ext._agg_spec(spec)
+    return Agg(
+        op,
+        None if column is None or (op == "count" and not column) else Col(column),
+        out,
+        param,
+        None if by is None else Col(by),
+        _INTERPOLATION_NAMES[interp],
+        bool(form),
+    )
 
 
 # The pandas aliases for the engine's one-column aggregates, as ``agg("x")``,

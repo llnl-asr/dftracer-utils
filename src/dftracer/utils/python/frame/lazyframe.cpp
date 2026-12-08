@@ -557,12 +557,9 @@ PyObject* LazyFrame_concat(PyObject* self, PyObject* args) {
 PyObject* LazyFrame_unique(PyObject* self, PyObject* args, PyObject* kwds) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
-    PyObject* subset_obj = Py_None;
-    if (!parse_kw<"|O">(args, kwds, {"subset"}, &subset_obj)) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> subset;
-    if (subset_obj != Py_None && !strings_from_str_or_seq(subset_obj, subset))
-        return nullptr;
-    return run_lazy_op([&] { return b->lf.unique(std::move(subset)); });
+    dftracer::utils::python::frame::SubsetArgs a;
+    if (!a.parse(args, kwds, strings_from_str_or_seq)) return nullptr;
+    return run_lazy_op([&] { return b->lf.unique(std::move(a.subset)); });
 }
 
 PyObject* LazyFrame_sample(PyObject* self, PyObject* args, PyObject* kwds) {

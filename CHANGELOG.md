@@ -20,11 +20,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
   `to_arrow` still gives `string` or `binary`, and `large_string` stays as it is.
 - Compute the group `count`, `size`, `sum`, `mean`, `min` and `max` of Int64 and Float64 columns over a few thousand groups or fewer in up to 64 fixed lanes of rows, each with a table of every group, numbering small-range integer keys from their values and other integer and short text keys in a small dictionary per key.
   A float sum or mean over more rows than one task takes still adds in row order, so it keeps the bits pandas gives.
+- Make a join whose left rows each meet at most one right row share the left columns when every row stays, and filter them by a mask when some leave, in place of a gather of every left column.
 - Make `group_by_dynamic` with tumbling windows check the time order in parallel and group by the window number, so its windows fold in fixed lanes.
 - Read flat text group keys of up to 16 bytes as two whole words when they sit inside the byte buffer, in place of two copies of their length.
 - Reduce a whole flat column with no keys (sum, mean, var, std, min and max of floats and integers) in one parallel pass, in place of the per-row aggregate state, so lazy `sum` and `std` run as fast as the eager ones. A float sum, mean, var or std adds in a fixed pairwise order and can differ in its last bits.
 - Count the distinct values of a whole integer or text column with no keys exactly, as `nunique` does, when there are fewer than the sketch keeps; the sketch is exact there too.
+- Join the windows of a lazy expression that each give flat text into one flat column, one task per window, in place of 16-byte views built row by row on one thread; the joined column exports as `string`, as a one-window result does.
+- Write the windows of a lazy expression with a fixed-width result into one column as each window finishes, in place of keeping every window part and copying them together; the parts no longer all live at once, so Linux reuses their pages instead of faulting them in again on each call.
 - Copy the fixed-width parts of a concat by ranges of output rows, so one long part, such as the kept rows of a lazy `shift`, copies on many threads.
+- Push the source projection of a lazy plan past `with_column`, so a filter and a group-by after it read only the columns the plan uses, in place of every column of the frame.
 - Find the first row of each key of `drop_duplicates` and `unique` over up to four flat integer columns with small value ranges in a table per row chunk, in place of a group id for every row.
 - Run the group-wise `cumsum`, `cumprod`, `cummax`, `cummin`, `diff` and `ffill` of a long frame in parallel.
   A float `cumsum` and `cumprod` keep the row loop, so their bits do not change.

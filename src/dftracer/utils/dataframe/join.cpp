@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -67,8 +68,13 @@ bool value_key(dstd::String& out, dstd::Span<const Series> keys,
     return true;
 }
 
+// A key column as KeyView reads it: FLAT, or text VIEW kept as it is.
 Series flat(const Series& c) {
-    return c.encoding() == Encoding::Flat ? c.share() : materialize(c);
+    const bool text = c.type() == TypeId::String || c.type() == TypeId::Binary;
+    return c.encoding() == Encoding::Flat ||
+                   (text && c.encoding() == Encoding::View)
+               ? c.share()
+               : materialize(c);
 }
 
 template <class Name>
@@ -83,142 +89,6 @@ dstd::SharedString shared_name(const dstd::SharedString& name) { return name; }
 dstd::SharedString shared_name(dstd::StringView name) {
     return dstd::SharedString{name};
 }
-
-// The hash every null key cell gets when nulls match each other.
-constexpr std::uint64_t NULL_KEY_HASH =
-    dftracer::utils::dstd::hash::GOLDEN_RATIO;
-
-// A key column as the probe reads it: the buffers resolved once, so the
-// per-row hash, null test and compare are pointer arithmetic, not calls
-// across the C ABI.
-struct KeyView {
-    enum Kind { Fixed, Bool, Str32, Str64 } kind = Fixed;
-    const std::uint8_t* data = nullptr;
-    const std::uint8_t* validity = nullptr;
-    const std::int32_t* off32 = nullptr;
-    const std::int64_t* off64 = nullptr;
-    std::size_t width = 0;
-    // A null cell is a value: it hashes to one constant and equals only another
-    // null cell (the `nulls_equal` join). Off, a null key never matches.
-    bool null_safe = false;
-    // A float key matches as pandas and Polars match it: -0.0 equals 0.0 and
-    // every NaN equals every NaN.
-    bool is_float = false;
-
-    explicit KeyView(const Series& c) {
-        const dftu_series& h = *c.handle();
-        if (!is_orderable_type(h.type))
-            dstd::fatal(
-                "join: a key column with no per-row value reached a "
-                "probe");
-        data = h.data.block() ? h.data.data() : nullptr;
-        validity = h.validity.block() ? h.validity.data() : nullptr;
-        const TypeId narrow = narrow_varwidth_type(h.type);
-        if (narrow == TypeId::String || narrow == TypeId::Binary) {
-            if (h.wide_offsets()) {
-                kind = Str64;
-                off64 = reinterpret_cast<const std::int64_t*>(h.offsets.data());
-            } else {
-                kind = Str32;
-                off32 = reinterpret_cast<const std::int32_t*>(h.offsets.data());
-            }
-        } else if (h.type == TypeId::Bool) {
-            kind = Bool;
-        } else {
-            kind = Fixed;
-            width = byte_width(h.type, h.fixed_size()).value_or(0);
-            is_float = h.type == TypeId::Float16 || h.type == TypeId::Float32 ||
-                       h.type == TypeId::Float64;
-        }
-    }
-    std::uint64_t float_bits(const std::uint8_t* p) const {
-        std::uint64_t bits = 0;
-        if (width == 8) {
-            std::memcpy(&bits, p, 8);
-            return canonical_f64_bits(bits);
-        }
-        std::memcpy(&bits, p, width);
-        return canonical_float_bits(bits, static_cast<unsigned>(width));
-    }
-    bool is_null(std::int64_t i) const {
-        return validity && !((validity[i >> 3] >> (i & 7)) & 1);
-    }
-    dstd::StringView bytes(std::int64_t i) const {
-        if (kind == Str64)
-            return dstd::StringView(
-                reinterpret_cast<const char*>(data) + off64[i],
-                static_cast<std::size_t>(off64[i + 1] - off64[i]));
-        return dstd::StringView(
-            reinterpret_cast<const char*>(data) + off32[i],
-            static_cast<std::size_t>(off32[i + 1] - off32[i]));
-    }
-    // The value's bits for a fixed-width cell (a single integer key hashes
-    // to itself), the bytes' hash otherwise.
-    std::uint64_t hash(std::int64_t i) const {
-        if (null_safe && is_null(i)) return NULL_KEY_HASH;
-        switch (kind) {
-            case Fixed: {
-                std::uint64_t bits = 0;
-                const std::uint8_t* p =
-                    data + static_cast<std::size_t>(i) * width;
-                if (is_float) return float_bits(p);
-                if (width == 8) {
-                    std::memcpy(&bits, p, 8);
-                    return bits;
-                }
-                std::memcpy(&bits, p,
-                            width < sizeof(bits) ? width : sizeof(bits));
-                if (width > sizeof(bits))
-                    bits ^= dstd::Hash<dstd::StringView>{}(dstd::StringView(
-                        reinterpret_cast<const char*>(p), width));
-                return bits;
-            }
-            case Bool:
-                return (data[i >> 3] >> (i & 7)) & 1;
-            case Str32:
-            case Str64:
-                return dstd::Hash<dstd::StringView>{}(bytes(i));
-        }
-        return 0;
-    }
-    bool equals(std::int64_t i, const KeyView& o, std::int64_t j) const {
-        if (null_safe) {
-            const bool an = is_null(i), bn = o.is_null(j);
-            if (an || bn) return an && bn;
-        }
-        switch (kind) {
-            case Fixed: {
-                const std::uint8_t* a =
-                    data + static_cast<std::size_t>(i) * width;
-                const std::uint8_t* b =
-                    o.data + static_cast<std::size_t>(j) * width;
-                if (is_float) return float_bits(a) == o.float_bits(b);
-                // The common widths compare as one load each; memcmp is a
-                // call per row, which the probe loop cannot afford.
-                if (width == 8) {
-                    std::uint64_t x, y;
-                    std::memcpy(&x, a, 8);
-                    std::memcpy(&y, b, 8);
-                    return x == y;
-                }
-                if (width == 4) {
-                    std::uint32_t x, y;
-                    std::memcpy(&x, a, 4);
-                    std::memcpy(&y, b, 4);
-                    return x == y;
-                }
-                return std::memcmp(a, b, width) == 0;
-            }
-            case Bool:
-                return ((data[i >> 3] >> (i & 7)) & 1) ==
-                       ((o.data[j >> 3] >> (j & 7)) & 1);
-            case Str32:
-            case Str64:
-                return bytes(i) == o.bytes(j);
-        }
-        return false;
-    }
-};
 
 dstd::Vector<KeyView> key_views(dstd::Span<const Series> keys,
                                 bool nulls_equal = false) {
@@ -596,6 +466,17 @@ dstd::Result<DataFrame> HashJoin::probe(
     auto indices = left_key_indices<dstd::SharedString>(left.names);
     if (!indices) return indices.error();
     const dstd::Vector<std::int64_t>& key_idx = *indices;
+    // A key view strides both sides by the left width.
+    for (std::size_t p = 0; p < key_idx.size(); ++p) {
+        const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
+        const Series& rc = right_keys_[p];
+        const std::int32_t lw = lc.handle()->fixed_size();
+        const std::int32_t rw = rc.handle()->fixed_size();
+        if (lc.type() == rc.type() && lw != rw)
+            return invalid_argument<
+                "join: key '{}' is {} bytes wide on the left but '{}' is {} "
+                "on the right">(left_on_[p], lw, right_on_[p], rw);
+    }
     if (by_value(how_)) {
         if (left_matched && how_ == JoinHow::Lookup)
             dstd::fatal("join: a lookup join cannot be probed block by block");
@@ -618,6 +499,9 @@ dstd::Result<DataFrame> HashJoin::probe(
 
     const std::int64_t n = left.num_rows();
     const std::int64_t nright = right_.num_rows();
+    // Whether some left row met more than one right row. Else the left rows
+    // come out in order, each at most once: a filter of the left frame.
+    std::atomic<bool> repeats{false};
 
     // The pair lists a probe writes, then the gathers over them. The index
     // width is the caller's: 32-bit when both sides fit, since the lists
@@ -681,8 +565,11 @@ dstd::Result<DataFrame> HashJoin::probe(
                         continue;
                     }
                     if (how_ == JoinHow::Anti) continue;
+                    bool met = false;
                     for (; r >= 0; r = next_[static_cast<std::size_t>(r)]) {
                         if (!equal(i, r)) continue;
+                        if (met) repeats.store(true, std::memory_order_relaxed);
+                        met = true;
                         lp.push(static_cast<Idx>(i));
                         rp.push(static_cast<Idx>(r));
                         if (track_right)
@@ -796,8 +683,32 @@ dstd::Result<DataFrame> HashJoin::probe(
         DataFrame out;
         out.names = left.names;
         out.columns.reserve(left.columns.size() + right_.columns.size());
-        for (const Series& c : left.columns)
-            out.columns.push_back(gather(c, left_idx));
+        const auto kept = static_cast<std::int64_t>(left_idx.size());
+        if (repeats.load()) {
+            for (const Series& c : left.columns)
+                out.columns.push_back(gather(c, left_idx));
+        } else if (kept == n) {
+            // Every left row once, in order: the left columns as they are.
+            for (const Series& c : left.columns)
+                out.columns.push_back(c.share());
+        } else {
+            // The kept rows as a mask, a task owning whole bytes of it.
+            dstd::Vector<std::uint8_t> bits(
+                static_cast<std::size_t>((n + 7) / 8), 0);
+            constexpr std::int64_t BYTE_GRAIN = std::int64_t{1} << 13;
+            parallel_for((n + 7) / 8, BYTE_GRAIN,
+                         [&](std::int64_t b, std::int64_t e) {
+                             const Idx* end = left_idx.data() + left_idx.size();
+                             const Idx* at = std::lower_bound(
+                                 left_idx.data(), end, static_cast<Idx>(b * 8));
+                             for (; at != end && *at < e * 8; ++at)
+                                 bits[static_cast<std::size_t>(*at >> 3)] |=
+                                     static_cast<std::uint8_t>(1u << (*at & 7));
+                         });
+            dstd::Vector<Series> kept_cols =
+                filter_all(left.columns, bits.data(), n, left_idx.data(), kept);
+            for (Series& c : kept_cols) out.columns.push_back(std::move(c));
+        }
         JoinRightLayout layout =
             right_layout<dstd::SharedString, dstd::SharedString>(
                 left.names, right_.names, left_on_, right_on_, how_, suffix_);
@@ -810,6 +721,7 @@ dstd::Result<DataFrame> HashJoin::probe(
     };
 
     if (how_ == JoinHow::Cross) {
+        if (nright > 1) repeats.store(true);
         dstd::Vector<std::int64_t> left_idx;
         dstd::Vector<std::int64_t> right_idx;
         left_idx.reserve(static_cast<std::size_t>(n * nright));

@@ -25,6 +25,7 @@
 #include <dftracer/utils/python/core/scalar_helpers.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
+#include <dftracer/utils/python/frame/agg_helpers.h>
 #include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -551,6 +552,35 @@ static PyObject* udaf_names(PyObject* /*self*/, PyObject* /*unused*/) {
     return str_list_from(dataframe::udaf_names());
 }
 
+// The fields of a string aggregate spec as the group-by reads them, so Python
+// names each output exactly as the engine does.
+static PyObject* agg_spec(PyObject* /*self*/, PyObject* arg) {
+    Py_ssize_t size = 0;
+    const char* text = PyUnicode_AsUTF8AndSize(arg, &size);
+    if (!text) return nullptr;
+    const dstd::StringView spec(text, static_cast<std::size_t>(size));
+    if (spec.find('\0') != dstd::StringView::npos) {
+        PyErr_SetString(PyExc_ValueError, "an agg spec holds a NUL character");
+        return nullptr;
+    }
+    return python::core::guard([&]() -> PyObject* {
+        const dataframe::GroupAgg a = group_agg_from_spec(spec);
+        const dstd::StringView op = spec.substr(0, spec.find(':'));
+        const bool has_column = op.size() != spec.size();
+        const bool has_by = !a.by.empty() && dataframe::agg_uses_by_col(
+                                                 dataframe::to_agg_op(a.op));
+        // "z#" with a null pointer gives None.
+        return Py_BuildValue(
+            "(s#z#s#z#dii)", op.data(), static_cast<Py_ssize_t>(op.size()),
+            has_column ? a.column.data() : nullptr,
+            static_cast<Py_ssize_t>(a.column.size()), a.out.data(),
+            static_cast<Py_ssize_t>(a.out.size()),
+            has_by ? a.by.data() : nullptr,
+            static_cast<Py_ssize_t>(a.by.size()), a.param,
+            static_cast<int>(a.interp), static_cast<int>(a.form));
+    });
+}
+
 // A share of the Series behind each item of `obj`, as pointers into `copies`,
 // which must outlive their use; `msg` is the TypeError for an item that is not
 // a Series. The caller evaluates with the GIL released, and `s.name = x` swaps
@@ -658,7 +688,10 @@ int init_columnar_eval(PyObject* m) {
          "udaf_lookup(name) -> (capsule, min_args, max_args, flags): the "
          "registered UDAF `name`. Raises LookupError for an unknown name."},
         {"udaf_names", udaf_names, METH_NOARGS,
-         "udaf_names() -> [str]: the names of the registered UDAFs."}};
+         "udaf_names() -> [str]: the names of the registered UDAFs."},
+        {"_agg_spec", agg_spec, METH_O,
+         "_agg_spec(spec) -> (op, column, out, by, param, interp, form): the "
+         "fields of a string aggregate spec as the group-by reads them."}};
     if (add_functions(m, defs) < 0) return -1;
     return 0;
 }

@@ -2495,6 +2495,12 @@ def udaf_names() -> list[str]:
     """The names of the registered UDAFs."""
     ...
 
+def _agg_spec(spec: str, /) -> tuple[str, str | None, str, str | None, float, int, int]:
+    """The fields `(op, column, out, by, param, interp, form)` of a string
+    aggregate spec as the group-by reads them; `by` is None for an op that
+    reads no second column. Raises `ValueError` for a bad spec."""
+    ...
+
 def vec_eval_many(
     asts: list[list[tuple[object, ...]]], columns: list[PublicSeries]
 ) -> list[PublicSeries]:

@@ -3225,7 +3225,12 @@ class Agg:
         return self.op
 
     def _spec(self, names: list[str]) -> tuple[object, ...]:
-        code = AGG_CODE[self.op]
+        code = AGG_CODE.get(self.op)
+        if code is None:
+            raise ValueError(
+                f"agg {self.out!r}: {self.op!r} runs only beside plain column aggregates; "
+                "give it its own agg call"
+            )
         if self.value is None:
             return (code, None, self.out, self.param)
         ast: list[tuple[object, ...]] = []

@@ -2473,6 +2473,13 @@ def udaf_names() -> list[str]:
     ...
 
 
+def _agg_spec(spec: str, /) -> tuple[str, str | None, str, str | None, float, int, int]:
+    """The fields `(op, column, out, by, param, interp, form)` of a string
+    aggregate spec as the group-by reads them; `by` is None for an op that
+    reads no second column. Raises `ValueError` for a bad spec."""
+    ...
+
+
 def vec_eval_many(
     asts: list[list[tuple[object, ...]]], columns: list[PublicSeries]
 ) -> list[PublicSeries]:
@@ -2706,6 +2713,7 @@ _EXPORTS = (
     "_UdafHandle",
     "udaf_lookup",
     "udaf_names",
+    "_agg_spec",
     "vec_eval_many",
     "jit_run_op",
     "op_list",

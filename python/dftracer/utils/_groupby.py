@@ -27,6 +27,7 @@ from ._agg import (
     PANDAS_AGG_NAMES,
     AggForm,
     AggKeyword,
+    check_unique_outputs,
     computed_order,
     flatten_agg_specs,
     free_name,
@@ -41,7 +42,7 @@ from ._aliases import install as _install_aliases
 from ._apply import trace_errors, uses_identity_test, warn_fallback
 from ._dataframe import DataFrame, single_index
 from ._enums import DType, rule_to_units
-from ._expr import Agg, AggLeaf, Col, Expr, Named, check_quantile, collect_columns
+from ._expr import AGG_CODE, Agg, AggLeaf, Col, Expr, Named, check_quantile, collect_columns
 from ._group_labels import (
     apply_pieces,
     group_frame,
@@ -68,6 +69,29 @@ GroupKey = Union["Scalar", None, Tuple[Union["Scalar", None], ...]]
 
 _CMP_GT = 0  # DFTU_CMP_GT, dataframe/c_api.h
 _CMP_LT = 2  # DFTU_CMP_LT
+
+
+def _engine_spec(a: Agg) -> str | None:
+    """``a`` as the engine's ``op:column:out:by:param:interp:form`` string, or
+    None when a spec string cannot hold it (an expression, a UDAF, a name with
+    ':' or a NUL)."""
+    if type(a) is not Agg:
+        return None
+    if a.value is None and a.op != "count":
+        return None
+    parts = [a.out]
+    for v in (a.value, a.by):
+        if v is None:
+            parts.append("")
+        elif type(v) is Col:
+            parts.append(v.name)
+        else:
+            return None
+    if any(":" in n or "\0" in n for n in parts):
+        return None
+    out, column, by = parts
+    code = check_quantile(a.param, a.interpolation) if a.op == "quantile" else 0
+    return f"{a.op}:{column}:{out}:{by}:{float(a.param)!r}:{code}:{int(a.numpy_form)}"
 
 
 class GroupBy(GroupTransforms[DataFrame]):
@@ -150,6 +174,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         taken = [*self._keys, *self._strip_single_names(given, specs)]
         flat, computed = lower_computed(given, taken)
         aggs = [to_agg(s) for s in flat]
+        check_unique_outputs(aggs)
         for a in aggs:
             if a.out in self._keys:
                 # The result holds the key column under that name already.
@@ -226,41 +251,42 @@ class GroupBy(GroupTransforms[DataFrame]):
                 if name in self._keys:
                     # The frame holds the key under that name already.
                     raise ValueError(f"cannot insert {name}, already exists")
+            final = [names.get(c, c) for c in out.columns]
+            for name in names.values():
+                if final.count(name) > 1:
+                    raise ValueError(f"agg: two outputs named {name!r}; use .alias(name)")
             out = out.rename(names)
         return out
 
     def _engine_agg(self, aggs: list[Agg]) -> DataFrame:
         native = self._batch
-        # Plain aggregates over plain columns take the engine's group_by
-        # directly; anything with an expression goes through the
-        # expression group-by.
-        plain = bool(self._keys) and all(
-            type(a) is Agg
-            and a.by is None
-            and a.param == 0.0
-            and (a.value is None or type(a.value) is Col)
-            for a in aggs
-        )
-        engine_names = (
-            ["count" if a.value is None else f"{a.op}_{cast(Col, a.value).name}" for a in aggs]
-            if plain
-            else []
-        )
-        # The engine names each result itself; a key or a second result under
-        # that name would hide it.
-        plain = plain and len({*engine_names, *self._keys}) == len(engine_names) + len(self._keys)
-        if plain:
-            legacy = [
-                "count" if a.value is None else f"{a.op}:{cast(Col, a.value).name}" for a in aggs
-            ]
-            out = _ext.DataFrame.group_by(native, *self._keys, *legacy)
-            if engine_names != [a.out for a in aggs]:
+        # Aggregates over plain columns take the engine's group_by as spec
+        # strings, which also runs the ops with no expression code; anything
+        # with an expression goes through the expression group-by.
+        specs = [_engine_spec(a) for a in aggs]
+        outs = [a.out for a in aggs]
+        # The engine's group_by reads a key named "count" or with ':' as a spec.
+        keys_ok = all(k != "count" and ":" not in k for k in self._keys)
+        if self._keys and keys_ok and len({*outs, *self._keys}) == len(outs) + len(self._keys):
+            plain = [sp for sp in specs if sp is not None]
+        else:
+            plain = []
+        if len(plain) == len(aggs):
+            out = _ext.DataFrame.group_by(native, *self._keys, *plain)
+            if out.index_names():
+                # An indexed source gives the keys as the index; _sorted decides.
                 out = DataFrame.from_dict(
-                    {
-                        **{k: out[k] for k in self._keys},
-                        **{a.out: out[name] for a, name in zip(aggs, engine_names)},
-                    }
+                    {**{k: out[k] for k in self._keys}, **{o: out[o] for o in outs}}
                 )
+        elif (
+            not self._keys
+            and all(sp is not None for sp in specs)
+            and any(a.op not in AGG_CODE for a in aggs)
+        ):
+            # The streaming group-by takes no key and also runs the ops with
+            # no expression code.
+            lazy = self._batch.lazy().group_by([]).agg(*cast("list[str]", specs))
+            out = lazy.collect()
         else:
             names = list(native.column_names)
             out = _ext.DataFrame._group_agg_expr(native, self._keys, [a._spec(names) for a in aggs])

@@ -843,6 +843,80 @@ def test_a_lazy_computed_aggregate_keeps_its_hidden_columns_apart_from_user_name
     assert sorted(got["b"].to_list()) == [6, 11]
 
 
+def test_a_string_spec_with_a_second_column_names_its_output_as_the_engine_does():
+    df = DataFrame({"k": [1, 1, 1], "x": [1, 2, 3], "y": [1, 3, 2]})
+    span = (col("x").max() - col("x").min()).alias("span")
+    for got in (
+        df.group_by("k").agg(span, "corr:x:__dftu_agg_1__:y"),
+        df.lazy().group_by("k").agg(span, "corr:x:__dftu_agg_1__:y").collect(),
+    ):
+        assert got.columns == ["k", "span", "__dftu_agg_1__"]
+        assert got["span"].to_list() == [2]
+        assert got["__dftu_agg_1__"].to_list() == [pytest.approx(0.5)]
+    assert df.group_by("k").agg("quantile:x:q::0.5:2")["q"].to_list() == [2.0]
+    # A field the engine reads loosely reads the same way on both paths.
+    seven = DataFrame({"k": [1] * 7, "x": [1, 2, 3, 4, 5, 6, 7]})
+    for spec in ("sum:x:a:b", "quantile:x:a::0.1_9:2", "quantile:x:a::0.9:1_0"):
+        eager = seven.group_by("k").agg(spec)
+        lazy = seven.lazy().group_by("k").agg(spec).collect()
+        assert eager.to_dict() == lazy.to_dict()
+    with pytest.raises(ValueError, match="NUL"):
+        df.lazy().group_by("k").agg(span, "sum:x:__dftu_agg_1__\x00extra").collect()
+    x = col("x")
+    nul = x.sum().alias("__dftu_agg_1__\x00other")
+    for grouped in (df.group_by("k"), df.lazy().group_by("k")):
+        with pytest.raises(ValueError, match="NUL"):
+            grouped.agg((x.max() - x.min()).alias("span"), nul)
+    inf = DataFrame({"k": [1, 1], "x": [1.0, float("inf")]})
+    for grouped in (inf.group_by("k"), inf.lazy().group_by("k")):
+        got = grouped.agg("quantile:x:q::0:0:1")
+        got = got if isinstance(got, DataFrame) else got.collect()
+        assert math.isnan(got["q"].to_list()[0])
+
+
+def test_string_specs_that_the_engine_names_alike_are_refused_not_overwritten():
+    df = DataFrame({"k": [0, 0], "x": [1, 2], "y": [9, 10]})
+    for grouped in (df.group_by("k"), df.lazy().group_by("k")):
+        with pytest.raises(ValueError, match="two outputs named 'latency'"):
+            grouped.agg("sum:x:latency:ms", "sum:y:latency:s")
+        got = grouped.agg("count::rows", col("x").quantile(0.5))
+        got = got if isinstance(got, DataFrame) else got.collect()
+        assert got.to_dict() == {"k": [0], "rows": [2], "p50_x": [2.0]}
+    # Ops with no expression code run beside a second column or a level.
+    ops = DataFrame({"k": [0, 0, 0], "ts": [0, 1, 3], "dur": [2, 4, 8], "x": [1, 2, 4]})
+    for specs in (("busy:ts:busy_us:dur",), ("bit_or:x:q", "quantile:dur:m::0.5")):
+        eager = ops.group_by("k").agg(*specs).to_dict()
+        assert eager == ops.lazy().group_by("k").agg(*specs).collect().to_dict()
+    assert eager == {"k": [0], "q": [7], "m": [4.0]}
+    with pytest.raises(ValueError, match="its own agg call"):
+        df.group_by("k").agg("bit_or:x:q", (col("y") + 1).sum())
+    # Only a row count leaves its column empty; "sum::z" sums the column "".
+    blank = DataFrame({"k": [0, 0], "": [7, 11], "x": [1, None]})
+    assert blank.group_by("k").agg("sum::z").to_dict() == {"k": [0], "z": [18]}
+    got = blank.group_by("k").agg("count::rows:", col("x").quantile(0.5))
+    assert got.to_dict() == {"k": [0], "rows": [2], "p50_x": [1.0]}
+    with pytest.raises(ValueError, match="two outputs named 'sum'"):
+        df.groupby("k")["x"].agg([col("x").sum().alias("x_sum"), col("x").max().alias("sum")])
+    keyed = DataFrame({"": [0, 0], "x": [7, 11]})
+    with pytest.raises(ValueError, match="is a group key"):
+        keyed.lazy().group_by("").agg("sum:x:").collect()
+    # The engine would cut the name at the NUL and sum x.
+    with pytest.raises(ValueError):
+        df.group_by("k").agg(col("x\x00").sum().alias("total"))
+
+
+def test_an_aggregate_over_a_column_named_with_a_colon_reads_that_column():
+    df = DataFrame({"k": [1, 1], "x": [1, 2], "x:__dftu_agg_0__": [7, 11]})
+    span = (col("x:__dftu_agg_0__").max() - col("x").min()).alias("span")
+    got = df.group_by("k").agg(span, "sum:x:q")
+    assert got.to_dict() == {"k": [1], "span": [10], "q": [3]}
+    assert df.group_by("k").agg(col("x:__dftu_agg_0__").sum())[
+        "sum_x:__dftu_agg_0__"
+    ].to_list() == [18]
+    with pytest.raises(ValueError, match="rename it first"):
+        df.lazy().group_by("k").agg(span, "sum:x:q").collect()
+
+
 def test_a_list_aggregate_keeps_the_names_a_computed_entry_gives():
     df = DataFrame({"k": [1, 1], "v": [1, 3]})
     got = df.groupby("k", as_index=False)["v"].agg(["max", (col("v").min() - 1).alias("v_max")])
@@ -4395,3 +4469,21 @@ def test_fmax_and_fmin_order_the_two_zeros(op, left, right, dtype):
 def test_full_like_keeps_the_sign_of_a_zero():
     s = Series.from_numpy(np.array([1.0, 2.0]))
     assert np.signbit(s.full_like(-0.0).to_numpy()).tolist() == [True, True]
+
+
+def test_a_group_by_over_an_unnamed_index_keeps_the_group_labels():
+    df = DataFrame.from_pandas(pd.DataFrame({"x": [2, 5, 6]}, index=[3, 3, 1]))
+    (key,) = df.index_names()
+    for sort, labels in ((False, [3, 1]), (True, [1, 3])):
+        got = df.groupby(key, as_index=True, sort=sort).agg(col("x").quantile(0.5))
+        assert got.to_pandas().index.tolist() == labels
+
+
+def test_a_group_by_with_no_key_runs_an_op_with_no_expression_code():
+    df = DataFrame({"ts": [0, 1, 3], "dur": [2, 4, 8], "x": [1, 2, 4]})
+    for specs, want in (
+        (("busy:ts:b:dur",), {"b": [11.0]}),
+        (("bit_or:x:q", "sum:x"), {"q": [7], "sum_x": [7]}),
+    ):
+        assert df.group_by([]).agg(*specs).to_dict() == want
+        assert df.lazy().group_by([]).agg(*specs).collect().to_dict() == want

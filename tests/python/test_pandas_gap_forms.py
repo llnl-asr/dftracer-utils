@@ -822,6 +822,27 @@ def test_a_computed_aggregate_keeps_its_hidden_columns_apart_from_user_names():
     assert got["b"].to_list() == [11, 6]
 
 
+def test_a_lazy_computed_aggregate_keeps_its_hidden_columns_apart_from_user_names():
+    df = DataFrame({"k": [1, 1], "v": [2, 10]})
+    got = (
+        df.lazy()
+        .group_by("k")
+        .agg(
+            (col("v").max() + 1).alias("__dftu_agg_1__"),
+            (col("v").min() + 2).alias("b"),
+        )
+        .collect()
+    )
+    assert got["__dftu_agg_1__"].to_list() == [11]
+    assert got["b"].to_list() == [4]
+    keyed = DataFrame({"__dftu_agg_0__": [1, 1], "v": [2, 10]})
+    got = keyed.lazy().group_by("__dftu_agg_0__").agg((col("v").min() + 2).alias("b")).collect()
+    assert got["b"].to_list() == [4]
+    named = DataFrame({"max_v": [1, 1, 2], "v": [2, 10, 5]})
+    got = named.lazy().group_by("max_v").agg((col("v").max() + 1).alias("b")).collect()
+    assert sorted(got["b"].to_list()) == [6, 11]
+
+
 def test_a_list_aggregate_keeps_the_names_a_computed_entry_gives():
     df = DataFrame({"k": [1, 1], "v": [1, 3]})
     got = df.groupby("k", as_index=False)["v"].agg(["max", (col("v").min() - 1).alias("v_max")])

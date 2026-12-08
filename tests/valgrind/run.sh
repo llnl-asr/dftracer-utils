@@ -182,15 +182,19 @@ out = subprocess.check_output(
     ["ctest", "--test-dir", build_dir, "--show-only=json-v1"])
 data = json.loads(out)
 
+PART_FLAGS = ("--order-by=", "--first=", "--last=")
 selected = []
 known = set()                    # every test ctest knows about, before filtering
 for t in data.get("tests", []):
     name = t.get("name", "")
     known.add(name)
     cmd = t.get("command") or []
-    if len(cmd) != 1:            # skip multi-arg tests (discovery / CLI)
+    # Skip multi-arg tests (discovery / CLI); only the doctest flags of a
+    # test run in parts pass through.
+    if not cmd or not all(a.startswith(PART_FLAGS) for a in cmd[1:]):
         continue
     exe = cmd[0]
+    args_b64 = base64.b64encode("\n".join(cmd[1:]).encode()).decode()
     if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
         continue
     if inc and not inc.search(name):
@@ -209,7 +213,7 @@ for t in data.get("tests", []):
             env.extend(v if isinstance(v, list) else [v] if v else [])
     # base64 so VAR=value entries survive the tab-delimited line intact.
     env_b64 = base64.b64encode("\n".join(env).encode()).decode() if env else ""
-    selected.append((name, wd, exe, env_b64))
+    selected.append((name, wd, exe, env_b64, args_b64))
 
 # Durations are a hint for shard balancing only: a stale or missing entry costs
 # balance, never correctness.
@@ -252,8 +256,9 @@ if shard_count > 1:
     estimate = f"{loads[shard_index - 1]:.0f}" if hints else "-1"
     print(f"SHARD\t{shard_index}/{shard_count}\t{len(selected)}\t{estimate}")
 
-for name, wd, exe, env_b64 in selected:
-    print(f"RUN\t{name}\t{wd}\t{exe}\t{env_b64}")
+# A tab is whitespace to `read`, so an empty field is sent as "-".
+for name, wd, exe, env_b64, args_b64 in selected:
+    print(f"RUN\t{name}\t{wd}\t{exe}\t{env_b64 or '-'}\t{args_b64 or '-'}")
 PY
   )"
 
@@ -278,8 +283,10 @@ PY
 
   local total=0 skipped=0 skipped_names=()
   log "Running C++ tests under Valgrind ($max_jobs concurrent, ${test_timeout}s/test timeout)"
-  while IFS=$'\t' read -r tag name wd exe env_b64; do
+  while IFS=$'\t' read -r tag name wd exe env_b64 args_b64; do
     [[ -z "$tag" ]] && continue
+    [[ "$env_b64" == "-" ]] && env_b64=""
+    [[ "$args_b64" == "-" ]] && args_b64=""
     if [[ "$tag" == "SKIP" ]]; then
       skipped=$((skipped + 1))
       skipped_names+=("$name")
@@ -307,7 +314,8 @@ PY
     fi
     total=$((total + 1))
     while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n || true; done
-    run_cpp_one "$name" "$wd" "$exe" "$results_dir" "$test_timeout" "$env_b64" &
+    run_cpp_one "$name" "$wd" "$exe" "$results_dir" "$test_timeout" \
+      "$env_b64" "$args_b64" &
   done <<<"$selector"
   wait || true
 
@@ -404,6 +412,7 @@ test_jobs() {
 # Run one test binary under Valgrind and record its exit code
 run_cpp_one() {
   local name="$1" wd="$2" exe="$3" rdir="$4" tmo="$5" env_b64="${6:-}"
+  local args_b64="${7:-}"
   local logf="$LOG_DIR/cpp/${name//\//_}.log"
   local rc=0
   local start_ts
@@ -451,6 +460,13 @@ run_cpp_one() {
     doctest_args=(--test-suite=vg)
     ;;
   esac
+  # The test's own doctest flags from ctest, such as a part's --first.
+  if [[ -n "$args_b64" ]]; then
+    local arg
+    while IFS= read -r arg || [[ -n "$arg" ]]; do
+      [[ -n "$arg" ]] && doctest_args+=("$arg")
+    done < <(printf '%s' "$args_b64" | base64 -d)
+  fi
 
   # tmo=0 means no per-test timeout: run without `timeout` rather than rely on
   # `timeout 0` (GNU-only) so the documented behaviour is portable and explicit.

@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -130,6 +131,61 @@ TEST_SUITE("spill") {
         cols.push_back(Series::list(offsets, child.share()));
         CHECK(spill::columns_bytes(cols) >=
               spill::columns_bytes(dstd::Span<const Series>(&child, 1)));
+    }
+
+    TEST_CASE("a flat copy counts a repeated wide value once a row") {
+        // A constant list and a dictionary of wide fixed-size binary hold a
+        // few values; made FLAT they write one value a row.
+        constexpr std::int64_t N = 4096;
+        constexpr std::int64_t ITEMS = 512;
+        constexpr std::int32_t WIDTH = 1024;
+        dstd::Vector<std::int64_t> items(static_cast<std::size_t>(ITEMS), 7);
+        const dstd::Vector<std::int32_t> offsets{
+            0, static_cast<std::int32_t>(ITEMS)};
+        Series constant =
+            Series::list(offsets, Series::flat_i64(items.data(), ITEMS));
+        constant.handle()->encoding = Encoding::Constant;
+        constant.handle()->length = N;
+        const Series flat_list = constant.materialize();
+        REQUIRE(flat_list.length() == N);
+        CHECK(spill::flat_bytes(constant) >=
+              static_cast<std::size_t>(N * ITEMS) * sizeof(std::int64_t));
+
+        constexpr std::int64_t VALUES = 4;
+        dstd::Vector<std::uint8_t> bytes(
+            static_cast<std::size_t>(VALUES * WIDTH), 'x');
+        Series dict =
+            Series::flat(TypeId::Uint8, bytes.data(), VALUES * WIDTH, nullptr);
+        dict.handle()->type = TypeId::FixedSizeBinary;
+        dict.handle()->length = VALUES;
+        dict.handle()->params.set_fixed_size(TypeId::FixedSizeBinary, WIDTH);
+        dstd::Vector<std::int32_t> codes(static_cast<std::size_t>(N));
+        for (std::int64_t r = 0; r < N; ++r)
+            codes[static_cast<std::size_t>(r)] =
+                static_cast<std::int32_t>(r % VALUES);
+        Series words = Series::flat(TypeId::Int32, codes.data(), N, nullptr);
+        dftu_series* h = words.handle();
+        h->type = TypeId::FixedSizeBinary;
+        h->params = TypeParams{};
+        h->params.set_fixed_size(TypeId::FixedSizeBinary, WIDTH);
+        h->encoding = Encoding::Dictionary;
+        h->set_child(adopt_series(dict.release()));
+        const Series flat_words = words.materialize();
+        REQUIRE(flat_words.length() == N);
+        REQUIRE(flat_words.encoding() == Encoding::Flat);
+        CHECK(spill::flat_bytes(words) >=
+              spill::columns_bytes(dstd::Span<const Series>(&flat_words, 1)));
+        CHECK(spill::flat_bytes(words) >= static_cast<std::size_t>(N * WIDTH));
+
+        Series wide = Series::flat(TypeId::Uint8, bytes.data(), WIDTH, nullptr);
+        wide.handle()->type = TypeId::FixedSizeBinary;
+        wide.handle()->params.set_fixed_size(TypeId::FixedSizeBinary, WIDTH);
+        wide.handle()->encoding = Encoding::Constant;
+        wide.handle()->length = N;
+        const Series flat_wide = wide.materialize();
+        REQUIRE(flat_wide.length() == N);
+        REQUIRE(flat_wide.encoding() == Encoding::Flat);
+        CHECK(spill::flat_bytes(wide) >= static_cast<std::size_t>(N * WIDTH));
     }
 
     TEST_CASE("round-trip mixed-type morsels through a run file") {

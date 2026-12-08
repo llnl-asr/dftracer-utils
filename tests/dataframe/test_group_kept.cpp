@@ -6,11 +6,14 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udf.h>
+#include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -49,6 +52,12 @@ constexpr std::int64_t GROUPS = 300;
 // folds the same way and only runs the whole op again. Valgrind, many times
 // slower, ends at the first fold.
 constexpr std::size_t FOLDS_PAST = DFTRACER_UTILS_VALGRIND_SCALE_MIN(3, 3, 1);
+// Valgrind runs the sweeps that allocate a lot on an eighth of the rows.
+#ifdef DFTRACER_UTILS_VALGRIND_MODE
+constexpr std::int64_t SHRINK = 8;
+#else
+constexpr std::int64_t SHRINK = 1;
+#endif
 
 struct Backend {
     Backend() { install_runtime_parallel_backend(); }
@@ -1192,12 +1201,283 @@ TEST_CASE("a lazy group by with more groups than a hard cap holds spills") {
     CHECK(spilled > 0);
 }
 
+TEST_CASE("a lazy group by of named percentiles spills and reads back") {
+    // A named percentile keeps a sketch for each group and name, a few bytes
+    // on disk and a whole sketch read back: the read back admits that growth,
+    // so a cap spills or refuses and never ends the process.
+    constexpr std::int64_t N = std::int64_t{1} << 18;
+    constexpr std::int64_t KEYS_N = N / 2;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_x(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_y(static_cast<std::size_t>(N));
+    std::uint64_t s = 5;
+    for (std::int64_t r = 0; r < N; ++r) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = static_cast<std::int64_t>((s >> 20) % KEYS_N);
+        v_x[i] = static_cast<double>(s >> 11) * 0x1p-53;
+        v_y[i] = static_cast<double>((s >> 7) & 0xffff);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "arg.x", "arg.y"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_f64(v_x.data(), N));
+    frame.columns.push_back(Series::flat_f64(v_y.data(), N));
+    auto collect = [&] {
+        dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0}};
+        dstd::Vector<AggDynSpec> dyn{{AggOp::Pct, 0.5, "p_"}};
+        const dstd::Vector<dstd::String> keys{"k"};
+        const LazyFrame plan = frame.lazy().group_by(keys, aggs, dyn, "arg.");
+        return dftracer::utils::default_runtime()
+            .submit(plan.collect(16384))
+            .get();
+    };
+    auto free = collect();
+    REQUIRE(free.has_value());
+    REQUIRE(free->column_index("p_x") >= 0);
+    for (Series& c : free->columns) c = c.materialize();
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    std::size_t spilled = 0;
+    std::size_t folded = 0;
+    const std::size_t step = std::size_t{8} << 20;
+    const std::size_t last = std::size_t{1} << 30;
+    for (std::size_t room = step; room <= last && spilled == 0; room += step) {
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        const std::uint64_t spills = lazy_internal::group_by_spills();
+        auto tight = collect();
+        const bool spills_now = lazy_internal::group_by_spills() != spills;
+        memory::configure(memory::Config{});
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        ++folded;
+        const bool close = same_to_rounding(*tight, *free);
+        CHECK(close);
+        spilled += close && spills_now ? 1 : 0;
+    }
+    CHECK(folded > 0);
+    CHECK(spilled > 0);
+}
+
+TEST_CASE("a lazy group by whose groups come late admits each fold") {
+    // The first morsels hold a few keys, so the batches grow to many
+    // morsels; every later row is a new key, so each morsel's partial holds
+    // a sketch a row and, for a text key, a copy of each key. The partials
+    // ask for that room before they fold: a cap spills, refuses or folds,
+    // and never ends the process.
+    constexpr std::int64_t FEW = std::int64_t{1} << 18;
+    constexpr std::int64_t N = FEW + (std::int64_t{1} << 19);
+    constexpr std::size_t KEY_BYTES = 48;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_v(static_cast<std::size_t>(N));
+    dstd::String text(static_cast<std::size_t>(N) * KEY_BYTES, 'k');
+    dstd::Vector<dstd::StringView> v_s(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = r < FEW ? r % 16 : r;
+        v_v[i] = static_cast<double>(r % 1009) * 0.5;
+        char* at = text.data() + i * KEY_BYTES;
+        for (std::int64_t d = v_k[i], j = 0; j < 8; d /= 10, ++j)
+            at[j] = static_cast<char>('0' + d % 10);
+        v_s[i] = dstd::StringView(at, KEY_BYTES);
+    }
+    for (const bool text_key : {false, true}) {
+        CAPTURE(text_key);
+        DataFrame frame;
+        frame.names = dstd::make_shared_strings({"k", "v"});
+        frame.columns.push_back(
+            text_key ? Series::strings(dstd::Span<const dstd::StringView>(
+                           v_s.data(), v_s.size()))
+                     : Series::flat_i64(v_k.data(), N));
+        frame.columns.push_back(Series::flat_f64(v_v.data(), N));
+        auto collect = [&] {
+            const LazyFrame plan = frame.lazy().group_by(
+                "k", {GroupAgg{Agg::Sum, "v", "sum_v"},
+                      GroupAgg{Agg::Pct, "v", "p_v", 0.5}});
+            return dftracer::utils::default_runtime()
+                .submit(plan.collect(16384))
+                .get();
+        };
+        auto free = collect();
+        REQUIRE(free.has_value());
+        REQUIRE(free->num_rows() == 16 + (N - FEW));
+        for (Series& c : free->columns) c = c.materialize();
+        memory::detail::trim(memory::detail::Mode::All);
+        const std::size_t base =
+            memory::detail::Manager::get().stats().reserved;
+        std::size_t folded = 0;
+        for (std::size_t room = std::size_t{8} << 20;
+             room <= (std::size_t{1} << 30); room += std::size_t{16} << 20) {
+            if (folded == FOLDS_PAST) break;
+            CAPTURE(room);
+            memory::Config capped;
+            capped.hard_cap = base + room;
+            capped.budget = capped.hard_cap;
+            memory::configure(capped);
+            auto tight = collect();
+            memory::configure(memory::Config{});
+            if (!tight) {
+                CHECK(tight.error().condition() ==
+                      dstd::Condition::OutOfMemory);
+                continue;
+            }
+            ++folded;
+            CHECK(same_to_rounding(*tight, *free));
+        }
+        CHECK(folded > 0);
+    }
+}
+
+TEST_CASE(
+    "a lazy group by that keeps a dictionary value admits a copy a group") {
+    // A dictionary of a few long values costs little in a morsel, but each
+    // new group's first value is its own copy: a morsel of new groups asks
+    // for a value a row before it folds.
+    constexpr std::int64_t FEW = std::int64_t{1} << 16;
+    constexpr std::int64_t N = FEW + (std::int64_t{1} << 17);
+    constexpr std::int64_t VALUES = 4;
+    constexpr std::size_t VALUE_BYTES = 1024;
+    dstd::String text(static_cast<std::size_t>(VALUES) * VALUE_BYTES, 'x');
+    dstd::Vector<dstd::StringView> v_d;
+    for (std::int64_t d = 0; d < VALUES; ++d) {
+        text[static_cast<std::size_t>(d) * VALUE_BYTES] =
+            static_cast<char>('a' + d);
+        v_d.push_back(dstd::StringView(
+            text.data() + static_cast<std::size_t>(d) * VALUE_BYTES,
+            VALUE_BYTES));
+    }
+    dstd::Vector<std::int32_t> v_c(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_c[i] = static_cast<std::int32_t>(r % VALUES);
+        v_k[i] = r < FEW ? r % 16 : r;
+    }
+    Series words = Series::flat(TypeId::Int32, v_c.data(), N, nullptr);
+    {
+        Series dict = Series::strings(
+            dstd::Span<const dstd::StringView>(v_d.data(), v_d.size()));
+        dftu_series* h = words.handle();
+        h->type = TypeId::String;
+        h->params = TypeParams{};
+        h->encoding = Encoding::Dictionary;
+        h->set_child(adopt_series(dict.release()));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(words.share());
+    auto collect = [&] {
+        const LazyFrame plan =
+            frame.lazy().group_by("k", {GroupAgg{Agg::First, "s", "first_s"}});
+        return dftracer::utils::default_runtime()
+            .submit(plan.collect(16384))
+            .get();
+    };
+    auto free = collect();
+    REQUIRE(free.has_value());
+    REQUIRE(free->num_rows() == 16 + (N - FEW));
+    for (Series& c : free->columns) c = c.materialize();
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    std::size_t folded = 0;
+    for (std::size_t room = std::size_t{8} << 20;
+         room <= (std::size_t{3} << 30); room += std::size_t{32} << 20) {
+        if (folded == FOLDS_PAST) break;
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        auto tight = collect();
+        memory::configure(memory::Config{});
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        ++folded;
+        CHECK(same_to_rounding(*tight, *free));
+    }
+    CHECK(folded > 0);
+}
+
+TEST_CASE("a lazy duplicate flag over a struct admits its field names") {
+    // A struct cell's row key holds each field's name: long names make a
+    // key far wider than the values, and the fold asks for that first.
+    constexpr std::int64_t N = (std::int64_t{1} << 17) / SHRINK;
+    constexpr std::size_t FIELDS = 8;
+    constexpr std::size_t NAME_BYTES = 128;
+    dstd::Vector<dstd::Vector<std::int64_t>> cols(FIELDS);
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<Series> children;
+    for (std::size_t f = 0; f < FIELDS; ++f) {
+        dstd::String name(NAME_BYTES, 'f');
+        name[0] = static_cast<char>('a' + f);
+        names.push_back(std::move(name));
+        cols[f].resize(static_cast<std::size_t>(N));
+        for (std::int64_t r = 0; r < N; ++r)
+            cols[f][static_cast<std::size_t>(r)] =
+                r % 2 == 0 ? r : r - 1 + static_cast<std::int64_t>(f);
+        children.push_back(Series::flat_i64(cols[f].data(), N));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"s"});
+    frame.columns.push_back(Series::structs(names, std::move(children)));
+    auto collect = [&] {
+        return dftracer::utils::default_runtime()
+            .submit(frame.lazy().is_duplicated().collect(16384))
+            .get();
+    };
+    auto free = collect();
+    REQUIRE(free.has_value());
+    REQUIRE(free->num_rows() == N);
+    for (Series& c : free->columns) c = c.materialize();
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    std::size_t folded = 0;
+    constexpr auto SHRUNK = static_cast<std::size_t>(SHRINK);
+    for (std::size_t room = (std::size_t{8} << 20) / SHRUNK;
+         room <= (std::size_t{1} << 30);
+         room += (std::size_t{16} << 20) / SHRUNK) {
+        if (folded == FOLDS_PAST) break;
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        auto tight = collect();
+        memory::configure(memory::Config{});
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        ++folded;
+        REQUIRE(tight->num_rows() == N);
+        // The same flag a row; the bit buffers can differ past the rows.
+        const Series got = tight->columns[0].materialize();
+        std::int64_t diff = 0;
+        const std::uint8_t* a = got.data<std::uint8_t>();
+        const std::uint8_t* b = free->columns[0].data<std::uint8_t>();
+        for (std::int64_t r = 0; r < N; ++r)
+            diff += got.is_null(r) != free->columns[0].is_null(r) ||
+                    ((a[r >> 3] ^ b[r >> 3]) >> (r & 7) & 1) != 0;
+        CHECK(diff == 0);
+    }
+    CHECK(folded > 0);
+}
+
 TEST_CASE("a lazy group by of sets and value lists under a hard cap") {
     // Long text keys, sets, kept values and sketches hold heap bytes the
     // state's size only estimates: under any cap the group by gives the
     // groups of a run with no cap or says it is out of memory, and the
     // process goes on.
-    constexpr std::int64_t N = std::int64_t{1} << 19;
+    constexpr std::int64_t N = (std::int64_t{1} << 19) / SHRINK;
     constexpr std::size_t KEY_BYTES = 80;
     dstd::Vector<dstd::String> keys;
     dstd::Vector<dstd::String> tags;
@@ -1727,6 +2007,75 @@ TEST_CASE("a group by of many long text keys admits their copy first") {
             CHECK(refused > 0);
             CHECK(folded > 0);
         }
+    }
+}
+
+TEST_CASE("a group by whose groups come late admits a group a row") {
+    // The first rows show each key twice, so a probe foresees a few
+    // thousand groups; every later row is a new key. The route is admitted
+    // at a group a row and its keys' text, not at what a probe foresees: a
+    // cap refuses or the group by folds.
+    constexpr std::int64_t N = std::int64_t{1} << 20;
+    constexpr std::int64_t PAIRED = std::int64_t{1} << 14;
+    constexpr std::size_t KEY_BYTES = 48;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_v(static_cast<std::size_t>(N));
+    dstd::String text(static_cast<std::size_t>(N) * KEY_BYTES, 'k');
+    dstd::Vector<dstd::StringView> v_s(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        const std::int64_t key = r < PAIRED ? r / 2 : r;
+        v_k[i] = key;
+        v_v[i] = static_cast<double>(r % 101) * 0.25;
+        char* at = text.data() + i * KEY_BYTES;
+        for (std::int64_t d = key, j = 0; j < 8; d /= 10, ++j)
+            at[j] = static_cast<char>('0' + d % 10);
+        v_s[i] = dstd::StringView(at, KEY_BYTES);
+    }
+    for (const bool text_key : {false, true}) {
+        CAPTURE(text_key);
+        DataFrame frame;
+        frame.names = dstd::make_shared_strings({"k", "v"});
+        frame.columns.push_back(
+            text_key ? Series::strings(dstd::Span<const dstd::StringView>(
+                           v_s.data(), v_s.size()))
+                     : Series::flat_i64(v_k.data(), N));
+        frame.columns.push_back(Series::flat_f64(v_v.data(), N));
+        const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "v", "sum_v"},
+                                          GroupAgg{Agg::Mean, "v", "mean_v"}};
+        auto free = frame.group_by("k", aggs);
+        REQUIRE(free.has_value());
+        REQUIRE(free->num_rows() == N - PAIRED / 2);
+        for (Series& c : free->columns) c = c.materialize();
+        memory::detail::trim(memory::detail::Mode::All);
+        const std::size_t base =
+            memory::detail::Manager::get().stats().reserved;
+        std::size_t refused = 0;
+        std::size_t folded = 0;
+        for (std::size_t room = std::size_t{8} << 20;
+             room <= (std::size_t{1} << 30); room += std::size_t{16} << 20) {
+            if (folded == FOLDS_PAST) break;
+            CAPTURE(room);
+            memory::Config capped;
+            capped.hard_cap = base + room;
+            capped.budget = capped.hard_cap;
+            memory::configure(capped);
+            auto tight = frame.group_by("k", aggs);
+            memory::configure(memory::Config{});
+            if (!tight) {
+                CHECK(tight.error().condition() ==
+                      dstd::Condition::OutOfMemory);
+                ++refused;
+                continue;
+            }
+            ++folded;
+            REQUIRE(tight->num_rows() == free->num_rows());
+            for (std::size_t c = 0; c < free->columns.size(); ++c)
+                CHECK(same_bits(tight->columns[c].materialize(),
+                                free->columns[c]));
+        }
+        CHECK(refused > 0);
+        CHECK(folded > 0);
     }
 }
 
@@ -3062,4 +3411,144 @@ TEST_CASE("a lazy filter over dictionary text admits each value a row") {
     }
     CHECK(refused > 0);
     CHECK(folded > 0);
+}
+
+TEST_CASE(
+    "a lazy sketch quantile whose groups come late admits full sketches") {
+    // Each late group takes a sketch of 1, then far later one of 1e15, so
+    // its store grows to nearly all its bins when the two partials merge.
+    // The folds and the merges ask for a full sketch a group first, and a
+    // morsel the room cannot take folds in halves.
+    constexpr std::int64_t FEW = std::int64_t{1} << 14;
+    constexpr std::int64_t LATE_GROUPS = std::int64_t{1} << 15;
+    constexpr std::int64_t N = FEW + 2 * LATE_GROUPS;
+    auto cell = [](double v) {
+        DDSketch sk;
+        sk.add(v);
+        const auto bytes = sk.serialize();
+        return dstd::base64_encode(bytes.data(), bytes.size());
+    };
+    const dstd::String low = cell(1.0);
+    const dstd::String high = cell(1e15);
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::StringView> v_s(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        const std::int64_t late = r - FEW;
+        v_k[i] = r < FEW ? r % 16 : FEW + late % LATE_GROUPS;
+        v_s[i] = dstd::StringView(r < FEW || late < LATE_GROUPS ? low : high);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::strings(
+        dstd::Span<const dstd::StringView>(v_s.data(), v_s.size())));
+    auto collect = [&] {
+        const LazyFrame plan = frame.lazy().group_by(
+            "k", {GroupAgg{Agg::SketchQuantile, "s", "q_s", 0.5}});
+        return dftracer::utils::default_runtime()
+            .submit(plan.collect(16384))
+            .get();
+    };
+    auto free = collect();
+    REQUIRE(free.has_value());
+    REQUIRE(free->num_rows() == 16 + LATE_GROUPS);
+    for (Series& c : free->columns) c = c.materialize();
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    std::size_t folded = 0;
+    for (std::size_t room = std::size_t{8} << 20;
+         room <= (std::size_t{1} << 30); room += std::size_t{16} << 20) {
+        if (folded == FOLDS_PAST) break;
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        auto tight = collect();
+        memory::configure(memory::Config{});
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        ++folded;
+        CHECK(same_to_rounding(*tight, *free));
+    }
+    CHECK(folded > 0);
+}
+
+TEST_CASE("a group by of a decimal value admits its float copy") {
+    // A decimal value read as a number is cast to Float64 before the fold
+    // reads it: a copy of the whole column, which a cap admits first.
+    constexpr std::int64_t N = (std::int64_t{1} << 21) / SHRINK;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    auto* d = new dftu_series();
+    d->type = TypeId::Decimal128;
+    d->set_decimal(38, 2);
+    d->length = N;
+    d->data = new_buffer(static_cast<std::size_t>(N) * 16);
+    std::uint8_t* at = writable(d->data);
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = r % 1024;
+        const std::int64_t lo = r % 100000;
+        const std::int64_t hi = 0;
+        std::memcpy(at + r * 16, &lo, 8);
+        std::memcpy(at + r * 16 + 8, &hi, 8);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "d"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series{d});
+    const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "d", "sum_d"},
+                                      GroupAgg{Agg::Mean, "d", "mean_d"}};
+    auto lazy = [&] {
+        return dftracer::utils::default_runtime()
+            .submit(frame.lazy().group_by("k", aggs).collect())
+            .get();
+    };
+    auto free = frame.group_by("k", aggs);
+    REQUIRE(free.has_value());
+    REQUIRE(free->num_rows() == 1024);
+    auto free_lazy = lazy();
+    REQUIRE(free_lazy.has_value());
+    memory::detail::trim(memory::detail::Mode::All);
+    const std::size_t base = memory::detail::Manager::get().stats().reserved;
+    std::size_t refused = 0;
+    std::size_t folded = 0;
+    std::size_t lazy_folded = 0;
+    // The other sweeps' first room: the plain allocations of a run need it.
+    const std::size_t step =
+        (std::size_t{2} << 20) / static_cast<std::size_t>(SHRINK);
+    for (std::size_t room = std::size_t{8} << 20;
+         room <= (std::size_t{1} << 30); room += step) {
+        if (folded == FOLDS_PAST) break;
+        CAPTURE(room);
+        memory::Config capped;
+        capped.hard_cap = base + room;
+        capped.budget = capped.hard_cap;
+        memory::configure(capped);
+        auto tight = frame.group_by("k", aggs);
+        auto tight_lazy = lazy();
+        memory::configure(memory::Config{});
+        if (tight_lazy) {
+            ++lazy_folded;
+            CHECK(same_to_rounding(*tight_lazy, *free_lazy));
+        } else {
+            CHECK(tight_lazy.error().condition() ==
+                  dstd::Condition::OutOfMemory);
+        }
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            ++refused;
+            continue;
+        }
+        ++folded;
+        REQUIRE(tight->num_rows() == free->num_rows());
+        for (std::size_t c = 0; c < free->columns.size(); ++c)
+            CHECK(same_bits(tight->columns[c].materialize(),
+                            free->columns[c].materialize()));
+    }
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+    CHECK(lazy_folded > 0);
 }

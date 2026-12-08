@@ -263,6 +263,33 @@ TEST_SUITE("DDSketch") {
         CHECK(wide.quantile(0.99) > 1e30);
     }
 
+    TEST_CASE("DDSketch - a low value after a collapse keeps its own bin") {
+        // A value far below the first collapses the store; a value in reach
+        // of the highest key then gets its own bin, not the highest one.
+        DDSketch sketch(0.01);
+        sketch.add(100.0);
+        sketch.add(1e-30);
+        sketch.add(50.0);
+        CHECK(std::abs(sketch.quantile(0.5) - 50.0) < 0.02 * 50.0);
+
+        // So a merge of two parts ranks as one sketch of every value.
+        DDSketch all(0.01), low(0.01), high(0.01);
+        for (const double v : {0.85, 0.0147, 0.685, 0.768, 0.341}) {
+            all.add(v);
+            (v > 0.8 || v < 0.1 ? high : low).add(v);
+        }
+        high.merge(low);
+        CHECK(high.quantile(0.6) == all.quantile(0.6));
+        CHECK(std::abs(all.quantile(0.6) - 0.685) < 0.02 * 0.685);
+
+        // The same for the store that grows.
+        MergeSketch grows(0.01);
+        grows.add(1e10);
+        grows.add(1e-300);
+        grows.add(5e9);
+        CHECK(std::abs(grows.quantile(0.5) - 5e9) < 0.02 * 5e9);
+    }
+
     TEST_CASE("DDSketch - Relative accuracy") {
         double accuracy = 0.01;
         DDSketch sketch(accuracy);

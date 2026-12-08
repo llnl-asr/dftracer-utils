@@ -328,6 +328,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.
 - Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
 - Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
 - Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.

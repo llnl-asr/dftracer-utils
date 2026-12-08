@@ -426,6 +426,9 @@ struct Computed {
 dstd::Result<Computed> compile_computed(const AggComputed* c) {
     Computed out;
     if (c == nullptr) return out;
+    out.rows = c->rows >= 0        ? c->rows
+               : c->inputs.empty() ? 0
+                                   : c->inputs[0]->length();
     dstd::Vector<Expr> roots;
     for (std::size_t i = 0; i < c->roots.size(); ++i)
         if (c->roots[i].valid()) {
@@ -436,7 +439,6 @@ dstd::Result<Computed> compile_computed(const AggComputed* c) {
     dstd::Result<ExprWindows> w = ExprWindows::compile(roots, c->inputs);
     if (!w) return w.error();
     out.windows.emplace(std::move(*w));
-    out.rows = c->inputs.empty() ? 0 : c->inputs[0]->length();
     return out;
 }
 
@@ -554,7 +556,7 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
     if (n <= AGG_GRAIN || agg_specs_serial(specs)) {
         auto st = agg_new(std::move(specs));
         if (!computed) {
-            dstd::Result<void> done = agg_accumulate(*st, keys, values);
+            dstd::Result<void> done = agg_accumulate(*st, keys, values, 0, n);
             if (!done) return done.error();
             return st;
         }
@@ -4990,11 +4992,22 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     const dstd::Result<dstd::Vector<const Series*>> keys_flat =
         flat(keys, true);
     if (!keys_flat) return keys_flat.error();
-    const dstd::Result<dstd::Vector<const Series*>> values_flat =
-        flat(values, false);
+    dstd::Result<dstd::Vector<const Series*>> values_flat = flat(values, false);
     if (!values_flat) return values_flat.error();
     // The gathers are made: the heap counts them now.
     gather_room.release();
+    // Cast once here, not in each window the accumulator folds.
+    dstd::Vector<Series> as_f64;
+    as_f64.reserve(values_flat->size());
+    for (std::size_t i = 0; i < values_flat->size(); ++i) {
+        const Series*& c = (*values_flat)[i];
+        if (c != nullptr &&
+            agg_decimal_as_f64(specs, static_cast<std::int32_t>(i),
+                               c->type())) {
+            as_f64.push_back(c->cast(TypeId::Float64));
+            c = &as_f64.back();
+        }
+    }
     const dstd::Vector<const Series*>& flat_keys = *keys_flat;
     const dstd::Vector<const Series*>& flat_values = *values_flat;
     const bool none_computed = no_roots;

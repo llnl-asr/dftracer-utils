@@ -78,16 +78,18 @@ class PivotCursor : public Cursor {
                 emitted_ = true;
                 co_return empty_output();
             }
-            dstd::Vector<Series> idx, on, val;
+            dstd::Vector<Series> idx, on, val, bits;
             if (pending_rows_ > 0) {
                 idx.push_back(pending_[0].share());
                 on.push_back(pending_[1].share());
                 val.push_back(pending_[2].share());
+                if (index_bits_) bits.push_back(pending_[3].share());
             }
             if (m) {
                 idx.push_back(m->columns[0].share());
                 on.push_back(m->columns[1].share());
                 val.push_back(m->columns[2].share());
+                if (index_bits_) bits.push_back(m->columns[3].share());
             }
             auto idx_joined = joined(idx);
             if (!idx_joined) co_return idx_joined.error();
@@ -98,6 +100,12 @@ class PivotCursor : public Cursor {
             Series ic = std::move(*idx_joined);
             Series oc = std::move(*on_joined);
             Series vc = std::move(*val_joined);
+            Series bc;
+            if (index_bits_) {
+                auto bits_joined = joined(bits);
+                if (!bits_joined) co_return bits_joined.error();
+                bc = std::move(*bits_joined);
+            }
             const std::int64_t n = ic.length();
             std::int64_t done = n;
             if (ahead_) {
@@ -123,11 +131,12 @@ class PivotCursor : public Cursor {
                 pending_.push_back(ic.take(tail));
                 pending_.push_back(oc.take(tail));
                 pending_.push_back(vc.take(tail));
+                if (index_bits_) pending_.push_back(bc.take(tail));
             }
             pending_rows_ = rest;
             if (done == 0) continue;
             emitted_ = true;
-            co_return widen(ic, oc, vc, done);
+            co_return widen(ic, index_bits_ ? bc : ic, oc, vc, done);
         }
     }
 
@@ -258,24 +267,28 @@ class PivotCursor : public Cursor {
         // input order and widen picks the row. A group-by first skips nulls.
         first_only_ = agg_ == "first";
         dstd::UniquePtr<Cursor> cells = std::move(*reader);
-        dstd::String v_out = v_name;
+        dstd::Vector<dstd::String> cell_names{i_name, o_name, v_name};
         if (!first_only_ && agg_ != "last") {
             auto agg = agg_from_string(agg_);
             if (!agg) co_return agg.error();
+            // A float group key comes back canonical (0.0 for -0.0, one NaN);
+            // the index's first row keeps the bits the eager op gives.
             auto grouped = make_group_by(
                 std::move(cells),
                 dstd::Vector<dstd::String>{i_name, o_name, v_name},
                 dstd::Vector<dstd::String>{i_name, o_name},
-                dstd::Vector<GroupAgg>{GroupAgg{*agg, v_name, "v"}},
+                dstd::Vector<GroupAgg>{GroupAgg{*agg, v_name, "v"},
+                                       GroupAgg{Agg::First, i_name, "i"}},
                 budget_ / share::SPOOL);
             if (!grouped) co_return grouped.error();
             cells = std::move(*grouped);
-            v_out = "v";
+            cell_names = {i_name, o_name, "v", "i"};
+            index_bits_ = true;
         }
-        auto sorted = make_sort_merge(
-            std::move(cells), dstd::Vector<dstd::String>{i_name, o_name, v_out},
-            dstd::Vector<dstd::String>{i_name}, dstd::Vector<bool>{false},
-            budget_ / share::SPOOL);
+        auto sorted =
+            make_sort_merge(std::move(cells), std::move(cell_names),
+                            dstd::Vector<dstd::String>{i_name},
+                            dstd::Vector<bool>{false}, budget_ / share::SPOOL);
         if (!sorted) co_return sorted.error();
         sorted_ = std::move(*sorted);
         built_ = true;
@@ -284,8 +297,9 @@ class PivotCursor : public Cursor {
 
     // `rows` leading rows of the three sorted cell columns hold whole index
     // values; each distinct index value becomes one output row.
-    MorselResult widen(const Series& ic, const Series& oc, const Series& vc,
-                       std::int64_t rows) const {
+    // `ib` holds the index values to emit; `ic` the ones that group the rows.
+    MorselResult widen(const Series& ic, const Series& ib, const Series& oc,
+                       const Series& vc, std::int64_t rows) const {
         KeyRefusal refusal;
         const std::int64_t C = static_cast<std::int64_t>(col_of_.size());
         dstd::Vector<Series> ione, cone;
@@ -318,7 +332,7 @@ class PivotCursor : public Cursor {
         const std::size_t R = first_row.size();
         DataFrame out;
         out.names.push_back(dstd::SharedString{index_});
-        Series index = ic.take(first_row).materialize();
+        Series index = ib.take(first_row).materialize();
         if (index_out_.valid() && index.type() != index_out_.type())
             index = index.cast(index_out_.type());
         if (!index.valid())
@@ -407,6 +421,8 @@ class PivotCursor : public Cursor {
     Series index_proto_, on_proto_, value_proto_, index_out_, value_out_;
     bool emitted_ = false;
     bool first_only_ = false;
+    // The sorted cells carry the index's first-row bits as a fourth column.
+    bool index_bits_ = false;
     dstd::HashMap<dstd::String, std::int64_t> col_of_;
     dstd::Vector<Series> pending_;
     std::int64_t pending_rows_ = 0;

@@ -204,6 +204,46 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                                               -1);
         return nested->take(none);
     }
+    const bool list_like = dt.id == TypeId::List ||
+                           dt.id == TypeId::LargeList || dt.id == TypeId::Map ||
+                           dt.id == TypeId::FixedSizeList;
+    if ((list_like && dt.fields.size() == 1) || dt.id == TypeId::Struct) {
+        // Null rows hold no elements, but a fixed-size list row still spans
+        // its width in the child.
+        auto* col = new dftu_series();
+        Series out{col};
+        col->type = dt.id;
+        col->encoding = Encoding::Flat;
+        col->length = rows;
+        col->params = dt.params;
+        const std::size_t n = static_cast<std::size_t>(rows);
+        if (rows > 0) {
+            const dstd::Vector<std::uint8_t> none((n + 7) / 8, 0);
+            col->validity = copy_bitmap(none.data(), rows);
+            col->null_count = rows;
+        }
+        if (dt.id == TypeId::Struct) {
+            for (const Field& field : dt.fields) {
+                dstd::Result<Series> c = null_column_of(field, rows, who, why);
+                if (!c) return c.error();
+                col->nested.push_back({adopt_series(c->release()), field.name});
+            }
+            return out;
+        }
+        const std::int64_t elems =
+            dt.id == TypeId::FixedSizeList ? rows * dt.fixed_size() : 0;
+        dstd::Result<Series> c = null_column_of(dt.fields[0], elems, who, why);
+        if (!c) return c.error();
+        col->set_child(adopt_series(c->release()));
+        if (dt.id != TypeId::FixedSizeList) {
+            const std::size_t width = dt.id == TypeId::LargeList
+                                          ? sizeof(std::int64_t)
+                                          : sizeof(std::int32_t);
+            col->offsets = new_buffer((n + 1) * width);
+            std::memset(writable(col->offsets), 0, col->offsets.size());
+        }
+        return out;
+    }
     const bool large =
         dt.id == TypeId::LargeString || dt.id == TypeId::LargeBinary;
     const bool fixed = dt.id == TypeId::FixedSizeBinary && dt.fixed_size() > 0;

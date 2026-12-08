@@ -4969,7 +4969,7 @@ dstd::Result<dstd::Vector<Series>> eval_many(
     if (!by_chunk)
         for (std::size_t j = 0; j < nout; ++j) {
             const Series& p = parts[0][j];
-            const dstd::Optional<std::size_t> w = byte_width(p.type());
+            const dstd::Optional<std::size_t> w = byte_width(p.data_type());
             if (!w || *w == 0 || p.type() == TypeId::Bool ||
                 p.encoding() != Encoding::Flat || !p.handle()->nested.empty() ||
                 p.length() != bounds[1])
@@ -4998,7 +4998,8 @@ dstd::Result<dstd::Vector<Series>> eval_many(
         const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
         const std::int64_t len = bounds[static_cast<std::size_t>(k) + 1] - lo;
         if (p.type() != h->type || p.encoding() != Encoding::Flat ||
-            p.length() != len || (len > 0 && !p.handle()->data.block())) {
+            p.handle()->fixed_size() != h->fixed_size() || p.length() != len ||
+            (len > 0 && !p.handle()->data.block())) {
             mixed[j].store(true, std::memory_order_relaxed);
             return;
         }

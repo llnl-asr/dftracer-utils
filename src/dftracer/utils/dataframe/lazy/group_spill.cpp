@@ -135,8 +135,9 @@ class GroupByCursor : public Cursor {
             value_idx;  // sch indices of the deduped value columns
         dstd::HashMap<dstd::String, std::int32_t> dedup;
         dstd::Optional<dstd::Error> resolve_error;
-        auto resolve = [&](dstd::StringView name) -> std::int32_t {
-            auto it = dedup.find(name);
+        auto resolve = [&](dstd::StringView name, bool raw) -> std::int32_t {
+            dstd::String key = agg_value_key(name, raw);
+            auto it = dedup.find(key);
             if (it != dedup.end()) return it->second;
             const std::int32_t idx =
                 static_cast<std::int32_t>(value_idx.size());
@@ -146,7 +147,7 @@ class GroupByCursor : public Cursor {
                 return 0;
             }
             value_idx.push_back(*at);
-            dedup.emplace(name, idx);
+            dedup.emplace(std::move(key), idx);
             return idx;
         };
         specs_.reserve(aggs_.size());
@@ -760,14 +761,20 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    std::uint64_t budget) {
     if (every <= 0)
         return invalid_argument<"group_by_dynamic: every must be > 0">();
+    for (const GroupAgg& a : aggs)
+        if (a.out == time_col)
+            return invalid_argument<
+                "group_by_dynamic: the aggregate {} has the time column's "
+                "name">(a.out);
     auto time_at = require_col(sch, time_col, "group_by_dynamic");
     if (!time_at) return time_at.error();
     const int time_idx = *time_at;
     dstd::Vector<int> value_idx;
     dstd::Vector<dstd::String> used;
     dstd::Optional<dstd::Error> resolve_error;
-    const auto resolve = [&](dstd::StringView name) -> std::int32_t {
-        const auto it = std::find(used.begin(), used.end(), name);
+    const auto resolve = [&](dstd::StringView name, bool raw) -> std::int32_t {
+        dstd::String key = agg_value_key(name, raw);
+        const auto it = std::find(used.begin(), used.end(), key);
         if (it != used.end())
             return static_cast<std::int32_t>(it - used.begin());
         auto at = require_col(sch, name, "group_by");
@@ -776,7 +783,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
             return 0;
         }
         value_idx.push_back(*at);
-        used.emplace_back(name);
+        used.push_back(std::move(key));
         return static_cast<std::int32_t>(used.size() - 1);
     };
     dstd::Vector<AggSpec> specs;

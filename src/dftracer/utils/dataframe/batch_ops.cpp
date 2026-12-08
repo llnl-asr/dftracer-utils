@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -1401,6 +1402,13 @@ static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
             return static_cast<std::int32_t>(values.size() - 1);
         });
     if (!specs) return specs.error();
+    // A row count alone has no column to read the rows from.
+    if (key_cols.empty()) {
+        AggComputed whole;
+        whole.rows = b.num_rows();
+        return group_agg_computed(key_cols, values, std::move(*specs), keys,
+                                  whole);
+    }
     return group_agg(key_cols, values, std::move(*specs), keys);
 }
 
@@ -3190,6 +3198,11 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     bool origin_min) {
     if (every <= 0)
         return invalid_argument<"group_by_dynamic: every must be > 0">();
+    for (const GroupAgg& a : aggs)
+        if (a.out == time_col)
+            return invalid_argument<
+                "group_by_dynamic: the aggregate {} has the time column's "
+                "name">(a.out);
     if (period <= 0) period = every;
 
     const dstd::Result<std::int64_t> time_index =

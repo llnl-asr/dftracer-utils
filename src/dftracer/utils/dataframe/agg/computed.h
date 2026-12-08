@@ -20,6 +20,9 @@ namespace dftracer::utils::dataframe {
 struct AggComputed {
     dstd::Span<const Expr> roots;
     dstd::Span<const Series* const> inputs;
+    /// The frame's rows, for a group-by with no key and no value column; -1
+    /// takes them from the first input.
+    std::int64_t rows = -1;
 };
 
 /// @ref group_agg over `values` some of which @p computed supplies.

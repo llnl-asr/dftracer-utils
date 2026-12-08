@@ -123,7 +123,7 @@ inline bool parse_window_specs(PyObject* seq, WindowSpecs& out) {
     auto name_of = [&](PyObject* o, const char*& to) {
         to = nullptr;
         if (o == Py_None) return true;
-        const char* c = PyUnicode_AsUTF8(o);
+        const char* c = as_utf8(o);
         if (!c) return false;
         to = out.names.emplace_back(c).c_str();
         return true;

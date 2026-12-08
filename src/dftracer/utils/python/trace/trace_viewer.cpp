@@ -461,7 +461,7 @@ PyObject* tv_with_lazy(PyObject* self, PyObject* arg) {
 PyObject* tv_filter(PyObject* self, PyObject* arg) {
     PyObject* s = PyObject_Str(arg);
     if (!s) return nullptr;
-    const char* dsl = PyUnicode_AsUTF8(s);
+    const char* dsl = as_utf8(s);
     if (!dsl) {
         Py_DECREF(s);
         return nullptr;
@@ -501,7 +501,7 @@ bool duql_param(PyObject* v, dftracer::utils::duql::LiteralValue& out) {
     } else if (PyFloat_Check(v)) {
         out = PyFloat_AsDouble(v);
     } else if (PyUnicode_Check(v)) {
-        const char* s = PyUnicode_AsUTF8(v);
+        const char* s = as_utf8(v);
         if (!s) return false;
         out = dftracer::utils::dstd::String(s);
     } else {
@@ -525,7 +525,7 @@ bool duql_args(PyObject* args, const char*& text,
     PyObject* value = nullptr;
     Py_ssize_t pos = 0;
     while (PyDict_Next(dict, &pos, &key, &value)) {
-        const char* name = PyUnicode_AsUTF8(key);
+        const char* name = as_utf8(key);
         if (!name) return false;
         if (PyList_Check(value) || PyTuple_Check(value)) {
             dftracer::utils::dstd::Vector<dftracer::utils::duql::LiteralValue>
@@ -627,7 +627,7 @@ PyObject* tv_time_bucket(PyObject* self, PyObject* args, PyObject* kwds) {
     if (!normalize_to || normalize_to == Py_None)
         return build(self, [&](const View& t) { return t.time_bucket(width); });
     if (PyUnicode_Check(normalize_to)) {
-        const char* s = PyUnicode_AsUTF8(normalize_to);
+        const char* s = as_utf8(normalize_to);
         if (!s) return nullptr;
         if (std::strcmp(s, "min") != 0) {
             PyErr_SetString(PyExc_ValueError,

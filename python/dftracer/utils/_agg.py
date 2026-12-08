@@ -31,11 +31,15 @@ from ._expr import (
     Lit,
     Named,
     SelectItem,
+    check_quantile,
     collect_columns,
     emit_ast,
     wrap,
 )
 from .errors import DFTUtilsValueError
+
+# An aggregate as the engine reads it: (op, column, out, by, param, interp, form).
+AggTuple = Tuple[str, str, str, str, float, int, int]
 
 if TYPE_CHECKING:
     from ._dataframe import DataFrame
@@ -430,12 +434,36 @@ def _named_agg(column: str, name: str, out: str) -> Agg:
     return Agg(op, Col(column), out)
 
 
-def reduce_specs(frame: DataFrame | LazyFrame, agg: str, keys: Sequence[str]) -> list[str]:
-    """The group-by spec strings of the engine aggregate ``agg`` over the
+def reduce_tuples(frame: DataFrame | LazyFrame, agg: str, keys: Sequence[str]) -> list[AggTuple]:
+    """The group-by spec tuples of the engine aggregate ``agg`` over the
     non-key columns of ``frame``, a frame or a plan."""
     if isinstance(frame, _ext.LazyFrame):
         return _ext.LazyFrame._reduce_specs(frame, agg, list(keys))
     return _ext.DataFrame._reduce_specs(frame, agg, list(keys))
+
+
+def reduce_specs(frame: DataFrame | LazyFrame, agg: str, keys: Sequence[str]) -> list[Agg]:
+    """:func:`reduce_tuples` as ``Agg`` objects."""
+    return [Agg(op, Col(column), out) for op, column, out, *_ in reduce_tuples(frame, agg, keys)]
+
+
+def agg_tuple(a: Agg) -> AggTuple | None:
+    """``a`` as the engine's spec tuple ``(op, column, out, by, param, interp,
+    form)``, or None when it reads an expression or is a UDAF."""
+    if isinstance(a, UdafAgg) or not isinstance(a, Agg):
+        return None
+    if a.value is None and a.op != "count":
+        return None
+    names = []
+    for v in (a.value, a.by):
+        if v is None:
+            names.append("")
+        elif type(v) is Col:
+            names.append(v.name)
+        else:
+            return None
+    code = check_quantile(a.param, a.interpolation) if a.op == "quantile" else 0
+    return (a.op, names[0], a.out, names[1], float(a.param or 0.0), code, int(a.numpy_form))
 
 
 def flatten_agg_specs(
@@ -489,8 +517,8 @@ def agg_specs_from_pandas_forms(
     specs: list[str | Agg | Named] = []
     if isinstance(func, str):
         if func in _ELIGIBLE_AS:
-            for spec in reduce_specs(frame, _agg_op_name(func), keys):
-                column = spec.split(":")[1]
+            for spec in reduce_tuples(frame, _agg_op_name(func), keys):
+                column = spec[1]
                 specs.append(_named_agg(column, func, column))
         else:
             specs.extend(reduce_specs(frame, _agg_op_name(func), keys))
@@ -514,8 +542,8 @@ def agg_specs_from_pandas_forms(
             _require_alias(item)
             if not isinstance(item, str):
                 raise TypeError(f"agg() list items must be names or Agg, got {type(item).__name__}")
-            for spec in reduce_specs(frame, _agg_op_name(item), keys):
-                column = spec.split(":")[1]
+            for spec in reduce_tuples(frame, _agg_op_name(item), keys):
+                column = spec[1]
                 specs.append(_named_agg(column, item, f"{column}_{item}"))
     elif func is not None:
         _require_alias(func)

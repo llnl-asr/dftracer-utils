@@ -161,7 +161,7 @@ bool collect_inputs(
     PyObject* traces,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>& out) {
     if (PyUnicode_Check(traces)) {
-        const char* s = PyUnicode_AsUTF8(traces);
+        const char* s = as_utf8(traces);
         if (!s) return false;
         out.emplace_back(dftracer::utils::dstd::StringView(s));
         return true;
@@ -257,10 +257,11 @@ bool parse_result_names(
     Py_ssize_t pos = 0;
     while (PyDict_Next(obj, &pos, &key, &value)) {
         const char* k = as_utf8(key);
-        const char* v = as_utf8(value);
+        const char* v = k ? as_utf8(value) : nullptr;
         if (!k || !v) {
-            PyErr_SetString(PyExc_TypeError,
-                            "result_names keys and values must be str");
+            if (!PyUnicode_Check(key) || !PyUnicode_Check(value))
+                PyErr_SetString(PyExc_TypeError,
+                                "result_names keys and values must be str");
             return false;
         }
         out.emplace(k, v);

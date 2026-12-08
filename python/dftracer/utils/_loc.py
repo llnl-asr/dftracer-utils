@@ -19,7 +19,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
-from ._agg import AggForm, AggKeyword, free_name, reduce_specs
+from ._agg import AggForm, AggKeyword, AggTuple, free_name, reduce_tuples
 from ._apply import Row
 from ._convert import temporal_from_values, values_like
 from ._enums import DType, unit_letters
@@ -1220,7 +1220,9 @@ class Resampler:
         self._time = time
         self._every = every
 
-    def _run(self, specs: Sequence[str | tuple[str, str, list[str]]]) -> DataFrame | LazyFrame:
+    def _run(
+        self, specs: Sequence[str | AggTuple | tuple[str, str, list[str]]]
+    ) -> DataFrame | LazyFrame:
         return self._frame.sort_by(self._time).group_by_dynamic(
             self._time, self._every, None, specs
         )
@@ -1233,7 +1235,7 @@ class Resampler:
     aggregate = agg
 
     def reduce(self, agg: str) -> DataFrame | LazyFrame:
-        return self._run(reduce_specs(self._frame, agg, [self._time]))
+        return self._run(reduce_tuples(self._frame, agg, [self._time]))
 
     def sum(self) -> DataFrame | LazyFrame:
         return self.reduce("sum")

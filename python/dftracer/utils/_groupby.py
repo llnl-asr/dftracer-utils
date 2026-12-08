@@ -27,6 +27,7 @@ from ._agg import (
     PANDAS_AGG_NAMES,
     AggForm,
     AggKeyword,
+    agg_tuple,
     check_unique_outputs,
     computed_order,
     flatten_agg_specs,
@@ -34,7 +35,7 @@ from ._agg import (
     free_names,
     has_agg_leaf,
     lower_computed,
-    reduce_specs,
+    reduce_tuples,
     split_aggs,
     to_agg,
 )
@@ -69,29 +70,6 @@ GroupKey = Union["Scalar", None, Tuple[Union["Scalar", None], ...]]
 
 _CMP_GT = 0  # DFTU_CMP_GT, dataframe/c_api.h
 _CMP_LT = 2  # DFTU_CMP_LT
-
-
-def _engine_spec(a: Agg) -> str | None:
-    """``a`` as the engine's ``op:column:out:by:param:interp:form`` string, or
-    None when a spec string cannot hold it (an expression, a UDAF, a name with
-    ':' or a NUL)."""
-    if type(a) is not Agg:
-        return None
-    if a.value is None and a.op != "count":
-        return None
-    parts = [a.out]
-    for v in (a.value, a.by):
-        if v is None:
-            parts.append("")
-        elif type(v) is Col:
-            parts.append(v.name)
-        else:
-            return None
-    if any(":" in n or "\0" in n for n in parts):
-        return None
-    out, column, by = parts
-    code = check_quantile(a.param, a.interpolation) if a.op == "quantile" else 0
-    return f"{a.op}:{column}:{out}:{by}:{float(a.param)!r}:{code}:{int(a.numpy_form)}"
 
 
 class GroupBy(GroupTransforms[DataFrame]):
@@ -263,11 +241,9 @@ class GroupBy(GroupTransforms[DataFrame]):
         # Aggregates over plain columns take the engine's group_by as spec
         # strings, which also runs the ops with no expression code; anything
         # with an expression goes through the expression group-by.
-        specs = [_engine_spec(a) for a in aggs]
+        specs = [agg_tuple(a) for a in aggs]
         outs = [a.out for a in aggs]
-        # The engine's group_by reads a key named "count" or with ':' as a spec.
-        keys_ok = all(k != "count" and ":" not in k for k in self._keys)
-        if self._keys and keys_ok and len({*outs, *self._keys}) == len(outs) + len(self._keys):
+        if self._keys and len({*outs, *self._keys}) == len(outs) + len(self._keys):
             plain = [sp for sp in specs if sp is not None]
         else:
             plain = []
@@ -285,7 +261,9 @@ class GroupBy(GroupTransforms[DataFrame]):
         ):
             # The streaming group-by takes no key and also runs the ops with
             # no expression code.
-            lazy = self._batch.lazy().group_by([]).agg(*cast("list[str]", specs))
+            from ._lazyframe import LazyGroupBy
+
+            lazy = LazyGroupBy(self._batch.lazy(), []).agg(*aggs)
             out = lazy.collect()
         else:
             names = list(native.column_names)
@@ -934,7 +912,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         return self._batch
 
     def _value_columns(self, agg: str = "sum") -> list[str]:
-        return [s.split(":")[1] for s in reduce_specs(self._batch, agg, self._keys)]
+        return [s[1] for s in reduce_tuples(self._batch, agg, self._keys)]
 
     @staticmethod
     def _col(frame: DataFrame, name: str) -> Series:

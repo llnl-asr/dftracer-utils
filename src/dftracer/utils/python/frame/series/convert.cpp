@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1243,7 +1244,7 @@ dftracer::utils::dstd::String zone_name(PyObject* v, std::int64_t offset_us) {
     if (tz) {
         for (const char* attr : {"key", "zone"}) {
             PyObject* n = PyObject_GetAttrString(tz, attr);
-            if (n && PyUnicode_Check(n)) name = PyUnicode_AsUTF8(n);
+            if (n && PyUnicode_Check(n)) name = as_utf8(n);
             Py_XDECREF(n);
             if (!name.empty()) break;
             PyErr_Clear();
@@ -1516,7 +1517,7 @@ PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
         while (PyDict_Next(d, &pos, &key, &value)) {
             if (!PyUnicode_Check(key))
                 return bad_value("dict keys must be str");
-            const char* k = PyUnicode_AsUTF8(key);
+            const char* k = as_utf8(key);
             if (!k) return nullptr;
             if (std::find(names.begin(), names.end(), k) == names.end())
                 names.emplace_back(k);

@@ -16,6 +16,9 @@ from typing import (
 )
 
 from .. import dftracer_utils_ext as _ext
+from .._agg import (
+    AggTuple,
+)
 from .._dataframe import DataFrame, JoinHow, WindowSpec
 from .._expr import (
     Agg,
@@ -362,7 +365,7 @@ class LazyOps(_ext.TraceViewer):
         time_col: str,
         every: int,
         period: int | None = None,
-        aggs: Sequence[str | Agg | tuple[str, str, list[str]]] | None = None,
+        aggs: Sequence[str | Agg | AggTuple | tuple[str, str, list[str]]] | None = None,
         origin: int = 0,
         origin_min: bool = False,
     ) -> LazyFrame:

@@ -174,7 +174,7 @@ template <auto Op>
 PyObject* lazy_str(PyObject* self, PyObject* arg) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
-    const char* s = PyUnicode_AsUTF8(arg);
+    const char* s = as_utf8(arg);
     if (!s) return nullptr;
     return run_lazy_op([&] { return (b->lf.*Op)(s); });
 }
@@ -304,7 +304,7 @@ PyObject* LazyFrame_fill_nan(PyObject* self, PyObject* args, PyObject* kwds) {
 PyObject* LazyFrame_reduce(PyObject* self, PyObject* arg) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
-    const char* agg = PyUnicode_AsUTF8(arg);
+    const char* agg = as_utf8(arg);
     if (!agg) return nullptr;
     return run_lazy_op([&]() -> dftracer::utils::dstd::Result<LazyFrame> {
         const auto op = dataframe::agg_from_string(agg);
@@ -345,8 +345,7 @@ PyObject* LazyFrame_reduce_specs(PyObject* self, PyObject* args) {
         dftracer::utils::python::core::set_py_error(reduced.error());
         return nullptr;
     }
-    return str_list_from(
-        dftracer::utils::python::frame::reduce_spec_strings(*reduced));
+    return dftracer::utils::python::frame::reduce_spec_tuples(*reduced);
 }
 
 PyObject* LazyFrame_unnest(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -1019,7 +1018,7 @@ PyMethodDef LazyFrame_methods[] = {
      "cumcount, shift, diff, pct_change, rank, ngroup, head, tail, nth) over "
      "the groups of `keys`, one value per input row in input order."},
     {"_reduce_specs", LazyFrame_reduce_specs, METH_VARARGS,
-     "_reduce_specs(agg, keys=None) -> list[str]: the 'op:column:out' specs "
+     "_reduce_specs(agg, keys=None) -> list[tuple]: the spec tuples "
      "that broadcast `agg` over every eligible non-key column, for group_by."},
     {"explode", lazy_str<&LazyFrame::explode>, METH_O,
      "explode(column) -> LazyFrame with the List column expanded per element."},

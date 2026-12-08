@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/str_helpers.h>
 
 #include <cstddef>
 #include <type_traits>
@@ -31,9 +32,10 @@ inline bool parse_str_list(
             PyErr_Format(PyExc_TypeError, "%s items must be str", argname);
             return false;
         }
-        const char *s = PyUnicode_AsUTF8(item);
+        Py_ssize_t len = 0;
+        const char *s = utf8_name(item, &len);
         if (!s) return false;
-        out.emplace_back(s);
+        out.emplace_back(s, static_cast<std::size_t>(len));
     }
     return true;
 }

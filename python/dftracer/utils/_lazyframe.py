@@ -34,8 +34,10 @@ from ._agg import (
     PANDAS_AGG_NAMES,
     AggForm,
     AggKeyword,
+    AggTuple,
     Computed,
     UdafAgg,
+    agg_tuple,
     check_unique_outputs,
     computed_order,
     flatten_agg_specs,
@@ -58,7 +60,6 @@ from ._expr import (
     Named,
     SelectItem,
     as_expr,
-    check_quantile,
     col,
     collect_columns,
     emit_ast,
@@ -786,7 +787,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         time_col: str,
         every: int,
         period: int | None = None,
-        aggs: Sequence[str | Agg | tuple[str, str, list[str]]] | None = None,
+        aggs: Sequence[str | Agg | AggTuple | tuple[str, str, list[str]]] | None = None,
         origin: int = 0,
         origin_min: bool = False,
     ) -> LazyFrame:
@@ -912,12 +913,12 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
 def dynamic_aggs(
     frame: LazyFrame | DataFrame,
-    aggs: Sequence[str | Agg | tuple[str, str, list[str]]] | None,
-) -> list[str | tuple[str, str, list[str]]]:
+    aggs: Sequence[str | Agg | AggTuple | tuple[str, str, list[str]]] | None,
+) -> list[str | AggTuple | tuple[str, str, list[str]]]:
     """The ``aggs`` of ``group_by_dynamic``: spec strings and UDAF spec tuples
-    stay as they are and an ``Agg`` becomes its spec."""
+    stay as they are and an ``Agg`` becomes its spec tuple."""
 
-    out: list[str | tuple[str, str, list[str]]] = []
+    out: list[str | AggTuple | tuple[str, str, list[str]]] = []
     for item in aggs or []:
         if isinstance(item, Agg):
             out.extend(agg_spec_strings(frame, [], [item], {}))
@@ -933,9 +934,10 @@ def agg_spec_strings(
     keys: Sequence[str],
     specs: Sequence[AggForm],
     named: Mapping[str, AggKeyword],
-) -> list[str | tuple[str, str, list[str]]]:
-    """The ``op:column:out`` spec strings the streaming group-by and
-    ``group_by_dynamic`` take, from ``Agg`` objects, spec strings and the
+) -> list[str | AggTuple | tuple[str, str, list[str]]]:
+    """The specs the streaming group-by and ``group_by_dynamic`` take (spec
+    strings and ``(op, column, out, by, param, interp, form)`` tuples), from
+    ``Agg`` objects, spec strings and the
     pandas ``agg`` forms (a name, a list, a dict, ``out=("column", name)``). A
     UDAF ``Agg`` becomes the tuple ``(udaf_name, out, [column, ...])``."""
 
@@ -944,10 +946,10 @@ def agg_spec_strings(
 
 def _spec_strings(
     flat: Sequence[str | Agg | Named], computed: Sequence[Computed] = ()
-) -> list[str | tuple[str, str, list[str]]]:
+) -> list[str | AggTuple | tuple[str, str, list[str]]]:
     # An error names the output the caller wrote, not its hidden aggregate.
     shown = {h: c.name for c in computed for h in c.hidden}
-    strings: list[str | tuple[str, str, list[str]]] = []
+    strings: list[str | AggTuple | tuple[str, str, list[str]]] = []
     for spec in flat:
         if isinstance(spec, str):
             strings.append(spec)
@@ -974,32 +976,13 @@ def _spec_strings(
                 f"lazy group_by: aggregate {out!r} has a computed second column; "
                 "the streaming group-by aggregates columns by name"
             )
-        names = [spec.out, *(a.name for a in (spec.value, spec.by) if isinstance(a, Col))]
-        if any(":" in n or "\0" in n for n in names):
-            raise ValueError(
-                f"lazy group_by: aggregate {out!r} names a column with ':' or a NUL, "
-                "which the streaming group-by's spec string cannot hold; rename it first"
-            )
-        tail = ""
-        if spec.op == "quantile":
-            code = check_quantile(spec.param, spec.interpolation)
-            tail = f"::{float(spec.param)!r}:{code}:{int(spec.numpy_form)}"
-        elif spec.by is not None or spec.param not in (None, 0.0):
-            by = spec.by.name if isinstance(spec.by, Col) else ""
-            tail = f":{by}"
-            if spec.param not in (None, 0.0):
-                tail += f":{float(spec.param)!r}"
-        if spec.value is None:
-            strings.append(
-                f"{spec.op}::{spec.out}{tail}" if spec.out != spec.op or tail else spec.op
-            )
-        elif isinstance(spec.value, Col):
-            strings.append(f"{spec.op}:{spec.value.name}:{spec.out}{tail}")
-        else:
+        item = agg_tuple(spec)
+        if item is None:
             raise ValueError(
                 f"lazy group_by: aggregate {out!r} has a computed value; the "
                 "streaming group-by aggregates columns by name"
             )
+        strings.append(item)
     return strings
 
 
@@ -1159,7 +1142,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
 
     # -- the rest of the pandas GroupBy surface, as streaming compositions ----
     def _value_columns(self, agg: str = "sum") -> list[str]:
-        return [s.split(":")[1] for s in _ext.LazyFrame._reduce_specs(self._plan, agg, self._keys)]
+        return [s[1] for s in _ext.LazyFrame._reduce_specs(self._plan, agg, self._keys)]
 
     def pipe(
         self,

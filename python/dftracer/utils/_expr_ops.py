@@ -28,7 +28,9 @@ from ._expr import (
     RANK_METHODS,
     Col,
     ColumnOp,
+    ColumnOpNode,
     Expr,
+    Lit,
     Scalar,
     has_column_op,
     split_column_ops,
@@ -226,12 +228,35 @@ def _eager_over(
     return out[name]
 
 
+def _within(expr: Expr, keys: list[str]) -> Expr:
+    """``expr`` with each column op that has no ``over()`` of its own run
+    within the ``keys`` groups, as an aggregate's ``over(keys)`` reads it."""
+    if isinstance(expr, ColumnOpNode):
+        node = ColumnOpNode(_within(expr.arg, keys), expr.spec)
+        if expr.spec.over is None and expr.spec.agg is None:
+            return node.over(keys)
+        return node
+    if isinstance(expr, (Col, Lit)):
+        return expr
+    out = copy.copy(expr)
+    for key, value in list(vars(out).items()):
+        if isinstance(value, Expr):
+            setattr(out, key, _within(value, keys))
+    return out
+
+
 def _eager_agg_over(columns: dict[str, Series], spec: ColumnOp, temps: Collection[str]) -> Series:
     assert spec.agg is not None
     keys = spec.over or []
     frame = DataFrame.from_dict({k: v for k, v in columns.items() if k not in temps})
+    agg = spec.agg
+    if agg.value is not None and has_column_op(agg.value):
+        inner = free_name("__dftu_over_in__", frame._names())
+        frame = frame.with_column(inner, eval_with_column_ops(_within(agg.value, keys), frame))
+        agg = copy.copy(agg)
+        agg.value = Col(inner)
     value = free_name("__dftu_over_v__", frame._names())
-    grouped = GroupBy(frame, keys).agg(spec.agg.alias(value))
+    grouped = GroupBy(frame, keys).agg(agg.alias(value))
     if not keys:
         v = grouped[value][0]
         assert isinstance(v, (int, float))
@@ -318,7 +343,7 @@ def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
     value = free_name(f"{name}_value", [*plan.columns, row])
     computed = agg.value is not None and not isinstance(agg.value, Col)
     if computed:
-        indexed = indexed.with_column(value, cast("Expr", agg.value))
+        indexed = indexed.with_column(value, _within(cast("Expr", agg.value), keys))
         agg = copy.copy(agg)
         agg.value = Col(value)
     grouped = cast("LazyGroupBy", indexed.group_by(keys, dropna=False)).agg(agg.alias(name))

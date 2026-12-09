@@ -337,6 +337,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 - Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
 - Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.
+- Fix `set_union` over a `float16`, `large_string` or `decimal128` column, or a list of one of those, which raised; `set_union(typed=True)` also takes a date or timestamp and keeps it, and a decimal, in its own type, with float16 values as `float64` and `large_string` values as `string`.
 - Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
 - Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
 - Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.

@@ -70,3 +70,109 @@ def test_lazy_schema_and_collect_agree():
     out = lazy.collect().to_pandas().sort_values("k")
     assert [list(x) for x in out["u"]] == [[9, 10], [7]]
     assert df.lazy().group_by("k").agg(u=col("n").set_union()).schema["u"].name == "STRING"
+
+
+def arrow_frame(v):
+    import pyarrow as pa
+
+    return DataFrame.from_arrow(pa.table({"k": [1, 1, 1, 2], "v": v}))
+
+
+def typed_items(df):
+    out = df.group_by("k").agg(u=col("v").set_union(typed=True)).sort("k")
+    lazy = df.lazy().group_by("k").agg(u=col("v").set_union(typed=True))
+    got = out.to_arrow()
+    assert lazy.collect().sort("k").to_arrow().equals(got)
+    return got.column("u")
+
+
+def test_float16_and_large_string_items_widen_as_float32_and_string_do():
+    import pyarrow as pa
+
+    f16 = pa.array(
+        [[np.float16(1.5)], [np.float16(-2)], [np.float16(1.5), None], None], pa.list_(pa.float16())
+    )
+    u = typed_items(arrow_frame(f16))
+    assert u.type == pa.list_(pa.float64())
+    assert u.to_pylist() == [[-2.0, 1.5], []]
+    big = pa.array([["b"], ["a", "b"], [None], ["c"]], pa.list_(pa.large_string()))
+    u = typed_items(arrow_frame(big))
+    assert u.type == pa.list_(pa.string())
+    assert u.to_pylist() == [["a", "b"], ["c"]]
+    plain = pa.array([np.float16(3), np.float16(3), None, np.float16(1)], pa.float16())
+    assert typed_items(arrow_frame(plain)).to_pylist() == [[3.0], [1.0]]
+
+
+def test_date_timestamp_and_decimal_items_keep_their_type():
+    import datetime
+    import decimal
+
+    import pyarrow as pa
+
+    d = datetime.date
+    dates = pa.array(
+        [[d(2024, 1, 2)], [d(2024, 1, 1), d(2024, 1, 2)], None, [d(1969, 12, 31)]],
+        pa.list_(pa.date32()),
+    )
+    u = typed_items(arrow_frame(dates))
+    assert u.type == pa.list_(pa.date32())
+    assert u.to_pylist() == [[d(2024, 1, 1), d(2024, 1, 2)], [d(1969, 12, 31)]]
+    ts_type = pa.timestamp("ns", tz="UTC")
+    ts = pa.array([[5, 3], [3], [None], [-1]], pa.list_(ts_type))
+    u = typed_items(arrow_frame(ts))
+    assert u.type == pa.list_(ts_type)
+    assert u.cast(pa.list_(pa.int64())).to_pylist() == [[3, 5], [-1]]
+    dec = decimal.Decimal
+    decs = pa.array(
+        [[dec("1.50")], [dec("-2.25"), dec("1.50")], [], [dec("0.01")]],
+        pa.list_(pa.decimal128(10, 2)),
+    )
+    u = typed_items(arrow_frame(decs))
+    assert u.type == pa.list_(pa.decimal128(10, 2))
+    assert u.to_pylist() == [[dec("-2.25"), dec("1.50")], [dec("0.01")]]
+    plain = pa.array([d(2024, 1, 2), None, d(2024, 1, 2), d(2000, 1, 1)], pa.date32())
+    assert typed_items(arrow_frame(plain)).to_pylist() == [[d(2024, 1, 2)], [d(2000, 1, 1)]]
+
+
+def test_wide_decimals_and_dictionary_items():
+    import decimal
+
+    import pyarrow as pa
+
+    dec = decimal.Decimal
+    big = pa.array(
+        [[dec(10**25)], [dec(-(10**25)), dec(3)], None, [dec(1)]], pa.list_(pa.decimal128(38, 0))
+    )
+    assert typed_items(arrow_frame(big)).to_pylist() == [
+        [dec(-(10**25)), dec(3), dec(10**25)],
+        [dec(1)],
+    ]
+    items = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 0, 1], pa.int32()),
+        pa.array([dec("1.50"), dec("-2.25")], pa.decimal128(10, 2)),
+    )
+    lists = pa.ListArray.from_arrays(pa.array([0, 1, 2, 3, 4], pa.int32()), items)
+    assert typed_items(arrow_frame(lists)).to_pylist() == [
+        [dec("-2.25"), dec("1.50")],
+        [dec("-2.25")],
+    ]
+    untyped = arrow_frame(
+        pa.array([dec("1.50"), dec("-2.25"), None, dec("0.01")], pa.decimal128(10, 2))
+    )
+    text = untyped.group_by("k").agg(u=col("v").set_union()).sort("k").to_pandas()["u"]
+    assert sorted(text[0].split(SEP)) == ["-2.25", "1.50"]
+    assert list(text[1:]) == ["0.01"]
+
+
+def test_untyped_text_of_float16_and_large_string():
+    import pyarrow as pa
+
+    def text(v):
+        return list(
+            arrow_frame(v).group_by("k").agg(u=col("v").set_union()).sort("k").to_pandas()["u"]
+        )
+
+    got = text(pa.array([np.float16(1.5), np.float16(1.5), None, np.float16(-2)], pa.float16()))
+    assert got == ["1.5", "-2"]
+    got = text(pa.array(["b", "a", None, "c"], pa.large_string()))
+    assert sorted(got[0].split(SEP)) == ["a", "b"] and got[1] == "c"

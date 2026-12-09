@@ -216,12 +216,18 @@ dstd::String cell_repr(const Series& c, std::int64_t i) {
     }
 }
 
-// SetUnion takes a String, Bool, integer or float column, or a List of one of
-// those, whose elements each join the group's set.
+// SetUnion takes a String, Bool, number, date, timestamp or Decimal128 column,
+// or a List of one of those, whose elements each join the group's set.
 bool set_scalar_type(TypeId t) {
     switch (t) {
         case TypeId::String:
+        case TypeId::LargeString:
         case TypeId::Bool:
+        case TypeId::Float16:
+        case TypeId::Date32:
+        case TypeId::Date64:
+        case TypeId::Timestamp:
+        case TypeId::Decimal128:
         case TypeId::Int8:
         case TypeId::Int16:
         case TypeId::Int32:
@@ -238,16 +244,45 @@ bool set_scalar_type(TypeId t) {
     }
 }
 
+// A date or timestamp joins only a typed set: its text would be a raw count
+// of days or ticks.
+bool set_takes(TypeId t, bool typed) {
+    if (!set_scalar_type(t)) return false;
+    return typed || (t != TypeId::Date32 && t != TypeId::Date64 &&
+                     t != TypeId::Timestamp);
+}
+
 bool set_is_list(TypeId t) {
     return t == TypeId::List || t == TypeId::LargeList;
 }
 
+// Whether every value of `c` sits in a FLAT column, directly or in a chunk.
+// The element readers in set_text index the data buffer of such a column.
+bool leaves_flat(const dftu_series& c) {
+    if (!c.is_chunked()) return c.encoding == Encoding::Flat;
+    for (const dftu_nested& chunk : c.nested)
+        if (!leaves_flat(*chunk.series)) return false;
+    return true;
+}
+
 // One non-null element as set text: a float as the shortest text that parses
-// back to the same value (never six fixed decimals), a string as itself.
-dstd::String set_text(const Series& c, std::int64_t i) {
+// back to the same value (never six fixed decimals), a string as itself. A
+// typed Decimal128 keeps its 16 raw bytes, which finalize reads back.
+dstd::String set_text(const Series& c, std::int64_t i, bool typed) {
     switch (c.type()) {
         case TypeId::String:
+        case TypeId::LargeString:
             return dstd::String(c.string_at(i));
+        case TypeId::Decimal128: {
+            const dstd::StringView bytes = read_bytes(c, i);
+            if (typed) return dstd::String(bytes);
+            dstd::String text;
+            append_decimal128(text, load_i128(bytes.data()),
+                              c.data_type().decimal_scale());
+            return text;
+        }
+        case TypeId::Float16:
+            return dftracer::utils::dstd::double_text(read_f64(c, i));
         case TypeId::Float32:
             return dftracer::utils::dstd::float_text(
                 static_cast<float>(read_f64(c, i)));
@@ -1640,9 +1675,12 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const Series* vc = values[static_cast<std::size_t>(
                 st.set_val_col[static_cast<std::size_t>(st.spec_set[s])])];
             const TypeId t = vc->type();
-            if (set_scalar_type(t)) {
+            const std::size_t slot = static_cast<std::size_t>(st.spec_set[s]);
+            const bool typed = set_typed(st.specs[s]);
+            if (set_takes(t, typed)) {
                 if (set_typed(st.specs[s]))
                     st.specs[s].param = 1.0 + static_cast<double>(t);
+                st.set_elem_type[slot] = vc->data_type();
                 continue;
             }
             // The element type, read from the type alone: child(0) of a
@@ -1650,18 +1688,20 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const DataType vt = set_is_list(t) ? vc->data_type() : DataType{};
             const TypeId elem =
                 vt.fields.empty() ? TypeId::Unknown : vt.fields.front().type.id;
-            if (set_is_list(t) && set_scalar_type(elem)) {
+            if (set_is_list(t) && set_takes(elem, typed)) {
                 if (!vc->is_flat())
                     return common::make_error<
                         "set_union: aggregate '{}' needs a flat list column">(
                         common::ErrorCode::InvalidArgument, st.specs[s].out);
                 if (set_typed(st.specs[s]))
                     st.specs[s].param = 1.0 + static_cast<double>(elem);
+                st.set_elem_type[slot] = vt.fields.front().type;
                 continue;
             }
             return common::make_error<
                 "set_union: aggregate '{}' does not support {}; use "
-                "a string, bool, number or a list of those">(
+                "a string, bool, number or a list of those, or "
+                "typed=True for a date or timestamp">(
                 common::ErrorCode::InvalidArgument, st.specs[s].out,
                 (set_is_list(t)
                      ? dstd::fmt<"a list of {}">(type_name(elem))
@@ -1696,10 +1736,15 @@ dstd::Result<void> agg_accumulate(AggState& st,
         st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
                              [](std::size_t) { return dstd::StringView{}; },
                              [](std::size_t) { return false; });
-    // A List column's elements, fetched once per batch for the set slots.
+    // Each set slot's values, and a List column's elements, flattened once
+    // per batch when a dictionary, selection or constant layer holds them.
+    dstd::Vector<Series> set_own;
+    dstd::Vector<const Series*> set_vals;
     dstd::Vector<Series> set_elems;
     dstd::Vector<char> set_slot_typed;
     if (st.has_set) {
+        set_own.resize(st.n_set);
+        set_vals.resize(st.n_set);
         set_elems.resize(st.n_set);
         set_slot_typed.assign(st.n_set, 0);
         for (std::size_t sp = 0; sp < st.specs.size(); ++sp)
@@ -1708,7 +1753,17 @@ dstd::Result<void> agg_accumulate(AggState& st,
         for (std::size_t slot = 0; slot < st.n_set; ++slot) {
             const Series* vc =
                 values[static_cast<std::size_t>(st.set_val_col[slot])];
-            if (set_is_list(vc->type())) set_elems[slot] = vc->child(0);
+            const bool list = set_is_list(vc->type());
+            // A list row reads its own offsets, so the list itself is flat.
+            if (list ? !vc->is_flat() : !leaves_flat(*vc->handle())) {
+                set_own[slot] = vc->materialize();
+                vc = &set_own[slot];
+            }
+            set_vals[slot] = vc;
+            if (!list) continue;
+            set_elems[slot] = vc->child(0);
+            if (!leaves_flat(*set_elems[slot].handle()))
+                set_elems[slot] = set_elems[slot].materialize();
         }
     }
 
@@ -1975,13 +2030,13 @@ dstd::Result<void> agg_accumulate(AggState& st,
         }
         if (st.has_set) {
             for (std::size_t slot = 0; slot < st.n_set; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.set_val_col[slot])];
+                const Series* vc = set_vals[slot];
                 if (vc->is_null(i)) continue;
                 AggState::StringSet& set =
                     st.sets[static_cast<std::size_t>(g) * st.n_set + slot];
                 if (!set_is_list(vc->type())) {
-                    if (!set_insert(set, set_text(*vc, i),
+                    if (!set_insert(set,
+                                    set_text(*vc, i, set_slot_typed[slot] != 0),
                                     set_slot_typed[slot] != 0))
                         if (separator_group == static_cast<std::size_t>(-1))
                             separator_group = static_cast<std::size_t>(g);
@@ -1996,8 +2051,9 @@ dstd::Result<void> agg_accumulate(AggState& st,
                                             : vc->offsets64()[i + 1];
                 for (std::int64_t k = lo; k < hi; ++k)
                     if (!elems.is_null(k) &&
-                        !set_insert(set, set_text(elems, k),
-                                    set_slot_typed[slot] != 0))
+                        !set_insert(
+                            set, set_text(elems, k, set_slot_typed[slot] != 0),
+                            set_slot_typed[slot] != 0))
                         if (separator_group == static_cast<std::size_t>(-1))
                             separator_group = static_cast<std::size_t>(g);
             }
@@ -2144,6 +2200,28 @@ dstd::Result<void> check_field_types(const AggState& into,
                 common::ErrorCode::InvalidArgument, j, type_name(a),
                 type_name(b));
     }
+    // A typed set of dates, timestamps or decimals holds raw ticks or bytes,
+    // which mean the same value only under the same unit, zone or scale.
+    for (std::size_t s = 0; s < std::min(into.specs.size(), other.specs.size());
+         ++s) {
+        const int slot = into.spec_set[s];
+        if (slot < 0 || into.specs[s].param < 2.0 ||
+            other.specs[s].param < 2.0 ||
+            static_cast<std::size_t>(slot) >= other.set_elem_type.size())
+            continue;
+        const DataType& a = into.set_elem_type[static_cast<std::size_t>(slot)];
+        const DataType& b = other.set_elem_type[static_cast<std::size_t>(slot)];
+        const auto raw = [](TypeId t) {
+            return t == TypeId::Date32 || t == TypeId::Date64 ||
+                   t == TypeId::Timestamp || t == TypeId::Decimal128;
+        };
+        if ((raw(a.id) || raw(b.id)) && !(a == b))
+            return common::make_error<
+                "agg_merge: set_union '{}' holds {} in one partial and {} "
+                "(or another unit, zone or scale) in the other">(
+                common::ErrorCode::InvalidArgument, into.specs[s].out,
+                type_name(a.id), type_name(b.id));
+    }
     return {};
 }
 
@@ -2172,6 +2250,19 @@ void agg_merge(AggState& into, const AggState& other,
              slot < std::min(into.bw_type.size(), other.bw_type.size()); ++slot)
             if (into.bw_type[slot] == TypeId::Unknown)
                 into.bw_type[slot] = other.bw_type[slot];
+        // A typed set's element type is set by the first rows it sees, so a
+        // state with none takes it from one that has it.
+        for (std::size_t s = 0;
+             s < std::min(into.specs.size(), other.specs.size()); ++s) {
+            const int slot = into.spec_set[s];
+            if (slot < 0 || into.specs[s].param >= 2.0 ||
+                other.specs[s].param < 2.0 ||
+                static_cast<std::size_t>(slot) >= other.set_elem_type.size())
+                continue;
+            into.specs[s].param = other.specs[s].param;
+            into.set_elem_type[static_cast<std::size_t>(slot)] =
+                other.set_elem_type[static_cast<std::size_t>(slot)];
+        }
     }
     if (!into.inited) {
         into.adopt_layout(other);

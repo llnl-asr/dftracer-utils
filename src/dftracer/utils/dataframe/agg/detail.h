@@ -755,6 +755,9 @@ class AggState : public dstd::HeapObject {
     std::size_t n_set = 0;
     dstd::Vector<int> spec_set;  // spec -> set slot, or -1
     dstd::Vector<std::int32_t> set_val_col;
+    // Per slot, the element type with its unit, zone and decimal scale, so a
+    // typed set rebuilds dates, timestamps and decimals in their own type.
+    dstd::Vector<DataType> set_elem_type;
     // Sorted once at finalize; a hash set takes the inserts.
     using StringSet = dstd::HashSet<dstd::String>;
     dstd::Vector<StringSet> sets;  // groups * n_set
@@ -1479,6 +1482,7 @@ class AggState : public dstd::HeapObject {
             spec_set[s] = static_cast<int>(n_set++);
             set_val_col.push_back(specs[s].value_col);
         }
+        set_elem_type.assign(n_set, DataType{});
         has_set = n_set > 0;
 
         spec_occ.assign(specs.size(), -1);
@@ -2252,6 +2256,7 @@ class AggState : public dstd::HeapObject {
         n_set = other.n_set;
         spec_set = other.spec_set;
         set_val_col = other.set_val_col;
+        set_elem_type = other.set_elem_type;
         has_occ = other.has_occ;
         n_occ = other.n_occ;
         spec_occ = other.spec_occ;

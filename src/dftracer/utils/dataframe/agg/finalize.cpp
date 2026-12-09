@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -405,15 +406,18 @@ std::uint64_t total_order_key(double v) {
 }
 
 // A typed SetUnion: each group's set as a list of the element type, ascending.
-// The set holds element text (decimal, shortest round-trip floats, 0/1 bools),
-// parsed back here; an element type the state never saw falls back to string.
+// The set holds element text (decimal, shortest round-trip floats, 0/1 bools,
+// a Decimal128's raw bytes), parsed back here; an element type the state never
+// saw falls back to string. Dates, timestamps and decimals keep their type.
 Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
     const int slot = st.spec_set[spec];
     const double p = st.specs[spec].param;
-    const TypeId et = p >= 2.0 ? static_cast<TypeId>(static_cast<int>(p) - 1)
-                               : TypeId::String;
+    TypeId et = p >= 2.0 ? static_cast<TypeId>(static_cast<int>(p) - 1)
+                         : TypeId::String;
+    if (et == TypeId::LargeString) et = TypeId::String;
+    const bool dec = et == TypeId::Decimal128;
     const FieldStatDomain dom =
-        et == TypeId::String ? FieldStatDomain::I64 : col_domain(et);
+        et == TypeId::String || dec ? FieldStatDomain::I64 : col_domain(et);
     dstd::Vector<std::int32_t> off{0};
     dstd::Vector<dstd::String> strs;
     dstd::Vector<std::int64_t> ints;
@@ -432,6 +436,12 @@ Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
         }
         if (et == TypeId::String) {
             std::sort(sorted.begin(), sorted.end());
+            for (const dstd::StringView x : sorted) strs.emplace_back(x);
+        } else if (dec) {
+            std::sort(sorted.begin(), sorted.end(),
+                      [](dstd::StringView a, dstd::StringView b) {
+                          return load_i128(a.data()) < load_i128(b.data());
+                      });
             for (const dstd::StringView x : sorted) strs.emplace_back(x);
         } else if (et == TypeId::Bool) {
             std::sort(sorted.begin(), sorted.end());
@@ -478,9 +488,20 @@ Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
         n += static_cast<std::int64_t>(sorted.size());
         off.push_back(static_cast<std::int32_t>(n));
     }
+    const DataType elem =
+        slot >= 0 && static_cast<std::size_t>(slot) < st.set_elem_type.size()
+            ? st.set_elem_type[static_cast<std::size_t>(slot)]
+            : DataType{};
     Series child;
-    if (et == TypeId::String)
+    if (dec)
+        child = bytes_flat_key(TypeId::Decimal128, 16, elem.decimal_precision(),
+                               elem.decimal_scale(), strs);
+    else if (et == TypeId::String)
         child = Series::strings(strs);
+    else if (et == TypeId::Date32 || et == TypeId::Date64 ||
+             et == TypeId::Timestamp)
+        child =
+            temporal_column(elem.id == et ? elem : scalar(et), ints, nullptr);
     else if (et == TypeId::Bool)
         child = Series::flat(TypeId::Bool, bits.data(), n);
     else if (dom == FieldStatDomain::F64)

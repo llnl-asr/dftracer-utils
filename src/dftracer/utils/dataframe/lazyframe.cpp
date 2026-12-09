@@ -3603,7 +3603,7 @@ dstd::Vector<Field> group_agg_fields(const Schema& in,
         if (a.op == Agg::SetUnion && a.param != 0.0 &&
             (vt == TypeId::List || vt == TypeId::LargeList))
             t = list_of(set_union_element_type(
-                find_field(in, a.column)->type.fields[0].type.id));
+                find_field(in, a.column)->type.fields[0].type));
         out.push_back(Field{a.out, std::move(t), true});
     }
     return out;

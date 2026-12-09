@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -354,6 +355,14 @@ dstd::String agg_serialize(const AggState& st_in, bool compact) {
     }
     put_flag(s, st.has_set);
     if (st.has_set) {
+        for (std::size_t slot = 0; slot < st.n_set; ++slot) {
+            const DataType& et = st.set_elem_type[slot];
+            put(s, static_cast<std::uint8_t>(et.id));
+            put(s, static_cast<std::int32_t>(et.time_unit()));
+            put_bytes(s, et.timezone());
+            put(s, et.decimal_precision());
+            put(s, et.decimal_scale());
+        }
         for (const AggState::StringSet& gset : st.sets) {
             put(s, static_cast<std::uint32_t>(gset.size()));
             dstd::Vector<dstd::StringView> sorted(gset.begin(), gset.end());
@@ -618,6 +627,14 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->specs[i].out = r.get_bytes();
         st->specs[i].param = r.get<double>();
         st->specs[i].by_col = r.get<std::int32_t>();
+        // A SetUnion param below 2 is a typed flag; from 2 up it is 1 + the
+        // TypeId of its typed values.
+        if (st->specs[i].op == AggOp::SetUnion) {
+            const double p = st->specs[i].param;
+            if (!(p >= 0.0 && p <= static_cast<double>(TypeId::Map) + 1.0) ||
+                (p >= 2.0 && p != static_cast<double>(static_cast<int>(p))))
+                return corrupt_blob();
+        }
         if (st->specs[i].op == AggOp::Quantile) {
             const std::int32_t word = r.get<std::int32_t>();
             const std::int32_t interp = word & ((1 << QUANTILE_FORM_SHIFT) - 1);
@@ -725,13 +742,41 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     }
     if (st->has_set != r.flag()) return corrupt_blob();
     if (st->has_set) {
+        for (std::size_t slot = 0; slot < st->n_set; ++slot) {
+            const std::uint8_t t = r.get<std::uint8_t>();
+            if (t > static_cast<std::uint8_t>(TypeId::Map))
+                return corrupt_blob();
+            DataType& et = st->set_elem_type[slot];
+            et.id = static_cast<TypeId>(t);
+            et.set_time_unit(read_time_unit(r));
+            et.set_timezone(r.get_bytes());
+            const std::int32_t precision = r.get<std::int32_t>();
+            const std::int32_t scale = r.get<std::int32_t>();
+            if (et.id == TypeId::Decimal128 &&
+                (precision < 1 || precision > DECIMAL128_MAX_PRECISION ||
+                 scale < -DECIMAL128_MAX_PRECISION ||
+                 scale > DECIMAL128_MAX_PRECISION))
+                return corrupt_blob();
+            et.set_decimal(precision, scale);
+        }
+        // A typed Decimal128 set holds 16 raw bytes per value.
+        dstd::Vector<char> raw16(st->n_set, 0);
+        for (std::size_t s = 0; s < st->specs.size(); ++s)
+            if (st->spec_set[s] >= 0 && st->specs[s].param >= 2.0 &&
+                static_cast<TypeId>(static_cast<int>(st->specs[s].param) - 1) ==
+                    TypeId::Decimal128)
+                raw16[static_cast<std::size_t>(st->spec_set[s])] = 1;
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_set;
         if (!r.resized(st->sets, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
             if (!r.count(cnt)) return corrupt_blob();
-            for (std::uint32_t j = 0; j < cnt; ++j)
-                st->sets[i].insert(r.get_bytes());
+            const bool fixed16 = raw16[i % st->n_set] != 0;
+            for (std::uint32_t j = 0; j < cnt; ++j) {
+                dstd::String v = r.get_bytes();
+                if (fixed16 && v.size() != 16) return corrupt_blob();
+                st->sets[i].insert(std::move(v));
+            }
         }
     }
     if (st->has_occ != r.flag()) return corrupt_blob();

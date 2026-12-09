@@ -202,9 +202,10 @@ DataType agg_output_type(AggOp op, const DataType& value_type,
                          double param = 0.0);
 
 /// The element type a typed SetUnion over a column of type `t` lists: String
-/// and Bool as is, integers widened to Int64 or Uint64, floats to Float64,
-/// Unknown for any other type.
-DataType set_union_element_type(TypeId t);
+/// and Bool as is (LargeString as String), integers widened to Int64 or
+/// Uint64, floats to Float64, dates, timestamps and Decimal128 as is, Unknown
+/// for any other type.
+DataType set_union_element_type(const DataType& t);
 
 /// One aggregate: `op` over the value column at index `value_col` in the values
 /// passed to accumulate (ignored for Count), named `out` in the result.

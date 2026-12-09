@@ -209,6 +209,7 @@ AggStatePtr agg_extract_groups(const AggState& st_in,
     out->field_time_unit = st.field_time_unit;
     out->field_timezone = st.field_timezone;
     out->field_is_str = st.field_is_str;
+    out->set_elem_type = st.set_elem_type;
     for (std::size_t o = 0; o < groups.size(); ++o) {
         const std::int64_t g = groups[o];
         for (std::size_t k = 0; k < st.nkeys; ++k) {

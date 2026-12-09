@@ -252,11 +252,19 @@ dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,
     return out;
 }
 
-DataType set_union_element_type(TypeId t) {
+DataType set_union_element_type(const DataType& type) {
+    const TypeId t = type.id;
     switch (t) {
         case TypeId::String:
+        case TypeId::LargeString:
+            return scalar(TypeId::String);
         case TypeId::Bool:
             return scalar(t);
+        case TypeId::Date32:
+        case TypeId::Date64:
+        case TypeId::Timestamp:
+        case TypeId::Decimal128:
+            return type;
         case TypeId::Int8:
         case TypeId::Int16:
         case TypeId::Int32:
@@ -267,6 +275,7 @@ DataType set_union_element_type(TypeId t) {
         case TypeId::Uint32:
         case TypeId::Uint64:
             return scalar(TypeId::Uint64);
+        case TypeId::Float16:
         case TypeId::Float32:
         case TypeId::Float64:
             return scalar(TypeId::Float64);
@@ -343,8 +352,7 @@ DataType agg_output_type(AggOp op, const DataType& value, double param) {
         case AggOp::Udaf:
             return scalar(TypeId::Unknown);
         case AggOp::SetUnion:
-            if (param != 0.0)
-                return list_of(set_union_element_type(value_type));
+            if (param != 0.0) return list_of(set_union_element_type(value));
             return scalar(TypeId::String);
         case AggOp::ArgMax:
         case AggOp::ArgMin:

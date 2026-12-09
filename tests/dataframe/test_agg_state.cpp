@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -19,6 +20,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -1267,4 +1269,170 @@ TEST_CASE("every row of agg_ops.def survives a serialize and deserialize") {
 #include <dftracer/utils/dataframe/agg_ops.def>
 #undef DFTU_AGG_OP
     CHECK(rows == static_cast<std::int32_t>(AGG_OP_LAST) + 1);
+}
+
+TEST_CASE(
+    "typed SetUnion keeps a timestamp's unit and zone and a decimal's "
+    "scale through serialize") {
+    const dstd::Vector<std::int64_t> k{0, 0, 1};
+    const dstd::Vector<std::int64_t> ts{5, 3, 5};
+    const dstd::Vector<std::int64_t> dec{150, -225, 150};
+    const Series sk = Series::flat_i64(k.data(), 3);
+    const Series sts = make_timestamp(ts, TimeUnit::Nano, "Asia/Tokyo");
+    const Series sdec = make_decimal128(dec, 10, 2);
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&sts, &sdec};
+    auto st = dataframe::agg_new({AggSpec{AggOp::SetUnion, 0, "ts", 1.0},
+                                  AggSpec{AggOp::SetUnion, 1, "dec", 1.0}},
+                                 {});
+    dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
+    auto back = dftu_utils_test::ok(
+        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    DataFrame got = sorted_frame(*back, "k");
+    const DataType ts_items = got.column("ts").data_type().fields[0].type;
+    CHECK(ts_items.id == TypeId::Timestamp);
+    CHECK(ts_items.time_unit() == TimeUnit::Nano);
+    CHECK(ts_items.timezone() == "Asia/Tokyo");
+    const Series ts_vals = got.column("ts").child(0);
+    REQUIRE(ts_vals.length() == 3);
+    CHECK(ts_vals.data<std::int64_t>()[0] == 3);
+    CHECK(ts_vals.data<std::int64_t>()[1] == 5);
+    CHECK(ts_vals.data<std::int64_t>()[2] == 5);
+    const DataType dec_items = got.column("dec").data_type().fields[0].type;
+    CHECK(dec_items.id == TypeId::Decimal128);
+    CHECK(dec_items.decimal_precision() == 10);
+    CHECK(dec_items.decimal_scale() == 2);
+    const Series dec_vals = got.column("dec").child(0);
+    REQUIRE(dec_vals.length() == 3);
+    auto unscaled = [&](std::int64_t i) {
+        std::int64_t low = 0;
+        std::memcpy(
+            &low,
+            dec_vals.data<std::uint8_t>() + static_cast<std::size_t>(i) * 16,
+            sizeof(low));
+        return low;
+    };
+    CHECK(unscaled(0) == -225);
+    CHECK(unscaled(1) == 150);
+    CHECK(unscaled(2) == 150);
+}
+
+TEST_CASE(
+    "typed SetUnion keeps a decimal scale above its precision or below zero "
+    "through serialize") {
+    const dstd::Vector<std::int64_t> k{0, 1};
+    const dstd::Vector<std::int64_t> dec{7, 9};
+    const Series sk = Series::flat_i64(k.data(), 2);
+    const Series big = make_decimal128(dec, 4, 6);
+    const Series neg = make_decimal128(dec, 10, -3);
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&big, &neg};
+    auto st = dataframe::agg_new({AggSpec{AggOp::SetUnion, 0, "big", 1.0},
+                                  AggSpec{AggOp::SetUnion, 1, "neg", 1.0}},
+                                 {});
+    dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
+    auto back = dftu_utils_test::ok(
+        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    DataFrame got = sorted_frame(*back, "k");
+    CHECK(got.column("big").data_type().fields[0].type.decimal_scale() == 6);
+    CHECK(got.column("neg").data_type().fields[0].type.decimal_scale() == -3);
+}
+
+TEST_CASE("SetUnion reads selection decimal and float16 values") {
+    const dstd::Vector<std::int64_t> k{0, 0, 0, 0};
+    const dstd::Vector<std::int64_t> dec{150, -225, 150, 700};
+    const dstd::Vector<std::int64_t> rows{3, 1, 0, 1};
+    const Series sk = Series::flat_i64(k.data(), 4);
+    const Series sel = selection_over(make_decimal128(dec, 10, 2),
+                                      dstd::Span<const std::int64_t>(rows));
+    const Series half = selection_over(
+        Series::flat_f64(dstd::Vector<double>{1.5, 2.5, 1.5, 9.0}.data(), 4)
+            .cast(TypeId::Float16),
+        dstd::Span<const std::int64_t>(rows));
+    REQUIRE(!sel.is_flat());
+    REQUIRE(!half.is_flat());
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&sel, &half};
+    auto st = dataframe::agg_new({AggSpec{AggOp::SetUnion, 0, "sel", 0.0},
+                                  AggSpec{AggOp::SetUnion, 1, "half", 0.0}},
+                                 {});
+    dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
+    DataFrame got = sorted_frame(*st, "k");
+    CHECK(got.column("sel").string_at(0) ==
+          "-2.25\x1e"
+          "1.50\x1e"
+          "7.00");
+    CHECK(got.column("half").string_at(0) ==
+          "1.5\x1e"
+          "2.5\x1e"
+          "9");
+}
+
+TEST_CASE("agg_deserialize refuses a SetUnion param that names no type") {
+    const dstd::Vector<std::int64_t> k{0};
+    const dstd::Vector<std::int64_t> v{1};
+    const Series sk = Series::flat_i64(k.data(), 1);
+    const Series sv = Series::flat_i64(v.data(), 1);
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&sv};
+    const dstd::StringView name = "set_param_marker";
+    auto st = dataframe::agg_new(
+        {AggSpec{AggOp::SetUnion, 0, dstd::String(name), 1.0}}, {});
+    dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
+    const dstd::String blob = dataframe::agg_serialize(*st);
+    const std::size_t at = blob.find(name);
+    REQUIRE(at != dstd::String::npos);
+    for (const double bad :
+         {std::numeric_limits<double>::quiet_NaN(), 1e300, -1.0, 2.5, 1000.0}) {
+        dstd::String cut = blob;
+        std::memcpy(cut.data() + at + name.size(), &bad, sizeof bad);
+        CHECK_FALSE(dataframe::agg_deserialize(cut).has_value());
+    }
+}
+
+TEST_CASE(
+    "typed SetUnion merged into a restored empty state keeps the "
+    "element type") {
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::SetUnion, 0, "ts", 1.0}};
+    auto empty = dataframe::agg_new(specs, {});
+    auto into = dftu_utils_test::ok(
+        dataframe::agg_deserialize(dataframe::agg_serialize(*empty)));
+    const dstd::Vector<std::int64_t> k{0, 0};
+    const dstd::Vector<std::int64_t> ts{7, 2};
+    const Series sk = Series::flat_i64(k.data(), 2);
+    const Series sts = make_timestamp(ts, TimeUnit::Milli, "UTC");
+    const dstd::Vector<const Series*> keys{&sk};
+    const dstd::Vector<const Series*> values{&sts};
+    auto real = dataframe::agg_new(specs, {});
+    dftu_utils_test::ok(agg_accumulate(*real, keys, values, {}));
+    dataframe::agg_merge(*into, *real);
+    DataFrame got = sorted_frame(*into, "k");
+    const DataType items = got.column("ts").data_type().fields[0].type;
+    CHECK(items.id == TypeId::Timestamp);
+    CHECK(items.time_unit() == TimeUnit::Milli);
+    const Series vals = got.column("ts").child(0);
+    REQUIRE(vals.length() == 2);
+    CHECK(vals.data<std::int64_t>()[0] == 2);
+    CHECK(vals.data<std::int64_t>()[1] == 7);
+}
+
+TEST_CASE("typed SetUnion partials of another unit are not merged") {
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::SetUnion, 0, "ts", 1.0}};
+    const dstd::Vector<std::int64_t> k{0};
+    const dstd::Vector<std::int64_t> ts{1};
+    const Series sk = Series::flat_i64(k.data(), 1);
+    const Series sec = make_timestamp(ts, TimeUnit::Second, "UTC");
+    const Series nano = make_timestamp(ts, TimeUnit::Nano, "UTC");
+    const dstd::Vector<const Series*> keys{&sk};
+    auto a = dataframe::agg_new(specs, {});
+    auto b = dataframe::agg_new(specs, {});
+    const dstd::Vector<const Series*> sec_v{&sec};
+    const dstd::Vector<const Series*> nano_v{&nano};
+    dftu_utils_test::ok(agg_accumulate(*a, keys, sec_v, {}));
+    dftu_utils_test::ok(agg_accumulate(*b, keys, nano_v, {}));
+    dataframe::agg_merge(*a, *b);
+    const dstd::Result<void> err = dataframe::agg_check(*a);
+    REQUIRE(!err.has_value());
+    CHECK(dstd::String(err.error().message()).find("set_union 'ts'") !=
+          dstd::String::npos);
 }

@@ -29,11 +29,16 @@ struct RunKeys {
     dstd::String papi_set;
 };
 
-/// One PAPI set of a run group. `papi_counters` (sorted) identifies the set's
-/// processes when a group holds several sets; empty for single-set groups.
+/// One PAPI set of a run group. The sorted @ref papi_counters identify the
+/// set's processes when a group holds several sets, and are empty for
+/// single-set groups. The sorted @ref other_counters, without `:device=N`,
+/// also identify them when @ref match_other is set. Derived sets set it when
+/// their executions share a PAPI list and differ only in non-PAPI counters.
 struct SetSpec {
     RunKeys keys;
     dstd::Vector<dstd::String> papi_counters;
+    dstd::Vector<dstd::String> other_counters;
+    bool match_other = false;
     dstd::Vector<dstd::Path> gpu_csvs;
 };
 

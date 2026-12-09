@@ -4,6 +4,7 @@
 ``query`` with the same syntax as ``eval``. Each case is checked against pandas."""
 
 import math
+import os
 
 import pandas as pd
 import pytest
@@ -1095,7 +1096,14 @@ def test_a_numpy_ufunc_takes_only_64_bit_types():
             ours.eval(expr, local_dict=names)
 
 
+# Valgrind sets no SSE exception flags, so numpy's errstate never raises there.
+_FP_FLAGS = pytest.mark.skipif(
+    bool(os.environ.get("DFTRACER_UTILS_VALGRIND")), reason="Valgrind sets no FP exception flags"
+)
+
+
 @_PANDAS_3
+@_FP_FLAGS
 def test_a_numpy_ufunc_does_not_raise_on_the_value_in_a_null_row():
     np = pytest.importorskip("numpy")
     theirs = pd.DataFrame({"f": pd.array([2.0, None, 3.0], dtype="Float64")})
@@ -1123,6 +1131,7 @@ def test_a_numpy_ufunc_does_not_raise_on_the_value_in_a_null_row():
         assert _values(DataFrame.from_pandas(whole).eval("@np.log(x)", local_dict=names)) == want
 
 
+@_FP_FLAGS
 def test_a_numpy_ufunc_raises_under_errstate_on_a_valid_row():
     np = pytest.importorskip("numpy")
     ours = DataFrame.from_pandas(pd.DataFrame({"f": pd.array([0.0, None, -1.0], dtype="Float64")}))

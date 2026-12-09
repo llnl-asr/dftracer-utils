@@ -386,11 +386,264 @@ TEST_CASE("path-only sets that differ only in GPU counters stay apart") {
     auto r = process_only(d);
     REQUIRE(r.skips.empty());
     REQUIRE(r.runs.size() == 2);
-    CHECK(r.runs[0].lines().find(
-              R"("papi_set":"PAPI_A+rocp_sdk:::X:device=0")") !=
+    CHECK(r.runs[0].lines().find(R"("papi_set":"PAPI_A+rocp_sdk:::X")") !=
           dstd::String::npos);
-    CHECK(r.runs[1].lines().find(
-              R"("papi_set":"PAPI_A+rocp_sdk:::Y:device=0")") !=
+    CHECK(r.runs[1].lines().find(R"("papi_set":"PAPI_A+rocp_sdk:::Y")") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("GPU counter names from two trace files join per execution") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_gpu_files");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + papi(1, 0, "PAPI_A", 0) +
+                 papi(1, 0, "rocp_sdk:::X:device=0", 0) +
+                 call(1, 1, "a", 0, 10));
+    write_gz(c / "app-1_chunk1.pfw.gz",
+             papi(1, 0, "rocp_sdk:::Z:device=0", 0) + rank(2, 200, 300) +
+                 papi(2, 200, "PAPI_A", 0) +
+                 papi(2, 200, "rocp_sdk:::Y:device=0", 0) +
+                 call(2, 2, "b", 200, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    const dstd::String all = r.runs[0].lines() + r.runs[1].lines();
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::X+rocp_sdk:::Z")") !=
+          dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::Y")") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("only tied PAPI lists split by other counters, subsets apart") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_mixed");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    auto proc = [](std::int64_t pid, dstd::StringView papi_name,
+                   std::initializer_list<dstd::StringView> others) {
+        const std::int64_t t = pid * 100;
+        dstd::String out = rank(pid, t, t + 50) + papi(pid, t, papi_name, 0);
+        for (auto o : others) out += papi(pid, t, o, 0);
+        return out + call(pid, pid, "f", t, 10);
+    };
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             proc(1, "PAPI_A", {"rocp_sdk:::X:device=0"}) +
+                 proc(2, "PAPI_A", {"rocp_sdk:::Y:device=0"}) +
+                 proc(3, "PAPI_B", {"rocp_sdk:::Z:device=0"}) +
+                 proc(4, "PAPI_C", {"rocp_sdk:::X:device=0"}) +
+                 proc(5, "PAPI_C",
+                      {"rocp_sdk:::X:device=0", "rocp_sdk:::Y:device=0"}));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 5);
+    dstd::String all;
+    for (const auto& run : r.runs) all += run.lines();
+    for (dstd::StringView set :
+         {"PAPI_A+rocp_sdk:::X", "PAPI_A+rocp_sdk:::Y", "PAPI_B",
+          "PAPI_C+rocp_sdk:::X", "PAPI_C+rocp_sdk:::X+rocp_sdk:::Y"})
+        CHECK(all.find(dstd::fmt<"\"papi_set\":\"{}\"">(set)) !=
+              dstd::String::npos);
+}
+
+TEST_CASE("ranks on different GPUs share one path-only set") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_gpu_ranks");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    write_gz(
+        c / "app-1_chunk0.pfw.gz",
+        rank(1, 0, 100) + papi(1, 0, "PAPI_A", 0) +
+            papi(1, 0, "rocp_sdk:::X:device=0", 0) + call(1, 1, "a", 0, 10) +
+            rank(2, 0, 100) + papi(2, 0, "PAPI_A", 0) +
+            papi(2, 0, "rocp_sdk:::X:device=1", 0) + call(2, 2, "a", 0, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    CHECK(r.runs[0].lines().find(R"("papi_set":"PAPI_A")") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("a rank without GPU counters stays in its run's set") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_gpu_missing");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + papi(1, 0, "PAPI_A", 0) +
+                 papi(1, 0, "rocp_sdk:::X:device=0", 0) +
+                 call(1, 1, "a", 0, 10) + rank(2, 0, 100) +
+                 papi(2, 0, "PAPI_A", 0) + call(2, 2, "a", 0, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 1);
+    CHECK(r.runs[0].lines().find(R"("papi_set":"PAPI_A")") !=
+          dstd::String::npos);
+}
+
+// One rank of an execution with PAPI_A, its GPU counters and one call inside
+// [t, t + 50].
+dstd::String gpu_rank(std::int64_t pid, std::int64_t t,
+                      std::initializer_list<dstd::StringView> others) {
+    dstd::String out = rank(pid, t, t + 50) + papi(pid, t, "PAPI_A", 0);
+    for (auto o : others) out += papi(pid, t, o, 0);
+    return out + call(pid, pid, "f", t, 10);
+}
+
+dstd::String all_lines(const GroupResult& r) {
+    dstd::String all;
+    for (const auto& run : r.runs) all += run.lines();
+    return all;
+}
+
+TEST_CASE("multi-rank executions split by GPU counters, by time") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_ppn2");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_2" /
+                         "ppn_2" / "compacted";
+    dstd::String in;
+    // Execution A on 4 ranks, one of which recorded no GPU counter.
+    for (std::int64_t pid = 1; pid <= 4; ++pid)
+        in += gpu_rank(pid, 0,
+                       pid == 4 ? std::initializer_list<dstd::StringView>{}
+                                : std::initializer_list<dstd::StringView>{
+                                      "rocp_sdk:::X:device=0"});
+    // Execution B on 4 ranks, later.
+    for (std::int64_t pid = 5; pid <= 8; ++pid)
+        in += gpu_rank(pid, 1000, {"rocp_sdk:::Y:device=1"});
+    write_gz(c / "app-1_chunk0.pfw.gz", in);
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    const dstd::String all = all_lines(r);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::X")") !=
+          dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::Y")") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("a '+' in a counter name does not join two sets to one name") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_plus");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz", gpu_rank(1, 0, {"x+y"}) +
+                                            gpu_rank(2, 1000, {"x", "y"}) +
+                                            gpu_rank(3, 2000, {R"(x\\y)"}));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 3);
+    const dstd::String all = all_lines(r);
+    CHECK(all.find(R"("papi_set":"PAPI_A+x\\+y")") != dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+x+y")") != dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+x\\\\y")") != dstd::String::npos);
+}
+
+TEST_CASE("a counter named none keeps its set apart from no counters") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_none");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    auto bare = [](std::int64_t pid, std::int64_t t,
+                   std::initializer_list<dstd::StringView> others) {
+        dstd::String out = rank(pid, t, t + 50);
+        for (auto o : others) out += papi(pid, t, o, 0);
+        return out + call(pid, pid, "f", t, 10);
+    };
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             bare(1, 0, {"none"}) + bare(2, 1000, {}) + bare(3, 2000, {"x"}) +
+                 bare(4, 3000, {":device=0"}));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 4);
+    const dstd::String all = all_lines(r);
+    CHECK(all.find(R"("papi_set":"\\none")") != dstd::String::npos);
+    CHECK(all.find(R"("papi_set":":device=0")") != dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"none")") != dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"x")") != dstd::String::npos);
+}
+
+TEST_CASE("partial executions apart in time are not merged") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_partial");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             gpu_rank(1, 0, {"rocp_sdk:::X:device=0"}) +
+                 gpu_rank(2, 1000, {"rocp_sdk:::Y:device=0"}));
+    auto r = process_only(d);
+    CHECK(r.runs.empty());
+    CHECK(r.skips.size() == 2);
+}
+
+TEST_CASE("ranks without GPU counters stay with their own executions") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_strays");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             gpu_rank(1, 0, {"rocp_sdk:::X:device=0"}) + gpu_rank(2, 0, {}) +
+                 gpu_rank(3, 1000, {"rocp_sdk:::Y:device=0"}) +
+                 gpu_rank(4, 1000, {}));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    const dstd::String all = all_lines(r);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::X")") !=
+          dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::Y")") !=
+          dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A")") == dstd::String::npos);
+}
+
+TEST_CASE("partial executions with the same counters are not merged") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_partial_same");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_2" / "compacted";
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             gpu_rank(1, 0, {"rocp_sdk:::X:device=0"}) +
+                 gpu_rank(2, 1000, {"rocp_sdk:::X:device=0"}));
+    auto r = process_only(d);
+    CHECK(r.runs.empty());
+    REQUIRE(r.skips.size() == 1);
+}
+
+TEST_CASE("staggered ranks chain into one execution") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_chain");
+    const dstd::Path c = d.path() / "xsbench" / "tuolumne" / "in" / "nodes_1" /
+                         "ppn_3" / "compacted";
+    auto span = [](std::int64_t pid, std::int64_t start, std::int64_t end,
+                   dstd::StringView other) {
+        dstd::String out =
+            rank(pid, start, end) + papi(pid, start, "PAPI_A", 0);
+        if (!other.empty()) out += papi(pid, start, other, 0);
+        return out + call(pid, pid, "f", start, 1);
+    };
+    // Rank 3 overlaps rank 2 only, and only rank 2 reaches it.
+    write_gz(c / "app-1_chunk0.pfw.gz",
+             span(1, 0, 10, "rocp_sdk:::X:device=0") +
+                 span(2, 5, 100, "rocp_sdk:::X:device=1") +
+                 span(3, 50, 60, "") +
+                 span(4, 1000, 1010, "rocp_sdk:::Y:device=0") +
+                 span(5, 1000, 1010, "rocp_sdk:::Y:device=1") +
+                 span(6, 1005, 1010, "rocp_sdk:::Y:device=2"));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    const dstd::String all = all_lines(r);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::X")") !=
+          dstd::String::npos);
+    CHECK(all.find(R"("papi_set":"PAPI_A+rocp_sdk:::Y")") !=
+          dstd::String::npos);
+}
+
+TEST_CASE("a native counter does not rename a path-only PAPI set") {
+    dftu_utils_test::ScopedTestDir d("genesis_derive_native");
+    const dstd::Path c = d.path() / "minife" / "tioga" / "in" / "nodes_1" /
+                         "ppn_1" / "compacted";
+    write_gz(c / "nx-1_chunk0.pfw.gz",
+             rank(1, 0, 100) + papi(1, 0, "PAPI_A", 0) +
+                 papi(1, 0, "perf::TASK-CLOCK", 0) + call(1, 1, "a", 0, 10) +
+                 rank(2, 200, 300) + papi(2, 200, "PAPI_B", 0) +
+                 call(2, 2, "b", 200, 10));
+    auto r = process_only(d);
+    REQUIRE(r.skips.empty());
+    REQUIRE(r.runs.size() == 2);
+    CHECK(r.runs[0].lines().find(R"("papi_set":"PAPI_A")") !=
+          dstd::String::npos);
+    CHECK(r.runs[1].lines().find(R"("papi_set":"PAPI_B")") !=
           dstd::String::npos);
 }
 
@@ -692,6 +945,14 @@ TEST_CASE("tioga v2 processes are assigned to sets by PAPI counters") {
     CHECK(r.runs[0].lines().find(R"("path":"a")") != dstd::String::npos);
     CHECK(r.runs[1].lines().find(R"("path":"b")") != dstd::String::npos);
 
+    dftu_utils_test::ScopedTestDir gpu("genesis_sets_gpu");
+    make(gpu, papi(1, 50, "rocp_sdk:::X:device=0", 0) +
+                  papi(2, 250, "rocp_sdk:::Y:device=0", 0));
+    auto disc_gpu = discover_dir(gpu);
+    auto r_gpu = process(disc_gpu.groups.at(0));
+    CHECK(r_gpu.skips.empty());
+    CHECK(r_gpu.runs.size() == 2);
+
     dftu_utils_test::ScopedTestDir bad("genesis_sets_bad");
     make(bad, rank(3, 0, 10) + papi(3, 0, "PAPI_C", 0));
     auto disc2 = discover_dir(bad);
@@ -828,6 +1089,10 @@ TEST_CASE("variorum power records become per-device gauges") {
                      gpu[i]));
         trace += host("memory", "power", ts[i],
                       dstd::fmt<"\"socket_0\":{}">(mem[i]));
+        trace += host("network", "power", ts[i],
+                      dstd::fmt<"\"socket_0\":{}">(mem[i] * 2));
+        trace += host("other", "power", ts[i],
+                      dstd::fmt<"\"socket_0\":{}">(mem[i] * 3));
         trace +=
             host("sys", "cpu", ts[i], dstd::fmt<"\"user_pct\":{}">(user[i]));
     }
@@ -842,6 +1107,10 @@ TEST_CASE("variorum power records become per-device gauges") {
           doctest::Approx(95));
     CHECK(num(counter(r, "work", "memory.power.socket_0"), "/v/avg") ==
           doctest::Approx(25));
+    CHECK(num(counter(r, "work", "network.power.socket_0"), "/v/avg") ==
+          doctest::Approx(50));
+    CHECK(num(counter(r, "work", "other.power.socket_0"), "/v/avg") ==
+          doctest::Approx(75));
     CHECK(num(counter(r, "work", "cpu.user_pct"), "/v/avg") ==
           doctest::Approx(60));
     CHECK(str(counter(r, "work", "node.power.total"), "/kind") == "gauge");

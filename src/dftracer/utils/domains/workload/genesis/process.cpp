@@ -69,6 +69,9 @@ struct Proc {
     bool active = false;
     int set = -1;
     dstd::Vector<dstd::String> papi_names;
+    // Non-PAPI counters such as rocp_sdk:::X, without :device=N, because
+    // ranks bound to different GPUs see different device numbers.
+    dstd::Vector<dstd::String> other_names;
     dstd::Map<dstd::String, Series> papi;
 };
 
@@ -587,6 +590,8 @@ class GroupReader {
             dst.active = dst.active || src.active;
             for (const dstd::String& name : src.papi_names)
                 add_papi_name(dst, name);
+            for (const dstd::String& name : src.other_names)
+                add_name(dst.other_names, name);
             for (auto& [k, series] : src.papi) append(dst.papi[k], series);
         }
         for (auto& [hh, h] : o.hosts)
@@ -602,10 +607,11 @@ class GroupReader {
             for (auto& [__, s] : h) sort_series(s);
         for (auto& p : procs) {
             for (auto& [_, s] : p.papi) sort_series(s);
-            std::sort(p.papi_names.begin(), p.papi_names.end());
-            p.papi_names.erase(
-                std::unique(p.papi_names.begin(), p.papi_names.end()),
-                p.papi_names.end());
+            for (auto* names : {&p.papi_names, &p.other_names}) {
+                std::sort(names->begin(), names->end());
+                names->erase(std::unique(names->begin(), names->end()),
+                             names->end());
+            }
         }
     }
 
@@ -727,9 +733,25 @@ class GroupReader {
 
     // A counter name once; a process has a few dozen, one record names each.
     static void add_papi_name(Proc& p, dstd::StringView name) {
-        if (std::find(p.papi_names.begin(), p.papi_names.end(), name) ==
-            p.papi_names.end())
-            p.papi_names.emplace_back(name);
+        add_name(p.papi_names, name);
+    }
+
+    static void add_name(dstd::Vector<dstd::String>& names,
+                         dstd::StringView name) {
+        if (std::find(names.begin(), names.end(), name) == names.end())
+            names.emplace_back(name);
+    }
+
+    static dstd::StringView without_device(dstd::StringView name) {
+        static constexpr dstd::StringView DEVICE = ":device=";
+        const auto at = name.rfind(DEVICE);
+        if (at == dstd::StringView::npos || at == 0) return name;
+        const auto digits = name.substr(at + DEVICE.size());
+        if (digits.empty() ||
+            !std::all_of(digits.begin(), digits.end(),
+                         [](char c) { return c >= '0' && c <= '9'; }))
+            return name;
+        return name.substr(0, at);
     }
 
     // The open chunk stays in memory while the group's call pool has room,
@@ -825,8 +847,8 @@ class GroupReader {
                             const dstd::StringView base =
                                 k.substr(0, k.size() - SUFFIX.size());
                             auto& s = p.papi[dstd::String(base)];
-                            // GPU counters such as rocp_sdk:::X name sets too.
-                            if (s.samples.empty()) add_papi_name(p, base);
+                            if (s.samples.empty() && !base.starts_with("PAPI_"))
+                                add_name(p.other_names, without_device(base));
                             if (auto st = add_sample(s, ts, *num); !st)
                                 return st;
                         } else if (k.starts_with("PAPI_")) {
@@ -913,13 +935,17 @@ void append_run_keys(string_builder& sb, dstd::StringView id,
 // that fails a check keeps its error and ignores the rest of the walk.
 class SetAcc {
    public:
-    SetAcc(const GroupReader& r, const RunGroup& g, int set, GroupMem& mem)
+    // Only one partial of a set checks its processes, so the walk ways do not
+    // repeat the same check.
+    SetAcc(const GroupReader& r, const RunGroup& g, int set, GroupMem& mem,
+           bool check_procs = true)
         : r_(&r),
           g_(&g),
           set_(set),
           charge_(mem),
           spec_(&g.sets[static_cast<std::size_t>(set)]),
           ppn_(static_cast<double>(spec_->keys.ppn)) {
+        if (!check_procs) return;
         auto st = check();
         if (!st) failed_ = st.error();
     }
@@ -1132,6 +1158,21 @@ class SetAcc {
                     spec_->keys.papi_set,
                     dstd::fmt<"process {}:{} lacks dftracer start or end">(
                         p.hhash, p.pid));
+        }
+        // The processes of one execution overlap in time.
+        if (procs.empty()) return {};
+        std::sort(procs.begin(), procs.end(), [this](auto a, auto b) {
+            return r_->procs[a].start < r_->procs[b].start;
+        });
+        std::int64_t end = r_->procs[procs.front()].end;
+        for (const auto i : procs) {
+            const Proc& p = r_->procs[i];
+            if (p.start > end)
+                return fail(spec_->keys.papi_set,
+                            dstd::fmt<"processes from more than one execution, "
+                                      "process {}:{} starts after the others "
+                                      "end">(p.hhash, p.pid));
+            end = std::max(end, p.end);
         }
         return {};
     }
@@ -1362,21 +1403,79 @@ coro::CoroTask<FilePart> read_file(dstd::Path file, GroupMem* mem,
     co_return part;
 }
 
-void derive_sets(const GroupReader& r, RunGroup& g) {
-    const SetSpec tmpl = g.sets.at(0);
-    dstd::Set<dstd::Vector<dstd::String>> lists;
-    for (const auto& p : r.procs)
-        if (p.active) lists.insert(p.papi_names);
-    g.sets.clear();
-    for (const auto& names : lists) {
-        SetSpec spec = tmpl;
-        spec.papi_counters = names;
-        for (const auto& n : names) {
-            if (!spec.keys.papi_set.empty()) spec.keys.papi_set += '+';
-            spec.keys.papi_set += n;
+// Ranks of one execution overlap in time, and executions in one folder run
+// one after another. So each execution takes the union of its ranks' other
+// counters. A rank whose GPU counters did not record then stays with its run,
+// and executions apart in time stay apart.
+void merge_other_names_per_execution(GroupReader& r) {
+    dstd::Map<dstd::Vector<dstd::String>, dstd::Vector<std::uint32_t>> lists;
+    for (std::uint32_t i = 0; i < r.procs.size(); ++i) {
+        const Proc& p = r.procs[i];
+        if (p.active && p.start >= 0 && p.end >= 0)
+            lists[p.papi_names].push_back(i);
+    }
+    for (auto& [papi, ids] : lists) {
+        std::sort(ids.begin(), ids.end(), [&r](auto a, auto b) {
+            return r.procs[a].start < r.procs[b].start;
+        });
+        std::size_t first = 0;
+        while (first < ids.size()) {
+            std::int64_t end = r.procs[ids[first]].end;
+            std::size_t last = first + 1;
+            while (last < ids.size() && r.procs[ids[last]].start <= end) {
+                end = std::max(end, r.procs[ids[last]].end);
+                ++last;
+            }
+            dstd::Set<dstd::String> names;
+            for (std::size_t i = first; i < last; ++i)
+                names.insert(r.procs[ids[i]].other_names.begin(),
+                             r.procs[ids[i]].other_names.end());
+            for (std::size_t i = first; i < last; ++i)
+                r.procs[ids[i]].other_names.assign(names.begin(), names.end());
+            first = last;
         }
-        if (names.empty()) spec.keys.papi_set = "none";
-        g.sets.push_back(std::move(spec));
+    }
+}
+
+// The set name of a list with no counters.
+constexpr dstd::StringView NO_COUNTERS = "none";
+
+void derive_sets(GroupReader& r, RunGroup& g) {
+    merge_other_names_per_execution(r);
+    const SetSpec tmpl = g.sets.at(0);
+    using Names = dstd::Vector<dstd::String>;
+    dstd::Map<Names, dstd::Set<Names>> lists;
+    for (const auto& p : r.procs)
+        if (p.active) lists[p.papi_names].insert(p.other_names);
+    g.sets.clear();
+    for (const auto& [papi, others] : lists) {
+        // Other counters split a PAPI list only when its executions differ in
+        // them, so the names and run ids of CPU-only sets stay as they were.
+        const bool split = others.size() > 1;
+        for (const auto& other : others) {
+            SetSpec spec = tmpl;
+            spec.papi_counters = papi;
+            spec.match_other = split;
+            if (split) spec.other_counters = other;
+            // A backslash goes before each '+' or backslash in a name, and
+            // before a name that is the empty list's name, so two lists never
+            // join to the same set name.
+            auto join = [&spec](dstd::Span<const dstd::String> names) {
+                for (const auto& n : names) {
+                    if (!spec.keys.papi_set.empty()) spec.keys.papi_set += '+';
+                    if (n == NO_COUNTERS) spec.keys.papi_set += '\\';
+                    for (const char c : n) {
+                        if (c == '+' || c == '\\') spec.keys.papi_set += '\\';
+                        spec.keys.papi_set += c;
+                    }
+                }
+            };
+            join(papi);
+            join(spec.other_counters);
+            if (spec.keys.papi_set.empty()) spec.keys.papi_set = NO_COUNTERS;
+            g.sets.push_back(std::move(spec));
+            if (!split) break;
+        }
     }
 }
 
@@ -1388,7 +1487,10 @@ GResult<void> assign_sets(GroupReader& r, const RunGroup& g) {
             continue;
         }
         for (std::size_t i = 0; i < g.sets.size(); ++i) {
-            if (g.sets[i].papi_counters != p.papi_names) continue;
+            const SetSpec& spec = g.sets[i];
+            if (spec.papi_counters != p.papi_names) continue;
+            if (spec.match_other && spec.other_counters != p.other_names)
+                continue;
             if (p.set >= 0)
                 return fail("", dstd::fmt<"process {}:{} matches several sets">(
                                     p.hhash, p.pid));
@@ -1705,9 +1807,9 @@ coro::CoroTask<GroupResult> process_group(coro::Scope& ctx, RunGroup group,
     const std::size_t ways = std::min<std::size_t>(
         WALK_WAYS, std::max<std::size_t>(1, r.procs.size()));
     dstd::Vector<dstd::Deque<SetAcc>> partials(ways);
-    for (auto& part_sets : partials)
+    for (std::size_t w = 0; w < ways; ++w)
         for (std::size_t i = 0; i < g.sets.size(); ++i)
-            part_sets.emplace_back(r, g, static_cast<int>(i), mem);
+            partials[w].emplace_back(r, g, static_cast<int>(i), mem, w == 0);
     dstd::Deque<CallSorter> sorters;
     for (std::size_t w = 0; w < ways; ++w)
         sorters.emplace_back(

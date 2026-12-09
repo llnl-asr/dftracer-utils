@@ -40,8 +40,18 @@ It reads two layouts:
 
 With a tioga ``summary.json``, each process is matched to a set by its PAPI
 counters.
-Without one, each distinct counter list is a set named by its counters joined
-with ``+``.
+Without one, each distinct ``PAPI_*`` counter list is a set named by its
+counters joined with ``+``.
+Processes whose run times overlap are one execution.
+When the executions of one list differ in other counters, such as
+``rocp_sdk:::SQ_WAVES:device=0``, they are split too, and those counters join
+the name without ``:device=N``.
+An execution has the other counters of all its processes, so a process whose
+GPU counters did not record stays in its run.
+A counter name gets a ``\`` before each ``+`` or ``\`` in it, and before the
+whole name when it is ``none``, the name of a list with no counters.
+In every layout, a set whose run times do not form one unbroken span mixes
+executions and is skipped.
 ``unique_input`` is the input directory name.
 ``-o`` must end with ``.pfw.gz``.
 
@@ -349,8 +359,10 @@ per call:
   ratios such as instructions per cycle are the sample's ratio.
 - Host network and disk deltas are split equally over the ranks of the host
   and then pro-rated, so their ``sum`` equals the host total.
-- CPU percentages, memory levels and GPU power, utilization and memory are
-  time-weighted means over the call and have no ``sum``. Per-core CPU
+- CPU percentages, memory levels, GPU power, utilization and memory and
+  Variorum power are time-weighted means over the call and have no ``sum``.
+  A Variorum power reading is named ``<family>.power.<reading>``, such as
+  ``cpu.power.socket_0`` or ``node.power.total``. Per-core CPU
   counters are left out; the node-wide ``cpu`` counter is kept.
 - Matrix CUDA API events carry a clock that is not aligned with the trace,
   so they appear as depth-0 records with durations only.

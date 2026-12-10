@@ -162,7 +162,7 @@ class PivotCursor : public Cursor {
 
    private:
     // Under the hard cap the room for a copy of `need()` bytes, asked before
-    // it is made; with no cap an empty reservation, and `need` is not run.
+    // it is made. With no cap an empty reservation, and `need` is not run.
     template <class Need>
     static dstd::Result<memory::Reservation> admit(Need need) {
         if (memory::config().hard_cap == 0) return memory::Reservation{};
@@ -229,27 +229,40 @@ class PivotCursor : public Cursor {
             if (!distinct_ok) co_return distinct_ok;
             // The heap counts the new keys now.
             distinct_room->release();
+            const std::int64_t nulls = ic.null_count();
+            if (nulls < 0 || nulls > m->rows)
+                co_return dstd::Error::from_format<
+                    "pivot: a null count of {} for {} index rows">(
+                    dstd::Condition::Internal, nulls, m->rows);
+            const auto kept = static_cast<std::size_t>(m->rows - nulls);
             dstd::Vector<std::int64_t> keep;
-            keep.reserve(static_cast<std::size_t>(m->rows));
-            for (std::int64_t i = 0; i < m->rows; ++i)
-                if (!ic.is_null(i)) keep.push_back(i);
             dstd::Vector<Series> cols;
             memory::Reservation keep_room;
-            if (static_cast<std::int64_t>(keep.size()) != m->rows) {
+            if (static_cast<std::int64_t>(kept) != m->rows) {
                 auto room = admit([&] {
                     std::size_t need =
-                        dstd::bits::mul_sat(keep.size(), sizeof(std::int64_t));
+                        dstd::bits::mul_sat(kept, sizeof(std::int64_t));
                     for (const Series* c : {&ic, &oc, &vc})
                         need = dstd::bits::add_sat(
-                            need, spill::part_flat_bytes(
-                                      *c, keep.size(),
-                                      static_cast<std::size_t>(m->rows)));
+                            need, dstd::bits::add_sat(
+                                      spill::part_flat_bytes(
+                                          *c, kept,
+                                          static_cast<std::size_t>(m->rows)),
+                                      spill::child_index_bytes(*c)));
                     return need;
                 });
                 if (!room) co_return room.error();
                 keep_room = std::move(*room);
+                keep.reserve(kept);
+                for (std::int64_t i = 0; i < m->rows; ++i)
+                    if (!ic.is_null(i)) keep.push_back(i);
+                if (keep.size() != kept)
+                    co_return dstd::Error::from_format<
+                        "pivot: {} index values are not null, the null count "
+                        "gives {}">(dstd::Condition::Internal, keep.size(),
+                                    kept);
             }
-            if (static_cast<std::int64_t>(keep.size()) == m->rows) {
+            if (static_cast<std::int64_t>(kept) == m->rows) {
                 cols.push_back(ic.share());
                 cols.push_back(oc.share());
                 cols.push_back(vc.share());
@@ -258,8 +271,8 @@ class PivotCursor : public Cursor {
                 cols.push_back(oc.take(keep));
                 cols.push_back(vc.take(keep));
             }
-            auto added = spool_.add(std::move(cols),
-                                    static_cast<std::int64_t>(keep.size()));
+            auto added =
+                spool_.add(std::move(cols), static_cast<std::int64_t>(kept));
             if (!added) co_return added;
             if (has_cap(budget_) && gov_.check(spool_.memory_bytes()) != 0) {
                 auto spilled = spool_.spill();
@@ -283,6 +296,38 @@ class PivotCursor : public Cursor {
                 value ? std::move(*value) : Series::nulls(TypeId::Int64, 1);
         }
 
+        // The join of the distinct keys, its copy without nulls, its unique
+        // take and the copy made FLAT are alive at once. The key map, the
+        // label set and the labels then hold three more. Each value also has
+        // its string heads, a node in the map and in the set, the unique
+        // sort's index and the text of a number label.
+        memory::Reservation uniq_room;
+        if (!distinct.empty()) {
+            auto room = admit([&] {
+                constexpr std::size_t DISTINCT_COPIES = 7;
+                constexpr std::size_t MAP_NODE_BYTES = 32;
+                constexpr std::size_t HASH_NODES = 2;
+                constexpr std::size_t SORT_INDEX_BYTES =
+                    2 * sizeof(std::int64_t);
+                constexpr std::size_t NUMBER_LABEL_BYTES = 32;
+                constexpr std::size_t LABEL_COPIES = 2;
+                constexpr std::size_t PER_VALUE =
+                    3 * sizeof(dstd::String) + HASH_NODES * MAP_NODE_BYTES +
+                    SORT_INDEX_BYTES + LABEL_COPIES * NUMBER_LABEL_BYTES;
+                std::size_t bytes = 0;
+                std::size_t values = 0;
+                for (const Series& d : distinct) {
+                    bytes = dstd::bits::add_sat(bytes, spill::flat_bytes(d));
+                    values = dstd::bits::add_sat(
+                        values, static_cast<std::size_t>(d.length()));
+                }
+                return dstd::bits::add_sat(
+                    dstd::bits::mul_sat(bytes, DISTINCT_COPIES),
+                    dstd::bits::mul_sat(values, PER_VALUE));
+            });
+            if (!room) co_return room.error();
+            uniq_room = std::move(*room);
+        }
         if (!distinct.empty()) {
             auto all = concat_columns(column_ptrs(distinct));
             if (!all) co_return all.error();
@@ -310,6 +355,8 @@ class PivotCursor : public Cursor {
                     "name '{}'">(on_, label);
             produced_.push_back(std::move(label));
         }
+        // The heap counts the keys, the map and the labels now.
+        uniq_room.release();
         if (index_proto_.valid()) {
             auto shaped = output_shape(C);
             if (!shaped) co_return shaped;
@@ -419,12 +466,21 @@ class PivotCursor : public Cursor {
             // too, so it counts every cell like a fixed-width value.
             const bool fills_nulls =
                 vt == TypeId::Struct || vt == TypeId::FixedSizeList;
+            // A text or list cell, null or not, also holds an offset and a
+            // validity bit, and a list take indexes each child value.
+            constexpr std::size_t VAR_CELL_BYTES = sizeof(std::int64_t) + 1;
+            const std::size_t var_cells =
+                dstd::bits::add_sat(dstd::bits::mul_sat(cells, VAR_CELL_BYTES),
+                                    spill::child_index_bytes(vc));
             const std::size_t cell_bytes =
                 !var ? per_cell
                 : fills_nulls
-                    ? std::max(spill::part_flat_bytes(vc, cells, n_rows),
-                               per_cell)
-                    : spill::part_flat_bytes(vc, cells, n_rows);
+                    ? dstd::bits::add_sat(
+                          std::max(spill::part_flat_bytes(vc, cells, n_rows),
+                                   per_cell),
+                          var_cells)
+                    : dstd::bits::add_sat(
+                          spill::part_flat_bytes(vc, cells, n_rows), var_cells);
             return dstd::bits::add_sat(
                 dstd::bits::add_sat(
                     dstd::bits::mul_sat(spill::part_flat_bytes(ib, R, n_rows),

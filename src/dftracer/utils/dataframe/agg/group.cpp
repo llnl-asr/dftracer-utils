@@ -2980,14 +2980,18 @@ struct Grouped {
 // group with no row.
 // The rows blocked_row_order_sums folds a block at a time.
 constexpr std::int64_t ROW_ORDER_BLOCK = std::int64_t{1} << 20;
-// Its group ranges at most, and a group's fold state.
+// The group ranges it aims for at most, and a group's fold state. The groups
+// split in ranges of a power of two, so one more range can hold the rest.
 constexpr std::int64_t ROW_ORDER_MAX_RANGES = 256;
 constexpr std::size_t ROW_ORDER_STATE_BYTES = 32;
+// A table row of ranges fills whole lines of int32 offsets.
+constexpr std::size_t ROW_ORDER_TABLE_RANGES =
+    (static_cast<std::size_t>(ROW_ORDER_MAX_RANGES) + 1 + 15) / 16 * 16;
 // Its two blocks' offset tables at most: a from and a to table each, a row of
-// a range a sub-chunk, at most a sub-chunk per 2^14 rows.
+// ranges a sub-chunk, at most a sub-chunk per 2^14 rows.
 constexpr std::size_t ROW_ORDER_TABLE_BYTES =
     2 * 2 * static_cast<std::size_t>(ROW_ORDER_BLOCK >> 14) *
-    ROW_ORDER_MAX_RANGES * sizeof(std::int32_t);
+    ROW_ORDER_TABLE_RANGES * sizeof(std::int32_t);
 
 template <class T, class Ids>
 void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
@@ -3614,7 +3618,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             // A column folds in chunks only when its sums ask so (a kept
             // mask always does); else in row order, a block of cells and
             // their groups in each of two buffers, the blocks' offset tables,
-            // and a fold state a group, each range's states padded to a line.
+            // and a fold state a group. Each range's states fill a power of
+            // two, so the states take at most twice the groups.
             const std::int64_t c = kept ? kept->chunks : sum_chunks(n, g);
             std::size_t sums =
                 c >= 2 && (kept != nullptr || chunked_col(sp.value_col))
@@ -3624,7 +3629,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
                                                  ROW_ORDER_BLOCK)) *
                               (sizeof(double) + sizeof(std::int32_t)) +
                           ROW_ORDER_TABLE_BYTES +
-                          (g + 2 * ROW_ORDER_MAX_RANGES + 1) *
+                          (2 * g + 2 * (ROW_ORDER_MAX_RANGES + 1) + 1) *
                               ROW_ORDER_STATE_BYTES;
             if (values[static_cast<std::size_t>(sp.value_col)]->type() !=
                 TypeId::Float64)
@@ -6201,7 +6206,7 @@ std::size_t part_flat_bytes(const Series& c, std::size_t part,
                                                       ROW_INDEX)),
                                 (part + 7) / 8));
     }
-    // A selection made FLAT can gather from its whole child first; other text
+    // A selection made FLAT can gather from its whole child first. Other text
     // and nested values can hold all their bytes in a few rows.
     const bool per_row =
         e != Encoding::Selection &&

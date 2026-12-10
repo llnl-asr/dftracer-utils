@@ -381,15 +381,27 @@ class SortMergeCursor : public Cursor {
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (drained_) {
+            if (failed_) co_return *failed_;
+            co_return MorselResult(dstd::nullopt);
+        }
         if (!built_) {
             auto building = build(max_rows);
             auto built = co_await std::move(building);
-            if (!built) co_return built.error();
+            if (!built) {
+                drain(built.error());
+                co_return built.error();
+            }
         }
-
         if (merger_) {
-            auto merging = merger_->next(max_rows);
-            co_return co_await std::move(merging);
+            // Each pull stays within the rows the merge room was asked for.
+            auto merging = merger_->next(std::min(max_rows, final_rows_));
+            MorselResult r = co_await std::move(merging);
+            if (!r)
+                drain(r.error());
+            else if (!*r)
+                drain();
+            co_return r;
         }
         if (empty_) {
             dstd::Optional<Morsel> m = std::move(empty_);
@@ -397,8 +409,16 @@ class SortMergeCursor : public Cursor {
             co_return MorselResult(std::move(m));
         }
         auto task = single_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (m && nulls_last_.front()) {
+        MorselResult r = co_await std::move(task);
+        if (!r || !*r) {
+            if (!r)
+                drain(r.error());
+            else
+                drain();
+            co_return r;
+        }
+        dstd::Optional<Morsel> m = std::move(*r);
+        if (nulls_last_.front()) {
             m->ordering = Ordering::ByColumn;
             m->ordered_column = key_idx_.front();
             m->ordered_descending = descending_.front();
@@ -407,6 +427,16 @@ class SortMergeCursor : public Cursor {
     }
 
    private:
+    // At the end or on an error the readers and the merge room go, so a
+    // cursor kept after it is done holds no room.
+    void drain(dstd::Optional<dstd::Error> failed = dstd::nullopt) {
+        drained_ = true;
+        failed_ = std::move(failed);
+        merger_.reset();
+        single_.reset();
+        merge_room_.release();
+    }
+
     dstd::Result<DataFrame> sort_rows(DataFrame df) const {
         if (keys_.size() == 1)
             return df.sort_by(keys_.front(), descending_.front(),
@@ -535,12 +565,13 @@ class SortMergeCursor : public Cursor {
         auto sorted_rows = sort_rows(std::move(*concatenated));
         if (!sorted_rows) return sorted_rows.error();
         DataFrame sorted = std::move(*sorted_rows);
-        // The heap counts the sorted run now; each write asks its own room.
+        // The heap counts the sorted run now. Each write asks its own room.
         room->release();
         auto opened = spill::Writer::open(dir_->run_path(id));
         if (!opened) return opened.error();
         spill::Writer w = std::move(*opened);
         const std::int64_t total = sorted.num_rows();
+        spilled_rows_ += total;
         // Morsels of about RUN_MORSEL_BYTES, so a merge can read many runs.
         if (total > 0) {
             const std::uint64_t bytes = spill::columns_bytes(sorted.columns);
@@ -553,7 +584,9 @@ class SortMergeCursor : public Cursor {
         }
         auto wrote = spill::write_run(w, sorted.columns, total, chunk);
         if (!wrote) return wrote.error();
-        run_morsel_bytes_ = std::max(run_morsel_bytes_, *wrote);
+        run_morsel_bytes_ = std::max(run_morsel_bytes_, wrote->bytes);
+        run_child_index_bytes_ =
+            std::max(run_child_index_bytes_, wrote->child_index);
         return w.close();
     }
 
@@ -562,27 +595,61 @@ class SortMergeCursor : public Cursor {
     // more runs than fit the budget, consecutive groups of runs are merged
     // into longer ones first. Consecutive groups keep ties in input order.
     // Under the hard cap the runs a merge reads at once also fit the room.
-    std::size_t merge_fan_in() const {
-        const std::uint64_t per_run =
-            std::max<std::uint64_t>(run_morsel_bytes_ * 2, 1);
+    // The rows of a merged run's morsel.
+    std::int64_t merge_rows(std::int64_t max_rows) const {
+        return run_rows_ > 0 ? run_rows_ : max_rows;
+    }
+
+    std::size_t merge_fan_in(std::int64_t out_rows) const {
+        const std::uint64_t per_run = std::max<std::size_t>(
+            dstd::bits::mul_sat(static_cast<std::size_t>(run_morsel_bytes_),
+                                std::size_t{2}),
+            1);
         auto fan = static_cast<std::size_t>(
             std::max<std::uint64_t>(4, budget_ / per_run));
         if (memory::config().hard_cap == 0) return fan;
-        while (fan > 2 &&
-               !memory::detail::current_pool().try_reserve(
-                   dstd::bits::mul_sat(fan, static_cast<std::size_t>(per_run))))
-            fan /= 2;
+        while (fan > 2 && !admit_runs(fan, out_rows)) fan /= 2;
         return fan;
     }
 
-    // The room to read `runs` runs at once under the hard cap, or the
-    // OutOfMemory error when it is not there.
-    dstd::Result<void> admit_runs(std::size_t runs) const {
-        if (memory::config().hard_cap == 0) return {};
-        const std::size_t need = dstd::bits::mul_sat(
-            runs, static_cast<std::size_t>(
-                      std::max<std::uint64_t>(run_morsel_bytes_ * 2, 1)));
-        if (memory::detail::current_pool().try_reserve(need)) return {};
+    // The room to read `runs` runs at once under the hard cap, held while
+    // they are read so no other reader takes it, or the OutOfMemory error
+    // when it is not there. With no cap an empty reservation. A merge of more
+    // than one run also holds, for an output morsel of `out_rows` rows, its
+    // row picks with room for their vectors to double and a segment table
+    // entry a row at most. Its output can draw from one morsel of each run,
+    // and the takes and the gather of a nested column build their child
+    // indexes from those morsels.
+    dstd::Result<memory::Reservation> admit_runs(std::size_t runs,
+                                                 std::int64_t out_rows) const {
+        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        constexpr std::size_t ROW_PICK_BYTES =
+            sizeof(std::int32_t) + 3 * sizeof(std::int64_t);
+        constexpr std::size_t VECTOR_GROWTH = 2;
+        constexpr std::size_t SEGMENT_BYTES =
+            sizeof(dstd::Vector<Series>) + 2 * sizeof(std::int64_t);
+        constexpr std::size_t MERGE_ROW_BYTES =
+            ROW_PICK_BYTES * VECTOR_GROWTH + SEGMENT_BYTES;
+        constexpr std::size_t MERGE_GATHERS = 2;
+        using dstd::bits::add_sat;
+        using dstd::bits::mul_sat;
+        const std::size_t per_run = std::max<std::size_t>(
+            mul_sat(static_cast<std::size_t>(run_morsel_bytes_),
+                    std::size_t{2}),
+            1);
+        std::size_t need = mul_sat(runs, per_run);
+        if (runs > 1)
+            need = add_sat(
+                need,
+                add_sat(mul_sat(static_cast<std::size_t>(
+                                    std::max<std::int64_t>(out_rows, 0)),
+                                MERGE_ROW_BYTES),
+                        mul_sat(mul_sat(runs, static_cast<std::size_t>(
+                                                  run_child_index_bytes_)),
+                                MERGE_GATHERS)));
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(need);
+        if (room) return room;
         return dstd::Unexpected(
             dstd::Error::from_format<"sort: no memory to merge {} runs ({} "
                                      "bytes)">(dstd::Condition::OutOfMemory,
@@ -593,8 +660,9 @@ class SortMergeCursor : public Cursor {
                                                  int out_id,
                                                  std::int64_t max_rows) {
         {
-            auto admitted = admit_runs(ids.size());
+            auto admitted = admit_runs(ids.size(), merge_rows(max_rows));
             if (!admitted) co_return admitted.error();
+            const memory::Reservation merge_room = std::move(*admitted);
             RunMerger merger(key_idx_, descending_, nulls_last_);
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -609,13 +677,16 @@ class SortMergeCursor : public Cursor {
             spill::Writer w = std::move(*writer);
             // The merged run keeps the morsel size of the runs it replaces, so
             // the fan-in chosen for the first pass holds for every later one.
-            const std::int64_t rows = run_rows_ > 0 ? run_rows_ : max_rows;
+            const std::int64_t rows = merge_rows(max_rows);
             for (;;) {
                 auto task = merger.next(rows);
                 auto m = co_await std::move(task).or_fail();
                 if (!m) break;
                 run_morsel_bytes_ = std::max<std::uint64_t>(
                     run_morsel_bytes_, spill::columns_bytes(m->columns));
+                run_child_index_bytes_ = std::max<std::uint64_t>(
+                    run_child_index_bytes_,
+                    spill::columns_child_index_bytes(m->columns));
                 auto wrote = w.write(m->columns, m->rows);
                 if (!wrote) co_return wrote.error();
             }
@@ -706,16 +777,25 @@ class SortMergeCursor : public Cursor {
             }
             dstd::Vector<int> ids(static_cast<std::size_t>(run_id));
             std::iota(ids.begin(), ids.end(), 0);
-            while (ids.size() > merge_fan_in()) {
-                const std::size_t fan_in = merge_fan_in();
+            // The probe asks the room of a merged run's morsel, so every merge
+            // it admits fits. The final merge halves its output rows down to
+            // that size when its room is short.
+            const std::int64_t final_rows = std::min(max_rows, spilled_rows_);
+            const std::int64_t probe_rows = merge_rows(max_rows);
+            while (ids.size() > merge_fan_in(probe_rows)) {
                 dstd::Vector<int> next_ids;
-                for (std::size_t at = 0; at < ids.size(); at += fan_in) {
+                for (std::size_t at = 0; at < ids.size();) {
+                    // A merged run can raise the morsel size, so each group
+                    // asks the fan-in again.
+                    const std::size_t fan_in = merge_fan_in(probe_rows);
                     const std::size_t end = std::min(ids.size(), at + fan_in);
-                    if (end - at == 1) {
-                        next_ids.push_back(ids[at]);
+                    const std::size_t begin = at;
+                    at = end;
+                    if (end - begin == 1) {
+                        next_ids.push_back(ids[begin]);
                         continue;
                     }
-                    dstd::Vector<int> group(ids.begin() + at,
+                    dstd::Vector<int> group(ids.begin() + begin,
                                             ids.begin() + end);
                     auto merging =
                         merge_runs(std::move(group), run_id++, max_rows);
@@ -725,8 +805,17 @@ class SortMergeCursor : public Cursor {
                 }
                 ids = std::move(next_ids);
             }
-            auto admitted = admit_runs(ids.size());
+            // An output morsel holds at most the rows the runs hold. Fewer
+            // rows a pull need less room, so a refusal halves them.
+            std::int64_t out_rows = std::max<std::int64_t>(final_rows, 1);
+            auto admitted = admit_runs(ids.size(), out_rows);
+            while (!admitted && out_rows > 1) {
+                out_rows /= 2;
+                admitted = admit_runs(ids.size(), out_rows);
+            }
             if (!admitted) co_return admitted.error();
+            merge_room_ = std::move(*admitted);
+            final_rows_ = out_rows;
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
                 if (!reader) co_return reader.error();
@@ -748,7 +837,13 @@ class SortMergeCursor : public Cursor {
     }
 
     std::uint64_t run_morsel_bytes_ = 0;
+    // The most child index bytes a nested run morsel builds when taken.
+    std::uint64_t run_child_index_bytes_ = 0;
     std::int64_t run_rows_ = 0;
+    // The rows written to all runs.
+    std::int64_t spilled_rows_ = 0;
+    // The most rows a pull of the final merge gives, as its room counts.
+    std::int64_t final_rows_ = 1;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::String> keys_;
@@ -759,6 +854,11 @@ class SortMergeCursor : public Cursor {
     dstd::Vector<int> key_idx_;
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Optional<RunMerger> merger_;
+    // Under the hard cap the room of the runs the last merge reads.
+    memory::Reservation merge_room_;
+    bool drained_ = false;
+    // The error that ended the cursor, given again on each later call.
+    dstd::Optional<dstd::Error> failed_;
     dstd::UniquePtr<Cursor> single_;
     dstd::Optional<Morsel> empty_;
     Governor gov_{"sort"};

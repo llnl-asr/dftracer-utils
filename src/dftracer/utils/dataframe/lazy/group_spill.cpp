@@ -323,7 +323,8 @@ class GroupByCursor : public Cursor {
                 std::size_t name_bytes = 0;
                 for (const auto& [ci, name] : sch_dyn)
                     name_bytes += name.size();
-                // A rest column's fields are read as flat columns.
+                // A rest column's fields are read as flat columns, with the
+                // gather index of each field when the rest is not FLAT.
                 std::size_t rest_bytes = 0;
                 if (rest_dyn && !m.columns.empty()) {
                     const Series& rest = m.columns.back();
@@ -332,7 +333,9 @@ class GroupByCursor : public Cursor {
                     for (std::int64_t f = 0; f < fields; ++f)
                         name_bytes += rest.field_name(f).size();
                     if (rest.encoding() != Encoding::Flat)
-                        rest_bytes = spill::flat_bytes(rest);
+                        rest_bytes =
+                            dstd::bits::add_sat(spill::flat_bytes(rest),
+                                                spill::child_index_bytes(rest));
                 }
                 return dstd::bits::add_sat(
                     spill::fold_bytes(st, m.rows, pick(m, key_idx),

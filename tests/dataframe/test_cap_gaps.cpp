@@ -3,13 +3,16 @@
 // smaller parts or refuses with OutOfMemory, and never ends the process.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/string_view_put.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -236,7 +239,7 @@ bool list_rows_match(const Series& l, std::int64_t rows, Len&& row_len,
 
 // Runs `op` under caps of the heap base plus `start`, `start + step`, ... up
 // to `last`, and stops `folds` folds after the first. Each run folds to the
-// output of the run with no cap or refuses with OutOfMemory; it never ends
+// output of the run with no cap or refuses with OutOfMemory. It never ends
 // the process. Returns the refused and folded counts.
 template <class Op>
 dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
@@ -600,7 +603,7 @@ TEST_CASE("a lazy duplicate flag sorts its rows when a fold is refused") {
         auto free = collect();
         REQUIRE(free.has_value());
         const Series want = free->columns[0].materialize();
-        // A low room refuses; the last room folds by the sort.
+        // A low room refuses, and the last room folds by the sort.
         for (const std::size_t mib : {16, 64, 192}) {
             CAPTURE(mib);
             const std::size_t base = heap_base();
@@ -959,7 +962,7 @@ TEST_CASE("a lazy filter that keeps one long value asks room for all of it") {
 }
 
 TEST_CASE("a lazy take that repeats a long list row asks room for each copy") {
-    // Row 0 holds a list of 2^22 values; the take repeats it 16 times, so the
+    // Row 0 holds a list of 2^22 values. The take repeats it 16 times, so the
     // gather copies 16 times its children.
     constexpr std::int64_t N = 64;
     constexpr std::int32_t LONG_ROW = std::int32_t{1} << 22;
@@ -1095,4 +1098,177 @@ TEST_CASE("the list check reads a chunked list part by part") {
     CHECK_FALSE(list_rows_match(
         l, ROWS, len,
         [&](std::int64_t r, std::int64_t j) { return value(r, j) + 1; }));
+}
+
+TEST_CASE("a lazy filter of a long bool list asks room for its child index") {
+    // Row 0 holds 2^26 bool values in 8 MiB of bits. The filter keeps it, and
+    // its gather builds an 8 B index for each child value, 64 times the bits.
+    constexpr std::int64_t N = 64;
+    constexpr std::int32_t LONG_ROW = std::int32_t{1} << 26;
+    constexpr std::int64_t EVERY = 3;
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(N) + 1);
+    offs[0] = 0;
+    for (std::int64_t r = 0; r < N; ++r)
+        offs[static_cast<std::size_t>(r) + 1] =
+            offs[static_cast<std::size_t>(r)] + (r == 0 ? LONG_ROW : 1);
+    const auto children = static_cast<std::int64_t>(offs.back());
+    dstd::Vector<std::uint8_t> bits(
+        static_cast<std::size_t>((children + 7) / 8), 0);
+    for (std::int64_t i = 0; i < children; ++i)
+        if (i % EVERY == 0)
+            bits[static_cast<std::size_t>(i / 8)] |=
+                static_cast<std::uint8_t>(1u << (i % 8));
+    dstd::Vector<double> v_w(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r)
+        v_w[static_cast<std::size_t>(r)] = r % 2 == 0 ? 0.0 : 1.0;
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"l", "w"});
+    frame.columns.push_back(Series::list(
+        offs, Series::flat(TypeId::Bool, bits.data(), children, nullptr)));
+    frame.columns.push_back(Series::flat_f64(v_w.data(), N));
+    bits.clear();
+    std::size_t whole = 0;
+    std::size_t results = 0;
+    auto run = [&] {
+        const Scalar at{dataframe::detail::expr_scalar_d(0.5)};
+        const LazyFrame plan =
+            frame.lazy().filter(expr_cmp(CmpOp::Lt, col(1), at));
+        auto out = default_runtime().submit(plan.collect(N)).get();
+        if (out) {
+            ++results;
+            // Row 0 is the first kept row. Read its bits in place.
+            const Series l = out->column("l");
+            const dftu_series* h = l.handle();
+            const dftu_series* p = h;
+            if (h != nullptr && h->encoding == Encoding::Chunked &&
+                !h->nested.empty())
+                p = h->nested.front().series.get();
+            const dftu_series* c = p ? p->child().get() : nullptr;
+            bool ok = h != nullptr && h->length == N / 2 && p != nullptr &&
+                      p->type == TypeId::List &&
+                      p->encoding == Encoding::Flat && p->length > 0 &&
+                      c != nullptr && c->type == TypeId::Bool &&
+                      c->encoding == Encoding::Flat && c->null_count == 0;
+            const auto* off =
+                ok ? reinterpret_cast<const std::int32_t*>(p->offsets.data())
+                   : nullptr;
+            ok = ok && off[0] == 0 && off[1] == LONG_ROW &&
+                 c->length >= LONG_ROW &&
+                 c->data.size() >= static_cast<std::size_t>(LONG_ROW) / 8;
+            const auto* got = ok ? c->data.data() : nullptr;
+            for (std::int64_t i = 0; ok && i < LONG_ROW; ++i)
+                ok = (((got[i / 8] >> (i % 8)) & 1) != 0) == (i % EVERY == 0);
+            whole += ok ? 1 : 0;
+        }
+        return out;
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{32} << 20, std::size_t{128} << 20,
+              std::size_t{3} << 30, 1);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+    CHECK(whole == results);
+}
+
+TEST_CASE("a slice asks room for the bitmaps it copies") {
+    // A bool column and a column with nulls slice in place, but a bitmap that
+    // does not start on a byte edge is copied, one bit a row.
+    constexpr std::int64_t N = 1024;
+    constexpr std::int64_t LEN = 512;
+    constexpr std::size_t BITMAP = LEN / 8;
+    const dstd::Vector<std::uint8_t> bits(N / 8, 0x55);
+    const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(N), 1);
+    Morsel bools;
+    bools.rows = N;
+    bools.columns.push_back(
+        Series::flat(TypeId::Bool, bits.data(), N, nullptr));
+    CHECK(lazy_internal::slice_copy_bytes(bools, LEN) == BITMAP);
+    Morsel nulls;
+    nulls.rows = N;
+    nulls.columns.push_back(Series::flat_i64(v.data(), N, bits.data()));
+    CHECK(lazy_internal::slice_copy_bytes(nulls, LEN) == BITMAP);
+    Morsel plain;
+    plain.rows = N;
+    plain.columns.push_back(Series::flat_i64(v.data(), N));
+    CHECK(lazy_internal::slice_copy_bytes(plain, LEN) == 0);
+    // A text view stays shared, but its null bitmap is copied too.
+    const dstd::String word = "word";
+    dstd::Vector<std::uint8_t> views(static_cast<std::size_t>(N) * 16);
+    for (std::int64_t i = 0; i < N; ++i)
+        put_string_view(views.data() + i * 16, word, 0, 0);
+    const void* bufs[1] = {word.data()};
+    const std::int64_t sizes[1] = {static_cast<std::int64_t>(word.size())};
+    Morsel text;
+    text.rows = N;
+    text.columns.push_back(Series{dftu_series_new_string_view(
+        static_cast<dftu_dtype>(TypeId::String), views.data(), N, bits.data(),
+        bufs, sizes, 1, nullptr, nullptr)});
+    REQUIRE(text.columns[0].encoding() == Encoding::View);
+    CHECK(lazy_internal::slice_copy_bytes(text, LEN) == BITMAP);
+}
+
+TEST_CASE("a join of lists of text views keeps the views shared") {
+    // Each child value is a view of one 1 MiB value. A join of two lists made
+    // the child FLAT, which copied the value for each view.
+    constexpr std::int64_t VIEWS = 64;
+    constexpr std::size_t VALUE_BYTES = std::size_t{1} << 20;
+    const dstd::String blob(VALUE_BYTES, 'v');
+    dstd::Vector<std::uint8_t> views(static_cast<std::size_t>(VIEWS) * 16);
+    for (std::int64_t i = 0; i < VIEWS; ++i)
+        put_string_view(views.data() + i * 16, blob, 0, 0);
+    const void* bufs[1] = {blob.data()};
+    const std::int64_t sizes[1] = {static_cast<std::int64_t>(VALUE_BYTES)};
+    Series child{dftu_series_new_string_view(
+        static_cast<dftu_dtype>(TypeId::String), views.data(), VIEWS, nullptr,
+        bufs, sizes, 1, nullptr, nullptr)};
+    REQUIRE(child.valid());
+    REQUIRE(child.encoding() == Encoding::View);
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(VIEWS) + 1);
+    for (std::int64_t r = 0; r <= VIEWS; ++r)
+        offs[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r);
+    const Series list = Series::list(offs, std::move(child));
+    const Series* parts[2] = {&list, &list};
+    auto joined = concat_columns(dstd::Span<const Series* const>(parts, 2));
+    REQUIRE(joined.has_value());
+    const dftu_series* h = joined->handle();
+    REQUIRE(h->type == TypeId::List);
+    REQUIRE(h->length == 2 * VIEWS);
+    const dftu_series* c = h->child().get();
+    REQUIRE(c != nullptr);
+    CHECK(c->type == TypeId::String);
+    CHECK(c->encoding == Encoding::View);
+    CHECK(c->length == 2 * VIEWS);
+    const Series kids{dftu_series_share(c)};
+    for (std::int64_t i = 0; i < 2 * VIEWS; i += VIEWS - 1)
+        CHECK(kids.string_at(i) == dstd::StringView(blob));
+}
+
+TEST_CASE("a join of lists of text views and of flat text keeps the text") {
+    // Only lists whose items are all views keep views. A mix is made FLAT.
+    const dstd::String word = "a long word past the inline bytes";
+    dstd::Vector<std::uint8_t> views(2 * 16);
+    put_string_view(views.data(), word, 0, 0);
+    put_string_view(views.data() + 16, word, 0, 0);
+    const void* bufs[1] = {word.data()};
+    const std::int64_t sizes[1] = {static_cast<std::int64_t>(word.size())};
+    Series view_kids{dftu_series_new_string_view(
+        static_cast<dftu_dtype>(TypeId::String), views.data(), 2, nullptr, bufs,
+        sizes, 1, nullptr, nullptr)};
+    REQUIRE(view_kids.encoding() == Encoding::View);
+    const dstd::Vector<std::int32_t> offs{0, 2};
+    const Series viewed = Series::list(offs, std::move(view_kids));
+    const dstd::Vector<dstd::String> flat_values{"x", "yz"};
+    const Series flat = Series::list(offs, Series::strings(flat_values));
+    const Series* parts[2] = {&viewed, &flat};
+    auto joined = concat_columns(dstd::Span<const Series* const>(parts, 2));
+    REQUIRE(joined.has_value());
+    const dftu_series* c = joined->handle()->child().get();
+    REQUIRE(c != nullptr);
+    CHECK(c->type == TypeId::String);
+    CHECK(c->length == 4);
+    const Series kids{dftu_series_share(c)};
+    CHECK(kids.string_at(0) == dstd::StringView(word));
+    CHECK(kids.string_at(1) == dstd::StringView(word));
+    CHECK(kids.string_at(2) == "x");
+    CHECK(kids.string_at(3) == "yz");
 }

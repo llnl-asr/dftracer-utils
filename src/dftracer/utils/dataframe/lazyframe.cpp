@@ -306,7 +306,7 @@ dstd::Result<DataFrame> frame_from_morsel(
 // surviving set of an already-ordered column - it cannot move one kept row
 // before another - so the ordering claim on the input survives unchanged.
 MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
-    // Under the hard cap the kept rows' copy made FLAT is asked first; the
+    // Under the hard cap the kept rows' copy made FLAT is asked first. The
     // heap counts it once it is made.
     memory::Reservation kept_room;
     if (memory::config().hard_cap != 0 && m.rows > 0) {
@@ -316,11 +316,13 @@ MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
         const std::size_t kept =
             dstd::bits::popcount_bytes(bits.data(), bits.size());
         const auto rows = static_cast<std::size_t>(m.rows);
-        // The kept rows' index, then each column's copy.
+        // The kept rows' index, then each column's copy and, for a nested
+        // column, the index of its kept child values.
         std::size_t need = dstd::bits::mul_sat(kept, sizeof(std::int64_t));
         for (const Series& c : m.columns)
-            need = dstd::bits::add_sat(need,
-                                       spill::part_flat_bytes(c, kept, rows));
+            need = dstd::bits::add_sat(
+                need, dstd::bits::add_sat(spill::part_flat_bytes(c, kept, rows),
+                                          spill::child_index_bytes(c)));
         kept_room = memory::detail::current_pool().try_reserve(need);
         if (!kept_room)
             return dstd::Unexpected(
@@ -731,6 +733,8 @@ class SliceCursor : public Cursor {
         auto part = try_slice_morsel(m, w_start - start, w_end - w_start);
         if (!part) return part.error();
         emitted_ += w_end - w_start;
+        // The window is full, so the input and any room it holds go now.
+        if (emitted_ >= len_) in_.reset();
         return dstd::Optional<Morsel>(std::move(*part));
     }
 
@@ -2000,6 +2004,12 @@ class IsDupCursor : public Cursor {
         if (!accumulated) co_return accumulated.error();
         first_.reset();
         if (spilled_) {
+            // The sorts hold their own copies of the rows, so the counts go
+            // and the rows the spool kept in memory move to disk first.
+            state.reset();
+            auto freed = spool_.spill();
+            if (!freed) co_return freed.error();
+            gov_.spilled(spool_.memory_bytes());
             auto spooled = spool_.reader();
             if (!spooled) co_return spooled.error();
             auto keyed = dstd::make_unique<RowKeyCursor>(std::move(*spooled));
@@ -2289,8 +2299,9 @@ class TakeCursor : public Cursor {
             back[static_cast<std::size_t>(where[j])] =
                 static_cast<std::int64_t>(j);
         // Under the hard cap the gather into the indices' order is asked
-        // first: a piece not FLAT made FLAT, the join of the pieces, its take
-        // and the row index.
+        // first. It holds a piece not FLAT made FLAT, the join of the pieces,
+        // its take with the index of a nested column's child values, and the
+        // row index.
         memory::Reservation out_room;
         if (memory::config().hard_cap != 0) {
             constexpr std::size_t ORDER_COPIES = 3;
@@ -2299,8 +2310,10 @@ class TakeCursor : public Cursor {
             for (const dstd::Vector<Series>& piece : pieces)
                 for (const Series& c : piece)
                     need = dstd::bits::add_sat(
-                        need, dstd::bits::mul_sat(spill::flat_bytes(c),
-                                                  ORDER_COPIES));
+                        need, dstd::bits::add_sat(
+                                  dstd::bits::mul_sat(spill::flat_bytes(c),
+                                                      ORDER_COPIES),
+                                  spill::child_index_bytes(c)));
             out_room = memory::detail::current_pool().try_reserve(need);
             if (!out_room)
                 co_return dstd::Unexpected(

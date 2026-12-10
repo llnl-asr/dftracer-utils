@@ -181,19 +181,7 @@ class Series {
     /// Build a FLAT String column from `values` (offsets + concatenated bytes).
     /// Ends the process when the total bytes pass INT32_MAX.
     static Series strings(dstd::Span<const dstd::String> values) {
-        dstd::Vector<std::int32_t> offsets(values.size() + 1, 0);
-        std::size_t total = 0;
-        for (const auto& v : values) total += v.size();
-        check_string_bytes(total);
-        dstd::String data;
-        data.reserve(total);
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            data += values[i];
-            offsets[i + 1] = static_cast<std::int32_t>(data.size());
-        }
-        return Series{dftu_series_new_string(
-            static_cast<dftu_dtype>(TypeId::String), offsets.data(),
-            data.data(), static_cast<std::int64_t>(values.size()), nullptr)};
+        return fill_strings(values, nullptr);
     }
 
     /// Build a FLAT String column from `values`. Copies the bytes once into the
@@ -207,19 +195,7 @@ class Series {
     /// valid). A null slot contributes no bytes (its offset repeats the prior).
     static Series strings(dstd::Span<const dstd::StringView> values,
                           const std::uint8_t* validity) {
-        dstd::Vector<std::int32_t> offsets(values.size() + 1, 0);
-        std::size_t total = 0;
-        for (const auto& v : values) total += v.size();
-        check_string_bytes(total);
-        dstd::String data;
-        data.reserve(total);
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            data.append(values[i].data(), values[i].size());
-            offsets[i + 1] = static_cast<std::int32_t>(data.size());
-        }
-        return Series{dftu_series_new_string(
-            static_cast<dftu_dtype>(TypeId::String), offsets.data(),
-            data.data(), static_cast<std::int64_t>(values.size()), validity)};
+        return fill_strings(values, validity);
     }
 
     /// An all-null column of `type` and length `n` (validity all-zero). Used to
@@ -988,6 +964,33 @@ class Series {
     }
 
    private:
+    // A FLAT String column of `values`, whose bytes are written once, into the
+    // column's own buffers.
+    template <class Text>
+    static Series fill_strings(dstd::Span<const Text> values,
+                               const std::uint8_t* validity) {
+        std::size_t total = 0;
+        for (const auto& v : values) total += v.size();
+        check_string_bytes(total);
+        std::int32_t* offsets = nullptr;
+        void* data = nullptr;
+        Series out{dftu_series_new_string_uninit(
+            static_cast<dftu_dtype>(TypeId::String),
+            static_cast<std::int64_t>(values.size()),
+            static_cast<std::int64_t>(total), validity, &offsets, &data)};
+        if (!out.valid()) dstd::fatal("String column could not be made");
+        auto* bytes = static_cast<char*>(data);
+        std::size_t at = 0;
+        offsets[0] = 0;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (!values[i].empty())
+                std::memcpy(bytes + at, values[i].data(), values[i].size());
+            at += values[i].size();
+            offsets[i + 1] = static_cast<std::int32_t>(at);
+        }
+        return out;
+    }
+
     static Series structs_from(dstd::Span<const char* const> names,
                                dstd::Vector<Series> columns);
 

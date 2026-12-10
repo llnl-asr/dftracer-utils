@@ -182,6 +182,20 @@ DFTU_EXPORT dftu_series* dftu_series_new_string(dftu_dtype type,
                                                 const void* data, int64_t n,
                                                 const uint8_t* validity);
 
+/** Create a FLAT String or Binary column of `n` rows whose buffers the caller
+ * fills, so the values are copied once, into the column. `*offsets` gets the
+ * column's n+1 int32 offsets and `*data` its `data_size` bytes, both
+ * uninitialized. The caller writes them before any other call reads or shares
+ * the column. It sets offsets[0] == 0, each offset at or above the one before,
+ * and offsets[n] == `data_size`. `validity` is an Arrow-layout bitmap (1 =
+ * valid), copied, or NULL for no nulls. Returns NULL, with each non-NULL
+ * `offsets` and `data` set to NULL, for another dtype, a negative `n`, an `n`
+ * whose offsets do not fit in memory, a `data_size` below 0 or above INT32_MAX,
+ * or a NULL `offsets` or `data`. */
+DFTU_EXPORT dftu_series* dftu_series_new_string_uninit(
+    dftu_dtype type, int64_t n, int64_t data_size, const uint8_t* validity,
+    int32_t** offsets, void** data);
+
 /** Create a FLAT variable-width column BORROWING `offsets`, `data` and
  * `validity` with no copy: String or Binary with n+1 int32 offsets, or
  * LargeString or LargeBinary with n+1 int64 offsets, into `data`, which holds

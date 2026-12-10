@@ -23,6 +23,7 @@
 #include <testing_utilities.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdlib>
 
 using namespace dftracer::utils;
@@ -184,11 +185,15 @@ struct StoreRecord {
 
 constexpr dstd::StringView VIZ_RESULT_NAMESPACE = "server.viz_result";
 constexpr dstd::StringView VIZ_SUMMARY_NAMESPACE = "server.viz_summary";
+// Must match the server's namespace versions, or a scan sees no records.
+constexpr std::uint32_t VIZ_RESULT_FORMAT_VERSION = 0;
+constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 1;
 
 // Every record of `name` the store under `index_dir` holds, in key order: the
 // keys and bytes a scan of the namespace reports.
 dstd::Vector<StoreRecord> stored_records(dstd::PathView index_dir,
-                                         dstd::StringView name) {
+                                         dstd::StringView name,
+                                         std::uint32_t format_version) {
     dstd::Vector<StoreRecord> out;
     const dstd::Path store_path = trace::index::store_of(index_root(index_dir));
     const auto exists = dstd::fs::exists(dstd::PathView(store_path));
@@ -197,6 +202,7 @@ dstd::Vector<StoreRecord> stored_records(dstd::PathView index_dir,
     auto snapshot = dftu_utils_test::ok(store.snapshot());
     store::Namespace ns;
     ns.spec.name.assign(name.data(), name.size());
+    ns.spec.format_version = format_version;
     auto cursor = snapshot.scan_all(ns, {}, {});
     for (; !cursor.at_end(); cursor.next()) {
         StoreRecord record;
@@ -215,7 +221,8 @@ dstd::Vector<StoreRecord> stored_records(dstd::PathView index_dir,
 // the folder's byte count, whose key starts with a NUL.
 dstd::Vector<StoreRecord> result_records(dstd::PathView index_dir) {
     dstd::Vector<StoreRecord> out;
-    for (auto& record : stored_records(index_dir, VIZ_RESULT_NAMESPACE)) {
+    for (auto& record : stored_records(index_dir, VIZ_RESULT_NAMESPACE,
+                                       VIZ_RESULT_FORMAT_VERSION)) {
         if (!record.key.empty() && record.key.front() == '\0') continue;
         out.push_back(std::move(record));
     }
@@ -602,7 +609,9 @@ TEST_SUITE("viz_store_cache") {
             REQUIRE(server.computes() == 1);
         }
         REQUIRE(result_records(f.index_dir).size() == 1);
-        REQUIRE(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE).size() == 1);
+        REQUIRE(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE,
+                               VIZ_SUMMARY_FORMAT_VERSION)
+                    .size() == 1);
 
         // A new file makes the folder stale, and the folder scope it drops is
         // the only one either namespace has.
@@ -611,7 +620,9 @@ TEST_SUITE("viz_store_cache") {
             FolderServer server(f.directory, f.index_dir);
         }
         CHECK(result_records(f.index_dir).empty());
-        CHECK(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE).empty());
+        CHECK(stored_records(f.index_dir, VIZ_SUMMARY_NAMESPACE,
+                             VIZ_SUMMARY_FORMAT_VERSION)
+                  .empty());
     }
 
     TEST_CASE("parallel distinct requests are all stored") {

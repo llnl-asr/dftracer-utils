@@ -212,7 +212,7 @@ namespace {
 // Bump VERSION when the summary value layout below changes; the store namespace
 // version then keeps older copies from loading. It also starts the folder
 // fingerprint, so a bump recomputes the stored viz results as well.
-constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 0;
+constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 1;
 
 struct BufWriter {
     dstd::String b;

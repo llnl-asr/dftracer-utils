@@ -4,11 +4,14 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -331,6 +334,40 @@ TEST_CASE("a reservation past the fallible cap is refused") {
     fits.release();
     Reservation after = root().try_reserve(48 * MIB);
     CHECK(after);
+}
+
+TEST_CASE("a reservation leaves a span for each thread heap") {
+    // Each thread heap can map a span past what it was admitted for. With
+    // many heaps a reservation leaves a span a heap beyond the cap's spare
+    // room, at most an eighth of the cap.
+    constexpr std::size_t SPAN = 4 * MIB;
+    constexpr int THREADS = 48;
+    // All alive at once, so none takes another's returned heap.
+    std::atomic<int> ready{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < THREADS; ++i)
+        threads.emplace_back([&ready] {
+            void* p = allocate(1024, 16);
+            ready.fetch_add(1);
+            while (ready.load() < THREADS) std::this_thread::yield();
+            deallocate(p);
+        });
+    for (auto& t : threads) t.join();
+    // The system backend has no thread heaps and leaves no span.
+    if (page_heap_count() == 0) return;
+    REQUIRE(page_heap_count() >= static_cast<std::size_t>(THREADS));
+    trim(Mode::All);
+    const std::size_t base = Manager::get().stats().reserved;
+    const std::size_t cap = base + 512 * MIB;
+    Settings settings(0, cap);
+    const std::size_t spare = std::min(cap / 8, 64 * MIB);
+    const std::size_t slack =
+        std::min(page_heap_count() * SPAN - spare, cap / 8);
+    const std::size_t room = cap - spare - base - slack;
+    Reservation past = root().try_reserve(room + 8 * MIB);
+    CHECK_FALSE(past);
+    Reservation within = root().try_reserve(room - 8 * MIB);
+    CHECK(within);
 }
 
 TEST_CASE("a block at the hard cap first gives back cached runs") {

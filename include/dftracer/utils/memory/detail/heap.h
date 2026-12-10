@@ -112,6 +112,13 @@ void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
 void trim(Mode mode) noexcept;
 
 /**
+ * @brief Set the most the hard cap keeps back from fallible requests for the
+ * fatal allocations around them, 64 MiB by default. A test lowers it to see
+ * an under-count that the default would hide.
+ */
+void set_fallible_reserve_max(std::size_t bytes) noexcept;
+
+/**
  * @brief Give back every idle page of the calling thread's heap at once.
  *
  * For a thread about to sit idle: no other thread may purge its heap, so

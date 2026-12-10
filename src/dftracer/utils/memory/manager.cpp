@@ -1777,10 +1777,23 @@ bool past_cap_now(Manager& m, std::size_t cap, std::size_t bytes) noexcept {
     return heap > cap || open > cap - heap || bytes > cap - heap - open;
 }
 
+// A thread heap can map a span more than the bytes it was admitted for, so
+// past the cap's spare room a reservation also leaves a span a heap, at most
+// an eighth of the cap more.
+std::size_t span_slack() noexcept {
+    if (active_backend() != Backend::PageHeap) return 0;
+    const std::size_t hard = hard_cap();
+    const std::size_t spare = hard - fallible_cap();
+    const std::size_t spans = page_heap_count() * HEAP_SPAN_SIZE;
+    return spans > spare ? std::min(spans - spare, hard / 8) : 0;
+}
+
 // As past_cap_now, after the heap gives back the freed pages it still backs.
 bool past_cap(Manager& m, std::size_t bytes) noexcept {
-    const std::size_t cap = fallible_cap();
-    if (cap == 0 || !past_cap_now(m, cap, bytes)) return false;
+    std::size_t cap = fallible_cap();
+    if (cap == 0) return false;
+    cap -= span_slack();
+    if (!past_cap_now(m, cap, bytes)) return false;
     if (active_backend() == Backend::PageHeap) page_trim(Mode::All);
     return past_cap_now(m, cap, bytes);
 }

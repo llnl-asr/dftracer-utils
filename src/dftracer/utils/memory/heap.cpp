@@ -39,6 +39,7 @@ std::atomic<std::uint8_t> g_dispatch{
 std::atomic<bool> g_exit_check{constants::DEFAULT_EXIT_CHECK};
 std::atomic<std::uint32_t> g_decay_ms{constants::DEFAULT_DECAY_MS};
 std::atomic<std::size_t> g_hard_cap{0};
+std::atomic<std::size_t> g_reserve_max{std::size_t{64} << 20};
 std::atomic<std::size_t> g_map_budget{0};
 
 constexpr Backend compiled_backend() noexcept {
@@ -223,9 +224,13 @@ void set_hard_cap(std::size_t bytes) noexcept {
 std::size_t fallible_cap() noexcept {
     // An eighth of the cap, at most 64 MiB, stays for the fatal allocations
     // no reservation admits: the small blocks and the threads' spans.
-    constexpr std::size_t RESERVE_MAX = std::size_t{64} << 20;
     const std::size_t cap = hard_cap();
-    return cap - std::min(cap / 8, RESERVE_MAX);
+    return cap -
+           std::min(cap / 8, g_reserve_max.load(std::memory_order_relaxed));
+}
+
+void set_fallible_reserve_max(std::size_t bytes) noexcept {
+    g_reserve_max.store(bytes, std::memory_order_relaxed);
 }
 
 std::size_t map_budget() noexcept {

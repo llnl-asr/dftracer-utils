@@ -47,15 +47,35 @@ std::size_t columns_bytes(dstd::Span<const Series> cols);
 /// What making `c` FLAT allocates, at most: a dictionary, view or selection
 /// writes one value a row, so a repeated long value counts once a row.
 std::size_t flat_bytes(const Series& c);
+/// The most `part` of the `rows` rows of `c` take made FLAT: 0 for no rows.
+/// A fixed-width or constant value scales with the rows, a text dictionary or
+/// view row counts its longest value, and other text, nested and selection
+/// columns can hold all their bytes in a few rows, so all are counted.
+std::size_t part_flat_bytes(const Series& c, std::size_t part,
+                            std::size_t rows);
+/// The most a take of `n` of the `rows` rows of `c` makes FLAT when the
+/// indices can repeat: part_flat_bytes, or the largest row times `n` when
+/// that is more. A nested column counts the sum of both and its children
+/// joined whole, since a gather may join a chunked child first.
+std::size_t take_bytes(const Series& c, std::size_t n, std::size_t rows);
+/// The gather index a slice or take of a nested column builds for its child
+/// values: 8 B for each value below it, at most.
+std::size_t child_index_bytes(const Series& c);
+/// What a fold of `values` into `state` makes before it reads them: the
+/// Float64 copy of each Decimal value read as a number, and the flat copy its
+/// cast reads when the value is not FLAT.
+std::size_t cast_bytes(const AggState& state,
+                       dstd::Span<const Series* const> values);
 /// The most a fresh state of the shape of `state` grows to when it folds
-/// `rows` rows of `keys` and `values` with `dyn_names` dyn columns: a new
-/// group a row, as its tables grow, a growing sketch at its full size, and
-/// the key and kept value text the new groups copy, a dictionary or view
+/// `rows` rows of `keys` and `values` with `dyn_names` dyn columns whose names
+/// take `dyn_name_bytes`: the state's empty arrays, the name table it interns,
+/// a new group a row, as its tables grow, a growing sketch at its full size,
+/// and the key and kept value text the new groups copy, a dictionary or view
 /// value once a row, and the Float64 copy of a Decimal value.
 std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                        dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
-                       std::size_t dyn_names);
+                       std::size_t dyn_names, std::size_t dyn_name_bytes);
 /// Bytes of the buffers of `cols` not already in `seen`, which it records:
 /// the memory a frame part adds when parts share buffers. The data buffers a
 /// view column points into are not counted.

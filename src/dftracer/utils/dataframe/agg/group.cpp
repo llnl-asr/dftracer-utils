@@ -169,6 +169,25 @@ TextRows text_rows(const dftu_series& h) {
     return t;
 }
 
+// The widest gap between two neighbouring entries of the offsets of `h` (a
+// text, list or map column with an offsets buffer): its longest row.
+std::size_t widest_offset_gap(const dftu_series& h) {
+    std::size_t most = 0;
+    auto scan = [&](const auto* off, std::size_t n) {
+        for (std::size_t r = 0; r + 1 < n; ++r)
+            if (off[r + 1] > off[r])
+                most = std::max(most, static_cast<std::size_t>(off[r + 1]) -
+                                          static_cast<std::size_t>(off[r]));
+    };
+    if (is_wide_offset_type(h.type))
+        scan(reinterpret_cast<const std::int64_t*>(h.offsets.data()),
+             h.offsets.size() / sizeof(std::int64_t));
+    else
+        scan(reinterpret_cast<const std::int32_t*>(h.offsets.data()),
+             h.offsets.size() / sizeof(std::int32_t));
+    return most;
+}
+
 // The longest value of a text column: the most one row expands to.
 std::size_t longest_text(const dftu_series& h) {
     if (h.encoding == Encoding::Chunked) {
@@ -188,20 +207,7 @@ std::size_t longest_text(const dftu_series& h) {
         h.encoding == Encoding::Selection || !h.offsets.block())
         return h.child() ? longest_text(*h.child()) : h.data.size();
     // FLAT or CONSTANT: every entry of the offsets.
-    std::size_t most = 0;
-    auto scan = [&](const auto* off, std::size_t n) {
-        for (std::size_t r = 0; r + 1 < n; ++r)
-            if (off[r + 1] > off[r])
-                most = std::max(most,
-                                static_cast<std::size_t>(off[r + 1] - off[r]));
-    };
-    if (large_text(h.type))
-        scan(reinterpret_cast<const std::int64_t*>(h.offsets.data()),
-             h.offsets.size() / sizeof(std::int64_t));
-    else
-        scan(reinterpret_cast<const std::int32_t*>(h.offsets.data()),
-             h.offsets.size() / sizeof(std::int32_t));
-    return most;
+    return widest_offset_gap(h);
 }
 
 // The text of rows `at` of a FLAT or VIEW text column; a row out of range is
@@ -1547,7 +1553,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
             made_at[cw->slots[j]] = j;
     // Under a hard cap the partitions' tables, reserved up front for the
     // groups the probe foresees, are admitted first: a group's spec arrays,
-    // its index (GROUP_KEY_BYTES) and a key cell a key.
+    // its index (GROUP_KEY_BYTES), a key cell a key and its growing sketches
+    // at their full size.
     memory::Reservation table_room;
     if (memory::config().hard_cap != 0) {
         const std::size_t key_rows =
@@ -1557,8 +1564,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         const std::size_t groups =
             std::min(groups_hint * 6 / 5 + 16 * PARTITIONS, key_rows);
         const std::size_t need = dstd::bits::mul_sat<std::size_t>(
-            groups, agg_group_bytes(specs) + GROUP_KEY_BYTES +
-                        KEY_CELL_BYTES * keys.size());
+            groups, agg_group_bytes(specs) + agg_full_sketch_bytes(specs) +
+                        GROUP_KEY_BYTES + KEY_CELL_BYTES * keys.size());
         table_room = memory::detail::current_pool().try_reserve(need);
         if (!table_room) return by_ids_out_of_memory(need);
     }
@@ -2776,6 +2783,19 @@ std::size_t kept_value_bytes(dstd::Span<const AggSpec> specs,
                              dstd::Span<const Series* const> values) {
     std::size_t bytes = 0;
     for (const AggSpec& sp : specs) {
+        // A UDAF reads its arguments FLAT, so a column in another layout is
+        // copied.
+        if (sp.op == AggOp::Udaf) {
+            for (const std::int32_t a : AggState::udaf_arg_cols(sp)) {
+                if (a < 0 || static_cast<std::size_t>(a) >= values.size())
+                    continue;
+                const Series* arg = values[static_cast<std::size_t>(a)];
+                if (arg && arg->encoding() != Encoding::Flat)
+                    bytes =
+                        dstd::bits::add_sat(bytes, gather_bytes(*arg, false));
+            }
+            continue;
+        }
         if (sp.value_col < 0 ||
             static_cast<std::size_t>(sp.value_col) >= values.size())
             continue;
@@ -2960,6 +2980,14 @@ struct Grouped {
 // group with no row.
 // The rows blocked_row_order_sums folds a block at a time.
 constexpr std::int64_t ROW_ORDER_BLOCK = std::int64_t{1} << 20;
+// Its group ranges at most, and a group's fold state.
+constexpr std::int64_t ROW_ORDER_MAX_RANGES = 256;
+constexpr std::size_t ROW_ORDER_STATE_BYTES = 32;
+// Its two blocks' offset tables at most: a from and a to table each, a row of
+// a range a sub-chunk, at most a sub-chunk per 2^14 rows.
+constexpr std::size_t ROW_ORDER_TABLE_BYTES =
+    2 * 2 * static_cast<std::size_t>(ROW_ORDER_BLOCK >> 14) *
+    ROW_ORDER_MAX_RANGES * sizeof(std::int32_t);
 
 template <class T, class Ids>
 void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
@@ -2977,8 +3005,7 @@ void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
         std::max<std::int64_t>(1, std::min<std::int64_t>(threads, block >> 14));
     // About 4 ranges a thread, at most MAX_RANGES, each a power of two of
     // groups: the offset tables stay a fixed size for any thread count.
-    constexpr std::int64_t MAX_RANGES = 256;
-    const std::int64_t want = std::min(MAX_RANGES, 4 * threads);
+    const std::int64_t want = std::min(ROW_ORDER_MAX_RANGES, 4 * threads);
     int shift = 0;
     while ((G >> shift) > want) ++shift;
     const std::int64_t ranges = ((G - 1) >> shift) + 1;
@@ -3008,11 +3035,12 @@ void blocked_row_order_sums(const FlatRows& rows, const Ids& ids,
     // A group's fold state in one line: its sum, compensation and count.
     // Each range's states start a cache line, so no two threads folding
     // two ranges write one line.
-    struct alignas(32) State {
+    struct alignas(ROW_ORDER_STATE_BYTES) State {
         double sum = 0.0;
         double comp = 0.0;
         std::int64_t cnt = 0;
     };
+    static_assert(sizeof(State) == ROW_ORDER_STATE_BYTES);
     constexpr std::int64_t PER_LINE = 64 / sizeof(State);
     const std::int64_t span =
         ((std::int64_t{1} << shift) + PER_LINE - 1) / PER_LINE * PER_LINE;
@@ -3585,15 +3613,19 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             // runs only when the exact one does not, never both at once.
             // A column folds in chunks only when its sums ask so (a kept
             // mask always does); else in row order, a block of cells and
-            // their groups in each of two buffers.
+            // their groups in each of two buffers, the blocks' offset tables,
+            // and a fold state a group, each range's states padded to a line.
             const std::int64_t c = kept ? kept->chunks : sum_chunks(n, g);
             std::size_t sums =
                 c >= 2 && (kept != nullptr || chunked_col(sp.value_col))
                     ? static_cast<std::size_t>(c) * g * sizeof(ChunkSum)
                     : 2 *
-                          std::min(rows,
-                                   static_cast<std::size_t>(ROW_ORDER_BLOCK)) *
-                          (sizeof(double) + sizeof(std::int32_t));
+                              std::min(rows, static_cast<std::size_t>(
+                                                 ROW_ORDER_BLOCK)) *
+                              (sizeof(double) + sizeof(std::int32_t)) +
+                          ROW_ORDER_TABLE_BYTES +
+                          (g + 2 * ROW_ORDER_MAX_RANGES + 1) *
+                              ROW_ORDER_STATE_BYTES;
             if (values[static_cast<std::size_t>(sp.value_col)]->type() !=
                 TypeId::Float64)
                 sums = std::max(sums,
@@ -5150,9 +5182,11 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
             const dstd::Result<std::size_t> made =
                 computed_kept_bytes(todo, flat_values, computed);
             if (!made) return made.error();
+            // A growing sketch can widen its store to all its bins.
             const std::size_t spec_row_bytes =
                 SPEC_ROW_BYTES * todo.size() +
-                AGG_GROWTH_COPIES * agg_group_object_bytes(todo);
+                AGG_GROWTH_COPIES * agg_group_object_bytes(todo) +
+                agg_full_sketch_bytes(todo);
             const std::size_t need =
                 rows * (ROW_BYTES + spec_row_bytes) +
                 TEXT_KEY_COPIES * text_key_bytes(flat_keys) +
@@ -6042,10 +6076,149 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
 namespace spill {
 std::size_t flat_bytes(const Series& c) { return gather_bytes(c, false); }
 
+namespace {
+// The most one row of `h` takes once gathered FLAT: its value and validity
+// bit, a text row's offset, view and longest value, and for a list each child
+// row it spans with that child's gather index.
+std::size_t max_row_bytes(const dftu_series& h) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    constexpr std::size_t TEXT_ROW_INDEX = 8 + 16;
+    // A list row's offset in the gather and in its output, and its bit.
+    constexpr std::size_t LIST_ROW_BYTES = 8 + 8 + 1;
+    if (h.is_chunked()) {
+        std::size_t most = 0;
+        for (const dftu_nested& part : h.nested)
+            if (part.series) most = std::max(most, max_row_bytes(*part.series));
+        return most;
+    }
+    // A Constant list or struct holds its one row like a FLAT one. A
+    // selection resolves an index to its base row, and other layouts are
+    // counted the same way to stay safe.
+    const bool flat_like =
+        h.encoding == Encoding::Flat || h.encoding == Encoding::Constant;
+    const std::size_t resolve = flat_like ? 0 : sizeof(std::int64_t);
+    if (const auto w = byte_width(h.type, h.fixed_size()))
+        return add_sat(*w + 1, resolve);
+    if (byte_text(h.type))
+        return add_sat(add_sat(longest_text(h), TEXT_ROW_INDEX), resolve);
+    if (!flat_like || h.type == TypeId::Struct) {
+        if (flat_like && h.type == TypeId::Struct) {
+            std::size_t row = 1;
+            for (const dftu_nested& f : h.nested)
+                if (f.series) row = add_sat(row, max_row_bytes(*f.series));
+            return row;
+        }
+        if (h.child()) return add_sat(max_row_bytes(*h.child()), resolve);
+        return held_bytes(Series{dftu_series_share(&h)});
+    }
+    const std::size_t child =
+        h.child() ? add_sat(max_row_bytes(*h.child()), sizeof(std::int64_t))
+                  : 0;
+    if (h.type == TypeId::FixedSizeList)
+        return add_sat(
+            mul_sat(static_cast<std::size_t>(std::max(h.fixed_size(), 0)),
+                    child),
+            std::size_t{1});
+    // A list or map row spans the child rows between two offsets.
+    const std::size_t span = h.offsets.block() ? widest_offset_gap(h)
+                             : h.child()
+                                 ? static_cast<std::size_t>(h.child()->length)
+                                 : 0;
+    return add_sat(mul_sat(span, child), LIST_ROW_BYTES);
+}
+}  // namespace
+
+namespace {
+// The FLAT size of every value below `h`, each child joined whole.
+std::size_t children_flat_bytes(const dftu_series& h) {
+    std::size_t n = 0;
+    for (const dftu_nested& part : h.nested)
+        if (part.series)
+            n = dstd::bits::add_sat(
+                n, dstd::bits::add_sat(
+                       flat_bytes(Series{dftu_series_share(part.series.get())}),
+                       children_flat_bytes(*part.series)));
+    return n;
+}
+}  // namespace
+
+std::size_t take_bytes(const Series& c, std::size_t n, std::size_t rows) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const std::size_t part = part_flat_bytes(c, n, rows);
+    if (n == 0 || rows == 0) return part;
+    // A repeated nested row copies its children each time, and the gather
+    // may first join a chunked child whole, Constant chunks expanded.
+    if (is_nested(c.type()))
+        return add_sat(add_sat(part, mul_sat(max_row_bytes(*c.handle()), n)),
+                       children_flat_bytes(*c.handle()));
+    // A text row: its offset, a view and the longest value, and for a
+    // selection its resolved index. A fixed-width row's share of flat_bytes
+    // already holds that index.
+    constexpr std::size_t ROW_INDEX = 8 + 16;
+    const std::size_t resolve =
+        c.encoding() == Encoding::Selection ? sizeof(std::int64_t) : 0;
+    const std::size_t each =
+        byte_text(c.type())
+            ? add_sat(add_sat(longest_text(*c.handle()), ROW_INDEX), resolve)
+            : flat_bytes(c) / rows + 1;
+    return std::max(part, add_sat(mul_sat(each, n), (n + 7) / 8));
+}
+
+namespace {
+std::size_t values_below(const dftu_series& h) {
+    std::size_t n = 0;
+    for (const dftu_nested& part : h.nested)
+        if (part.series)
+            n = dstd::bits::add_sat(
+                n, dstd::bits::add_sat(
+                       static_cast<std::size_t>(part.series->length),
+                       values_below(*part.series)));
+    return n;
+}
+}  // namespace
+
+std::size_t child_index_bytes(const Series& c) {
+    if (!is_nested(c.type())) return 0;
+    return dstd::bits::mul_sat(values_below(*c.handle()), sizeof(std::int64_t));
+}
+
+std::size_t part_flat_bytes(const Series& c, std::size_t part,
+                            std::size_t rows) {
+    if (part == 0) return 0;
+    const std::size_t flat = flat_bytes(c);
+    const TypeId t = c.type();
+    const Encoding e = c.encoding();
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    // A text dictionary or view keeps a long value in any row, so each row
+    // counts the longest value, its offset and a view, at most.
+    if (byte_text(t) && (e == Encoding::Dictionary || e == Encoding::View)) {
+        constexpr std::size_t ROW_INDEX = 8 + 16;
+        return std::min(flat,
+                        add_sat(mul_sat(part, add_sat(longest_text(*c.handle()),
+                                                      ROW_INDEX)),
+                                (part + 7) / 8));
+    }
+    // A selection made FLAT can gather from its whole child first; other text
+    // and nested values can hold all their bytes in a few rows.
+    const bool per_row =
+        e != Encoding::Selection &&
+        ((!byte_text(t) && !is_nested(t)) || e == Encoding::Constant);
+    if (!per_row || rows == 0) return flat;
+    return std::min(flat, mul_sat(flat / rows + 1, part));
+}
+
+std::size_t cast_bytes(const AggState& state,
+                       dstd::Span<const Series* const> values) {
+    return decimal_cast_bytes(state.specs, values, false);
+}
+
 std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                        dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
-                       std::size_t dyn_names) {
+                       std::size_t dyn_names, std::size_t dyn_name_bytes) {
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
     // A group's key copy, and a first or last's two copies of a kept value,
@@ -6069,10 +6242,27 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                                                       : std::size_t{0})) +
                 sizeof(dstd::Vector<DynCell>) +
                 sizeof(dstd::Vector<DynSketchCell>));
-    const std::size_t text = add_sat(
+    std::size_t text = add_sat(
         add_sat(mul_sat(text_key_bytes(keys), KEY_COPIES),
                 mul_sat(kept_value_bytes(state.specs, values), KEPT_COPIES)),
         decimal_cast_bytes(state.specs, values, false));
+    // A fresh state's arrays, and the name table it interns: each name is
+    // kept twice, in the list and as the index key, beside its id, domain
+    // and cell lists, in arrays that grow as the groups' do.
+    std::size_t base = agg_empty_bytes(state.specs);
+    if (state.has_dyn) {
+        constexpr std::size_t NAME_ENTRY =
+            sizeof(dstd::String) + sizeof(FieldStatDomain) +
+            sizeof(dstd::Pair<dstd::String, std::uint32_t>) +
+            sizeof(std::uint32_t) + sizeof(dstd::Vector<DynCell>) +
+            sizeof(DynLightCells) + sizeof(dstd::Vector<DynSketchCell>);
+        base = add_sat(
+            base,
+            add_sat(
+                mul_sat(dyn_names, mul_sat(NAME_ENTRY, AGG_GROWTH_COPIES)),
+                mul_sat(add_sat(dyn_name_bytes, dyn_names), std::size_t{2})));
+    }
+    text = add_sat(text, base);
     return add_sat(
         mul_sat(static_cast<std::size_t>(rows),
                 add_sat(mul_sat(group, AGG_GROWTH_COPIES), full_sketch)),

@@ -391,12 +391,30 @@ class OrderedJoin : public Cursor {
         out.rows = static_cast<std::int64_t>(n);
         const Morsel& lm = lb_->m;
         if (left_contig_) {
-            Morsel part = slice_morsel(lm, out_left_.front(), out.rows);
-            out.columns = std::move(part.columns);
+            auto part = try_slice_morsel(lm, out_left_.front(), out.rows);
+            if (!part) return part.error();
+            out.columns = std::move(part->columns);
         } else {
+            // Under the hard cap the left rows' gather is asked first.
+            memory::Reservation room;
+            if (memory::config().hard_cap != 0) {
+                std::size_t need = 0;
+                for (const Series& c : lm.columns)
+                    need = dstd::bits::add_sat(
+                        need, spill::take_bytes(
+                                  c, n, static_cast<std::size_t>(lm.rows)));
+                room = memory::detail::current_pool().try_reserve(need);
+                if (!room)
+                    return dstd::Unexpected(
+                        dstd::Error::from_format<"{}: no memory for {} bytes "
+                                                 "of left rows">(
+                            dstd::Condition::OutOfMemory, who_, need));
+            }
             for (const Series& c : lm.columns)
                 out.columns.push_back(c.take(out_left_));
         }
+        auto right_room = gather_room();
+        if (!right_room) return right_room.error();
         auto gathered = gather();
         if (!gathered) return gathered.error();
         for (Series& c : *gathered) out.columns.push_back(std::move(c));
@@ -408,6 +426,74 @@ class OrderedJoin : public Cursor {
         auto flushed = after_flush();
         if (!flushed) return flushed.error();
         return MorselResult(std::move(out));
+    }
+
+    // The bytes a null row of `dt` takes once gathered: its value, or each
+    // child a struct or fixed-size list fills for it, and a validity bit.
+    static std::size_t null_row_bytes(const DataType& dt) {
+        constexpr std::size_t OFFSET_ROW_BYTES = 16;
+        if (const auto w = byte_width(dt)) return *w + 1;
+        if (dt.id == TypeId::Struct) {
+            std::size_t row = 1;
+            for (const Field& f : dt.fields)
+                row = dstd::bits::add_sat(row, null_row_bytes(f.type));
+            return row;
+        }
+        if (dt.id == TypeId::FixedSizeList && !dt.fields.empty())
+            return dstd::bits::add_sat(
+                dstd::bits::mul_sat(
+                    static_cast<std::size_t>(std::max(dt.fixed_size(), 0)),
+                    null_row_bytes(dt.fields.front().type)),
+                std::size_t{1});
+        return OFFSET_ROW_BYTES + 1;
+    }
+
+    // Under the hard cap the right rows' copies are asked first: a take from
+    // each segment, their join and the take into the output order, each with
+    // its index.
+    dstd::Result<memory::Reservation> gather_room() const {
+        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        constexpr std::size_t GATHER_COPIES = 3;
+        const std::size_t n = out_ref_.size();
+        dstd::Vector<const Seg*> segs;
+        for (const auto& ref : out_ref_)
+            if (ref.seg &&
+                std::find(segs.begin(), segs.end(), ref.seg) == segs.end())
+                segs.push_back(ref.seg);
+        std::size_t need = dstd::bits::mul_sat(
+            dstd::bits::mul_sat(n, sizeof(std::int64_t)), GATHER_COPIES);
+        // A row with no match is a null of the column's type; a struct or
+        // fixed-size list fills its children for it too.
+        for (std::size_t at = 0; at < lay_.rout.size(); ++at) {
+            const std::size_t k = lay_.rout[at];
+            const TypeId t = feed_.proto()[at].type();
+            const bool fills_nulls =
+                t == TypeId::Struct || t == TypeId::FixedSizeList;
+            std::size_t row = null_row_bytes(feed_.proto()[at].data_type());
+            std::size_t col = 0;
+            for (const Seg* s : segs) {
+                const Series& c = s->cols[k];
+                const auto len = static_cast<std::size_t>(c.length());
+                // Many left rows can match one right row, so a long text
+                // value can repeat in every output row.
+                col = dstd::bits::add_sat(col, spill::take_bytes(c, n, len));
+                if (fills_nulls)
+                    row = std::max(row, spill::flat_bytes(c) /
+                                                std::max<std::size_t>(len, 1) +
+                                            1);
+            }
+            col = dstd::bits::add_sat(col, dstd::bits::mul_sat(row, n));
+            need = dstd::bits::add_sat(need,
+                                       dstd::bits::mul_sat(col, GATHER_COPIES));
+        }
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"{}: no memory for {} bytes of right "
+                                         "rows">(dstd::Condition::OutOfMemory,
+                                                 who_, need));
+        return room;
     }
 
     dstd::Result<dstd::Vector<Series>> gather() const {

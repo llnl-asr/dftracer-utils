@@ -3,12 +3,16 @@
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 namespace dftracer::utils::dataframe {
 
@@ -439,16 +443,100 @@ class SortMergeCursor : public Cursor {
         return {};
     }
 
+    // Under the hard cap, whether the room can sort the held rows with the
+    // next morsel, as the budget does not see the cap. The reservation that
+    // tracks the held rows stays, as it may be above what the heap holds for
+    // them.
+    static bool room_to_hold(std::size_t pend_need, std::size_t m_need) {
+        if (memory::config().hard_cap == 0) return true;
+        return static_cast<bool>(memory::detail::current_pool().try_reserve(
+            dstd::bits::add_sat(pend_need, m_need)));
+    }
+
+    // What sorting one held morsel adds to its run: the joined and sorted
+    // copies and the sort's scratch a row. Zero with no hard cap.
+    std::size_t morsel_need(dstd::Span<const Series> cols) const {
+        if (memory::config().hard_cap == 0 || cols.empty()) return 0;
+        // The scratch a row: its order and the next one, the packed key
+        // codes, their column, a gathered key, a 128-bit pack buffer and its
+        // sorted copy, a merge buffer and the argsort's result.
+        constexpr std::size_t RUN_COPIES = 2;
+        constexpr std::size_t SORT_SCRATCH_WORDS = 12;
+        // Each key adds a pass column, and a text key also ranks its rows: a
+        // rank a row, its slot in the rank map and the sorted values. A key
+        // named twice is read twice. The joined run is FLAT, text views or a
+        // text dictionary, which the sort reads in place, so it makes no
+        // further key copy.
+        constexpr std::size_t KEY_WORDS = 1;
+        constexpr std::size_t TEXT_RANK_WORDS = 3;
+        const auto n = static_cast<std::size_t>(cols.front().length());
+        std::size_t held = 0;
+        // The copies are FLAT, whatever layout the held columns have, and a
+        // nested column also gathers an index for its child values.
+        for (const Series& c : cols)
+            held = dstd::bits::add_sat(
+                held, dstd::bits::add_sat(spill::flat_bytes(c),
+                                          spill::child_index_bytes(c)));
+        std::size_t bytes = dstd::bits::mul_sat(held, RUN_COPIES);
+        std::size_t words = dstd::bits::mul_sat(n, SORT_SCRATCH_WORDS);
+        for (const int k : key_idx_) {
+            const Series& key = cols[static_cast<std::size_t>(k)];
+            const TypeId t = key.type();
+            const bool text = t == TypeId::String || t == TypeId::LargeString ||
+                              t == TypeId::Binary || t == TypeId::LargeBinary;
+            words = dstd::bits::add_sat(
+                words, dstd::bits::mul_sat(
+                           n, text ? KEY_WORDS + TEXT_RANK_WORDS : KEY_WORDS));
+        }
+        return dstd::bits::add_sat(
+            bytes, dstd::bits::mul_sat(words, sizeof(std::int64_t)));
+    }
+
+    // Under the hard cap the room to sort a run of the held rows, asked
+    // before its copies are made.
+    dstd::Result<memory::Reservation> run_room(
+        dstd::Span<const dstd::Vector<Series>> pending) const {
+        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        std::size_t need = 0;
+        for (const dstd::Vector<Series>& cols : pending)
+            need = dstd::bits::add_sat(need, morsel_need(cols));
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"sort: no memory for {} bytes to "
+                                         "sort a run">(
+                    dstd::Condition::OutOfMemory, need));
+        return room;
+    }
+
+    // Sorts the held rows into a run and lets go of their reservation.
+    dstd::Result<void> flush(dstd::Vector<dstd::Vector<Series>>& pending,
+                             int id, std::int64_t chunk) {
+        // Under the hard cap the heap counts the held rows, so the
+        // reservation that tracked them goes before the run asks.
+        const bool capped = memory::config().hard_cap != 0;
+        if (capped) gov_.spilled(0);
+        auto run_ok = spill_run(pending, id, chunk);
+        if (!run_ok) return run_ok;
+        if (!capped) gov_.spilled(0);
+        return {};
+    }
+
     dstd::Result<void> spill_run(dstd::Vector<dstd::Vector<Series>>& pending,
                                  int id, std::int64_t chunk) {
         auto dir_ok = ensure_dir();
         if (!dir_ok) return dir_ok;
+        auto room = run_room(pending);
+        if (!room) return room.error();
         auto concatenated = concat_pending(pending);
         if (!concatenated) return concatenated.error();
         pending.clear();
         auto sorted_rows = sort_rows(std::move(*concatenated));
         if (!sorted_rows) return sorted_rows.error();
         DataFrame sorted = std::move(*sorted_rows);
+        // The heap counts the sorted run now; each write asks its own room.
+        room->release();
         auto opened = spill::Writer::open(dir_->run_path(id));
         if (!opened) return opened.error();
         spill::Writer w = std::move(*opened);
@@ -473,17 +561,40 @@ class SortMergeCursor : public Cursor {
     // the morsel with its keys and read buffers), so when there are
     // more runs than fit the budget, consecutive groups of runs are merged
     // into longer ones first. Consecutive groups keep ties in input order.
+    // Under the hard cap the runs a merge reads at once also fit the room.
     std::size_t merge_fan_in() const {
         const std::uint64_t per_run =
             std::max<std::uint64_t>(run_morsel_bytes_ * 2, 1);
-        return static_cast<std::size_t>(
+        auto fan = static_cast<std::size_t>(
             std::max<std::uint64_t>(4, budget_ / per_run));
+        if (memory::config().hard_cap == 0) return fan;
+        while (fan > 2 &&
+               !memory::detail::current_pool().try_reserve(
+                   dstd::bits::mul_sat(fan, static_cast<std::size_t>(per_run))))
+            fan /= 2;
+        return fan;
+    }
+
+    // The room to read `runs` runs at once under the hard cap, or the
+    // OutOfMemory error when it is not there.
+    dstd::Result<void> admit_runs(std::size_t runs) const {
+        if (memory::config().hard_cap == 0) return {};
+        const std::size_t need = dstd::bits::mul_sat(
+            runs, static_cast<std::size_t>(
+                      std::max<std::uint64_t>(run_morsel_bytes_ * 2, 1)));
+        if (memory::detail::current_pool().try_reserve(need)) return {};
+        return dstd::Unexpected(
+            dstd::Error::from_format<"sort: no memory to merge {} runs ({} "
+                                     "bytes)">(dstd::Condition::OutOfMemory,
+                                               runs, need));
     }
 
     coro::CoroTask<dstd::Result<int>> merge_runs(dstd::Vector<int> ids,
                                                  int out_id,
                                                  std::int64_t max_rows) {
         {
+            auto admitted = admit_runs(ids.size());
+            if (!admitted) co_return admitted.error();
             RunMerger merger(key_idx_, descending_, nulls_last_);
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -525,34 +636,56 @@ class SortMergeCursor : public Cursor {
         dstd::Vector<dstd::UniquePtr<Cursor>> runs;
         dstd::Vector<dstd::Vector<Series>> pending;
         std::size_t pend_bytes = 0;
+        std::size_t pend_need = 0;
         int run_id = 0;
         for (;;) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
-            pend_bytes += spill::columns_bytes(m->columns);
+            const std::size_t m_bytes = spill::columns_bytes(m->columns);
+            const std::size_t m_need = morsel_need(m->columns);
+            // The held rows go to a run first when the room cannot also sort
+            // this morsel with them, so a run asks no more than what fit.
+            const bool full =
+                !pending.empty() && !room_to_hold(pend_need, m_need);
+            if (full) {
+                auto run_ok = flush(pending, run_id++, max_rows);
+                if (!run_ok) co_return run_ok;
+                pend_bytes = 0;
+                pend_need = 0;
+            }
+            pend_bytes += m_bytes;
+            pend_need = dstd::bits::add_sat(pend_need, m_need);
             pending.push_back(std::move(m->columns));
             if (budget_ > 0 &&
                 (pend_bytes > budget_ / share::SORT_RUN ||
                  (has_cap(budget_) && gov_.check(pend_bytes) != 0))) {
-                auto run_ok = spill_run(pending, run_id++, max_rows);
+                auto run_ok = flush(pending, run_id++, max_rows);
                 if (!run_ok) co_return run_ok;
                 pend_bytes = 0;
-                gov_.spilled(0);
+                pend_need = 0;
             }
         }
 
         if (run_id == 0) {  // everything fits in memory: one sorted run
             DataFrame buf;
-            if (!pending.empty()) {
+            const bool any = !pending.empty();
+            // Under the hard cap the heap counts the held rows, so the
+            // reservation that tracked them goes before the sort asks.
+            if (memory::config().hard_cap != 0) gov_.spilled(0);
+            auto room = run_room(pending);
+            if (!room) co_return room.error();
+            if (any) {
                 auto concatenated = concat_pending(pending);
                 if (!concatenated) co_return concatenated.error();
                 buf = std::move(*concatenated);
+                // The held morsels are not needed past the join.
+                pending.clear();
             }
-            if (pending.empty()) buf.names = dstd::make_shared_strings(sch_);
+            if (!any) buf.names = dstd::make_shared_strings(sch_);
             // An input that sent only rowless morsels (a group-by of no rows)
             // still hands its typed columns on.
-            if (!pending.empty() && buf.num_rows() == 0) {
+            if (any && buf.num_rows() == 0) {
                 empty_.emplace();
                 empty_->columns = std::move(buf.columns);
             }
@@ -568,7 +701,7 @@ class SortMergeCursor : public Cursor {
                 dstd::make_shared<const DataFrame>(std::move(sorted))));
         } else {
             if (!pending.empty()) {
-                auto run_ok = spill_run(pending, run_id++, max_rows);
+                auto run_ok = flush(pending, run_id++, max_rows);
                 if (!run_ok) co_return run_ok;
             }
             dstd::Vector<int> ids(static_cast<std::size_t>(run_id));
@@ -592,6 +725,8 @@ class SortMergeCursor : public Cursor {
                 }
                 ids = std::move(next_ids);
             }
+            auto admitted = admit_runs(ids.size());
+            if (!admitted) co_return admitted.error();
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
                 if (!reader) co_return reader.error();

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 namespace dftracer::utils::dataframe {
 
@@ -91,6 +96,16 @@ class PivotCursor : public Cursor {
                 val.push_back(m->columns[2].share());
                 if (index_bits_) bits.push_back(m->columns[3].share());
             }
+            // The joins and the tail cut copy each part at most twice.
+            auto join_room = admit([&] {
+                std::size_t bytes = 0;
+                for (const auto* parts : {&idx, &on, &val, &bits})
+                    for (const Series& c : *parts)
+                        bytes =
+                            dstd::bits::add_sat(bytes, spill::flat_bytes(c));
+                return dstd::bits::mul_sat(bytes, std::size_t{2});
+            });
+            if (!join_room) co_return join_room.error();
             auto idx_joined = joined(idx);
             if (!idx_joined) co_return idx_joined.error();
             auto on_joined = joined(on);
@@ -136,6 +151,7 @@ class PivotCursor : public Cursor {
             pending_rows_ = rest;
             if (done == 0) continue;
             emitted_ = true;
+            join_room->release();
             co_return widen(ic, index_bits_ ? bc : ic, oc, vc, done);
         }
     }
@@ -145,6 +161,22 @@ class PivotCursor : public Cursor {
     }
 
    private:
+    // Under the hard cap the room for a copy of `need()` bytes, asked before
+    // it is made; with no cap an empty reservation, and `need` is not run.
+    template <class Need>
+    static dstd::Result<memory::Reservation> admit(Need need) {
+        if (memory::config().hard_cap == 0) return memory::Reservation{};
+        const std::size_t bytes = need();
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(bytes);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"pivot: no memory for {} bytes of "
+                                         "copies">(dstd::Condition::OutOfMemory,
+                                                   bytes));
+        return room;
+    }
+
     // The cells of `parts` as one materialized column.
     static dstd::Result<Series> joined(dstd::Span<const Series> parts) {
         if (parts.size() == 1) return parts[0].materialize();
@@ -184,13 +216,39 @@ class PivotCursor : public Cursor {
                 on_proto_ = oc.take(null_row);
                 value_proto_ = vc.take(null_row);
             }
+            // A new pivot value keeps its key and a copy of its cell.
+            auto distinct_room = admit([&] {
+                constexpr std::size_t KEY_COPIES = 2;
+                return dstd::bits::add_sat(
+                    dstd::bits::mul_sat(spill::flat_bytes(oc), KEY_COPIES),
+                    dstd::bits::mul_sat(static_cast<std::size_t>(m->rows),
+                                        sizeof(dstd::String)));
+            });
+            if (!distinct_room) co_return distinct_room.error();
             auto distinct_ok = distinct_into(oc, seen, distinct);
             if (!distinct_ok) co_return distinct_ok;
+            // The heap counts the new keys now.
+            distinct_room->release();
             dstd::Vector<std::int64_t> keep;
             keep.reserve(static_cast<std::size_t>(m->rows));
             for (std::int64_t i = 0; i < m->rows; ++i)
                 if (!ic.is_null(i)) keep.push_back(i);
             dstd::Vector<Series> cols;
+            memory::Reservation keep_room;
+            if (static_cast<std::int64_t>(keep.size()) != m->rows) {
+                auto room = admit([&] {
+                    std::size_t need =
+                        dstd::bits::mul_sat(keep.size(), sizeof(std::int64_t));
+                    for (const Series* c : {&ic, &oc, &vc})
+                        need = dstd::bits::add_sat(
+                            need, spill::part_flat_bytes(
+                                      *c, keep.size(),
+                                      static_cast<std::size_t>(m->rows)));
+                    return need;
+                });
+                if (!room) co_return room.error();
+                keep_room = std::move(*room);
+            }
             if (static_cast<std::int64_t>(keep.size()) == m->rows) {
                 cols.push_back(ic.share());
                 cols.push_back(oc.share());
@@ -309,6 +367,16 @@ class PivotCursor : public Cursor {
         cone.push_back(!uniq_col_.valid() || oc.type() == uniq_col_.type()
                            ? oc.share()
                            : oc.cast(uniq_col_.type()));
+        // The cell table holds C sources a distinct index value, at most
+        // one a row.
+        auto table_room = admit([&] {
+            return dstd::bits::mul_sat(
+                static_cast<std::size_t>(std::max<std::int64_t>(rows, 0)),
+                dstd::bits::add_sat(
+                    static_cast<std::size_t>(C) * sizeof(std::int64_t),
+                    sizeof(std::int64_t)));
+        });
+        if (!table_room) return table_room.error();
         dstd::Vector<std::int64_t> first_row;
         dstd::Vector<std::int64_t> cell_src;
         dstd::String prev;
@@ -330,6 +398,42 @@ class PivotCursor : public Cursor {
         }
         if (refusal.refused()) return refusal.error();
         const std::size_t R = first_row.size();
+        // The output: the index rows and, a value column at a time, its take
+        // index, its cells and a cast of them. Each source row fills at most
+        // one cell with text or nested bytes, but every cell, null or not,
+        // holds a fixed-width value.
+        auto out_room = admit([&] {
+            constexpr std::size_t CELL_COPIES = 2;
+            const auto n_rows =
+                static_cast<std::size_t>(std::max<std::int64_t>(rows, 1));
+            const std::size_t cells =
+                dstd::bits::mul_sat(R, static_cast<std::size_t>(C));
+            const TypeId vt = vc.type();
+            const bool var = vt == TypeId::String ||
+                             vt == TypeId::LargeString ||
+                             vt == TypeId::Binary ||
+                             vt == TypeId::LargeBinary || is_nested(vt);
+            const std::size_t per_cell =
+                dstd::bits::mul_sat(spill::flat_bytes(vc) / n_rows + 1, cells);
+            // A struct or fixed-size list fills its children for a null cell
+            // too, so it counts every cell like a fixed-width value.
+            const bool fills_nulls =
+                vt == TypeId::Struct || vt == TypeId::FixedSizeList;
+            const std::size_t cell_bytes =
+                !var ? per_cell
+                : fills_nulls
+                    ? std::max(spill::part_flat_bytes(vc, cells, n_rows),
+                               per_cell)
+                    : spill::part_flat_bytes(vc, cells, n_rows);
+            return dstd::bits::add_sat(
+                dstd::bits::add_sat(
+                    dstd::bits::mul_sat(spill::part_flat_bytes(ib, R, n_rows),
+                                        CELL_COPIES),
+                    dstd::bits::mul_sat(dstd::bits::add_sat(cells, R),
+                                        sizeof(std::int64_t))),
+                dstd::bits::mul_sat(cell_bytes, CELL_COPIES));
+        });
+        if (!out_room) return out_room.error();
         DataFrame out;
         out.names.push_back(dstd::SharedString{index_});
         Series index = take_as(ib, first_row, index_out_);

@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: MIT
+// Group-by and stream paths under a memory hard cap: each op spills, folds in
+// smaller parts or refuses with OutOfMemory, and never ends the process.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dataframe/sketch.h>
+#include <dftracer/utils/dataframe/udaf.h>
+#include <dftracer/utils/dataframe/udaf_adapter.h>
+#include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/shared_string.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/runtime/runtime.h>
+#include <doctest/doctest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+
+using namespace dftracer::utils;
+using namespace dftracer::utils::dataframe;
+
+namespace {
+
+struct Backend {
+    Backend() { install_runtime_parallel_backend(); }
+} backend;
+
+// The heap bytes held now, after a full trim, as the base a cap adds to.
+// Workers can still free a finished run's state after its result returns,
+// so the base waits for them and is read until three reads in a row agree.
+std::size_t heap_base() {
+    default_runtime().wait_all();
+    constexpr int MOST_READS = 100;
+    constexpr int SAME_READS = 3;
+    constexpr auto SETTLE = std::chrono::milliseconds(5);
+    std::size_t last = 0;
+    int same = 0;
+    for (int i = 0; i < MOST_READS; ++i) {
+        memory::detail::trim(memory::detail::Mode::All);
+        const std::size_t now = memory::detail::Manager::get().stats().reserved;
+        same = i > 0 && now == last ? same + 1 : 1;
+        if (same == SAME_READS) return now;
+        last = now;
+        std::this_thread::sleep_for(SETTLE);
+    }
+    WARN_MESSAGE(false, "heap base did not settle, last read " << last);
+    return last;
+}
+
+// Sets the hard cap and the budget to `cap` until the guard ends.
+struct CapGuard {
+    explicit CapGuard(std::size_t cap) {
+        memory::Config capped;
+        capped.hard_cap = cap;
+        capped.budget = cap;
+        memory::configure(capped);
+    }
+    ~CapGuard() { memory::configure(memory::Config{}); }
+    CapGuard(const CapGuard&) = delete;
+    CapGuard& operator=(const CapGuard&) = delete;
+};
+
+std::atomic<int> g_active{0};
+std::atomic<int> g_max_active{0};
+
+// A parallel-safe sum that counts the threads inside update at once.
+struct CountThreads {
+    static constexpr const char* NAME = "cap_count_threads";
+    static constexpr UdafFlag FLAGS = UdafFlag::ParallelSafe;
+    struct State {
+        std::int64_t total = 0;
+    };
+
+    static dstd::Result<dstd::UniquePtr<CountThreads>> bind(UdfBind& bind) {
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<CountThreads>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch& batch) const {
+        const int now = g_active.fetch_add(1) + 1;
+        int seen = g_max_active.load();
+        while (now > seen && !g_max_active.compare_exchange_weak(seen, now)) {
+        }
+        // Long enough that two folds on two threads overlap.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const dstd::Span<const std::int64_t> in =
+            batch.arg(0).values<std::int64_t>();
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i])
+                s->total += in[static_cast<std::size_t>(i)];
+        g_active.fetch_sub(1);
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.total += from.total;
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->total);
+        return Column::from_int64(std::move(out));
+    }
+};
+
+// A parallel-safe sum of the byte length of each text value.
+struct TextBytes {
+    static constexpr const char* NAME = "cap_text_bytes";
+    static constexpr UdafFlag FLAGS = UdafFlag::ParallelSafe;
+    struct State {
+        std::int64_t total = 0;
+    };
+
+    static dstd::Result<dstd::UniquePtr<TextBytes>> bind(UdfBind& bind) {
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<TextBytes>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch& batch) const {
+        const ColumnView in = batch.arg(0);
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i])
+                s->total += static_cast<std::int64_t>(
+                    in.string_at(static_cast<std::int64_t>(i)).size());
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.total += from.total;
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->total);
+        return Column::from_int64(std::move(out));
+    }
+};
+
+GroupAgg udaf_agg(dstd::StringView fn, dstd::StringView column,
+                  dstd::StringView out) {
+    GroupAgg a;
+    a.op = Agg::Udaf;
+    a.fn = fn;
+    a.column = column;
+    a.out = out;
+    return a;
+}
+
+// The sum of each Int64 or Float64 column, in column order: a check of a
+// group-by's output that does not depend on its row order.
+dstd::Vector<double> column_sums(const DataFrame& f) {
+    dstd::Vector<double> out;
+    for (const Series& c : f.columns) {
+        const Series m = c.materialize();
+        double total = 0;
+        for (std::int64_t i = 0; i < m.length(); ++i) {
+            if (m.type() == TypeId::Int64)
+                total += static_cast<double>(m.data<std::int64_t>()[i]);
+            else if (m.type() == TypeId::Float64)
+                total += m.data<double>()[i];
+        }
+        out.push_back(total);
+    }
+    return out;
+}
+
+// Whether the int64 LIST `l` holds `rows` rows, the row `r` of `row_len(r)`
+// values `value(r, j)`. Reads the buffers in place, so the check asks no
+// memory. A small spill budget may join the output of pieces, so `l` is FLAT
+// or CHUNKED of FLAT parts. Each part is a fresh gather, so it must use its
+// whole child, from offset 0 to its end.
+template <class Len, class Value>
+bool list_rows_match(const Series& l, std::int64_t rows, Len&& row_len,
+                     Value&& value) {
+    const dftu_series* h = l.handle();
+    if (h == nullptr || h->type != TypeId::List || rows < 0 ||
+        h->length != rows || h->null_count != 0)
+        return false;
+    std::int64_t r = 0;
+    auto part_matches = [&](const dftu_series* p) {
+        const dftu_series* c = p ? p->child().get() : nullptr;
+        if (p == nullptr || p->type != TypeId::List ||
+            p->encoding != Encoding::Flat || p->null_count != 0 ||
+            p->length < 0 || p->length > rows - r || c == nullptr ||
+            c->type != TypeId::Int64 || c->encoding != Encoding::Flat ||
+            c->null_count != 0 || c->length < 0 ||
+            p->offsets.size() % sizeof(std::int32_t) != 0 ||
+            p->offsets.size() / sizeof(std::int32_t) !=
+                static_cast<std::size_t>(p->length) + 1 ||
+            c->data.size() % sizeof(std::int64_t) != 0 ||
+            c->data.size() / sizeof(std::int64_t) !=
+                static_cast<std::size_t>(c->length))
+            return false;
+        const auto* off =
+            reinterpret_cast<const std::int32_t*>(p->offsets.data());
+        const auto* got = reinterpret_cast<const std::int64_t*>(c->data.data());
+        if (off[0] != 0 || off[p->length] != c->length) return false;
+        for (std::int64_t i = 0; i < p->length; ++i, ++r) {
+            if (off[i + 1] < off[i] || off[i + 1] > c->length) return false;
+            const std::int64_t len = std::int64_t{off[i + 1]} - off[i];
+            if (len != row_len(r)) return false;
+            for (std::int64_t j = 0; j < len; ++j)
+                if (got[off[i] + j] != value(r, j)) return false;
+        }
+        return true;
+    };
+    if (h->encoding == Encoding::Flat) {
+        if (!part_matches(h)) return false;
+    } else if (h->encoding == Encoding::Chunked) {
+        for (const dftu_nested& part : h->nested)
+            if (!part_matches(part.series.get())) return false;
+    } else {
+        return false;
+    }
+    return r == rows;
+}
+
+// Runs `op` under caps of the heap base plus `start`, `start + step`, ... up
+// to `last`, and stops `folds` folds after the first. Each run folds to the
+// output of the run with no cap or refuses with OutOfMemory; it never ends
+// the process. Returns the refused and folded counts.
+template <class Op>
+dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
+                                           std::size_t step, std::size_t last,
+                                           std::size_t folds = 3) {
+    auto free = op();
+    REQUIRE(free.has_value());
+    const dstd::Vector<double> want = column_sums(*free);
+    std::size_t refused = 0;
+    std::size_t folded = 0;
+    for (std::size_t room = start; room <= last && folded < folds;
+         room += step) {
+        CAPTURE(room);
+        const std::size_t base = heap_base();
+        dstd::Result<DataFrame> tight = [&] {
+            const CapGuard cap(base + room);
+            return op();
+        }();
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            ++refused;
+            continue;
+        }
+        ++folded;
+        CHECK(tight->num_rows() == free->num_rows());
+        const dstd::Vector<double> got = column_sums(*tight);
+        REQUIRE(got.size() == want.size());
+        // A sketch merged in another order rounds its last bits apart.
+        for (std::size_t c = 0; c < got.size(); ++c)
+            CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
+    }
+    return {refused, folded};
+}
+
+}  // namespace
+
+TEST_CASE("a lazy group-by folds its partials in turn under a cap") {
+    // Each worker that folds a partial takes heap pages of its own, which the
+    // room the fold asked does not count, so under a cap one thread folds.
+    auto reg = make_udaf<CountThreads>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t N = std::int64_t{1} << 16;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = r % 16;
+        v_v[static_cast<std::size_t>(r)] = r;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    auto run = [&] {
+        return default_runtime()
+            .submit(frame.lazy()
+                        .group_by("k", {udaf_agg(CountThreads::NAME, "v", "s"),
+                                        GroupAgg{Agg::Sum, "v", "sum"}})
+                        .collect(1024))
+            .get();
+    };
+
+    g_max_active = 0;
+    auto free = run();
+    REQUIRE(free.has_value());
+    // The control: with no cap the partials fold on several threads.
+    if (dstd::Thread::hardware_concurrency() > 1)
+        CHECK(g_max_active.load() > 1);
+
+    g_max_active = 0;
+    {
+        const CapGuard cap(heap_base() + (std::size_t{1} << 30));
+        auto tight = run();
+        REQUIRE(tight.has_value());
+        CHECK(tight->num_rows() == free->num_rows());
+    }
+    CHECK(g_max_active.load() == 1);
+}
+
+TEST_CASE("a lazy group-by of many long dyn names admits its name tables") {
+    // Each morsel folds into a fresh partial that interns every dyn name of
+    // the morsel, twice, beside its cells: with long names the tables, not
+    // the groups, are most of what a partial holds.
+    constexpr std::int64_t N = std::int64_t{1} << 12;
+    constexpr std::size_t NAMES = 512;
+    constexpr std::size_t NAME_BYTES = 4096;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_x(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = r % 16;
+        v_x[static_cast<std::size_t>(r)] = static_cast<double>(r % 7);
+    }
+    dstd::Vector<dstd::String> names{"k"};
+    for (std::size_t i = 0; i < NAMES; ++i) {
+        dstd::String name("arg.");
+        name.append(NAME_BYTES, static_cast<char>('a' + i % 26));
+        for (std::size_t d = i;; d /= 10) {
+            name += static_cast<char>('0' + d % 10);
+            if (d < 10) break;
+        }
+        names.push_back(std::move(name));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings(names);
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    const Series x = Series::flat_f64(v_x.data(), N);
+    for (std::size_t i = 0; i < NAMES; ++i) frame.columns.push_back(x.share());
+    auto collect = [&] {
+        const dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0}};
+        const dstd::Vector<AggDynSpec> dyn{{AggOp::Sum, 0.0, "s_"}};
+        const dstd::Vector<dstd::String> keys{"k"};
+        return default_runtime()
+            .submit(frame.lazy().group_by(keys, aggs, dyn, "arg.").collect(64))
+            .get();
+    };
+    const auto [refused, folded] =
+        sweep(collect, std::size_t{16} << 20, std::size_t{16} << 20,
+              std::size_t{512} << 20);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+}
+
+TEST_CASE("a fold's bound counts a fresh state and its dyn name table") {
+    // A morsel folds into a fresh partial: its empty arrays, and each dyn
+    // name it interns twice, are there before its first group.
+    const dstd::Vector<AggSpec> specs{{AggOp::Count, -1, "n"}};
+    AggStatePtr plain = agg_new(specs);
+    CHECK(spill::fold_bytes(*plain, 0, {}, {}, 0, 0) > 0);
+    AggStatePtr dyn = agg_new(specs, {{AggOp::Sum, 0.0, "s_"}});
+    constexpr std::size_t NAMES = 100;
+    constexpr std::size_t NAME_BYTES = NAMES * 1000;
+    const std::size_t none = spill::fold_bytes(*dyn, 0, {}, {}, 0, 0);
+    const std::size_t named =
+        spill::fold_bytes(*dyn, 0, {}, {}, NAMES, NAME_BYTES);
+    CHECK(named >= none + 2 * NAME_BYTES);
+}
+
+namespace {
+
+// A parallel-safe UDAF whose state is 256 bytes a group: the first slot sums.
+struct WideState {
+    static constexpr const char* NAME = "cap_wide_state";
+    static constexpr UdafFlag FLAGS = UdafFlag::ParallelSafe;
+    struct State {
+        std::int64_t slots[32] = {};
+    };
+
+    static dstd::Result<dstd::UniquePtr<WideState>> bind(UdfBind& bind) {
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<WideState>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch& batch) const {
+        const dstd::Span<const std::int64_t> in =
+            batch.arg(0).values<std::int64_t>();
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i])
+                s->slots[0] += in[static_cast<std::size_t>(i)];
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.slots[0] += from.slots[0];
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->slots[0]);
+        return Column::from_int64(std::move(out));
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a lazy group-by of a wide UDAF state admits each fold") {
+    // Every row is a new group, so each partial holds a 256-byte UDAF state a
+    // row beside the built-in sums: a cap spills, folds in parts or refuses.
+    auto reg = make_udaf<WideState>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t N = std::int64_t{1} << 17;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = (r * 7919) % N;
+        v_v[static_cast<std::size_t>(r)] = r % 13;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    auto collect = [&] {
+        return default_runtime()
+            .submit(frame.lazy()
+                        .group_by("k", {udaf_agg(WideState::NAME, "v", "w"),
+                                        GroupAgg{Agg::Sum, "v", "sum"}})
+                        .collect(4096))
+            .get();
+    };
+    const auto [refused, folded] =
+        sweep(collect, std::size_t{4} << 20, std::size_t{4} << 20,
+              std::size_t{1} << 30);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+}
+
+TEST_CASE("an eager sketch quantile whose sketches grow admits each fold") {
+    // Each late group takes a sketch of 1 and one of 1e15, so its store grows
+    // to nearly all its bins: past the one-value sketch the hash route counts.
+    constexpr std::int64_t FEW = std::int64_t{1} << 14;
+    constexpr std::int64_t LATE_GROUPS = std::int64_t{1} << 15;
+    constexpr std::int64_t N = FEW + 2 * LATE_GROUPS;
+    auto cell = [](double v) {
+        DDSketch sk;
+        sk.add(v);
+        const auto bytes = sk.serialize();
+        return dstd::base64_encode(bytes.data(), bytes.size());
+    };
+    const dstd::String low = cell(1.0);
+    const dstd::String high = cell(1e15);
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::StringView> v_s(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        const std::int64_t late = r - FEW;
+        v_k[i] = r < FEW ? r % 16 : FEW + late % LATE_GROUPS;
+        v_s[i] = dstd::StringView(r < FEW || late < LATE_GROUPS ? low : high);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::strings(
+        dstd::Span<const dstd::StringView>(v_s.data(), v_s.size())));
+    const dstd::Vector<GroupAgg> aggs{
+        GroupAgg{Agg::SketchQuantile, "s", "q_s", 0.5}};
+    auto group = [&] { return frame.group_by("k", aggs); };
+    const auto [refused, folded] =
+        sweep(group, std::size_t{8} << 20, std::size_t{16} << 20,
+              std::size_t{1} << 30);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+}
+
+TEST_CASE("a fold reads a dictionary of decimals as their values") {
+    // A cast keeps a dictionary a dictionary: its child becomes Float64, and
+    // the fold, which reads a Float64 value column as its rows' doubles, must
+    // see the rows, not the codes.
+    constexpr std::int64_t N = 1000;
+    constexpr std::int64_t VALUES = 4;
+    auto* d = new dftu_series();
+    d->type = TypeId::Decimal128;
+    d->set_decimal(38, 2);
+    d->length = VALUES;
+    d->data = new_buffer(static_cast<std::size_t>(VALUES) * 16);
+    std::uint8_t* at = writable(d->data);
+    for (std::int64_t v = 0; v < VALUES; ++v) {
+        const std::int64_t lo = (v + 1) * 100;
+        const std::int64_t hi = 0;
+        std::memcpy(at + v * 16, &lo, 8);
+        std::memcpy(at + v * 16 + 8, &hi, 8);
+    }
+    dstd::Vector<std::int32_t> codes(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> want(10, 0.0);
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        codes[i] = static_cast<std::int32_t>(r % VALUES);
+        v_k[i] = r % 10;
+        want[static_cast<std::size_t>(r % 10)] +=
+            static_cast<double>(r % VALUES + 1);
+    }
+    Series dict = Series::flat(TypeId::Int32, codes.data(), N, nullptr);
+    dftu_series* h = dict.handle();
+    h->type = TypeId::Decimal128;
+    h->set_decimal(38, 2);
+    h->encoding = Encoding::Dictionary;
+    h->set_child(adopt_series(d));
+    const Series k = Series::flat_i64(v_k.data(), N);
+
+    AggStatePtr st = agg_new({{AggOp::Sum, 0, "s"}});
+    const dstd::Vector<const Series*> keys{&k};
+    const dstd::Vector<const Series*> values{&dict};
+    REQUIRE(agg_accumulate(*st, keys, values).has_value());
+    const DataFrame out = agg_finalize(*st, "k");
+    REQUIRE(out.num_rows() == 10);
+    const Series key = out.column("k").materialize();
+    const Series sum = out.column("s").materialize();
+    REQUIRE(sum.type() == TypeId::Float64);
+    for (std::int64_t g = 0; g < 10; ++g) {
+        CAPTURE(g);
+        const auto kv = static_cast<std::size_t>(key.data<std::int64_t>()[g]);
+        CHECK(sum.data<double>()[g] == doctest::Approx(want[kv]));
+    }
+}
+
+TEST_CASE("a chunk fold of a decimal value admits its float copy") {
+    // collect_group_state feeds each chunk to agg_accumulate_chunk, which
+    // casts a Decimal value to a Float64 copy of the chunk before it folds.
+    constexpr std::int64_t N = std::int64_t{1} << 21;
+    auto* d = new dftu_series();
+    d->type = TypeId::Decimal128;
+    d->set_decimal(38, 2);
+    d->length = N;
+    d->data = new_buffer(static_cast<std::size_t>(N) * 16);
+    std::uint8_t* at = writable(d->data);
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = r % 1024;
+        const std::int64_t lo = r % 1000;
+        const std::int64_t hi = 0;
+        std::memcpy(at + r * 16, &lo, 8);
+        std::memcpy(at + r * 16 + 8, &hi, 8);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "d"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series{d});
+    auto fold = [&]() -> dstd::Result<DataFrame> {
+        auto st = default_runtime()
+                      .submit(frame.lazy().collect_group_state(
+                          {"k"}, {GroupAgg{Agg::Sum, "d", "s"}}, {}, {}, N))
+                      .get();
+        if (!st) return st.error();
+        return agg_finalize(**st, "k");
+    };
+    const auto [refused, folded] =
+        sweep(fold, std::size_t{2} << 20, std::size_t{2} << 20,
+              std::size_t{256} << 20);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+}
+
+TEST_CASE("a lazy duplicate flag sorts its rows when a fold is refused") {
+    // A struct key with long field names is far wider than its values. When
+    // the room cannot fold the counts, the flags come from a sort of the
+    // spooled rows instead of an OutOfMemory.
+    constexpr std::int64_t N = std::int64_t{1} << 17;
+    constexpr std::size_t FIELDS = 8;
+    constexpr std::size_t NAME_BYTES = 128;
+    dstd::Vector<dstd::Vector<std::int64_t>> cols(FIELDS);
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<Series> children;
+    for (std::size_t f = 0; f < FIELDS; ++f) {
+        dstd::String name(NAME_BYTES, 'f');
+        name[0] = static_cast<char>('a' + f);
+        names.push_back(std::move(name));
+        cols[f].resize(static_cast<std::size_t>(N));
+        for (std::int64_t r = 0; r < N; ++r)
+            cols[f][static_cast<std::size_t>(r)] =
+                r % 2 == 0 ? r : r - 1 + static_cast<std::int64_t>(f);
+        children.push_back(Series::flat_i64(cols[f].data(), N));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"s"});
+    frame.columns.push_back(Series::structs(names, std::move(children)));
+    for (const bool unique : {false, true}) {
+        CAPTURE(unique);
+        auto collect = [&] {
+            LazyFrame lazy = frame.lazy();
+            LazyFrame flags = unique ? lazy.is_unique() : lazy.is_duplicated();
+            return default_runtime().submit(flags.collect(16384)).get();
+        };
+        auto free = collect();
+        REQUIRE(free.has_value());
+        const Series want = free->columns[0].materialize();
+        // A low room refuses; the last room folds by the sort.
+        for (const std::size_t mib : {16, 64, 192}) {
+            CAPTURE(mib);
+            const std::size_t base = heap_base();
+            dstd::Result<DataFrame> tight = [&] {
+                const CapGuard cap(base + (mib << 20));
+                return collect();
+            }();
+            if (mib < 192 && !tight) {
+                CHECK(tight.error().condition() ==
+                      dstd::Condition::OutOfMemory);
+                continue;
+            }
+            REQUIRE(tight.has_value());
+            REQUIRE(tight->num_rows() == N);
+            const Series got = tight->columns[0].materialize();
+            std::int64_t diff = 0;
+            const std::uint8_t* a = got.data<std::uint8_t>();
+            const std::uint8_t* b = want.data<std::uint8_t>();
+            for (std::int64_t r = 0; r < N; ++r)
+                diff += got.is_null(r) != want.is_null(r) ||
+                        ((a[r >> 3] ^ b[r >> 3]) >> (r & 7) & 1) != 0;
+            CHECK(diff == 0);
+        }
+    }
+}
+
+TEST_CASE("a lazy filter over dictionary text asks room for its kept rows") {
+    // A filter keeps about half the rows of a dictionary of long values. The
+    // kept copy, one value a row, is admitted at the kept rows' size, not at
+    // the whole morsel's, so a low room still folds.
+    constexpr std::int64_t N = std::int64_t{1} << 20;
+    constexpr std::int64_t VALUES = 8;
+    constexpr std::size_t VALUE_BYTES = 4096;
+    dstd::String text(static_cast<std::size_t>(VALUES) * VALUE_BYTES, 'x');
+    dstd::Vector<dstd::StringView> v_d;
+    for (std::int64_t d = 0; d < VALUES; ++d) {
+        text[static_cast<std::size_t>(d) * VALUE_BYTES] =
+            static_cast<char>('a' + d);
+        v_d.push_back(dstd::StringView(
+            text.data() + static_cast<std::size_t>(d) * VALUE_BYTES,
+            VALUE_BYTES));
+    }
+    dstd::Vector<std::int32_t> v_c(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_w(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_c[i] = static_cast<std::int32_t>(r % VALUES);
+        v_k[i] = r % 64;
+        v_w[i] = static_cast<double>(r % 100) / 100.0;
+    }
+    Series words = Series::flat(TypeId::Int32, v_c.data(), N, nullptr);
+    {
+        Series dict = Series::strings(
+            dstd::Span<const dstd::StringView>(v_d.data(), v_d.size()));
+        dftu_series* h = words.handle();
+        h->type = TypeId::String;
+        h->params = TypeParams{};
+        h->encoding = Encoding::Dictionary;
+        h->set_child(adopt_series(dict.release()));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s", "w"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(words.share());
+    frame.columns.push_back(Series::flat_f64(v_w.data(), N));
+    auto run = [&] {
+        const Scalar at{dataframe::detail::expr_scalar_d(0.5)};
+        dstd::Vector<GroupAgg> aggs;
+        aggs.push_back(GroupAgg{Agg::Last, "s", "last_s"});
+        aggs.push_back(GroupAgg{Agg::Sum, "w", "sum_w"});
+        const LazyFrame plan = frame.lazy()
+                                   .filter(expr_cmp(CmpOp::Lt, col(2), at))
+                                   .group_by("k", std::move(aggs));
+        return default_runtime().submit(plan.collect(16384)).get();
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{16} << 20, std::size_t{16} << 20,
+              std::size_t{3} << 30, 1);
+    // Every morsel in flight once asked for its copy, so the first fold
+    // came past 2 GiB of room.
+    CHECK(folded == 1);
+    CHECK(refused <= 16);
+}
+
+TEST_CASE("a lazy pivot of long text admits its copies") {
+    // The pivot joins, cuts and widens its sorted cells. Under a hard cap
+    // each copy is asked first, so a run gives the free run's cells or
+    // refuses with OutOfMemory.
+    constexpr std::int64_t N = std::int64_t{1} << 13;
+    constexpr std::size_t VALUE_BYTES = 16384;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_p(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = r % 1024;
+        v_p[i] = dstd::String(1, static_cast<char>('a' + r % 4));
+        v_v[i] = dstd::String(VALUE_BYTES, static_cast<char>('a' + r % 26));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "p", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::strings(v_p));
+    frame.columns.push_back(Series::strings(v_v));
+    for (const char* agg : {"first", "count"}) {
+        CAPTURE(agg);
+        auto run = [&] {
+            return default_runtime()
+                .submit(frame.lazy().pivot("k", "p", "v", agg).collect(4096))
+                .get();
+        };
+        auto free = run();
+        REQUIRE(free.has_value());
+        REQUIRE(free->num_rows() == 1024);
+        std::size_t refused = 0;
+        std::size_t folded = 0;
+        for (std::size_t room = std::size_t{8} << 20;
+             room <= (std::size_t{1} << 30) && folded < 3;
+             room += std::size_t{16} << 20) {
+            CAPTURE(room);
+            const std::size_t base = heap_base();
+            dstd::Result<DataFrame> tight = [&] {
+                const CapGuard cap(base + room);
+                return run();
+            }();
+            if (!tight) {
+                CHECK(tight.error().condition() ==
+                      dstd::Condition::OutOfMemory);
+                ++refused;
+                continue;
+            }
+            ++folded;
+            REQUIRE(tight->num_rows() == free->num_rows());
+            REQUIRE(tight->columns.size() == free->columns.size());
+            std::int64_t diff = 0;
+            for (std::size_t c = 0; c < free->columns.size(); ++c) {
+                const Series a = tight->columns[c].materialize();
+                const Series b = free->columns[c].materialize();
+                for (std::int64_t r = 0; r < b.length(); ++r) {
+                    if (b.type() == TypeId::Int64)
+                        diff += a.data<std::int64_t>()[r] !=
+                                b.data<std::int64_t>()[r];
+                    else
+                        diff += a.string_at(r) != b.string_at(r);
+                }
+            }
+            CHECK(diff == 0);
+        }
+        CHECK(folded > 0);
+        CHECK(refused > 0);
+    }
+}
+
+TEST_CASE("a lazy group-by of a wide struct admits its slices") {
+    // A struct slice is gathered FLAT. A fold that cuts a morsel the room
+    // cannot take in halves asks for each half's copy first.
+    constexpr std::int64_t N = std::int64_t{1} << 18;
+    constexpr std::size_t VALUE_BYTES = 1024;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_w(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_t(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = r % 64;
+        v_w[i] = r;
+        v_t[i] = dstd::String(VALUE_BYTES, static_cast<char>('a' + r % 26));
+    }
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::strings(v_t));
+    fields.push_back(Series::flat_i64(v_w.data(), N));
+    const dstd::Vector<dstd::String> names{"t", "w"};
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::structs(names, std::move(fields)));
+    auto run = [&] {
+        dstd::Vector<GroupAgg> aggs;
+        aggs.push_back(GroupAgg{Agg::First, "s", "first_s"});
+        aggs.push_back(GroupAgg{Agg::Count, "k", "n"});
+        return default_runtime()
+            .submit(frame.lazy().group_by("k", std::move(aggs)).collect(N))
+            .get();
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{16} << 20, std::size_t{16} << 20,
+              std::size_t{2} << 30, 2);
+    CHECK(folded > 0);
+    CHECK(refused > 0);
+}
+
+TEST_CASE("a lazy UDAF over dictionary text admits its argument copy") {
+    // A UDAF reads its arguments FLAT: a dictionary of long values made FLAT
+    // takes one value a row, asked first under a hard cap.
+    auto reg = make_udaf<TextBytes>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t N = std::int64_t{1} << 20;
+    constexpr std::int64_t VALUES = 8;
+    constexpr std::size_t VALUE_BYTES = 4096;
+    dstd::String text(static_cast<std::size_t>(VALUES) * VALUE_BYTES, 'x');
+    dstd::Vector<dstd::StringView> v_d;
+    for (std::int64_t d = 0; d < VALUES; ++d)
+        v_d.push_back(dstd::StringView(
+            text.data() + static_cast<std::size_t>(d) * VALUE_BYTES,
+            VALUE_BYTES));
+    dstd::Vector<std::int32_t> v_c(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_c[static_cast<std::size_t>(r)] =
+            static_cast<std::int32_t>(r % VALUES);
+        v_k[static_cast<std::size_t>(r)] = r % 64;
+    }
+    Series words = Series::flat(TypeId::Int32, v_c.data(), N, nullptr);
+    {
+        Series dict = Series::strings(
+            dstd::Span<const dstd::StringView>(v_d.data(), v_d.size()));
+        dftu_series* h = words.handle();
+        h->type = TypeId::String;
+        h->params = TypeParams{};
+        h->encoding = Encoding::Dictionary;
+        h->set_child(adopt_series(dict.release()));
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "s"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(words.share());
+    auto run = [&] {
+        return default_runtime()
+            .submit(frame.lazy()
+                        .group_by("k", {udaf_agg(TextBytes::NAME, "s", "b")})
+                        .collect(65536))
+            .get();
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{16} << 20, std::size_t{32} << 20,
+              std::size_t{3} << 30, 2);
+    CHECK(folded > 0);
+    CHECK(refused > 0);
+}
+
+TEST_CASE("a named percentile read back fits a small spare room") {
+    // A named percentile writes a few bytes a sketch and reads back a whole
+    // one. With the cap's spare room cut to 8 MiB, a read back that counts
+    // too little of that growth ends the process.
+    struct SpareGuard {
+        SpareGuard() { memory::detail::set_fallible_reserve_max(8 << 20); }
+        ~SpareGuard() { memory::detail::set_fallible_reserve_max(64 << 20); }
+    } spare;
+    constexpr std::int64_t N = std::int64_t{1} << 18;
+    constexpr std::int64_t KEYS_N = N / 2;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_x(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_y(static_cast<std::size_t>(N));
+    std::uint64_t s = 5;
+    for (std::int64_t r = 0; r < N; ++r) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = static_cast<std::int64_t>((s >> 20) % KEYS_N);
+        v_x[i] = static_cast<double>(s >> 11) * 0x1p-53;
+        v_y[i] = static_cast<double>((s >> 7) & 0xffff);
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "arg.x", "arg.y"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_f64(v_x.data(), N));
+    frame.columns.push_back(Series::flat_f64(v_y.data(), N));
+    auto run = [&] {
+        dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0}};
+        dstd::Vector<AggDynSpec> dyn{{AggOp::Pct, 0.5, "p_"}};
+        const dstd::Vector<dstd::String> keys{"k"};
+        const LazyFrame plan = frame.lazy().group_by(keys, aggs, dyn, "arg.");
+        return default_runtime().submit(plan.collect(16384)).get();
+    };
+    auto free = run();
+    REQUIRE(free.has_value());
+    const dstd::Vector<double> want = column_sums(*free);
+    std::size_t spilled = 0;
+    for (std::size_t room = std::size_t{8} << 20;
+         room <= (std::size_t{1} << 30) && spilled == 0;
+         room += std::size_t{8} << 20) {
+        CAPTURE(room);
+        const std::size_t base = heap_base();
+        const std::uint64_t spills = lazy_internal::group_by_spills();
+        dstd::Result<DataFrame> tight = [&] {
+            const CapGuard cap(base + room);
+            return run();
+        }();
+        if (!tight) {
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        const dstd::Vector<double> got = column_sums(*tight);
+        REQUIRE(got.size() == want.size());
+        for (std::size_t c = 0; c < got.size(); ++c)
+            CHECK(std::fabs(got[c] - want[c]) <= 1e-9 * std::fabs(want[c]));
+        spilled += lazy_internal::group_by_spills() != spills ? 1 : 0;
+    }
+    CHECK(spilled > 0);
+}
+
+TEST_CASE("a lazy filter that keeps one long value asks room for all of it") {
+    // One value holds nearly all of a text column's bytes. The kept rows'
+    // copy is asked at the column's whole size, not at a mean row a row.
+    constexpr std::int64_t N = std::int64_t{1} << 16;
+    constexpr std::size_t LONG_BYTES = std::size_t{96} << 20;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<double> v_w(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_t(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = r % 64;
+        v_w[i] = r % 2 == 0 ? 0.0 : 1.0;
+        v_t[i] = dstd::String(8, static_cast<char>('a' + r % 26));
+    }
+    v_t[0] = dstd::String(LONG_BYTES, 'z');
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "t", "w"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::strings(v_t));
+    frame.columns.push_back(Series::flat_f64(v_w.data(), N));
+    v_t.clear();
+    // Group 0 keeps row 0 first, so its first_t is the long value.
+    std::size_t long_kept = 0;
+    std::size_t results = 0;
+    auto run = [&] {
+        const Scalar at{dataframe::detail::expr_scalar_d(0.5)};
+        dstd::Vector<GroupAgg> aggs;
+        aggs.push_back(GroupAgg{Agg::First, "t", "first_t"});
+        aggs.push_back(GroupAgg{Agg::Count, "k", "n"});
+        const LazyFrame plan = frame.lazy()
+                                   .filter(expr_cmp(CmpOp::Lt, col(2), at))
+                                   .group_by("k", std::move(aggs));
+        auto out = default_runtime().submit(plan.collect(N)).get();
+        if (out) {
+            ++results;
+            const Series k = out->column("k").materialize();
+            const Series t = out->column("first_t");
+            for (std::int64_t r = 0; r < k.length(); ++r)
+                if (k.data<std::int64_t>()[r] == 0) {
+                    const dstd::StringView v = t.string_at(r);
+                    long_kept +=
+                        v.size() == LONG_BYTES && v.find_first_not_of('z') ==
+                                                      dstd::StringView::npos
+                            ? 1
+                            : 0;
+                }
+        }
+        return out;
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{16} << 20, std::size_t{16} << 20,
+              std::size_t{2} << 30, 2);
+    CHECK(folded > 0);
+    CHECK(refused > 0);
+    CHECK(long_kept == results);
+}
+
+TEST_CASE("a lazy take that repeats a long list row asks room for each copy") {
+    // Row 0 holds a list of 2^22 values; the take repeats it 16 times, so the
+    // gather copies 16 times its children.
+    constexpr std::int64_t N = 64;
+    constexpr std::int32_t LONG_ROW = std::int32_t{1} << 22;
+    constexpr std::int64_t REPEATS = 16;
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(N) + 1);
+    offs[0] = 0;
+    for (std::int64_t r = 0; r < N; ++r)
+        offs[static_cast<std::size_t>(r) + 1] =
+            offs[static_cast<std::size_t>(r)] + (r == 0 ? LONG_ROW : 1);
+    const auto children = static_cast<std::size_t>(offs.back());
+    dstd::Vector<std::int64_t> vals(children);
+    for (std::size_t i = 0; i < children; ++i)
+        vals[i] = static_cast<std::int64_t>(i);
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) v_k[static_cast<std::size_t>(r)] = r;
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "l"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::list(
+        offs,
+        Series::flat_i64(vals.data(), static_cast<std::int64_t>(children))));
+    vals.clear();
+    // Each result holds the long row REPEATS times, then row 1, whole.
+    std::size_t whole = 0;
+    std::size_t results = 0;
+    auto run = [&] {
+        dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(REPEATS), 0);
+        idx.push_back(1);
+        const LazyFrame plan = frame.lazy().take(std::move(idx));
+        auto out = default_runtime().submit(plan.collect(N)).get();
+        if (out) {
+            ++results;
+            const bool ok = list_rows_match(
+                out->column("l"), REPEATS + 1,
+                [&](std::int64_t r) {
+                    return r < REPEATS ? std::int64_t{LONG_ROW} : 1;
+                },
+                [&](std::int64_t r, std::int64_t j) {
+                    return r < REPEATS ? j : std::int64_t{LONG_ROW};
+                });
+            whole += ok ? 1 : 0;
+        }
+        return out;
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{32} << 20, std::size_t{64} << 20,
+              std::size_t{3} << 30, 1);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+    CHECK(whole == results);
+}
+
+TEST_CASE("a lazy take of a list over a constant chunk asks room for it") {
+    // Row 0 holds two values, and each later row two values of one CONSTANT
+    // chunk of 2^22. Row 0 and the last row taken in turn read both chunks;
+    // each copy asks its room or refuses.
+    constexpr std::int64_t HEAD = 2;
+    constexpr std::int64_t BIG = std::int64_t{1} << 22;
+    constexpr std::int64_t N = 1 + BIG / HEAD;
+    constexpr std::int64_t REPEATS = 64;
+    constexpr std::int64_t FILL = 7;
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(N) + 1);
+    for (std::int64_t r = 0; r <= N; ++r)
+        offs[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r * HEAD);
+    const dstd::Vector<std::int64_t> head{10, 11};
+    Series big = Series::flat_i64(&FILL, 1);
+    big.handle()->encoding = Encoding::Constant;
+    big.handle()->length = BIG;
+    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+    chunks.push_back(
+        adopt_series(Series::flat_i64(head.data(), HEAD).release()));
+    chunks.push_back(adopt_series(big.release()));
+    Series child{make_chunked(std::move(chunks))};
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"l"});
+    frame.columns.push_back(Series::list(offs, std::move(child)));
+    REQUIRE(frame.columns[0].handle()->child()->encoding == Encoding::Chunked);
+    // A gather may join the child whole, the CONSTANT chunk expanded, so the
+    // take asks at least that much.
+    CHECK(spill::take_bytes(frame.columns[0], REPEATS, N) >=
+          static_cast<std::size_t>(BIG) * sizeof(std::int64_t));
+    std::size_t whole = 0;
+    std::size_t results = 0;
+    auto run = [&] {
+        dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(REPEATS));
+        for (std::size_t i = 0; i < idx.size(); ++i)
+            idx[i] = i % 2 == 0 ? 0 : N - 1;
+        const LazyFrame plan = frame.lazy().take(std::move(idx));
+        auto out = default_runtime().submit(plan.collect(REPEATS)).get();
+        if (out) {
+            ++results;
+            const bool ok = list_rows_match(
+                out->column("l"), REPEATS, [&](std::int64_t) { return HEAD; },
+                [&](std::int64_t r, std::int64_t j) {
+                    return r % 2 == 0 ? head[static_cast<std::size_t>(j)]
+                                      : FILL;
+                });
+            whole += ok ? 1 : 0;
+        }
+        return out;
+    };
+    const auto [refused, folded] =
+        sweep(run, std::size_t{1} << 20, std::size_t{4} << 20,
+              std::size_t{1} << 30, 1);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+    CHECK(whole == results);
+}
+
+TEST_CASE("the list check reads a chunked list part by part") {
+    // Rows {0}, {1, 2} in one part and {3} in the next.
+    const dstd::Vector<std::int64_t> a{0, 1, 2};
+    const dstd::Vector<std::int64_t> b{3};
+    const dstd::Vector<std::int32_t> a_offs{0, 1, 3};
+    const dstd::Vector<std::int32_t> b_offs{0, 1};
+    dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+    parts.push_back(adopt_series(
+        Series::list(a_offs, Series::flat_i64(
+                                 a.data(), static_cast<std::int64_t>(a.size())))
+            .release()));
+    parts.push_back(adopt_series(
+        Series::list(b_offs, Series::flat_i64(
+                                 b.data(), static_cast<std::int64_t>(b.size())))
+            .release()));
+    const Series l{make_chunked(std::move(parts))};
+    REQUIRE(l.handle()->encoding == Encoding::Chunked);
+    constexpr std::int64_t ROWS = 3;
+    const std::int64_t starts[ROWS + 1] = {0, 1, 3, 4};
+    auto len = [&](std::int64_t r) { return starts[r + 1] - starts[r]; };
+    auto value = [&](std::int64_t r, std::int64_t j) { return starts[r] + j; };
+    CHECK(list_rows_match(l, ROWS, len, value));
+    CHECK_FALSE(list_rows_match(l, ROWS - 1, len, value));
+    CHECK_FALSE(list_rows_match(
+        l, ROWS, len,
+        [&](std::int64_t r, std::int64_t j) { return value(r, j) + 1; }));
+}

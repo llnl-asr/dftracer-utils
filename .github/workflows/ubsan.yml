@@ -13,7 +13,9 @@ jobs:
       actions: read
     name: UBSan (dataframe and coro tests)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # The capped group-by tests share one lock and run one at a time, about
+    # 110 minutes under the sanitizer, so the build needs room on top.
+    timeout-minutes: 180
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache

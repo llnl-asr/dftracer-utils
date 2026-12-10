@@ -645,7 +645,14 @@ static dftu_series* gather_list_w(const dftu_series& base, const Idx* idx,
                                   std::int64_t n, const IdxInfo& info) {
     const Off* boff =
         reinterpret_cast<const Off*>(offsets_of<Off>(base).data());
+    // The child index is sized first, so it never grows by doubling.
+    std::size_t children = 0;
+    for (std::int64_t i = 0; i < n; ++i)
+        if (idx[i] >= 0 && boff[idx[i] + 1] > boff[idx[i]])
+            children += static_cast<std::size_t>(boff[idx[i] + 1]) -
+                        static_cast<std::size_t>(boff[idx[i]]);
     dftracer::utils::dstd::Vector<std::int64_t> child_idx;
+    child_idx.reserve(children);
     dftracer::utils::dstd::Vector<Off> offsets{0};
     offsets.reserve(static_cast<std::size_t>(n) + 1);
     for (std::int64_t i = 0; i < n; ++i) {

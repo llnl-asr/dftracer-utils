@@ -306,13 +306,21 @@ dstd::Result<DataFrame> frame_from_morsel(
 // surviving set of an already-ordered column - it cannot move one kept row
 // before another - so the ordering claim on the input survives unchanged.
 MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
-    // Under the hard cap the kept rows' copy, at most the morsel made FLAT,
-    // is asked first; the heap counts it once it is made.
+    // Under the hard cap the kept rows' copy made FLAT is asked first; the
+    // heap counts it once it is made.
     memory::Reservation kept_room;
-    if (memory::config().hard_cap != 0) {
-        std::size_t need = 0;
+    if (memory::config().hard_cap != 0 && m.rows > 0) {
+        dstd::Vector<std::uint8_t> bits(
+            static_cast<std::size_t>((m.rows + 7) / 8), 0);
+        mask_row_bits(*mask.handle(), 0, m.rows, bits.data());
+        const std::size_t kept =
+            dstd::bits::popcount_bytes(bits.data(), bits.size());
+        const auto rows = static_cast<std::size_t>(m.rows);
+        // The kept rows' index, then each column's copy.
+        std::size_t need = dstd::bits::mul_sat(kept, sizeof(std::int64_t));
         for (const Series& c : m.columns)
-            need = dstd::bits::add_sat(need, spill::flat_bytes(c));
+            need = dstd::bits::add_sat(need,
+                                       spill::part_flat_bytes(c, kept, rows));
         kept_room = memory::detail::current_pool().try_reserve(need);
         if (!kept_room)
             return dstd::Unexpected(
@@ -685,8 +693,8 @@ class SliceCursor : public Cursor {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) co_return dstd::nullopt;
-            dstd::Optional<Morsel> windowed = apply(*m);
-            if (windowed) co_return windowed;
+            MorselResult windowed = apply(*m);
+            if (!windowed || *windowed) co_return windowed;
         }
         co_return dstd::nullopt;
     }
@@ -703,8 +711,8 @@ class SliceCursor : public Cursor {
                 out = std::move(m);
                 return true;
             }
-            dstd::Optional<Morsel> windowed = apply(**m);
-            if (windowed) {
+            MorselResult windowed = apply(**m);
+            if (!windowed || *windowed) {
                 out = std::move(windowed);
                 return true;
             }
@@ -714,14 +722,16 @@ class SliceCursor : public Cursor {
     }
 
    private:
-    dstd::Optional<Morsel> apply(const Morsel& m) {
+    MorselResult apply(const Morsel& m) {
         const std::int64_t start = seen_;
         seen_ += m.rows;
         const std::int64_t w_start = std::max(offset_, start);
         const std::int64_t w_end = std::min(end_, seen_);
-        if (w_end <= w_start) return dstd::nullopt;
+        if (w_end <= w_start) return dstd::Optional<Morsel>{};
+        auto part = try_slice_morsel(m, w_start - start, w_end - w_start);
+        if (!part) return part.error();
         emitted_ += w_end - w_start;
-        return slice_morsel(m, w_start - start, w_end - w_start);
+        return dstd::Optional<Morsel>(std::move(*part));
     }
 
     dstd::UniquePtr<Cursor> in_;
@@ -797,6 +807,24 @@ class TailCursor : public Cursor {
     MorselResult finish() {
         if (buf_.empty()) return dstd::Optional<Morsel>{};
         const std::size_t ncols = buf_.front().columns.size();
+        // Under the hard cap the join of the held rows is asked first: a
+        // column not FLAT is made FLAT, then joined.
+        memory::Reservation room;
+        if (memory::config().hard_cap != 0) {
+            constexpr std::size_t JOIN_COPIES = 2;
+            std::size_t need = 0;
+            for (const Morsel& m : buf_)
+                for (const Series& c : m.columns)
+                    need = dstd::bits::add_sat(
+                        need,
+                        dstd::bits::mul_sat(spill::flat_bytes(c), JOIN_COPIES));
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room)
+                return dstd::Unexpected(
+                    dstd::Error::from_format<"tail: no memory for {} bytes "
+                                             "to join the last rows">(
+                        dstd::Condition::OutOfMemory, need));
+        }
         Morsel out;
         out.rows = total_;
         out.columns.reserve(ncols);
@@ -808,7 +836,13 @@ class TailCursor : public Cursor {
             if (!joined) return joined.error();
             out.columns.push_back(std::move(*joined));
         }
-        if (total_ > n_) return slice_morsel(out, total_ - n_, n_);
+        // The heap counts the joined rows now.
+        room.release();
+        if (total_ > n_) {
+            auto tail = try_slice_morsel(out, total_ - n_, n_);
+            if (!tail) return tail.error();
+            return dstd::Optional<Morsel>(std::move(*tail));
+        }
         return out;
     }
 
@@ -1111,11 +1145,12 @@ class ReshapeCursor : public Cursor {
         auto fill_task = feed_.fill(*in_, max_rows);
         const auto filled = co_await std::move(fill_task).or_fail();
         if (!filled) co_return dstd::nullopt;
-        co_return frame_op(
-            feed_.take(static_cast<Derived*>(this)->rows_to_take(max_rows)),
-            sch_names_, [&](DataFrame f) {
-                return static_cast<Derived*>(this)->reshape(std::move(f));
-            });
+        auto part =
+            feed_.try_take(static_cast<Derived*>(this)->rows_to_take(max_rows));
+        if (!part) co_return part.error();
+        co_return frame_op(std::move(*part), sch_names_, [&](DataFrame f) {
+            return static_cast<Derived*>(this)->reshape(std::move(f));
+        });
     }
 
     // Without a budget a morsel is reshaped whole.
@@ -1632,27 +1667,113 @@ class NodeCursor final : public Cursor {
     dstd::UniquePtr<Cursor> out_;
 };
 
+// The most the row keys of `m` take as text: a row's key holds its cells as
+// text, and a struct cell also writes its marks and each field's length and
+// name.
+std::size_t row_key_bytes(const Morsel& m) {
+    constexpr std::size_t CELL_TEXT = 24;
+    constexpr std::size_t STRUCT_MARKS = 2;
+    auto cell_bytes = [](auto& self, const Series& c) -> std::size_t {
+        if (c.type() != TypeId::Struct) return CELL_TEXT;
+        std::size_t bytes = STRUCT_MARKS;
+        for (std::int64_t f = 0; f < c.num_children(); ++f)
+            bytes += sizeof(std::int32_t) + c.field_name(f).size() +
+                     self(self, c.child(f));
+        return bytes;
+    };
+    std::size_t row = 2 * sizeof(dstd::String);
+    for (const Series& c : m.columns)
+        row = dstd::bits::add_sat(row, cell_bytes(cell_bytes, c));
+    std::size_t text =
+        dstd::bits::mul_sat(static_cast<std::size_t>(m.rows), row);
+    for (const Series& c : m.columns)
+        text = dstd::bits::add_sat(text, spill::flat_bytes(c));
+    return text;
+}
+
 class RowKeyCursor : public Cursor {
    public:
     explicit RowKeyCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        dstd::Vector<dstd::String> keys(static_cast<std::size_t>(m->rows));
+        if (off_ == held_.rows) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) co_return dstd::nullopt;
+            if (m->rows == 0) {
+                Morsel out;
+                out.columns.push_back(
+                    Series::strings(dstd::Span<const dstd::String>{}));
+                co_return out;
+            }
+            held_ = std::move(*m);
+            off_ = 0;
+            key_bytes_ = UNKNOWN;
+        }
+        // Under the hard cap the keys, as a list, then joined, then a
+        // column, are admitted first at the mean row size: a morsel the room
+        // cannot take goes out in parts, and a part whose keys pass that size
+        // ends early or asks for the rest.
+        constexpr std::size_t KEY_COPIES = 3;
+        const bool capped = memory::config().hard_cap != 0;
+        if (capped && key_bytes_ == UNKNOWN) key_bytes_ = row_key_bytes(held_);
+        std::int64_t n = held_.rows - off_;
+        memory::Reservation room;
+        while (capped) {
+            const std::size_t need = dstd::bits::mul_sat(
+                key_bytes_ / static_cast<std::size_t>(held_.rows) + 1,
+                KEY_COPIES * static_cast<std::size_t>(n));
+            room = memory::detail::current_pool().try_reserve(need);
+            if (room) break;
+            if (n == 1) co_return keys_out_of_memory(need);
+            n /= 2;
+        }
+        dstd::Vector<dstd::String> keys;
+        keys.reserve(static_cast<std::size_t>(n));
         KeyRefusal refusal;
-        for (std::int64_t i = 0; i < m->rows; ++i)
-            keys[static_cast<std::size_t>(i)] = row_key(m->columns, i, refusal);
+        std::size_t text = 0;
+        for (std::int64_t i = 0; i < n; ++i) {
+            keys.push_back(row_key(held_.columns, off_ + i, refusal));
+            text += keys.back().size();
+            if (capped && dstd::bits::mul_sat(text, KEY_COPIES) > room.bytes())
+                break;
+        }
         if (refusal.refused()) co_return refusal.error();
+        memory::Reservation more;
+        if (capped && dstd::bits::mul_sat(text, KEY_COPIES) > room.bytes()) {
+            const std::size_t rest =
+                dstd::bits::mul_sat(text, KEY_COPIES) - room.bytes();
+            more = memory::detail::current_pool().try_reserve(rest);
+            if (!more) co_return keys_out_of_memory(rest);
+        }
+        n = static_cast<std::int64_t>(keys.size());
         Morsel out;
-        out.rows = m->rows;
+        out.rows = n;
         out.columns.push_back(Series::strings(keys));
+        off_ += n;
+        if (off_ == held_.rows) {
+            held_ = Morsel{};
+            off_ = 0;
+        }
         co_return out;
     }
 
    private:
+    static constexpr std::size_t UNKNOWN = static_cast<std::size_t>(-1);
+
+    static dstd::Unexpected<dstd::Error> keys_out_of_memory(std::size_t bytes) {
+        return dstd::Unexpected(
+            dstd::Error::from_format<"is_duplicated: no memory for {} bytes "
+                                     "of row keys">(
+                dstd::Condition::OutOfMemory, bytes));
+    }
+
     dstd::UniquePtr<Cursor> in_;
+    // The morsel whose keys go out in parts, and the first row not out yet.
+    Morsel held_;
+    std::int64_t off_ = 0;
+    // The most its keys take as text, read under the hard cap only.
+    std::size_t key_bytes_ = UNKNOWN;
 };
 
 // Over rows sorted by (key, row_index) as (row_index, key), emits
@@ -1860,33 +1981,20 @@ class IsDupCursor : public Cursor {
                                    batch_bytes) != 0;
                 return asked;
             },
-            [](const AggState&) -> dstd::Result<bool> { return false; },
+            // No room to fold or merge the counts: the flags come from a
+            // sort of the spooled rows, and the spool goes to disk.
+            [&](const AggState&) -> dstd::Result<bool> {
+                spilled_ = true;
+                asked = true;
+                return true;
+            },
             [](const AggState& st, const Morsel& m) {
-                // A row's key is its cells as text, made in a list, then a
-                // column, then a group's copy. A struct cell also writes its
-                // marks and each field's length and name.
-                constexpr std::size_t CELL_TEXT = 24;
-                constexpr std::size_t STRUCT_MARKS = 2;
+                // A row's key is made in a list, then a column, then a
+                // group's copy.
                 constexpr std::size_t KEY_COPIES = 3;
-                auto cell_bytes = [](auto& self,
-                                     const Series& c) -> std::size_t {
-                    if (c.type() != TypeId::Struct) return CELL_TEXT;
-                    std::size_t bytes = STRUCT_MARKS;
-                    for (std::int64_t f = 0; f < c.num_children(); ++f)
-                        bytes += sizeof(std::int32_t) + c.field_name(f).size() +
-                                 self(self, c.child(f));
-                    return bytes;
-                };
-                const auto rows = static_cast<std::size_t>(m.rows);
-                std::size_t row = 2 * sizeof(dstd::String);
-                for (const Series& c : m.columns)
-                    row = dstd::bits::add_sat(row, cell_bytes(cell_bytes, c));
-                std::size_t text = dstd::bits::mul_sat(rows, row);
-                for (const Series& c : m.columns)
-                    text = dstd::bits::add_sat(text, spill::flat_bytes(c));
                 return dstd::bits::add_sat(
-                    spill::fold_bytes(st, m.rows, {}, {}, 0),
-                    dstd::bits::mul_sat(text, KEY_COPIES));
+                    spill::fold_bytes(st, m.rows, {}, {}, 0, 0),
+                    dstd::bits::mul_sat(row_key_bytes(m), KEY_COPIES));
             });
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated.error();
@@ -1993,9 +2101,11 @@ class ToDummiesCursor : public Cursor {
         // A morsel of dummy columns is as wide as the distinct values, so it
         // gets fewer rows the more there are: its bytes (built once, then
         // copied into the columns) stay within the output share.
-        auto m = dstd::Optional<Morsel>(feed_.take(rows_within(
+        auto taken = feed_.try_take(rows_within(
             output_share(budget_),
-            2 * std::max<std::size_t>(uniq_idx_.size(), 1), max_rows)));
+            2 * std::max<std::size_t>(uniq_idx_.size(), 1), max_rows));
+        if (!taken) co_return taken.error();
+        auto m = dstd::Optional<Morsel>(std::move(*taken));
         const Series& col = m->columns[static_cast<std::size_t>(ci_)];
         const std::int64_t n = m->rows;
         dstd::Vector<Series> one;
@@ -2147,6 +2257,23 @@ class TakeCursor : public Cursor {
             }
             base = end;
             if (local.empty()) continue;
+            // Under the hard cap each piece's gather is asked first.
+            memory::Reservation room;
+            if (memory::config().hard_cap != 0) {
+                std::size_t need =
+                    dstd::bits::mul_sat(local.size(), sizeof(std::int64_t));
+                for (const Series& c : m->columns)
+                    need = dstd::bits::add_sat(
+                        need,
+                        spill::take_bytes(c, local.size(),
+                                          static_cast<std::size_t>(m->rows)));
+                room = memory::detail::current_pool().try_reserve(need);
+                if (!room)
+                    co_return dstd::Unexpected(
+                        dstd::Error::from_format<"take: no memory for {} "
+                                                 "bytes of rows">(
+                            dstd::Condition::OutOfMemory, need));
+            }
             dstd::Vector<Series> piece;
             piece.reserve(m->columns.size());
             for (const Series& c : m->columns) piece.push_back(c.take(local));
@@ -2161,6 +2288,26 @@ class TakeCursor : public Cursor {
         for (std::size_t j = 0; j < where.size(); ++j)
             back[static_cast<std::size_t>(where[j])] =
                 static_cast<std::int64_t>(j);
+        // Under the hard cap the gather into the indices' order is asked
+        // first: a piece not FLAT made FLAT, the join of the pieces, its take
+        // and the row index.
+        memory::Reservation out_room;
+        if (memory::config().hard_cap != 0) {
+            constexpr std::size_t ORDER_COPIES = 3;
+            std::size_t need =
+                dstd::bits::mul_sat(back.size(), sizeof(std::int64_t));
+            for (const dstd::Vector<Series>& piece : pieces)
+                for (const Series& c : piece)
+                    need = dstd::bits::add_sat(
+                        need, dstd::bits::mul_sat(spill::flat_bytes(c),
+                                                  ORDER_COPIES));
+            out_room = memory::detail::current_pool().try_reserve(need);
+            if (!out_room)
+                co_return dstd::Unexpected(
+                    dstd::Error::from_format<"take: no memory for {} bytes "
+                                             "to order the rows">(
+                        dstd::Condition::OutOfMemory, need));
+        }
         Morsel out;
         out.rows = static_cast<std::int64_t>(back.size());
         for (std::size_t c = 0; c < pieces.front().size(); ++c) {
@@ -2272,7 +2419,9 @@ class JoinCursor : public Cursor {
                 in_.reset();
                 break;
             }
-            Morsel part = feed_.take(gov_.rows(max_rows));
+            auto taken = feed_.try_take(gov_.rows(max_rows));
+            if (!taken) co_return taken.error();
+            Morsel part = std::move(*taken);
             DataFrame left = frame_of(std::move(part.columns), sch_names_);
             if (templates_.empty())
                 for (const Series& c : left.columns)
@@ -2535,7 +2684,9 @@ class JoinCursor : public Cursor {
             auto fill_task = feed_.fill(*in_, max_rows);
             const bool filled = co_await std::move(fill_task).or_fail();
             if (!filled) break;
-            Morsel part = feed_.take(feed_.remaining());
+            auto taken = feed_.try_take(feed_.remaining());
+            if (!taken) co_return taken.error();
+            Morsel part = std::move(*taken);
             parts.push_back(frame_of(std::move(part.columns), sch_names_));
             bytes += spill::columns_bytes(flat_columns(parts.back()));
         }
@@ -7376,6 +7527,20 @@ dstd::Result<void> agg_accumulate_chunk(
         auto vi = require_col(frame.names, v, "group_by");
         if (!vi) return vi.error();
         vcols.push_back(&frame.columns[static_cast<std::size_t>(*vi)]);
+    }
+    // Under a hard cap the Float64 copies of Decimal values, made before the
+    // fold reads them, are admitted first.
+    memory::Reservation cast_room;
+    if (memory::config().hard_cap != 0) {
+        const std::size_t need = spill::cast_bytes(state, vcols);
+        if (need != 0) {
+            cast_room = memory::detail::current_pool().try_reserve(need);
+            if (!cast_room)
+                return dstd::Unexpected(dstd::Error::from_format<
+                                        "group by: no memory for {} bytes of "
+                                        "Float64 decimal copies">(
+                    dstd::Condition::OutOfMemory, need));
+        }
     }
     // Pass the row count explicitly: an empty key list (a global reduce to one
     // group) carries no key column to infer the length from.

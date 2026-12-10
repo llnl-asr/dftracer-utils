@@ -29,7 +29,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_join_null_keys.cpp test_join_contract.cpp
                            test_concat_large_string.cpp test_concat_nested.cpp test_nested_chunk_join.cpp
                            test_nested_take_where.cpp test_nested_view.cpp
-                           test_groupby_scale.cpp test_group_kept.cpp
+                           test_groupby_scale.cpp test_group_kept.cpp test_cap_gaps.cpp
                            test_group_by_memory.cpp
                            test_group_transform_unknown_types.cpp
                            test_float16_transforms.cpp
@@ -100,6 +100,11 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     add_test(NAME dataframe/${bin_exec} COMMAND ${target_name})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES
                          WORKING_DIRECTORY "${test_working_directory}")
+  endif()
+  # Its caps sweep ops that make hundreds of MiB, as test_group_kept does.
+  if(bin_exec STREQUAL "test_cap_gaps")
+    set_tests_properties(dataframe/${bin_exec} PROPERTIES RESOURCE_LOCK
+                                                          group_kept)
   endif()
   if(bin_exec STREQUAL "test_tz" OR bin_exec STREQUAL "test_tz_kernels")
     target_compile_definitions(

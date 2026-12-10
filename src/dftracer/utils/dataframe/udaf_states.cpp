@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
 #include <dftracer/utils/dataframe/udaf_states.h>
 #include <dftracer/utils/dataframe/udf_support.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
 #include <cstring>
@@ -184,6 +189,23 @@ dstd::Result<void> UdafStates::feed(dstd::Span<const std::int64_t> gids,
         scratch_[i] = g < 0 ? nullptr : state_at(g);
     }
 
+    // Under the hard cap the FLAT copies of the arguments in another layout
+    // are asked first.
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        std::size_t need = 0;
+        for (const Series* arg : args)
+            if (arg->encoding() != Encoding::Flat)
+                need = dstd::bits::add_sat(need, spill::flat_bytes(*arg));
+        if (need != 0) {
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room)
+                return dstd::Unexpected(
+                    dstd::Error::from_format<"udaf '{}': no memory for {} "
+                                             "bytes of argument copies">(
+                        dstd::Condition::OutOfMemory, u.name(), need));
+        }
+    }
     flat_.clear();
     handles_.clear();
     flat_.reserve(args.size());

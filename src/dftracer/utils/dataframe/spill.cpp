@@ -29,7 +29,10 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -830,6 +833,30 @@ Writer::~Writer() = default;
 // the two differ.
 dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                  std::int64_t rows) {
+    // Under the hard cap the encoded morsel is asked first: a column made
+    // FLAT, the blob as it doubles and the compressed copy, and for a nested
+    // column the gather of its children too.
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        std::size_t need = 0;
+        constexpr std::size_t BLOB_COPIES = 3;
+        constexpr std::size_t FLAT_COPY = 1;
+        constexpr std::size_t CHILD_GATHER = 2;
+        for (const Series& c : cols) {
+            const bool nested = is_nested(c.type());
+            const std::size_t copies =
+                BLOB_COPIES + (c.encoding() == Encoding::Flat ? 0 : FLAT_COPY) +
+                (nested ? CHILD_GATHER : 0);
+            need = dstd::bits::add_sat(
+                need, dstd::bits::mul_sat(flat_bytes(c), copies));
+        }
+        room = memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"spill: no memory for {} bytes to "
+                                         "write a morsel">(
+                    dstd::Condition::OutOfMemory, need));
+    }
     blob_.clear();
     put_pod<std::int64_t>(blob_, rows);
     put_pod<std::int32_t>(blob_, static_cast<std::int32_t>(cols.size()));
@@ -880,12 +907,78 @@ dstd::Result<std::uint64_t> write_run(Writer& w, dstd::Span<const Series> cols,
                                       std::int64_t rows_per_morsel) {
     std::uint64_t largest = 0;
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
+    // A frame slice gathers the columns a plain slice cannot cut (constant
+    // and nested). Other runs slice each column in place.
+    const bool has_gathered =
+        std::any_of(cols.begin(), cols.end(), [](auto& c) {
+            return c.encoding() == Encoding::Constant || is_nested(c.type());
+        });
+    DataFrame whole;
+    if (has_gathered) {
+        whole.names.assign(cols.size(), dstd::SharedString());
+        for (const Series& c : cols) whole.columns.push_back(c.share());
+    }
     for (std::int64_t off = 0; off < rows; off += rows_per_morsel) {
         const std::int64_t len = std::min(rows_per_morsel, rows - off);
         dstd::Vector<Series> piece;
         piece.reserve(cols.size());
-        for (const Series& c : cols)
-            piece.push_back(c.slice(off, len).materialize());
+        // Under the hard cap a slice made FLAT is asked first.
+        memory::Reservation room;
+        if (memory::config().hard_cap != 0) {
+            std::size_t need = 0;
+            for (const Series& c : cols)
+                if (c.encoding() != Encoding::Flat || is_nested(c.type()))
+                    need = dstd::bits::add_sat(
+                        need,
+                        dstd::bits::add_sat(
+                            part_flat_bytes(c, static_cast<std::size_t>(len),
+                                            static_cast<std::size_t>(rows)),
+                            child_index_bytes(c)));
+            // A gathered column also needs the slice's row index.
+            if (need != 0)
+                need = dstd::bits::add_sat(
+                    need, dstd::bits::mul_sat(static_cast<std::size_t>(len),
+                                              sizeof(std::int64_t)));
+            // A slice that does not start on a byte repacks its bits: a Bool
+            // column's values and a nullable column's validity. A CHUNKED
+            // column slices each chunk, which rounds its own bitmap up, and
+            // builds a new chunk start table.
+            const std::size_t bits = (static_cast<std::size_t>(len) + 7) / 8;
+            for (const Series& c : cols) {
+                const Encoding e = c.encoding();
+                if (e != Encoding::Flat && e != Encoding::Chunked) continue;
+                const bool chunked = e == Encoding::Chunked;
+                const std::size_t chunks =
+                    chunked ? c.handle()->nested.size() : 0;
+                const std::size_t each = dstd::bits::add_sat(bits, chunks);
+                if (c.type() == TypeId::Bool)
+                    need = dstd::bits::add_sat(need, each);
+                if (chunked || c.handle()->validity.block())
+                    need = dstd::bits::add_sat(need, each);
+                if (chunked)
+                    need = dstd::bits::add_sat(
+                        need, dstd::bits::mul_sat(
+                                  dstd::bits::add_sat(chunks, std::size_t{1}),
+                                  sizeof(std::int64_t)));
+            }
+            if (need != 0) {
+                room = memory::detail::current_pool().try_reserve(need);
+                if (!room)
+                    return dstd::Unexpected(
+                        dstd::Error::from_format<"spill: no memory for {} "
+                                                 "bytes to write a run">(
+                            dstd::Condition::OutOfMemory, need));
+            }
+        }
+        if (has_gathered) {
+            DataFrame part = whole.slice(off, len);
+            for (const Series& c : part.columns)
+                piece.push_back(c.materialize());
+        } else {
+            for (const Series& c : cols)
+                piece.push_back(c.slice(off, len).materialize());
+        }
+        room.release();
         largest = std::max<std::uint64_t>(largest, columns_bytes(piece));
         auto wrote = w.write(piece, len);
         if (!wrote) return wrote.error();

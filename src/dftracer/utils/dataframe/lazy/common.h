@@ -329,6 +329,51 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     return out;
 }
 
+// The bytes slice_morsel copies for `len` rows of `m`: a FLAT column that is
+// not nested slices in place, a text dictionary or view slice stays shared
+// when the room is not there, and any other column is gathered FLAT, with an
+// index a row.
+inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
+    if (m.rows <= 0 || len <= 0) return 0;
+    const auto rows = static_cast<std::size_t>(m.rows);
+    const auto n = static_cast<std::size_t>(len);
+    std::size_t need = 0;
+    for (const Series& c : m.columns) {
+        const TypeId t = c.type();
+        const Encoding e = c.encoding();
+        const bool text = t == TypeId::String || t == TypeId::LargeString ||
+                          t == TypeId::Binary || t == TypeId::LargeBinary;
+        if (text && (e == Encoding::Dictionary || e == Encoding::View))
+            continue;
+        if (e == Encoding::Flat && !is_nested(t)) continue;
+        need = dstd::bits::add_sat(
+            need, dstd::bits::add_sat(
+                      dstd::bits::add_sat(spill::part_flat_bytes(c, n, rows),
+                                          spill::child_index_bytes(c)),
+                      dstd::bits::mul_sat(n, sizeof(std::int64_t))));
+    }
+    return need;
+}
+
+// As slice_morsel; under the hard cap its copies are asked first, and the
+// OutOfMemory error comes back when the room is not there.
+inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
+                                             std::int64_t len) {
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        const std::size_t need = slice_copy_bytes(m, len);
+        if (need != 0) {
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room)
+                return dstd::Unexpected(
+                    dstd::Error::from_format<"slice: no memory for {} bytes "
+                                             "of copies">(
+                        dstd::Condition::OutOfMemory, need));
+        }
+    }
+    return slice_morsel(m, off, len);
+}
+
 // ---- output morsels within the budget ----
 
 // Whether `budget` limits anything: it does not when it is 0 (unset) or
@@ -375,19 +420,27 @@ class MorselFeed {
     std::int64_t position() const { return pos_; }
     std::int64_t remaining() const { return cur_ ? cur_->rows - pos_ : 0; }
 
-    // The next `n` rows (at most the rows left).
-    Morsel take(std::int64_t n) {
+    // The next `n` rows (at most the rows left); under the hard cap the
+    // slice's copies are asked first.
+    dstd::Result<Morsel> try_take(std::int64_t n) {
         n = std::min(n, remaining());
-        Morsel out = slice_morsel(*cur_, pos_, n);
+        auto out = try_slice_morsel(*cur_, pos_, n);
+        if (!out) return out.error();
+        carry(*out, n);
+        return out;
+    }
+
+   private:
+    // The dyn names and order claim go with the slice, and the rows are
+    // taken.
+    void carry(Morsel& out, std::int64_t n) {
         if (cur_->dyn) out.dyn = dstd::make_unique<MorselDyn>(*cur_->dyn);
         out.ordering = cur_->ordering;
         out.ordered_column = cur_->ordered_column;
         out.ordered_descending = cur_->ordered_descending;
         pos_ += n;
-        return out;
     }
 
-   private:
     dstd::Optional<Morsel> cur_;
     std::int64_t pos_ = 0;
 };
@@ -408,16 +461,18 @@ class ResultChunks {
                              : 0;
     }
     bool empty() const { return !pending_; }
-    Morsel next(std::int64_t max_rows, std::uint64_t byte_share) {
+    MorselResult next(std::int64_t max_rows, std::uint64_t byte_share) {
         const std::int64_t n =
             std::min(rest_.rows - pos_,
                      rows_within(byte_share, bytes_per_row_, max_rows));
         if (pos_ == 0 && n == rest_.rows) {
             pos_ = n;
             pending_ = false;
-            return std::move(rest_);
+            return dstd::Optional<Morsel>(std::move(rest_));
         }
-        Morsel out = slice_morsel(rest_, pos_, n);
+        auto sliced = try_slice_morsel(rest_, pos_, n);
+        if (!sliced) return sliced.error();
+        Morsel out = std::move(*sliced);
         // The names of a dynamic schema and the order claim go with each slice.
         if (rest_.dyn) out.dyn = dstd::make_unique<MorselDyn>(*rest_.dyn);
         out.ordering = rest_.ordering;
@@ -425,7 +480,7 @@ class ResultChunks {
         out.ordered_descending = rest_.ordered_descending;
         pos_ += n;
         pending_ = pos_ < rest_.rows;
-        return out;
+        return dstd::Optional<Morsel>(std::move(out));
     }
 
    private:
@@ -672,12 +727,17 @@ inline std::size_t accumulate_batch(std::uint64_t budget,
 
 // Cuts batch[at] in two halves that share its buffers, so a morsel the
 // room cannot fold at once folds in parts.
-inline void split_morsel(dstd::Vector<Morsel>& batch,
-                         dstd::Vector<std::int64_t>& row_base, std::size_t at) {
+inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
+                                       dstd::Vector<std::int64_t>& row_base,
+                                       std::size_t at) {
     const std::int64_t rows = batch[at].rows;
     const std::int64_t half = rows / 2;
-    Morsel head = slice_morsel(batch[at], 0, half);
-    Morsel tail = slice_morsel(batch[at], half, rows - half);
+    auto head_slice = try_slice_morsel(batch[at], 0, half);
+    if (!head_slice) return head_slice.error();
+    auto tail_slice = try_slice_morsel(batch[at], half, rows - half);
+    if (!tail_slice) return tail_slice.error();
+    Morsel head = std::move(*head_slice);
+    Morsel tail = std::move(*tail_slice);
     for (Morsel* part : {&head, &tail}) {
         if (batch[at].dyn)
             part->dyn = dstd::make_unique<MorselDyn>(*batch[at].dyn);
@@ -691,6 +751,7 @@ inline void split_morsel(dstd::Vector<Morsel>& batch,
                  std::move(tail));
     row_base.insert(row_base.begin() + static_cast<std::ptrdiff_t>(at) + 1,
                     row_base[at] + half);
+    return {};
 }
 
 // Pulls morsels in batches (a bounded parallel sink), folds each batch into
@@ -707,6 +768,7 @@ inline void split_morsel(dstd::Vector<Morsel>& batch,
 // `spill(state)` writes a state out of memory and returns false when the
 // caller cannot spill; it runs when the hard cap has no room to merge the
 // partials, first on `state` and then, with still no room, on each partial.
+// A spill that also ends `active()` drops the rest of the batch's fold.
 // `fold_need(state, morsel)` is the most a fresh partial of the shape of
 // `state` grows to when it folds `morsel`, asked first under the hard cap.
 template <class Make, class Accumulate, class After, class Active, class Cut,
@@ -724,6 +786,14 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
     while (!eof) {
         batch.clear();
         for (std::size_t b = 0; b < cap; ++b) {
+            // Under the hard cap the batch ends when the room cannot take
+            // another morsel like the last one, so the input that makes it
+            // is not refused while the batch holds the room.
+            if (b > 0 && memory::config().hard_cap != 0 &&
+                !memory::detail::current_pool().try_reserve(dstd::bits::mul_sat(
+                    spill::columns_bytes(batch.back().columns),
+                    std::size_t{2})))
+                break;
             auto next = in.next(max_rows);
             auto m = co_await std::move(next).or_fail();
             if (!m) {
@@ -758,7 +828,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                 // then folds in halves too.
                 const bool capped = memory::config().hard_cap != 0;
                 std::size_t lo = 0;
-                while (lo < batch.size()) {
+                while (lo < batch.size() && active()) {
                     std::size_t hi = batch.size();
                     memory::Reservation fold_room;
                     while (capped) {
@@ -778,14 +848,17 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                             if (!out.has_value()) co_return out.error();
                             if (*out) {
                                 state = make();
+                                if (!active()) break;
                                 continue;
                             }
                         }
                         if (batch[lo].rows < 2)
                             co_return fold_out_of_memory(need);
-                        split_morsel(batch, row_base, lo);
+                        auto split = split_morsel(batch, row_base, lo);
+                        if (!split) co_return split.error();
                         hi = lo + 1;
                     }
+                    if (!active()) break;
                     const auto count = static_cast<std::int64_t>(hi - lo);
                     dstd::Vector<AggStatePtr> partials(hi - lo);
                     dstd::Vector<dstd::Optional<dstd::Error>> failed(hi - lo);
@@ -799,7 +872,10 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                             partials[z] = std::move(st);
                         }
                     };
-                    if (serial || count == 1)
+                    // Under the cap the partials fold in turn: each worker
+                    // takes heap pages of its own, which fold_room does not
+                    // count.
+                    if (serial || capped || count == 1)
                         fold_range(0, count);
                     else
                         parallel_for(count, 1, fold_range);
@@ -837,6 +913,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                             co_return merge_out_of_memory(
                                 merge_room_bytes(merging, growth));
                         state = make();
+                        if (!active()) break;
                         merge = admit_merge(merge_room, partial_bytes,
                                             partial_growth);
                     }

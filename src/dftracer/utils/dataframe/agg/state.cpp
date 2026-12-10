@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_i64/u64/f64
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
@@ -219,29 +220,10 @@ dstd::String cell_repr(const Series& c, std::int64_t i) {
 // SetUnion takes a String, Bool, number, date, timestamp or Decimal128 column,
 // or a List of one of those, whose elements each join the group's set.
 bool set_scalar_type(TypeId t) {
-    switch (t) {
-        case TypeId::String:
-        case TypeId::LargeString:
-        case TypeId::Bool:
-        case TypeId::Float16:
-        case TypeId::Date32:
-        case TypeId::Date64:
-        case TypeId::Timestamp:
-        case TypeId::Decimal128:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-        case TypeId::Float32:
-        case TypeId::Float64:
-            return true;
-        default:
-            return false;
-    }
+    return is_numeric(t) || t == TypeId::String || t == TypeId::LargeString ||
+           t == TypeId::Bool || t == TypeId::Float16 || t == TypeId::Date32 ||
+           t == TypeId::Date64 || t == TypeId::Timestamp ||
+           t == TypeId::Decimal128;
 }
 
 // A date or timestamp joins only a typed set: its text would be a raw count

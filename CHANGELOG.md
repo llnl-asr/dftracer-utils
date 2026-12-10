@@ -41,6 +41,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make a group-by under the hard limit count a full quantile sketch a group, the Float64 copy of a Decimal value and the slices of struct and list columns before it makes them, where it could end the process.
 - Make reservations under the hard limit leave room for a page span per thread heap, so many threads cannot pass the limit together.
 - Make a lazy plan under the hard limit keep a dictionary or view column of a morsel as it is when the room cannot hold its flat copy, where it could end the process.
+- Make a lazy filter, a lazy pivot, a spill write and a group-by that keeps whole columns count the child index of a list or struct column under the hard limit, so they fail with an out-of-memory error where they could end the process.
+- Make a slice under the hard limit count the bit-packed values and the null bitmap that it copies.
+- Make a lazy `is_duplicated` or `is_unique` that sorts on disk free its counts and move its rows to disk first, so its sorts get the room.
+- Make an external sort under the hard limit keep the room it asked for its merge until the merge ends.
+- Make a group-by in row order count its full range table and states under the hard limit.
+- Make a join of list columns whose items are text views keep the views, where it copied the text once for each view.
+- Make `Series::strings` write each value once into the new column, with no buffer before it.
 - Fix first and last of a LargeString or LargeBinary column giving a String column.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
 - Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
@@ -232,6 +239,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
+- Add `dftu_series_new_string_uninit`, which makes a String or Binary column whose offsets and bytes the caller writes in place.
 - Add `@f(...)` calls of a Python function to `DataFrame.eval` and `query`, as pandas `eval` runs them: each argument is a constant, a variable or the Series of its text, and the function gives a Series or a scalar.
 - Make `DataFrame.eval` and `query` call a function that gives a 1-D NumPy array, a module function such as `@np.sqrt(x)`, and a bare `f(...)` or `np.sqrt(...)` of a function or a module in `local_dict`, as the `@` form.
   `abs`, `min`, `max`, `int`, `float`, `len`, `round` and `math` keep their engine forms.

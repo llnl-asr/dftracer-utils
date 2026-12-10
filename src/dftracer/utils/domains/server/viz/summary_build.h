@@ -6,6 +6,11 @@
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_summary.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/views/view.h>
+
+#include <cstddef>
 
 namespace dftracer::utils::domains::server {
 
@@ -13,6 +18,11 @@ namespace dftracer::utils::domains::server {
 // building it on first use. Concurrent callers wait for the in-flight build.
 coro::CoroTask<dstd::Result<const VizSummary*>> ensure_viz_summary(
     TraceIndex& index);
+
+// Collect the raw text of every event that @p v yields, over @p slots
+// parallel folds, in no set order.
+coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_records(
+    const trace::views::View& v, std::size_t slots);
 
 }  // namespace dftracer::utils::domains::server
 

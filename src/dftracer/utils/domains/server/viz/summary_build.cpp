@@ -51,6 +51,26 @@ using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::views;
 using dftracer::utils::json::json_number;
 
+coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_records(
+    const View& v, std::size_t slots) {
+    using Records = dstd::Vector<dstd::String>;
+    // Named callbacks, not temporaries in the co_await: GCC 11-12 destroy
+    // such temporaries twice.
+    dstd::Function<void(Records&, dstd::Span<const dstd::StringView>)> fold =
+        [](Records& a, dstd::Span<const dstd::StringView> evs) {
+            for (auto ev : evs) a.emplace_back(ev);
+        };
+    dstd::Function<Records(Records&&, Records&&)> combine = [](Records&& x,
+                                                               Records&& y) {
+        for (auto& e : y) x.push_back(std::move(e));
+        return std::move(x);
+    };
+    auto mapped = co_await v.map_batches<Records>(std::move(fold),
+                                                  std::move(combine), slots);
+    if (!mapped) co_return mapped.error();
+    co_return std::move(mapped->value);
+}
+
 // --- Activity summary ("mipmap") build -------------------------------------
 // Cells are shared and updated with relaxed atomics with no per-event lock:
 // workers scan disjoint checkpoint (time) ranges, so they touch mostly-disjoint
@@ -842,25 +862,12 @@ traced_run(dstd::Span<const TraceIndex::FileInfo* const> files, double last,
     const views::View v = views::View::from_files(to_view_files(files))
                               .phase(views::Phase::Any)
                               .filter(std::move(*query));
-    using Records = dstd::Vector<dstd::String>;
-    // Named callbacks, not temporaries in the co_await: GCC 11-12 destroy
-    // such temporaries twice.
-    dstd::Function<void(Records&, dstd::Span<const dstd::StringView>)> fold =
-        [](Records& a, dstd::Span<const dstd::StringView> evs) {
-            for (auto ev : evs) a.emplace_back(ev);
-        };
-    dstd::Function<Records(Records&&, Records&&)> combine = [](Records&& x,
-                                                               Records&& y) {
-        for (auto& e : y) x.push_back(std::move(e));
-        return std::move(x);
-    };
-    auto mapped = co_await v.map_batches<Records>(std::move(fold),
-                                                  std::move(combine), slots);
-    if (!mapped) co_return mapped.error();
+    auto records = co_await collect_records(v, slots);
+    if (!records) co_return records.error();
     // Per pid, each record's time and whether it is a start.
     dstd::HashMap<std::int64_t, dstd::Vector<dstd::Pair<double, bool>>> marks;
     simdjson::dom::parser parser;
-    for (const auto& rec : mapped->value) {
+    for (const auto& rec : *records) {
         auto root = parser.parse(simdjson::padded_string(rec));
         if (root.error()) continue;
         auto nr = root.value_unsafe()["name"];

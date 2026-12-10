@@ -45,25 +45,13 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
             View::from_files(to_view_files(files))
                 .filter(*query)
                 .cancel_when([&req]() { return req.cancel_token.cancelled(); });
-        using Ends = dstd::Vector<dstd::String>;
-        // Named callbacks, not temporaries in the co_await: GCC 11-12 destroy
-        // such temporaries twice.
-        dstd::Function<void(Ends&, dstd::Span<const dstd::StringView>)> fold =
-            [](Ends& a, dstd::Span<const dstd::StringView> evs) {
-                for (auto ev : evs) a.emplace_back(ev);
-            };
-        dstd::Function<Ends(Ends&&, Ends&&)> combine = [](Ends&& x, Ends&& y) {
-            for (auto& e : y) x.push_back(std::move(e));
-            return std::move(x);
-        };
-        auto mapped = co_await v.map_batches<Ends>(
-            std::move(fold), std::move(combine),
-            std::max<std::size_t>(1, index.max_concurrent()));
-        if (!mapped) co_return mapped.error();
+        auto ends = co_await collect_records(
+            v, std::max<std::size_t>(1, index.max_concurrent()));
+        if (!ends) co_return ends.error();
         dstd::Map<std::int64_t, double> found;
         dstd::Map<std::int64_t, bool> clash;
         simdjson::dom::parser parser;
-        for (const auto& ev : mapped->value) {
+        for (const auto& ev : *ends) {
             auto root = parser.parse(simdjson::padded_string(ev));
             if (root.error()) continue;
             auto ti = root.value_unsafe()["args"]["cfg"]["trace_interval_ms"];

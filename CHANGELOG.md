@@ -35,6 +35,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make an eager `group_by_dynamic` with gaps or null times admit its window pairs and the values it copies under the hard limit, so it fails with an out-of-memory error where it ended the process.
 - Make a lazy group-by under the hard limit admit the groups it finishes, the spilled parts it reads back and each fold of its morsels at a new group a row and each merge of its partial states, with a growing sketch at its full size, and split a part or a morsel further when the room is short, where it could end the process.
 - Make a streamed lazy filter under the hard limit admit the rows it keeps before it copies them, so it fails with an out-of-memory error where it could end the process.
+- Make a streamed lazy filter under the hard limit ask room only for the rows it keeps and pull fewer morsels at once, so a group-by after it folds under a far lower limit.
+- Make a lazy `is_duplicated` or `is_unique` under the hard limit sort its rows on disk when the room cannot count them, where it failed with an out-of-memory error.
+- Make an external sort, a lazy pivot, a spill write and a UDAF that reads text from a dictionary admit their copies under the hard limit, so they fail with an out-of-memory error where they could end the process.
+- Make a group-by under the hard limit count a full quantile sketch a group, the Float64 copy of a Decimal value and the slices of struct and list columns before it makes them, where it could end the process.
+- Make reservations under the hard limit leave room for a page span per thread heap, so many threads cannot pass the limit together.
 - Make a lazy plan under the hard limit keep a dictionary or view column of a morsel as it is when the room cannot hold its flat copy, where it could end the process.
 - Fix first and last of a LargeString or LargeBinary column giving a String column.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
@@ -335,6 +340,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix a group-by that read a dictionary of Decimal values as their codes.
 - Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
 - Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.
 - Fix `set_union` over a `float16`, `large_string` or `decimal128` column, or a list of one of those, which raised; `set_union(typed=True)` also takes a date or timestamp and keeps it, and a decimal, in its own type, with float16 values as `float64` and `large_string` values as `string`.

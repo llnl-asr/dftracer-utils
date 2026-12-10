@@ -103,9 +103,10 @@ class SlicedRows : public Cursor {
         auto fill_task = feed_.fill(in_, max_rows);
         const auto fill_ok = co_await std::move(fill_task).or_fail();
         if (!fill_ok) co_return MorselResult(dstd::nullopt);
-        Morsel m = feed_.take(std::min(max_rows, cap_));
-        taken_ += m.rows;
-        co_return MorselResult(std::move(m));
+        auto m = feed_.try_take(std::min(max_rows, cap_));
+        if (!m) co_return m.error();
+        taken_ += m->rows;
+        co_return MorselResult(std::move(*m));
     }
 
    private:
@@ -319,11 +320,25 @@ class GroupByCursor : public Cursor {
             },
             [&](const AggState& st, const Morsel& m) {
                 std::size_t dyn_names = sch_dyn.size();
-                if (rest_dyn && !m.columns.empty())
-                    dyn_names += static_cast<std::size_t>(
-                        m.columns.back().num_children());
-                return spill::fold_bytes(st, m.rows, pick(m, key_idx),
-                                         pick(m, value_idx), dyn_names);
+                std::size_t name_bytes = 0;
+                for (const auto& [ci, name] : sch_dyn)
+                    name_bytes += name.size();
+                // A rest column's fields are read as flat columns.
+                std::size_t rest_bytes = 0;
+                if (rest_dyn && !m.columns.empty()) {
+                    const Series& rest = m.columns.back();
+                    const std::int64_t fields = rest.num_children();
+                    dyn_names += static_cast<std::size_t>(fields);
+                    for (std::int64_t f = 0; f < fields; ++f)
+                        name_bytes += rest.field_name(f).size();
+                    if (rest.encoding() != Encoding::Flat)
+                        rest_bytes = spill::flat_bytes(rest);
+                }
+                return dstd::bits::add_sat(
+                    spill::fold_bytes(st, m.rows, pick(m, key_idx),
+                                      pick(m, value_idx), dyn_names,
+                                      name_bytes),
+                    rest_bytes);
             });
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated;

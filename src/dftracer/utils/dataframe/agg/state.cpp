@@ -1538,7 +1538,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 as_f64.reserve(values.size());
                 cast_values.assign(values.begin(), values.end());
             }
-            as_f64.push_back(values[i]->cast(TypeId::Float64));
+            // A cast keeps a dictionary a dictionary, but the fold reads a
+            // Float64 value column as its rows' doubles.
+            Series cast = values[i]->cast(TypeId::Float64);
+            if (cast.encoding() != Encoding::Flat) cast = cast.materialize();
+            as_f64.push_back(std::move(cast));
             cast_values[i] = &as_f64.back();
         }
     if (!cast_values.empty()) values = cast_values;

@@ -155,7 +155,7 @@ std::size_t agg_approx_bytes(const AggState& st) {
     if (st.has_co) total += cap_bytes(st.co);
     if (st.has_udaf) total += st.udaf_bytes();
     if (st.has_set) {
-        total += cap_bytes(st.sets);
+        total += cap_bytes(st.sets) + cap_bytes(st.set_elem_type);
         for (const AggState::StringSet& gset : st.sets) {
             total += gset.bucket_count() * sizeof(void*);
             for (const dstd::String& v : gset)
@@ -217,6 +217,16 @@ std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs) {
            st->n_ss * sizeof(SpaceSavingMap) +
            st->n_set * sizeof(AggState::StringSet) +
            st->n_occ * sizeof(AggState::OccDeltas);
+}
+
+std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs) {
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    return st->n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t);
+}
+
+std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs) {
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    return sizeof(AggState) + agg_approx_bytes(*st);
 }
 
 std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {

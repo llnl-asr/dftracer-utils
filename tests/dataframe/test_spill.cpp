@@ -133,6 +133,33 @@ TEST_SUITE("spill") {
               spill::columns_bytes(dstd::Span<const Series>(&child, 1)));
     }
 
+    TEST_CASE("a constant column counts its value once a row") {
+        // A constant text or list column holds one value; a part counts it
+        // at the bytes each row takes once the column is made flat.
+        constexpr std::int64_t N = 4096;
+        constexpr std::size_t TEXT = 1000;
+        const dstd::Vector<dstd::String> one{dstd::String(TEXT, 'z')};
+        Series text = Series::strings(one);
+        text.handle()->encoding = Encoding::Constant;
+        text.handle()->length = N;
+        dstd::Vector<Series> cols;
+        cols.push_back(text.share());
+        CHECK(spill::columns_bytes(cols) >= static_cast<std::size_t>(N) * TEXT);
+
+        constexpr std::int64_t ITEMS = 64;
+        dstd::Vector<std::int64_t> items(static_cast<std::size_t>(ITEMS), 3);
+        const dstd::Vector<std::int32_t> offsets{
+            0, static_cast<std::int32_t>(ITEMS)};
+        Series list =
+            Series::list(offsets, Series::flat_i64(items.data(), ITEMS));
+        list.handle()->encoding = Encoding::Constant;
+        list.handle()->length = N;
+        cols.clear();
+        cols.push_back(list.share());
+        CHECK(spill::columns_bytes(cols) >=
+              static_cast<std::size_t>(N * ITEMS) * sizeof(std::int64_t));
+    }
+
     TEST_CASE("a flat copy counts a repeated wide value once a row") {
         // A constant list and a dictionary of wide fixed-size binary hold a
         // few values; made FLAT they write one value a row.

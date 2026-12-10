@@ -29,7 +29,9 @@ A plan the fold does not take admits its mask, its kept rows and the group-by's 
 When not even one chunk's table fits the budget, the group-by streams instead, which can spill groups to disk.
 When the memory left under the hard limit does not hold what the plan admits, the group-by streams instead.
 Its sums then add in another order, so their last bits can differ.
-It fails with an out-of-memory error when the streamed group-by has no room either.
+The streamed group-by writes its groups to disk when the room left does not hold them.
+It fails with an out-of-memory error only when not even one batch of groups fits.
+A ``group_by_dynamic`` that does not fit as one frame streams too, and holds only its open windows.
 
 ``dftracer.utils.pandas`` and ``dftracer.utils.polars`` are compatibility namespaces.
 They re-export the same engine classes that ``dftracer.utils`` exports, with the pandas or polars module-level functions beside them.

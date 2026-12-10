@@ -45,6 +45,7 @@
 #include <dftracer/utils/dataframe/types.h>     // byte_width, buffer_bytes
 #include <dftracer/utils/dataframe/udaf_registry.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -305,6 +306,20 @@ dstd::Result<DataFrame> frame_from_morsel(
 // surviving set of an already-ordered column - it cannot move one kept row
 // before another - so the ordering claim on the input survives unchanged.
 MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
+    // Under the hard cap the kept rows' copy, at most the morsel made FLAT,
+    // is asked first; the heap counts it once it is made.
+    memory::Reservation kept_room;
+    if (memory::config().hard_cap != 0) {
+        std::size_t need = 0;
+        for (const Series& c : m.columns)
+            need = dstd::bits::add_sat(need, spill::flat_bytes(c));
+        kept_room = memory::detail::current_pool().try_reserve(need);
+        if (!kept_room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"filter: no memory for {} bytes of "
+                                         "kept rows">(
+                    dstd::Condition::OutOfMemory, need));
+    }
     DataFrame tmp;
     tmp.names.assign(m.columns.size(), dstd::SharedString());
     for (Series& c : m.columns) tmp.columns.push_back(c.share());
@@ -1174,8 +1189,8 @@ class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
             if (p.length() > 0)
                 all_values +=
                     p.values_of(p.length() - 1).hi - p.values_of(0).lo;
-        // columns_bytes counts a list column by its offsets alone, so the
-        // elements are counted through the child.
+        // The list column is left out of the others, so its elements are
+        // counted once, through the child.
         dstd::Vector<Series> child_only;
         for (const NestedPiece& p : *pieces)
             child_only.push_back(Series{new dftu_series(p.child(0))});
@@ -1844,6 +1859,34 @@ class IsDupCursor : public Cursor {
                 asked = gov_.check(state_bytes + spool_.memory_bytes() +
                                    batch_bytes) != 0;
                 return asked;
+            },
+            [](const AggState&) -> dstd::Result<bool> { return false; },
+            [](const AggState& st, const Morsel& m) {
+                // A row's key is its cells as text, made in a list, then a
+                // column, then a group's copy. A struct cell also writes its
+                // marks and each field's length and name.
+                constexpr std::size_t CELL_TEXT = 24;
+                constexpr std::size_t STRUCT_MARKS = 2;
+                constexpr std::size_t KEY_COPIES = 3;
+                auto cell_bytes = [](auto& self,
+                                     const Series& c) -> std::size_t {
+                    if (c.type() != TypeId::Struct) return CELL_TEXT;
+                    std::size_t bytes = STRUCT_MARKS;
+                    for (std::int64_t f = 0; f < c.num_children(); ++f)
+                        bytes += sizeof(std::int32_t) + c.field_name(f).size() +
+                                 self(self, c.child(f));
+                    return bytes;
+                };
+                const auto rows = static_cast<std::size_t>(m.rows);
+                std::size_t row = 2 * sizeof(dstd::String);
+                for (const Series& c : m.columns)
+                    row = dstd::bits::add_sat(row, cell_bytes(cell_bytes, c));
+                std::size_t text = dstd::bits::mul_sat(rows, row);
+                for (const Series& c : m.columns)
+                    text = dstd::bits::add_sat(text, spill::flat_bytes(c));
+                return dstd::bits::add_sat(
+                    spill::fold_bytes(st, m.rows, {}, {}, 0),
+                    dstd::bits::mul_sat(text, KEY_COPIES));
             });
         auto accumulated = co_await std::move(accumulating);
         if (!accumulated) co_return accumulated.error();
@@ -6855,7 +6898,8 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_plan(
     dstd::SharedPtr<RunCounters> counters, dstd::Optional<LazyFrame> empty) {
     const bool ends_in_group =
         !plan.ops.empty() &&
-        std::holds_alternative<GroupByOp>(plan.ops.back()->node);
+        (std::holds_alternative<GroupByOp>(plan.ops.back()->node) ||
+         std::holds_alternative<GroupByDynamicOp>(plan.ops.back()->node));
     // A resident source runs whole-column, matching eager, unless an op can
     // make more than it reads or the frame is past half the automatic budget
     // (a sort or a group-by holds about its input again). An explicit

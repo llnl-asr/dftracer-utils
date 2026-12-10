@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
@@ -50,6 +51,24 @@ dstd::Vector<dstd::String> agg_group_key(const AggState& st, std::int64_t g) {
 // A string up to this long lives inside the std::string object.
 static const std::size_t SSO_CAPACITY = dstd::String().capacity();
 
+namespace {
+
+// The bookkeeping a tree map node and a hash node hold beside their value.
+constexpr std::size_t MAP_NODE_BYTES = 4 * sizeof(void*);
+constexpr std::size_t HASH_NODE_BYTES = 2 * sizeof(void*);
+
+template <class V>
+std::size_t cap_bytes(const V& v) {
+    return v.capacity() * sizeof(typename V::value_type);
+}
+
+// Heap bytes of a string with this capacity, 0 while it fits in place.
+std::size_t heap_bytes(std::size_t capacity) {
+    return capacity > SSO_CAPACITY ? capacity + 1 : 0;
+}
+
+}  // namespace
+
 std::size_t agg_approx_bytes(const AggState& st) {
     std::size_t total = 0;
     for (std::size_t k = 0; k < st.nkeys; ++k) {
@@ -74,53 +93,83 @@ std::size_t agg_approx_bytes(const AggState& st) {
     total += st.fstats.capacity() * sizeof(FieldStat);
     total += st.light.capacity() * sizeof(std::uint64_t);
     total += st.light_comp.capacity() * sizeof(double);
+    // Each per-group array counts its whole capacity, since a group's slot
+    // (a sketch or a map object) can be large before it holds any value.
     if (st.has_fl) {
-        total +=
-            (st.fl_first.size() + st.fl_last.size()) * sizeof(std::uint64_t);
-        total += (st.fl_first_idx.size() + st.fl_last_idx.size()) *
-                 sizeof(std::int64_t);
-        for (const dstd::String& v : st.fl_first_s) total += v.size();
-        for (const dstd::String& v : st.fl_last_s) total += v.size();
+        total += cap_bytes(st.fl_first) + cap_bytes(st.fl_last) +
+                 cap_bytes(st.fl_first_idx) + cap_bytes(st.fl_last_idx) +
+                 cap_bytes(st.fl_first_s) + cap_bytes(st.fl_last_s);
+        for (const dstd::String& v : st.fl_first_s)
+            total += heap_bytes(v.capacity());
+        for (const dstd::String& v : st.fl_last_s)
+            total += heap_bytes(v.capacity());
     }
-    if (st.has_sketch)
+    if (st.has_sketch) {
+        total += cap_bytes(st.sketches);
         for (const DDSketch& sk : st.sketches)
-            total += sk.bins().size() * 24 + 64;
-    if (st.has_arg) {
-        total += st.arg_by.size() * sizeof(double) + st.arg_has.size();
-        for (const dstd::String& v : st.arg_repr) total += v.size();
+            total += sk.memory_usage() - sizeof(DDSketch);
     }
-    if (st.has_bitor) total += st.bitor_acc.size() * sizeof(std::uint64_t);
-    if (st.has_bw)
-        total += st.bw_acc.size() * sizeof(std::uint64_t) + st.bw_seen.size();
-    if (st.has_prod) total += st.prod_acc.size() * sizeof(double);
-    if (st.has_qv)
-        for (const dstd::Vector<double>& v : st.qv)
-            total += v.capacity() * sizeof(double) + sizeof(v);
-    if (st.has_msk)
+    if (st.has_arg) {
+        total += cap_bytes(st.arg_by) + cap_bytes(st.arg_has) +
+                 cap_bytes(st.arg_repr);
+        for (const dstd::String& v : st.arg_repr)
+            total += heap_bytes(v.capacity());
+    }
+    if (st.has_apos)
+        total += cap_bytes(st.apos_bits) + cap_bytes(st.apos_rank) +
+                 cap_bytes(st.apos_dom);
+    if (st.has_bitor) total += cap_bytes(st.bitor_acc);
+    if (st.has_bw) total += cap_bytes(st.bw_acc) + cap_bytes(st.bw_seen);
+    if (st.has_prod) total += cap_bytes(st.prod_acc);
+    if (st.has_qv) {
+        total += cap_bytes(st.qv);
+        for (const dstd::Vector<double>& v : st.qv) total += cap_bytes(v);
+    }
+    if (st.has_msk) {
+        total += cap_bytes(st.msk);
         for (const MergeSketch& sk : st.msk)
-            total += sk.bins().size() * 24 + 64;
-    if (st.has_kmv)
+            total += sk.memory_usage() - sizeof(MergeSketch);
+    }
+    if (st.has_kmv) {
+        total += cap_bytes(st.kmv);
         for (const KmvMap& m : st.kmv)
             for (const auto& [h, v] : m)
-                total += sizeof(std::uint64_t) + v.size() + 48;
-    if (st.has_lst)
-        for (const ListItems& items : st.lst)
+                total += MAP_NODE_BYTES + sizeof(std::uint64_t) +
+                         sizeof(dstd::String) + heap_bytes(v.capacity());
+    }
+    if (st.has_lst) {
+        total += cap_bytes(st.lst);
+        for (const ListItems& items : st.lst) {
+            total += cap_bytes(items);
             for (const auto& [by, repr] : items)
-                total += sizeof(double) + repr.size() + sizeof(dstd::String);
-    if (st.has_ss)
+                total += heap_bytes(repr.capacity());
+        }
+    }
+    if (st.has_ss) {
+        total += cap_bytes(st.ss_counters);
         for (const SpaceSavingMap& m : st.ss_counters)
             for (const auto& [v, c] : m)
-                total += v.size() + sizeof(std::uint64_t) + 48;
-    if (st.has_co) total += st.co.size() * sizeof(CoStat);
+                total += MAP_NODE_BYTES + sizeof(dstd::String) +
+                         sizeof(std::uint64_t) + heap_bytes(v.capacity());
+    }
+    if (st.has_co) total += cap_bytes(st.co);
     if (st.has_udaf) total += st.udaf_bytes();
-    if (st.has_set)
-        for (const AggState::StringSet& gset : st.sets)
-            for (const dstd::String& v : gset) total += v.size() + 32;
+    if (st.has_set) {
+        total += cap_bytes(st.sets);
+        for (const AggState::StringSet& gset : st.sets) {
+            total += gset.bucket_count() * sizeof(void*);
+            for (const dstd::String& v : gset)
+                total += HASH_NODE_BYTES + sizeof(dstd::String) +
+                         heap_bytes(v.capacity());
+        }
+    }
     if (st.has_occ) {
-        total += (st.occ_total.size() + st.occ_ts.size() + st.occ_te.size()) *
-                 sizeof(std::uint64_t);
+        total += cap_bytes(st.occ_total) + cap_bytes(st.occ_ts) +
+                 cap_bytes(st.occ_te) + cap_bytes(st.occ_deltas);
         for (const AggState::OccDeltas& d : st.occ_deltas)
-            total += d.size() * (sizeof(std::uint64_t) + sizeof(std::int64_t));
+            total += d.bucket_count() * sizeof(void*) +
+                     d.size() * (HASH_NODE_BYTES + sizeof(std::uint64_t) +
+                                 sizeof(std::int64_t));
     }
     if (st.has_dyn) {
         total += st.dyn_names.capacity() * sizeof(dstd::String) +
@@ -143,11 +192,39 @@ std::size_t agg_approx_bytes(const AggState& st) {
                 st.dyn_sketch.capacity() * sizeof(dstd::Vector<DynSketchCell>);
             for (const dstd::Vector<DynSketchCell>& cells : st.dyn_sketch)
                 for (const DynSketchCell& c : cells)
-                    total += sizeof(DynSketchCell) +
-                             c.sketch.bins().size() * 24 + 64;
+                    total += sizeof(DynSketchCell) + c.sketch.memory_usage() -
+                             sizeof(c.sketch);
         }
     }
     return total;
+}
+
+std::size_t agg_sketch_growth_bytes(const AggState& st) {
+    return dstd::bits::mul_sat(
+        static_cast<std::size_t>(agg_group_count(st)),
+        st.n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t));
+}
+
+std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs) {
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    // A growing sketch's store starts on its first value, at this size.
+    MergeSketch first;
+    first.add(1.0);
+    const std::size_t msk_bytes = first.memory_usage();
+    return st->n_sketch * sizeof(DDSketch) + st->n_msk * msk_bytes +
+           st->n_qv * sizeof(dstd::Vector<double>) +
+           st->n_kmv * sizeof(KmvMap) + st->n_lst * sizeof(ListItems) +
+           st->n_ss * sizeof(SpaceSavingMap) +
+           st->n_set * sizeof(AggState::StringSet) +
+           st->n_occ * sizeof(AggState::OccDeltas);
+}
+
+std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {
+    // A state of the specs with one group, less the same state with none.
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    const std::size_t none = agg_approx_bytes(*st);
+    st->grow_group();
+    return agg_approx_bytes(*st) - std::min(none, agg_approx_bytes(*st));
 }
 
 dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,

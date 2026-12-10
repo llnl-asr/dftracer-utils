@@ -29,6 +29,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 - Make a lazy filter that a group-by reads next admit its mask, its kept rows and the group-by's ids and tables under the hard limit before it makes them.
   When they do not fit, the group-by streams instead, with sums that can differ in the last place, or fails with an out-of-memory error, where it ended the process.
 - Make a group-by under the hard limit admit the text it keeps and writes (first, last, set unions of text and of lists, computed keys and values and each step of their expressions) before it makes it, so it fails with an out-of-memory error where it ended the process.
+- Make a lazy group-by under the hard limit write its groups to disk when the room left cannot merge them, where it failed with an out-of-memory error.
+- Make a lazy `group_by_dynamic` that does not fit under the hard limit as one frame stream with only its open windows, where it ended the process.
+- Make a group-by with quantiles, sketches, sets, sorted lists, distinct counts or top values under the hard limit write its groups to disk or fail with an out-of-memory error, where it could end the process.
+- Make an eager `group_by_dynamic` with gaps or null times admit its window pairs and the values it copies under the hard limit, so it fails with an out-of-memory error where it ended the process.
+- Make a lazy group-by under the hard limit admit the groups it finishes, the spilled parts it reads back and each fold of its morsels at a new group a row and each merge of its partial states, with a growing sketch at its full size, and split a part or a morsel further when the room is short, where it could end the process.
+- Make a streamed lazy filter under the hard limit admit the rows it keeps before it copies them, so it fails with an out-of-memory error where it could end the process.
+- Make a lazy plan under the hard limit keep a dictionary or view column of a morsel as it is when the room cannot hold its flat copy, where it could end the process.
 - Fix first and last of a LargeString or LargeBinary column giving a String column.
 - Make the sum, difference or product of two filtered Int64 or Float64 columns read the kept rows once, with no copy of either column first.
 - Make a group sum or mean that gives pandas' bits fold a block of rows at a time in cache, and on one integer key of a short range read each row's group from the key itself, with no buffer of row ids.
@@ -328,6 +335,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
+- Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.
 - Fix `Series.to_arrow()` and `DataFrame.to_arrow()` of a filtered or taken column, which gave an Arrow dictionary type, to give the plain type of the column; an Arrow dictionary with int64 indices still exports as that dictionary.
 - Fix `sort_values` over two or more keys where a number key is a filtered column, which crashed.
 - Fix lazy string expressions such as `col(...).str.to_uppercase()`, `str.len_bytes()` and `str.contains()` over a `large_string` column, which raised `DFTUtilsValueError`, to read it as the eager string methods do.

@@ -132,30 +132,66 @@ std::size_t columns_bytes(dstd::Span<const Series> cols) {
     for (const Series& c : cols) {
         const std::int64_t n = c.length();
         const TypeId t = c.type();
-        if (c.encoding() == Encoding::Dictionary ||
-            c.encoding() == Encoding::View ||
-            c.encoding() == Encoding::Chunked ||
-            c.encoding() == Encoding::Selection) {
-            total +=
-                static_cast<std::size_t>(dftu_series_buffer_bytes(c.handle()));
+        const bool nested = t == TypeId::List || t == TypeId::LargeList ||
+                            t == TypeId::FixedSizeList || t == TypeId::Map ||
+                            t == TypeId::Struct;
+        if (nested && c.encoding() == Encoding::Constant) {
+            // One value for every row, at its bytes once made flat.
+            total = dstd::bits::add_sat<std::size_t>(
+                total, dstd::bits::mul_sat<std::size_t>(
+                           static_cast<std::size_t>(n),
+                           static_cast<std::size_t>(
+                               dftu_series_buffer_bytes(c.handle()))));
+        } else if (c.encoding() == Encoding::Dictionary ||
+                   c.encoding() == Encoding::View ||
+                   c.encoding() == Encoding::Chunked ||
+                   c.encoding() == Encoding::Selection || nested) {
+            // A nested column's bytes are mostly in its children.
+            total = dstd::bits::add_sat<std::size_t>(
+                total,
+                static_cast<std::size_t>(dftu_series_buffer_bytes(c.handle())));
+        } else if (c.encoding() == Encoding::Constant && n > 0 &&
+                   (t == TypeId::String || t == TypeId::Binary ||
+                    is_wide_offset_type(t))) {
+            // One value for every row, at the bytes each row takes once
+            // made flat.
+            std::size_t one = 0;
+            if (is_wide_offset_type(t)) {
+                const std::int64_t* offs = c.offsets64();
+                if (offs != nullptr)
+                    one = static_cast<std::size_t>(offs[1] - offs[0]);
+                one += sizeof(std::int64_t);
+            } else {
+                const std::int32_t* offs = dftu_series_offsets(c.handle());
+                if (offs != nullptr)
+                    one = static_cast<std::size_t>(offs[1] - offs[0]);
+                one += sizeof(std::int32_t);
+            }
+            total = dstd::bits::add_sat<std::size_t>(
+                total, dstd::bits::mul_sat<std::size_t>(
+                           static_cast<std::size_t>(n), one));
         } else if (is_wide_offset_type(t)) {  // LargeString / LargeBinary
             const std::int64_t* offs = c.offsets64();
-            total += static_cast<std::size_t>(n + 1) * sizeof(std::int64_t) +
-                     (n > 0 && offs != nullptr
-                          ? static_cast<std::size_t>(offs[n] - offs[0])
-                          : 0);
+            total = dstd::bits::add_sat<std::size_t>(
+                total, static_cast<std::size_t>(n + 1) * sizeof(std::int64_t) +
+                           (n > 0 && offs != nullptr
+                                ? static_cast<std::size_t>(offs[n] - offs[0])
+                                : 0));
         } else if (t == TypeId::String || t == TypeId::Binary) {
             const std::int32_t* offs = dftu_series_offsets(c.handle());
-            total += static_cast<std::size_t>(n + 1) * sizeof(std::int32_t) +
-                     (n > 0 && offs != nullptr
-                          ? static_cast<std::size_t>(offs[n] - offs[0])
-                          : 0);
+            total = dstd::bits::add_sat<std::size_t>(
+                total, static_cast<std::size_t>(n + 1) * sizeof(std::int32_t) +
+                           (n > 0 && offs != nullptr
+                                ? static_cast<std::size_t>(offs[n] - offs[0])
+                                : 0));
         } else if (t == TypeId::FixedSizeBinary) {
-            total +=
-                static_cast<std::size_t>(n) *
-                static_cast<std::size_t>(dftu_series_fixed_size(c.handle()));
+            total = dstd::bits::add_sat<std::size_t>(
+                total, dstd::bits::mul_sat<std::size_t>(
+                           static_cast<std::size_t>(n),
+                           static_cast<std::size_t>(
+                               dftu_series_fixed_size(c.handle()))));
         } else {
-            total += buffer_bytes(t, n);
+            total = dstd::bits::add_sat<std::size_t>(total, buffer_bytes(t, n));
         }
     }
     return total;

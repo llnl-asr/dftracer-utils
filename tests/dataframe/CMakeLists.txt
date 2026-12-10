@@ -95,9 +95,12 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
       "${CMAKE_CURRENT_BINARY_DIR}/workdirs/${target_name}")
   file(MAKE_DIRECTORY "${test_working_directory}")
 
-  add_test(NAME dataframe/${bin_exec} COMMAND ${target_name})
-  set_tests_properties(dataframe/${bin_exec} PROPERTIES
-                       WORKING_DIRECTORY "${test_working_directory}")
+  # test_group_kept runs in parts, below.
+  if(NOT bin_exec STREQUAL "test_group_kept")
+    add_test(NAME dataframe/${bin_exec} COMMAND ${target_name})
+    set_tests_properties(dataframe/${bin_exec} PROPERTIES
+                         WORKING_DIRECTORY "${test_working_directory}")
+  endif()
   if(bin_exec STREQUAL "test_tz" OR bin_exec STREQUAL "test_tz_kernels")
     target_compile_definitions(
       ${target_name} PRIVATE
@@ -126,12 +129,30 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                                                           RUN_SERIAL TRUE)
   endif()
   # Sweeps hard caps over ops that make hundreds of MiB each, which a debug
-  # sanitizer build runs many times slower.
+  # sanitizer build runs many times slower. Its cases run in parts, in file
+  # order, so each part stays under the time limit; the last part takes all
+  # the cases past it.
   if(bin_exec STREQUAL "test_group_kept")
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
-       OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
-      set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT 1800)
-    endif()
+    set(kept_parts 1 26 30 31 32 34 42 54)
+    set(kept_ends 25 29 30 31 33 41 53 100000)
+    foreach(part RANGE 7)
+      list(GET kept_parts ${part} kept_first)
+      list(GET kept_ends ${part} kept_last)
+      set(kept_name dataframe/${bin_exec}_part${part})
+      add_test(NAME ${kept_name}
+               COMMAND ${target_name} --order-by=file --first=${kept_first}
+                       --last=${kept_last})
+      # Each part sweeps caps of up to a few GiB, so the parts take turns.
+      set(kept_dir "${test_working_directory}/part${part}")
+      file(MAKE_DIRECTORY "${kept_dir}")
+      set_tests_properties(${kept_name} PROPERTIES WORKING_DIRECTORY
+                                                   "${kept_dir}"
+                                                   RESOURCE_LOCK group_kept)
+      if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
+         OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
+        set_tests_properties(${kept_name} PROPERTIES TIMEOUT 1800)
+      endif()
+    endforeach()
   endif()
   # A thread polls live bytes for the peak; under a parallel run it gets too
   # little CPU and misses the peak, so it runs serially.

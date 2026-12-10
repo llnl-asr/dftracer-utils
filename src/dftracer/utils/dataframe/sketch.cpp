@@ -86,21 +86,19 @@ void BasicDDSketch<BINS>::add_to_bin(int index, std::uint32_t count) {
         return;
     }
 
-    // index < min_key_
-    if (collapsed_) {
-        std::uint32_t old = store_[0];
-        store_[0] = (old > UINT32_MAX - count) ? UINT32_MAX : old + count;
+    // index < min_key_. The bins reach down to MAX_BINS below the highest
+    // key; a lower key joins that lowest bin, and a key within reach gets its
+    // own bin, so a low value never counts in a bin above it.
+    const int lowest = max_key_ - MAX_BINS + 1;
+    if (index < lowest) index = lowest;
+    if (index >= min_key_) {
+        int pos = index - offset_;
+        std::uint32_t old = store_[pos];
+        store_[pos] = (old > UINT32_MAX - count) ? UINT32_MAX : old + count;
         return;
     }
 
     int needed = max_key_ - index + 1;
-    if (needed > MAX_BINS) {
-        std::uint32_t old = store_[0];
-        store_[0] = (old > UINT32_MAX - count) ? UINT32_MAX : old + count;
-        collapsed_ = true;
-        return;
-    }
-
     int shift = min_key_ - index;
     ensure_bins(needed);
     if (shift > 0 && bin_count_ > 0) {
@@ -134,7 +132,6 @@ void BasicDDSketch<BINS>::collapse_to_fit(int new_max_key) {
         min_key_ = new_min_key;
         max_key_ = new_max_key;
         bin_count_ = MAX_BINS;
-        collapsed_ = true;
         return;
     }
 
@@ -181,7 +178,6 @@ void BasicDDSketch<BINS>::collapse_to_fit(int new_max_key) {
 
     max_key_ = new_max_key;
     bin_count_ = std::min(max_key_ - min_key_ + 1, MAX_BINS);
-    collapsed_ = true;
 }
 
 template <int BINS>
@@ -294,7 +290,6 @@ void BasicDDSketch<BINS>::merge(const BasicDDSketch& other) {
         max_key_ = other.max_key_;
         bin_count_ = other.bin_count_;
         initialized_ = other.initialized_;
-        collapsed_ = other.collapsed_;
         return;
     }
 
@@ -374,7 +369,6 @@ void BasicDDSketch<BINS>::reset() {
     max_key_ = 0;
     bin_count_ = 0;
     initialized_ = false;
-    collapsed_ = false;
     min_ = std::numeric_limits<double>::infinity();
     max_ = -std::numeric_limits<double>::infinity();
     count_ = 0;

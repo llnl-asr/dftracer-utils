@@ -405,6 +405,10 @@ dstd::Vector<dstd::String> agg_group_key(const AggState& state, std::int64_t g);
 /// Approximate in-memory bytes held by `state` (spill trigger; not exact).
 std::size_t agg_approx_bytes(const AggState& state);
 
+/// The most a merge into or of `state` can add to its growing sketches: each
+/// group's store at its full size.
+std::size_t agg_sketch_growth_bytes(const AggState& state);
+
 /// The groups of `state` split by key hash into `parts` lists of group
 /// indices, in ascending order. Equal keys always share a list, so merging each
 /// list separately loses nothing; a different `salt` splits the same groups

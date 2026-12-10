@@ -329,23 +329,30 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     return out;
 }
 
-// The bytes slice_morsel copies for `len` rows of `m`: a FLAT column that is
-// not nested slices in place, a text dictionary or view slice stays shared
-// when the room is not there, and any other column is gathered FLAT, with an
-// index a row.
+// The bytes slice_morsel copies for `len` rows of `m`. A validity bitmap that
+// does not start on a byte edge is copied for any column. A FLAT column that
+// is not nested slices in place, but its bool bits are copied the same way. A
+// text dictionary or view slice stays shared when the room is not there, and
+// any other column is gathered FLAT, with an index a row.
 inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
     if (m.rows <= 0 || len <= 0) return 0;
     const auto rows = static_cast<std::size_t>(m.rows);
     const auto n = static_cast<std::size_t>(len);
+    const std::size_t bitmap = (n + 7) / 8;
     std::size_t need = 0;
     for (const Series& c : m.columns) {
         const TypeId t = c.type();
         const Encoding e = c.encoding();
         const bool text = t == TypeId::String || t == TypeId::LargeString ||
                           t == TypeId::Binary || t == TypeId::LargeBinary;
+        if (c.handle()->validity.block())
+            need = dstd::bits::add_sat(need, bitmap);
         if (text && (e == Encoding::Dictionary || e == Encoding::View))
             continue;
-        if (e == Encoding::Flat && !is_nested(t)) continue;
+        if (e == Encoding::Flat && !is_nested(t)) {
+            if (t == TypeId::Bool) need = dstd::bits::add_sat(need, bitmap);
+            continue;
+        }
         need = dstd::bits::add_sat(
             need, dstd::bits::add_sat(
                       dstd::bits::add_sat(spill::part_flat_bytes(c, n, rows),
@@ -355,7 +362,7 @@ inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
     return need;
 }
 
-// As slice_morsel; under the hard cap its copies are asked first, and the
+// As slice_morsel, but under the hard cap its copies are asked first, and the
 // OutOfMemory error comes back when the room is not there.
 inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
                                              std::int64_t len) {
@@ -420,7 +427,7 @@ class MorselFeed {
     std::int64_t position() const { return pos_; }
     std::int64_t remaining() const { return cur_ ? cur_->rows - pos_ : 0; }
 
-    // The next `n` rows (at most the rows left); under the hard cap the
+    // The next `n` rows, at most the rows left. Under the hard cap the
     // slice's copies are asked first.
     dstd::Result<Morsel> try_take(std::int64_t n) {
         n = std::min(n, remaining());

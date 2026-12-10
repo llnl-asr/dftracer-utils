@@ -154,12 +154,22 @@ class Writer {
     dstd::UniquePtr<Codec> codec_;
 };
 
+/// The size of the largest morsel a run holds, in its bytes and in the child
+/// index bytes a take of it builds.
+struct RunSize {
+    std::uint64_t bytes = 0;
+    std::uint64_t child_index = 0;
+};
+
+/// The child index bytes a take of all of `cols` builds.
+std::size_t columns_child_index_bytes(dstd::Span<const Series> cols);
+
 /// Writes `cols` (`rows` rows each) to `w` in morsels of at most
-/// `rows_per_morsel` rows (at least 1). Returns the bytes of the largest morsel
+/// `rows_per_morsel` rows (at least 1). Returns the size of the largest morsel
 /// written, or the Io error of the write.
-dstd::Result<std::uint64_t> write_run(Writer& w, dstd::Span<const Series> cols,
-                                      std::int64_t rows,
-                                      std::int64_t rows_per_morsel);
+dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
+                                std::int64_t rows,
+                                std::int64_t rows_per_morsel);
 
 /// The run files of a hash fan-out: `parts` files of one Dir, a Writer on each,
 /// and the bytes and rows written to each, so the owner can split a partition

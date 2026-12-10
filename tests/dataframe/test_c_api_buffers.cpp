@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
@@ -491,5 +492,75 @@ TEST_SUITE("c_api_buffers") {
             CHECK(releases == 0);
         }
         CHECK(releases == 1);
+    }
+}
+
+TEST_SUITE("c_api_buffers_uninit") {
+    TEST_CASE("a string column built in place holds what the caller wrote") {
+        const std::uint8_t valid[1] = {0x05};
+        std::int32_t* offsets = nullptr;
+        void* data = nullptr;
+        Series s{dftu_series_new_string_uninit(
+            static_cast<dftu_dtype>(TypeId::String), 3, 5, valid, &offsets,
+            &data)};
+        REQUIRE(s.valid());
+        REQUIRE(offsets != nullptr);
+        REQUIRE(data != nullptr);
+        offsets[0] = 0;
+        offsets[1] = 2;
+        offsets[2] = 2;
+        offsets[3] = 5;
+        std::memcpy(data, "abcde", 5);
+        CHECK(s.type() == TypeId::String);
+        CHECK(s.encoding() == Encoding::Flat);
+        CHECK(s.length() == 3);
+        CHECK(s.null_count() == 1);
+        CHECK(s.string_at(0) == "ab");
+        CHECK(s.is_null(1));
+        CHECK(s.string_at(2) == "cde");
+    }
+
+    TEST_CASE("the in-place string constructor refuses bad input") {
+        const auto S = static_cast<dftu_dtype>(TypeId::String);
+        constexpr std::int64_t MAX_I64 =
+            std::numeric_limits<std::int64_t>::max();
+        std::int32_t stale_offset = 0;
+        char stale_byte = 0;
+        // Each refusal starts with stale slots and must clear them.
+        const auto refuses = [&](dftu_dtype type, std::int64_t n,
+                                 std::int64_t data_size) {
+            std::int32_t* offsets = &stale_offset;
+            void* data = &stale_byte;
+            const bool refused =
+                dftu_series_new_string_uninit(type, n, data_size, nullptr,
+                                              &offsets, &data) == nullptr;
+            return refused && offsets == nullptr && data == nullptr;
+        };
+        CHECK(refuses(static_cast<dftu_dtype>(TypeId::Int64), 1, 1));
+        CHECK(refuses(S, -1, 0));
+        CHECK(refuses(S, MAX_I64, 0));
+        CHECK(refuses(S, MAX_I64 / 4, 0));
+        CHECK(refuses(S, 1, -1));
+        CHECK(refuses(S, 1, std::int64_t{1} << 31));
+        std::int32_t* offsets = &stale_offset;
+        void* data = &stale_byte;
+        CHECK(dftu_series_new_string_uninit(S, 1, 1, nullptr, nullptr, &data) ==
+              nullptr);
+        CHECK(data == nullptr);
+        CHECK(dftu_series_new_string_uninit(S, 1, 1, nullptr, &offsets,
+                                            nullptr) == nullptr);
+        CHECK(offsets == nullptr);
+    }
+
+    TEST_CASE("Series::strings writes empty and long values in place") {
+        const dstd::Vector<dstd::String> values{"", dstd::String(100, 'x'), "",
+                                                "end"};
+        const Series s = Series::strings(values);
+        REQUIRE(s.length() == 4);
+        for (std::int64_t i = 0; i < 4; ++i)
+            CHECK(s.string_at(i) == values[static_cast<std::size_t>(i)]);
+        const Series none = Series::strings(dstd::Vector<dstd::String>{});
+        CHECK(none.valid());
+        CHECK(none.length() == 0);
     }
 }

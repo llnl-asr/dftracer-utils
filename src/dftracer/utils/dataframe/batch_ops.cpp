@@ -1072,7 +1072,9 @@ dstd::Result<Series> concat_dictionaries(
 
 // `child`: the parts are the children of nested parts. Their text then keeps
 // its own type (a copy of the bytes) in place of the view a top-level text
-// concat gives, since the parent's type names its children's.
+// concat gives, since the parent's type names its children's. Children that
+// are all String or Binary views already keep that type as views, so their
+// bytes stay shared and are not copied for each view.
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child) {
     if (parts.empty()) return Series{};
@@ -1081,7 +1083,12 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             return invalid_argument<
                 "concat: a part of a nested column has rows this type cannot "
                 "slice or gather">();
-    if (!child) {
+    const bool child_views =
+        child && std::all_of(parts.begin(), parts.end(), [](const Series* p) {
+            return p->encoding() == Encoding::View &&
+                   (p->type() == TypeId::String || p->type() == TypeId::Binary);
+        });
+    if (!child || child_views) {
         dstd::Result<Series> views = concat_text_views(parts);
         if (!views) return views.error();
         if (views->valid()) return views;

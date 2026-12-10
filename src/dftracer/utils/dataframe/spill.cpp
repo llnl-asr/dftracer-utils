@@ -833,22 +833,36 @@ Writer::~Writer() = default;
 // the two differ.
 dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                  std::int64_t rows) {
-    // Under the hard cap the encoded morsel is asked first: a column made
-    // FLAT, the blob as it doubles and the compressed copy, and for a nested
-    // column the gather of its children too.
+    // Under the hard cap the encoded morsel is asked first. That is a column
+    // made FLAT, the blob as it doubles and the compressed copy, and for a
+    // nested column the gather of its children too. A nested column also builds
+    // an 8 B index for each child value when it is made FLAT and again when its
+    // children are written, the 8 B offsets of each level it writes and of
+    // its own rows, which can pass its bytes when the values are narrow.
     memory::Reservation room;
     if (memory::config().hard_cap != 0) {
         std::size_t need = 0;
         constexpr std::size_t BLOB_COPIES = 3;
         constexpr std::size_t FLAT_COPY = 1;
         constexpr std::size_t CHILD_GATHER = 2;
+        constexpr std::size_t FLAT_INDEXES = 2;
+        constexpr std::size_t MADE_FLAT_INDEXES = 3;
         for (const Series& c : cols) {
             const bool nested = is_nested(c.type());
-            const std::size_t copies =
-                BLOB_COPIES + (c.encoding() == Encoding::Flat ? 0 : FLAT_COPY) +
-                (nested ? CHILD_GATHER : 0);
+            const bool flat = c.encoding() == Encoding::Flat;
+            const std::size_t copies = BLOB_COPIES + (flat ? 0 : FLAT_COPY) +
+                                       (nested ? CHILD_GATHER : 0);
             need = dstd::bits::add_sat(
                 need, dstd::bits::mul_sat(flat_bytes(c), copies));
+            if (nested)
+                need = dstd::bits::add_sat(
+                    need, dstd::bits::add_sat(
+                              dstd::bits::mul_sat(
+                                  child_index_bytes(c),
+                                  flat ? FLAT_INDEXES : MADE_FLAT_INDEXES),
+                              dstd::bits::mul_sat(
+                                  static_cast<std::size_t>(c.length()) + 1,
+                                  sizeof(std::int64_t))));
         }
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
@@ -902,10 +916,17 @@ dstd::Result<void> Writer::close() {
     return {};
 }
 
-dstd::Result<std::uint64_t> write_run(Writer& w, dstd::Span<const Series> cols,
-                                      std::int64_t rows,
-                                      std::int64_t rows_per_morsel) {
-    std::uint64_t largest = 0;
+std::size_t columns_child_index_bytes(dstd::Span<const Series> cols) {
+    std::size_t n = 0;
+    for (const Series& c : cols)
+        n = dstd::bits::add_sat(n, child_index_bytes(c));
+    return n;
+}
+
+dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
+                                std::int64_t rows,
+                                std::int64_t rows_per_morsel) {
+    RunSize largest;
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
     // A frame slice gathers the columns a plain slice cannot cut (constant
     // and nested). Other runs slice each column in place.
@@ -979,7 +1000,10 @@ dstd::Result<std::uint64_t> write_run(Writer& w, dstd::Span<const Series> cols,
                 piece.push_back(c.slice(off, len).materialize());
         }
         room.release();
-        largest = std::max<std::uint64_t>(largest, columns_bytes(piece));
+        largest.bytes =
+            std::max<std::uint64_t>(largest.bytes, columns_bytes(piece));
+        largest.child_index = std::max<std::uint64_t>(
+            largest.child_index, columns_child_index_bytes(piece));
         auto wrote = w.write(piece, len);
         if (!wrote) return wrote.error();
     }

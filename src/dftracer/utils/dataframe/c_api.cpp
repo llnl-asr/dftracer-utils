@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 using dftracer::utils::dataframe::borrow_buffer;
 using dftracer::utils::dataframe::buffer_bytes;
@@ -231,6 +232,37 @@ dftu_series* dftu_series_new_string(dftu_dtype type,
                     static_cast<std::size_t>(data_size));
 
     copy_validity(*col, validity, n);
+    return col;
+}
+
+dftu_series* dftu_series_new_string_uninit(dftu_dtype type, std::int64_t n,
+                                           std::int64_t data_size,
+                                           const std::uint8_t* validity,
+                                           std::int32_t** offsets,
+                                           void** data) {
+    if (offsets != nullptr) *offsets = nullptr;
+    if (data != nullptr) *data = nullptr;
+    if (offsets == nullptr || data == nullptr) return nullptr;
+    TypeId t = static_cast<TypeId>(type);
+    if (t != TypeId::String && t != TypeId::Binary) return nullptr;
+    constexpr std::int64_t MAX_ROWS =
+        std::numeric_limits<std::int64_t>::max() /
+            static_cast<std::int64_t>(sizeof(std::int32_t)) -
+        1;
+    if (n < 0 || n > MAX_ROWS || data_size < 0 ||
+        data_size > std::numeric_limits<std::int32_t>::max())
+        return nullptr;
+
+    auto* col = new dftu_series();
+    col->type = t;
+    col->encoding = Encoding::Flat;
+    col->length = n;
+    col->offsets =
+        new_buffer(static_cast<std::size_t>(n + 1) * sizeof(std::int32_t));
+    col->data = new_buffer(static_cast<std::size_t>(data_size));
+    copy_validity(*col, validity, n);
+    *offsets = reinterpret_cast<std::int32_t*>(writable(col->offsets));
+    *data = writable(col->data);
     return col;
 }
 

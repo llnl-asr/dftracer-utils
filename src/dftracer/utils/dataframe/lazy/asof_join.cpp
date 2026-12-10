@@ -462,7 +462,7 @@ class OrderedJoin : public Cursor {
                 segs.push_back(ref.seg);
         std::size_t need = dstd::bits::mul_sat(
             dstd::bits::mul_sat(n, sizeof(std::int64_t)), GATHER_COPIES);
-        // A row with no match is a null of the column's type; a struct or
+        // A row with no match is a null of the column's type. A struct or
         // fixed-size list fills its children for it too.
         for (std::size_t at = 0; at < lay_.rout.size(); ++at) {
             const std::size_t k = lay_.rout[at];

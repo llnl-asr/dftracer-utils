@@ -134,7 +134,7 @@ TEST_SUITE("spill") {
     }
 
     TEST_CASE("a constant column counts its value once a row") {
-        // A constant text or list column holds one value; a part counts it
+        // A constant text or list column holds one value. A part counts it
         // at the bytes each row takes once the column is made flat.
         constexpr std::int64_t N = 4096;
         constexpr std::size_t TEXT = 1000;
@@ -483,7 +483,8 @@ TEST_SUITE("spill errors") {
         std::uint64_t largest = 0;
         {
             auto w = open_writer(path);
-            largest = dftu_utils_test::ok(spill::write_run(w, cols, 3, 0));
+            largest =
+                dftu_utils_test::ok(spill::write_run(w, cols, 3, 0)).bytes;
             dftu_utils_test::ok(w.close());
         }
         CHECK(largest > 0);

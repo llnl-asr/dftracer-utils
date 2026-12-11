@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -137,23 +138,19 @@ dstd::Vector<std::uint8_t> many_members(const Trace& t) {
 }
 
 struct Files {
-    dstd::Path dir;
+    dstd::TempDir dir;
     dstd::Path big;   // a small member, then one big member
     dstd::Path many;  // the same lines in small members
     Trace trace;
-    explicit Files(std::size_t bytes, std::uint32_t seed,
-                   dstd::StringView tag) {
-        dstd::String pattern = dstd::String("/tmp/dftu_bigmember_") +
-                               dstd::String(tag) + "_XXXXXX";
-        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
-        dir = dstd::Path(pattern);
+    explicit Files(std::size_t bytes, std::uint32_t seed, dstd::StringView tag)
+        : dir(dftu_utils_test::make_temp_dir(
+              dstd::fmt<"dftu_bigmember_{}_">(tag))) {
         trace = make_trace(bytes, seed);
-        big = dir / "big.pfw.gz";
-        many = dir / "many.pfw.gz";
+        big = dir.path() / "big.pfw.gz";
+        many = dir.path() / "many.pfw.gz";
         write_file(big, one_big_member(trace));
         write_file(many, many_members(trace));
     }
-    ~Files() { dstd::fs::remove_all(dir).discard(); }
 };
 
 std::size_t inflate_mismatches(
@@ -332,8 +329,8 @@ TEST_SUITE("BigMemberReads") {
 
     TEST_CASE("the line reader serves lines from every piece of a big member") {
         Files fx(BIG_BYTES, 3, "e");
-        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_big");
-        Indexed many(fx.many, dstd::PathView(fx.dir) / "idx_many");
+        Indexed big(fx.big, fx.dir.path() / "idx_big");
+        Indexed many(fx.many, fx.dir.path() / "idx_many");
         const auto pieces = big.indexer->members();
         REQUIRE(pieces.size() > 16);
         std::size_t restarts = 0;
@@ -373,7 +370,7 @@ TEST_SUITE("BigMemberReads") {
         // Wider than the pieces a streamed member ships in, so each restart
         // window spans bytes already shipped.
         constexpr std::uint64_t WIDE_CKPT = std::uint64_t{10} << 20;
-        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_wide", WIDE_CKPT);
+        Indexed big(fx.big, fx.dir.path() / "idx_wide", WIDE_CKPT);
         const auto pieces = big.indexer->members();
         std::size_t restarts = 0;
         for (const auto& p : pieces)
@@ -449,9 +446,8 @@ TEST_SUITE("BigMemberReads") {
 
     TEST_CASE("the view counts a big member like the same lines in members") {
         Files fx(BIG_BYTES, 5, "h");
-        const auto big = view_file(fx.big, dstd::PathView(fx.dir) / "vidx_big");
-        const auto many =
-            view_file(fx.many, dstd::PathView(fx.dir) / "vidx_many");
+        const auto big = view_file(fx.big, fx.dir.path() / "vidx_big");
+        const auto many = view_file(fx.many, fx.dir.path() / "vidx_many");
         std::size_t from_big = 0;
         const auto peak = build_batch_helpers::peak_live_above_start(
             [&] { from_big = count_reads(big); });
@@ -467,9 +463,9 @@ TEST_SUITE("BigMemberReads") {
         // The cache serves the small members without reading their input, so
         // the stream of the big member must start from the member's offset.
         const std::size_t small_bytes = std::size_t{300} << 10;
-        dstd::String pattern = "/tmp/dftu_bigmember_cache_XXXXXX";
-        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
-        const dstd::Path dir(pattern);
+        const dstd::TempDir temp =
+            dftu_utils_test::make_temp_dir("dftu_bigmember_cache_");
+        const dstd::Path& dir = temp.path();
         dstd::String text;
         dstd::Vector<std::uint8_t> bytes;
         std::uint64_t big_offset = 0;
@@ -496,7 +492,6 @@ TEST_SUITE("BigMemberReads") {
             CHECK(inflate_mismatches(path, text, &cache,
                                      hinted ? &heads : nullptr) == 0);
         }
-        dstd::fs::remove_all(dir).discard();
     }
 
     TEST_CASE(
@@ -533,7 +528,7 @@ TEST_SUITE("BigMemberReads") {
     TEST_CASE(
         "a line range reads the piece it starts in, not the whole member") {
         Files fx(BIG_BYTES, 6, "i");
-        Indexed big(fx.big, dstd::PathView(fx.dir) / "idx_big");
+        Indexed big(fx.big, fx.dir.path() / "idx_big");
         if (bytes_read_by_process() == 0) {
             MESSAGE("no /proc/self/io; the bytes read are not counted");
             return;

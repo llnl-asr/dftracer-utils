@@ -35,7 +35,7 @@ bool library_mapped() {
 // The marker file the plugin appends to ('r' per release, 'p' at its destroy).
 struct Marker : plugin_test::Marker {
     Marker()
-        : plugin_test::Marker("/tmp/dftu_borrowed_XXXXXX",
+        : plugin_test::Marker("dftu_borrowed_",
                               "BORROWED_FRAME_PLUGIN_MARKER") {}
 };
 

@@ -384,7 +384,7 @@ TEST_SUITE("spill errors") {
             spill::Reader::open("/dftu_no_such_dir/run0"),
             common::ErrorCode::Io);
         dftu_utils_test::expect_error(
-            spill::AggRunReader::open("/dftu_no_such_dir/run0"),
+            spill::AggRunReader::open("/dftu_no_such_dir/run0", std::size_t{0}),
             common::ErrorCode::Io);
     }
 
@@ -460,20 +460,23 @@ TEST_SUITE("spill errors") {
             os.append("abcd", 4);
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
-        dftu_utils_test::expect_error(spill::AggRunReader::open(path),
-                                      common::ErrorCode::Parse);
+        dftu_utils_test::expect_error(
+            spill::AggRunReader::open(path, std::size_t{0}),
+            common::ErrorCode::Parse);
         {
             dstd::String os;
             os.append("ab", 2);
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
-        dftu_utils_test::expect_error(spill::AggRunReader::open(path),
-                                      common::ErrorCode::Io);
+        dftu_utils_test::expect_error(
+            spill::AggRunReader::open(path, std::size_t{0}),
+            common::ErrorCode::Io);
         {
             dstd::String os;
             dstd::fs::write_file(dstd::PathView(path), os).discard();
         }
-        const auto empty = dftu_utils_test::ok(spill::AggRunReader::open(path));
+        const auto empty = dftu_utils_test::ok(
+            spill::AggRunReader::open(path, std::size_t{0}));
         CHECK_FALSE(empty->valid());
     }
 
@@ -516,8 +519,9 @@ TEST_SUITE("spill errors") {
         os.append(reinterpret_cast<const char*>(&len), sizeof(len));
         os.append("abcdefgh", 8);
         dstd::fs::write_file(dstd::PathView(path), os).discard();
-        dftu_utils_test::expect_error(spill::AggRunReader::open(path),
-                                      common::ErrorCode::Parse);
+        dftu_utils_test::expect_error(
+            spill::AggRunReader::open(path, std::size_t{0}),
+            common::ErrorCode::Parse);
     }
 
     TEST_CASE("write_run with a zero morsel size still writes every row") {

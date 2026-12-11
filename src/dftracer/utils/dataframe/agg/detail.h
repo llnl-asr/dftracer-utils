@@ -331,6 +331,27 @@ struct DynSketchCell {
     std::uint32_t id = 0;
 };
 
+/// Read back, a group state blob with no dyn cell holds at most this many
+/// times its bytes in values. The fixed slots of its groups come on top.
+inline constexpr std::size_t DESERIALIZE_GROWTH = 2;
+
+/// The fewest bytes a dyn sketch cell takes in a blob, its id, its length and
+/// a sketch with no bins. Read back, the cell holds a whole sketch.
+inline constexpr std::size_t DYN_SKETCH_CELL_MIN = 56;
+
+/// The growth of a blob read back that may hold dyn sketch cells.
+inline constexpr std::size_t DYN_SKETCH_GROWTH = std::max(
+    DESERIALIZE_GROWTH, sizeof(DynSketchCell) / DYN_SKETCH_CELL_MIN + 1);
+
+/// The fewest bytes a dyn stat cell takes in a blob, its 4-byte id, the
+/// domain byte and the compact mask. Read back, the cell holds a whole stat.
+/// The parser divides the bytes left by it to bound a count of cells or words.
+inline constexpr std::size_t MIN_DYN_CELL_BYTES = 7;
+
+/// The growth of a blob read back that may hold any dyn cell.
+inline constexpr std::size_t DYN_GROWTH =
+    std::max(DYN_SKETCH_GROWTH, sizeof(DynCell) / MIN_DYN_CELL_BYTES + 1);
+
 /// The domain is this call's column's, which can differ between batches.
 struct DynSlot {
     std::uint32_t id = 0;

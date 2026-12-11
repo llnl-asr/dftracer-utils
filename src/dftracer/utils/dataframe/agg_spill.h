@@ -46,7 +46,9 @@ class AggSpiller {
     /// finalized with `key_names`. Repeatable - the runs are re-read, not
     /// consumed, and `live` is not modified. With no runs this is exactly
     /// agg_finalize(live, key_names). A run that cannot be read gives an
-    /// @ref ErrorCode::Io or @ref ErrorCode::Parse error.
+    /// @ref ErrorCode::Io or @ref ErrorCode::Parse error. Under the hard cap
+    /// a pool with no room for the run readers or a group's state gives an
+    /// OutOfMemory error.
     dstd::Result<DataFrame> drain(
         const AggState& live, dstd::Span<const dstd::String> key_names) const;
 

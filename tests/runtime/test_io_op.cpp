@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
@@ -77,17 +78,12 @@ class TempFile {
 class TempDir {
    public:
     TempDir() : TempDir(dstd::fs::temp_directory()) {}
-    explicit TempDir(dstd::PathView folder) {
-        REQUIRE(::mkdtemp(dftu_utils_test::temp_template(
-                    path_, folder, "dftu_io_dir_XXXXXX")) != nullptr);
-    }
-    ~TempDir() { dstd::fs::remove_all(dstd::PathView(path_)).discard(); }
-    dstd::Path join(dstd::StringView name) const {
-        return dstd::PathView(path_) / name;
-    }
+    explicit TempDir(dstd::PathView folder)
+        : dir_(dftu_utils_test::make_temp_dir("dftu_io_dir_", folder)) {}
+    dstd::Path join(dstd::StringView name) const { return dir_.path() / name; }
 
    private:
-    char path_[512];
+    dstd::TempDir dir_;
 };
 
 void write_text(dstd::PathView path, dstd::StringView text) {

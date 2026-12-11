@@ -5,8 +5,10 @@
 // something.
 
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <plugins/plugin_load.h>
 #include <unistd.h>
 
@@ -17,28 +19,24 @@
 namespace dftracer::utils::plugin_test {
 
 // The marker file a plugin appends to, named to it by the variable `env`, in a
-// directory of its own made from the mkdtemp pattern `pattern`. The file and
+// temporary directory of its own whose name starts with `prefix`. The file and
 // the directory are removed and the variable unset when the scope ends, also
 // when a REQUIRE fails.
 class Marker {
    public:
     // `env` must outlive the marker (a literal).
-    Marker(dstd::String pattern, dstd::CStringView env) : env_(env) {
-        if (mkdtemp(pattern.data()) == nullptr) return;
-        dir_ = std::move(pattern);
-        path_ = (dftracer::utils::dstd::PathView(dir_) / "marker").str();
+    Marker(dstd::StringView prefix, dstd::CStringView env) : env_(env) {
+        auto dir = dstd::TempDir::create(prefix);
+        if (!dir) return;
+        dir_.emplace(std::move(*dir));
+        path_ = (dir_->path() / "marker").str();
         setenv(env_.c_str(), path_.c_str(), 1);
     }
     Marker(const Marker&) = delete;
     Marker& operator=(const Marker&) = delete;
-    ~Marker() {
-        unsetenv(env_.c_str());
-        if (dir_.empty()) return;
-        std::remove(path_.c_str());
-        rmdir(dir_.c_str());
-    }
+    ~Marker() { unsetenv(env_.c_str()); }
 
-    bool ok() const { return !dir_.empty(); }
+    bool ok() const { return dir_.has_value(); }
 
     dstd::String text() const {
         dstd::String text;
@@ -68,7 +66,7 @@ class Marker {
 
    private:
     dstd::CStringView env_;
-    dstd::String dir_;
+    dstd::Optional<dstd::TempDir> dir_;
     dstd::String path_;
 };
 

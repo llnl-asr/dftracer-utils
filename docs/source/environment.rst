@@ -163,7 +163,7 @@ Memory and kernels
        whichever is writable and not RAM-backed (a network file system
        qualifies). A RAM-backed directory is never chosen: with nothing else
        usable, or a set directory that cannot be created or written, the run
-       fails. Each query makes a ``dftu_lazy_<host>_<pid>_<n>``
+       fails. Each query makes a ``dftu_lazy_<host>_<pid>_<random>``
        directory in it and removes it when it ends; the first query of a
        process also removes such directories of the same host left by processes that no
        longer exist. See :doc:`guides/runtime/memory-budget`.

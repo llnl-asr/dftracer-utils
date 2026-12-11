@@ -7,13 +7,13 @@
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <iterator>
 
 namespace dftracer::utils::dataframe {
@@ -78,14 +77,6 @@ constexpr int GROUP_SPILL_MAX_DEPTH = 3;
 // The output a state finalizes to, and the copy to_morsel may make of it,
 // each at most about the state's size.
 constexpr std::size_t FINALIZE_COPIES = 2;
-
-// A part's blob read back is a state at most this many times its bytes, and
-// a group's fixed slots, such as a sketch, that the blob holds in a few bytes.
-constexpr std::size_t DESERIALIZE_GROWTH = 2;
-
-// The fewest bytes a dyn sketch cell takes in a blob: its id, its length and
-// a sketch with no bins. Read back, the cell holds a whole sketch.
-constexpr std::size_t DYN_SKETCH_CELL_MIN = 56;
 
 constexpr std::size_t GROUP_SPILL_PARTS = 64;
 
@@ -168,6 +159,16 @@ class GroupByCursor : public Cursor {
     static dstd::Result<int> index_in(dstd::Span<const dstd::String> s,
                                       dstd::StringView n) {
         return require_col(s, n, "group_by");
+    }
+
+    // A part that cannot be opened stays closed, and its first write fails.
+    static dstd::File open_part(dstd::PathView path) {
+        auto file = spill::open_run_file(path, dstd::Access::Write);
+        return file ? std::move(*file) : dstd::File();
+    }
+
+    static bool close_part(dstd::File& file) {
+        return file.is_open() && file.close().has_value();
     }
 
     static dstd::Unexpected<dstd::Error> part_write_error() {
@@ -369,8 +370,7 @@ class GroupByCursor : public Cursor {
             gov_.spilled(0);
             coro::BlockingRegion blocking;
             for (std::size_t p = 0; p < part_out_.size(); ++p) {
-                std::FILE* f = part_out_[p].release();
-                if (!f || std::fclose(f) != 0) co_return part_write_error();
+                if (!close_part(part_out_[p])) co_return part_write_error();
                 if (part_bytes_[p])
                     todo_.push_back({part_paths_[p], part_bytes_[p], 0});
             }
@@ -392,8 +392,7 @@ class GroupByCursor : public Cursor {
             coro::BlockingRegion blocking;
             for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
                 part_paths_.push_back(dir_->run_path(dir_->next_run()));
-                part_out_.emplace_back(
-                    std::fopen(part_paths_.back().c_str(), "wb"));
+                part_out_.push_back(open_part(part_paths_.back()));
                 part_bytes_.push_back(0);
             }
         }
@@ -402,7 +401,7 @@ class GroupByCursor : public Cursor {
     }
 
     dstd::Result<void> write_split(const AggState& state,
-                                   dstd::Vector<dstd::ScopedFile>& out,
+                                   dstd::Vector<dstd::File>& out,
                                    dstd::Vector<std::uint64_t>& bytes,
                                    int salt) const {
         // Each piece and its blob are made with no way to fail, so under a
@@ -453,11 +452,13 @@ class GroupByCursor : public Cursor {
             // A blob is its length, its group count and its bytes.
             const auto len = static_cast<std::uint32_t>(blob.size());
             const auto ng = static_cast<std::uint32_t>(split[p].size());
+            const dstd::ByteView parts[] = {
+                {reinterpret_cast<const char*>(&len), sizeof len},
+                {reinterpret_cast<const char*>(&ng), sizeof ng},
+                dstd::ByteView(blob)};
             coro::BlockingRegion blocking;
-            std::FILE* f = out[p].get();
-            if (!f || std::fwrite(&len, sizeof len, 1, f) != 1 ||
-                std::fwrite(&ng, sizeof ng, 1, f) != 1 ||
-                std::fwrite(blob.data(), 1, blob.size(), f) != blob.size())
+            if (!out[p].is_open() ||
+                !out[p].write_all_vectored_at(bytes[p], parts))
                 return part_write_error();
             bytes[p] += sizeof len + sizeof ng + blob.size();
             dir_->charge().add(sizeof len + sizeof ng + blob.size());
@@ -471,16 +472,17 @@ class GroupByCursor : public Cursor {
     template <class F>
     dstd::Result<void> read_batches(dstd::CStringView path, std::uint64_t limit,
                                     F&& fn) const {
-        dstd::ScopedFile is;
+        dstd::File is;
         std::uint64_t file_size = 0;
         {
-            coro::BlockingRegion blocking;
-            is = dstd::ScopedFile(std::fopen(path.c_str(), "rb"));
-            if (!is)
+            auto opened = spill::open_run_file(path, dstd::Access::Read);
+            if (!opened)
                 return common::make_error<
                     "group_by spill: cannot open part file {}">(
                     common::ErrorCode::Io, path);
-            const auto sized = dstd::fs::file_size(path);
+            is = std::move(*opened);
+            coro::BlockingRegion blocking;
+            const auto sized = is.size();
             if (!sized)
                 return common::make_error<
                     "group_by spill: cannot stat part file {}">(
@@ -512,10 +514,7 @@ class GroupByCursor : public Cursor {
             std::any_of(dyn_specs_.begin(), dyn_specs_.end(),
                         [](const AggDynSpec& d) { return d.op == AggOp::Pct; });
         const std::size_t growth =
-            dyn_sketch
-                ? std::max(DESERIALIZE_GROWTH,
-                           sizeof(DynSketchCell) / DYN_SKETCH_CELL_MIN + 1)
-                : DESERIALIZE_GROWTH;
+            dyn_sketch ? DYN_SKETCH_GROWTH : DESERIALIZE_GROWTH;
         // Loads blobs [at, end) into states and hands them to `fn`. The room
         // asked for them is let go first: the heap counts the states now, and
         // `fn` asks for its own room.
@@ -592,19 +591,23 @@ class GroupByCursor : public Cursor {
             have = 0;
             return more;
         };
-        std::uint32_t len = 0;
-        std::uint32_t ng = 0;
+        // A blob starts with its length and its group count.
+        std::uint32_t head[2] = {0, 0};
         while (true) {
             dstd::String blob;
             {
-                coro::BlockingRegion blocking;
-                if (std::fread(&len, 1, sizeof len, is.get()) != sizeof len)
-                    break;
-                if (std::fread(&ng, 1, sizeof ng, is.get()) != sizeof ng)
+                const auto got = spill::read_full(
+                    is, consumed,
+                    {reinterpret_cast<std::uint8_t*>(head), sizeof head});
+                if (!got) return dstd::Unexpected(got.error());
+                if (*got == 0) break;
+                if (*got != sizeof head)
                     return common::make_error<
                         "group_by spill: truncated part file">(
                         common::ErrorCode::Io);
-                consumed += sizeof len + sizeof ng;
+                const std::uint32_t len = head[0];
+                const std::uint64_t blob_at = consumed + sizeof head;
+                consumed = blob_at;
                 if (len > file_size - consumed)
                     return common::make_error<
                         "group_by spill: corrupt part file">(
@@ -618,14 +621,18 @@ class GroupByCursor : public Cursor {
                     if (!blob_room) return merge_out_of_memory(len);
                 }
                 blob.assign(len, '\0');
-                if (std::fread(blob.data(), 1, len, is.get()) != len)
+                const auto read = spill::read_full(
+                    is, blob_at,
+                    {reinterpret_cast<std::uint8_t*>(blob.data()), len});
+                if (!read) return dstd::Unexpected(read.error());
+                if (*read != len)
                     return common::make_error<
                         "group_by spill: truncated part file">(
                         common::ErrorCode::Io);
             }
-            have += len;
+            have += blob.size();
             raw.push_back(std::move(blob));
-            raw_groups.push_back(ng);
+            raw_groups.push_back(head[1]);
             if (have >= limit && !flush()) {
                 if (failed) return *failed;
                 return {};
@@ -658,7 +665,7 @@ class GroupByCursor : public Cursor {
     // on disk for the query to end.
     dstd::Result<void> split_part(const Part& part) {
         dstd::Vector<dstd::Path> paths;
-        dstd::Vector<dstd::ScopedFile> out;
+        dstd::Vector<dstd::File> out;
         const std::size_t todo_before = todo_.size();
         dstd::Result<void> split = split_part_into(part, paths, out);
         if (!split) {
@@ -673,14 +680,11 @@ class GroupByCursor : public Cursor {
 
     dstd::Result<void> split_part_into(const Part& part,
                                        dstd::Vector<dstd::Path>& paths,
-                                       dstd::Vector<dstd::ScopedFile>& out) {
+                                       dstd::Vector<dstd::File>& out) {
         dstd::Vector<std::uint64_t> bytes(GROUP_SPILL_PARTS, 0);
-        {
-            coro::BlockingRegion blocking;
-            for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
-                paths.push_back(dir_->run_path(dir_->next_run()));
-                out.emplace_back(std::fopen(paths.back().c_str(), "wb"));
-            }
+        for (std::size_t p = 0; p < GROUP_SPILL_PARTS; ++p) {
+            paths.push_back(dir_->run_path(dir_->next_run()));
+            out.push_back(open_part(paths.back()));
         }
         AggStatePtr acc = agg_new(specs_, dyn_specs_);
         dstd::Optional<dstd::Error> write_failed;
@@ -750,8 +754,7 @@ class GroupByCursor : public Cursor {
         }
         coro::BlockingRegion blocking;
         for (std::size_t p = 0; p < out.size(); ++p) {
-            std::FILE* f = out[p].release();
-            if (!f || std::fclose(f) != 0) return part_write_error();
+            if (!close_part(out[p])) return part_write_error();
             if (bytes[p]) todo_.push_back({paths[p], bytes[p], part.depth + 1});
         }
         dir_->remove_run(part.path);
@@ -847,7 +850,7 @@ class GroupByCursor : public Cursor {
     Morsel result_;
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Vector<dstd::Path> part_paths_;
-    dstd::Vector<dstd::ScopedFile> part_out_;
+    dstd::Vector<dstd::File> part_out_;
     dstd::Vector<std::uint64_t> part_bytes_;
     dstd::Vector<Part> todo_;
     ResultChunks chunks_;

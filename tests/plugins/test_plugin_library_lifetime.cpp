@@ -40,8 +40,7 @@ bool library_mapped() {
 
 struct Marker : plugin_test::Marker {
     Marker()
-        : plugin_test::Marker("/tmp/dftu_lifetime_XXXXXX",
-                              "LIFETIME_PLUGIN_MARKER") {}
+        : plugin_test::Marker("dftu_lifetime_", "LIFETIME_PLUGIN_MARKER") {}
 };
 
 /// Loads the lifetime plugin and keeps it loaded until the value goes away.

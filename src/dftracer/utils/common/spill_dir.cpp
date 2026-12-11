@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <signal.h>
@@ -212,8 +213,8 @@ dstd::String host_tag() {
     return tag;
 }
 
-// Removes the `<prefix>_<host>_<pid>_<n>` directories of this host whose pid is
-// no longer a process.
+// Removes the `<prefix>_<host>_<pid>_<random>` directories of this host whose
+// pid is no longer a process.
 void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
     const auto dir = dstd::Dir::open(root);
     if (!dir) return;
@@ -252,16 +253,15 @@ dstd::Result<ScopedSpillSubdir> ScopedSpillSubdir::create(
         if (swept.prefixes.insert(dstd::String(prefix)).second)
             sweep_stale(root->view(), prefix);
     }
-    static std::atomic<std::uint64_t> counter{0};
-    const dstd::Path dir =
-        root->view() / dstd::fmt<"{}_{}_{}_{}">(prefix, host_tag(), ::getpid(),
-                                                counter.fetch_add(1));
-    const auto made = dstd::fs::create_directories(dir.view());
-    if (!made.has_value())
+    auto made = dstd::TempDir::create(
+        dstd::fmt<"{}_{}_{}_">(prefix, host_tag(), ::getpid()), root->view());
+    if (!made)
         return make_error<
-            "spill: cannot create '{}' ({}); set {} to a writable directory">(
-            ErrorCode::Io, dir.str(), made.error().message(),
-            constants::SPILL_DIR_ENV);
+            "spill: cannot create a directory in '{}' ({}); set {} to a "
+            "writable directory">(ErrorCode::Io, root->str(),
+                                  made.error().message(),
+                                  constants::SPILL_DIR_ENV);
+    const dstd::Path dir = made->release();
     auto charge = dstd::make_shared<SpillCharge>(spill_dir_in_memory(*root));
     SubdirRegistry& reg = subdirs();
     {

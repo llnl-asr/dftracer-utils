@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -557,6 +558,17 @@ char* temp_template(char (&buf)[N], dftracer::utils::dstd::PathView folder,
     std::memcpy(buf, path.str().data(), size);
     buf[size] = '\0';
     return buf;
+}
+
+/// A new empty directory in `folder`, named `prefix` and six random
+/// characters, removed with the returned object. Aborts when it cannot be made.
+inline dftracer::utils::dstd::TempDir make_temp_dir(
+    dftracer::utils::dstd::StringView prefix,
+    dftracer::utils::dstd::PathView folder =
+        dftracer::utils::dstd::fs::temp_directory()) {
+    auto dir = dftracer::utils::dstd::TempDir::create(prefix, folder);
+    require_ok(dir, "TempDir::create");
+    return std::move(*dir);
 }
 
 /// One entry of a listing, with the kind and size of the entry itself.

@@ -8,19 +8,19 @@
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <optional>
 
@@ -88,6 +88,18 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
 /// view column points into are not counted.
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
                              dstd::HashSet<const void*, dstd::PtrHash>& seen);
+
+/// Opens the run file at `path`. Access::Read opens an existing file and
+/// Access::Write makes a new file or empties the one there. Other modes are a
+/// fatal error. Returns the error of the open.
+dstd::Result<dstd::File> open_run_file(dstd::PathView path,
+                                       dstd::Access access);
+
+/// Fills `out` from `offset` of `file` and returns the bytes read, fewer only
+/// at the end of the file. The error of a failed read.
+dstd::Result<std::size_t> read_full(const dstd::File& file,
+                                    std::uint64_t offset,
+                                    dstd::Span<std::uint8_t> out);
 
 /// One collect's spill file. The file is unlinked as soon as it is created, so
 /// nothing stays in the spill directory; the open descriptor and the mappings
@@ -157,8 +169,8 @@ class Writer {
 
    private:
     struct Codec;
-    Writer(dstd::ScopedFile os, dstd::SharedPtr<common::SpillCharge> charge);
-    dstd::ScopedFile os_;
+    Writer(dstd::File file, dstd::SharedPtr<common::SpillCharge> charge);
+    dstd::File file_;
     dstd::SharedPtr<common::SpillCharge> charge_;
     std::uint64_t written_ = 0;
     std::size_t max_raw_ = 0;
@@ -216,7 +228,7 @@ class Reader : public Cursor {
     /// An Io error when `path` cannot be opened or sized.
     static dstd::Result<dstd::UniquePtr<Reader>> open(dstd::CStringView path);
     /// Use @ref open.
-    Reader(dstd::ScopedFile is, std::uint64_t size);
+    Reader(dstd::File file, std::uint64_t size);
     ~Reader() override;
     /// The next morsel, no morsel at the end, or an Io error for a short read
     /// or a Parse one for a corrupt run.
@@ -228,8 +240,9 @@ class Reader : public Cursor {
 
    private:
     struct Codec;
-    dstd::ScopedFile is_;
+    dstd::File file_;
     std::uint64_t size_ = 0;
+    std::uint64_t pos_ = 0;
     dstd::UniquePtr<char[]> raw_;
     std::size_t raw_cap_ = 0;
     dstd::UniquePtr<char[]> stored_;
@@ -248,21 +261,36 @@ dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path);
 /// Streams one run's single-group states back in key order.
 class AggRunReader {
    public:
-    /// Opens `path` and reads its first group. An Io error when the file
-    /// cannot be opened, a Parse one for a corrupt run.
+    /// Opens `path` and reads its first group. `group_fixed` is as for the
+    /// constructor. An Io error when the file cannot
+    /// be opened, a Parse one for a corrupt run, and under the hard cap an
+    /// OutOfMemory one when the pool has no room for a group's state.
     static dstd::Result<dstd::UniquePtr<AggRunReader>> open(
-        dstd::CStringView path);
-    /// Use @ref open.
-    AggRunReader(dstd::ScopedFile is, std::uint64_t size);
+        dstd::CStringView path, std::size_t group_fixed);
+    /// Use @ref open. `group_fixed` is the bytes a state of one group holds
+    /// before its values, add_sat(agg_empty_bytes, agg_group_bytes) of its
+    /// specs.
+    AggRunReader(dstd::File file, std::uint64_t size, std::size_t group_fixed);
+    // in_ points at file_ and buffer_ of this object, so it never moves.
+    AggRunReader(const AggRunReader&) = delete;
+    AggRunReader& operator=(const AggRunReader&) = delete;
+    AggRunReader(AggRunReader&&) = delete;
+    AggRunReader& operator=(AggRunReader&&) = delete;
     bool valid() const { return valid_; }
     const AggState& state() const { return *cur_; }
     /// Reads the next group; the errors of @ref open.
     dstd::Result<void> advance();
 
+    /// The read buffer each open reader holds, about one stdio buffer, since
+    /// a merge holds a reader for each run.
+    static constexpr std::size_t READ_BUFFER_BYTES = 4096;
+
    private:
-    dstd::ScopedFile is_;
+    dstd::File file_;
     std::uint64_t size_ = 0;
-    std::uint64_t pos_ = 0;
+    std::size_t group_fixed_ = 0;
+    std::uint8_t buffer_[READ_BUFFER_BYTES];
+    dstd::FileReader in_;
     AggStatePtr cur_;
     bool valid_ = false;
 };

@@ -61,6 +61,13 @@ std::size_t take_bytes(const Series& c, std::size_t n, std::size_t rows);
 /// The gather index a slice or take of a nested column builds for its child
 /// values: 8 B for each value below it, at most.
 std::size_t child_index_bytes(const Series& c);
+/// Buffers for gathering consecutive rows of a decoded run column.
+std::size_t range_gather_bytes(const Series& c, std::int64_t first,
+                               std::int64_t count);
+/// Child indexes built for one missing row of a fixed-size list or struct.
+std::size_t null_child_index_bytes(const dftu_series& h);
+/// An upper bound on the encoded length of one row key.
+std::size_t max_key_bytes(const dftu_series& h);
 /// What a fold of `values` into `state` makes before it reads them: the
 /// Float64 copy of each Decimal value read as a number, and the flat copy its
 /// cast reads when the value is not FLAT.
@@ -141,6 +148,10 @@ class Writer {
     dstd::Result<void> write(dstd::Span<const Series> cols, std::int64_t rows);
     /// An Io error when the file cannot be finished.
     dstd::Result<void> close();
+    std::size_t max_raw_bytes() const noexcept { return max_raw_; }
+    std::size_t max_compressed_bytes() const noexcept {
+        return max_compressed_;
+    }
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return written_; }
 
@@ -150,6 +161,8 @@ class Writer {
     dstd::ScopedFile os_;
     dstd::SharedPtr<common::SpillCharge> charge_;
     std::uint64_t written_ = 0;
+    std::size_t max_raw_ = 0;
+    std::size_t max_compressed_ = 0;
     dstd::String blob_;
     dstd::UniquePtr<Codec> codec_;
 };
@@ -278,8 +291,8 @@ class Spool {
     /// rows of one morsel stay in their order. The same rules as reader().
     dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader();
     /// Move the morsels held in memory to disk, and every later one with them,
-    /// and return the bytes freed. Does nothing once the spool writes to disk
-    /// or after a reader. The Io errors of @ref add.
+    /// and return the bytes freed. Does nothing after a reader. The Io errors
+    /// of @ref add.
     dstd::Result<std::uint64_t> spill();
     std::uint64_t memory_bytes() const noexcept { return bytes_; }
     /// Whether the overflow went to disk.
@@ -302,6 +315,7 @@ class Spool {
     dstd::SharedPtr<Dir> dir_;
     dstd::Path run_;
     dstd::UniquePtr<Writer> writer_;
+    dstd::UniquePtr<Spool> prefix_;
 };
 
 }  // namespace dftracer::utils::dataframe::spill

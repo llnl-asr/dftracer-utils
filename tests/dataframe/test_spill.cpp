@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
@@ -215,6 +216,39 @@ TEST_SUITE("spill") {
         CHECK(spill::flat_bytes(wide) >= static_cast<std::size_t>(N * WIDTH));
     }
 
+    TEST_CASE("a merge take counts only the children in its selected rows") {
+        constexpr std::size_t CHILDREN = 4096;
+        const dstd::Vector<std::int64_t> values(CHILDREN, 1);
+        const dstd::Vector<std::int32_t> offsets{0, 0, CHILDREN, CHILDREN};
+        const auto list =
+            Series::list(offsets, Series::flat_i64(values.data(), CHILDREN));
+        const auto empty = spill::range_gather_bytes(list, 0, 1);
+        const auto full = spill::range_gather_bytes(list, 1, 1);
+        CHECK(full >=
+              empty + CHILDREN * (sizeof(std::int64_t) + sizeof(std::int64_t)));
+        CHECK(spill::range_gather_bytes(list, 2, 1) == empty);
+    }
+
+    TEST_CASE("a missing pivot cell builds every fixed list child index") {
+        const dstd::Vector<dstd::Vector<std::int64_t>> rows{{1, 2, 3}};
+        dstd::Vector<Series> fields;
+        fields.push_back(test_types::make_fixed_size_list_i64(rows));
+        const auto value = Series::structs({"list"}, std::move(fields));
+        CHECK(spill::null_child_index_bytes(*value.handle()) ==
+              rows.front().size() * sizeof(std::int64_t));
+    }
+
+    TEST_CASE("pivot key room counts a long field name and its longest text") {
+        const dstd::String name(80, 'n');
+        const dstd::Vector<dstd::String> values{"short",
+                                                dstd::String(4096, 'k')};
+        dstd::Vector<Series> fields;
+        fields.push_back(Series::strings(values));
+        const auto key = Series::structs({name.c_str()}, std::move(fields));
+        CHECK(spill::max_key_bytes(*key.handle()) >=
+              values.back().size() + name.size() + 2 * sizeof(std::int32_t));
+    }
+
     TEST_CASE("round-trip mixed-type morsels through a run file") {
         dstd::Vector<std::int64_t> a{1, 2, 3, 4};
         std::uint8_t bm = 0b1011;  // row 2 null
@@ -277,8 +311,21 @@ TEST_SUITE("spill") {
 
         auto round_trip = [&](dstd::CStringView mode, std::uintmax_t* bytes) {
             Env env(mode);
-            const auto dir_owner = write_morsels(N, cols, 2);
+            const auto dir_owner = make_dir();
             const dstd::Path path = dir_owner->run_path(0);
+            auto writer = open_writer(path);
+            dftu_utils_test::ok(writer.write(cols, N));
+            dftu_utils_test::ok(writer.write(cols, N));
+            dftu_utils_test::ok(writer.close());
+            constexpr std::size_t HEADER = 2 * sizeof(std::int64_t);
+            const auto payload = writer.bytes() / 2 - HEADER;
+            if (mode == "on") {
+                CHECK(writer.max_compressed_bytes() == payload);
+                CHECK(writer.max_raw_bytes() > payload);
+            } else {
+                CHECK(writer.max_compressed_bytes() == 0);
+                CHECK(writer.max_raw_bytes() == payload);
+            }
             *bytes = dstd::fs::file_size(path).value();
             auto r = open_reader(path);
             int morsels = 0;
@@ -513,6 +560,32 @@ TEST_SUITE("spill errors") {
                 REQUIRE(m);
                 CHECK(m->rows == 3);
             }
+        }
+    }
+
+    TEST_CASE("spilling a spool releases its prefix after overflow") {
+        spill::Spool spool(1);
+        for (std::int64_t value : {1, 2, 3}) {
+            dstd::Vector<Series> cols;
+            cols.push_back(Series::flat_i64(&value, 1));
+            dftu_utils_test::ok(spool.add(std::move(cols), 1));
+        }
+        REQUIRE(spool.spilled());
+        const auto prefix = spool.memory_bytes();
+        REQUIRE(prefix > 0);
+        CHECK(dftu_utils_test::ok(spool.spill()) == prefix);
+        CHECK(spool.memory_bytes() == 0);
+        CHECK(dftu_utils_test::ok(spool.spill()) == 0);
+        for (bool reverse : {false, true}) {
+            auto reader = dftu_utils_test::ok(reverse ? spool.reverse_reader()
+                                                      : spool.reader());
+            for (std::int64_t i = 0; i < 3; ++i) {
+                auto row = run(reader->next(1));
+                REQUIRE(row);
+                CHECK(row->columns.front().data<std::int64_t>()[0] ==
+                      (reverse ? 3 - i : i + 1));
+            }
+            CHECK_FALSE(run(reader->next(1)));
         }
     }
 

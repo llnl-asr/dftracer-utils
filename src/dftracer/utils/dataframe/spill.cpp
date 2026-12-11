@@ -234,6 +234,26 @@ class SpoolReader : public Cursor {
     dstd::UniquePtr<Reader> disk_;
 };
 
+// Cursor replaying two spool cursors in turn, the first to its end.
+class SpoolRunPair : public Cursor {
+   public:
+    SpoolRunPair(dstd::UniquePtr<Cursor> first, dstd::UniquePtr<Cursor> second)
+        : first_(std::move(first)), second_(std::move(second)) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (first_) {
+            auto result = co_await first_->next(max_rows);
+            if (!result || *result) co_return std::move(result);
+            first_.reset();
+        }
+        co_return co_await second_->next(max_rows);
+    }
+
+   private:
+    dstd::UniquePtr<Cursor> first_;
+    dstd::UniquePtr<Cursor> second_;
+};
+
 // Cursor replaying a Spool backwards: the spilled morsels from the last, then
 // the in-memory ones from the last.
 class SpoolReverseReader : public Cursor {
@@ -854,11 +874,21 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                        (nested ? CHILD_GATHER : 0);
             need = dstd::bits::add_sat(
                 need, dstd::bits::mul_sat(flat_bytes(c), copies));
+            const bool repeated = nested && c.encoding() == Encoding::Constant;
+            const auto column_rows = static_cast<std::size_t>(c.length());
+            if (repeated) {
+                constexpr std::size_t ROW_INDEXES = 2;
+                need = dstd::bits::add_sat(
+                    need, dstd::bits::mul_sat(
+                              column_rows, ROW_INDEXES * sizeof(std::int64_t)));
+            }
             if (nested)
                 need = dstd::bits::add_sat(
                     need, dstd::bits::add_sat(
                               dstd::bits::mul_sat(
-                                  child_index_bytes(c),
+                                  dstd::bits::mul_sat(
+                                      child_index_bytes(c),
+                                      repeated ? column_rows : std::size_t{1}),
                                   flat ? FLAT_INDEXES : MADE_FLAT_INDEXES),
                               dstd::bits::mul_sat(
                                   static_cast<std::size_t>(c.length()) + 1,
@@ -892,6 +922,9 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         }
     }
     const std::size_t payload_bytes = static_cast<std::size_t>(stored);
+    max_raw_ = std::max(max_raw_, static_cast<std::size_t>(raw));
+    if (stored != raw)
+        max_compressed_ = std::max(max_compressed_, payload_bytes);
     coro::BlockingRegion blocking;
     if (std::fwrite(&stored, sizeof(stored), 1, os_.get()) != 1 ||
         std::fwrite(&raw, sizeof(raw), 1, os_.get()) != 1 ||
@@ -1082,6 +1115,7 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     const auto grow = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
                          std::size_t need) {
         if (need <= cap) return;
+        buf.reset();
         buf = dstd::make_unique_for_overwrite<char[]>(need);
         cap = need;
     };
@@ -1171,13 +1205,26 @@ dstd::Result<void> Spool::open_run() {
 }
 
 dstd::Result<std::uint64_t> Spool::spill() {
-    if (read_ || spilling_) return std::uint64_t{0};
-    auto opened = open_run();
+    if (read_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
+    auto prefix = dstd::make_unique<Spool>(0, dir_);
+    auto opened = prefix->open_run();
     if (!opened) return opened.error();
     for (const Morsel& m : mem_) {
-        offsets_.push_back(writer_->bytes());
-        auto wrote = writer_->write(m.columns, m.rows);
+        prefix->offsets_.push_back(prefix->writer_->bytes());
+        auto wrote = prefix->writer_->write(m.columns, m.rows);
         if (!wrote) return wrote.error();
+    }
+    if (spilling_) {
+        auto closed = prefix->writer_->close();
+        if (!closed) return closed.error();
+        prefix->writer_.reset();
+        prefix_ = std::move(prefix);
+    } else {
+        dir_ = prefix->dir_;
+        std::swap(run_, prefix->run_);
+        writer_ = std::move(prefix->writer_);
+        offsets_ = std::move(prefix->offsets_);
+        spilling_ = true;
     }
     mem_.clear();
     const std::uint64_t freed = bytes_;
@@ -1200,15 +1247,25 @@ dstd::Result<dstd::UniquePtr<Reader>> Spool::open_disk() {
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
     auto disk = open_disk();
     if (!disk) return disk.error();
+    dstd::UniquePtr<Cursor> suffix =
+        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk));
+    if (!prefix_) return suffix;
+    auto first = prefix_->reader();
+    if (!first) return first.error();
     return dstd::UniquePtr<Cursor>(
-        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk)));
+        dstd::make_unique<SpoolRunPair>(std::move(*first), std::move(suffix)));
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader() {
     auto disk = open_disk();
     if (!disk) return disk.error();
-    return dstd::UniquePtr<Cursor>(dstd::make_unique<SpoolReverseReader>(
-        &mem_, std::move(*disk), offsets_));
+    dstd::UniquePtr<Cursor> suffix = dstd::make_unique<SpoolReverseReader>(
+        &mem_, std::move(*disk), offsets_);
+    if (!prefix_) return suffix;
+    auto last = prefix_->reverse_reader();
+    if (!last) return last.error();
+    return dstd::UniquePtr<Cursor>(
+        dstd::make_unique<SpoolRunPair>(std::move(suffix), std::move(*last)));
 }
 
 dstd::Result<void> write_agg_run(AggState& state, dstd::CStringView path) {

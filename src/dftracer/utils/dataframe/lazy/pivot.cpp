@@ -417,23 +417,34 @@ class PivotCursor : public Cursor {
         // The cell table holds C sources a distinct index value, at most
         // one a row.
         auto table_room = admit([&] {
-            return dstd::bits::mul_sat(
+            const auto table = dstd::bits::mul_sat(
                 static_cast<std::size_t>(std::max<std::int64_t>(rows, 0)),
                 dstd::bits::add_sat(
                     static_cast<std::size_t>(C) * sizeof(std::int64_t),
                     sizeof(std::int64_t)));
+            constexpr std::size_t STRING_GROWTH = 2;
+            const auto index_key = spill::max_key_bytes(*ic.handle());
+            const auto active = std::max(
+                index_key, spill::max_key_bytes(*cone.front().handle()));
+            return dstd::bits::add_sat(
+                table,
+                dstd::bits::mul_sat(STRING_GROWTH,
+                                    dstd::bits::add_sat(index_key, active)));
         });
         if (!table_room) return table_room.error();
         dstd::Vector<std::int64_t> first_row;
         dstd::Vector<std::int64_t> cell_src;
         dstd::String prev;
+        std::size_t occupied = 0;
         for (std::int64_t i = 0; i < rows; ++i) {
-            dstd::String key = row_key(ione, i, refusal);
-            if (first_row.empty() || key != prev) {
-                first_row.push_back(i);
-                cell_src.resize(cell_src.size() + static_cast<std::size_t>(C),
-                                -1);
-                prev = std::move(key);
+            {
+                dstd::String key = row_key(ione, i, refusal);
+                if (first_row.empty() || key != prev) {
+                    first_row.push_back(i);
+                    cell_src.resize(
+                        cell_src.size() + static_cast<std::size_t>(C), -1);
+                    prev = std::move(key);
+                }
             }
             if (oc.is_null(i)) continue;
             auto it = col_of_.find(row_key(cone, i, refusal));
@@ -441,9 +452,11 @@ class PivotCursor : public Cursor {
             std::int64_t& slot =
                 cell_src[(first_row.size() - 1) * static_cast<std::size_t>(C) +
                          static_cast<std::size_t>(it->second)];
+            if (slot < 0) ++occupied;
             if (!first_only_ || slot < 0) slot = i;
         }
         if (refusal.refused()) return refusal.error();
+        table_room->release();
         const std::size_t R = first_row.size();
         // The output: the index rows and, a value column at a time, its take
         // index, its cells and a cast of them. Each source row fills at most
@@ -469,9 +482,13 @@ class PivotCursor : public Cursor {
             // A text or list cell, null or not, also holds an offset and a
             // validity bit, and a list take indexes each child value.
             constexpr std::size_t VAR_CELL_BYTES = sizeof(std::int64_t) + 1;
-            const std::size_t var_cells =
-                dstd::bits::add_sat(dstd::bits::mul_sat(cells, VAR_CELL_BYTES),
-                                    spill::child_index_bytes(vc));
+            const std::size_t var_cells = dstd::bits::add_sat(
+                dstd::bits::mul_sat(cells, VAR_CELL_BYTES),
+                dstd::bits::add_sat(
+                    spill::child_index_bytes(vc),
+                    dstd::bits::mul_sat(
+                        cells - occupied,
+                        spill::null_child_index_bytes(*vc.handle()))));
             const std::size_t cell_bytes =
                 !var ? per_cell
                 : fills_nulls

@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
@@ -6187,6 +6188,73 @@ std::size_t values_below(const dftu_series& h) {
 std::size_t child_index_bytes(const Series& c) {
     if (!is_nested(c.type())) return 0;
     return dstd::bits::mul_sat(values_below(*c.handle()), sizeof(std::int64_t));
+}
+
+std::size_t range_gather_bytes(const Series& c, std::int64_t first,
+                               std::int64_t count) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    if (count == 0) return 0;
+    const auto rows = static_cast<std::size_t>(count);
+    const auto& h = *c.handle();
+    if (h.encoding != Encoding::Flat)
+        return take_bytes(c, rows, static_cast<std::size_t>(h.length));
+    const auto bitmap = (rows + 7) / 8;
+    std::size_t bytes = h.validity.block() ? bitmap : 0;
+    if (h.type == TypeId::Bool) return add_sat(bytes, bitmap);
+    if (const auto width = byte_width(h.type, h.fixed_size()))
+        return add_sat(bytes, mul_sat(rows, *width));
+    const auto offsets = mul_sat(rows + 1, sizeof(std::int64_t));
+    if (byte_text(h.type))
+        return add_sat(bytes, add_sat(offsets, range_text(h, first, count)));
+    if (h.type == TypeId::Struct) {
+        for (std::int64_t field = 0; field < c.num_children(); ++field)
+            bytes = add_sat(bytes,
+                            range_gather_bytes(c.child(field), first, count));
+        return bytes;
+    }
+    if (!is_nested(h.type)) return flat_bytes(c);
+    auto piece = nested_whole(h);
+    if (!piece) return flat_bytes(c);
+    const auto start = piece->values_of(first).lo;
+    const auto stop = piece->values_of(first + count - 1).hi;
+    const auto children = static_cast<std::size_t>(stop - start);
+    if (h.type != TypeId::FixedSizeList)
+        bytes = add_sat(bytes, mul_sat(offsets, std::size_t{2}));
+    return add_sat(
+        bytes, add_sat(mul_sat(children, sizeof(std::int64_t)),
+                       range_gather_bytes(c.child(0), start, stop - start)));
+}
+
+std::size_t null_child_index_bytes(const dftu_series& h) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    if (h.type == TypeId::FixedSizeList && h.child())
+        return mul_sat(
+            static_cast<std::size_t>(h.fixed_size()),
+            add_sat(sizeof(std::int64_t), null_child_index_bytes(*h.child())));
+    std::size_t bytes = 0;
+    if (h.type == TypeId::Struct)
+        for (const auto& field : h.nested)
+            bytes = add_sat(bytes, null_child_index_bytes(*field.series));
+    return bytes;
+}
+
+std::size_t max_key_bytes(const dftu_series& h) {
+    using dstd::bits::add_sat;
+    constexpr std::size_t MARK = 1;
+    constexpr std::size_t LENGTH = sizeof(std::int32_t);
+    if (h.type == TypeId::Struct) {
+        std::size_t bytes = 2 * MARK;
+        for (const auto& field : h.nested) {
+            bytes = add_sat(bytes, add_sat(LENGTH, field.name.size()));
+            bytes = add_sat(bytes, max_key_bytes(*field.series));
+        }
+        return bytes;
+    }
+    if (byte_text(h.type)) return add_sat(MARK + LENGTH, longest_text(h));
+    return add_sat(MARK + LENGTH,
+                   byte_width(h.type, h.fixed_size()).value_or(1));
 }
 
 std::size_t part_flat_bytes(const Series& c, std::size_t part,

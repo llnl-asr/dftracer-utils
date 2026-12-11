@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -1271,4 +1272,128 @@ TEST_CASE("a join of lists of text views and of flat text keeps the text") {
     CHECK(kids.string_at(1) == dstd::StringView(word));
     CHECK(kids.string_at(2) == "x");
     CHECK(kids.string_at(3) == "yz");
+}
+
+TEST_CASE(
+    "a spill writer admits the child indexes of every constant list row") {
+    constexpr std::int64_t ROWS = 4096;
+    constexpr std::int32_t WIDTH = 256;
+    const dstd::Vector<std::uint8_t> bits(WIDTH / 8, 0x55);
+    const dstd::Vector<std::int32_t> offsets{0, WIDTH};
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::list(
+        offsets, Series::flat(TypeId::Bool, bits.data(), WIDTH, nullptr)));
+    columns.front().handle()->encoding = Encoding::Constant;
+    columns.front().handle()->length = ROWS;
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    auto writer = spill::Writer::open((*dir)->run_path(0));
+    REQUIRE(writer);
+    constexpr std::size_t ROOM = std::size_t{16} << 20;
+    auto pool = memory::detail::current_pool().child(
+        "writer", memory::PoolKind::Scratch, memory::Limits{ROOM});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+    memory::detail::Scope scope{*pool};
+    auto written = writer->write(columns, ROWS);
+    REQUIRE_FALSE(written);
+    CHECK(written.error().condition() == dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE(
+    "a final sort merge halves a batch when its full row indexes refuse") {
+    constexpr std::int64_t ROWS = 131072;
+    constexpr std::int64_t BATCH = 4096;
+    constexpr std::size_t MIB = std::size_t{1} << 20;
+    spill::Spool input(4 * MIB);
+    for (std::int64_t off = 0; off < ROWS; off += BATCH) {
+        dstd::Vector<std::int64_t> keys(BATCH);
+        for (std::int64_t i = 0; i < BATCH; ++i)
+            keys[static_cast<std::size_t>(i)] = ROWS - off - i;
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(keys.data(), BATCH));
+        REQUIRE(input.add(std::move(cols), BATCH));
+    }
+    bool halved = false;
+    for (std::size_t room = 8 * MIB; room <= 80 * MIB && !halved; room += MIB) {
+        auto reader = input.reader();
+        REQUIRE(reader);
+        auto cursor = lazy_internal::make_sort_merge(
+            std::move(*reader), {"key"}, {"key"}, {false}, MIB);
+        REQUIRE(cursor);
+        const CapGuard cap(heap_base() + room);
+        auto first = default_runtime().submit((*cursor)->next(ROWS)).get();
+        if (!first) {
+            CHECK(first.error().condition() == dstd::Condition::OutOfMemory);
+            continue;
+        }
+        REQUIRE(*first);
+        halved = (**first).rows == ROWS / 2;
+        if (halved) {
+            CHECK((**first).columns.front().data<std::int64_t>()[0] == 1);
+            auto second = default_runtime().submit((*cursor)->next(ROWS)).get();
+            REQUIRE(second);
+            REQUIRE(*second);
+            CHECK((**second).rows == ROWS / 2);
+            CHECK(
+                (**second).columns.front().data<std::int64_t>()[ROWS / 2 - 1] ==
+                ROWS);
+        }
+    }
+    CHECK(halved);
+}
+
+TEST_CASE("a merge gathers the child indexes from every contributing morsel") {
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int32_t PIECES = 8;
+    constexpr std::size_t LIMIT = 384 * 1024;
+    const dstd::Vector<std::int32_t> offsets{0, ROWS};
+    const dstd::Vector<std::uint8_t> bits(ROWS / 8, 0xff);
+    const auto list = Series::list(
+        offsets, Series::flat(TypeId::Bool, bits.data(), ROWS, nullptr));
+    dstd::Vector<dstd::Vector<Series>> segments;
+    dstd::Vector<std::int64_t> order;
+    for (int i = 0; i < PIECES; ++i) {
+        segments.emplace_back().push_back(list.share());
+        order.push_back(PIECES - 1 - i);
+    }
+    auto pool = memory::detail::current_pool().child(
+        "merge", memory::PoolKind::Scratch, memory::Limits{LIMIT});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+    memory::detail::Scope scope{*pool};
+    auto result = lazy_internal::merge_output_column(segments, 0, order);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().condition() == dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("a merge admits the joined column and its reordered copy") {
+    constexpr std::int64_t ROWS = 32768;
+    constexpr std::size_t LIMIT = 384 * 1024;
+    dstd::Vector<std::int64_t> order(ROWS);
+    std::iota(order.rbegin(), order.rend(), 0);
+    dstd::Vector<dstd::Vector<Series>> segments(2);
+    for (auto& segment : segments)
+        segment.push_back(Series::flat_i64(order.data(), ROWS / 2));
+    auto pool = memory::detail::current_pool().child(
+        "merge", memory::PoolKind::Scratch, memory::Limits{LIMIT});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+    memory::detail::Scope scope{*pool};
+    auto result = lazy_internal::merge_output_column(segments, 0, order);
+    REQUIRE_FALSE(result);
+    CHECK(result.error().condition() == dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("merge key caches expand packed bools and keep text views") {
+    constexpr std::int64_t ROWS = 256;
+    const dstd::Vector<std::uint8_t> bits(ROWS / 8, 0x55);
+    const dstd::Vector<dstd::String> words(ROWS, "key");
+    dstd::Vector<Series> cols;
+    cols.push_back(Series::flat(TypeId::Bool, bits.data(), ROWS, bits.data()));
+    cols.push_back(Series::strings(words));
+    const dstd::Vector<int> keys{0, 1};
+    CHECK(lazy_internal::merge_key_bytes(cols, keys, ROWS) ==
+          ROWS * (sizeof(std::int64_t) + sizeof(dstd::StringView) +
+                  sizeof(std::uint8_t)));
 }

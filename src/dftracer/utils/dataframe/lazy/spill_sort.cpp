@@ -148,6 +148,16 @@ struct KeyData {
     }
 };
 
+dstd::Result<memory::Reservation> gather_room(std::size_t bytes) {
+    if (memory::config().hard_cap == 0) return memory::Reservation{};
+    auto room = memory::detail::current_pool().try_reserve(bytes);
+    if (room) return room;
+    return dstd::Unexpected(
+        dstd::Error::from_format<
+            "sort: no memory for {} bytes to gather merge rows">(
+            dstd::Condition::OutOfMemory, bytes));
+}
+
 // A k-way merge of sorted runs by the key columns `key_idx` (each ascending or
 // descending; a null last in both directions, or first for a key whose
 // `nulls_last` flag is false). On a tie the earlier run comes
@@ -196,22 +206,46 @@ class RunMerger {
         dstd::Vector<std::int64_t> segment_rows;
         dstd::Vector<std::int32_t> out_segment;
         dstd::Vector<std::int64_t> out_at;
-        dstd::Vector<std::int64_t> open_rows;
         dstd::Vector<int> open_segment(cur_.size(), -1);
-        dstd::Vector<dstd::Vector<std::int64_t>> picked(cur_.size());
+        const bool capped = memory::config().hard_cap != 0;
+        if (capped) {
+            const auto rows = static_cast<std::size_t>(max_rows);
+            auto room = gather_room(dstd::bits::mul_sat(
+                rows, sizeof(std::int32_t) + sizeof(std::int64_t)));
+            if (!room) co_return room.error();
+            out_segment.reserve(rows);
+            out_at.reserve(rows);
+        }
         std::int64_t out_rows = 0;
 
-        const auto close_segment = [&](std::size_t k) {
+        const auto close_segment = [&](std::size_t k) -> dstd::Result<void> {
+            const auto seg = static_cast<std::size_t>(open_segment[k]);
+            const auto rows = segment_rows[seg];
+            const auto first = pos_[k] - rows;
+            dstd::Vector<std::int64_t> picked;
+            {
+                auto room = gather_room(dstd::bits::mul_sat(
+                    static_cast<std::size_t>(rows), sizeof(std::int64_t)));
+                if (!room) return room.error();
+                picked.resize(static_cast<std::size_t>(rows));
+            }
+            std::iota(picked.begin(), picked.end(), first);
             dstd::Vector<Series> cols;
             cols.reserve(cur_[k]->columns.size());
-            for (const Series& c : cur_[k]->columns)
-                cols.push_back(c.take(picked[k]));
-            segments[static_cast<std::size_t>(open_segment[k])] =
-                std::move(cols);
-            segment_rows[static_cast<std::size_t>(open_segment[k])] =
-                static_cast<std::int64_t>(picked[k].size());
-            picked[k].clear();
+            for (const Series& c : cur_[k]->columns) {
+                memory::Reservation room;
+                if (memory::config().hard_cap != 0) {
+                    auto admitted =
+                        gather_room(spill::range_gather_bytes(c, first, rows));
+                    if (!admitted) return admitted.error();
+                    room = std::move(*admitted);
+                }
+                cols.push_back(c.take(picked));
+            }
+            segments[seg] = std::move(cols);
+
             open_segment[k] = -1;
+            return {};
         };
 
         while (out_rows < max_rows && !heap.empty()) {
@@ -219,6 +253,17 @@ class RunMerger {
             heap.pop();
             const auto k = static_cast<std::size_t>(w);
             if (open_segment[k] < 0) {
+                if (capped && segments.size() == segments.capacity()) {
+                    constexpr std::size_t ENTRY =
+                        sizeof(dstd::Vector<Series>) + sizeof(std::int64_t);
+                    const auto capacity =
+                        std::max<std::size_t>(1, segments.size() * 2);
+                    auto room =
+                        gather_room(dstd::bits::mul_sat(capacity, ENTRY));
+                    if (!room) co_return room.error();
+                    segments.reserve(capacity);
+                    segment_rows.reserve(capacity);
+                }
                 open_segment[k] = static_cast<int>(segments.size());
                 segments.emplace_back();
                 segment_rows.push_back(0);
@@ -239,13 +284,14 @@ class RunMerger {
             }
             for (std::int64_t i = 0; i < take_n; ++i) {
                 out_segment.push_back(open_segment[k]);
-                out_at.push_back(static_cast<std::int64_t>(picked[k].size()));
-                picked[k].push_back(pos_[k] + i);
+                out_at.push_back(
+                    segment_rows[static_cast<std::size_t>(open_segment[k])]++);
             }
             pos_[k] += take_n;
             out_rows += take_n;
             if (pos_[k] >= cur_[k]->rows) {
-                close_segment(k);
+                auto closed = close_segment(k);
+                if (!closed) co_return closed.error();
                 auto advancing = advance(w, max_rows);
                 auto advanced = co_await std::move(advancing);
                 if (!advanced) co_return advanced.error();
@@ -255,7 +301,10 @@ class RunMerger {
             }
         }
         for (std::size_t k = 0; k < cur_.size(); ++k)
-            if (open_segment[k] >= 0) close_segment(k);
+            if (open_segment[k] >= 0) {
+                auto closed = close_segment(k);
+                if (!closed) co_return closed.error();
+            }
         if (out_rows == 0) co_return MorselResult(dstd::nullopt);
 
         Morsel out;
@@ -264,17 +313,27 @@ class RunMerger {
         if (segments.size() == 1) {
             out.columns = std::move(segments.front());
         } else {
+            memory::Reservation order_room;
+            if (capped) {
+                const auto entries = dstd::bits::add_sat(
+                    segments.size(), static_cast<std::size_t>(out_rows));
+                auto room = gather_room(
+                    dstd::bits::mul_sat(entries, sizeof(std::int64_t)));
+                if (!room) co_return room.error();
+                order_room = std::move(*room);
+            }
             dstd::Vector<std::int64_t> offset(segments.size(), 0);
             for (std::size_t sg = 1; sg < segments.size(); ++sg)
                 offset[sg] = offset[sg - 1] + segment_rows[sg - 1];
             dstd::Vector<std::int64_t> order(
                 static_cast<std::size_t>(out_rows));
+            order_room.release();
             for (std::size_t j = 0; j < order.size(); ++j)
                 order[j] = offset[static_cast<std::size_t>(out_segment[j])] +
                            out_at[j];
             out.columns.reserve(ncols);
             for (std::size_t c = 0; c < ncols; ++c) {
-                auto col = gather_column(segments, c, order);
+                auto col = merge_output_column(segments, c, order);
                 if (!col) co_return col.error();
                 out.columns.push_back(std::move(*col));
             }
@@ -325,6 +384,8 @@ class RunMerger {
 
     coro::CoroTask<dstd::Result<void>> advance(int k, std::int64_t max_rows) {
         const auto i = static_cast<std::size_t>(k);
+        run_keys_[i].clear();
+        cur_[i].reset();
         auto task = runs_[i]->next(max_rows);
         auto next_morsel = co_await std::move(task).or_fail();
         load(i, std::move(next_morsel));
@@ -585,8 +646,7 @@ class SortMergeCursor : public Cursor {
         auto wrote = spill::write_run(w, sorted.columns, total, chunk);
         if (!wrote) return wrote.error();
         run_morsel_bytes_ = std::max(run_morsel_bytes_, wrote->bytes);
-        run_child_index_bytes_ =
-            std::max(run_child_index_bytes_, wrote->child_index);
+        record_reader(w, sorted.columns, std::min(chunk, total));
         return w.close();
     }
 
@@ -600,11 +660,30 @@ class SortMergeCursor : public Cursor {
         return run_rows_ > 0 ? run_rows_ : max_rows;
     }
 
+    void record_reader(const spill::Writer& writer,
+                       dstd::Span<const Series> columns, std::int64_t rows) {
+        max_raw_ = std::max(max_raw_, writer.max_raw_bytes());
+        max_compressed_ =
+            std::max(max_compressed_, writer.max_compressed_bytes());
+        max_key_cache_ =
+            std::max(max_key_cache_, merge_key_bytes(columns, key_idx_, rows));
+        std::size_t validity = 0;
+        const auto bitmap = (static_cast<std::size_t>(rows) + 7) / 8;
+        for (const Series& c : columns)
+            if (!is_nested(c.type()) && c.null_count() > 0)
+                validity = dstd::bits::add_sat(validity, bitmap);
+        max_validity_ = std::max(max_validity_, validity);
+    }
+
+    std::size_t reader_bytes() const {
+        using dstd::bits::add_sat;
+        return add_sat(add_sat(max_raw_, max_compressed_),
+                       add_sat(static_cast<std::size_t>(run_morsel_bytes_),
+                               add_sat(max_key_cache_, max_validity_)));
+    }
+
     std::size_t merge_fan_in(std::int64_t out_rows) const {
-        const std::uint64_t per_run = std::max<std::size_t>(
-            dstd::bits::mul_sat(static_cast<std::size_t>(run_morsel_bytes_),
-                                std::size_t{2}),
-            1);
+        const auto per_run = std::max<std::size_t>(reader_bytes(), 1);
         auto fan = static_cast<std::size_t>(
             std::max<std::uint64_t>(4, budget_ / per_run));
         if (memory::config().hard_cap == 0) return fan;
@@ -612,14 +691,8 @@ class SortMergeCursor : public Cursor {
         return fan;
     }
 
-    // The room to read `runs` runs at once under the hard cap, held while
-    // they are read so no other reader takes it, or the OutOfMemory error
-    // when it is not there. With no cap an empty reservation. A merge of more
-    // than one run also holds, for an output morsel of `out_rows` rows, its
-    // row picks with room for their vectors to double and a segment table
-    // entry a row at most. Its output can draw from one morsel of each run,
-    // and the takes and the gather of a nested column build their child
-    // indexes from those morsels.
+    // Fan-in and output rows must fit together. Only the reader room stays
+    // open. Each output allocation asks its own room before it grows the heap.
     dstd::Result<memory::Reservation> admit_runs(std::size_t runs,
                                                  std::int64_t out_rows) const {
         if (memory::config().hard_cap == 0) return memory::Reservation{};
@@ -630,23 +703,22 @@ class SortMergeCursor : public Cursor {
             sizeof(dstd::Vector<Series>) + 2 * sizeof(std::int64_t);
         constexpr std::size_t MERGE_ROW_BYTES =
             ROW_PICK_BYTES * VECTOR_GROWTH + SEGMENT_BYTES;
-        constexpr std::size_t MERGE_GATHERS = 2;
         using dstd::bits::add_sat;
         using dstd::bits::mul_sat;
-        const std::size_t per_run = std::max<std::size_t>(
-            mul_sat(static_cast<std::size_t>(run_morsel_bytes_),
-                    std::size_t{2}),
-            1);
-        std::size_t need = mul_sat(runs, per_run);
+        // An output row is copied by its segment take, the join of the
+        // segments and the take in merge order.
+        constexpr std::size_t OUTPUT_COPIES = 3;
+        const std::size_t row_bytes =
+            run_rows_ > 0 ? static_cast<std::size_t>(run_morsel_bytes_) /
+                                static_cast<std::size_t>(run_rows_)
+                          : 0;
+        std::size_t need = mul_sat(runs, reader_bytes());
         if (runs > 1)
-            need = add_sat(
-                need,
-                add_sat(mul_sat(static_cast<std::size_t>(
-                                    std::max<std::int64_t>(out_rows, 0)),
-                                MERGE_ROW_BYTES),
-                        mul_sat(mul_sat(runs, static_cast<std::size_t>(
-                                                  run_child_index_bytes_)),
-                                MERGE_GATHERS)));
+            need = add_sat(need,
+                           mul_sat(static_cast<std::size_t>(
+                                       std::max<std::int64_t>(out_rows, 0)),
+                                   add_sat(MERGE_ROW_BYTES,
+                                           mul_sat(row_bytes, OUTPUT_COPIES))));
         memory::Reservation room =
             memory::detail::current_pool().try_reserve(need);
         if (room) return room;
@@ -662,7 +734,9 @@ class SortMergeCursor : public Cursor {
         {
             auto admitted = admit_runs(ids.size(), merge_rows(max_rows));
             if (!admitted) co_return admitted.error();
-            const memory::Reservation merge_room = std::move(*admitted);
+            admitted->release();
+            auto merge_room = admit_runs(ids.size(), 0);
+            if (!merge_room) co_return merge_room.error();
             RunMerger merger(key_idx_, descending_, nulls_last_);
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -684,11 +758,9 @@ class SortMergeCursor : public Cursor {
                 if (!m) break;
                 run_morsel_bytes_ = std::max<std::uint64_t>(
                     run_morsel_bytes_, spill::columns_bytes(m->columns));
-                run_child_index_bytes_ = std::max<std::uint64_t>(
-                    run_child_index_bytes_,
-                    spill::columns_child_index_bytes(m->columns));
                 auto wrote = w.write(m->columns, m->rows);
                 if (!wrote) co_return wrote.error();
+                record_reader(w, m->columns, m->rows);
             }
             auto closed = w.close();
             if (!closed) co_return closed.error();
@@ -814,7 +886,10 @@ class SortMergeCursor : public Cursor {
                 admitted = admit_runs(ids.size(), out_rows);
             }
             if (!admitted) co_return admitted.error();
-            merge_room_ = std::move(*admitted);
+            admitted->release();
+            auto readers = admit_runs(ids.size(), 0);
+            if (!readers) co_return readers.error();
+            merge_room_ = std::move(*readers);
             final_rows_ = out_rows;
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -837,8 +912,10 @@ class SortMergeCursor : public Cursor {
     }
 
     std::uint64_t run_morsel_bytes_ = 0;
-    // The most child index bytes a nested run morsel builds when taken.
-    std::uint64_t run_child_index_bytes_ = 0;
+    std::size_t max_raw_ = 0;
+    std::size_t max_compressed_ = 0;
+    std::size_t max_key_cache_ = 0;
+    std::size_t max_validity_ = 0;
     std::int64_t run_rows_ = 0;
     // The rows written to all runs.
     std::int64_t spilled_rows_ = 0;
@@ -867,6 +944,40 @@ class SortMergeCursor : public Cursor {
 }  // namespace
 
 namespace lazy_internal {
+
+std::size_t merge_key_bytes(dstd::Span<const Series> columns,
+                            dstd::Span<const int> keys, std::int64_t rows) {
+    std::size_t per_row = 0;
+    for (int index : keys) {
+        const auto& c = columns[static_cast<std::size_t>(index)];
+        const auto type = physical_type(c.type());
+        const bool views = value_domain(type) == ValueDomain::Bytes ||
+                           type == TypeId::Decimal128 ||
+                           type == TypeId::Decimal256;
+        per_row += (views ? sizeof(dstd::StringView) : sizeof(std::int64_t)) +
+                   (c.null_count() > 0 ? sizeof(std::uint8_t) : 0);
+    }
+    return dstd::bits::mul_sat(static_cast<std::size_t>(rows), per_row);
+}
+
+dstd::Result<Series> merge_output_column(
+    dstd::Span<const dstd::Vector<Series>> segments, std::size_t c,
+    dstd::Span<const std::int64_t> order) {
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        std::size_t bytes = 0;
+        for (const auto& segment : segments) {
+            const Series& part = segment[c];
+            bytes = dstd::bits::add_sat(
+                bytes, spill::range_gather_bytes(part, 0, part.length()));
+        }
+        constexpr std::size_t JOIN_AND_TAKE = 2;
+        auto admitted = gather_room(dstd::bits::mul_sat(bytes, JOIN_AND_TAKE));
+        if (!admitted) return admitted.error();
+        room = std::move(*admitted);
+    }
+    return gather_column(segments, c, order);
+}
 
 CursorResult make_sort_merge(dstd::UniquePtr<Cursor> in,
                              dstd::Vector<dstd::String> sch,

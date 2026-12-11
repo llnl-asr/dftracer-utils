@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Changed
 
+- Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
+- Count repeated list values in spill writes and missing fixed-size list cells and row keys in lazy pivots under the hard memory limit.
+- Free the in-memory prefix before a spilled duplicate check sorts its rows and preserve their input order.
 - Make a frame filter that keeps at least a quarter of the rows of a frame of 65536 rows or more hand each fixed-width column out as a view of the kept rows, so a column the caller never reads is never copied; a frame over NumPy memory still copies its rows.
 - Make a group by on integer keys over a filtered frame read the kept rows of its columns in place for a sum, mean or quantile, with no copy of the rows.
 - Make a large frame filter hand a text column in the view layout out as a view of the kept rows too; it still exports to Arrow in its own type.

@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
 #include <dftracer/utils/dataframe/batch_ops.h>  // concat_columns, take, concat
+#include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/field_stat.h>  // FieldStat (describe)
 #include <dftracer/utils/dataframe/grace_join.h>  // GraceJoin (join cursor)
 #include <dftracer/utils/dataframe/internal/budget_share.h>
@@ -360,6 +361,109 @@ inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len) {
                       dstd::bits::mul_sat(n, sizeof(std::int64_t))));
     }
     return need;
+}
+
+// The most a count block of a shared handle to a new series takes. It holds a
+// table pointer, two counts, the pointer, its deleter and its allocator.
+inline constexpr std::size_t SHARE_BLOCK_BYTES = 6 * sizeof(void*);
+
+// The bytes a copy of a child column list takes, names included.
+inline std::size_t nested_list_bytes(dstd::Span<const dftu_nested> list) {
+    std::size_t total = list.size() * sizeof(dftu_nested);
+    for (const dftu_nested& n : list)
+        total = dstd::bits::add_sat(total, n.name.size());
+    return total;
+}
+
+// True when slice_unnamed shares the buffers of a flat (not chunked) column.
+inline bool slices_in_place(const dftu_series& s) {
+    const bool text = s.type == TypeId::String || s.type == TypeId::Binary ||
+                      s.type == TypeId::LargeString ||
+                      s.type == TypeId::LargeBinary;
+    switch (s.encoding) {
+        case Encoding::Selection:
+        case Encoding::Dictionary:
+        case Encoding::View:
+            return static_cast<bool>(s.data.block());
+        case Encoding::Flat:
+            if (text) return static_cast<bool>(s.offsets.block());
+            return byte_width(s.type, s.fixed_size()).value_or(0) != 0 &&
+                   static_cast<bool>(s.data.block());
+        default:
+            return false;
+    }
+}
+
+// The bytes slice_unnamed allocates for `len` rows of `s` from `off`, the new
+// series and its repacked bitmaps and chunk table included. `ok` is false when
+// the slice gives up, and the bytes are then those it held before that.
+inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
+                                    std::int64_t len, bool& ok) {
+    using dstd::bits::add_sat;
+    ok = true;
+    if (s.is_chunked()) {
+        const auto* starts =
+            reinterpret_cast<const std::int64_t*>(s.data.data());
+        std::size_t total =
+            s.nested.size() * sizeof(dstd::SharedPtr<dftu_series>);
+        std::size_t parts = 0;
+        const dftu_series* only = nullptr;
+        for (std::size_t k = 0; k < s.nested.size(); ++k) {
+            const std::int64_t lo = std::max(off, starts[k]);
+            const std::int64_t hi = std::min(off + len, starts[k + 1]);
+            if (hi <= lo) continue;
+            const dftu_series& part = *s.nested[k].series;
+            total = add_sat(
+                total, slice_body_bytes(part, lo - starts[k], hi - lo, ok));
+            if (!ok) return total;
+            total = add_sat(total, SHARE_BLOCK_BYTES);
+            ++parts;
+            only = &part;
+        }
+        if (parts > 1)
+            return add_sat(total, sizeof(dftu_series) +
+                                      parts * sizeof(dftu_nested) +
+                                      (parts + 1) * sizeof(std::int64_t));
+        // One chunk is copied out once more, with its child list.
+        if (parts == 1)
+            return add_sat(
+                total, sizeof(dftu_series) + nested_list_bytes(only->nested));
+        if (s.nested.empty()) return total;
+        return add_sat(total,
+                       slice_body_bytes(*s.nested.front().series, 0, 0, ok));
+    }
+    if (!slices_in_place(s)) {
+        ok = false;
+        return 0;
+    }
+    const bool on_byte = (off & 7) == 0;
+    const bool bool_map = s.type == TypeId::Bool &&
+                          s.encoding == Encoding::Flat &&
+                          !(on_byte && (len & 7) == 0);
+    const bool null_map = s.validity.block() && !on_byte && len > 0;
+    const std::size_t maps = (bool_map ? 1u : 0u) + (null_map ? 1u : 0u);
+    // The slice also copies the list of child columns.
+    return add_sat(sizeof(dftu_series) + nested_list_bytes(s.nested),
+                   maps * static_cast<std::size_t>((len + 7) / 8));
+}
+
+// The bytes dftu_series_slice allocates. It slices the body, and each label
+// level of the outer column into a new label list. A Series owns the result
+// with no count block.
+inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
+                                      std::int64_t len) {
+    using dstd::bits::add_sat;
+    bool ok = true;
+    std::size_t total = slice_body_bytes(s, off, len, ok);
+    if (!ok || !s.labels) return total;
+    total = add_sat(total, sizeof(dftu_labels) + SHARE_BLOCK_BYTES +
+                               nested_list_bytes(s.labels->levels));
+    for (const dftu_nested& level : s.labels->levels) {
+        total = add_sat(total, slice_body_bytes(*level.series, off, len, ok));
+        if (!ok) return total;
+        total = add_sat(total, SHARE_BLOCK_BYTES);
+    }
+    return total;
 }
 
 // As slice_morsel, but under the hard cap its copies are asked first, and the
@@ -994,36 +1098,92 @@ class InMemoryCursor : public Cursor {
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         dstd::Optional<Morsel> out;
-        fill(max_rows, out);
+        auto filled = fill(max_rows, out);
+        if (!filled) co_return filled.error();
         co_return out;
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         dstd::Optional<Morsel> m;
-        fill(max_rows, m);
-        out = std::move(m);
+        auto filled = fill(max_rows, m);
+        if (!filled)
+            out = filled.error();
+        else
+            out = std::move(m);
         return true;
     }
 
    private:
+    static dstd::Unexpected<dstd::Error> no_slice_room(std::size_t need) {
+        return dstd::Unexpected(
+            dstd::Error::from_format<"scan: no memory for {} bytes to slice "
+                                     "a frame">(dstd::Condition::OutOfMemory,
+                                                need));
+    }
+
+    // Under the hard cap each column slices once. The room for what a slice
+    // allocates is asked first, then the room for the columns that cannot
+    // slice in place, such as nested ones, which a take copies.
+    dstd::Result<void> slice_capped(std::int64_t len,
+                                    dstd::Vector<Series>& cols) const {
+        using dstd::bits::add_sat;
+        const dstd::Vector<Series>& columns = frame_->columns;
+        std::size_t slices = columns.size() * sizeof(Series);
+        for (const Series& c : columns)
+            slices =
+                add_sat(slices, slice_repack_bytes(*c.handle(), off_, len));
+        memory::Reservation room =
+            memory::detail::current_pool().try_reserve(slices);
+        if (!room) return no_slice_room(slices);
+        cols.reserve(columns.size());
+        std::size_t need = 0;
+        for (const Series& c : columns) {
+            dftu_series* view = dftu_series_slice(c.handle(), off_, len);
+            if (!view)
+                need = add_sat(need, spill::range_gather_bytes(c, off_, len));
+            cols.push_back(view ? Series(view) : Series());
+        }
+        room.release();
+        if (need == 0) return {};
+        // The take's row index, built once for every copied column.
+        need = add_sat(need, dstd::bits::mul_sat(static_cast<std::size_t>(len),
+                                                 sizeof(std::int64_t)));
+        room = memory::detail::current_pool().try_reserve(need);
+        if (!room) return no_slice_room(need);
+        dstd::Vector<std::int64_t> indices;
+        indices.reserve(static_cast<std::size_t>(len));
+        for (std::int64_t i = 0; i < len; ++i) indices.push_back(off_ + i);
+        for (std::size_t k = 0; k < columns.size(); ++k)
+            if (!cols[k].handle()) cols[k] = columns[k].take(indices);
+        return {};
+    }
+
     // Never suspends: the whole frame is already resident, so next() and
     // try_next() share this synchronous slice logic.
-    void fill(std::int64_t max_rows, dstd::Optional<Morsel>& out) {
+    dstd::Result<void> fill(std::int64_t max_rows,
+                            dstd::Optional<Morsel>& out) {
         if (off_ >= n_) {
             out.reset();
-            return;
+            return {};
         }
         const std::int64_t len =
             std::min(std::max<std::int64_t>(max_rows, 1), n_ - off_);
-        DataFrame chunk = frame_->slice(off_, len);
-        off_ += len;
         Morsel m;
         m.rows = len;
-        m.columns.reserve(chunk.columns.size());
-        for (Series& c : chunk.columns) m.columns.push_back(std::move(c));
+        // The whole frame is shared, not sliced.
+        if (memory::config().hard_cap == 0 || (off_ == 0 && len == n_)) {
+            DataFrame chunk = frame_->slice(off_, len);
+            m.columns.reserve(chunk.columns.size());
+            for (Series& c : chunk.columns) m.columns.push_back(std::move(c));
+        } else {
+            auto sliced = slice_capped(len, m.columns);
+            if (!sliced) return sliced.error();
+        }
+        off_ += len;
         m.batch_index = next_index_++;
         m.ordering = Ordering::Sequence;
         out = std::move(m);
+        return {};
     }
 
     dstd::SharedPtr<const DataFrame> frame_;

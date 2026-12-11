@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 ### Changed
 
 - Count the read buffers, sort keys and gathered rows of an external merge under the hard memory limit.
+  Each spill read asks for its own room, so an external merge no longer refuses work that fits.
+- Count the nested columns that an in-memory scan copies under the hard memory limit, so a lazy plan over a list or struct column refuses instead of stopping the process.
 - Count repeated list values in spill writes and missing fixed-size list cells and row keys in lazy pivots under the hard memory limit.
 - Free the in-memory prefix before a spilled duplicate check sorts its rows and preserve their input order.
 - Make a frame filter that keeps at least a quarter of the rows of a frame of 65536 rows or more hand each fixed-width column out as a view of the kept rows, so a column the caller never reads is never copied; a frame over NumPy memory still copies its rows.

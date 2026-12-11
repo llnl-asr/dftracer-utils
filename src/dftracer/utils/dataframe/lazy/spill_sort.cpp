@@ -182,7 +182,8 @@ class RunMerger {
         for (std::size_t k = 0; k < runs_.size(); ++k) {
             auto task = runs_[k]->next(max_rows);
             auto first = co_await std::move(task).or_fail();
-            load(k, std::move(first));
+            auto loaded = load(k, std::move(first));
+            if (!loaded) co_return loaded.error();
         }
         co_return dstd::Result<void>{};
     }
@@ -372,14 +373,23 @@ class RunMerger {
         return 0;
     }
 
-    void load(std::size_t k, dstd::Optional<Morsel> m) {
+    // The key cache asks its own room and drops it once it is built.
+    dstd::Result<void> load(std::size_t k, dstd::Optional<Morsel> m) {
+        memory::Reservation room;
+        if (m) {
+            auto asked =
+                gather_room(merge_key_bytes(m->columns, key_idx_, m->rows));
+            if (!asked) return asked.error();
+            room = std::move(*asked);
+        }
         cur_[k] = std::move(m);
         pos_[k] = 0;
         run_keys_[k].clear();
-        if (!cur_[k]) return;
+        if (!cur_[k]) return {};
         for (int idx : key_idx_)
             run_keys_[k].emplace_back(
                 cur_[k]->columns[static_cast<std::size_t>(idx)]);
+        return {};
     }
 
     coro::CoroTask<dstd::Result<void>> advance(int k, std::int64_t max_rows) {
@@ -388,8 +398,7 @@ class RunMerger {
         cur_[i].reset();
         auto task = runs_[i]->next(max_rows);
         auto next_morsel = co_await std::move(task).or_fail();
-        load(i, std::move(next_morsel));
-        co_return dstd::Result<void>{};
+        co_return load(i, std::move(next_morsel));
     }
 
     dstd::Vector<int> key_idx_;
@@ -488,14 +497,13 @@ class SortMergeCursor : public Cursor {
     }
 
    private:
-    // At the end or on an error the readers and the merge room go, so a
-    // cursor kept after it is done holds no room.
+    // At the end or on an error the readers go, so a cursor kept after it is
+    // done holds no buffers.
     void drain(dstd::Optional<dstd::Error> failed = dstd::nullopt) {
         drained_ = true;
         failed_ = std::move(failed);
         merger_.reset();
         single_.reset();
-        merge_room_.release();
     }
 
     dstd::Result<DataFrame> sort_rows(DataFrame df) const {
@@ -691,8 +699,9 @@ class SortMergeCursor : public Cursor {
         return fan;
     }
 
-    // Fan-in and output rows must fit together. Only the reader room stays
-    // open. Each output allocation asks its own room before it grows the heap.
+    // Fan-in and output rows must fit together. The room is a probe only.
+    // Each read and each output allocation asks its own room before it grows
+    // the heap, so no room stands for bytes already on the heap.
     dstd::Result<memory::Reservation> admit_runs(std::size_t runs,
                                                  std::int64_t out_rows) const {
         if (memory::config().hard_cap == 0) return memory::Reservation{};
@@ -735,8 +744,6 @@ class SortMergeCursor : public Cursor {
             auto admitted = admit_runs(ids.size(), merge_rows(max_rows));
             if (!admitted) co_return admitted.error();
             admitted->release();
-            auto merge_room = admit_runs(ids.size(), 0);
-            if (!merge_room) co_return merge_room.error();
             RunMerger merger(key_idx_, descending_, nulls_last_);
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -887,9 +894,6 @@ class SortMergeCursor : public Cursor {
             }
             if (!admitted) co_return admitted.error();
             admitted->release();
-            auto readers = admit_runs(ids.size(), 0);
-            if (!readers) co_return readers.error();
-            merge_room_ = std::move(*readers);
             final_rows_ = out_rows;
             for (int id : ids) {
                 auto reader = spill::Reader::open(dir_->run_path(id));
@@ -931,8 +935,6 @@ class SortMergeCursor : public Cursor {
     dstd::Vector<int> key_idx_;
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Optional<RunMerger> merger_;
-    // Under the hard cap the room of the runs the last merge reads.
-    memory::Reservation merge_room_;
     bool drained_ = false;
     // The error that ended the cursor, given again on each later call.
     dstd::Optional<dstd::Error> failed_;

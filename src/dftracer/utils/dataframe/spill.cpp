@@ -1112,6 +1112,21 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
             common::ErrorCode::Parse);
     const auto stored = static_cast<std::size_t>(sizes[0]);
     const auto raw = static_cast<std::size_t>(sizes[1]);
+    // Under the hard cap a read asks room for the buffers it grows and the
+    // columns it decodes, about one raw copy, and drops it once they exist.
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        std::size_t need = raw;
+        if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
+        if (stored != raw && stored > stored_cap_)
+            need = dstd::bits::add_sat(need, stored);
+        room = memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            co_return dstd::Unexpected(
+                dstd::Error::from_format<"spill: no memory for {} bytes to "
+                                         "read a run">(
+                    dstd::Condition::OutOfMemory, need));
+    }
     const auto grow = [](dstd::UniquePtr<char[]>& buf, std::size_t& cap,
                          std::size_t need) {
         if (need <= cap) return;

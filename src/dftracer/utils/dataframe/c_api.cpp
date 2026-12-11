@@ -922,6 +922,7 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
         dftracer::utils::dstd::Vector<
             dftracer::utils::dstd::SharedPtr<dftu_series>>
             parts;
+        parts.reserve(col->nested.size());
         for (std::size_t k = 0; k < col->nested.size(); ++k) {
             const std::int64_t lo = std::max(offset, starts[k]);
             const std::int64_t hi = std::min(offset + len, starts[k + 1]);
@@ -1010,6 +1011,7 @@ dftu_series* dftu_series_slice(const dftu_series* col, std::int64_t offset,
     out->name = col->name;
     if (!col->labels) return out;
     auto labels = dftracer::utils::dstd::make_shared<dftu_labels>();
+    labels->levels.reserve(col->labels->levels.size());
     for (const dftu_nested& level : col->labels->levels) {
         dftu_series* part = slice_unnamed(level.series.get(), offset, len);
         if (!part) {

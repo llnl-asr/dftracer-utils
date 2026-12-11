@@ -3,7 +3,10 @@
 // smaller parts or refuses with OutOfMemory, and never ends the process.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/string_view_put.h>
+#include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -20,6 +23,7 @@
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/string.h>
@@ -30,11 +34,13 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <testing_runtime.h>
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <thread>
@@ -759,6 +765,116 @@ TEST_CASE("a lazy pivot of long text admits its copies") {
     }
 }
 
+TEST_CASE("a lazy pivot of sparse fixed lists and long text keys admits it") {
+    // Each key has one cell of four, so the pivot builds child indexes for
+    // the missing cells of a fixed list. Long text keys fill its key table.
+    // Under a hard cap a run gives the free run's cells or refuses with
+    // OutOfMemory.
+    constexpr std::int64_t N = std::int64_t{1} << 13;
+    constexpr std::int64_t WIDTH = 256;
+    constexpr std::int64_t PIVOTS = 4;
+    constexpr std::size_t KEY_BYTES = 2048;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_text(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::String> v_p(static_cast<std::size_t>(N));
+    dstd::Vector<dstd::Vector<std::int64_t>> v_list(
+        static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        const auto i = static_cast<std::size_t>(r);
+        v_k[i] = r;
+        v_text[i] = dstd::String(KEY_BYTES, 'k');
+        for (std::int64_t d = r, j = 0; j < 8; d /= 10, ++j)
+            v_text[i][static_cast<std::size_t>(j)] =
+                static_cast<char>('0' + d % 10);
+        v_p[i] = dstd::String(1, static_cast<char>('a' + r % PIVOTS));
+        v_list[i].assign(static_cast<std::size_t>(WIDTH), r);
+        v_v[i] = r;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "text", "p", "list", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::strings(v_text));
+    frame.columns.push_back(Series::strings(v_p));
+    frame.columns.push_back(test_types::make_fixed_size_list_i64(v_list));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    v_text.clear();
+    v_list.clear();
+    // Whether two columns hold the same cells: nulls, Int64 values, text and
+    // the values of each fixed list row.
+    auto same = [](const Series& x, const Series& y) {
+        const Series a = x.materialize();
+        const Series b = y.materialize();
+        if (a.type() != b.type() || a.length() != b.length()) return false;
+        if (a.type() == TypeId::FixedSizeList) {
+            const Series ca = a.child(0).materialize();
+            const Series cb = b.child(0).materialize();
+            for (std::int64_t r = 0; r < a.length(); ++r) {
+                if (a.is_null(r) != b.is_null(r)) return false;
+                if (a.is_null(r)) continue;
+                for (std::int64_t j = r * WIDTH; j < (r + 1) * WIDTH; ++j)
+                    if (ca.data<std::int64_t>()[j] !=
+                        cb.data<std::int64_t>()[j])
+                        return false;
+            }
+            return true;
+        }
+        for (std::int64_t r = 0; r < a.length(); ++r) {
+            if (a.is_null(r) != b.is_null(r)) return false;
+            if (a.is_null(r)) continue;
+            if (a.type() == TypeId::Int64
+                    ? a.data<std::int64_t>()[r] != b.data<std::int64_t>()[r]
+                    : a.string_at(r) != b.string_at(r))
+                return false;
+        }
+        return true;
+    };
+    struct Case {
+        const char* name;
+        const char* index;
+        const char* value;
+    };
+    for (const Case c : {Case{"sparse fixed lists", "k", "list"},
+                         Case{"long text keys", "text", "v"}}) {
+        CAPTURE(c.name);
+        auto run = [&] {
+            return default_runtime()
+                .submit(frame.lazy()
+                            .pivot(c.index, "p", c.value, "first")
+                            .collect(4096))
+                .get();
+        };
+        auto free = run();
+        REQUIRE(free.has_value());
+        REQUIRE(free->num_rows() == N);
+        std::size_t refused = 0;
+        std::size_t folded = 0;
+        for (std::size_t room = std::size_t{8} << 20;
+             room <= (std::size_t{1} << 30) && folded < 3;
+             room += std::size_t{16} << 20) {
+            CAPTURE(room);
+            const std::size_t base = heap_base();
+            dstd::Result<DataFrame> tight = [&] {
+                const CapGuard cap(base + room);
+                return run();
+            }();
+            if (!tight) {
+                CHECK(tight.error().condition() ==
+                      dstd::Condition::OutOfMemory);
+                ++refused;
+                continue;
+            }
+            ++folded;
+            REQUIRE(tight->num_rows() == free->num_rows());
+            REQUIRE(tight->columns.size() == free->columns.size());
+            for (std::size_t col = 0; col < free->columns.size(); ++col)
+                CHECK(same(tight->columns[col], free->columns[col]));
+        }
+        CHECK(folded > 0);
+        CHECK(refused > 0);
+    }
+}
+
 TEST_CASE("a lazy group-by of a wide struct admits its slices") {
     // A struct slice is gathered FLAT. A fold that cuts a morsel the room
     // cannot take in halves asks for each half's copy first.
@@ -1208,6 +1324,125 @@ TEST_CASE("a slice asks room for the bitmaps it copies") {
     CHECK(lazy_internal::slice_copy_bytes(text, LEN) == BITMAP);
 }
 
+TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
+    constexpr std::int64_t PART = 64;
+    constexpr std::size_t SERIES = sizeof(dftu_series);
+    constexpr std::size_t SHARE = lazy_internal::SHARE_BLOCK_BYTES;
+    constexpr std::size_t PARTS = 2 * sizeof(dstd::SharedPtr<dftu_series>);
+    const dstd::Vector<std::uint8_t> bits(PART / 8, 0x55);
+    const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+    for (int k = 0; k < 2; ++k)
+        parts.push_back(adopt_series(
+            Series::flat(TypeId::Bool, bits.data(), PART, nullptr).release()));
+    const Series chunked{make_chunked(std::move(parts))};
+    REQUIRE(chunked.encoding() == Encoding::Chunked);
+    // Rows 3 to 102 start off a byte in the first chunk and end off a byte in
+    // the second, so both repack, and the slice builds a 2-chunk table.
+    const std::size_t table =
+        2 * sizeof(dftu_nested) + 3 * sizeof(std::int64_t);
+    CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 3, 100) ==
+          PARTS + 3 * SERIES + 2 * SHARE + 8 + 5 + table);
+    // A byte-aligned window inside one chunk shares its bits, and the one
+    // chunk is copied out.
+    CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 8, 16) ==
+          PARTS + 2 * SERIES + SHARE);
+    // A labeled slice builds a new label list, and a label level with nulls
+    // repacks its null bitmap with the column.
+    Series labeled = Series::flat_i64(v.data(), PART);
+    auto labels = dstd::make_shared<dftu_labels>();
+    labels->levels.push_back(
+        {adopt_series(Series::flat_i64(v.data(), PART, bits.data()).release()),
+         dstd::String("level")});
+    labeled.handle()->labels = std::move(labels);
+    const std::size_t label_list =
+        sizeof(dftu_labels) + SHARE + sizeof(dftu_nested) + 5;
+    CHECK(lazy_internal::slice_repack_bytes(*labeled.handle(), 3, 16) ==
+          2 * SERIES + SHARE + label_list + 2);
+    CHECK(lazy_internal::slice_repack_bytes(*labeled.handle(), 8, 16) ==
+          2 * SERIES + SHARE + label_list);
+    // A slice never slices the labels of a chunk, so they cost nothing.
+    dstd::Vector<dstd::SharedPtr<dftu_series>> labeled_parts;
+    for (int k = 0; k < 2; ++k) {
+        Series part = Series::flat_i64(v.data(), PART);
+        auto part_labels = dstd::make_shared<dftu_labels>();
+        part_labels->levels.push_back(
+            {adopt_series(
+                 Series::flat_i64(v.data(), PART, bits.data()).release()),
+             dstd::String("level")});
+        part.handle()->labels = std::move(part_labels);
+        labeled_parts.push_back(adopt_series(part.release()));
+    }
+    const Series labeled_chunks{make_chunked(std::move(labeled_parts))};
+    CHECK(lazy_internal::slice_repack_bytes(*labeled_chunks.handle(), 3, 16) ==
+          PARTS + 2 * SERIES + SHARE);
+}
+
+TEST_CASE("an in-memory slice counts nothing for a column a take copies") {
+    // A list does not slice in place, so its slice allocates nothing. A chunk
+    // slice that gives up at a list part holds only the parts before it.
+    constexpr std::int64_t PART = 64;
+    const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(PART) + 1);
+    for (std::int64_t r = 0; r <= PART; ++r)
+        offs[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r);
+    const Series list = Series::list(offs, Series::flat_i64(v.data(), PART));
+    REQUIRE(list.type() == TypeId::List);
+    CHECK(lazy_internal::slice_repack_bytes(*list.handle(), 3, 16) == 0);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+    parts.push_back(adopt_series(Series::flat_i64(v.data(), PART).release()));
+    parts.push_back(adopt_series(list.share().release()));
+    const Series mixed{make_chunked(std::move(parts))};
+    CHECK(lazy_internal::slice_repack_bytes(*mixed.handle(), 3, 100) ==
+          2 * sizeof(dstd::SharedPtr<dftu_series>) + sizeof(dftu_series) +
+              lazy_internal::SHARE_BLOCK_BYTES);
+}
+
+TEST_CASE("a capped in-memory scan asks room for its slices") {
+    // Each of many short columns slices into a new series. Their room is
+    // asked first, so a pool too small for it refuses the morsel.
+    constexpr std::int64_t ROWS = 64;
+    constexpr std::size_t COLUMNS = 4096;
+    constexpr std::int64_t TAKE = 37;
+    const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(ROWS), 1);
+    auto frame = dstd::make_shared<DataFrame>();
+    dstd::Vector<dstd::String> names;
+    for (std::size_t c = 0; c < COLUMNS; ++c) {
+        dstd::String name("c");
+        for (std::size_t d = c;; d /= 10) {
+            name += static_cast<char>('0' + d % 10);
+            if (d < 10) break;
+        }
+        names.push_back(std::move(name));
+        frame->columns.push_back(Series::flat_i64(v.data(), ROWS));
+    }
+    frame->names = dstd::make_shared_strings(names);
+    std::size_t need = COLUMNS * sizeof(Series);
+    for (const Series& c : frame->columns)
+        need += lazy_internal::slice_repack_bytes(*c.handle(), 0, TAKE);
+    REQUIRE(need > COLUMNS * sizeof(dftu_series));
+    // The rows of the first morsel, or -1 on a refusal. The morsel dies
+    // before its pool.
+    const auto scan_under = [&](std::size_t room) -> std::int64_t {
+        auto pool = memory::detail::current_pool().child(
+            "scan", memory::PoolKind::Scratch, memory::Limits{room});
+        REQUIRE(pool);
+        lazy_internal::InMemoryCursor cursor{
+            dstd::SharedPtr<const DataFrame>(frame)};
+        const CapGuard cap(heap_base() + (std::size_t{512} << 20));
+        memory::detail::Scope scope{*pool};
+        auto read = dftu_utils_test::run_here(cursor.next(TAKE));
+        if (!read) {
+            CHECK(read.error().condition() == dstd::Condition::OutOfMemory);
+            return -1;
+        }
+        REQUIRE(*read);
+        return (**read).rows;
+    };
+    CHECK(scan_under(need / 2) == -1);
+    CHECK(scan_under(2 * need + (std::size_t{1} << 20)) == TAKE);
+}
+
 TEST_CASE("a join of lists of text views keeps the views shared") {
     // Each child value is a view of one 1 MiB value. A join of two lists made
     // the child FLAT, which copied the value for each view.
@@ -1298,6 +1533,107 @@ TEST_CASE(
     auto written = writer->write(columns, ROWS);
     REQUIRE_FALSE(written);
     CHECK(written.error().condition() == dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("a spill read asks room for its buffers and decoded columns") {
+    // The run holds one wide text morsel. A read under a pool too small for
+    // its raw bytes refuses before it grows a buffer.
+    constexpr std::int64_t ROWS = 1024;
+    constexpr std::size_t VALUE_BYTES = 32768;
+    dstd::Vector<dstd::String> values(static_cast<std::size_t>(ROWS),
+                                      dstd::String(VALUE_BYTES, 'v'));
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::strings(values));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    {
+        auto writer = spill::Writer::open(path);
+        REQUIRE(writer);
+        REQUIRE(writer->write(columns, ROWS));
+        REQUIRE(writer->close());
+    }
+    columns.clear();
+    values.clear();
+    auto reader = spill::Reader::open(path);
+    REQUIRE(reader);
+    constexpr std::size_t ROOM = std::size_t{8} << 20;
+    auto pool = memory::detail::current_pool().child(
+        "reader", memory::PoolKind::Scratch, memory::Limits{ROOM});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{256} << 20));
+    memory::detail::Scope scope{*pool};
+    // On this thread, so the read sees the small pool.
+    auto read = dftu_utils_test::run_here((*reader)->next(0));
+    REQUIRE_FALSE(read);
+    CHECK(read.error().condition() == dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("a compressed spill read asks room for its stored bytes too") {
+    // Half of each value is noise, so zstd keeps about half the bytes. The
+    // read refuses under a pool that holds the raw room but not the stored
+    // buffer, and passes once the pool holds both.
+    constexpr std::int64_t ROWS = 1024;
+    constexpr std::size_t VALUE_BYTES = 32768;
+    dstd::Vector<dstd::String> values;
+    values.reserve(static_cast<std::size_t>(ROWS));
+    std::uint64_t seed = dstd::hash::GOLDEN_RATIO;
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        dstd::String v(VALUE_BYTES, 'v');
+        for (std::size_t i = 0; i < VALUE_BYTES / 2; ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            v[i] = static_cast<char>('a' + (seed >> 59));
+        }
+        values.push_back(std::move(v));
+    }
+    dstd::Vector<Series> columns;
+    columns.push_back(Series::strings(values));
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    std::size_t raw = 0;
+    std::size_t stored = 0;
+    {
+        const auto old =
+            common::Env::get(common::constants::SPILL_COMPRESS_ENV);
+        const dstd::String saved = old ? dstd::String(*old) : dstd::String();
+        ::setenv(common::constants::SPILL_COMPRESS_ENV, "on", 1);
+        auto writer = spill::Writer::open(path);
+        if (old)
+            ::setenv(common::constants::SPILL_COMPRESS_ENV, saved.c_str(), 1);
+        else
+            ::unsetenv(common::constants::SPILL_COMPRESS_ENV);
+        REQUIRE(writer);
+        REQUIRE(writer->write(columns, ROWS));
+        raw = writer->max_raw_bytes();
+        stored = writer->max_compressed_bytes();
+        REQUIRE(writer->close());
+    }
+    columns.clear();
+    values.clear();
+    REQUIRE(stored > 0);
+    REQUIRE(stored < raw * 3 / 4);
+    // The rows read, or -1 on a refusal. The reader's buffers and the morsel
+    // die before their pool.
+    const auto read_under = [&](std::size_t room) -> std::int64_t {
+        auto pool = memory::detail::current_pool().child(
+            "reader", memory::PoolKind::Scratch, memory::Limits{room});
+        REQUIRE(pool);
+        auto reader = spill::Reader::open(path);
+        REQUIRE(reader);
+        const CapGuard cap(heap_base() + (std::size_t{512} << 20));
+        memory::detail::Scope scope{*pool};
+        // On this thread, so the read sees the small pool.
+        auto read = dftu_utils_test::run_here((*reader)->next(0));
+        if (!read) {
+            CHECK(read.error().condition() == dstd::Condition::OutOfMemory);
+            return -1;
+        }
+        REQUIRE(*read);
+        return (**read).rows;
+    };
+    CHECK(read_under(2 * raw + stored / 2) == -1);
+    CHECK(read_under(2 * raw + stored + (std::size_t{4} << 20)) == ROWS);
 }
 
 TEST_CASE(

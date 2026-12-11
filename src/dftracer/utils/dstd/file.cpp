@@ -267,14 +267,149 @@ Expected<fs::FileStat, Error> File::stat_of(NativeHandle handle) {
     return internal::make_file_stat(st);
 }
 
+Expected<std::size_t, Error> File::write_vectored_at(
+    std::uint64_t offset, Span<const ByteView> data) const {
+    struct iovec vecs[MAX_VECTORED_BUFFERS];
+    const auto count = std::min(data.size(), MAX_VECTORED_BUFFERS);
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (data[i].size() > MAX_OFFSET - bytes)
+            return Unexpected(internal::errno_error(EINVAL, "pwritev size"));
+        vecs[i] = {const_cast<std::byte*>(data[i].data()), data[i].size()};
+        bytes += data[i].size();
+    }
+    if (!bytes) return std::size_t{0};
+    return io_at(offset, bytes, "pwritev", [&](off_t at) {
+        return ::pwritev(handle_, vecs, static_cast<int>(count), at);
+    });
+}
+Expected<void, Error> File::write_all_vectored_at(
+    std::uint64_t offset, Span<const ByteView> data) const {
+    while (true) {
+        std::size_t done = 0;
+        data = internal::skip_written(data, done);
+        if (data.empty()) return {};
+        auto n = write_vectored_at(offset, data);
+        if (!n) return Unexpected(n.error());
+        if (!*n)
+            return Unexpected(Error(Condition::Io, "pwritev wrote zero bytes"));
+        offset += *n;
+        done = *n;
+        data = internal::skip_written(data, done);
+        if (!done) continue;
+        const auto tail = data.front().subspan(done);
+        auto result = write_all_at(offset, tail);
+        if (!result) return result;
+        offset += tail.size();
+        data = data.subspan(1);
+    }
+}
 Expected<void, Error> File::advise(Advice advice) const {
+    return advise(advice, 0, 0);
+}
+
+Expected<void, Error> File::advise(Advice advice, std::uint64_t offset,
+                                   std::uint64_t length) const {
+    auto at = to_offset(offset, length, "advise");
+    if (!at) return Unexpected(at.error());
 #if defined(__linux__)
-    const int hint = advice == Advice::Sequential ? POSIX_FADV_SEQUENTIAL
-                                                  : POSIX_FADV_NORMAL;
-    const int rc = ::posix_fadvise(handle_, 0, 0, hint);
-    if (rc != 0) return Unexpected(internal::errno_error(rc, "posix_fadvise"));
+    int hint = POSIX_FADV_NORMAL;
+    switch (advice) {
+        case Advice::Normal:
+            break;
+        case Advice::Sequential:
+            hint = POSIX_FADV_SEQUENTIAL;
+            break;
+        case Advice::Random:
+            hint = POSIX_FADV_RANDOM;
+            break;
+        case Advice::WillNeed:
+            hint = POSIX_FADV_WILLNEED;
+            break;
+        case Advice::DontNeed:
+            hint = POSIX_FADV_DONTNEED;
+            break;
+    }
+    int rc = ::posix_fadvise(handle_, *at, static_cast<off_t>(length), hint);
+    if (rc) return Unexpected(internal::errno_error(rc, "posix_fadvise"));
+#elif defined(__APPLE__)
+    if (advice == Advice::DontNeed) return {};
+    if (advice == Advice::WillNeed) {
+        if (!length) {
+            auto end = size();
+            if (!end) return Unexpected(end.error());
+            length = *end > offset ? *end - offset : 0;
+        }
+        struct radvisory range{*at,
+                               static_cast<int>(std::min<std::uint64_t>(
+                                   length, std::numeric_limits<int>::max()))};
+        if (::fcntl(handle_, F_RDADVISE, &range) < 0)
+            return Unexpected(internal::errno_error(errno, "F_RDADVISE"));
+    } else if (::fcntl(handle_, F_RDAHEAD, advice != Advice::Random) < 0)
+        return Unexpected(internal::errno_error(errno, "F_RDAHEAD"));
 #else
-    static_cast<void>(advice);
+    (void)advice;
+    return Unexpected(internal::errno_error(ENOTSUP, "advise"));
+#endif
+    return {};
+}
+Expected<void, Error> File::preallocate(std::uint64_t offset,
+                                        std::uint64_t length) const {
+    auto at = to_offset(offset, length, "preallocate");
+    if (!at) return Unexpected(at.error());
+    if (!length) return {};
+#if defined(__linux__)
+    if (::fallocate(handle_, FALLOC_FL_KEEP_SIZE, *at,
+                    static_cast<off_t>(length)) < 0)
+        return Unexpected(internal::errno_error(errno, "fallocate"));
+#elif defined(__APPLE__)
+    // F_PEOFPOSMODE extends allocation from the physical end of the file.
+    struct stat st{};
+    if (::fstat(handle_, &st) < 0)
+        return Unexpected(internal::errno_error(errno, "fstat"));
+    constexpr std::uint64_t STAT_BLOCK_BYTES = 512;
+    auto allocated =
+        static_cast<std::uint64_t>(st.st_blocks) * STAT_BLOCK_BYTES;
+    if (offset + length <= allocated) return {};
+    fstore_t store{};
+    store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
+    store.fst_posmode = F_PEOFPOSMODE;
+    store.fst_length = static_cast<off_t>(offset + length - allocated);
+    if (::fcntl(handle_, F_PREALLOCATE, &store) < 0) {
+        store.fst_flags = F_ALLOCATEALL;
+        if (::fcntl(handle_, F_PREALLOCATE, &store) < 0)
+            return Unexpected(internal::errno_error(errno, "F_PREALLOCATE"));
+    }
+#else
+    return Unexpected(internal::errno_error(ENOTSUP, "preallocate"));
+#endif
+    return {};
+}
+Expected<void, Error> File::punch_hole(std::uint64_t offset,
+                                       std::uint64_t length) const {
+    auto at = to_offset(offset, length, "punch hole");
+    if (!at) return Unexpected(at.error());
+    if (!length) return {};
+#if defined(__linux__)
+    if (::fallocate(handle_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, *at,
+                    static_cast<off_t>(length)) < 0)
+        return Unexpected(internal::errno_error(errno, "punch hole"));
+#elif defined(__APPLE__)
+    struct stat st{};
+    if (::fstat(handle_, &st) < 0)
+        return Unexpected(internal::errno_error(errno, "fstat"));
+    auto block = static_cast<std::uint64_t>(st.st_blksize);
+    auto end = offset + length;
+    auto begin = offset + (block - offset % block) % block;
+    end -= end % block;
+    if (end <= begin) return {};
+    fpunchhole_t hole{};
+    hole.fp_offset = static_cast<off_t>(begin);
+    hole.fp_length = static_cast<off_t>(end - begin);
+    if (::fcntl(handle_, F_PUNCHHOLE, &hole) < 0)
+        return Unexpected(internal::errno_error(errno, "F_PUNCHHOLE"));
+#else
+    return Unexpected(internal::errno_error(ENOTSUP, "punch hole"));
 #endif
     return {};
 }

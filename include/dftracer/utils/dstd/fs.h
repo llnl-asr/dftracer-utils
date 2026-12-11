@@ -41,9 +41,7 @@ enum class CopyMode : std::uint8_t { FailIfExists, Overwrite };
 /// SkipDir leaves it alone, Stop ends the whole walk.
 enum class WalkAction : std::uint8_t { Continue, SkipDir, Stop };
 
-/// Every call reports the errno text in the error message. A missing entry is
-/// Condition::NotFound, EINVAL and ENAMETOOLONG are InvalidArgument, and every
-/// other failure is Io.
+/// System errors carry the errno text and its portable condition.
 Expected<FileStat, Error> stat(PathView path);
 Expected<FileStat, Error> lstat(PathView path);
 /// False only when the path does not exist. Any other failure is an error.
@@ -114,111 +112,6 @@ Expected<std::uint64_t, Error> mtime_ns(PathView path);
 /// Changes the modification time only and leaves the access time alone. ns
 /// counts nanoseconds since the Unix epoch.
 Expected<void, Error> set_mtime_ns(PathView path, std::uint64_t ns);
-
-/// One entry of a listing, from readdir alone. name is a view of the entry name
-/// only, and it stays valid until the iterator that produced it is incremented
-/// or the @ref DirEntries is destroyed. kind is Unknown when the platform
-/// reports no d_type for it, so a caller that needs the kind must fstatat it.
-struct DirEntry {
-    StringView name;
-    FileKind kind;
-};
-
-/// A directory handle. Every lookup by name is relative to it, so it works on a
-/// directory the process cannot open by full path, and a rename of an ancestor
-/// does not change what it names.
-class Dir;
-
-/// An input range over the entries of a directory, opened by Dir::entries. It
-/// holds its own listing handle, so two of them, or one beside a still open
-/// Dir, do not disturb each other.
-class DirEntries {
-   public:
-    class iterator;
-
-    DirEntries() noexcept = default;
-    DirEntries(DirEntries&& other) noexcept;
-    DirEntries& operator=(DirEntries&& other) noexcept;
-    DirEntries(const DirEntries&) = delete;
-    DirEntries& operator=(const DirEntries&) = delete;
-    ~DirEntries();
-
-    iterator begin();
-    iterator end() noexcept;
-
-    /// The errno that ended the listing early, 0 when it ended normally.
-    int error() const noexcept { return error_; }
-
-   private:
-    friend class Dir;
-    explicit DirEntries(void* listing) noexcept;
-    void advance();
-
-    void* listing_ = nullptr;
-    DirEntry current_{};
-    int error_ = 0;
-};
-
-class DirEntries::iterator {
-   public:
-    using iterator_category = std::input_iterator_tag;
-    using value_type = DirEntry;
-    using difference_type = std::ptrdiff_t;
-    using pointer = const DirEntry*;
-    using reference = const DirEntry&;
-
-    iterator() noexcept = default;
-
-    reference operator*() const noexcept { return owner_->current_; }
-    pointer operator->() const noexcept { return &owner_->current_; }
-
-    iterator& operator++() {
-        owner_->advance();
-        if (owner_->current_.name.data() == nullptr) owner_ = nullptr;
-        return *this;
-    }
-
-    void operator++(int) { ++*this; }
-
-    friend bool operator==(const iterator& a, const iterator& b) noexcept {
-        return a.owner_ == b.owner_;
-    }
-
-   private:
-    friend class DirEntries;
-    explicit iterator(DirEntries* owner) noexcept : owner_(owner) {}
-
-    DirEntries* owner_ = nullptr;
-};
-
-class Dir {
-   public:
-    Dir() noexcept = default;
-    explicit Dir(ScopedFd fd) noexcept : fd_(std::move(fd)) {}
-    Dir(Dir&&) noexcept = default;
-    Dir& operator=(Dir&&) noexcept = default;
-    Dir(const Dir&) = delete;
-    Dir& operator=(const Dir&) = delete;
-
-    static Expected<Dir, Error> open(PathView path);
-
-    int fd() const noexcept { return fd_.get(); }
-    bool valid() const noexcept { return fd_.valid(); }
-
-    /// fstatat on name relative to this directory, following a symlink.
-    Expected<FileStat, Error> stat(StringView name) const;
-    /// fstatat on name relative to this directory, not following a symlink.
-    Expected<FileStat, Error> lstat(StringView name) const;
-    Expected<Dir, Error> open_dir(StringView name) const;
-    Expected<ScopedFd, Error> open_file(StringView name, int flags,
-                                        int mode = 0644) const;
-    /// Opens a new directory description for the listing, so the caller may
-    /// keep using *this and may list it again.
-    Expected<DirEntries, Error> entries() const;
-
-   private:
-    ScopedFd fd_;
-};
 
 /// Whether one path component matches a pattern: `*` is any run of characters,
 /// `?` is one character, every other character is itself. Neither wildcard

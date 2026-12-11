@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -538,7 +539,7 @@ namespace dftu_utils_test {
 
 dstd::Vector<ListedEntry> list_dir(dstd::PathView dir) {
     dstd::Vector<ListedEntry> out;
-    auto handle = dstd::fs::Dir::open(dir);
+    auto handle = dstd::Dir::open(dir);
     if (!handle) return out;
     auto entries = handle->entries();
     if (!entries) return out;

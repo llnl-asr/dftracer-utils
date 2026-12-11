@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
+#include <dftracer/utils/dstd/temp_file.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <testing_utilities.h>
 
 #include <cstdint>
@@ -252,4 +258,168 @@ TEST_CASE("bypass caching opens or reports Unsupported") {
     CHECK(buf[0] == 7);
     CHECK(buf[4095] == 7);
     std::free(raw);
+}
+
+TEST_CASE("temporary storage and buffered positional IO") {
+    auto dir = dstd::TempDir::create("buffer");
+    REQUIRE(dir);
+    auto temp = dstd::TempFile::create(dir->path());
+    REQUIRE(temp);
+    auto handle = dir->open();
+    REQUIRE(handle);
+    auto entries = handle->entries();
+    REQUIRE(entries);
+    CHECK(entries->begin() == entries->end());
+    auto& file = temp->file();
+    const auto flags = ::fcntl(file.native_handle(), F_GETFD);
+    REQUIRE(flags >= 0);
+    CHECK((flags & FD_CLOEXEC) != 0);
+    std::uint8_t buffer[3];
+    dstd::FileWriter writer(file, buffer, 1);
+    REQUIRE(writer.write({"a", 1}));
+    REQUIRE(writer.write({"bcde", 4}));
+    REQUIRE(writer.flush());
+    CHECK(writer.offset() == 6);
+    dstd::FileReader reader(file, buffer, 1);
+    REQUIRE(reader.size() == 6);
+    auto first = reader.view(2);
+    REQUIRE(first);
+    CHECK(std::memcmp(first->data(), "ab", 2) == 0);
+    std::uint8_t tail[3];
+    REQUIRE(reader.read_into(tail));
+    CHECK(std::memcmp(tail, "cde", 3) == 0);
+    CHECK(reader.offset() == 6);
+    CHECK_FALSE(reader.view(1));
+    reader.seek(1);
+    CHECK_FALSE(reader.view(4));
+    REQUIRE(reader.view(3));
+    auto path = dir->release();
+    CHECK(*dstd::fs::remove_all(path) == 1);
+}
+
+TEST_CASE(
+    "vectored writes cross the batch limit and keep file size on allocation") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& f = temp->file();
+    dstd::Vector<dstd::ByteView> parts(dstd::File::MAX_VECTORED_BUFFERS + 1,
+                                       {"a", 1});
+    REQUIRE(*f.write_vectored_at(0, parts) == dstd::File::MAX_VECTORED_BUFFERS);
+    parts.back() = {"z", 1};
+    REQUIRE(f.write_all_vectored_at(0, parts));
+    std::uint8_t end[1];
+    REQUIRE(f.read_exact_at(parts.size() - 1, end));
+    CHECK(end[0] == 'z');
+    for (auto advice :
+         {dstd::Advice::Random, dstd::Advice::WillNeed, dstd::Advice::DontNeed})
+        REQUIRE(f.advise(advice, 0, parts.size()));
+    auto alloc = f.preallocate(0, 65536);
+    CHECK((alloc || alloc.error().is(dstd::Condition::Unsupported)));
+    CHECK(*f.size() == parts.size());
+    REQUIRE(f.resize(65536));
+    auto hole = f.punch_hole(0, 65536);
+    CHECK((hole || hole.error().is(dstd::Condition::Unsupported)));
+    CHECK(*f.size() == 65536);
+    if (hole) {
+        REQUIRE(f.read_exact_at(0, end));
+        CHECK(end[0] == 0);
+    }
+    CHECK(common::errorcode_of(dstd::Condition::NoSpace) ==
+          common::ErrorCode::NoSpace);
+    CHECK(common::condition_of(common::ErrorCode::NoSpace) ==
+          dstd::Condition::NoSpace);
+}
+
+TEST_CASE("temporary directory ownership follows moves") {
+    auto parent = dstd::TempDir::create("parent");
+    REQUIRE(parent);
+    auto source = dstd::TempDir::create("source", parent->path());
+    auto target = dstd::TempDir::create("target", parent->path());
+    REQUIRE(source);
+    REQUIRE(target);
+    auto old = target->path();
+    auto kept = source->path();
+    REQUIRE(dstd::fs::write_file(kept / "child", "bytes"));
+    {
+        *target = std::move(*source);
+        CHECK_FALSE(*dstd::fs::exists(old));
+        dstd::TempDir moved(std::move(*target));
+        CHECK(*dstd::fs::exists(moved.path() / "child"));
+    }
+    CHECK_FALSE(*dstd::fs::exists(kept));
+    CHECK_FALSE(dstd::TempDir::create("../bad", parent->path()));
+}
+
+TEST_CASE("storage errors preserve the portable condition") {
+    CHECK(dstd::internal::condition_from_errno(ENOSPC) ==
+          dstd::Condition::NoSpace);
+    CHECK(dstd::internal::condition_from_errno(EDQUOT) ==
+          dstd::Condition::NoSpace);
+    CHECK(dstd::internal::condition_from_errno(ENOMEM) ==
+          dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("buffered reads preserve the cursor after a short view") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& file = temp->file();
+    std::uint8_t bytes[3];
+    dstd::FileWriter writer(file, bytes);
+    REQUIRE(writer.write({"ab", 2}));
+    REQUIRE(writer.write({"cd", 2}));
+    CHECK(*file.size() == 2);
+    REQUIRE(writer.flush());
+    dstd::FileReader reader(file, bytes);
+    REQUIRE(reader.view(2));
+    auto short_read = reader.view(3);
+    REQUIRE_FALSE(short_read);
+    CHECK(short_read.error().is(dstd::Condition::Io));
+    CHECK(reader.offset() == 2);
+    auto last = reader.view(2);
+    REQUIRE(last);
+    CHECK(std::memcmp(last->data(), "cd", 2) == 0);
+    CHECK(reader.size() == 4);
+    REQUIRE(file.resize(1));
+    CHECK(reader.size() == 4);
+}
+
+TEST_CASE("a short vectored write resumes inside the right buffer") {
+    const dstd::ByteView parts[] = {{"ab", 2}, {"", 0}, {"cde", 3}, {"f", 1}};
+    std::size_t bytes = 0;
+    CHECK(dstd::internal::skip_written(parts, bytes).size() == 4);
+    CHECK(bytes == 0);
+    bytes = 2;
+    auto rest = dstd::internal::skip_written(parts, bytes);
+    CHECK(rest.size() == 2);
+    CHECK(bytes == 0);
+    CHECK(rest.front().size() == 3);
+    bytes = 4;
+    rest = dstd::internal::skip_written(parts, bytes);
+    CHECK(rest.size() == 2);
+    CHECK(bytes == 2);
+    bytes = 6;
+    CHECK(dstd::internal::skip_written(parts, bytes).empty());
+    CHECK(bytes == 0);
+}
+
+TEST_CASE("read_into fills the buffer behind the bytes it returns") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& file = temp->file();
+    REQUIRE(file.write_all_at(0, {"0123456789", 10}));
+    std::uint8_t buffer[4];
+    dstd::FileReader reader(file, buffer);
+    std::uint8_t out[3];
+    REQUIRE(reader.read_into(out));
+    CHECK(std::memcmp(out, "012", 3) == 0);
+    auto next = reader.view(4);
+    REQUIRE(next);
+    CHECK(std::memcmp(next->data(), "3456", 4) == 0);
+    std::uint8_t last[3];
+    REQUIRE(reader.read_into(last));
+    CHECK(std::memcmp(last, "789", 3) == 0);
+    CHECK(reader.offset() == 10);
+    std::uint8_t past[1];
+    CHECK_FALSE(reader.read_into(past));
+    CHECK(reader.offset() == 10);
 }

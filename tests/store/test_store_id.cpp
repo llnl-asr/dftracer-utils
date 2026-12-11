@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -23,12 +24,11 @@ namespace {
 
 dstd::Vector<dstd::String> names_in(const dstd::Path& dir) {
     dstd::Vector<dstd::String> names;
-    auto opened = dstd::fs::Dir::open(dir.view());
+    auto opened = dstd::Dir::open(dir.view());
     REQUIRE(opened.has_value());
     auto listing = opened->entries();
     REQUIRE(listing.has_value());
-    for (const dstd::fs::DirEntry& entry : *listing)
-        names.emplace_back(entry.name);
+    for (const dstd::DirEntry& entry : *listing) names.emplace_back(entry.name);
     return names;
 }
 

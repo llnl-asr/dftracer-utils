@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -448,7 +449,7 @@ dstd::Error io_error(dstd::StringView what, dstd::PathView path,
 }
 
 dstd::Result<void> sync_directory(dstd::PathView path) {
-    auto dir = dstd::fs::Dir::open(path);
+    auto dir = dstd::Dir::open(path);
     if (!dir)
         return common::make_error<"cannot open {} to sync it: {}">(
             ErrorCode::Io, path.str(), dir.error().message());
@@ -795,12 +796,12 @@ dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
     if (!exists.has_value())
         return io_error("cannot stat", parent, exists.error());
     if (!*exists) return {};
-    auto dir = dstd::fs::Dir::open(parent);
+    auto dir = dstd::Dir::open(parent);
     if (!dir) return io_error("cannot open", parent, dir.error());
     auto entries = dir->entries();
     if (!entries) return io_error("cannot list", parent, entries.error());
     dstd::Vector<dstd::String> stale;
-    for (const dstd::fs::DirEntry& e : *entries) {
+    for (const dstd::DirEntry& e : *entries) {
         if (is_leftover_id(e.name, tmp) || is_leftover_id(e.name, old))
             stale.emplace_back(e.name);
     }

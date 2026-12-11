@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
@@ -105,7 +106,7 @@ TEST_CASE("a failure carries the errno text and its condition") {
     dftu_utils_test::expect_condition(over_path_max,
                                       dstd::Condition::InvalidArgument);
 
-    const auto on_file = dstd::fs::Dir::open(in(dir, "nope").view());
+    const auto on_file = dstd::Dir::open(in(dir, "nope").view());
     dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
 }
 
@@ -263,14 +264,14 @@ TEST_CASE("Dir lists names and kinds without a stat") {
     dir.create_dir("root/sub");
     REQUIRE(::symlink("a.txt", dir.file("root/link").c_str()) == 0);
 
-    auto handle = dstd::fs::Dir::open(in(dir, "root").view());
+    auto handle = dstd::Dir::open(in(dir, "root").view());
     REQUIRE(handle.has_value());
     CHECK(handle->valid());
 
     auto entries = handle->entries();
     REQUIRE(entries.has_value());
     dstd::Map<dstd::String, dstd::fs::FileKind> seen;
-    for (const dstd::fs::DirEntry& entry : *entries) {
+    for (const dstd::DirEntry& entry : *entries) {
         seen.emplace(dstd::String(entry.name), entry.kind);
     }
     CHECK(entries->error() == 0);
@@ -307,7 +308,7 @@ TEST_CASE("Dir lists names and kinds without a stat") {
     CHECK(::read(opened->get(), buffer, sizeof buffer) == 5);
     CHECK(dstd::String(buffer, 5) == "hello");
 
-    const auto on_file = dstd::fs::Dir::open(in(dir, "root/a.txt").view());
+    const auto on_file = dstd::Dir::open(in(dir, "root/a.txt").view());
     dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
 }
 
@@ -506,12 +507,12 @@ TEST_CASE("Dir::entries can be listed again and listings do not interfere") {
     dir.create_file("root/a", "x");
     dir.create_file("root/b", "x");
     dir.create_file("root/c", "x");
-    auto handle = dstd::fs::Dir::open(in(dir, "root").view());
+    auto handle = dstd::Dir::open(in(dir, "root").view());
     REQUIRE(handle.has_value());
 
-    const auto count = [](dstd::fs::DirEntries& listing) {
+    const auto count = [](dstd::DirEntries& listing) {
         std::size_t seen = 0;
-        for (const dstd::fs::DirEntry& entry : listing) {
+        for (const dstd::DirEntry& entry : listing) {
             (void)entry;
             ++seen;
         }

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
@@ -460,7 +461,7 @@ dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
     }
 
     dstd::Vector<dstd::String> names;
-    const auto dir = dstd::fs::Dir::open(from);
+    const auto dir = dstd::Dir::open(from);
     if (!dir) {
         return io_error("store: cannot list the directory ", from.str(),
                         dir.error().message());
@@ -470,7 +471,7 @@ dstd::Expected<std::size_t, dstd::Error> move_data_files(dstd::PathView from,
         return io_error("store: cannot list the directory ", from.str(),
                         listing.error().message());
     }
-    for (const dstd::fs::DirEntry& entry : *listing) {
+    for (const dstd::DirEntry& entry : *listing) {
         dstd::fs::FileKind kind = entry.kind;
         if (kind == dstd::fs::FileKind::Symlink ||
             kind == dstd::fs::FileKind::Unknown) {

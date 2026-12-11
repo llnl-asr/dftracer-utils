@@ -28,6 +28,7 @@ enum class Condition : std::uint16_t {
     Cancelled,
     ForkedHandle,
     OutOfMemory,
+    NoSpace,
 };
 
 struct ErrorDomain {
@@ -74,6 +75,8 @@ inline constexpr ErrorCodeInfo CORE_ERROR_INFOS[] = {
      Condition::ForkedHandle, "FORKED_HANDLE"},
     {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::OutOfMemory),
      Condition::OutOfMemory, "OUT_OF_MEMORY"},
+    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::NoSpace),
+     Condition::NoSpace, "NO_SPACE"},
 };
 
 constexpr const ErrorCodeInfo& error_info(Condition condition) noexcept {

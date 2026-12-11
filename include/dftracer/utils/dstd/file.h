@@ -54,7 +54,13 @@ enum class Caching : std::uint8_t {
 };
 
 /// The access pattern a File announces to the kernel.
-enum class Advice : std::uint8_t { Normal, Sequential };
+enum class Advice : std::uint8_t {
+    Normal,
+    Sequential,
+    Random,
+    WillNeed,
+    DontNeed
+};
 
 /// How @ref File::open opens a file. Every Creation other than OpenExisting
 /// needs write access. `mode` holds the permission bits of a new file.
@@ -130,6 +136,22 @@ class File {
     Expected<std::size_t, Error> read_vectored_at(
         std::uint64_t offset, Span<const Span<std::uint8_t>> buffers) const;
 
+    /// Writes up to @ref MAX_VECTORED_BUFFERS in one positional write.
+    Expected<std::size_t, Error> write_vectored_at(
+        std::uint64_t offset, Span<const ByteView> data) const;
+    /// Retries until all buffers have been written or a write fails.
+    Expected<void, Error> write_all_vectored_at(
+        std::uint64_t offset, Span<const ByteView> data) const;
+    /// A zero length extends the hint to the end of the file.
+    Expected<void, Error> advise(Advice advice, std::uint64_t offset,
+                                 std::uint64_t length) const;
+    /// Reserves storage without changing the logical file size.
+    Expected<void, Error> preallocate(std::uint64_t offset,
+                                      std::uint64_t length) const;
+    /// Releases storage without changing file size. macOS keeps partial blocks.
+    Expected<void, Error> punch_hole(std::uint64_t offset,
+                                     std::uint64_t length) const;
+
     /// Writes @p data at the end with one write call, so that writers to the
     /// same file do not interleave inside it. Needs Access::Append.
     Expected<std::size_t, Error> append(ByteView data) const;
@@ -141,7 +163,7 @@ class File {
     /// The metadata of an open @p handle that this call does not own.
     static Expected<fs::FileStat, Error> stat_of(NativeHandle handle);
 
-    /// A hint for the whole file. Does nothing where the system has no hint.
+    /// A hint for the whole file.
     Expected<void, Error> advise(Advice advice) const;
 
     /// Takes the exclusive advisory lock (flock) without waiting. False when

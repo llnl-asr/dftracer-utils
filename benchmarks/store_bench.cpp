@@ -65,6 +65,7 @@
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -860,7 +861,7 @@ constexpr SpaceField SPACE_FIELDS[] = {
 /// bytes of its summary file: one `name value` per line.
 bool print_space(dstd::StringView dir) {
     dstd::Vector<dstd::String> names;
-    auto handle = dftracer::utils::dstd::fs::Dir::open(dir);
+    auto handle = dftracer::utils::dstd::Dir::open(dir);
     if (!handle) {
         std::cerr << "store_bench: cannot list " << dir << "\n";
         return false;

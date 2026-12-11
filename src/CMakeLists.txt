@@ -113,6 +113,10 @@ set(DFTRACER_UTILS_DSTD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/error.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fatal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fmt.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_buffer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_dir.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os.cpp

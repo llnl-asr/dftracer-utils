@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/timer.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -680,13 +681,13 @@ Store::State::snapshot_locked() {
 dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>>
 Store::State::foreign_files_locked() const {
     dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> files;
-    const auto opened = dstd::fs::Dir::open(dir.view());
+    const auto opened = dstd::Dir::open(dir.view());
     if (!opened) return files;
     auto listing = opened->entries();
     if (!listing) return files;
     const dstd::StringView own =
         writer ? writer->path().filename() : dstd::StringView();
-    for (const dstd::fs::DirEntry& entry : *listing) {
+    for (const dstd::DirEntry& entry : *listing) {
         if (dstd::PathView(entry.name).extension() !=
             engine::DATA_FILE_SUFFIX) {
             continue;

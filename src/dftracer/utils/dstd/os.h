@@ -2,9 +2,11 @@
 #ifndef DFTRACER_UTILS_DSTD_OS_H
 #define DFTRACER_UTILS_DSTD_OS_H
 
+#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -13,8 +15,7 @@
 
 namespace dftracer::utils::dstd::internal {
 
-/// ENOENT and ENOTDIR are NotFound, EINVAL and ENAMETOOLONG are
-/// InvalidArgument, and every other errno is Io.
+/// Maps OS errors to portable conditions.
 Condition condition_from_errno(int error) noexcept;
 
 /// "first -> second: text", with the arrow part only when @p second is set.
@@ -22,6 +23,11 @@ String make_message(StringView first, StringView second, StringView text);
 
 /// An error with the condition of @p error and its strerror text.
 Error errno_error(int error, StringView first, StringView second = {});
+
+/// Drops the leading buffers of @p data that @p bytes covers whole. @p bytes
+/// is left as the count already taken from the first buffer that remains.
+Span<const ByteView> skip_written(Span<const ByteView> data,
+                                  std::size_t& bytes) noexcept;
 
 fs::FileStat make_file_stat(const struct stat& info) noexcept;
 

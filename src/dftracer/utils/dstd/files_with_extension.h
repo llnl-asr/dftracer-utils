@@ -2,9 +2,9 @@
 #ifndef DFTRACER_UTILS_DSTD_FILES_WITH_EXTENSION_H
 #define DFTRACER_UTILS_DSTD_FILES_WITH_EXTENSION_H
 
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
-#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 

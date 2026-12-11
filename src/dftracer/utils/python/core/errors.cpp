@@ -89,6 +89,7 @@ PyObject *py_error_type_for(common::ErrorCode code) {
             return g_dft_value_error;
         case common::ErrorCode::NotFound:
             return g_dft_not_found_error;
+        case common::ErrorCode::NoSpace:
         case common::ErrorCode::Io:
             return g_dft_io_error;
         case common::ErrorCode::Parse:

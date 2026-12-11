@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/common/test_probes.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -70,12 +71,12 @@ dstd::Expected<dstd::fs::FileStat, dstd::Error> stat_and_keep(
 
 dstd::Expected<dstd::Vector<Entry>, dstd::Error> list_sync(
     dstd::PathView dir) noexcept {
-    auto opened = dstd::fs::Dir::open(dir);
+    auto opened = dstd::Dir::open(dir);
     if (!opened) return dstd::Unexpected(opened.error());
     auto entries = opened->entries();
     if (!entries) return dstd::Unexpected(entries.error());
     dstd::Vector<Entry> listing;
-    for (const dstd::fs::DirEntry& entry : *entries) {
+    for (const dstd::DirEntry& entry : *entries) {
         FileKind kind = entry.kind;
         if (kind == FileKind::Unknown) {
             const auto found = opened->lstat(entry.name);

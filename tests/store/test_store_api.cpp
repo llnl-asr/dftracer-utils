@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
@@ -118,12 +119,11 @@ dstd::Vector<dstd::Pair<dstd::String, dstd::String>> collect(Cursor cursor) {
 
 dstd::Vector<dstd::String> names_in(const dftu_utils_test::ScopedTestDir& dir) {
     dstd::Vector<dstd::String> names;
-    auto opened = dstd::fs::Dir::open(dir.path().view());
+    auto opened = dstd::Dir::open(dir.path().view());
     REQUIRE(opened.has_value());
     auto listing = opened->entries();
     REQUIRE(listing.has_value());
-    for (const dstd::fs::DirEntry& entry : *listing)
-        names.emplace_back(entry.name);
+    for (const dstd::DirEntry& entry : *listing) names.emplace_back(entry.name);
     return names;
 }
 
@@ -810,12 +810,12 @@ TEST_SUITE("store api") {
         REQUIRE(run(second.flush()).has_value());
         check_get(second, own, scope_of("/a"), "k", "fresh");
 
-        auto opened = dstd::fs::Dir::open(dir.path().view());
+        auto opened = dstd::Dir::open(dir.path().view());
         REQUIRE(opened.has_value());
         auto listing = opened->entries();
         REQUIRE(listing.has_value());
         std::size_t data_files = 0;
-        for (const dstd::fs::DirEntry& entry : *listing) {
+        for (const dstd::DirEntry& entry : *listing) {
             if (dstd::PathView(entry.name).extension() == ".dfs") ++data_files;
         }
         CHECK(data_files == 1);

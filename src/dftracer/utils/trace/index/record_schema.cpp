@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -826,11 +827,11 @@ dstd::Result<void> load_files(Registry& reg, const dstd::Path& p) {
     auto is_dir = dstd::fs::is_directory(p.view());
     if (!is_dir.has_value()) return is_dir.error();
     if (*is_dir) {
-        auto dir = dstd::fs::Dir::open(p.view());
+        auto dir = dstd::Dir::open(p.view());
         if (!dir) return dir.error();
         auto listing = dir->entries();
         if (!listing) return listing.error();
-        for (const dstd::fs::DirEntry& e : *listing) {
+        for (const dstd::DirEntry& e : *listing) {
             if (!spec_file(dstd::PathView(e.name))) continue;
             const auto st = dir->stat(e.name);
             if (st && st->kind == dstd::fs::FileKind::File) {

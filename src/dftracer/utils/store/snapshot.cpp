@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -559,11 +560,11 @@ dstd::Expected<void, dstd::Error> Snapshot::load(dstd::PathView dir) {
     groups_ = dstd::make_unique<detail::GroupIndex>();
     const auto start = dstd::steady_now();
     dstd::Vector<dstd::String> names;
-    const auto dir_handle = dstd::fs::Dir::open(dir);
+    const auto dir_handle = dstd::Dir::open(dir);
     if (!dir_handle) return io_error();
     auto listing = dir_handle->entries();
     if (!listing) return io_error();
-    for (const dstd::fs::DirEntry& entry : *listing) {
+    for (const dstd::DirEntry& entry : *listing) {
         if (has_data_file_suffix(entry.name)) names.emplace_back(entry.name);
     }
     if (listing->error() != 0) return io_error();

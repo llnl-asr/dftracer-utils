@@ -109,11 +109,13 @@ dftracer/utils/dstd/coroutine_traits.h
 dftracer/utils/dstd/cstring_view.h
 dftracer/utils/dstd/deque.h
 dftracer/utils/dstd/detail/narrow_get.h
+dftracer/utils/dstd/dir.h
 dftracer/utils/dstd/either.h
 dftracer/utils/dstd/error.h
 dftracer/utils/dstd/expected.h
 dftracer/utils/dstd/fatal.h
 dftracer/utils/dstd/file.h
+dftracer/utils/dstd/file_buffer.h
 dftracer/utils/dstd/fmt.h
 dftracer/utils/dstd/fs.h
 dftracer/utils/dstd/function.h
@@ -154,6 +156,8 @@ dftracer/utils/dstd/span.h
 dftracer/utils/dstd/string.h
 dftracer/utils/dstd/string_arena.h
 dftracer/utils/dstd/string_intern.h
+dftracer/utils/dstd/temp_dir.h
+dftracer/utils/dstd/temp_file.h
 dftracer/utils/dstd/thread.h
 dftracer/utils/dstd/to_chars.h
 dftracer/utils/dstd/transparent_string_hash.h

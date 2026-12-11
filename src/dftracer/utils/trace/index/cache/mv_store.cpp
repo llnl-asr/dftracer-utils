@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -162,7 +163,7 @@ dstd::String hex8(std::uint64_t h) {
 dstd::Path manifest_path(dstd::PathView dir) { return dir / MANIFEST_NAME; }
 
 // A listed entry is of `want` kind, following a symlink to find it out.
-bool entry_is(const dstd::fs::Dir& dir, const dstd::fs::DirEntry& entry,
+bool entry_is(const dstd::Dir& dir, const dstd::DirEntry& entry,
               dstd::fs::FileKind want) {
     if (entry.kind == want) return true;
     if (entry.kind != dstd::fs::FileKind::Symlink &&
@@ -178,11 +179,11 @@ bool entry_is(const dstd::fs::Dir& dir, const dstd::fs::DirEntry& entry,
 dstd::Vector<dstd::Path> list_kind(dstd::PathView dir,
                                    dstd::fs::FileKind want) {
     dstd::Vector<dstd::Path> out;
-    const auto opened = dstd::fs::Dir::open(dir);
+    const auto opened = dstd::Dir::open(dir);
     if (!opened) return out;
     auto listing = opened->entries();
     if (!listing) return out;
-    for (const dstd::fs::DirEntry& entry : *listing) {
+    for (const dstd::DirEntry& entry : *listing) {
         if (entry_is(*opened, entry, want)) {
             out.push_back(dir / entry.name);
         }

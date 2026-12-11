@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/scratch.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
@@ -214,12 +215,12 @@ dstd::String host_tag() {
 // Removes the `<prefix>_<host>_<pid>_<n>` directories of this host whose pid is
 // no longer a process.
 void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
-    const auto dir = dstd::fs::Dir::open(root);
+    const auto dir = dstd::Dir::open(root);
     if (!dir) return;
     auto listing = dir->entries();
     if (!listing) return;
     const dstd::String tag = dstd::fmt<"{}_">(host_tag());
-    for (const dstd::fs::DirEntry& entry : *listing) {
+    for (const dstd::DirEntry& entry : *listing) {
         const dstd::StringView name = entry.name;
         if (name.size() <= prefix.size() + 1 || !name.starts_with(prefix) ||
             name[prefix.size()] != '_')

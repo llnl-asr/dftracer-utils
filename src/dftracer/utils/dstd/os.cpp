@@ -46,6 +46,10 @@ Condition condition_from_errno(int error) noexcept {
     if (error == EINVAL || error == ENAMETOOLONG) {
         return Condition::InvalidArgument;
     }
+    if (error == ENOSPC || error == EDQUOT) return Condition::NoSpace;
+    if (error == ENOMEM) return Condition::OutOfMemory;
+    if (error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS)
+        return Condition::Unsupported;
     return Condition::Io;
 }
 
@@ -57,6 +61,15 @@ String make_message(StringView first, StringView second, StringView text) {
 Error errno_error(int error, StringView first, StringView second) {
     return Error(condition_from_errno(error),
                  make_message(first, second, std::strerror(error)));
+}
+
+Span<const ByteView> skip_written(Span<const ByteView> data,
+                                  std::size_t& bytes) noexcept {
+    while (!data.empty() && bytes >= data.front().size()) {
+        bytes -= data.front().size();
+        data = data.subspan(1);
+    }
+    return data;
 }
 
 }  // namespace dftracer::utils::dstd::internal

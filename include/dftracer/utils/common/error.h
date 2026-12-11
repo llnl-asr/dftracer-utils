@@ -30,6 +30,7 @@ enum class ErrorCode {
     Pipeline,         ///< pipeline / executor
     Aggregation,      ///< aggregation subsystem
     MemoryBudgetExceeded,  ///< a reservation does not fit the memory budget
+    NoSpace,
 };
 
 inline constexpr dstd::ErrorCodeInfo CORE_ERROR_CODE_INFOS[] = {
@@ -63,6 +64,8 @@ inline constexpr dstd::ErrorCodeInfo CORE_ERROR_CODE_INFOS[] = {
     {&dstd::CORE_ERROR_DOMAIN,
      static_cast<std::int32_t>(ErrorCode::MemoryBudgetExceeded),
      dstd::Condition::OutOfMemory, "MEMORY_BUDGET_EXCEEDED"},
+    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::NoSpace),
+     dstd::Condition::NoSpace, "NO_SPACE"},
 };
 
 constexpr const dstd::ErrorCodeInfo& error_info(ErrorCode code) noexcept {
@@ -82,6 +85,8 @@ constexpr dstd::Condition condition_of(ErrorCode code) noexcept {
 /// The closest ErrorCode of a condition, or Unknown when none matches.
 constexpr ErrorCode errorcode_of(dstd::Condition c) noexcept {
     switch (c) {
+        case dstd::Condition::NoSpace:
+            return ErrorCode::NoSpace;
         case dstd::Condition::Unknown:
             return ErrorCode::Unknown;
         case dstd::Condition::Internal:

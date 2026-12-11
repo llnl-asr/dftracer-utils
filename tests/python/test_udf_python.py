@@ -26,6 +26,8 @@ from dftracer.utils import DataFrame, col  # noqa: E402
 from dftracer.utils import dftracer_utils_ext as _ext  # noqa: E402
 from dftracer.utils.jit import JitError  # noqa: E402
 
+from .common import valgrind_scale  # noqa: E402
+
 pytestmark = pytest.mark.skipif(
     not hasattr(_ext, "LazyFrame") or not hasattr(_ext, "udf_register_batch"),
     reason="extension built without Arrow support",
@@ -457,9 +459,11 @@ def test_batch_runs_do_not_hold_the_gil_in_workers():
     other = threading.Thread(target=spin, daemon=True)
     done = []
 
+    rows = valgrind_scale(4_000_000)
+
     def run():
-        df = _frame(x=np.random.default_rng(7).random(4_000_000))
-        done.append(df.lazy().with_columns(r=heavy(col("x"))).collect(batch_size=500_000))
+        df = _frame(x=np.random.default_rng(7).random(rows))
+        done.append(df.lazy().with_columns(r=heavy(col("x"))).collect(batch_size=rows // 8))
 
     runner = threading.Thread(target=run, daemon=True)
     other.start()
@@ -467,7 +471,7 @@ def test_batch_runs_do_not_hold_the_gil_in_workers():
     runner.join(120)
     stop.set()
     assert not runner.is_alive(), "the batch udf deadlocked on the GIL"
-    assert done and done[0].to_arrow().num_rows == 4_000_000
+    assert done and done[0].to_arrow().num_rows == rows
     assert len(ident) == 1 and inside[1] == 1
     # The second Python thread ran while the workers waited for the lane.
     assert ticks[0] > 10_000

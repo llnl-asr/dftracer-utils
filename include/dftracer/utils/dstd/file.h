@@ -145,7 +145,9 @@ class File {
     /// A zero length extends the hint to the end of the file.
     Expected<void, Error> advise(Advice advice, std::uint64_t offset,
                                  std::uint64_t length) const;
-    /// Reserves storage without changing the logical file size.
+    /// Reserves storage without changing the logical file size. On macOS the
+    /// storage grows from the physical end of the file, so holes before it
+    /// stay holes.
     Expected<void, Error> preallocate(std::uint64_t offset,
                                       std::uint64_t length) const;
     /// Releases storage without changing file size. macOS keeps partial blocks.

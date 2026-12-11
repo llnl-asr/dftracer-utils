@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -23,6 +24,11 @@ String make_message(StringView first, StringView second, StringView text);
 
 /// An error with the condition of @p error and its strerror text.
 Error errno_error(int error, StringView first, StringView second = {});
+
+/// The error of an unlink that failed on the new temporary file at @p path.
+/// Closes @p file and tries once more to remove the path. The result is the
+/// first unlink error, also when the second removal fails.
+Error unlink_failed(File file, StringView path, int error);
 
 /// Drops the leading buffers of @p data that @p bytes covers whole. @p bytes
 /// is left as the count already taken from the first buffer that remains.

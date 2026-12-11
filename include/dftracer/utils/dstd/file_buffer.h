@@ -6,6 +6,8 @@
 
 namespace dftracer::utils::dstd {
 /// Check @ref flush before closing the file and check @ref File::close.
+/// After a write or flush fails, the file holds an unknown part of the data,
+/// so every later write and flush returns that same error.
 class FileWriter {
    public:
     FileWriter(const File& file, Span<std::uint8_t> buffer,
@@ -21,6 +23,7 @@ class FileWriter {
     Span<std::uint8_t> buffer_;
     std::uint64_t base_;
     std::size_t used_ = 0;
+    Optional<Error> failed_;
 };
 
 class FileReader {
@@ -31,6 +34,7 @@ class FileReader {
     FileReader& operator=(const FileReader&) = delete;
     /// The returned bytes stay valid until the next operation.
     Expected<ByteView, Error> view(std::size_t n);
+    /// A failure leaves the position and the buffer as they were.
     Expected<void, Error> read_into(Span<std::uint8_t> out);
     void seek(std::uint64_t offset);
     std::uint64_t offset() const noexcept { return offset_; }

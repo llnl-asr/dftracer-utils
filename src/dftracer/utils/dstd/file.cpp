@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <limits>
 
 namespace dftracer::utils::dstd {
@@ -38,6 +39,39 @@ Error direct_refused(StringView path) {
     return Error(Condition::Unsupported,
                  internal::make_message(path, {}, "no direct I/O here"));
 }
+
+/// The error of a space call, where a file system that cannot do it is
+/// Unsupported.
+Error space_error(int error, StringView what) {
+    if (error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP)
+        return Error(Condition::Unsupported,
+                     internal::make_message(what, {}, std::strerror(error)));
+    return internal::errno_error(error, what);
+}
+
+/// Runs a space call until a signal no longer stops it.
+template <class Call>
+Expected<void, Error> space_call(StringView what, Call call) {
+    int rc = -1;
+    do {
+        rc = call();
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return Unexpected(space_error(errno, what));
+    return {};
+}
+
+#if defined(__linux__)
+/// fallocate with @p mode over @p length bytes from @p offset.
+Expected<void, Error> fallocate_range(int fd, int mode, std::uint64_t offset,
+                                      std::uint64_t length, StringView what) {
+    auto at = to_offset(offset, length, what);
+    if (!at) return Unexpected(at.error());
+    if (!length) return {};
+    return space_call(what, [&] {
+        return ::fallocate(fd, mode, *at, static_cast<off_t>(length));
+    });
+}
+#endif
 
 }  // namespace
 
@@ -182,6 +216,26 @@ Expected<std::size_t, Error> io_at(std::uint64_t offset, std::size_t size,
     return static_cast<std::size_t>(n);
 }
 
+/// One pwritev of @p data with the first @p skip bytes left out.
+Expected<std::size_t, Error> pwritev_skip(int handle, std::uint64_t offset,
+                                          std::size_t skip,
+                                          Span<const ByteView> data) {
+    struct iovec vecs[File::MAX_VECTORED_BUFFERS];
+    const auto count = std::min(data.size(), File::MAX_VECTORED_BUFFERS);
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const ByteView part = i == 0 ? data[i].subspan(skip) : data[i];
+        if (part.size() > MAX_OFFSET - bytes)
+            return Unexpected(internal::errno_error(EINVAL, "pwritev size"));
+        vecs[i] = {const_cast<std::byte*>(part.data()), part.size()};
+        bytes += part.size();
+    }
+    if (!bytes) return std::size_t{0};
+    return io_at(offset, bytes, "pwritev", [&](off_t at) {
+        return ::pwritev(handle, vecs, static_cast<int>(count), at);
+    });
+}
+
 }  // namespace
 
 Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
@@ -269,39 +323,20 @@ Expected<fs::FileStat, Error> File::stat_of(NativeHandle handle) {
 
 Expected<std::size_t, Error> File::write_vectored_at(
     std::uint64_t offset, Span<const ByteView> data) const {
-    struct iovec vecs[MAX_VECTORED_BUFFERS];
-    const auto count = std::min(data.size(), MAX_VECTORED_BUFFERS);
-    std::size_t bytes = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (data[i].size() > MAX_OFFSET - bytes)
-            return Unexpected(internal::errno_error(EINVAL, "pwritev size"));
-        vecs[i] = {const_cast<std::byte*>(data[i].data()), data[i].size()};
-        bytes += data[i].size();
-    }
-    if (!bytes) return std::size_t{0};
-    return io_at(offset, bytes, "pwritev", [&](off_t at) {
-        return ::pwritev(handle_, vecs, static_cast<int>(count), at);
-    });
+    return pwritev_skip(handle_, offset, 0, data);
 }
 Expected<void, Error> File::write_all_vectored_at(
     std::uint64_t offset, Span<const ByteView> data) const {
+    std::size_t skip = 0;
     while (true) {
-        std::size_t done = 0;
-        data = internal::skip_written(data, done);
+        data = internal::skip_written(data, skip);
         if (data.empty()) return {};
-        auto n = write_vectored_at(offset, data);
+        auto n = pwritev_skip(handle_, offset, skip, data);
         if (!n) return Unexpected(n.error());
         if (!*n)
             return Unexpected(Error(Condition::Io, "pwritev wrote zero bytes"));
         offset += *n;
-        done = *n;
-        data = internal::skip_written(data, done);
-        if (!done) continue;
-        const auto tail = data.front().subspan(done);
-        auto result = write_all_at(offset, tail);
-        if (!result) return result;
-        offset += tail.size();
-        data = data.subspan(1);
+        skip += *n;
     }
 }
 Expected<void, Error> File::advise(Advice advice) const {
@@ -355,15 +390,15 @@ Expected<void, Error> File::advise(Advice advice, std::uint64_t offset,
 }
 Expected<void, Error> File::preallocate(std::uint64_t offset,
                                         std::uint64_t length) const {
+#if defined(__linux__)
+    return fallocate_range(handle_, FALLOC_FL_KEEP_SIZE, offset, length,
+                           "preallocate");
+#elif defined(__APPLE__)
     auto at = to_offset(offset, length, "preallocate");
     if (!at) return Unexpected(at.error());
     if (!length) return {};
-#if defined(__linux__)
-    if (::fallocate(handle_, FALLOC_FL_KEEP_SIZE, *at,
-                    static_cast<off_t>(length)) < 0)
-        return Unexpected(internal::errno_error(errno, "fallocate"));
-#elif defined(__APPLE__)
-    // F_PEOFPOSMODE extends allocation from the physical end of the file.
+    // F_PEOFPOSMODE counts from the physical end of the file, which is what
+    // st_blocks measures. Holes and earlier reservations are both in it.
     struct stat st{};
     if (::fstat(handle_, &st) < 0)
         return Unexpected(internal::errno_error(errno, "fstat"));
@@ -375,26 +410,29 @@ Expected<void, Error> File::preallocate(std::uint64_t offset,
     store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
     store.fst_posmode = F_PEOFPOSMODE;
     store.fst_length = static_cast<off_t>(offset + length - allocated);
-    if (::fcntl(handle_, F_PREALLOCATE, &store) < 0) {
-        store.fst_flags = F_ALLOCATEALL;
-        if (::fcntl(handle_, F_PREALLOCATE, &store) < 0)
-            return Unexpected(internal::errno_error(errno, "F_PREALLOCATE"));
-    }
+    const auto allocate = [&](std::uint32_t flags) {
+        store.fst_flags = flags;
+        return space_call("F_PREALLOCATE", [&] {
+            return ::fcntl(handle_, F_PREALLOCATE, &store);
+        });
+    };
+    if (allocate(F_ALLOCATECONTIG | F_ALLOCATEALL)) return {};
+    return allocate(F_ALLOCATEALL);
 #else
+    (void)offset;
+    (void)length;
     return Unexpected(internal::errno_error(ENOTSUP, "preallocate"));
 #endif
-    return {};
 }
 Expected<void, Error> File::punch_hole(std::uint64_t offset,
                                        std::uint64_t length) const {
+#if defined(__linux__)
+    return fallocate_range(handle_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                           offset, length, "punch hole");
+#elif defined(__APPLE__)
     auto at = to_offset(offset, length, "punch hole");
     if (!at) return Unexpected(at.error());
     if (!length) return {};
-#if defined(__linux__)
-    if (::fallocate(handle_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, *at,
-                    static_cast<off_t>(length)) < 0)
-        return Unexpected(internal::errno_error(errno, "punch hole"));
-#elif defined(__APPLE__)
     struct stat st{};
     if (::fstat(handle_, &st) < 0)
         return Unexpected(internal::errno_error(errno, "fstat"));
@@ -406,12 +444,13 @@ Expected<void, Error> File::punch_hole(std::uint64_t offset,
     fpunchhole_t hole{};
     hole.fp_offset = static_cast<off_t>(begin);
     hole.fp_length = static_cast<off_t>(end - begin);
-    if (::fcntl(handle_, F_PUNCHHOLE, &hole) < 0)
-        return Unexpected(internal::errno_error(errno, "F_PUNCHHOLE"));
+    return space_call("F_PUNCHHOLE",
+                      [&] { return ::fcntl(handle_, F_PUNCHHOLE, &hole); });
 #else
+    (void)offset;
+    (void)length;
     return Unexpected(internal::errno_error(ENOTSUP, "punch hole"));
 #endif
-    return {};
 }
 
 Expected<bool, Error> File::try_lock() const {

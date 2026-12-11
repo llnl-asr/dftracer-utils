@@ -13,10 +13,13 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <testing_utilities.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -313,21 +316,102 @@ TEST_CASE(
     for (auto advice :
          {dstd::Advice::Random, dstd::Advice::WillNeed, dstd::Advice::DontNeed})
         REQUIRE(f.advise(advice, 0, parts.size()));
-    auto alloc = f.preallocate(0, 65536);
-    CHECK((alloc || alloc.error().is(dstd::Condition::Unsupported)));
-    CHECK(*f.size() == parts.size());
-    REQUIRE(f.resize(65536));
-    auto hole = f.punch_hole(0, 65536);
-    CHECK((hole || hole.error().is(dstd::Condition::Unsupported)));
-    CHECK(*f.size() == 65536);
-    if (hole) {
-        REQUIRE(f.read_exact_at(0, end));
-        CHECK(end[0] == 0);
-    }
     CHECK(common::errorcode_of(dstd::Condition::NoSpace) ==
           common::ErrorCode::NoSpace);
     CHECK(common::condition_of(common::ErrorCode::NoSpace) ==
           dstd::Condition::NoSpace);
+}
+
+constexpr std::size_t SPACE_BYTES = 65536;
+
+TEST_CASE("preallocate reserves space and keeps the file size") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& f = temp->file();
+    REQUIRE(f.write_all_at(0, {"abc", 3}));
+    REQUIRE(f.preallocate(0, SPACE_BYTES));
+    CHECK(*f.size() == 3);
+    struct stat st{};
+    REQUIRE(::fstat(f.native_handle(), &st) == 0);
+    CHECK(static_cast<std::uint64_t>(st.st_blocks) * 512 >= SPACE_BYTES);
+    std::uint8_t first[3];
+    REQUIRE(f.read_exact_at(0, first));
+    CHECK(std::memcmp(first, "abc", 3) == 0);
+}
+
+TEST_CASE("punch_hole zeroes the range and keeps the file size") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& f = temp->file();
+    const dstd::Vector<std::uint8_t> fill(SPACE_BYTES, 'x');
+    REQUIRE(f.write_all_at(0, {fill.data(), fill.size()}));
+    constexpr std::size_t HOLE_BEGIN = 100;
+    constexpr std::size_t HOLE_END = SPACE_BYTES - 200;
+    REQUIRE(f.punch_hole(HOLE_BEGIN, HOLE_END - HOLE_BEGIN));
+    CHECK(*f.size() == SPACE_BYTES);
+    dstd::Vector<std::uint8_t> back(SPACE_BYTES, 1);
+    REQUIRE(f.read_exact_at(0, {back.data(), back.size()}));
+    CHECK(back[HOLE_BEGIN - 1] == 'x');
+    CHECK(back[HOLE_END + 1] == 'x');
+    constexpr std::size_t ZERO_BEGIN = 8192;
+    constexpr std::size_t ZERO_END = 49152;
+    for (std::size_t i = ZERO_BEGIN; i < ZERO_END; ++i) REQUIRE(back[i] == 0);
+    REQUIRE(f.punch_hole(0, SPACE_BYTES));
+    REQUIRE(f.read_exact_at(0, {back.data(), back.size()}));
+    for (std::size_t i = 0; i < back.size(); ++i) REQUIRE(back[i] == 0);
+    CHECK(*f.size() == SPACE_BYTES);
+}
+
+TEST_CASE("a failed write makes the writer fail the same way until the end") {
+    auto dir = dstd::TempDir::create("sticky");
+    REQUIRE(dir);
+    const auto path = dir->path() / "file";
+    REQUIRE(dstd::fs::write_file(path, "x"));
+    auto file = dstd::File::open(path.view(), {});
+    REQUIRE(file);
+    std::uint8_t buffer[4];
+    dstd::FileWriter writer(*file, buffer);
+    REQUIRE(writer.write({"ab", 2}));
+    auto first = writer.flush();
+    REQUIRE_FALSE(first);
+    auto again = writer.write({"c", 1});
+    REQUIRE_FALSE(again);
+    CHECK(again.error().condition() == first.error().condition());
+    CHECK(again.error().message() == first.error().message());
+    auto last = writer.flush();
+    REQUIRE_FALSE(last);
+    CHECK(last.error().message() == first.error().message());
+    CHECK(writer.offset() == 2);
+}
+
+TEST_CASE("a failed read_into leaves the reader where it was") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& file = temp->file();
+    REQUIRE(file.write_all_at(0, {"0123456789", 10}));
+    std::uint8_t buffer[8];
+    dstd::FileReader reader(file, buffer);
+    REQUIRE(reader.view(1));
+    std::uint8_t out[12];
+    CHECK_FALSE(reader.read_into(out));
+    CHECK(reader.offset() == 1);
+    auto kept = reader.view(7);
+    REQUIRE(kept);
+    CHECK(std::memcmp(kept->data(), "1234567", 7) == 0);
+}
+
+TEST_CASE("a temporary file whose unlink failed leaves no name behind") {
+    auto dir = dstd::TempDir::create("unlink");
+    REQUIRE(dir);
+    const auto path = dir->path() / "named";
+    auto file = dstd::File::open(
+        path.view(), {dstd::Access::Write, dstd::Creation::IfNeeded});
+    REQUIRE(file);
+    REQUIRE(*dstd::fs::exists(path));
+    const auto error =
+        dstd::internal::unlink_failed(std::move(*file), path.str(), EACCES);
+    CHECK(error.is(dstd::Condition::Io));
+    CHECK_FALSE(*dstd::fs::exists(path));
 }
 
 TEST_CASE("temporary directory ownership follows moves") {
@@ -400,6 +484,24 @@ TEST_CASE("a short vectored write resumes inside the right buffer") {
     bytes = 6;
     CHECK(dstd::internal::skip_written(parts, bytes).empty());
     CHECK(bytes == 0);
+}
+
+TEST_CASE("short vectored writes in a row resume from the rest each time") {
+    const dstd::ByteView parts[] = {{"abc", 3}, {"de", 2}, {"fghij", 5}};
+    std::size_t bytes = 3;
+    auto rest = dstd::internal::skip_written(parts, bytes);
+    REQUIRE(rest.size() == 2);
+    CHECK(bytes == 0);
+    CHECK(rest.front().data() == parts[1].data());
+    bytes = 2;
+    rest = dstd::internal::skip_written(rest, bytes);
+    REQUIRE(rest.size() == 1);
+    CHECK(bytes == 0);
+    CHECK(rest.front().data() == parts[2].data());
+    bytes = 1;
+    rest = dstd::internal::skip_written(rest, bytes);
+    REQUIRE(rest.size() == 1);
+    CHECK(bytes == 1);
 }
 
 TEST_CASE("read_into fills the buffer behind the bytes it returns") {

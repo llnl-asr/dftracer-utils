@@ -67,12 +67,11 @@ inline dstd::Error out_of_memory(dstd::StringView message = {}) noexcept {
 /// past the last condition, gives @ref dstd::Condition "Condition::Unknown".
 inline dstd::Error error_of(dftu_status status,
                             dstd::StringView message = {}) noexcept {
-    const std::int32_t code = -status - 1;
-    const auto condition =
-        status < 0 &&
-                code <= static_cast<std::int32_t>(dstd::Condition::OutOfMemory)
-            ? static_cast<dstd::Condition>(code)
-            : dstd::Condition::Unknown;
+    const std::int64_t code = -static_cast<std::int64_t>(status) - 1;
+    const auto condition = status < 0 && code <= static_cast<std::int64_t>(
+                                                     dstd::Condition::NoSpace)
+                               ? static_cast<dstd::Condition>(code)
+                               : dstd::Condition::Unknown;
     return dstd::Error(condition, message);
 }
 

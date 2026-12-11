@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
 
 #include <cerrno>
@@ -61,6 +62,13 @@ String make_message(StringView first, StringView second, StringView text) {
 Error errno_error(int error, StringView first, StringView second) {
     return Error(condition_from_errno(error),
                  make_message(first, second, std::strerror(error)));
+}
+
+Error unlink_failed(File file, StringView path, int error) {
+    Error result = errno_error(error, path);
+    file.close().discard();
+    fs::remove(PathView(path)).discard();
+    return result;
 }
 
 Span<const ByteView> skip_written(Span<const ByteView> data,

@@ -25,8 +25,10 @@ Expected<TempFile, Error> TempFile::create(PathView dir) {
 #if defined(__linux__) || defined(__APPLE__)
     String path((dir / "dstd-XXXXXX").str());
     File file = File::from_native_handle(::mkostemp(path.data(), O_CLOEXEC));
-    if (!file.is_open() || ::unlink(path.c_str()) != 0)
-        return Unexpected(internal::errno_error(errno, path));
+    if (!file.is_open()) return Unexpected(internal::errno_error(errno, path));
+    if (::unlink(path.c_str()) != 0)
+        return Unexpected(
+            internal::unlink_failed(std::move(file), path, errno));
     return TempFile(std::move(file));
 #else
     return Unexpected(internal::errno_error(ENOTSUP, dir.str()));

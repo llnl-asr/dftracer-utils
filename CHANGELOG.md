@@ -244,7 +244,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Added
 
-- Add a `NoSpace` error condition for a full disk or an exceeded quota, and the `ErrorCode::NoSpace` code that maps to it.
+- Add a `NoSpace` error condition for a full disk or an exceeded quota, the `ErrorCode::NoSpace` code that maps to it, and `DFTU_E_NO_SPACE` for the C API and plugins.
 - Add temporary files and folders, buffered reads and writes, vectored writes and file space controls to dstd.
 - Add `dftu_series_new_string_uninit`, which makes a String or Binary column whose offsets and bytes the caller writes in place.
 - Add `@f(...)` calls of a Python function to `DataFrame.eval` and `query`, as pandas `eval` runs them: each argument is a constant, a variable or the Series of its text, and the function gives a Series or a scalar.

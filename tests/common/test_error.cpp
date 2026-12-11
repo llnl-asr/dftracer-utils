@@ -4,11 +4,13 @@
 #include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/dataframe/plugin_error.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/duql/errc.h>
 #include <doctest/doctest.h>
 
 #include <exception>
+#include <limits>
 #include <stdexcept>
 
 using namespace dftracer::utils;
@@ -70,4 +72,21 @@ TEST_CASE("a refused reservation reaches the C ABI as DFTU_E_NO_MEMORY") {
     }
     CHECK(common::to_condition(DFTU_E_NO_MEMORY) ==
           dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("a full disk reaches the C ABI and the plugin edge as NoSpace") {
+    const dstd::Error error(dstd::Condition::NoSpace, "disk full");
+    CHECK(common::to_status(error.condition()) == DFTU_E_NO_SPACE);
+    CHECK(common::to_condition(DFTU_E_NO_SPACE) == dstd::Condition::NoSpace);
+    dftu_error out = DFTU_ERROR_INIT;
+    CHECK(common::fill_error(&out, error) == DFTU_E_NO_SPACE);
+    CHECK(out.status == DFTU_E_NO_SPACE);
+    dftu_error_release(&out);
+    const dstd::Error back = dataframe::error_of(DFTU_E_NO_SPACE, "disk full");
+    CHECK(back.condition() == dstd::Condition::NoSpace);
+    CHECK(dataframe::status_of(back) == DFTU_E_NO_SPACE);
+    CHECK(dataframe::error_of(DFTU_E_NO_SPACE - 1).condition() ==
+          dstd::Condition::Unknown);
+    CHECK(dataframe::error_of(std::numeric_limits<dftu_status>::min())
+              .condition() == dstd::Condition::Unknown);
 }

@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>  // spill::Dir
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -48,8 +52,8 @@ class GroupSource {
 class RunSource : public GroupSource {
    public:
     static dstd::Result<dstd::UniquePtr<GroupSource>> open(
-        dstd::CStringView path) {
-        auto reader = spill::AggRunReader::open(path);
+        dstd::CStringView path, std::size_t group_fixed) {
+        auto reader = spill::AggRunReader::open(path, group_fixed);
         if (!reader) return reader.error();
         return dstd::UniquePtr<GroupSource>(
             dstd::make_unique<RunSource>(std::move(*reader)));
@@ -175,13 +179,31 @@ dstd::Result<DataFrame> AggSpiller::drain(
     const std::int64_t chunk = nested ? std::numeric_limits<std::int64_t>::max()
                                       : AGG_SPILL_CHUNK_GROUPS;
 
+    const std::size_t group_fixed =
+        dstd::bits::add_sat(agg_empty_bytes(specs), agg_group_bytes(specs));
+    // Every run is open at once, so under the hard cap the readers of all
+    // runs, each with its read buffer, are asked first. Each reader asks for
+    // the state it reads itself, and that state stays in the heap until the
+    // next one replaces it.
+    memory::Reservation room;
+    if (memory::config().hard_cap != 0) {
+        const std::size_t need = dstd::bits::mul_sat(
+            impl_->runs.size(), sizeof(spill::AggRunReader));
+        room = memory::detail::current_pool().try_reserve(need);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<"agg spill: no memory for {} bytes "
+                                         "to read the runs">(
+                    dstd::Condition::OutOfMemory, need));
+    }
     dstd::Vector<dstd::UniquePtr<GroupSource>> sources;
     sources.reserve(impl_->runs.size() + 1);
     for (const dstd::Path& path : impl_->runs) {
-        auto source = RunSource::open(path);
+        auto source = RunSource::open(path, group_fixed);
         if (!source) return source.error();
         sources.push_back(std::move(*source));
     }
+    room.release();
     sources.push_back(dstd::make_unique<LiveSource>(live));
 
     dstd::Vector<DataFrame> parts;

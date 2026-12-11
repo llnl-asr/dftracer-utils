@@ -52,7 +52,7 @@ class SpillCharge {
 };
 
 /// A directory under spill_dir() that one owner fills with its spill files,
-/// named `<prefix>_<host>_<pid>_<n>` and removed with everything in it on
+/// named `<prefix>_<host>_<pid>_<random>` and removed with everything in it on
 /// destruction. The first one a process makes for a prefix also removes the
 /// directories of that prefix left by processes that are gone (a crash or a
 /// kill never runs a destructor), so they do not pile up. The bytes charged to

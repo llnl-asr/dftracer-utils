@@ -8,6 +8,8 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -23,6 +25,7 @@
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/shared_string.h>
@@ -1732,4 +1735,94 @@ TEST_CASE("merge key caches expand packed bools and keep text views") {
     CHECK(lazy_internal::merge_key_bytes(cols, keys, ROWS) ==
           ROWS * (sizeof(std::int64_t) + sizeof(dstd::StringView) +
                   sizeof(std::uint8_t)));
+}
+
+TEST_CASE("an aggregate run reader asks room for each group's state") {
+    // A pool with no room for one group's state refuses the first read.
+    dstd::Vector<std::int64_t> keys{1, 1, 1};
+    dstd::Vector<std::int64_t> vals{4, 5, 6};
+    const Series k = Series::flat_i64(keys.data(), 3);
+    const Series v = Series::flat_i64(vals.data(), 3);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Count, -1, "n"}};
+    AggStatePtr state = agg_new(specs);
+    const auto added = agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                                      dstd::Vector<const Series*>{&v});
+    REQUIRE(added.has_value());
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    const dstd::Path path = (*dir)->run_path(0);
+    REQUIRE(spill::write_agg_run(*state, path));
+    const std::size_t fixed = agg_empty_bytes(specs) + agg_group_bytes(specs);
+    // Whether the run opens under a pool of `room`.
+    const auto open_under = [&](std::size_t room) {
+        auto pool = memory::detail::current_pool().child(
+            "reader", memory::PoolKind::Scratch, memory::Limits{room});
+        REQUIRE(pool);
+        const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+        memory::detail::Scope scope{*pool};
+        auto reader = spill::AggRunReader::open(path, fixed);
+        if (!reader) {
+            CHECK(reader.error().condition() == dstd::Condition::OutOfMemory);
+            return false;
+        }
+        CHECK((*reader)->valid());
+        return true;
+    };
+    // The run holds one group, so its one blob is the file less its length.
+    const auto size = dstd::fs::file_size(dstd::PathView(path));
+    REQUIRE(size);
+    const std::size_t len = *size - sizeof(std::uint32_t);
+    REQUIRE(len > 0);
+    const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
+    CHECK_FALSE(open_under(need - 1));
+    CHECK(open_under(need));
+}
+
+TEST_CASE("an aggregate drain asks room for the reader of each run") {
+    // Each spill makes one run, and the drain holds a reader for every run.
+    // A pool with room for their buffers but not their readers refuses
+    // before any run is opened.
+    constexpr std::size_t RUNS = 64;
+    dstd::Vector<std::int64_t> keys{1, 2, 3};
+    dstd::Vector<std::int64_t> vals{4, 5, 6};
+    const Series k = Series::flat_i64(keys.data(), 3);
+    const Series v = Series::flat_i64(vals.data(), 3);
+    auto fill = [&]() {
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        const auto added =
+            agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                           dstd::Vector<const Series*>{&v});
+        REQUIRE(added.has_value());
+        return state;
+    };
+    AggSpiller spiller(1);
+    for (std::size_t i = 0; i < RUNS; ++i) {
+        AggStatePtr state = fill();
+        const auto spilled = spiller.maybe_spill(state);
+        REQUIRE(spilled.has_value());
+        REQUIRE(*spilled);
+    }
+    REQUIRE(spiller.runs() == RUNS);
+    const AggStatePtr live = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+    const dstd::Vector<dstd::String> names{"k"};
+    static_assert(sizeof(spill::AggRunReader) >
+                  spill::AggRunReader::READ_BUFFER_BYTES + 8);
+    constexpr std::size_t ROOM =
+        RUNS * (spill::AggRunReader::READ_BUFFER_BYTES + 8);
+    auto pool = memory::detail::current_pool().child(
+        "drain", memory::PoolKind::Scratch, memory::Limits{ROOM});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+    {
+        memory::detail::Scope scope{*pool};
+        auto drained = spiller.drain(*live, names);
+        REQUIRE_FALSE(drained);
+        CHECK(drained.error().condition() == dstd::Condition::OutOfMemory);
+        // The drain refuses, not the first read of a run.
+        CHECK(dstd::String(drained.error().message()).find("read the runs") !=
+              dstd::String::npos);
+    }
+    auto drained = spiller.drain(*live, names);
+    REQUIRE(drained);
+    CHECK(drained->num_rows() == 3);
 }

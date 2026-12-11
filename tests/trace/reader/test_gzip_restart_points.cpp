@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
@@ -15,6 +16,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_runtime.h>
+#include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 
@@ -32,17 +34,14 @@ namespace {
 constexpr std::uint64_t CKPT = 128u << 10;
 
 struct Fixture {
-    dstd::Path dir;
+    dstd::TempDir dir = dftu_utils_test::make_temp_dir("dftu_restart_");
     dstd::Path gz_path;
     dstd::Path index_path;
     dstd::SharedPtr<trace::index::gzip::GzipIndexer> indexer;
 
     explicit Fixture(dstd::Span<const std::uint8_t> bytes) {
-        char tmpl[] = "/tmp/dftu_restart_XXXXXX";
-        REQUIRE(::mkdtemp(tmpl) != nullptr);
-        dir = dstd::Path(dstd::StringView(tmpl));
-        gz_path = dir / "t.gz";
-        index_path = dir / "idx";
+        gz_path = dir.path() / "t.gz";
+        index_path = dir.path() / "idx";
         std::FILE* f = std::fopen(gz_path.c_str(), "wb");
         REQUIRE(f != nullptr);
         REQUIRE(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
@@ -53,7 +52,6 @@ struct Fixture {
             co_await dftu_utils_test::build_indexer_async(*indexer);
         });
     }
-    ~Fixture() { dstd::fs::remove_all(dir).discard(); }
 
     dstd::String read_from(std::size_t start) {
         return gzip_member_helpers::read_stream_from(

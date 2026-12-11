@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_rechunker.h>
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
@@ -20,6 +21,7 @@
 #include <fcntl.h>
 #include <task_result.h>
 #include <testing_runtime.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -108,20 +110,16 @@ struct Sample {
 };
 
 struct TempFile {
-    dstd::Path dir;
+    dstd::TempDir dir = dftu_utils_test::make_temp_dir("dftu_gzcrc_");
     dstd::Path path;
 
     explicit TempFile(dstd::Span<const std::uint8_t> bytes) {
-        char tmpl[] = "/tmp/dftu_gzcrc_XXXXXX";
-        REQUIRE(::mkdtemp(tmpl) != nullptr);
-        dir = dstd::Path(dstd::StringView(tmpl));
-        path = dir / "t.gz";
+        path = dir.path() / "t.gz";
         std::FILE* f = std::fopen(path.c_str(), "wb");
         REQUIRE(f != nullptr);
         REQUIRE(std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size());
         std::fclose(f);
     }
-    ~TempFile() { dstd::fs::remove_all(dir).discard(); }
 };
 
 // Whole-file reference decode with the system zlib.

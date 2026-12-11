@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/runtime/fs/filesystem.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -259,9 +260,9 @@ TEST_CASE("file system: a file:// path and a plain path are one local file") {
 
 TEST_CASE(
     "file system: exists, create_directories and remove run off the worker") {
-    char root[] = "/tmp/dftu_fs_ops_XXXXXX";
-    REQUIRE(::mkdtemp(root) != nullptr);
-    const dstd::PathView root_dir(root);
+    auto root = dstd::TempDir::create("dftu_fs_ops_");
+    REQUIRE(root.has_value());
+    const dstd::PathView root_dir = root->path();
     const dstd::Path dir = root_dir / "a" / "b";
     const dstd::Path file = root_dir / "file";
     const dstd::Path under_file_dir = file / "sub";
@@ -292,7 +293,4 @@ TEST_CASE(
         CHECK_FALSE(not_empty.has_value());
     };
     dftu_utils_test::ok(rt.block_on(body()));
-    ::rmdir(dir.c_str());
-    ::rmdir(inner_dir.c_str());
-    ::rmdir(root);
 }

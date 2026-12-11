@@ -8,11 +8,8 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
-#include <fcntl.h>
-#include <stdlib.h>
+#include <dftracer/utils/dstd/temp_file.h>
 
-#include <cerrno>
-#include <cstring>
 #include <memory>
 
 namespace dftracer::utils::common {
@@ -20,17 +17,15 @@ namespace dftracer::utils::common {
 dstd::Result<dstd::UniquePtr<SpillFile>> SpillFile::create() {
     auto dir = spill_dir();
     if (!dir) return dstd::Unexpected(dir.error());
-    dstd::String path((dir->view() / "dftu_spill_XXXXXX").str());
-    auto f = dstd::make_unique<SpillFile>(Key{}, spill_dir_in_memory(*dir));
-    f->file_ =
-        dstd::File::from_native_handle(::mkostemp(path.data(), O_CLOEXEC));
-    if (!f->file_.is_open())
+    auto temp = dstd::TempFile::create(dir->view());
+    if (!temp)
         return make_error<
             "spill: cannot create a spill file in '{}' ({}); set {} to a "
             "writable directory">(ErrorCode::Io, dir->str(),
-                                  std::strerror(errno),
+                                  temp.error().message(),
                                   constants::SPILL_DIR_ENV);
-    dstd::fs::remove(dstd::PathView(path)).discard();
+    auto f = dstd::make_unique<SpillFile>(Key{}, spill_dir_in_memory(*dir));
+    f->file_ = std::move(temp->file());
     return f;
 }
 

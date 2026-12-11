@@ -18,11 +18,6 @@ namespace {
 // Set in a FieldStat's domain byte when a nonzero ecarry follows it.
 constexpr std::uint8_t HAS_ECARRY = 0x80;
 
-// A serialized dyn cell is at least its 4-byte id, the domain byte and the
-// compact mask. A count the bytes left cannot hold is corrupt, so it cannot
-// size a vector past the blob.
-constexpr std::uint64_t MIN_DYN_CELL_BYTES = 7;
-
 template <class T>
 void put(dstd::String& s, T v) {
     s.append(reinterpret_cast<const char*>(&v), sizeof(T));

@@ -156,32 +156,42 @@ TEST_SUITE("RunLoop") {
     }
 
     TEST_CASE("A timeout on a RunLoop fires") {
-        // Static, and the thread detached, so a loop that never fires its
-        // timers fails the check below instead of hanging the test.
+        // Static, and the thread detached when it is late, so a loop that
+        // never fires its timers fails the check below instead of hanging the
+        // test.
         static std::atomic<bool> timed_out{false};
         static std::atomic<bool> finished{false};
         static std::atomic<bool> on_loop{false};
         static std::atomic<coro::Executor*> ran_on{nullptr};
-        dstd::Thread([] {
-            // Bound here, as a get() on a thread with no executor runs on the
-            // process runtime instead.
-            coro::RunLoop loop;
-            coro::CurrentScope bind{loop};
-            auto task = []() -> coro::CoroTask<void> {
-                ran_on.store(coro::Executor::current());
-                co_await coro::timeout(std::chrono::milliseconds(20),
-                                       coro::Executor::current()->timers());
-                timed_out.store(true);
-            };
-            dftu_utils_test::ok(task().get());
-            on_loop.store(ran_on.load() == &loop);
+        dstd::Thread runner([] {
+            {
+                // Bound here, as a get() on a thread with no executor runs on
+                // the process runtime instead.
+                coro::RunLoop loop;
+                coro::CurrentScope bind{loop};
+                auto task = []() -> coro::CoroTask<void> {
+                    ran_on.store(coro::Executor::current());
+                    co_await coro::timeout(std::chrono::milliseconds(20),
+                                           coro::Executor::current()->timers());
+                    timed_out.store(true);
+                };
+                dftu_utils_test::ok(task().get());
+                on_loop.store(ran_on.load() == &loop);
+            }
+            // Set once the loop is gone, so a late flag frees nothing after it.
             finished.store(true);
-        }).detach();
+        });
 
         // Wide, as Valgrind runs this file many times slower.
         const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while (!finished.load() && dstd::steady_now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // A thread that finished in time is joined, so its exit is done before
+        // the memory exit check counts what is live.
+        if (finished.load())
+            runner.join();
+        else
+            runner.detach();
         CHECK(finished.load());
         CHECK(timed_out.load());
         CHECK(on_loop.load());

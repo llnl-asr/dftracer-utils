@@ -89,17 +89,22 @@ void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
 
 /// The bytes one more group takes in the per-group arrays that
 /// AggState::grow_group extends for a state of `specs`, before it holds any
-/// value. The key columns and the key index are not in it.
+/// value, and in the state tables of its UDAF specs. The key columns and the
+/// key index are not in it.
 std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
 
 /// The bytes a fresh state of `specs` holds before its first group: the state
-/// itself and its spec and slot arrays.
+/// itself, its spec and slot arrays and the table of each UDAF spec.
 std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs);
 
 /// The part of agg_group_bytes in objects a group holds a spec, such as a
 /// sketch, a set, a map or a list, before they hold any value; 0 for specs
 /// that keep only numbers.
 std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs);
+
+/// The part of @ref agg_group_bytes in the state tables of the UDAF specs,
+/// which a state makes at its first accumulate.
+std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs);
 
 /// The bytes a group's growing sketches of `specs` take when their stores hold
 /// all their bins: 0 for specs that keep no growing sketch.

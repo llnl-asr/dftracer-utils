@@ -356,6 +356,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ### Fixed
 
+- Fix a group-by on a text key and another key that could stop the process under the hard memory limit when it should refuse.
+- Fix a group-by with a user-defined aggregate that did not count the state of each group under the hard memory limit, also when a spill reads it back.
 - Fix a group-by that read a dictionary of Decimal values as their codes.
 - Fix a streamed `group_by_dynamic` that gave its window column as text when its last batch added no window.
 - Fix a percentile, histogram or sketch quantile of values that span a wide range counting a low value in a bin above it, which gave some groups a result too high, most often in a group-by of many rows.

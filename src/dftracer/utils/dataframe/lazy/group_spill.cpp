@@ -510,11 +510,15 @@ class GroupByCursor : public Cursor {
         // other blobs do not bind again.
         AggStatePtr bound;
         const std::size_t group_bytes = capped ? agg_group_bytes(specs_) : 0;
-        const bool dyn_sketch =
+        // Each blob reads back into a state of its own.
+        const std::size_t state_bytes = capped ? agg_empty_bytes(specs_) : 0;
+        // A dyn stat cell grows more than a dyn sketch cell when read back.
+        const bool dyn_stat =
             std::any_of(dyn_specs_.begin(), dyn_specs_.end(),
-                        [](const AggDynSpec& d) { return d.op == AggOp::Pct; });
-        const std::size_t growth =
-            dyn_sketch ? DYN_SKETCH_GROWTH : DESERIALIZE_GROWTH;
+                        [](const AggDynSpec& d) { return d.op != AggOp::Pct; });
+        const std::size_t growth = dyn_stat              ? DYN_GROWTH
+                                   : !dyn_specs_.empty() ? DYN_SKETCH_GROWTH
+                                                         : DESERIALIZE_GROWTH;
         // Loads blobs [at, end) into states and hands them to `fn`. The room
         // asked for them is let go first: the heap counts the states now, and
         // `fn` asks for its own room.
@@ -569,9 +573,15 @@ class GroupByCursor : public Cursor {
                         bytes += raw[z].size();
                         groups += raw_groups[z];
                     }
+                    // The first UDAF blob also makes the empty state that
+                    // binds the others.
+                    const std::size_t states =
+                        end - at + (has_udaf && !bound ? 1 : 0);
                     const std::size_t need = dstd::bits::add_sat(
-                        dstd::bits::mul_sat(bytes, growth),
-                        dstd::bits::mul_sat(groups, group_bytes));
+                        dstd::bits::add_sat(
+                            dstd::bits::mul_sat(bytes, growth),
+                            dstd::bits::mul_sat(groups, group_bytes)),
+                        dstd::bits::mul_sat(states, state_bytes));
                     room = memory::detail::current_pool().try_reserve(need);
                     if (room) break;
                     if (end - at == 1) {

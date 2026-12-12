@@ -1982,7 +1982,7 @@ TEST_CASE("a group by of many long text keys admits their copy first") {
             std::size_t refused = 0;
             std::size_t folded = 0;
             for (std::size_t room = std::size_t{16} << 20;
-                 room <= (std::size_t{1} << 30);
+                 room <= (std::size_t{2} << 30);
                  room += std::size_t{64} << 20) {
                 if (folded == FOLDS_PAST) break;
                 CAPTURE(room);

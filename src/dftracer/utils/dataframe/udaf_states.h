@@ -105,6 +105,16 @@ class UdafStates {
     /// The bytes the table holds, for a memory budget.
     std::size_t approx_bytes() const noexcept;
 
+    /// The most bytes a table of `udaf` takes for each group it holds, which
+    /// are the state, its slot in the list of new states and its share of the
+    /// list of blocks. A state that is not POD holds more in the plugin's own
+    /// pool, which the hard limit also bounds.
+    static std::size_t group_bytes(const UdafRecord& udaf) noexcept;
+
+    /// The most bytes a table takes on top of @ref group_bytes for each group,
+    /// which are the table and one block of slack.
+    static std::size_t table_bytes() noexcept;
+
    private:
     class Block;
 

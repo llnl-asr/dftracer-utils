@@ -25,6 +25,10 @@ dstd::Unexpected<dstd::Error> fail(const UdafRecord& u, dstd::StringView what) {
         dstd::Condition::Internal, u.name(), what));
 }
 
+std::size_t stride_of(const dftu_udaf_desc& d) noexcept {
+    return (d.state_size + d.state_align - 1) / d.state_align * d.state_align;
+}
+
 }  // namespace
 
 class UdafStates::Block {
@@ -56,10 +60,7 @@ UdafStates::UdafStates(UdafBinding binding)
 
 UdafStates::UdafStates(dstd::SharedPtr<const UdafBinding> binding)
     : binding_(std::move(binding)),
-      stride_((binding_->udaf().desc().state_size +
-               binding_->udaf().desc().state_align - 1) /
-              binding_->udaf().desc().state_align *
-              binding_->udaf().desc().state_align),
+      stride_(stride_of(binding_->udaf().desc())),
       per_block_(std::max<std::size_t>(1, BLOCK_BYTES / stride_)) {}
 
 UdafStates::UdafStates(UdafStates&& other) noexcept
@@ -365,6 +366,14 @@ std::size_t UdafStates::approx_bytes() const noexcept {
     std::size_t bytes = sizeof(*this);
     for (const Block& block : blocks_) bytes += block.bytes();
     return bytes + scratch_.capacity() * sizeof(void*);
+}
+
+std::size_t UdafStates::group_bytes(const UdafRecord& udaf) noexcept {
+    return stride_of(udaf.desc()) + sizeof(void*) + sizeof(Block);
+}
+
+std::size_t UdafStates::table_bytes() noexcept {
+    return sizeof(UdafStates) + BLOCK_BYTES;
 }
 
 }  // namespace dftracer::utils::dataframe

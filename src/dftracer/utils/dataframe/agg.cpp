@@ -224,9 +224,30 @@ std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs) {
     return st->n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t);
 }
 
+namespace {
+
+// A UDAF table is made at the first accumulate, so a fresh state holds none
+// and its bytes come from the UDAF's state layout.
+std::size_t udaf_spec_bytes(const AggState& st, bool per_group) {
+    std::size_t bytes = 0;
+    for (const AggState::UdafSlot& slot : st.udafs)
+        if (slot.record)
+            bytes += per_group ? UdafStates::group_bytes(*slot.record)
+                               : UdafStates::table_bytes();
+    return bytes;
+}
+
+}  // namespace
+
 std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs) {
     AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    return sizeof(AggState) + agg_approx_bytes(*st);
+    return sizeof(AggState) + agg_approx_bytes(*st) +
+           udaf_spec_bytes(*st, false);
+}
+
+std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs) {
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    return udaf_spec_bytes(*st, true);
 }
 
 std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {
@@ -234,7 +255,8 @@ std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {
     AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
     const std::size_t none = agg_approx_bytes(*st);
     st->grow_group();
-    return agg_approx_bytes(*st) - std::min(none, agg_approx_bytes(*st));
+    return agg_approx_bytes(*st) - std::min(none, agg_approx_bytes(*st)) +
+           udaf_spec_bytes(*st, true);
 }
 
 dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,

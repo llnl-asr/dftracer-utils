@@ -25,6 +25,7 @@
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -449,6 +450,32 @@ TEST_CASE("a lazy group-by of a wide UDAF state admits each fold") {
     };
     const auto [refused, folded] =
         sweep(collect, std::size_t{4} << 20, std::size_t{4} << 20,
+              std::size_t{1} << 30);
+    CHECK(refused > 0);
+    CHECK(folded > 0);
+}
+
+TEST_CASE("an eager group-by of a wide UDAF state admits each fold") {
+    // Every row is a new group, so the fold holds a 256-byte UDAF state a row
+    // beside the built-in sums. A cap folds or refuses.
+    auto reg = make_udaf<WideState>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t N = std::int64_t{1} << 17;
+    dstd::Vector<std::int64_t> v_k(static_cast<std::size_t>(N));
+    dstd::Vector<std::int64_t> v_v(static_cast<std::size_t>(N));
+    for (std::int64_t r = 0; r < N; ++r) {
+        v_k[static_cast<std::size_t>(r)] = (r * 7919) % N;
+        v_v[static_cast<std::size_t>(r)] = r % 13;
+    }
+    DataFrame frame;
+    frame.names = dstd::make_shared_strings({"k", "v"});
+    frame.columns.push_back(Series::flat_i64(v_k.data(), N));
+    frame.columns.push_back(Series::flat_i64(v_v.data(), N));
+    const dstd::Vector<GroupAgg> aggs{udaf_agg(WideState::NAME, "v", "w"),
+                                      GroupAgg{Agg::Sum, "v", "sum"}};
+    auto group = [&] { return frame.group_by("k", aggs); };
+    const auto [refused, folded] =
+        sweep(group, std::size_t{4} << 20, std::size_t{4} << 20,
               std::size_t{1} << 30);
     CHECK(refused > 0);
     CHECK(folded > 0);
@@ -1776,6 +1803,62 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
     const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
     CHECK_FALSE(open_under(need - 1));
     CHECK(open_under(need));
+}
+
+TEST_CASE("a state's group bytes count each UDAF state table") {
+    // A UDAF table is made at the first accumulate, so the bytes of its
+    // states come from the UDAF's state layout.
+    auto reg = make_udaf<WideState>();
+    REQUIRE(reg.has_value());
+    AggSpec spec{AggOp::Udaf, 0, "w"};
+    spec.fn = WideState::NAME;
+    const dstd::Vector<AggSpec> specs{spec};
+    CHECK(agg_group_bytes(specs) >= sizeof(WideState::State));
+    CHECK(agg_empty_bytes(specs) >=
+          agg_empty_bytes({}) + UdafStates::table_bytes());
+    CHECK(agg_udaf_group_bytes(specs) >= sizeof(WideState::State));
+    constexpr std::int64_t N = 1000;
+    dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(N));
+    std::iota(keys.begin(), keys.end(), std::int64_t{0});
+    const Series k = Series::flat_i64(keys.data(), N);
+    AggStatePtr state = agg_new(specs);
+    const auto added = agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                                      dstd::Vector<const Series*>{&k});
+    REQUIRE(added.has_value());
+    CHECK(agg_approx_bytes(*state) <=
+          agg_empty_bytes(specs) + AGG_GROWTH_COPIES *
+                                       static_cast<std::size_t>(N) *
+                                       agg_group_bytes(specs));
+}
+
+TEST_CASE("a blob of dyn stat cells read back fits the dyn growth") {
+    // A dyn stat cell takes a few bytes in a blob and a whole stat read back.
+    constexpr std::int64_t GROUPS = 4096;
+    constexpr std::size_t NAMES = 4;
+    dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(GROUPS));
+    std::iota(keys.begin(), keys.end(), std::int64_t{0});
+    const dstd::Vector<std::int64_t> zeros(static_cast<std::size_t>(GROUPS), 0);
+    const Series k = Series::flat_i64(keys.data(), GROUPS);
+    const Series v = Series::flat_i64(zeros.data(), GROUPS);
+    dstd::Vector<AggDynInput> inputs;
+    for (std::size_t i = 0; i < NAMES; ++i)
+        inputs.push_back(AggDynInput{dstd::fmt<"a{}">(i), &v});
+    AggStatePtr state = agg_new({}, {{AggOp::Sum, 0.0, "s_"}});
+    REQUIRE(agg_accumulate(*state, dstd::Vector<const Series*>{&k}, {}, inputs)
+                .has_value());
+    // A regroup keeps a whole stat a cell, which a blob reads back as one.
+    const std::int32_t keep = 0;
+    AggStatePtr full =
+        agg_regroup(*state, dstd::Span<const std::int32_t>(&keep, 1));
+    const dstd::String blob = agg_serialize(*full, true);
+    auto back = agg_deserialize(blob, true);
+    REQUIRE(back.has_value());
+    const std::size_t fixed =
+        agg_empty_bytes({}) +
+        static_cast<std::size_t>(GROUPS) * agg_group_bytes({});
+    const std::size_t live = agg_approx_bytes(**back);
+    CHECK(live > blob.size() * DESERIALIZE_GROWTH + fixed);
+    CHECK(live <= blob.size() * DYN_GROWTH + fixed);
 }
 
 TEST_CASE("an aggregate drain asks room for the reader of each run") {

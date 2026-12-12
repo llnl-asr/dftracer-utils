@@ -5174,10 +5174,13 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
         // does not refuse them.
         constexpr std::size_t ROW_BYTES = 48;
         constexpr std::size_t SPEC_ROW_BYTES = 64;
-        // Text keys, and text values a first or last keeps: the groups' own
-        // copies, rounded up to the heap's size classes, and the output
-        // column in parts and joined.
-        constexpr std::size_t TEXT_KEY_COPIES = 3;
+        // Text keys and the text values a first or last keeps take the
+        // groups' own copies, rounded up to the heap's size classes, and the
+        // output column in parts and joined. The lanes keep their groups' keys
+        // while they merge into one state, so a key has two copies that a size
+        // class can make a quarter larger each, beside the output. Text keys
+        // count in half copies.
+        constexpr std::size_t TEXT_KEY_HALF_COPIES = 7;
         constexpr std::size_t KEPT_VALUE_COPIES = 3;
         memory::Reservation route_room;
         if (memory::config().hard_cap != 0) {
@@ -5191,11 +5194,13 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
             // A growing sketch can widen its store to all its bins.
             const std::size_t spec_row_bytes =
                 SPEC_ROW_BYTES * todo.size() +
-                AGG_GROWTH_COPIES * agg_group_object_bytes(todo) +
+                AGG_GROWTH_COPIES * (agg_group_object_bytes(todo) +
+                                     agg_udaf_group_bytes(todo)) +
                 agg_full_sketch_bytes(todo);
+            // A state's fixed bytes hold its UDAF tables.
             const std::size_t need =
-                rows * (ROW_BYTES + spec_row_bytes) +
-                TEXT_KEY_COPIES * text_key_bytes(flat_keys) +
+                agg_empty_bytes(todo) + rows * (ROW_BYTES + spec_row_bytes) +
+                TEXT_KEY_HALF_COPIES * text_key_bytes(flat_keys) / 2 +
                 KEPT_VALUE_COPIES *
                     (kept_value_bytes(todo, flat_values) + *made);
             route_room = memory::detail::current_pool().try_reserve(need);

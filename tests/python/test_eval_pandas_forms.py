@@ -6,6 +6,7 @@
 import math
 import os
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -14,6 +15,8 @@ from dftracer.utils.errors import DFTUtilsTranspileError
 
 # pandas 2 reads np.ndim as a size on @np and keeps NaN where pandas 3 gives NA.
 _IS_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+# pandas before 2.2 folds a constant 1 / 0 to inf instead of raising.
+_PANDAS_FOLDS_ONE_BY_ZERO = tuple(int(p) for p in pd.__version__.split(".")[:2]) < (2, 2)
 _PANDAS_3 = pytest.mark.skipif(not _IS_PANDAS_3, reason="the reference needs pandas 3")
 
 DATA = {
@@ -316,8 +319,7 @@ def test_bool_expressions_compare_with_true_and_false():
     ]:
         want = theirs.eval(expr, local_dict={"b": True})
         assert _values(ours.eval(expr, local_dict={"b": True})) == [bool(v) for v in want], expr
-    with pytest.raises(DFTUtilsTranspileError, match="two constants"):
-        ours.eval("1 == True")
+    assert ours.eval("1 == True").to_list() == [bool(theirs.eval("1 == True"))] * 3
 
 
 def test_apply_falls_back_on_bool_and_list_forms():
@@ -569,6 +571,27 @@ def test_bare_builtins_in_local_dict_keep_their_engine_forms():
     assert got == [max(a, 0) + min(b, 2) + abs(a) + (n or 0.0) for a, b, n in rows]
 
 
+@pytest.mark.parametrize(
+    ("expr", "want"),
+    [
+        ("max(a, b)", [12.0, None, 12.0]),
+        ("max(a)", [11.0, None, 11.0]),
+        ("min(a, b) + 1", [-11.0, None, -11.0]),
+        ("max(a) / max(min(a), 1e-9)", [11.0 / 12.0, None, 11.0 / 12.0]),
+    ],
+)
+def test_a_local_function_named_like_a_builtin_wins(expr, want):
+    # Values that tell the local functions from the built-ins they shadow.
+    names = {
+        "max": lambda *xs: xs[0] * 0 + 10 + len(xs),
+        "min": lambda *xs: xs[0] * 0 - 10 - len(xs),
+    }
+    ours = DataFrame.from_dict({"a": [1.0, None, 3.0], "b": [0.5, 2.0, None]})
+    spelled = expr.replace("max(", "@max(").replace("min(", "@min(")
+    assert _values(ours.eval(spelled, local_dict=names)) == want
+    assert _values(ours.eval(expr, local_dict=names)) == want
+
+
 def test_a_bare_math_call_of_local_dict_lowers_to_the_engine():
     ours = DataFrame.from_dict({"a": [0.5, -1.0, 2.0], "b": [1, 2, 3]})
     got = _values(ours.eval("math.log1p(b) + math.sqrt(clip01(a))", local_dict=_HELPERS))
@@ -623,7 +646,7 @@ def test_isin_of_a_string_variable_raises_as_pandas():
     data = {"s": ["a", "b"]}
     with pytest.raises(TypeError):
         pd.DataFrame(data).eval("s.isin(@v)", local_dict={"v": "a"})
-    with pytest.raises(DFTUtilsTranspileError, match="needs a list"):
+    with pytest.raises(TypeError, match="only list-like"):
         DataFrame.from_dict(data).eval("s.isin(@v)", local_dict={"v": "a"})
 
 
@@ -644,10 +667,267 @@ def test_a_string_constant_in_a_constant_raises(expr, names):
         ours.eval(expr, local_dict=names)
 
 
-@pytest.mark.parametrize(("expr", "names"), [("1 in [1, 2]", {}), ("1 in @w", {"w": [1]})])
-def test_an_in_of_two_constants_alone_raises(expr, names):
-    with pytest.raises(DFTUtilsTranspileError, match="`in` of two constants"):
-        DataFrame.from_dict({"x": [1, 2]}).eval(expr, local_dict=names)
+@pytest.mark.parametrize(
+    ("expr", "names"),
+    [
+        ("1 in [1, 2]", {}),
+        ("1 in @w", {"w": [1]}),
+        ("3 in [1, 2]", {}),
+        ("1 == 1", {}),
+        ("1 > 2", {}),
+        ("True", {}),
+        ("False", {}),
+        ("1 == 1 and 2 < 3", {}),
+        ("@t", {"t": True}),
+    ],
+)
+def test_a_constant_condition_alone_is_that_bool_on_every_row(expr, names):
+    # pandas gives one bool; a frame takes it as a column.
+    want = pd.DataFrame({"x": [1, 2]}).eval(expr, engine="python", local_dict=names)
+    ours = DataFrame.from_dict({"x": [1, None, 3]})
+    got = ours.eval(expr, local_dict=names)
+    assert got.dtype == DType.BOOL
+    assert got.to_list() == [bool(want)] * 3
+    assert ours.eval(f"m = {expr}", local_dict=names)["m"].to_list() == [bool(want)] * 3
+    assert len(ours.query(expr, local_dict=names)) == (3 if want else 0)
+
+
+@pytest.mark.parametrize("expr", ["@f(1 in [1])", "@f(1 == 1, x)"])
+def test_a_constant_condition_as_a_call_argument_stays_refused(expr):
+    # pandas passes one bool here; a column in its place would change the call.
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError):
+        ours.eval(expr, local_dict={"f": lambda *a: 5})
+
+
+@pytest.mark.parametrize(
+    ("expr", "match"),
+    [
+        ("0 in x", "index labels"),
+        ("x.isin(1)", "only list-like"),
+        ('s.isin("ab")', "only list-like"),
+        ("s.isin(@v)", "only list-like"),
+        ("x.isin(@n)", "NoneType"),
+        ('(x + 1) not in "a"', "only list-like"),
+        ("-x in @v", "only list-like"),
+        ('(x > 1) in "a"', "only list-like"),
+        ("x.isin(None)", "NoneType"),
+        ("x.isin(1 + 1)", r"[`\[]int[`\]]"),
+        ("x.isin(-@m * 2)", r"[`\[]int[`\]]"),
+        ("x.isin(@m + 0.5)", r"[`\[]float[`\]]"),
+        ('s.isin(@v + "c")', r"[`\[]str[`\]]"),
+        ("not 1.5", "unary ~"),
+        ("~f", "invert"),
+        ("not f", "invert"),
+        ("not (x / 2)", "invert"),
+    ],
+)
+def test_a_wrong_type_in_a_membership_test_raises_type_error(expr, match):
+    data = {"x": [1, 2], "s": ["ab", "a"], "f": [1.5, 2.0]}
+    names = {"v": "ab", "n": None, "m": 1}
+    if expr != "0 in x":  # pandas gives one bool from the index labels
+        with pytest.raises(TypeError, match=match):
+            pd.DataFrame(data).eval(expr, engine="python", local_dict=names)
+    with pytest.raises(TypeError, match=match):
+        DataFrame.from_dict(data).eval(expr, local_dict=names)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.isin([1 + 1, 6 // 2])",
+        "x in [-@m + 2, 2 * 3]",
+        "not 1",
+        "not 0",
+        "not -1",
+        "not (1 + 1)",
+        "not x",
+        "~x",
+        "not (x + 1)",
+        "~(x * 2)",
+        "not b",
+    ],
+)
+def test_not_and_isin_of_numbers_follow_pandas(expr):
+    # pandas reads `not` as `~`, the bitwise not of an integer.
+    data = {"x": [1, -2, 0], "b": [True, False, True]}
+    ours, theirs = DataFrame.from_dict(data), pd.DataFrame(data)
+    want = theirs.eval(expr, engine="python", local_dict={"m": 1})
+    got = _values(ours.eval(expr, local_dict={"m": 1}))
+    rows = len(data["x"])
+    assert got == (want.tolist() if hasattr(want, "tolist") else [want] * rows)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x * (2 + 3)",
+        "x + @n * 2",
+        "x + 2 ** 3",
+        "x + 2 ** -1",
+        "x + 7 // 2",
+        "x + @n % 2",
+        "x / (1 - 1)",
+        "x > 2 * 1",
+        "2 * 3",
+        "-(1 + 1)",
+    ],
+)
+def test_arithmetic_on_constants_folds_as_pandas(expr):
+    data = {"x": [1, 2, 4]}
+    want = pd.DataFrame(data).eval(expr, engine="python", local_dict={"n": 3})
+    got = _values(DataFrame.from_dict(data).eval(expr, local_dict={"n": 3}))
+    assert got == (want.tolist() if hasattr(want, "tolist") else [want] * 3)
+
+
+@pytest.mark.parametrize("expr", ["x + 1 / 0", "x + 7 % 0", "x + 7 // 0"])
+def test_a_constant_zero_divisor_raises_as_pandas(expr):
+    data = {"x": [1, 2]}
+    if not _PANDAS_FOLDS_ONE_BY_ZERO or expr != "x + 1 / 0":
+        with pytest.raises(ZeroDivisionError):
+            pd.DataFrame(data).eval(expr, engine="python")
+    with pytest.raises(ZeroDivisionError):
+        DataFrame.from_dict(data).eval(expr)
+
+
+@pytest.mark.parametrize(
+    "expr", ["x + @h(2 * 3)", "x + @h(@n * 2)", "x + @g(2 * 3)", "x + @g(not 1)"]
+)
+def test_a_call_argument_of_constants_is_one_number_as_pandas(expr):
+    names = {"h": lambda a: len(str(a)), "g": lambda a: a if a > 3 else 0, "n": 3}
+    data = {"x": [1, 2]}
+    want = pd.DataFrame(data).eval(expr, engine="python", local_dict=names).tolist()
+    assert _values(DataFrame.from_dict(data).eval(expr, local_dict=names)) == want
+
+
+def test_a_zero_divisor_in_a_branch_of_a_function_that_never_runs_is_no_error():
+    def f(r):
+        return 1 / 0 if r["x"] > 100 else r["x"]
+
+    ours = DataFrame.from_dict({"x": [1, 0, 3]})
+    assert _values(ours.apply(f, axis=1)) == [1, 0, 3]
+
+
+@pytest.mark.parametrize("expr", ["~u", "not u", "not (u + 1)", "~(u * 2)", "not (x + u)"])
+def test_not_of_an_unsigned_value_is_refused(expr):
+    ours = DataFrame.from_dict({"x": [1, 2], "u": np.array([1, 2], dtype=np.uint64)})
+    with pytest.raises(DFTUtilsTranspileError, match="unsigned"):
+        ours.eval(expr)
+
+
+def test_not_of_the_int64_limits_is_exact():
+    data = {"x": [np.iinfo(np.int64).min, np.iinfo(np.int64).max, 0]}
+    want = pd.DataFrame(data).eval("not x", engine="python").tolist()
+    assert _values(DataFrame.from_dict(data).eval("not x")) == want
+
+
+@pytest.mark.parametrize("expr", ["x // 0", "x % 0", "x // (2 - 2)", "x % (3 - 3)"])
+def test_an_integer_by_a_constant_zero_is_zero_as_pandas(expr):
+    data = {"x": [5, -5, 0, None]}
+    theirs = pd.DataFrame({"x": pd.array(data["x"], dtype="Int64")})
+    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    assert _values(DataFrame.from_dict(data).eval(expr)) == want
+
+
+@pytest.mark.parametrize("expr", ["x // y", "x % y", "y % x"])
+def test_an_int64_column_by_a_column_zero_is_zero_as_pandas(expr):
+    lo = int(np.iinfo(np.int64).min)
+    data = {"x": [5, -5, 0, None, 7, 9, lo], "y": [0, 0, 0, 0, None, -4, -1]}
+    theirs = pd.DataFrame({k: pd.array(v, dtype="Int64") for k, v in data.items()})
+    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    got = DataFrame.from_dict(data).eval(expr)
+    assert got.dtype == DType.INT64
+    assert _values(got) == want
+
+
+def test_a_chain_of_floor_divisions_stays_small():
+    frame = DataFrame.from_dict({"x": [5, 6, 7], "y": [1, 1, 1]})
+    assert _values(frame.eval("x" + " // y" * 40)) == [5, 6, 7]
+
+
+@pytest.mark.parametrize("expr", ["x // y", "x % y"])
+def test_an_int64_by_a_uint64_zero_goes_float_as_pandas(expr):
+    frame = DataFrame.from_dict({"x": [5, 2], "y": np.array([0, 1], dtype=np.uint64)})
+    assert frame["y"].dtype == DType.UINT64
+    theirs = pd.DataFrame(
+        {"x": pd.array([5, 2], dtype="Int64"), "y": pd.array([0, 1], dtype="UInt64")}
+    )
+    want = [None if v is pd.NA or v != v else v for v in theirs.eval(expr).tolist()]
+    got = [None if v is None or v != v else v for v in _values(frame.eval(expr))]
+    assert got == want
+
+
+def test_not_of_a_number_in_a_python_function_is_refused():
+    # Python reads `not 5` as False, not as pandas' bitwise not.
+    from dftracer.utils._transpile import transpile
+
+    def f(r):
+        return not 5
+
+    with pytest.raises(DFTUtilsTranspileError, match="not of a number"):
+        transpile(f, ["x"])
+
+
+def test_a_folded_constant_may_pass_int64_on_the_way():
+    data = {"x": [1, 2]}
+    want = pd.DataFrame(data).eval("x + -2**63", engine="python").tolist()
+    assert _values(DataFrame.from_dict(data).eval("x + -2**63")) == want
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
+        DataFrame.from_dict(data).eval("x + 2**63")
+
+
+@pytest.mark.parametrize("n", [np.int64(3), np.int32(3), np.float32(3.0)])
+def test_a_call_argument_of_a_numpy_scalar_is_one_number(n):
+    got = []
+
+    def f(a):
+        got.append(a)
+        return 0
+
+    DataFrame.from_dict({"x": [1, 2]}).eval("x + @f(@n * 2)", local_dict={"f": f, "n": n})
+    assert got == [6]
+
+
+@pytest.mark.parametrize("expr", ["x + @h(not @t)", "x + @h(not True)"])
+def test_not_of_a_bool_in_a_call_argument_is_refused(expr):
+    # pandas passes ~True (-2); a logical not would pass False without an error.
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError, match="not a number"):
+        ours.eval(expr, local_dict={"h": int, "t": True})
+
+
+@pytest.mark.parametrize(
+    "expr", ["y = -2**64", "x + -(2**64)", "x.isin([2**64])", "x.clip(0, 2**64)"]
+)
+def test_a_constant_past_int64_is_refused(expr):
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
+        DataFrame.from_dict({"x": [1, 2]}).eval(expr)
+
+
+def test_an_isin_item_up_to_the_uint64_limit_is_a_value():
+    data = {"x": [1, 2]}
+    for expr in ("x.isin([2**63])", "x in [2**64 - 1]"):
+        want = pd.DataFrame(data).eval(expr, engine="python").tolist()
+        assert _values(DataFrame.from_dict(data).eval(expr)) == want
+
+
+@pytest.mark.parametrize("n", [np.array([1, 2]), np.array([3])])
+def test_arithmetic_on_a_numpy_array_in_a_call_argument_is_refused(n):
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    for expr in ("x + @h(@n * 2)", "x + @h(-@n)"):
+        with pytest.raises(DFTUtilsTranspileError):
+            ours.eval(expr, local_dict={"h": lambda a: 0, "n": n})
+
+
+def test_an_isin_list_variable_past_uint64_is_refused():
+    ours = DataFrame.from_dict({"x": [1, 2]})
+    with pytest.raises(DFTUtilsTranspileError, match="out of the integer range"):
+        ours.eval("x.isin(@l)", local_dict={"l": [2**64]})
+
+
+def test_not_of_a_null_int_is_null():
+    ours = DataFrame.from_dict({"x": [1, None]})
+    assert _values(ours.eval("not x")) == [-2, None]
 
 
 @pytest.mark.parametrize(

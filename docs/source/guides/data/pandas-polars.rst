@@ -430,7 +430,18 @@ These forms are supported.
 - Unary ``- +``.
 - ``< <= > >= == !=``, chains too.
 - ``and``, ``or``, ``not`` and ``x if c else y``.
+  As in pandas, ``not`` and ``~`` of a signed integer are its bitwise not, so ``not 1`` is -2.
+  An unsigned column raises.
+  ``not`` of a Bool constant stays the logical not, as Python 3.16 drops ``~`` on a bool.
+  Inside a call argument, such as ``@f(not True)``, it raises.
+- Arithmetic on constants, such as ``x * (2 + 3)`` or ``x + @n * 2``, folds with Python's rules, as pandas does.
+  A zero divisor of two constants, such as ``1 / 0``, raises ``ZeroDivisionError``.
+  An integer column ``//`` or ``%`` a constant 0 gives 0, as pandas does on ``Int64``.
+  A folded integer that does not fit in int64 raises, such as a ``clip`` bound.
+  An ``isin`` item can go up to the uint64 limit.
+  An argument of constants, such as ``@f(2 * 3)``, reaches the function as one number.
 - ``in`` and ``not in`` a list of constants, and ``x.isin([...])``.
+  An item may be arithmetic on constants, such as ``x.isin([1 + 1])``.
   The list holds numbers, bools or strings, and an empty list matches nothing.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
 - ``x is None``.
@@ -444,12 +455,16 @@ These forms are supported.
   It can be a number, a string, a bool, a list, a NumPy array or a Series.
 - ``@f(...)`` and ``@np.sqrt(...)`` call a Python function on the Series of their arguments.
   The function gives a Series or a 1-D NumPy array of the frame's length, or a scalar.
-- A bare ``f(...)`` or ``np.sqrt(...)`` of a function or a module in ``local_dict`` is the same call.
-  ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and ``math`` keep their engine forms.
+- A bare ``f(...)`` or ``np.sqrt(...)`` of a function or a module in ``local_dict`` is the same call, where pandas raises.
+  ``abs``, ``min``, ``max``, ``int``, ``float``, ``len``, ``round`` and ``math`` keep their engine forms, unless ``local_dict`` gives that name another function.
 - A number constant ``in`` a list, such as ``x > 1 and 1 in [1, 2]``, inside a larger expression.
   A string constant ``in`` a constant raises, as pandas gives an answer that depends on the container.
 - A compare of two number, Bool or string constants, such as ``b and "a" < "b"``, is a Bool constant inside a larger expression.
   ``==`` and ``!=`` of two string constants raise, as pandas gives False for ``"a" == "a"``.
+- A condition that is a constant alone, such as ``1 == 1``, ``True`` or ``1 in [1, 2]``, is that Bool on every row of a frame with at least one column.
+- A number ``in`` a column and ``isin`` of one value raise ``TypeError``, as pandas tests the index labels for the first.
+  An operator result such as ``(x + 1)`` ``in`` a string raises ``TypeError`` too, as pandas does.
+  So does ``isin`` of a computed value such as ``x.isin(1 + 1)``, and ``not`` or ``~`` of a float.
 - A NumPy ufunc such as ``@np.equal(x, 3)`` runs on the exact values and gives null where an argument is null.
   As in pandas, ``@np.power(x, 0)`` is 1 and ``@np.bitwise_or(b, True)`` is True on a null row.
   A NaN result is null, as pandas reads it on a nullable column, except from ``negative``, ``positive`` and ``absolute``.

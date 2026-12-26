@@ -69,7 +69,7 @@ test:
 # Run tests with coverage (requires coverage build)
 test-coverage:
 	@if [ -d "build/build-coverage" ]; then \
-		ctest --preset coverage; \
+		ctest --preset coverage -j $(NUM_JOBS); \
 	else \
 		echo "Coverage build not found. Run 'make coverage' first."; \
 		exit 1; \

@@ -1,9 +1,8 @@
 #! /bin/sh
 # SPDX-License-Identifier: MIT
-# Run clang-format 19, the major version .clang-format is written for and CI
-# installs. Other versions disagree on DerivePointerAlignment ties, so a file
-# formatted by one fails the check of another. Without a local clang-format 19,
-# uvx runs the pinned release from PyPI.
+# Run the one clang-format release that everyone uses, CI too. Even two 19.1
+# releases break a lambda argument differently, so a file formatted by one fails
+# the check of the other. Without that release here, uvx runs it from PyPI.
 
 MAJOR=19
 PINNED=19.1.7
@@ -12,7 +11,7 @@ for exe in "${CLANG_FORMAT:-}" clang-format-$MAJOR clang-format; do
     [ -n "$exe" ] || continue
     command -v "$exe" >/dev/null 2>&1 || continue
     case "$("$exe" --version)" in
-    *"clang-format version $MAJOR."*) exec "$exe" "$@" ;;
+    *"clang-format version $PINNED"*) exec "$exe" "$@" ;;
     esac
 done
 
@@ -20,5 +19,5 @@ if command -v uvx >/dev/null 2>&1; then
     exec uvx -q --from "clang-format==$PINNED" clang-format "$@"
 fi
 
-echo "clang-format $MAJOR not found: install clang-format $MAJOR, set CLANG_FORMAT, or install uv" >&2
+echo "clang-format $PINNED not found: install it, set CLANG_FORMAT, or install uv" >&2
 exit 1

@@ -540,6 +540,9 @@ The pre-commit hook runs:
 - **Python**: ``ruff check``, ``ruff format --check``, and ``ty check`` on staged ``.py/.pyi`` files
 - **Web UI**: ``prettier``, ``eslint``, and ``tsc`` type-check when ``web/`` files are staged
 
+The pre-push hook checks the format of the C/C++ and Python files that the
+pushed commits change against ``origin/develop``.
+
 Python checks require ``uvx`` or ``ruff`` in PATH; web checks require Node/``npm``
 and ``web/node_modules``. Both are skipped gracefully if their tools are not
 available, so the C++ workflow is unaffected.

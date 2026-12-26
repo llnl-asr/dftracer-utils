@@ -212,10 +212,58 @@ run_commit_msg() {
   fi
 }
 
+# Check the files of the pushed commits, not those of the folder the push runs
+# in: a branch can be pushed while another one is checked out.
 run_pre_push() {
-  echo "[pre-push] checking format"
-  make -C "$REPO_ROOT" check-format
+  local local_sha rc=0
+  if [ -t 0 ]; then
+    check_commit_format HEAD
+    return
+  fi
+  # Lines of git: <local ref> <local hash> <remote ref> <remote hash>.
+  while read -r _ local_sha _; do
+    # A deleted branch has the hash 0.
+    [ -n "${local_sha//0/}" ] || continue
+    check_commit_format "$local_sha" || rc=1
+  done
+  return "$rc"
 }
+
+# `set -e` is off in a function whose status the caller tests, so each step that
+# can fail says so.
+check_commit_format() (
+  cd "$REPO_ROOT" || exit 1
+  commit="$1"
+  dirs=(benchmarks cmake/tests docs examples include python scripts src tests setup.py)
+  rules=(.clang-format pyproject.toml scripts/formatting)
+  base="$(git merge-base "$commit" origin/develop 2>/dev/null || git hash-object -t tree /dev/null)"
+  new_rules="$(git diff --name-only "$base" "$commit" -- "${rules[@]}")" || exit 1
+  if [ -n "$new_rules" ]; then
+    # New rules count for every file.
+    names="$(git ls-tree -r --name-only "$commit" -- "${dirs[@]}")" || exit 1
+  else
+    names="$(git diff --name-only --diff-filter=ACMR "$base" "$commit" -- "${dirs[@]}")" || exit 1
+  fi
+  cpp="$(grep -E '\.(c|cpp|h|hpp)$' <<<"$names" | grep -v '^include/dftracer/utils/dstd/vendor/' || true)"
+  py="$(grep -E '\.pyi?$' <<<"$names" || true)"
+  [ -n "$cpp$py" ] || exit 0
+
+  echo "[pre-push] checking format of $(git log -1 --format='%h %s' "$commit")"
+  files="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$files"' EXIT
+  # Only data of the pushed commit is used; its scripts never run.
+  export GIT_INDEX_FILE="$files/index"
+  git read-tree "$commit" || exit 1
+  printf '%s\n' .clang-format pyproject.toml "$cpp" "$py" |
+    sed '/^$/d' | sort -u | git checkout-index --stdin --prefix="$files/" || exit 1
+  cd "$files" || exit 1
+  if [ -n "$cpp" ]; then
+    xargs -n 40 -P 8 "$REPO_ROOT/scripts/formatting/clang-format.sh" --dry-run -Werror <<<"$cpp" || exit 1
+  fi
+  if [ -n "$py" ] && command -v uvx >/dev/null 2>&1; then
+    xargs uvx ruff format --check <<<"$py" || exit 1
+  fi
+)
 
 main() {
   local cmd="${1:-help}"

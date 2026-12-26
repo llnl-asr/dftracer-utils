@@ -67,7 +67,7 @@ jobs:
 
   rest:
     needs: warm
-    if: ${{ !cancelled() && inputs.rest != '[]' }}
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.warm.result) && inputs.rest != '[]' }}
     name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ matrix.python }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90

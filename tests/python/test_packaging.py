@@ -147,9 +147,25 @@ def test_an_edited_pyproject_is_refused():
         packaging.native_pyproject(edited)
 
 
+LINUX = ("manylinux_2_27_x86_64.manylinux_2_28_x86_64", "manylinux_2_28_aarch64")
+MACOS = ("macosx_11_0_arm64",)
+VERSIONS = ("310", "311", "312", "313", "314", "315")
+
+
+def _native_files(platforms):
+    return [f"dftracer_utils_native-1.2.3-py3-none-{platform}.whl" for platform in platforms]
+
+
+def _main_files(platforms):
+    return [
+        f"dftracer_utils-1.2.3-cp{v}-cp{v}-{platform}.whl"
+        for platform in platforms
+        for v in VERSIONS
+    ]
+
+
 def test_a_partial_or_yanked_native_version_is_an_error():
-    names = [f"n-1-py3-none-{tag}.whl" for tag in ("manylinux_2_28_x86_64", "macosx_11_0_arm64")]
-    names += ["n-1-py3-none-manylinux_2_28_aarch64.whl", "n-1.tar.gz"]
+    names = [*_native_files(LINUX + MACOS), "dftracer_utils_native-1.2.3.tar.gz"]
     files = [{"filename": name, "yanked": False} for name in names]
     assert packaging.state([]) == "absent"
     assert packaging.state(files) == "complete"
@@ -159,22 +175,33 @@ def test_a_partial_or_yanked_native_version_is_an_error():
         packaging.state([{**files[0], "yanked": True}, *files[1:]])
 
 
-def test_a_native_version_is_complete_only_with_every_platform_and_the_sdist():
-    files = [
-        "dftracer_utils_native-1.2.3.tar.gz",
-        "dftracer_utils_native-1.2.3-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
-        "dftracer_utils_native-1.2.3-py3-none-manylinux_2_28_aarch64.whl",
-        "dftracer_utils_native-1.2.3-py3-none-macosx_11_0_arm64.whl",
-    ]
+@pytest.mark.parametrize(
+    ("wheels", "sdist"),
+    [
+        (_native_files, "dftracer_utils_native-1.2.3.tar.gz"),
+        (_main_files, "dftracer_utils-1.2.3.tar.gz"),
+    ],
+)
+def test_a_version_is_complete_only_with_each_wheel_and_the_sdist(wheels, sdist):
+    files = [*wheels(LINUX + MACOS), sdist]
     assert packaging.is_complete(files)
     for missing in files:
-        assert not packaging.is_complete([name for name in files if name != missing])
+        assert not packaging.is_complete([name for name in files if name != missing]), missing
 
 
-def test_a_linux_only_version_has_both_linux_wheels_and_nothing_else():
-    linux = ["n-1-py3-none-manylinux_2_28_x86_64.whl", "n-1-py3-none-manylinux_2_28_aarch64.whl"]
-    assert packaging.is_complete(linux, linux_only=True)
-    assert not packaging.is_complete(linux)
-    assert not packaging.is_complete(linux[:1], linux_only=True)
-    for extra in ("n-1.tar.gz", "n-1-py3-none-macosx_11_0_arm64.whl"):
-        assert not packaging.is_complete([*linux, extra], linux_only=True)
+@pytest.mark.parametrize("wheels", [_native_files, _main_files])
+def test_a_linux_only_version_has_each_linux_wheel_and_nothing_else(wheels):
+    files = wheels(LINUX)
+    assert packaging.is_complete(files, linux_only=True)
+    assert not packaging.is_complete(files)
+    for missing in files:
+        rest = [name for name in files if name != missing]
+        assert not packaging.is_complete(rest, linux_only=True), missing
+    for extra in ("dftracer_utils-1.2.3.tar.gz", wheels(MACOS)[0]):
+        assert not packaging.is_complete([*files, extra], linux_only=True)
+
+
+def test_a_wheel_of_an_unknown_python_version_is_refused():
+    files = [*_main_files(LINUX + MACOS), "dftracer_utils-1.2.3.tar.gz"]
+    extra = "dftracer_utils-1.2.3-cp316-cp316-macosx_11_0_arm64.whl"
+    assert not packaging.is_complete([*files, extra])

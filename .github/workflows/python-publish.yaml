@@ -235,8 +235,12 @@ jobs:
   attest:
     name: Check and attest the files
     needs: [check, web, wheel-linux, wheel-linux-arm, wheel-macos, sdist, package-linux, package-linux-arm, package-macos]
-    # The macOS and sdist jobs of a Linux-only build are skipped, and success() is false after a skip.
-    if: ${{ !cancelled() && needs.check.outputs.publish == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (inputs.linux-only || !contains(needs.*.result, 'skipped')) }}
+    # A job that got no machine has the result "abandoned", so ask for success by name.
+    if: >-
+      ${{ !cancelled() && needs.check.outputs.publish == 'true' && needs.web.result == 'success'
+      && needs.wheel-linux.result == 'success' && needs.wheel-linux-arm.result == 'success'
+      && needs.package-linux.result == 'success' && needs.package-linux-arm.result == 'success'
+      && (inputs.linux-only || (needs.wheel-macos.result == 'success' && needs.package-macos.result == 'success' && needs.sdist.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

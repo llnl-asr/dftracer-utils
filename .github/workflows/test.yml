@@ -1,29 +1,37 @@
 name: Test
 
+# One machine per suite. Each builds for itself: with a warm compiler cache that
+# takes minutes, and a shared build would make the other suite wait for it.
 on:
   workflow_call:
     inputs:
       os:
         type: string
         required: true
-      shard_list:
+      suites:
+        description: JSON list of "cpp" (ctest) and "python" (pytest).
         type: string
-        required: true
-      shards:
-        type: number
-        required: true
+        default: '["cpp"]'
+      coverage:
+        type: boolean
+        default: false
 
 env:
   UV_HTTP_RETRIES: 6
 
 jobs:
-  # One build per OS; the shards below download it and only run tests, so
-  # the changed files compile once instead of once per shard.
-  build:
+  test:
     permissions:
       contents: read
       actions: write
-    name: build (${{ inputs.os }})
+    name: ${{ matrix.suite }} (${{ inputs.os }}${{ inputs.coverage && ', coverage' || '' }})
+    runs-on: ${{ inputs.os }}
+    # The run of a fork has no compiler cache: the build alone takes 90 minutes.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.suites) }}
     env:
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
@@ -37,9 +45,6 @@ jobs:
       SCCACHE_S3_USE_SSL: "true"
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
-
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 150
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -87,128 +92,13 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          for f in cmake lcov zlib sqlite pkg-config ninja; do
+          for f in cmake zlib sqlite pkg-config ninja; do
             if brew list --versions "$f" >/dev/null; then
               echo "$f already installed"
             else
               brew install "$f"
             fi
           done
-
-      - name: Build with coverage
-        if: inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest'
-        run: scripts/coverage.sh --build-only
-
-      - name: Build
-        if: "!(inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest')"
-        run: |
-          cmake --preset tests
-          cmake --build --preset tests
-
-      # tar keeps file modes and symlinks, which the artifact zip drops.
-      # Object files are not needed to run the tests; coverage keeps its .gcno
-      # notes next to them. Static archives stay: the install tests need them,
-      # and so do .cpmsource and .deps, whose files the install step copies.
-      # The run of a fork has no secrets, so its shards cannot fetch .deps.
-      - name: Pack the build
-        run: |
-          dir=build/${{ (inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest') && 'build-coverage' || 'build-tests' }}
-          tar --exclude='*.o' --exclude='*.gcda' --exclude='.git' -cf build.tar "$dir" .cpmsource .deps
-          ls -lh build.tar
-
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: build-${{ inputs.os }}
-          path: build.tar
-          retention-days: 1
-          compression-level: 1
-
-      - name: Save dependency installs
-        if: success()
-        run: scripts/ci/deps_cache.sh save "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats || true
-
-  test:
-    needs: build
-    permissions:
-      contents: read
-      actions: write
-    name: test (${{ inputs.os }}, shard ${{ matrix.shard }}/${{ inputs.shards }})
-    env:
-      CMAKE_POLICY_VERSION_MINIMUM: 3.5
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_ASM_COMPILER_LAUNCHER: sccache
-      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
-      CTEST_ARGS: -I ${{ matrix.shard }},,${{ inputs.shards }}
-      COVERAGE_PYTHON: ${{ matrix.shard == 1 && '1' || '0' }}
-      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
-      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
-      SCCACHE_REGION: auto
-      SCCACHE_IDLE_TIMEOUT: "0"
-      SCCACHE_S3_USE_SSL: "true"
-      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
-
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(inputs.shard_list) }}
-
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Install dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake lcov zlib1g-dev libsqlite3-dev pkg-config ninja-build
-          # The project needs GCC 12 or later; Ubuntu 22.04 ships GCC 11.
-          if [ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]; then
-            sudo apt-get install -y gcc-12 g++-12
-            echo "CC=gcc-12" >> "$GITHUB_ENV"
-            echo "CXX=g++-12" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          for f in cmake lcov zlib sqlite pkg-config ninja; do
-            if brew list --versions "$f" >/dev/null; then
-              echo "$f already installed"
-            else
-              brew install "$f"
-            fi
-          done
-
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: build-${{ inputs.os }}
-
-      - name: Unpack the build
-        run: tar -xf build.tar && rm build.tar
-
-      # The checkout above is newer than the build job's .gcno notes, and gcov
-      # rejects notes older than their source.
-      - name: Date the coverage notes after the checkout
-        if: inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest'
-        run: find build/build-coverage -name '*.gcno' -exec touch {} +
 
       # Route cores to a known dir (overrides apport/systemd-coredump) so a
       # crash in a test binary or a spawned server yields a gdb-able core.
@@ -228,37 +118,41 @@ jobs:
           sudo sysctl -w kern.coredump=1 || true
           sudo chmod 1777 /cores || true
 
-      - name: Run coverage
-        if: inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest'
+      - name: Build
+        if: ${{ !inputs.coverage && matrix.suite == 'cpp' }}
         run: |
-          ulimit -c unlimited || true
-          scripts/ci/core_watch.sh "${{ runner.os == 'macOS' && '/cores' || '/tmp/cores' }}" /tmp/backtraces &
-          watch_pid=$!
-          trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
-          scripts/coverage.sh --test-only
+          cmake --preset tests
+          cmake --build --preset tests
 
-      - name: Run test (Unix)
-        if: "!(inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest')"
+      # Without them the Python tests that load a plugin skip.
+      - name: Build the test plugins
+        if: ${{ !inputs.coverage && matrix.suite == 'python' }}
         run: |
-          ulimit -c unlimited || true
-          scripts/ci/core_watch.sh "${{ runner.os == 'macOS' && '/cores' || '/tmp/cores' }}" /tmp/backtraces &
-          watch_pid=$!
-          trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
-          read -r -a shard_args <<<"$CTEST_ARGS"
-          # Before CMake 3.29 the "jobs": 0 of the preset starts every test at once.
-          ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" "${shard_args[@]}"
+          cmake --preset tests
+          all=$(ninja -C build/build-tests -t targets all)
+          names=$(sed -nE 's#^((tests|examples)/plugins/[^/:]+\.so): .*#\1#p' <<<"$all")
+          [ -n "$names" ] || { echo "::error::no plugin target"; exit 1; }
+          mapfile -t targets <<<"$names"
+          ninja -C build/build-tests "${targets[@]}"
 
-      - name: Run Python tests (with venv)
-        if: "matrix.shard == 1 && !(inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest')"
+      - name: Build with coverage
+        if: inputs.coverage
+        run: scripts/coverage.sh --build-only
+
+      - name: Run the tests
+        env:
+          COVERAGE_SUITE: ${{ inputs.coverage && matrix.suite || '' }}
         run: |
           ulimit -c unlimited || true
           scripts/ci/core_watch.sh "${{ runner.os == 'macOS' && '/cores' || '/tmp/cores' }}" /tmp/backtraces &
           watch_pid=$!
           trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
-          if [ "${{ runner.os }}" = "Linux" ] && [ "3.12" = "3.12" ]; then
-            make test-py RUN_TY=1
+          if [ -n "$COVERAGE_SUITE" ]; then
+            scripts/coverage.sh --test-only
+          elif [ "${{ matrix.suite }}" = cpp ]; then
+            ctest --preset tests
           else
-            make test-py
+            make test-py RUN_TY=1
           fi
 
       - name: Backtraces from core dumps (Linux)
@@ -317,27 +211,27 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: backtraces-${{ inputs.os }}-${{ matrix.shard }}
+          name: backtraces-${{ inputs.os }}-${{ matrix.suite }}${{ inputs.coverage && '-coverage' || '' }}
           path: /tmp/backtraces
           retention-days: 1
           if-no-files-found: ignore
 
-      - name: Trust Coveralls Homebrew tap (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew tap coverallsapp/coveralls || true
-          brew trust coverallsapp/coveralls \
-            || brew trust --formula coverallsapp/coveralls/coveralls || true
-
       - name: Upload coverage reports to Coveralls
-        if: inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest'
+        if: inputs.coverage
         uses: coverallsapp/github-action@v2.3.8
         continue-on-error: true
         with:
           file: coverage/coverage_filtered.info
           format: lcov
-          flag-name: ${{ inputs.os }}-${{ matrix.shard }}
+          flag-name: ${{ inputs.os }}-${{ matrix.suite }}
           parallel: true
         env:
           COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
 
+      - name: Save dependency installs
+        if: success()
+        run: scripts/ci/deps_cache.sh save "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true

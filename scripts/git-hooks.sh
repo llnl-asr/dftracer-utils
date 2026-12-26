@@ -5,6 +5,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel)"
 HOOKS_DIR="$(git -C "$REPO_ROOT" rev-parse --git-path hooks)"
+# The pinned commands of CI.
+RUFF="$(sed -n 's/^RUFF := //p' "$REPO_ROOT/Makefile")"
+TY="$(sed -n 's/^TY := //p' "$REPO_ROOT/Makefile")"
 
 usage() {
   cat <<'EOF'
@@ -147,13 +150,13 @@ run_pre_commit_python() {
   # ruff lint + format check (skip if not available)
   if command -v uvx >/dev/null 2>&1; then
     echo "[pre-commit] running ruff check"
-    echo "$staged_py" | xargs -I{} uvx ruff check "$REPO_ROOT/{}"
+    echo "$staged_py" | xargs -I{} $RUFF check "$REPO_ROOT/{}"
 
     echo "[pre-commit] running ruff format"
-    echo "$staged_py" | xargs -I{} uvx ruff format "$REPO_ROOT/{}"
+    echo "$staged_py" | xargs -I{} $RUFF format "$REPO_ROOT/{}"
 
     echo "[pre-commit] running ty check"
-    uvx ty check "$REPO_ROOT/python/"
+    $TY check "$REPO_ROOT/python/"
   elif command -v ruff >/dev/null 2>&1; then
     echo "[pre-commit] running ruff check"
     echo "$staged_py" | xargs -I{} ruff check "$REPO_ROOT/{}"
@@ -235,7 +238,7 @@ check_commit_format() (
   cd "$REPO_ROOT" || exit 1
   commit="$1"
   dirs=(benchmarks cmake/tests docs examples include python scripts src tests setup.py)
-  rules=(.clang-format pyproject.toml scripts/formatting)
+  rules=(.clang-format Makefile pyproject.toml scripts/formatting)
   base="$(git merge-base "$commit" origin/develop 2>/dev/null || git hash-object -t tree /dev/null)"
   new_rules="$(git diff --name-only "$base" "$commit" -- "${rules[@]}")" || exit 1
   if [ -n "$new_rules" ]; then
@@ -261,7 +264,7 @@ check_commit_format() (
     xargs -n 40 -P 8 "$REPO_ROOT/scripts/formatting/clang-format.sh" --dry-run -Werror <<<"$cpp" || exit 1
   fi
   if [ -n "$py" ] && command -v uvx >/dev/null 2>&1; then
-    xargs uvx ruff format --check <<<"$py" || exit 1
+    xargs $RUFF format --check <<<"$py" || exit 1
   fi
 )
 

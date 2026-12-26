@@ -81,14 +81,10 @@ test-py:
 	@rm -rf .venv_test_py
 	@python3 -m venv .venv_test_py
 	@.venv_test_py/bin/pip install --upgrade pip setuptools wheel
-	@if [ "$(RUN_TY)" = "1" ]; then \
-		.venv_test_py/bin/pip install -e .[dev] ty; \
-	else \
-		.venv_test_py/bin/pip install -e .[dev]; \
-	fi
+	@.venv_test_py/bin/pip install -e .[dev]
 	@.venv_test_py/bin/pytest tests/python -v $(PYTEST_PARALLEL)
 	@if [ "$(RUN_TY)" = "1" ]; then \
-		.venv_test_py/bin/ty check --python "$$(pwd)/.venv_test_py/bin/python" python/; \
+		$(TY) check --python "$$(pwd)/.venv_test_py/bin/python" python/; \
 	fi
 	@rm -rf .venv_test_py
 	@echo "Python tests completed successfully!"
@@ -143,17 +139,21 @@ valgrind-shell:
 valgrind-clean:
 	@$(VALGRIND_MAKE) clean
 
+# Pinned, so a new release of a tool cannot turn CI red. tests/python/typing_common.py pins its own.
+RUFF := uvx ruff@0.17.8
+TY := uvx ty@1.5.0
+
 # Python linting
 lint:
 	@echo "Running ruff..."
-	@uvx ruff check python/ tests/python/
-	@uvx ruff format --check benchmarks docs examples python scripts tests setup.py
+	@$(RUFF) check python/ tests/python/
+	@$(RUFF) format --check benchmarks docs examples python scripts tests setup.py
 	@echo "Ruff passed!"
 
 # Python type checking
 typecheck:
 	@echo "Running ty..."
-	@uvx ty check python/
+	@$(TY) check python/
 	@echo "Type check passed!"
 
 # Code formatting

@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from . import typing_common as tc
+
 _ROOT = Path(__file__).resolve().parents[2]
 _PACKAGE = _ROOT / "python" / "dftracer"
 _MAX_IGNORE_COMMENTS = 9
@@ -33,7 +35,7 @@ def test_mypy_strict_package_is_clean(tmp_path):
             "uvx",
             "--python",
             sys.executable,
-            "mypy",
+            tc.MYPY,
             "--strict",
             "--cache-dir",
             str(tmp_path / "mypy_cache"),
@@ -55,7 +57,7 @@ def test_mypy_strict_package_is_clean_with_installed_libraries(tmp_path):
             "uvx",
             "--python",
             sys.executable,
-            "mypy",
+            tc.MYPY,
             "--strict",
             "--python-executable",
             sys.executable,
@@ -75,7 +77,7 @@ def test_mypy_strict_package_is_clean_with_installed_libraries(tmp_path):
 )
 def test_ty_package_is_clean_with_installed_libraries():
     r = subprocess.run(
-        ["uvx", "ty", "check", "--python", sys.prefix, "python/"],
+        ["uvx", tc.TY, "check", "--python", sys.prefix, "python/"],
         capture_output=True,
         text=True,
         cwd=_ROOT,

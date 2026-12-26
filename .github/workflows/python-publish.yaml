@@ -74,6 +74,14 @@ jobs:
               exit 1
             fi
           fi
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            since=$(date -u -d '8 days ago' +%FT%TZ)
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/valgrind.yml/runs?branch=develop&status=success&created=%3E%3D$since&per_page=1" --jq .total_count)
+            if [ "$green" = 0 ]; then
+              echo "::error::Valgrind was not green on develop since $since. Run: gh workflow run valgrind.yml --ref develop, then rerun this job."
+              exit 1
+            fi
+          fi
           if [ "$publish" = false ]; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -266,7 +274,10 @@ jobs:
           path: dist/package
           merge-multiple: true
       - name: Check that each package is complete
-        run: for folder in dist/main dist/native; do [ ! -d "$folder" ] || python3 scripts/ci/packaging.py check "$folder" ${{ inputs.linux-only && '--linux-only' || '' }}; done
+        run: |
+          for package in main ${{ needs.check.outputs.native-published != 'true' && 'native' || '' }}; do
+            python3 scripts/ci/packaging.py check "dist/$package" ${{ inputs.linux-only && '--linux-only' || '' }}
+          done
       - uses: actions/attest@v4.2.2
         if: github.event_name == 'release' || github.ref == 'refs/heads/develop'
         with:
@@ -280,13 +291,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: cibw-native-*
           path: dist
           merge-multiple: true
+      # A late rerun can find that some files have expired.
+      - run: python3 scripts/ci/packaging.py check dist ${{ inputs.linux-only && '--linux-only' || '' }}
       - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           skip-existing: true
@@ -298,13 +313,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: cibw-main-*
           path: dist
           merge-multiple: true
+      # A late rerun can find that some files have expired.
+      - run: python3 scripts/ci/packaging.py check dist ${{ inputs.linux-only && '--linux-only' || '' }}
       - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           skip-existing: true

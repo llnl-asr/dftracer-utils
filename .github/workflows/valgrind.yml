@@ -1,7 +1,18 @@
 name: Valgrind
 
+# Apart from the nightly CI: it takes 8 hours of machines and has only ever found
+# faults in tests. A release wants a green run of the last 8 days.
 on:
-  workflow_call:
+  schedule:
+    - cron: "23 15 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: valgrind-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
 
 env:
   UV_HTTP_RETRIES: 6
@@ -31,12 +42,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -111,12 +116,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -195,12 +194,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
-
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -245,7 +238,6 @@ jobs:
         if: always()
         run: sccache --show-stats || true
 
-
       - name: Upload Valgrind logs
         if: failure()
         uses: actions/upload-artifact@v7.0.2
@@ -280,12 +272,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7.1.0
@@ -372,12 +358,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
-
       - name: Set up Python 3.12
         uses: actions/setup-python@v7.1.0
         with:
@@ -431,7 +411,6 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats || true
-
 
       - name: Upload Valgrind logs
         if: failure()

@@ -1,0 +1,90 @@
+name: Sanitizers
+
+on:
+  workflow_call:
+
+jobs:
+  asan-ubsan:
+    permissions:
+      contents: read
+      actions: read
+    name: ASan and UBSan (memory, coroutine, storage and spill tests ${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: 3.5
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_IDLE_TIMEOUT: "0"
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
+      TESTS: (memory|coro|runtime|store|fileio)/([a-z_]+/)*test_[a-z0-9_]+|(common|dataframe)/test_[a-z0-9_]*(spill|memory|cap_gaps)[a-z0-9_]*|trace/[a-z]+/test_[a-z0-9_]*memory[a-z0-9_]*
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Fetch the web UI that the CI web job built
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      # The server checks the remote cache when it starts and the client waits
+      # 10 s for it, so a slow first answer fails the build. Start it here and
+      # retry; a server that is already up answers --show-stats.
+      - name: Start sccache
+        run: |
+          for _ in 1 2 3; do
+            if sccache --start-server || sccache --show-stats >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "sccache did not start; the build starts it again"
+
+      - name: Restore dependency installs
+        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-lite-v1-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build zlib1g-dev libsqlite3-dev pkg-config
+
+      - name: Build the tests
+        run: |
+          cmake --preset asan-ubsan \
+            -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
+            -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
+          all=$(ninja -C build/build-asan-ubsan -t targets all)
+          names=$(sed -nE "s#^tests/($TESTS): .*#tests/\1#p" <<<"$all" | sort -u)
+          [ -n "$names" ] || { echo "::error::no test target"; exit 1; }
+          mapfile -t targets <<<"$names"
+          ninja -C build/build-asan-ubsan "${targets[@]}"
+
+      # The peak-memory bounds hold for an optimized build, not this one.
+      - name: Run the tests
+        run: ctest --preset asan-ubsan -R "^($TESTS|memory_asan_)" -E test_op_peak_memory -I ${{ matrix.shard }},,2 --timeout 3600
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true

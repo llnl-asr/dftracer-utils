@@ -4,7 +4,8 @@
 set -eo pipefail
 cd "$CI_PROJECT_DIR"
 pip install --quiet --upgrade pip
-pip install --quiet uv ruff
+pip install --quiet uv
 ./scripts/formatting/check-formatting.sh
-ruff check python/ tests/python/
-ruff format --check benchmarks docs examples python scripts tests setup.py
+RUFF=$(sed -n 's/^RUFF := //p' Makefile)
+$RUFF check python/ tests/python/
+$RUFF format --check benchmarks docs examples python scripts tests setup.py

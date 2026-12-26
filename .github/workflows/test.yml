@@ -150,7 +150,7 @@ jobs:
           if [ -n "$COVERAGE_SUITE" ]; then
             scripts/coverage.sh --test-only
           elif [ "${{ matrix.suite }}" = cpp ]; then
-            ctest --preset tests
+            ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)"
           else
             make test-py RUN_TY=1
           fi

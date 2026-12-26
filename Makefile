@@ -9,7 +9,6 @@ PYTEST_PARALLEL ?= -n auto --maxprocesses 4 --dist loadfile
 BUILD_GENERATOR := $(shell command -v ninja >/dev/null 2>&1 && echo "Ninja" || echo "Unix Makefiles")
 BUILD_TOOL := $(shell command -v ninja >/dev/null 2>&1 && echo "ninja" || echo "make")
 NUM_JOBS := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-# ctest gets -j $(NUM_JOBS): before CMake 3.29 the presets' "jobs": 0 starts every test at once.
 
 # Default target
 help:

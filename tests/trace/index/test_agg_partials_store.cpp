@@ -398,6 +398,19 @@ struct BinFold {
         return fold.step(batch_of(chunk, events));
     }
 
+    // Steps `count` counters of chunk 0. The encode of their columns opens at
+    // least COUNTER_BYTES for each.
+    dstd::Result<void> feed_counters(std::uint64_t count) {
+        auto counters = events_of(0, 0, count);
+        for (auto& ev : counters) {
+            ev.phase = trace::RecordPhase::Counter;
+            ev.cat_id = intern.get_or_insert("sys");
+            ev.ts = 0;
+        }
+        return fold.step(batch_of(0, counters));
+    }
+    static constexpr std::uint64_t COUNTER_BYTES = 200;
+
     bool spill_open() { return dftu_utils_test::run_here(fold.spill_open()); }
 
     // Ends the build and reads the rows the index then holds.
@@ -2215,20 +2228,14 @@ TEST_SUITE("AggPartialsStore") {
     // back what the encode of the columns lacks.
     TEST_CASE("a column block that fits only after a spill is encoded") {
         constexpr std::uint64_t COUNTERS = 60'000;
-        // What the encode of a row and its copy open.
-        constexpr std::uint64_t COLUMN_BYTES = 200 * COUNTERS;
+        constexpr std::uint64_t COLUMN_BYTES =
+            BinFold::COUNTER_BYTES * COUNTERS;
         // Room for a run of the slots, and less than the columns need.
         constexpr std::uint64_t LEFT = std::uint64_t{9} << 20;
         dftu_utils_test::TestEnvironment env(10);
         auto fill = [&](BinFold& f) {
             dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
-            auto counters = f.events_of(0, 0, COUNTERS);
-            for (auto& ev : counters) {
-                ev.phase = trace::RecordPhase::Counter;
-                ev.cat_id = f.intern.get_or_insert("sys");
-                ev.ts = 0;
-            }
-            dftu_utils_test::ok(f.fold.step(f.batch_of(0, counters)));
+            dftu_utils_test::ok(f.feed_counters(COUNTERS));
         };
         BinFold roomy(env.dir() / "roomy", std::uint64_t{1} << 30);
         fill(roomy);
@@ -2304,6 +2311,7 @@ TEST_SUITE("AggPartialsStore") {
         // More pieces than the chains hold, so the driver waits for piece 1
         // before it gets to the last one.
         constexpr std::size_t PIECES = 70;
+        constexpr std::uint64_t COUNTERS = 200'000;
         dftu_utils_test::TestEnvironment env(10);
         auto text_of = [](std::size_t n, std::size_t blob) {
             dstd::String text = dstd::fmt<
@@ -2314,8 +2322,9 @@ TEST_SUITE("AggPartialsStore") {
             return text;
         };
         BinFold f(env.dir() / "parse", std::uint64_t{1} << 30);
-        dftu_utils_test::ok(f.feed(0, 0, 0, BINS));
+        dftu_utils_test::ok(f.feed_counters(COUNTERS));
         FileCharge& charge = *f.metered.charge;
+        const std::uint64_t empty = charge.exact();
         std::array<trace::views::detail::Fold*, 1> folds{&f.fold};
         IndexFoldDriver driver(f.intern, folds, dstd::Path("bins.pfw.gz"),
                                f.path);
@@ -2327,8 +2336,7 @@ TEST_SUITE("AggPartialsStore") {
         static std::atomic<bool> late{false};
         awaited = g_parses_awaited.load();
         late.store(false);
-        // Only ends a hang: the driver writes runs before it waits, and a busy
-        // disk can take many seconds for that.
+        // Only ends a hang.
         static constexpr auto LIMIT =
             std::chrono::seconds(dftu_utils_test::SLOW_BUILD ? 600 : 60);
         // The last piece parses until the driver waits for it.
@@ -2356,8 +2364,16 @@ TEST_SUITE("AggPartialsStore") {
             while (charge.open_bytes() != 0 && dstd::steady_now() < end)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             CHECK(charge.open_bytes() == 0);
+            const std::uint64_t pieces = charge.exact() - empty;
             const dstd::String text = text_of(PIECES, LINE);
             if (stepped) stepped = co_await driver.on_chunk(text, PIECES);
+            // The driver may step every other piece before it sees the stop.
+            // What they give back must not make the room, only the parse may.
+            constexpr std::uint64_t NEED = BinFold::COUNTER_BYTES * COUNTERS;
+            CHECK(pieces + LEFT < NEED);
+            CHECK(charge.open_bytes() > NEED);
+            MESSAGE("pieces " << pieces << " need " << NEED << " parse "
+                              << charge.open_bytes());
             auto other = charge.open(charge.cap() - charge.exact() -
                                      charge.open_bytes() - LEFT);
             const bool pressed = other.has_value();
@@ -2372,7 +2388,7 @@ TEST_SUITE("AggPartialsStore") {
         CHECK(g_agg_parked.load() > parked);
         CHECK(g_parses_awaited.load() > awaited);
         driver.seal();
-        CHECK(f.fold.events_processed() == BINS + PIECES);
+        CHECK(f.fold.events_processed() == COUNTERS + PIECES);
         CHECK_FALSE(f.rows().empty());
     }
 

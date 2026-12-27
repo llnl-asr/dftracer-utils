@@ -1668,11 +1668,20 @@ TEST_SUITE("BloomTierWork") {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         });
-        const auto second = g_second_ladders.load();
+        static std::uint64_t second = 0;
+        static std::atomic<int> staged{0};
+        second = g_second_ladders.load();
+        staged.store(0);
+        g_bloom_run_staged_probe = [](dstd::StringView) {
+            if (g_second_ladders.load() > second) ++staged;
+        };
         dstd::Result<void> stepped;
         trace::index::FileCharge::Allowance other;
         std::uint64_t parse = 0;
         Runtime runtime(4);
+        // The workers and this thread. With fewer, a quick read can miss enough
+        // of the use that a chunk fits before the parse ends.
+        f.charge->set_threads(runtime.threads() + 1);
         auto drive = [&](coro::Scope& scope) -> coro::CoroTask<void> {
             driver.bind_scope(&scope);
             for (std::size_t n = 0; n < PIECES && stepped; ++n)
@@ -1684,6 +1693,7 @@ TEST_SUITE("BloomTierWork") {
         };
         dftu_utils_test::ok(runtime.block_on(coro::with_scope(drive)));
         g_parse_probe.store(nullptr);
+        g_bloom_run_staged_probe = nullptr;
         runtime.shutdown();
         MESSAGE("chunks " << chunks << " parse " << parse);
         CHECK(parse >= 2 * (chunks / CHUNKS));
@@ -1693,7 +1703,7 @@ TEST_SUITE("BloomTierWork") {
         CHECK(g_parses_awaited.load() > awaited);
         CHECK(g_second_ladders.load() > second);
         // A run of the few open rows may come too, but frees next to nothing.
-        CHECK(f.bloom.spill_runs() >= 1);
+        CHECK(staged.load() >= 1);
         other.end();
         driver.seal();
         dftu_utils_test::ok(f.agg.write(f.build));

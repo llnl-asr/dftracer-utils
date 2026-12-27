@@ -52,6 +52,55 @@ class SchemaCountingSource final : public test_types::HookedSource {
     std::int64_t* calls_;
 };
 
+// Counts the schema() calls that no memory budget holds.
+class BudgetedSource final : public test_types::HookedSource {
+   public:
+    explicit BudgetedSource(std::int64_t* unheld, std::uint64_t budget = 0)
+        : HookedSource(
+              1, 4, {"a", "b"},
+              [](std::int64_t c, std::int64_t r) { return c * 10 + r; },
+              [](std::int64_t) {}),
+          unheld_(unheld),
+          budget_(budget) {}
+
+    Schema schema() const override {
+        if (budget_ == 0) ++*unheld_;
+        return HookedSource::schema();
+    }
+    dstd::SharedPtr<const Source> with_memory_budget(
+        std::uint64_t bytes) const override {
+        return dstd::make_shared<BudgetedSource>(unheld_, bytes);
+    }
+
+   private:
+    std::int64_t* unheld_;
+    std::uint64_t budget_;
+};
+
+// A source whose columns cannot be read while `is_lacking` is set.
+class LackingSource final : public test_types::HookedSource {
+   public:
+    explicit LackingSource(const bool* is_lacking)
+        : HookedSource(
+              1, 4, {"a", "b"},
+              [](std::int64_t c, std::int64_t r) { return c * 10 + r; },
+              [](std::int64_t) {}),
+          is_lacking_(is_lacking) {}
+
+    Schema schema() const override {
+        return *is_lacking_ ? Schema{} : HookedSource::schema();
+    }
+    dstd::Result<void> load_schema() const override {
+        if (*is_lacking_)
+            return common::make_error<"no file descriptor is left">(
+                common::ErrorCode::Io);
+        return {};
+    }
+
+   private:
+    const bool* is_lacking_;
+};
+
 DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
     return dftu_utils_test::ok(
         dftracer::utils::default_runtime().submit(std::move(t)).get());
@@ -181,6 +230,115 @@ TEST_SUITE("lazy_plan") {
 #endif
         CHECK_FALSE(plan.join(make_df().lazy(), {"missing"}, {"a"}).status());
         CHECK(plan.join(make_df().lazy(), {"v63"}, {"a"}).status());
+    }
+
+    TEST_CASE("the columns of the other plan are read within the budget") {
+        constexpr std::uint64_t BUDGET = std::uint64_t{64} << 20;
+        const LazyFrame left = make_df().lazy().memory_budget(BUDGET);
+        const auto unheld_reads = [&left](auto&& build) {
+            std::int64_t unheld = 0;
+            const LazyFrame plan = build(
+                left,
+                LazyFrame::scan(dstd::make_shared<BudgetedSource>(&unheld)));
+            CAPTURE(plan.status().has_value());
+            return unheld;
+        };
+        CHECK(unheld_reads([](const LazyFrame& l, const LazyFrame& r) {
+                  return l.join(r, {"a"});
+              }) == 0);
+        CHECK(unheld_reads([](const LazyFrame& l, const LazyFrame& r) {
+                  return l.select({"a", "b"}).concat(r);
+              }) == 0);
+        CHECK(unheld_reads([](const LazyFrame& l, const LazyFrame& r) {
+                  return l.asof(r, "a", {}, AsofDirection::Backward, {});
+              }) == 0);
+        CHECK(unheld_reads([](const LazyFrame& l, const LazyFrame& r) {
+                  return l.interval(r, "a", "a", "b", {}, false);
+              }) == 0);
+        CHECK(unheld_reads([](const LazyFrame& l, const LazyFrame& r) {
+                  return l.select({"a", "b"}).compare_agg(r, 1);
+              }) == 0);
+    }
+
+    TEST_CASE("a refusal that is not about columns reads none") {
+        std::int64_t calls = 0;
+        const LazyFrame other =
+            LazyFrame::scan(dstd::make_shared<SchemaCountingSource>(&calls));
+        const LazyFrame left = make_df().lazy();
+        CHECK_FALSE(left.join(other, {"a"}, static_cast<JoinHow>(99)).status());
+        CHECK_FALSE(left.join(other, {"a", "b"}, {"a"}).status());
+        CHECK_FALSE(left.compare_agg(other, 0).status());
+        CHECK(calls == 0);
+    }
+
+    TEST_CASE("a builder says why the columns it needs cannot be read") {
+        bool is_lacking = true;
+        const LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<LackingSource>(&is_lacking));
+        const LazyFrame whole = make_df().lazy().select({"a", "b"});
+        const auto check = [&](dstd::StringView name, auto&& build) {
+            CAPTURE(name);
+            is_lacking = true;
+            const auto refused = build();
+            is_lacking = false;
+            REQUIRE_FALSE(refused.status());
+            CHECK(refused.status().error().format().find(
+                      "no file descriptor is left") != dstd::String::npos);
+            CHECK(build().status());
+        };
+        check("rename", [&] { return plan.rename({"c", "d"}); });
+        check("rename_columns",
+              [&] { return plan.rename_columns({"a"}, {"c"}); });
+        check("unique", [&] { return plan.unique({"a"}); });
+        check("drop_duplicates", [&] { return plan.drop_duplicates(); });
+        check("head_by", [&] { return plan.head_by({"a"}, 1); });
+        check("reduce", [&] { return plan.reduce(Agg::Sum); });
+        check("group_by", [&] { return plan.group_by({"a"}).size(); });
+        check("group_by expr",
+              [&] { return plan.group_by(expr_col(0), {AggExprSpec{}}); });
+        check("pivot", [&] { return plan.pivot("a", "b", "b", "first"); });
+        check("to_dummies", [&] { return plan.to_dummies("a"); });
+        check("join left", [&] { return plan.join(whole, {"a"}); });
+        check("join right", [&] { return whole.join(plan, {"a"}); });
+        check("concat left", [&] { return plan.concat(whole); });
+        check("concat right", [&] { return whole.concat(plan); });
+        check("asof", [&] {
+            return whole.asof(plan, "a", {}, AsofDirection::Backward, {});
+        });
+        check("interval",
+              [&] { return whole.interval(plan, "a", "a", "b", {}, false); });
+        check("compare_agg", [&] { return whole.compare_agg(plan, 1); });
+
+        is_lacking = true;
+        CHECK_FALSE(plan.with_index({"a"}));
+        CHECK_FALSE(plan.group_by({"a"}).transform(GroupwiseOp::CumSum));
+        is_lacking = false;
+        CHECK(plan.with_index({"a"}));
+        CHECK(plan.group_by({"a"}).transform(GroupwiseOp::CumSum));
+    }
+
+    TEST_CASE("a run says why the columns cannot be read and runs later") {
+        bool is_lacking = false;
+        const LazyFrame scan =
+            LazyFrame::scan(dstd::make_shared<LackingSource>(&is_lacking));
+        const LazyFrame whole = make_df().lazy().select({"a", "b"});
+        const dstd::Pair<const char*, LazyFrame> plans[] = {
+            {"scan", scan},
+            {"select", scan.select({"a"})},
+            {"join", whole.join(scan, {"a"})},
+            {"concat", whole.concat(scan)},
+            {"pivot", scan.pivot("a", "b", "b", "first")},
+            {"describe", scan.describe().head(1)}};
+        for (const auto& [name, plan] : plans) {
+            CAPTURE(name);
+            is_lacking = true;
+            const auto refused = plan.collect().get();
+            is_lacking = false;
+            REQUIRE_FALSE(refused);
+            CHECK(refused.error().format().find("no file descriptor is left") !=
+                  dstd::String::npos);
+            CHECK(plan.collect().get().has_value());
+        }
     }
 
     TEST_CASE("a join keeps its input schema when a branch replaces a type") {

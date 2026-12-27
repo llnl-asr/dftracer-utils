@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
@@ -1249,6 +1250,7 @@ ViewSource::open_batch(
     dstd::Vector<dataframe::Schema> schemas;
     dstd::Vector<std::uint8_t> writes;
     for (const ViewSource* v : views) {
+        if (auto loaded = v->load_schema(); !loaded) return loaded.error();
         schemas.push_back(v->schema());
         writes.push_back(v->has_output());
     }
@@ -1283,7 +1285,10 @@ ViewSource::collect_batch(
     for (auto& m : members)
         views.push_back(std::static_pointer_cast<const ViewSource>(m));
     dstd::Vector<dataframe::Schema> schemas;
-    for (const auto& v : views) schemas.push_back(v->schema());
+    for (const auto& v : views) {
+        if (auto loaded = v->load_schema(); !loaded) co_return loaded.error();
+        schemas.push_back(v->schema());
+    }
     auto ran = run_batch(std::move(views));
     auto batch = co_await std::move(ran);
     if (!batch) co_return batch.error();
@@ -1353,34 +1358,52 @@ dstd::Result<dstd::Vector<dstd::String>> ViewSource::row_schema() const {
     return out;
 }
 
-dftracer::utils::dataframe::Schema ViewSource::schema() const {
+dstd::Result<dstd::SharedPtr<const dataframe::Schema>> ViewSource::read_schema()
+    const {
     std::lock_guard<std::mutex> lock(schema_mu_);
-    auto held = schema_.get();
-    if (!held) {
-        auto computed = compute_schema();
-        if (!computed) {
-            // An empty schema, not cached: scan() runs the same work again
-            // and returns the error.
-            DFTRACER_UTILS_LOG_WARN("view schema failed: {}",
-                                    computed.error().message());
-            return {};
-        }
-        held = dstd::make_shared<const dataframe::Schema>(std::move(*computed));
-        schema_.set(held);
-    }
-    return *held;
+    if (auto held = schema_.get()) return held;
+    auto computed = compute_schema();
+    if (!computed) return computed.error();
+    auto held =
+        dstd::make_shared<const dataframe::Schema>(std::move(*computed));
+    schema_.set(held);
+    return held;
 }
 
-dstd::Optional<dstd::Vector<dstd::String>> ViewSource::held_names() const {
-    if (output_ != TraceOutput::Events || plan_->table ||
-        !detail::resolve_record_schema(*plan_))
+dftracer::utils::dataframe::Schema ViewSource::schema() const {
+    const auto read = read_schema();
+    if (read) return **read;
+    // An empty schema: scan() runs the same work again and returns the error.
+    DFTRACER_UTILS_LOG_WARN("view schema failed: {}", read.error().message());
+    return {};
+}
+
+dstd::Result<void> ViewSource::load_schema() const {
+    const auto read = read_schema();
+    if (!read && dstd::is_os_exhausted(read.error())) return read.error();
+    return {};
+}
+
+dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>>
+ViewSource::held_names() const {
+    using Names = dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>>;
+    const auto none = [](const dstd::Error& cause) -> Names {
+        if (dstd::is_os_exhausted(cause)) return cause;
         return dstd::nullopt;
-    if (!detail::scan::ensure_catalog(plan_)) return dstd::nullopt;
+    };
+    if (output_ != TraceOutput::Events || plan_->table) return dstd::nullopt;
+    if (auto resolved = detail::resolve_record_schema(*plan_); !resolved)
+        return none(resolved.error());
+    if (auto ensured = detail::scan::ensure_catalog(plan_); !ensured)
+        return none(ensured.error());
     const auto bare = detail::scan::file_without_catalog(plan_);
-    if (!bare || *bare) return dstd::nullopt;
+    if (!bare) return none(bare.error());
+    if (*bare) return dstd::nullopt;
+    const ViewSource listed(plan_);
+    if (auto loaded = listed.load_schema(); !loaded) return loaded.error();
+    const dataframe::Schema held = listed.schema();
     dstd::Vector<dstd::String> names;
-    for (const dataframe::Field& f : ViewSource(plan_).schema().fields)
-        names.push_back(f.name);
+    for (const dataframe::Field& f : held.fields) names.push_back(f.name);
     return names;
 }
 

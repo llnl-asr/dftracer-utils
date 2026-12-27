@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -279,6 +280,8 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
         fields.fields.clear();
     }
     if (p.stages.empty() && !table) {
+        if (auto loaded = dataframe::load_schema(v.lazy()); !loaded)
+            return loaded.error();
         dstd::Vector<dataframe::query::VectorColumn> cols;
         for (const auto& f : v.output_schema().fields)
             cols.push_back({dstd::String(f.name), f.type});
@@ -310,16 +313,21 @@ View detail::view_of(detail::ScanPlan plan) { return View(std::move(plan)); }
 
 detail::ScanPlan detail::scan_plan_of(const View& v) { return v.plan_; }
 
-dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
+dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
     const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked,
     bool held_only) {
+    using Named = dstd::Result<dstd::Optional<dataframe::LazyFrame>>;
+    const auto none = [](const dstd::Error& cause) -> Named {
+        if (dstd::is_os_exhausted(cause)) return cause;
+        return dstd::nullopt;
+    };
     const auto* src = dynamic_cast<const ViewSource*>(
         dataframe::detail::plan_source(lf).get());
     if (!src || !src->undeclared_columns()) return dstd::nullopt;
     const detail::ScanPlan& plan = src->scan_plan();
-    if (plan->table || !plan->select.empty() ||
-        !detail::resolve_record_schema(*plan))
-        return dstd::nullopt;
+    if (plan->table || !plan->select.empty()) return dstd::nullopt;
+    if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
+        return none(resolved.error());
     const bool by_path = detail::plan_by_path(*plan);
     // A held name is read from a catalog, so only a name a scan can give as a
     // column, and only a plan whose rows can hold one, is worth building it.
@@ -346,6 +354,8 @@ dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
         auto base = held_only ? dstd::Optional<dstd::String>{}
                               : dataframe::detail::join_suffixed_base(lf, name);
         if (base) {
+            if (auto loaded = dataframe::detail::load_names(lf); !loaded)
+                return loaded.error();
             const dstd::Vector<dstd::String> has = lf.schema();
             if (std::find(has.begin(), has.end(), *base) != has.end())
                 return dstd::nullopt;
@@ -360,16 +370,21 @@ dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
     }
     // The suffix goes on a right column only where the left side holds the
     // name, so the catalogs say whether a name is a column of the left side.
-    if ((held_only || joined || !at_right.empty()) &&
-        !scan::ensure_catalog(plan))
-        return dstd::nullopt;
+    if (held_only || joined || !at_right.empty())
+        if (auto ensured = scan::ensure_catalog(plan); !ensured)
+            return none(ensured.error());
     const auto bare = scan::file_without_catalog(plan);
-    if (!bare || (held_only && *bare)) return dstd::nullopt;
+    if (!bare) return none(bare.error());
+    if (held_only && *bare) return dstd::nullopt;
     if (*bare && !at_right.empty()) return dstd::nullopt;
     // An index built since `src` listed its columns lists them now, and a
     // name it does not hold is no column, as on the indexed scan.
-    const dataframe::Schema now =
-        *bare ? dataframe::Schema{} : ViewSource(plan).schema();
+    dataframe::Schema now;
+    if (!*bare) {
+        const ViewSource listed(plan);
+        if (auto loaded = listed.load_schema(); !loaded) return loaded.error();
+        now = listed.schema();
+    }
     dstd::Vector<dataframe::Field> named = plan->named_columns;
     dstd::Vector<dstd::String> left_names;
     for (const dstd::String& name : names) {
@@ -407,25 +422,37 @@ dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
         left_changed
             ? scan::name_columns(plan, std::move(named), plan->scalar_columns)
             : plan;
-    if (next->error) return dstd::nullopt;
+    if (next->error) return none(*next->error);
     names = std::move(left_names);
     // The columns the rebased plan scans, which a concat's other plan names
     // too. Without a new left column it keeps the source it had, whose list
     // may be older than the one a catalog built just now gives.
     dstd::Vector<dstd::String> scanned;
-    if (left_changed) {
-        for (const dataframe::Field& f : ViewSource(next).schema().fields)
-            scanned.push_back(f.name);
-    } else {
-        for (const dataframe::Field& f :
-             dataframe::detail::plan_source(lf)->schema().fields)
-            scanned.push_back(f.name);
-    }
+    const auto scans =
+        left_changed ? dstd::SharedPtr<const dataframe::Source>(src->over(next))
+                     : dataframe::detail::plan_source(lf);
+    if (auto loaded = scans->load_schema(); !loaded) return loaded.error();
+    for (const dataframe::Field& f : scans->schema().fields)
+        scanned.push_back(f.name);
     // A concat's other plan names the same columns at its own scan. A join's
     // right plan (`join_right`) names the bases that the join suffixes.
+    dstd::Optional<dstd::Error> failure;
+    const auto readable = [&](dstd::Optional<dataframe::LazyFrame> other)
+        -> dstd::Optional<dataframe::LazyFrame> {
+        if (!other) return other;
+        if (auto loaded = dataframe::load_schema(*other); !loaded) {
+            failure = loaded.error();
+            return dstd::nullopt;
+        }
+        return other;
+    };
     const auto widen =
         [&](const dataframe::LazyFrame& other,
             bool join_right) -> dstd::Optional<dataframe::LazyFrame> {
+        if (auto loaded = dataframe::detail::load_names(other); !loaded) {
+            failure = loaded.error();
+            return dstd::nullopt;
+        }
         const dstd::Vector<dstd::String> has = other.schema();
         dstd::Vector<dstd::String> lacks;
         const auto want = [&](dstd::Span<const dstd::String> wanted) {
@@ -440,15 +467,18 @@ dstd::Optional<dataframe::LazyFrame> detail::name_scan_columns(
         // suffix, so it is asked for every name that was asked of the main.
         if (!join_right && dataframe::detail::joins_right_columns(other))
             want(asked);
-        if (lacks.empty()) return other;
-        return name_scan_columns(other, lacks, join_right);
+        if (lacks.empty()) return readable(other);
+        auto named_other = name_scan_columns(other, lacks, join_right);
+        if (named_other) return readable(std::move(*named_other));
+        failure = named_other.error();
+        return dstd::nullopt;
     };
-    return dataframe::detail::rebase_wider(
-        lf,
-        left_changed ? dstd::SharedPtr<const dataframe::Source>(src->over(next))
-                     : dataframe::detail::plan_source(lf),
+    auto wider = dataframe::detail::rebase_wider(
+        lf, scans,
         [&](const dataframe::LazyFrame& other) { return widen(other, false); },
         [&](const dataframe::LazyFrame& other) { return widen(other, true); });
+    if (failure) return *failure;
+    return wider;
 }
 
 View detail::with_named_columns(const View& v,

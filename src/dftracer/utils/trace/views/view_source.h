@@ -98,6 +98,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     }
 
     dftracer::utils::dataframe::Schema schema() const override;
+    dstd::Result<void> load_schema() const override;
     const dftracer::utils::dataframe::DataFrame* as_frame() const override;
     /// An event scan returns every path a batch decodes, declared or not.
     bool undeclared_columns() const override {
@@ -108,7 +109,8 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// The columns the indexes of the files list, built first when a file has
     /// none; dstd::nullopt for a scan that is no event scan or an index that
     /// cannot be built.
-    dstd::Optional<dstd::Vector<dstd::String>> held_names() const override;
+    dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>> held_names()
+        const override;
     /// A source over `plan`, made from this one's, that absorbed as much.
     dstd::SharedPtr<ViewSource> over(detail::ScanPlan plan) const;
 
@@ -203,6 +205,9 @@ class ViewSource : public dftracer::utils::dataframe::Source {
                  dstd::Span<const std::uint8_t> skip);
 
     dstd::Result<dftracer::utils::dataframe::Schema> compute_schema() const;
+    /// schema_, computed first when it is not. A failure is not kept.
+    dstd::Result<dstd::SharedPtr<const dftracer::utils::dataframe::Schema>>
+    read_schema() const;
 
     /// apply_aggregation, with `fixed_keys` grouping an event field such as
     /// pid by the trace aggregation's own key.

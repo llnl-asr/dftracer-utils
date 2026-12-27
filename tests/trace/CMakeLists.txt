@@ -52,6 +52,7 @@ set(TRACE_TEST_SOURCES
     views/test_time_window.cpp
     views/test_generic_view.cpp
     views/test_open_file_limit.cpp
+    views/test_unreadable_columns.cpp
     views/test_schema_view.cpp
     views/test_any_view.cpp
     views/test_typed_rows.cpp

@@ -141,6 +141,8 @@ class SinkSource final : public Source {
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         dstd::Vector<dstd::String> names;
         dstd::Vector<TypeId> types;
+        if (auto loaded = dataframe::load_schema(inner_); !loaded)
+            return loaded.error();
         const Schema out = inner_.output_schema();
         names.reserve(out.fields.size());
         types.reserve(out.fields.size());

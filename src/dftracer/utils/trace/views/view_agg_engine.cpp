@@ -919,19 +919,24 @@ class TransformSource final : public dataframe::Source {
             resolver)
         : inner_(std::move(inner)),
           tfs_(std::move(tfs)),
-          resolver_(std::move(resolver)) {
-        schema_ = inner_->schema();
+          resolver_(std::move(resolver)) {}
+
+    dataframe::Schema schema() const override {
+        dataframe::Schema out = inner_->schema();
         for (const AggInputSpec::Transform& t : tfs_)
-            schema_.fields.push_back(dataframe::Field{
+            out.fields.push_back(dataframe::Field{
                 dstd::String(t.out_col),
                 dataframe::scalar(dataframe::TypeId::String), true});
+        return out;
     }
-
-    dataframe::Schema schema() const override { return schema_; }
+    dstd::Result<void> load_schema() const override {
+        return inner_->load_schema();
+    }
     bool undeclared_columns() const override { return true; }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
+        if (auto loaded = load_schema(); !loaded) return loaded.error();
         dataframe::ScanRequest inner_req;
         inner_req.memory_budget = req.memory_budget;
         inner_req.counters = req.counters;
@@ -1051,7 +1056,6 @@ class TransformSource final : public dataframe::Source {
     // Shared, so the plan can run after the ViewPlan that built it is gone.
     dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
         resolver_;
-    dataframe::Schema schema_;
 };
 
 }  // namespace

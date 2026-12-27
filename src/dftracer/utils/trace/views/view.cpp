@@ -665,6 +665,16 @@ View View::with_lazy(dataframe::LazyFrame lf) const {
     return View(plan_, std::move(lf));
 }
 
+namespace {
+
+// Reads the columns of the scan below the ops of `lf`, which offers them to it.
+dstd::Result<void> load_scan(const dataframe::LazyFrame& lf) {
+    if (!dataframe::detail::first_op(lf)) return {};
+    return dataframe::detail::plan_source(lf)->load_schema();
+}
+
+}  // namespace
+
 View View::reshape(
     dstd::StringView builder,
     const dstd::Function<detail::scan::ScanPlan(const detail::scan::ScanPlan&)>&
@@ -684,6 +694,7 @@ View View::reshape(
             dataframe::detail::rebase(lf_, dstd::make_shared<ViewSource>(next));
         return View(std::move(next), std::move(lf));
     }
+    if (auto loaded = load_scan(lf_); !loaded) return failed(loaded.error());
     // The filters before a builder select the events it sees, so they move
     // into the scan first.
     dataframe::LazyFrame planned = dataframe::detail::optimize_plan(lf_);
@@ -702,9 +713,14 @@ View View::reshape(
     // while the builder leaves the columns and their values as they were.
     detail::ScanPlan next = step(plan_);
     if (next->error) return failed(*next->error);
-    if (dstd::StringView(builder) == "time_scale" ||
-        next->select != plan_->select ||
-        ViewSource(next).names() != ViewSource(plan_).names())
+    const ViewSource now(next), was(plan_);
+    const bool is_other = dstd::StringView(builder) == "time_scale" ||
+                          next->select != plan_->select;
+    if (!is_other)
+        for (const ViewSource* side : {&now, &was})
+            if (auto loaded = side->load_schema(); !loaded)
+                return failed(loaded.error());
+    if (is_other || now.names() != was.names())
         return refuse(
             dstd::fmt<"cannot follow '{}': the trace scan cannot evaluate "
                       "that filter">(*residual));
@@ -713,10 +729,13 @@ View View::reshape(
     return View(std::move(next), std::move(lf));
 }
 
-bool View::aggregates() const {
+dstd::Result<bool> View::aggregates() const {
+    if (auto kept = lf_.status(); !kept) return kept.error();
+    if (auto loaded = load_scan(lf_); !loaded) return loaded.error();
+    const dataframe::LazyFrame planned = dataframe::detail::optimize_plan(lf_);
+    if (auto loaded = load_scan(planned); !loaded) return loaded.error();
     const auto* src = dynamic_cast<const ViewSource*>(
-        dataframe::detail::plan_source(dataframe::detail::optimize_plan(lf_))
-            .get());
+        dataframe::detail::plan_source(planned).get());
     return src && src->output() == TraceOutput::Events &&
            !detail::is_row_query(*src->scan_plan());
 }
@@ -728,13 +747,17 @@ dstd::Result<detail::scan::ScanPlan> View::absorbed(dstd::StringView method,
         return common::make_error<"View::{} {}">(
             common::ErrorCode::InvalidArgument, method, why);
     };
+    if (auto loaded = load_scan(lf_); !loaded) return loaded.error();
     dataframe::LazyFrame planned = dataframe::detail::optimize_plan(lf_);
     dstd::Optional<dstd::Pair<std::int64_t, std::int64_t>> window;
     if (need == Need::EventsWindow || need == Need::EventsHead)
         window = dataframe::detail::sole_slice(planned);
     if (dstd::Optional<dstd::String> op = dataframe::detail::first_op(planned);
-        op && !window)
+        op && !window) {
+        // An op that the scan took can have left it with columns to read.
+        if (auto loaded = load_scan(planned); !loaded) return loaded.error();
         return fail(dstd::fmt<"cannot follow '{}'">(*op));
+    }
     const auto* src = dynamic_cast<const ViewSource*>(
         dataframe::detail::plan_source(planned).get());
     if (!src || src->output() != TraceOutput::Events)
@@ -1228,6 +1251,9 @@ View View::select(dstd::Vector<dstd::String> names) const {
     };
     if (detail::is_row_query(*plan_) &&
         !dataframe::detail::first_non_filter_op(lf_)) {
+        if (lf_.status())
+            if (auto loaded = load_scan(lf_); !loaded)
+                return failed(loaded.error());
         if (auto columns = kept_columns())
             return LazyOps<View>::select(std::move(*columns));
         return reshape("select", [&](const detail::scan::ScanPlan& v) {

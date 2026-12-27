@@ -131,6 +131,10 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
                                const OwnedFrameOpArgs& args,
                                const LazyFrame& other, std::uint64_t budget);
 
+// `load` of the two sides of a join, or the first error.
+dstd::Result<void> load_both(dstd::Result<void> (*load)(const LazyFrame&),
+                             const LazyFrame& left, const LazyFrame& right);
+
 // The plan steps of LazyFrame::asof and LazyFrame::interval: checks what the
 // declared schemas settle, then appends the registry op that make_ordered_join
 // streams.

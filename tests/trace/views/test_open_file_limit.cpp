@@ -87,6 +87,31 @@ dstd::Result<std::int64_t> count_rows(const View& view) {
     return table->num_rows();
 }
 
+// The same count by a plan whose builders read the columns first.
+dstd::Result<std::int64_t> count_plan(const View& view) {
+    auto table =
+        view.lazy()
+            .group_by(dstd::Vector<dstd::String>{"name"})
+            .agg({dataframe::GroupAgg{dataframe::Agg::Count, "ts", "n"}})
+            .collect()
+            .get();
+    if (!table) return dstd::Unexpected(table.error());
+    std::int64_t total = 0;
+    for (const auto& [name, n] : bootstrap_test::counts(*table)) total += n;
+    return total;
+}
+
+// Each event overlaps the first event of every folder.
+dstd::Result<std::int64_t> count_overlaps(const View& view) {
+    const View pairs = view.duql(
+        "let t = where id == 0 | select ts, dur, tid, who = hhash; "
+        "where dur == 5 | derive ts = 0 | "
+        "lookup t on tid overlap | select tid, who");
+    auto table = pairs.collect().get();
+    if (!table) return dstd::Unexpected(table.error());
+    return table->num_rows() / FOLDERS;
+}
+
 // Two rounds of each count in a new process with `limit` open files. A limit
 // must not stay in this process, nor what it leaves in the caches.
 void run_counts(const dstd::Path& root, int limit) {
@@ -116,6 +141,8 @@ TEST_SUITE("OpenFileLimit") {
             CAPTURE(round);
             is_right &= is_right_or_named(dir, count_groups);
             is_right &= is_right_or_named(dir, count_rows);
+            is_right &= is_right_or_named(dir, count_plan);
+            is_right &= is_right_or_named(dir, count_overlaps);
         }
         if (few.count() == ENOUGH_FILES) CHECK(is_right);
     }

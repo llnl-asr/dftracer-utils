@@ -150,6 +150,20 @@ class ScriptedSource final : public Source {
     bool names_from_data_ = false;
 };
 
+/// A source whose columns cannot be read.
+class UnreadableSource final : public Source {
+   public:
+    Schema schema() const override { return {}; }
+    dstd::Result<void> load_schema() const override {
+        return common::make_error<"columns cannot be read">(
+            common::ErrorCode::Io);
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest&) const override {
+        return common::make_error<"columns cannot be read">(
+            common::ErrorCode::Io);
+    }
+};
+
 /// A source whose first batch is `frame` and whose second never comes: its
 /// cursor waits on an event that nobody sets, until the task is cancelled.
 class BlockingSource final : public Source {
@@ -578,6 +592,28 @@ TEST_CASE("arrow stream: a stream can go before it reads its error") {
         ++delivered;
     }
     CHECK(delivered == 200);
+}
+
+TEST_CASE("arrow stream: columns that cannot be read fail the stream") {
+    const auto open = [](StreamGuard& out) {
+        REQUIRE(to_arrow_stream(
+                    LazyFrame::scan(dstd::make_shared<const UnreadableSource>())
+                        .select({"a"}),
+                    default_runtime(), &out.stream)
+                    .has_value());
+    };
+    {
+        StreamGuard unread;
+        open(unread);
+    }
+    StreamGuard out;
+    open(out);
+    ArrowSchema schema{};
+    CHECK(out.stream.get_schema(&out.stream, &schema) != 0);
+    const char* message = out.stream.get_last_error(&out.stream);
+    REQUIRE(message != nullptr);
+    CHECK(dstd::StringView{message}.find("columns cannot be read") !=
+          dstd::StringView::npos);
 }
 
 TEST_CASE("arrow stream: a column added mid-stream goes to _extra") {

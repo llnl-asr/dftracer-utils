@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/python/core/scalar_helpers.h>
 #include <dftracer/utils/python/core/seq_helpers.h>
 #include <dftracer/utils/python/frame/dataframe.h>
 #include <dftracer/utils/python/frame/frame_op_helpers.h>
 #include <dftracer/utils/python/frame/series.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -44,7 +47,7 @@ PyObject* Series_quantile(PyObject* self, PyObject* args, PyObject* kwds) {
                         "'nearest', 'lower', 'higher' or 'midpoint'");
         return nullptr;
     }
-    return reduced_float(*a, without_gil(a->length(), [&] {
+    return reduced_float(*a, "quantile", without_gil(a->length(), [&] {
         return dftu_series_quantile_interp(a->handle(), q, code);
     }));
 }
@@ -52,26 +55,28 @@ PyObject* Series_median(PyObject* self, PyObject*) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    return reduced_float(*a,
+    return reduced_float(*a, "median",
                          without_gil(a->length(), [&] { return a->median(); }));
 }
 namespace {
 PyObject* sample_reduce(PyObject* self, PyObject* args, PyObject* kwds,
+                        dstd::StringView name,
                         double (*fn)(const dftu_series*, std::int32_t)) {
     Held held_a(self);
     Series* a = held_a.get();
     if (!a) return nullptr;
     int sample = 1;
     if (!parse_kw<"|p">(args, kwds, {"sample"}, &sample)) return nullptr;
-    return reduced_float(
-        *a, without_gil(a->length(), [&] { return fn(a->handle(), sample); }));
+    return reduced_float(*a, name, without_gil(a->length(), [&] {
+        return fn(a->handle(), sample);
+    }));
 }
 }  // namespace
 PyObject* Series_variance(PyObject* self, PyObject* args, PyObject* kwds) {
-    return sample_reduce(self, args, kwds, dftu_series_variance);
+    return sample_reduce(self, args, kwds, "variance", dftu_series_variance);
 }
 PyObject* Series_stddev(PyObject* self, PyObject* args, PyObject* kwds) {
-    return sample_reduce(self, args, kwds, dftu_series_stddev);
+    return sample_reduce(self, args, kwds, "stddev", dftu_series_stddev);
 }
 PyObject* Series_value_counts(PyObject* self, PyObject*) {
     Held held_a(self);
@@ -240,6 +245,65 @@ PyObject* Series_rank(PyObject* self, PyObject* args, PyObject* kwds) {
             [&] { return Series{dftu_series_rank(a->handle(), code, flags)}; }),
         *a));
 }
+namespace {
+// The items of a sequence that one 64-bit type holds exactly, with the place
+// each has in the sequence.
+struct NeedleGroup {
+    TypeId type;
+    dstd::Vector<std::uint64_t> bits;
+    dstd::Vector<std::int64_t> places;
+};
+using NeedleGroups = std::array<NeedleGroup, 3>;
+
+// The numbers of the list or tuple `seq` by type, so that a float beside an
+// integer past 2^53 does not round it. False with a Python error set for an
+// item that is no number.
+bool read_needles(PyObject* seq, NeedleGroups& out) {
+    const Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+        std::size_t group = 2;
+        std::uint64_t bits = 0;
+        dftu_scalar whole{};
+        if (PyIndex_Check(item) && py_to_scalar(item, &whole)) {
+            const bool is_big = whole.kind == DFTU_SCALAR_TAG_U64;
+            group = is_big ? 1 : 0;
+            bits = is_big ? whole.value.u
+                          : static_cast<std::uint64_t>(whole.value.i);
+        } else {
+            PyErr_Clear();
+            const double number = PyFloat_AsDouble(item);
+            if (number == -1.0 && PyErr_Occurred()) return false;
+            bits = dstd::double_bits(number);
+        }
+        out[group].bits.push_back(bits);
+        out[group].places.push_back(i);
+    }
+    return true;
+}
+
+// The insertion index of each needle, in the order of the sequence.
+Series search_needles(const Series& sorted, const NeedleGroups& groups,
+                      int right) {
+    std::size_t count = 0;
+    for (const NeedleGroup& g : groups) count += g.places.size();
+    dstd::Vector<std::int64_t> out(count);
+    for (const NeedleGroup& g : groups) {
+        if (g.places.empty() && count != 0) continue;
+        const Series needles = Series::flat(
+            g.type, g.bits.data(), static_cast<std::int64_t>(g.bits.size()));
+        const Series found{dftu_series_search_sorted_side(
+            sorted.handle(), needles.handle(), right)};
+        if (!found.valid()) return Series{};
+        // One empty search checks the column.
+        if (count == 0) break;
+        for (std::size_t i = 0; i < g.places.size(); ++i)
+            out[static_cast<std::size_t>(g.places[i])] =
+                found.data<std::int64_t>()[i];
+    }
+    return Series::flat_i64(out.data(), static_cast<std::int64_t>(count));
+}
+}  // namespace
 PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
     Series* a = held_a.get();
@@ -258,38 +322,30 @@ PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
     // A scalar gives its insertion index, a Series or a sequence of numbers a
     // Series of them.
     const bool scalar = PyFloat_Check(other) || PyLong_Check(other);
-    Series needles;
     Held held_values(other, Held::Optional);
-    if (Series* given = held_values.get()) {
-        needles = given->share();
-    } else if (scalar || PySequence_Check(other)) {
+    const Series* given = held_values.get();
+    NeedleGroups groups{{{TypeId::Int64, {}, {}},
+                         {TypeId::Uint64, {}, {}},
+                         {TypeId::Float64, {}, {}}}};
+    if (!given && (scalar || PySequence_Check(other))) {
         PyObject* seq = scalar ? PyTuple_Pack(1, other)
                                : PySequence_Fast(other,
                                                  "values must be a "
                                                  "sequence of numbers");
         if (!seq) return nullptr;
-        const Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
-        dftracer::utils::dstd::Vector<double> numbers(
-            static_cast<std::size_t>(count));
-        for (Py_ssize_t i = 0; i < count; ++i) {
-            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(seq, i));
-            if (x == -1.0 && PyErr_Occurred()) {
-                Py_DECREF(seq);
-                return nullptr;
-            }
-            numbers[static_cast<std::size_t>(i)] = x;
-        }
+        const bool is_read = read_needles(seq, groups);
         Py_DECREF(seq);
-        needles = Series::flat_f64(numbers.data(), count);
-    } else {
+        if (!is_read) return nullptr;
+    } else if (!given) {
         PyErr_SetString(PyExc_TypeError,
                         "values must be a number, a sequence of numbers or a "
                         "Series");
         return nullptr;
     }
     PyObject* found = make_series(kernel(*a, [&] {
-        return Series{dftu_series_search_sorted_side(a->handle(),
-                                                     needles.handle(), right)};
+        return given ? Series{dftu_series_search_sorted_side(
+                           a->handle(), given->handle(), right)}
+                     : search_needles(*a, groups, right);
     }));
     if (!found || !scalar) return found;
     PyObject* first = PySequence_GetItem(found, 0);

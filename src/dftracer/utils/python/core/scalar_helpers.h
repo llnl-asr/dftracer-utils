@@ -7,8 +7,9 @@
 
 #include <cstring>
 
-// Fill dftu_scalar from a Python number: float -> F64, int -> I64, or U64 for
-// an integer above INT64_MAX (so the whole uint64 range stays exact); a str
+// Fill dftu_scalar from a Python number: float -> F64, int or an object with
+// `__index__` (a NumPy integer) -> I64, or U64 for an integer above INT64_MAX
+// (so the whole uint64 range stays exact); a str
 // -> STR borrowing the object's UTF-8 buffer, valid while the object lives
 // (the caller runs the kernel before returning to Python).
 inline bool py_to_scalar(PyObject* o, dftu_scalar* s) {
@@ -26,19 +27,17 @@ inline bool py_to_scalar(PyObject* o, dftu_scalar* s) {
         s->value.d = PyFloat_AsDouble(o);
         return !PyErr_Occurred();
     }
-    long long v = PyLong_AsLongLong(o);
-    if (v == -1 && PyErr_Occurred()) {
-        PyErr_Clear();  // may be a positive value in (INT64_MAX, UINT64_MAX]
-        unsigned long long u = PyLong_AsUnsignedLongLong(o);
-        if (u == static_cast<unsigned long long>(-1) && PyErr_Occurred())
-            return false;
-        s->kind = DFTU_SCALAR_TAG_U64;
-        s->value.u = u;
-        return true;
-    }
+    PyObject* whole = PyNumber_Index(o);
+    if (!whole) return false;
     s->kind = DFTU_SCALAR_TAG_I64;
-    s->value.i = v;
-    return true;
+    s->value.i = PyLong_AsLongLong(whole);
+    if (s->value.i == -1 && PyErr_Occurred()) {
+        PyErr_Clear();  // may be a positive value in (INT64_MAX, UINT64_MAX]
+        s->kind = DFTU_SCALAR_TAG_U64;
+        s->value.u = PyLong_AsUnsignedLongLong(whole);
+    }
+    Py_DECREF(whole);
+    return s->kind == DFTU_SCALAR_TAG_I64 || !PyErr_Occurred();
 }
 
 // As py_to_scalar, with None as the NULL scalar: the fill value of fill_nan,

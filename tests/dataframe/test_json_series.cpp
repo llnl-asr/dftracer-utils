@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/selection_over.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <doctest/doctest.h>
+#include <span_list.h>
+#include <task_result.h>
+
+#include <cstdint>
+#include <limits>
+
+using namespace dftracer::utils;
+using namespace dftracer::utils::dataframe;
+using test_types::frame;
+using test_types::i64s;
+using test_types::make_string;
+
+namespace {
+
+Series seconds(dstd::Vector<std::int64_t> v) {
+    return test_types::make_temporal<std::int64_t>(TypeId::Timestamp, v,
+                                                   TimeUnit::Second);
+}
+
+void check_refused(const dstd::Result<Series>& got, dstd::StringView part) {
+    REQUIRE_FALSE(got);
+    const dstd::String message = got.error().c_str();
+    CAPTURE(message);
+    CHECK(message.find(part) != dstd::String::npos);
+}
+
+}  // namespace
+
+TEST_CASE("values with no JSON form are refused, not made null") {
+    const std::int64_t cents[] = {150, 275};
+    check_refused(to_json_series(seconds({1, 2})), "'timestamp'");
+    check_refused(to_json_series(test_types::make_decimal(TypeId::Decimal128,
+                                                          {cents, 2}, 10, 2)),
+                  "'decimal128'");
+    check_refused(to_json_series(test_types::make_binary({"a", "b"})),
+                  "'binary'");
+    check_refused(
+        to_json_series(test_types::make_temporal<std::int64_t>(
+            TypeId::Duration, dstd::Vector<std::int64_t>{5}, TimeUnit::Milli)),
+        "'duration'");
+}
+
+TEST_CASE("a column with no values is nulls beside JSON, whatever its type") {
+    const Series nulls = dftu_utils_test::ok(
+        to_json_series(Series::nulls(TypeId::Timestamp, 3)));
+    CHECK(nulls.is_json());
+    CHECK(nulls.length() == 3);
+    CHECK(nulls.null_count() == 3);
+
+    const Series json = make_string({"[1]"}).as_json();
+    const Series blank = Series::nulls(TypeId::Timestamp, 1);
+    const Series both = dftu_utils_test::ok(concat_columns(
+        dftu_utils_test::span_of<const Series*>({&json, &blank})));
+    CHECK(both.is_json());
+    CHECK(both.string_at(0) == "[1]");
+    CHECK(both.is_null(1));
+}
+
+TEST_CASE("a Float16 column is JSON numbers, a value that is no number null") {
+    // 2^-24 is the smallest value of a half.
+    const float values[] = {1.5f, -2.0f, std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN(), 0x1p-24f};
+    const Series half = test_types::make_float16(values);
+    const Series got = dftu_utils_test::ok(to_json_series(half));
+    REQUIRE(got.is_json());
+    CHECK(got.null_count() == 2);
+    CHECK(got.is_null(2));
+    CHECK(got.is_null(3));
+    CHECK(got.string_at(0) == dstd::double_text(1.5));
+    CHECK(got.string_at(1) == dstd::double_text(-2.0));
+    CHECK(got.string_at(4) == dstd::double_text(0x1p-24));
+}
+
+TEST_CASE("joined parts of times and JSON are an error") {
+    const Series json = make_string({"[1]"}).as_json();
+    const Series time = seconds({1});
+    for (const bool json_first : {true, false}) {
+        const Series* const parts[] = {json_first ? &json : &time,
+                                       json_first ? &time : &json};
+        check_refused(concat_columns(parts), "timestamp");
+    }
+}
+
+TEST_CASE("a diagonal concat of times and JSON is an error") {
+    const DataFrame json = frame({"t"}, make_string({"[1]"}).as_json());
+    const DataFrame time = frame({"t"}, seconds({1}));
+    const DataFrame* const parts[] = {&json, &time};
+    CHECK_FALSE(concat(parts, ConcatHow::Diagonal));
+}
+
+TEST_CASE("more JSON text than one column holds is an error") {
+    // Each byte takes six as JSON, and every row reads the one value.
+    const Series value =
+        make_string({dstd::String(std::size_t{1} << 20, static_cast<char>(1))});
+    const dstd::Vector<std::int64_t> rows(400, 0);
+    const Series repeated = selection_over(
+        value, dstd::Span<const std::int64_t>(rows.data(), rows.size()));
+    check_refused(to_json_series(repeated), "do not fit one column");
+}

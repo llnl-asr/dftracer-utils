@@ -1352,10 +1352,9 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         (0 to ``len(breaks)``). ``right=True`` closes each interval on the right,
         ``(a, b]``. ``outer=False`` gives null for a value outside the interior
         intervals and numbers them from 0; ``cut(breaks, right=True, outer=False)``
-        equals ``pandas.cut(labels=False)``. A null value gives a null bin. Integer,
-        Bool and temporal values with integer ``breaks`` compare exactly as 64-bit
-        integers; with float values or float breaks the comparison is in doubles,
-        as pandas does.
+        equals ``pandas.cut(labels=False)``. A null value gives a null bin. Values
+        and ``breaks`` compare exactly: a large integer is not rounded to a float,
+        and times of different units compare as times.
 
         ``labels`` names the interior intervals, one string each, as
         ``pandas.cut(labels=[...])``; with them (or ``labels=False``) ``outer`` is

@@ -2826,6 +2826,49 @@ TEST_CASE("large and small groups of one part give the answers in memory") {
         }
 }
 
+TEST_CASE("sorted values are refused when JSON joins the groups they name") {
+    constexpr std::int64_t N = 4096;
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    dstd::Vector<double> k, x;
+    dstd::Vector<std::int64_t> pairs, each;
+    for (std::int64_t i = 0; i < 2 * N; ++i) {
+        k.push_back(i % 2 == 0 ? INF : -INF);
+        pairs.push_back(i / 2);
+        each.push_back(i);
+        x.push_back(static_cast<double>(i));
+    }
+    const dstd::Vector<dstd::String> names{"k", "k2", "x"};
+    const DataFrame reals =
+        test_types::frame(names, Series::flat_f64(k.data(), 2 * N),
+                          Series::flat_i64(pairs.data(), 2 * N),
+                          Series::flat_f64(x.data(), 2 * N));
+    const dstd::Vector<dstd::StringView> cells(N, "[1]");
+    const DataFrame texts = test_types::frame(
+        names, Series::strings(cells).as_json(),
+        Series::flat_i64(each.data(), N), Series::flat_f64(x.data(), N));
+    const Threads pool(1);
+    const Forced forced;
+    ops::group_by_probe().max_depth = 0;
+    ops::group_by_probe().sort_bytes = 4096;
+    const SpillDir dir;
+    ops::GroupBySpec spec;
+    spec.columns = names;
+    spec.keys = {"k", "k2"};
+    spec.aggs = {agg(Agg::Quantile, "x", "q", 0.5)};
+    auto op = ok(ops::GroupByOp::bind(std::move(spec), 1, 3 * N));
+    sink_rows(*op, reals, 0, 2 * N);
+    ok(op->spill());
+    sink_rows(*op, texts, 0, N);
+    ok(op->spill());
+    const Counts before;
+    const Merged got = merge_with(*op, 64 * MIB);
+    CHECK(before.since().sorted > 0);
+    REQUIRE(got.failed.has_value());
+    CAPTURE(got.failed->message().data());
+    CHECK(dstd::String(got.failed->message()).find("meet JSON") !=
+          dstd::String::npos);
+}
+
 TEST_CASE("groups that fit and groups with no exact quantile are not sorted") {
     const DataFrame small = make_frame(60'000, 300);
     const DataFrame large = hot_frame(1, 300'000, 100);

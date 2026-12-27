@@ -817,10 +817,9 @@ TEST_SUITE("dataframe_types_compute") {
         CHECK(total.i64() == 60);
 
         dftu_scalar prod = dftu_series_product(d.handle());
-        // product is refused for temporal types; the untouched scalar reads
-        // as its zero-initialized I64 kind with value 0, not a real product.
-        CHECK(prod.kind == DFTU_SCALAR_TAG_I64);
-        CHECK(prod.value.i == 0);
+        REQUIRE(prod.kind == DFTU_SCALAR_TAG_ERR);
+        CHECK(dstd::StringView(prod.value.err->message).find("'duration'") !=
+              dstd::StringView::npos);
     }
 
     TEST_CASE(

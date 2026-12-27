@@ -7,6 +7,8 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/kernels/reduce.h>
+#include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/python/core/call.h>
@@ -288,7 +290,11 @@ PyObject* scalar_to_py(dftu_scalar v);
 // scalar (min, max) or a NaN (mean, median, quantile, variance, stddev);
 // reduced_float is the one place the NaN becomes None, as a NaN over present
 // values stays a float.
-inline PyObject* reduced_float(const Series& a, double v) {
+// `name` is the reduction: a TypeError names it and a type with no numbers.
+inline PyObject* reduced_float(const Series& a, dstd::StringView name,
+                               double v) {
+    if (!dataframe::has_numbers(a.type()))
+        return scalar_to_py(dataframe::refused_reduction(name, a.type()));
     if (v != v && a.count() == 0) Py_RETURN_NONE;
     return PyFloat_FromDouble(v);
 }
@@ -321,7 +327,7 @@ PyObject* series_reduce_f64(PyObject* self, PyObject*) {
         PyErr_SetString(PyExc_TypeError, out.error().c_str());
         return nullptr;
     }
-    return reduced_float(*a, *out);
+    return reduced_float(*a, "mean", *out);
 }
 // series/arith.cpp
 PyObject* Series_add(PyObject* self, PyObject* other);

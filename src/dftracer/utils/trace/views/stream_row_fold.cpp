@@ -41,7 +41,10 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
 
     const ColumnSpec spec{select_, time_scale_, emit_dyn_, by_path_,
                           json_,   named_,      scalar_};
-    dataframe::Morsel m = events_to_morsel(events, intern_, spec);
+    dstd::Result<dataframe::Morsel> rows =
+        events_to_morsel(events, intern_, spec);
+    if (!rows) return rows.error();
+    dataframe::Morsel& m = *rows;
     if (batch.unit.seq != unit_seq_) {
         unit_seq_ = batch.unit.seq;
         unit_rows_ = 0;

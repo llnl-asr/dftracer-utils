@@ -200,7 +200,7 @@ Bool and string reductions:
 - Bool ``mean()`` returns the true fraction.
 - String ``min()`` and ``max()`` return the bytewise smallest and largest strings.
 
-Undefined reductions such as ``sum()`` on a string or timestamp fail per binding:
+Undefined reductions such as ``sum()`` on a string or timestamp, or ``stddev()`` on a string, fail per binding:
 
 .. list-table::
    :header-rows: 1
@@ -211,7 +211,7 @@ Undefined reductions such as ``sum()`` on a string or timestamp fail per binding
    * - Python
      - Raises ``TypeError``.
    * - C++
-     - Returns an error ``dstd::Result``.
+     - Returns an error ``dstd::Result``; one that returns a ``double`` gives NaN.
    * - C
      - Returns ``DFTU_SCALAR_TAG_ERR``.
 
@@ -393,6 +393,7 @@ Binning and search
 ``cut`` and ``search_sorted`` both assume the input is ascending.
 The input is ``breaks`` for ``cut`` and ``dur`` itself for ``search_sorted``.
 A null row in ``cut`` yields a null bin.
+Both compare values exactly: large integers are not rounded to floats, and two timestamp columns of different units compare as times.
 
 .. list-table::
    :header-rows: 1

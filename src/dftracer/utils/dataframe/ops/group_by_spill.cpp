@@ -937,7 +937,14 @@ dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
             room = memory::detail::current_pool().try_reserve(need);
             if (!room) return merge_out_of_memory(need);
         }
+        // The sorted values name their group by number, so it must stay.
+        const std::size_t joins = merged->joins;
         agg_merge(*merged, st);
+        if (merged->joins != joins)
+            return common::make_error<
+                "group_by spill: NaN or infinite keys meet JSON, where they "
+                "are null, after their values left memory; use a larger "
+                "memory budget">(common::ErrorCode::InvalidArgument);
         counts.resize(merged->qv.size());
         for (std::size_t i = 0; i < counts.size(); ++i) {
             dstd::Vector<double> values = std::move(merged->qv[i]);

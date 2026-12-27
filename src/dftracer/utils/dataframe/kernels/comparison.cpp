@@ -3,13 +3,16 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/compare_simd.h>
+#include <dftracer/utils/dataframe/internal/exact_cells.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/kernels/comparison.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/numbers.h>
 
 #include <cmath>
 #include <cstring>
@@ -375,6 +378,8 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
 namespace {
 
 using dftracer::utils::dataframe::CmpOp;
+using dftracer::utils::dataframe::IntKind;
+using dftracer::utils::dataframe::Series;
 
 template <class T>
 bool cmp_values(std::int32_t op, T a, T b) {
@@ -395,6 +400,34 @@ bool cmp_values(std::int32_t op, T a, T b) {
     return false;
 }
 
+// Two numbers of different types, exact between a 64-bit integer and a double.
+template <class A, class B>
+bool cmp_numbers(std::int32_t op, A a, B b) {
+    const auto order = dftracer::utils::duql::compare_numbers(a, b);
+    return order ? cmp_values(op, *order, 0)
+                 : static_cast<CmpOp>(op) == CmpOp::Ne;
+}
+
+// Calls `f` with the read_* function that holds each value of `t` exactly.
+template <class F>
+void with_number_reader(dftracer::utils::dataframe::TypeId t, F f) {
+    switch (int_kind(t)) {
+        case IntKind::Signed:
+            return f([](const Series& s, std::int64_t i) {
+                return dftracer::utils::dataframe::read_i64(s, i);
+            });
+        case IntKind::Unsigned:
+            return f([](const Series& s, std::int64_t i) {
+                return dftracer::utils::dataframe::read_u64(s, i);
+            });
+        case IntKind::None:
+            break;
+    }
+    return f([](const Series& s, std::int64_t i) {
+        return dftracer::utils::dataframe::read_f64(s, i);
+    });
+}
+
 // Row range [b, e) of two columns of one physical type T.
 template <class T>
 void compare_series_impl(const void* pa, const void* pb, std::int64_t b,
@@ -411,6 +444,9 @@ void compare_series_impl(const void* pa, const void* pb, std::int64_t b,
 dftu_series* dftu_series_compare_series(const dftu_series* a,
                                         const dftu_series* b, dftu_cmp_op op) {
     if (!a || !b || a->length != b->length) return nullptr;
+    if (dftracer::utils::dataframe::ticks_differ(*a, *b))
+        return dftracer::utils::dataframe::in_one_tick(
+            *a, *b, dftu_series_compare_series, op);
     DFTU_PER_CHUNK_PAIR(a, b, dftu_series_compare_series(x_, y_, op));
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_compare_series(flat_a, b, op));
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_compare_series(a, flat_b, op));
@@ -422,8 +458,6 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
     using dftracer::utils::dataframe::narrow_varwidth_type;
     using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::read_bytes;
-    using dftracer::utils::dataframe::read_f64;
-    using dftracer::utils::dataframe::Series;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
     if (op < static_cast<std::int32_t>(CmpOp::Gt) ||
@@ -461,19 +495,23 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
     constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
     dftracer::utils::dataframe::parallel_for(
         n, GRAIN, [&](std::int64_t lo, std::int64_t hi) {
-            const auto compare_rows = [&](auto read) {
+            const auto compare_rows = [&](auto read_a, auto read_b,
+                                          auto holds) {
                 Series sa{const_cast<dftu_series*>(a)};
                 Series sb{const_cast<dftu_series*>(b)};
                 for (std::int64_t i = lo; i < hi; ++i)
-                    if (cmp_values(op, read(sa, i), read(sb, i)))
+                    if (holds(read_a(sa, i), read_b(sb, i)))
                         bits[i >> 3] |=
                             static_cast<std::uint8_t>(1u << (i & 7));
                 sa.release();
                 sb.release();
             };
             if (bytes_a) {
-                compare_rows([](const Series& s, std::int64_t i) {
+                const auto read = [](const Series& s, std::int64_t i) {
                     return read_bytes(s, i);
+                };
+                compare_rows(read, read, [op](auto x, auto y) {
+                    return cmp_values(op, x, y);
                 });
             } else if (ta == tb) {
                 const void* pa = a->data.data();
@@ -481,8 +519,12 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
                 DFTRACER_UTILS_NUMERIC_DISPATCH(ta, compare_series_impl, pa, pb,
                                                 lo, hi, op, bits)
             } else {
-                compare_rows([](const Series& s, std::int64_t i) {
-                    return read_f64(s, i);
+                with_number_reader(ta, [&](auto read_a) {
+                    with_number_reader(tb, [&](auto read_b) {
+                        compare_rows(read_a, read_b, [op](auto x, auto y) {
+                            return cmp_numbers(op, x, y);
+                        });
+                    });
                 });
             }
         });

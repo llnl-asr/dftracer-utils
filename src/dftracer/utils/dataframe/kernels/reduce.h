@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/string.h>
 
 #include <cstdint>
 
@@ -33,7 +34,12 @@ dstd::Result<double> mean_or(const Series& v, double empty);
 /// cell read in place: no column is built, whatever the layout. `v` is Float32.
 double float32_wide_sum(const Series& v);
 
-/// Product of the non-null values, in the column's wide domain (like sum).
+/// The error scalar of the reduction `name`, which type `t` has no value for.
+/// Its message is valid until the next reduction on this thread.
+dftu_scalar refused_reduction(dstd::StringView name, TypeId t);
+
+/// Product of the non-null values, in the column's wide domain (like sum); an
+/// error scalar for a type with no product.
 dftu_scalar product(const Series& v);
 
 /// Boolean reductions over a Bool column, skipping nulls: `all` is true when

@@ -262,6 +262,99 @@ TEST_CASE("gap_fill - grid guard trips before the span overflows int64") {
         dftracer::utils::common::ErrorCode::InvalidArgument);
 }
 
+TEST_CASE("gap_fill - a grid that ends at the last int64 ends") {
+    const std::int64_t hi = std::numeric_limits<std::int64_t>::max();
+    const auto spans = dftu_utils_test::span_of<dstd::String>;
+    DataFrame out = dftu_utils_test::ok(
+        gap_fill(make_tvx({hi - 2, hi}, {1, 2}), {}, "t", 1, spans({"v"}),
+                 GapFillMode::None, dstd::nullopt));
+    CHECK(int_col(out, "t") == dstd::Vector<I>{hi - 2, hi - 1, hi});
+    CHECK(int_col(out, "v") == dstd::Vector<I>{1, NI, 2});
+    // Steps that pass over the end of the range.
+    out = dftu_utils_test::ok(gap_fill(make_tvx({hi - 7, hi}, {1, 2}), {}, "t",
+                                       10, spans({"v"}), GapFillMode::None,
+                                       dstd::nullopt));
+    CHECK(int_col(out, "t") == dstd::Vector<I>{hi - 7});
+}
+
+TEST_CASE("gap_fill - a grid time below the first int64 is an error") {
+    const std::int64_t lo = std::numeric_limits<std::int64_t>::min();
+    dftu_utils_test::expect_error(
+        gap_fill(make_tvx({lo + 15, lo + 25}, {1, 2}), {}, "t", 10,
+                 dftu_utils_test::span_of<dstd::String>({"v"}),
+                 GapFillMode::None, range_of(lo, lo + 25)),
+        dftracer::utils::common::ErrorCode::InvalidArgument);
+}
+
+TEST_CASE("gap_fill - a grid time that the time column cannot hold") {
+    const std::int8_t t[] = {100, 120};
+    const DataFrame in = test_types::frame(
+        {"t", "v"}, Series::flat(TypeId::Int8, t, 2), i64s({1, 2}));
+    dftu_utils_test::expect_error(
+        gap_fill(in, {}, "t", 10, dftu_utils_test::span_of<dstd::String>({"v"}),
+                 GapFillMode::None, range_of(100, 140)),
+        dftracer::utils::common::ErrorCode::InvalidArgument);
+}
+
+namespace {
+
+using Times = dstd::Vector<std::uint64_t>;
+constexpr std::uint64_t TOP = std::uint64_t{1} << 63;
+
+// The rows (a, 1) and (b, 3) with the gap between them filled.
+DataFrame filled(std::uint64_t a, std::uint64_t b, std::int64_t bucket) {
+    const std::uint64_t t[] = {a, b};
+    const DataFrame in = test_types::frame(
+        {"t", "v"}, Series::flat(TypeId::Uint64, t, 2), i64s({1, 3}));
+    return dftu_utils_test::ok(gap_fill(
+        in, {}, "t", bucket, dftu_utils_test::span_of<dstd::String>({"v"}),
+        GapFillMode::Linear, dstd::nullopt));
+}
+
+Times times_of(const DataFrame& f) {
+    const Series& t = f.column("t");
+    REQUIRE(t.type() == TypeId::Uint64);
+    const auto* p = t.data<std::uint64_t>();
+    return Times(p, p + t.length());
+}
+
+}  // namespace
+
+TEST_CASE("gap_fill - unsigned times that cross the end of int64") {
+    const DataFrame out = filled(TOP - 1, TOP + 1, 1);
+    REQUIRE(times_of(out) == Times{TOP - 1, TOP, TOP + 1});
+    CHECK(f64_col(out, "v") == dstd::Vector<D>{1.0, 2.0, 3.0});
+}
+
+TEST_CASE("gap_fill - unsigned times past the int64 range") {
+    constexpr std::uint64_t LAST = std::numeric_limits<std::uint64_t>::max();
+    const DataFrame ones = filled(TOP, TOP + 2, 1);
+    CHECK(times_of(ones) == Times{TOP, TOP + 1, TOP + 2});
+    CHECK(f64_col(ones, "v") == dstd::Vector<D>{1.0, 2.0, 3.0});
+    CHECK(times_of(filled(TOP, TOP + 2, 2)) == Times{TOP, TOP + 2});
+    CHECK(times_of(filled(LAST - 2, LAST, 1)) ==
+          Times{LAST - 2, LAST - 1, LAST});
+}
+
+TEST_CASE("gap_fill - a grid may start below its first real time") {
+    // The bucket of -128 starts at -200, which no int8 holds.
+    const std::int8_t t[] = {-128, 127};
+    const DataFrame in = test_types::frame(
+        {"t", "v"}, Series::flat(TypeId::Int8, t, 2), i64s({1, 2}));
+    const dstd::String values[] = {"v"};
+    const DataFrame out = dftu_utils_test::ok(
+        gap_fill(in, {}, "t", 100, values, GapFillMode::None, dstd::nullopt));
+    const auto* got = out.column("t").data<std::int8_t>();
+    CHECK(dstd::Vector<int>(got, got + out.num_rows()) ==
+          dstd::Vector<int>{-128, -100, 0, 127});
+    dftu_utils_test::expect_error(
+        gap_fill(in, {}, "t", 100, values, GapFillMode::None,
+                 range_of(-300, 0)),
+        dftracer::utils::common::ErrorCode::InvalidArgument,
+        "gap_fill: a grid time does not fit the time column 't' of type "
+        "'int8'; narrow the range");
+}
+
 TEST_CASE("gap_fill - rejects unknown columns and unsupported types") {
     DataFrame in = make_tvx({0, 10}, {1, 2});
     dftu_utils_test::expect_error(

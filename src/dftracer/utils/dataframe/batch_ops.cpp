@@ -1748,26 +1748,8 @@ Series json_text(const Series& s, BufferView data, BufferView offsets) {
 
 dstd::Unexpected<dstd::Error> no_room_for_json(std::size_t bytes) {
     return dstd::Unexpected(
-        dstd::Error::from_format<"concat: no memory for {} bytes of JSON">(
+        dstd::Error::from_format<"no memory for {} bytes of JSON">(
             dstd::Condition::OutOfMemory, bytes));
-}
-
-// `s` as JSON. An error when its text does not fit a JSON column (a control
-// byte takes six bytes there) or the memory.
-dstd::Result<Series> json_part(const Series& s) {
-    if (s.is_json() || !is_text(s.type())) return to_json_series(s);
-    if (!codes_in_range(*s.handle()))
-        return invalid_argument<
-            "concat: a dictionary part has a code out of range">();
-    const std::size_t bytes = json_text_bytes(s);
-    if (bytes >
-        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
-        return invalid_argument<
-            "concat: {} bytes of JSON do not fit one column">(bytes);
-    BufferView data = try_new_buffer(bytes);
-    BufferView offsets = try_new_buffer(offset_bytes(s.length()));
-    if (!data.block() || !offsets.block()) return no_room_for_json(bytes);
-    return json_text(s, std::move(data), std::move(offsets));
 }
 
 }  // namespace
@@ -1808,7 +1790,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     dstd::Vector<Series> mats;
     mats.reserve(parts.size());
     for (const Series* p : parts) {
-        dstd::Result<Series> m = json ? json_part(*p) : p->share();
+        dstd::Result<Series> m = json ? to_json_series(*p) : p->share();
         if (!m) return m.error();
         if (m->encoding() == Encoding::Flat)
             mats.push_back(std::move(*m));
@@ -2312,7 +2294,7 @@ dstd::String scalar_cell_to_string(const Series& s, std::int64_t i) {
         case TypeId::Binary:
             return dstd::String(s.string_at(i));
         case TypeId::Float16:
-            return dstd::fixed_text(
+            return dstd::double_text(
                 static_cast<double>(half_to_float(s.data<std::uint16_t>()[i])));
         case TypeId::Date32:
         case TypeId::Time32:
@@ -2339,24 +2321,35 @@ dstd::String scalar_cell_to_string(const Series& s, std::int64_t i) {
     return {};
 }
 
+dstd::Result<void> fits_one_column(std::size_t text_bytes) {
+    if (text_bytes >
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        return invalid_argument<"{} bytes of text do not fit one column">(
+            text_bytes);
+    return {};
+}
+
 // A String column of `n` rows. `fill(i, cell)` writes row `i` into `cell` and
 // returns false for a null row.
 template <class Fill>
-Series build_string_series(std::int64_t n, Fill&& fill) {
+dstd::Result<Series> build_string_series(std::int64_t n, Fill&& fill) {
     dstd::Vector<dstd::String> owned(static_cast<std::size_t>(n));
     dstd::Vector<dstd::StringView> vals(static_cast<std::size_t>(n));
     dstd::Vector<std::uint8_t> vbits(static_cast<std::size_t>((n + 7) / 8), 0);
     bool any_null = false;
+    std::size_t bytes = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         dstd::String& cell = owned[static_cast<std::size_t>(i)];
         if (!fill(i, cell)) {
             any_null = true;
             continue;
         }
+        bytes += cell.size();
         vals[static_cast<std::size_t>(i)] = cell;
         vbits[static_cast<std::size_t>(i >> 3)] |=
             static_cast<std::uint8_t>(1u << (i & 7));
     }
+    if (auto ok = fits_one_column(bytes); !ok) return ok.error();
     return Series::strings(dstd::Span<const dstd::StringView>(vals),
                            any_null ? vbits.data() : nullptr);
 }
@@ -2365,7 +2358,7 @@ Series build_string_series(std::int64_t n, Fill&& fill) {
 // Diagonal concat uses this where a column's type varies across parts and one
 // part is String: dftu_series_cast has no numeric->String path, so the numeric
 // parts are stringified here (numbers as text) to unify the column on String.
-Series to_string_series(const Series& s) {
+dstd::Result<Series> to_string_series(const Series& s) {
     // The cells are read through the data pointer of a FLAT column.
     const Series flat = s.encoding() == Encoding::Flat
                             ? s.share()
@@ -2403,39 +2396,50 @@ Series large_strings(dstd::Span<const dstd::StringView> values) {
     return Series{out};
 }
 
-Series to_json_series(const Series& s) {
+bool has_json_text(TypeId t) {
+    return has_json_form(t) || t == TypeId::Float16;
+}
+
+dstd::Result<Series> to_json_series(const Series& s) {
     if (s.is_json()) return s.share();
-    if (is_text(s.type())) {
-        const std::size_t bytes = json_text_bytes(s);
-        Series::check_string_bytes(bytes);
-        return json_text(s, new_buffer(bytes),
-                         new_buffer(offset_bytes(s.length())));
+    if (!has_json_text(s.type())) {
+        // A part with no values takes the type of the others.
+        if (s.null_count() == s.length())
+            return Series::nulls(TypeId::String, s.length()).as_json();
+        return invalid_argument<
+            "a column of type '{}' has no JSON form, cast it to text first">(
+            type_name(s.type()));
     }
+    if (is_text(s.type())) {
+        if (!codes_in_range(*s.handle()))
+            return invalid_argument<
+                "a dictionary column has a code out of range">();
+        const std::size_t bytes = json_text_bytes(s);
+        if (auto ok = fits_one_column(bytes); !ok) return ok.error();
+        BufferView data = try_new_buffer(bytes);
+        BufferView offsets = try_new_buffer(offset_bytes(s.length()));
+        if (!data.block() || !offsets.block()) return no_room_for_json(bytes);
+        return json_text(s, std::move(data), std::move(offsets));
+    }
+    // As a double, so that a value has one text in both widths.
+    if (s.type() == TypeId::Float32)
+        return to_json_series(s.cast(TypeId::Float64));
     const Series flat = s.encoding() == Encoding::Flat
                             ? s.share()
                             : Series{dftu_series_materialize(s.handle())};
     const TypeId t = flat.type();
     const std::int64_t n = flat.length();
-    const bool scalar = t == TypeId::Bool ||
-                        (t >= TypeId::Int8 && t <= TypeId::Float64) ||
-                        t == TypeId::Float16;
-    if (!scalar) return Series::nulls(TypeId::String, n).as_json();
-    return build_string_series(
-               n,
-               [&](std::int64_t i, dstd::String& cell) {
-                   if (flat.is_null(i)) return false;
-                   const bool real =
-                       t == TypeId::Float64 || t == TypeId::Float32;
-                   // NaN and infinities have no JSON form.
-                   if (real && !std::isfinite(t == TypeId::Float64
-                                                  ? flat.data<double>()[i]
-                                                  : static_cast<double>(
-                                                        flat.data<float>()[i])))
-                       return false;
-                   cell = scalar_cell_to_string(flat, i);
-                   return true;
-               })
-        .as_json();
+    dstd::Result<Series> text =
+        build_string_series(n, [&](std::int64_t i, dstd::String& cell) {
+            if (flat.is_null(i)) return false;
+            // NaN and infinities have no JSON form.
+            if (is_float_id(t) && !std::isfinite(cell_f64(flat.handle(), i)))
+                return false;
+            cell = scalar_cell_to_string(flat, i);
+            return true;
+        });
+    if (!text) return text;
+    return text->as_json();
 }
 
 namespace {
@@ -2525,16 +2529,18 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
                                    : Series::nulls(target, src.length());
                 owned.push_back(json ? nulls.as_json() : std::move(nulls));
             } else if (json) {
-                dstd::Result<Series> part = json_part(src);
+                dstd::Result<Series> part = to_json_series(src);
                 if (!part) return part.error();
                 owned.push_back(std::move(*part));
             } else if (src.type() == target ||
                        wide_type_of({src.type(), src.is_json()},
                                     {target, false}))
                 owned.push_back(src.share());
-            else if (target == TypeId::String)
-                owned.push_back(to_string_series(src));
-            else
+            else if (target == TypeId::String) {
+                dstd::Result<Series> text = to_string_series(src);
+                if (!text) return text.error();
+                owned.push_back(std::move(*text));
+            } else
                 owned.push_back(src.cast(target));
         }
     }

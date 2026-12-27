@@ -716,7 +716,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (!r.count(st->raw_form.size())) return corrupt_blob();
     for (RawForm& f : st->raw_form) {
         const std::uint8_t v = r.get<std::uint8_t>();
-        if (v > static_cast<std::uint8_t>(RawForm::IntBig) ||
+        if (v > static_cast<std::uint8_t>(RawForm::Float32) ||
             (f == RawForm::None) != (v == 0))
             return corrupt_blob();
         f = static_cast<RawForm>(v);

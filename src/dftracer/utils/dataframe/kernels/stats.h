@@ -12,6 +12,10 @@
 // the values (SIMD VQSort); unique/nunique work for any type via argsort.
 namespace dftracer::utils::dataframe {
 
+/// Whether the statistics below read a column of type `t` as numbers. They
+/// give NaN for a type of which they do not (text, binary, nested).
+bool has_numbers(TypeId t) noexcept;
+
 /// Variance of the non-null values. `sample` divides by (n-1) (Bessel), else by
 /// n. NaN when there is no value, and for one value in the sample form.
 double variance(const Series& v, bool sample = true);

@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -54,14 +55,15 @@ struct ColumnSpec {
 
 /// Materialize `events` into columns: build_row_frame's order for
 /// `spec.select`, then the auto-numeric dyn columns appended when
-/// `spec.emit_dyn`.
-dataframe::DataFrame events_to_frame(
+/// `spec.emit_dyn`. An error that names the column when a value of a
+/// `spec.json` column has no JSON form.
+dstd::Result<dataframe::DataFrame> events_to_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     const ColumnSpec& spec);
 
 /// The same columns as a morsel, each named in Morsel::name_ids. `intern` is
 /// shared with the morsel, which keeps it alive.
-dataframe::Morsel events_to_morsel(
+dstd::Result<dataframe::Morsel> events_to_morsel(
     EventRows events,
     dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern,
     const ColumnSpec& spec);

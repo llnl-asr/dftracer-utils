@@ -190,10 +190,15 @@ dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts);
 /// flat byte buffer, one task per part, in place of 16-byte views.
 dstd::Result<Series> concat_flat_columns(dstd::Span<const Series* const> parts);
 
+/// Whether @ref to_json_series writes the values of a column of type `t`.
+bool has_json_text(TypeId t);
+
 /// `s` as a JSON column: text quoted and escaped, numbers and bools as their
-/// JSON text; a null, NaN or infinity is null. A JSON column is shared as is.
-/// Nested columns are not supported and give nulls.
-Series to_json_series(const Series& s);
+/// JSON text, a Float32 as the double it equals; a null, NaN or infinity is
+/// null. A JSON column is shared as is, and a column with no values of any type
+/// is nulls. An InvalidArgument error for values with no JSON form (times,
+/// decimals, binary, nested) and for more text than one column holds.
+dstd::Result<Series> to_json_series(const Series& s);
 
 /// A flat LargeString column of `values`: the bytes are copied once, and the
 /// 64-bit offsets do not overflow.

@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/op_dispatch.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
+#include <dftracer/utils/dataframe/kernels/reduce.h>
+#include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/udaf_registry.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -610,6 +612,13 @@ dftu_scalar dftu_op_run_aggregate(const dftu_op_desc* op, const dftu_series* v,
             return dftu_op_run_aggregate(op, jv, a ? &ja : nullptr, ok);
     }
     if (ok) *ok = 1;
+    // A statistic that returns a plain double cannot say that it refuses `v`.
+    if (v && !is_user_op(op) && DFTU_OP_SIG_RET(op->sig) == DFTU_TOK_F64 &&
+        !dftracer::utils::dataframe::has_numbers(v->type)) {
+        dftracer::utils::dstd::StringView name = op->name;
+        name.remove_prefix(name.rfind('.') + 1);
+        return dftracer::utils::dataframe::refused_reduction(name, v->type);
+    }
     const dftu_op_val* g = a ? a->args : nullptr;
     switch (op->sig) {
         case DFTU_OP_SIG(SCALAR, SERIES, NONE, NONE):

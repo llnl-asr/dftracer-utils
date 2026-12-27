@@ -201,6 +201,30 @@ TEST_CASE("the slices of a group merge in any order to the whole group") {
     } while (std::next_permutation(order.begin(), order.end()));
 }
 
+TEST_CASE("a UDAF is refused only when JSON joins two of its groups") {
+    auto reg = make_udaf<Total>();
+    REQUIRE(reg.has_value());
+    AggSpec udaf{AggOp::Udaf, 0, "u"};
+    udaf.fn = Total::NAME;
+    const Series v = test_types::i64s({1, 2, 4});
+    const dstd::Vector<dstd::String> text{"[0]", "2.5", "[0]"};
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<const Series*> values{&v};
+    for (const bool joins : {true, false}) {
+        CAPTURE(joins);
+        const AggStatePtr st = folded(
+            {udaf}, test_types::f64s({INF, 2.5, joins ? -INF : 3.5}), values);
+        const auto done = agg_accumulate(*st, json, values);
+        CHECK(done.has_value() == !joins);
+        ok(agg_check(*st));
+        const DataFrame out = agg_finalize(*st, "k");
+        const std::int64_t want[] = {1, joins ? 2 : 4, 4, 5};
+        REQUIRE(out.num_rows() == (joins ? 3 : 4));
+        for (std::int64_t i = 0; i < out.num_rows(); ++i)
+            CHECK(out.column("u").data<std::int64_t>()[i] == want[i]);
+    }
+}
+
 TEST_CASE("quantiles of a sorted stream have the bits of the in-memory ones") {
     dstd::Vector<dstd::Vector<double>> groups{{},
                                               {5.0},

@@ -524,8 +524,9 @@ dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
 dftu_series* dftu_dictionary_elementwise(const dftu_series& v,
                                          dftu_series* values);
 
-/// Whether every non-null row of the DICTIONARY `v` holds a code inside its
-/// values column. The wrap and the Bool expansion read codes unchecked.
+/// Whether every non-null row of the DICTIONARY `v`, or of the SELECTION that
+/// an Arrow dictionary with int64 codes is, holds a code inside its values
+/// column. The wrap and the Bool expansion read codes unchecked.
 bool dftu_dictionary_codes_in_range(const dftu_series& v);
 
 /// The seam for an op whose output row i reads only input row i and has one

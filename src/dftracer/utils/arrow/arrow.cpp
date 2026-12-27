@@ -77,9 +77,9 @@ dstd::Result<Series> series_from_arrow(Batch&& batch) {
     ArrowSchema schema;
     ArrowArray array;
     batch.release_into(&schema, &array);
-    Series col = detail::import_series(&schema, &array, nullptr);
+    dstd::Result<Series> col = detail::import_series(&schema, &array, nullptr);
     if (schema.release != nullptr) schema.release(&schema);
-    if (!col.valid())
+    if (col && !col->valid())
         return common::make_error<
             "series_from_arrow: an Arrow type the engine cannot hold">(
             common::ErrorCode::InvalidArgument);
@@ -101,13 +101,14 @@ dstd::Result<DataFrame> dataframe_from_arrow(Batch&& batch) {
         return common::make_error<"dataframe_from_arrow: not a struct array">(
             common::ErrorCode::InvalidArgument);
     }
-    DataFrame df = detail::import_frame(&schema, &array, nullptr);
+    dstd::Result<DataFrame> df = detail::import_frame(&schema, &array, nullptr);
     if (schema.release != nullptr) schema.release(&schema);
-    for (std::size_t i = 0; i < df.columns.size(); ++i) {
-        if (df.columns[i].valid()) continue;
+    if (!df) return df;
+    for (std::size_t i = 0; i < df->columns.size(); ++i) {
+        if (df->columns[i].valid()) continue;
         return common::make_error<
             "dataframe_from_arrow: an Arrow type the engine cannot hold in "
-            "column '{}'">(common::ErrorCode::NotFound, df.names[i]);
+            "column '{}'">(common::ErrorCode::NotFound, df->names[i]);
     }
     return df;
 }

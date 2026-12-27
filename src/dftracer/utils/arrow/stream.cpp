@@ -616,8 +616,11 @@ class StreamCursor final : public dataframe::Cursor {
                         "schema {}">(common::ErrorCode::InvalidArgument, held,
                                      columns));
         }
-        DataFrame frame = detail::import_frame(schema_.get(), &array, nullptr);
+        dstd::Result<DataFrame> read =
+            detail::import_frame(schema_.get(), &array, nullptr);
         if (array.release != nullptr) array.release(&array);
+        if (!read) return fail(dstd::Unexpected(std::move(read.error())));
+        DataFrame& frame = *read;
         for (std::size_t i = 0; i < frame.columns.size(); ++i)
             if (!frame.columns[i].valid())
                 return fail(
@@ -875,17 +878,19 @@ dstd::Result<Series> series_from_arrow_stream(ArrowArrayStream* in) {
         if (in->get_next(in, &array) != 0)
             return stream_error(in, "series_from_arrow_stream: read a batch");
         if (array.release == nullptr) break;
-        Series column = detail::import_series(schema.get(), &array, nullptr);
+        dstd::Result<Series> column =
+            detail::import_series(schema.get(), &array, nullptr);
         if (array.release != nullptr) array.release(&array);
-        if (!column.valid()) return series_type_error();
-        parts.push_back(std::move(column));
+        if (!column) return column;
+        if (!column->valid()) return series_type_error();
+        parts.push_back(std::move(*column));
     }
     if (parts.empty()) {
         nanoarrow::UniqueArray none;
         if (!empty_batch(schema.get(), none)) return series_type_error();
-        Series column =
+        dstd::Result<Series> column =
             detail::import_series(schema.get(), none.get(), nullptr);
-        if (!column.valid()) return series_type_error();
+        if (column && !column->valid()) return series_type_error();
         return column;
     }
     dstd::Result<Series> column = dataframe::chunked_column(std::move(parts));
@@ -924,10 +929,12 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
                 "stream schema {}">(common::ErrorCode::InvalidArgument, held,
                                     columns);
         }
-        DataFrame frame = detail::import_frame(schema.get(), &array, nullptr);
+        dstd::Result<DataFrame> frame =
+            detail::import_frame(schema.get(), &array, nullptr);
         if (array.release != nullptr) array.release(&array);
-        if (auto held = check_columns(frame); !held) return held.error();
-        parts.push_back(std::move(frame));
+        if (!frame) return frame;
+        if (auto held = check_columns(*frame); !held) return held.error();
+        parts.push_back(std::move(*frame));
     }
     if (parts.empty()) {
         nanoarrow::UniqueArray none;
@@ -935,9 +942,10 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
             return common::make_error<
                 "dataframe_from_arrow_stream: an Arrow type the engine cannot "
                 "hold">(common::ErrorCode::InvalidArgument);
-        DataFrame frame =
+        dstd::Result<DataFrame> frame =
             detail::import_frame(schema.get(), none.get(), nullptr);
-        if (auto held = check_columns(frame); !held) return held.error();
+        if (!frame) return frame;
+        if (auto held = check_columns(*frame); !held) return held.error();
         return frame;
     }
     DataFrame out;

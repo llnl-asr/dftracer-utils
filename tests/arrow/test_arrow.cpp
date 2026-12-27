@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/selection_over.h>
 #include <dataframe/string_view_put.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/common/config.h>
@@ -334,18 +335,9 @@ TEST_SUITE("dataframe_arrow_public") {
     TEST_CASE("Exporting outer-fill selection rows gives in-range indices") {
         Series base = Series::strings(
             dftu_utils_test::span_of<dstd::StringView>({"x", "y", "z"}));
-        std::uint8_t mask_bits = 0b101;
-        Series mask = Series::flat(TypeId::Bool, &mask_bits, 3);
         // As if imported from an Arrow dictionary with int64 indices.
-        Series picked = base.filter(mask);
-        picked.handle()->arrow_dictionary = true;
-        arrow::Batch src = test_types::exported(picked);
-        REQUIRE(src.array()->dictionary != nullptr);
-        auto* sel = static_cast<std::int64_t*>(
-            const_cast<void*>(src.array()->buffers[1]));
-        sel[1] = -1;
-        Series filled = test_types::import_series(src.schema(), src.array());
-        REQUIRE(filled.valid());
+        Series filled = selection_over(base, {0, -1});
+        filled.handle()->arrow_dictionary = true;
 
         arrow::Batch a = test_types::exported(filled);
         REQUIRE(test_types::mutable_array(a)->dictionary != nullptr);

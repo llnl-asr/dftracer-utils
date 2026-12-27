@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/vector.h>
 
 // nanoarrow must precede c_api.h: it defines ARROW_FLAG_DICTIONARY_ORDERED,
@@ -11,13 +12,18 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <nanoarrow/nanoarrow.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -1193,17 +1199,19 @@ Series import_dict(const ArrowSchema* schema, const ArrowArray* arr,
     const bool is_signed =
         index_type == TypeId::Int8 || index_type == TypeId::Int16;
     for (std::int64_t i = 0; i < n; ++i) {
-        std::int64_t code = 0;
+        std::uint64_t code = 0;
+        std::memcpy(&code, raw + static_cast<std::size_t>(i) * w, w);
         if (is_signed) {
-            std::int64_t s = 0;
-            std::memcpy(&s, raw + static_cast<std::size_t>(i) * w, w);
-            // Sign-extend from the index width.
+            // Sign-extend from the index width: a negative code is a large one.
             const int shift = static_cast<int>((sizeof(std::int64_t) - w) * 8);
-            code = (s << shift) >> shift;
-        } else {
-            std::memcpy(&code, raw + static_cast<std::size_t>(i) * w, w);
+            code = static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(code << shift) >> shift);
         }
-        codes[i] = static_cast<std::int32_t>(code);
+        // A code past int32 must not wrap into the dictionary: -1 is refused.
+        codes[i] = code > static_cast<std::uint64_t>(
+                              std::numeric_limits<std::int32_t>::max())
+                       ? -1
+                       : static_cast<std::int32_t>(code);
     }
     return Series{col};
 }
@@ -1249,6 +1257,110 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
     return out;
 }
 
+// A nested column of an import and the nested column that holds it.
+struct Holder {
+    const dftu_series& col;
+    const Holder* above;
+};
+
+// One flag per row of the children of `at`: whether a row that is null at no
+// level above holds it.
+dstd::Vector<std::uint8_t> reached_rows(const Holder& at) {
+    const dftu_series& col = at.col;
+    dstd::Vector<std::uint8_t> held;
+    if (at.above != nullptr) held = reached_rows(*at.above);
+    const std::int64_t rows = col.nested.front().series->length;
+    dstd::Vector<std::uint8_t> out(static_cast<std::size_t>(rows), 0);
+    auto offset = [&](std::int64_t i) -> std::int64_t {
+        if (col.has_fields()) return i;
+        if (col.type == TypeId::FixedSizeList) return i * col.fixed_size();
+        const std::uint8_t* offsets = col.offsets.data();
+        return col.wide_offsets()
+                   ? reinterpret_cast<const std::int64_t*>(offsets)[i]
+                   : reinterpret_cast<const std::int32_t*>(offsets)[i];
+    };
+    for (std::int64_t i = 0; i < col.length; ++i) {
+        if (!held.empty() && held[static_cast<std::size_t>(i)] == 0) continue;
+        if (!dataframe::own_valid(col, i)) continue;
+        const std::int64_t end = std::min(offset(i + 1), rows);
+        for (std::int64_t k = offset(i); k < end; ++k)
+            out[static_cast<std::size_t>(k)] = 1;
+    }
+    return out;
+}
+
+// Makes each row of `col` null that `reached` leaves out.
+void drop_unreached(dftu_series& col, dstd::Span<const std::uint8_t> reached) {
+    dstd::Vector<std::uint8_t> valid(reached.size());
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < col.length; ++i) {
+        const auto row = static_cast<std::size_t>(i);
+        valid[row] = reached[row] != 0 && dataframe::own_valid(col, i);
+        nulls += valid[row] == 0;
+    }
+    col.validity =
+        dataframe::copy_bitmap(dataframe::bitmap_of(valid).data(), col.length);
+    col.null_count = nulls;
+}
+
+dstd::Unexpected<dstd::Error> outside_code(const dftu_series& col,
+                                           dstd::StringView label) {
+    const std::int64_t entries = col.child()->length;
+    const bool wide = col.encoding == Encoding::Selection;
+    std::int64_t row = 0;
+    std::int64_t code = 0;
+    for (; row < col.length; ++row) {
+        code =
+            wide ? reinterpret_cast<const std::int64_t*>(col.data.data())[row]
+                 : reinterpret_cast<const std::int32_t*>(col.data.data())[row];
+        if (dataframe::own_valid(col, row) && (code < 0 || code >= entries))
+            break;
+    }
+    return common::make_error<
+        "arrow import: {}: the code of row {} is outside its dictionary of {} "
+        "values">(common::ErrorCode::InvalidArgument, label, row, entries);
+}
+
+// Refuses a dictionary code outside its dictionary, at any depth of `col`: no
+// kernel checks it again. A producer leaves code 0 under a null struct or list
+// row, also over an empty dictionary, so such a row becomes null.
+dstd::Result<void> check_codes(dftu_series& col, dstd::StringView label,
+                               const Holder* above) {
+    if (is_dict_encoded(col)) {
+        if (!dftu_dictionary_codes_in_range(col)) {
+            if (above != nullptr) drop_unreached(col, reached_rows(*above));
+            if (above == nullptr || !dftu_dictionary_codes_in_range(col))
+                return outside_code(col, label);
+        }
+        return check_codes(*col.child(), label, nullptr);
+    }
+    const Holder here{col, above};
+    for (dftu_nested& part : col.nested) {
+        const dstd::String name =
+            col.has_fields() ? dstd::fmt<"{} field '{}'">(label, part.name)
+                             : dstd::String(label);
+        if (auto ok = check_codes(*part.series, name, &here); !ok) return ok;
+    }
+    return {};
+}
+
+// A column of `schema`, checked; an invalid Series for a type the engine
+// cannot hold. A row that `held` leaves out is null; empty: every row is held.
+dstd::Result<Series> import_column(const ArrowSchema* schema,
+                                   const ArrowArray* array,
+                                   const dstd::SharedPtr<void>& owner,
+                                   dstd::Span<const std::uint8_t> held) {
+    Series col = import_any(schema, array, owner);
+    if (!col.valid()) return col;
+    if (!held.empty()) drop_unreached(*col.handle(), held);
+    const char* name = schema->name != nullptr ? schema->name : "";
+    if (auto ok =
+            check_codes(*col.handle(), dstd::fmt<"column '{}'">(name), nullptr);
+        !ok)
+        return ok.error();
+    return col;
+}
+
 // An imported array plus whatever else must outlive its buffers: the IPC file
 // mapping, a caller's bytes, or a sibling struct, any of which can have a
 // shorter lifetime than the array itself.
@@ -1275,14 +1387,15 @@ dstd::SharedPtr<ArrayOwner> adopt_array(ArrowArray* array,
 
 namespace detail {
 
-Series import_series(const ArrowSchema* schema, ArrowArray* array,
-                     dstd::SharedPtr<void> keep) {
+dstd::Result<Series> import_series(const ArrowSchema* schema, ArrowArray* array,
+                                   dstd::SharedPtr<void> keep) {
     dstd::SharedPtr<ArrayOwner> owner = adopt_array(array, std::move(keep));
-    return import_any(schema, &owner->array, owner);
+    return import_column(schema, &owner->array, owner, {});
 }
 
-DataFrame import_frame(const ArrowSchema* schema, ArrowArray* array,
-                       dstd::SharedPtr<void> keep) {
+dstd::Result<DataFrame> import_frame(const ArrowSchema* schema,
+                                     ArrowArray* array,
+                                     dstd::SharedPtr<void> keep) {
     ArrowSchemaView view;
     ArrowError error;
     if (ArrowSchemaViewInit(&view, schema, &error) != NANOARROW_OK)
@@ -1290,13 +1403,33 @@ DataFrame import_frame(const ArrowSchema* schema, ArrowArray* array,
     if (view.type != NANOARROW_TYPE_STRUCT) return DataFrame{};
 
     dstd::SharedPtr<ArrayOwner> owner = adopt_array(array, std::move(keep));
+    // A frame has no rows of its own: the window and the nulls of the struct go
+    // to each column.
+    const ArrowArray& root = owner->array;
+    const Series rows{begin_import(TypeId::Struct, &root)};
+    import_validity(rows.handle(), &root, owner);
+    dstd::Vector<std::uint8_t> held;
+    if (rows.handle()->null_count > 0) {
+        held.resize(static_cast<std::size_t>(root.length));
+        for (std::int64_t i = 0; i < root.length; ++i)
+            held[static_cast<std::size_t>(i)] =
+                dataframe::own_valid(*rows.handle(), i);
+    }
     DataFrame df;
     df.names.reserve(static_cast<std::size_t>(schema->n_children));
     df.columns.reserve(static_cast<std::size_t>(schema->n_children));
     for (std::int64_t i = 0; i < schema->n_children; ++i) {
         const ArrowSchema* cs = schema->children[i];
         df.names.emplace_back(cs->name != nullptr ? cs->name : "");
-        df.columns.push_back(import_any(cs, owner->array.children[i], owner));
+        const ArrowArray* child = root.children[i];
+        ArrowArray window;
+        if (root.offset != 0 || child->length != root.length) {
+            window = child_window(child, root.offset, root.length);
+            child = &window;
+        }
+        dstd::Result<Series> column = import_column(cs, child, owner, held);
+        if (!column) return column.error();
+        df.columns.push_back(std::move(*column));
     }
     import_frame_metadata(schema, df);
     return df;

@@ -534,18 +534,20 @@ Install the project's pre-commit hooks:
 
    ./scripts/git-hooks.sh install
 
-The pre-commit hook runs:
+The pre-commit hook runs the style checks of CI on the staged files, and the
+pre-push hook runs them on what the pushed commits change against
+``origin/develop``:
 
-- **C/C++**: ``clang-format`` on staged ``.c/.cpp/.h/.hpp`` files
-- **Python**: ``ruff check``, ``ruff format --check``, and ``ty check`` on staged ``.py/.pyi`` files
-- **Web UI**: ``prettier``, ``eslint``, and ``tsc`` type-check when ``web/`` files are staged
+- **C/C++**: ``clang-format``
+- **Python**: ``ruff format``, ``ruff check`` and ``ty check``
+- **Web UI**: ``prettier``, ``eslint`` and the ``tsc`` type check
 
-The pre-push hook checks the format of the C/C++ and Python files that the
-pushed commits change against ``origin/develop``.
+The hooks change none of your files. When a file has the wrong format, the hook
+stops and gives the command that fixes it.
 
-Python checks require ``uvx`` or ``ruff`` in PATH; web checks require Node/``npm``
-and ``web/node_modules``. Both are skipped gracefully if their tools are not
-available, so the C++ workflow is unaffected.
+The Python checks need ``uvx`` in PATH, and the web checks need ``npm`` and
+``web/node_modules`` (``npm ci`` in ``web/``). When the files need a check and
+its tool is missing, the hook stops and names the tool.
 
 To keep ``git blame`` pointing at the real authors, turn on the list of
 formatting-only commits:

@@ -828,19 +828,6 @@ class CoroTask {
     bool done() const noexcept { return coro_handle_ && coro_handle_.done(); }
 
     /**
-     * Resume coroutine execution (manual control)
-     * Only resume if not already done
-     */
-    void resume() {
-        if (coro_handle_ && !coro_handle_.done()) {
-            memory::detail::Scope scope{
-                memory::detail::Manager::get().general()};
-            coro_handle_.promise().started = true;
-            coro_handle_.resume();
-        }
-    }
-
-    /**
      * Get result (blocking, for non-coroutine callers)
      * Resumes coroutine until completion
      *
@@ -870,7 +857,8 @@ class CoroTask {
     }
 
     /**
-     * Get coroutine handle (for advanced use)
+     * Get coroutine handle (for advanced use). A task that parked on a wait is
+     * resumed by that wait, so the caller must not resume or destroy it.
      */
     std::coroutine_handle<promise_type> handle() const noexcept {
         return coro_handle_;

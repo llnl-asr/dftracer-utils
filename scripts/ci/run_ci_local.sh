@@ -133,7 +133,7 @@ if [ "${IN_CONTAINER}" -eq 1 ]; then
       test)
         cmake --preset tests
         cmake --build --preset tests
-        ctest --preset tests --output-on-failure ;;
+        ctest --preset tests -j "$(nproc)" --output-on-failure ;;
       test-py)
         if [ "${RUN_TY}" -eq 1 ]; then make test-py RUN_TY=1; else make test-py; fi ;;
       test-single)

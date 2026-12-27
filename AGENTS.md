@@ -18,7 +18,7 @@ uvx ruff check python/ tests/python/ && uvx ruff format --check benchmarks docs 
 uvx ty check python/
 # C and C++ format only (clang-format). Python uses the ruff lines above; web uses npm.
 make format            # apply
-make check-format      # verify; the pre-push hook runs it
+make check-format      # verify; the pre-push hook checks the files that the pushed commits change
 # Web viewer
 cd web && npm ci && npm run test && npm run typecheck && npm run lint && npm run format:check && npm run build
 # Docs; this also generates the Doxygen XML. Never run `doxygen` by hand.

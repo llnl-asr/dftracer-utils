@@ -245,7 +245,8 @@ jobs:
           watch_pid=$!
           trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
           read -r -a shard_args <<<"$CTEST_ARGS"
-          ctest --preset tests "${shard_args[@]}"
+          # Before CMake 3.29 the "jobs": 0 of the preset starts every test at once.
+          ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" "${shard_args[@]}"
 
       - name: Run Python tests (with venv)
         if: "matrix.shard == 1 && !(inputs.os == 'ubuntu-22.04' || inputs.os == 'macos-latest')"

@@ -116,6 +116,8 @@ The pre-commit hook runs:
 - **Python**: `ruff check`, `ruff format --check`, and `ty check` on staged `.py/.pyi` files (requires `uvx` or `ruff` in PATH; skipped gracefully if not available)
 - **Web UI**: `prettier`, `eslint`, and `tsc` type-check when `web/` files are staged (requires Node/`npm` and `web/node_modules`; skipped gracefully if either is missing)
 
+The pre-push hook checks the format of the C/C++ and Python files that the pushed commits change against `origin/develop`.
+
 ## Web UI
 
 The trace viewer web UI lives in `web/` (SolidJS + Vite). It is built into two

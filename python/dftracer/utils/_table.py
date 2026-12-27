@@ -29,7 +29,7 @@ from ._convert import (
     null_mask,
     texts,
 )
-from ._dataframe import DataFrame, _bound
+from ._dataframe import DataFrame, _bound, _category_marks, _ordered_marks
 from ._enums import DType, unit_letters
 from ._sink import _raw_columns
 
@@ -312,8 +312,12 @@ def _prepare_native(df: DataFrame, name: str, meta: Meta | None) -> Header:
     if len(set(names)) != len(names):
         raise ValueError(f"table {name!r}: duplicate field names {names}")
     fields: list[dict[str, object]] = []
+    marks = _category_marks(df)
     for col in names:
         native = _one_dictionary(_column(df, col))
+        if col in marks and _holds_labels(col, native, marks[col]):
+            fields.append({"name": col, **marks[col][0]})
+            continue
         t = DType(native.type)
         nulls = native.null_count > 0
         field: dict[str, object] = {"name": col}
@@ -493,6 +497,28 @@ def _restore_category(name: str, native: Series, field: dict[str, Any]) -> pd.Ca
     return pd.Categorical.from_codes(
         codes_out, categories=categories, ordered=bool(field.get("ordered", False))
     )
+
+
+def _holds_labels(name: str, native: Series, mark: tuple[Any, DType]) -> bool:
+    """Whether each value of ``native`` is a label of the category ``mark``. An
+    op such as a fill can give a column a value that is none."""
+    field, dtype = mark
+    if native.dtype != dtype or not _fits(name, native, field):
+        return False
+    labels = {_FLOAT_TEXT.get(c, c) if native.dtype.is_float else c for c in field["categories"]}
+    return labels.issuperset(native.drop_nulls().unique().to_list())
+
+
+def _ordered_category(name: str, native: Series, mark: tuple[Any, DType]) -> pd.Categorical | None:
+    """``native`` as the ordered category ``mark``, or None when it holds a value
+    that is no label."""
+    field, dtype = mark
+    if native.dtype != dtype or not _fits(name, native, field):
+        return None
+    try:
+        return _restore_category(name, native, field)
+    except ValueError:
+        return None
 
 
 def _resolved(name: str, field: dict[str, Any]) -> Dtype:
@@ -777,6 +803,8 @@ def _with_header(frame: DataFrame, header: Header) -> DataFrame:
     if index_fields:
         frame = _bound(_ext.DataFrame.with_index(frame, index_fields))
     frame._table_header = header
+    if ordered := _ordered_marks(frame, header["fields"]):
+        frame._marks = {**(getattr(frame, "_marks", None) or {}), **ordered}
     return frame
 
 

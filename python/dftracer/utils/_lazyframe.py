@@ -21,6 +21,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Collection,
     Generic,
     Iterable,
     Iterator,
@@ -60,7 +61,11 @@ from ._dataframe import (
     JoinHow,
     WindowSpec,
     _agreed_marks,
+    _held_marks,
+    _is_category,
+    _is_label,
     _moved_marks,
+    _once,
     as_names,
     single_index,
 )
@@ -142,7 +147,7 @@ def _as_plan(other: object) -> LazyFrame:
 def _inside(outer: LazyFrame, plan: LazyFrame) -> LazyFrame:
     """``plan`` as an operand of ``outer``: the first look at the columns of a
     trace can scan it whole, so it keeps to the memory budget of ``outer``."""
-    return plan._new(_ext.LazyFrame._reads_within(plan, outer))
+    return plan._rows(_ext.LazyFrame._reads_within(plan, outer))
 
 
 _NO_STATE: tuple[None, None] = (None, None)
@@ -283,16 +288,28 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             gone = set(names)
             self._marks = {n: m for n, m in marks.items() if n not in gone}
 
-    def _move_marks(self, mapping: Mapping[str, str]) -> None:
-        """The kind pandas held each renamed column with goes to its new name."""
-        if marks := getattr(self, "_marks", None):
-            self._marks = _moved_marks(marks, mapping)
-
-    def _new(self, out: LazyFrame) -> LazyFrame:
-        """A plan built from this one, on this plan's runtime, with the kinds
-        pandas held its columns with (a column of another type has none)."""
-        out._st = getattr(self, "_st", _NO_STATE)
+    def _renamed(self, out: LazyFrame, mapping: Mapping[str, str]) -> LazyFrame:
+        """:meth:`_rows` for the rename ``mapping``, each kind under the new
+        name of its column."""
+        self._rows(out)
+        if marks := self._marks:
+            out._marks = _moved_marks(marks, mapping, _ext.LazyFrame.schema(self))
         return out
+
+    def _new(self, out: LazyFrame, kept: Collection[str] = ()) -> LazyFrame:
+        """A plan built from this one, on this plan's runtime, with the kinds
+        pandas held its columns with (a column of another type has none). Only
+        the columns ``kept`` stay ordered categories (see ``_Kind``)."""
+        runtime, marks = getattr(self, "_st", _NO_STATE)
+        if marks:
+            marks = {n: m for n, m in marks.items() if n in kept or not _is_category(m)}
+        out._st = (runtime, marks)
+        return out
+
+    def _rows(self, out: LazyFrame, written: Collection[str] = ()) -> LazyFrame:
+        """:meth:`_new` for a step that keeps, drops or moves whole rows, or
+        drops whole columns, and writes no column but ``written``."""
+        return self._new(out, set(self._marks or ()).difference(written))
 
     # -- the index: named columns, or the row position -------------------------
     def _index_names(self) -> list[str]:
@@ -308,7 +325,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         current = self._index_unless_waiting()
         if current is None:
             names, append = owned("set_index", (names, append), True)
-            out = self._later("set_index", LazyFrame.set_index, (names,), {"append": append})
+            out = self._later("set_index", LazyFrame.set_index, (names,), {"append": append}, ())
             # The plan the step gives knows its index until another step is added.
             if append is False and (
                 type(names) is str
@@ -328,14 +345,13 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             if current:
                 gone = [n for n in current if n not in keys]
                 if gone:
-                    plan = self._new(_ext.LazyFrame.drop(self, gone))
-            return self._new(_ext.LazyFrame.with_index(plan, keys))
+                    plan = self._without(gone)
+            return plan._rows(_ext.LazyFrame.with_index(plan, keys))
         if current:
-            return self._new(_ext.LazyFrame.with_index(self, [*current, *keys]))
+            return self._rows(_ext.LazyFrame.with_index(self, [*current, *keys]))
         first = default_name(0)
-        return self._new(
-            _ext.LazyFrame.with_index(_ext.LazyFrame.with_row_index(self, first), [first, *keys])
-        )
+        plan = self.with_row_index(first)
+        return plan._rows(_ext.LazyFrame.with_index(plan, [first, *keys]))
 
     def reset_index(self, drop: bool = False) -> LazyFrame:
         """Forget the index columns (kept as plain columns unless ``drop``);
@@ -344,27 +360,28 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         if not names:
             if names is None:
                 return self._later("reset_index", LazyFrame.reset_index, (), {"drop": drop})
-            return self if drop else self._new(_ext.LazyFrame.with_row_index(self, "index"))
+            return self if drop else self.with_row_index()
         return self._reset_named(names, drop)
 
     def _reset_named(self, names: list[str], drop: bool) -> LazyFrame:
         if drop:
-            return self._new(_ext.LazyFrame.drop(self, names))
+            return self._without(names)
         columns = self.columns
         shown = [shown_name(names, i) for i in range(len(names))]
         if shown == names:
             plan = self
             if columns[: len(names)] != names or not self._schema_complete():
-                plan = self._new(_ext.LazyFrame._to_front(self, names))
-            return self._new(_ext.LazyFrame.with_index(plan, []))
+                plan = self._rows(_ext.LazyFrame._to_front(self, names))
+            return self._rows(_ext.LazyFrame.with_index(plan, []))
         visible = [c for c in columns if c not in names]
         if len(set(shown)) != len(shown) or any(s in visible for s in shown):
             clash = next(s for s in shown if s in visible or shown.count(s) > 1)
             raise ValueError(f"cannot insert {clash}, already exists")
         renamed = {a: b for a, b in zip(names, shown) if a != b}
-        plan = self._new(_ext.LazyFrame.rename_columns(self, list(renamed), list(renamed.values())))
-        plan = self._new(_ext.LazyFrame._to_front(plan, shown))
-        return self._new(_ext.LazyFrame.with_index(plan, []))
+        native = _ext.LazyFrame.rename_columns(self, list(renamed), list(renamed.values()))
+        plan = self._renamed(native, renamed)
+        plan = plan._rows(_ext.LazyFrame._to_front(plan, shown))
+        return plan._rows(_ext.LazyFrame.with_index(plan, []))
 
     @property
     def iloc(self) -> LazyILoc:
@@ -470,18 +487,21 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         build: Callable[..., LazyFrame],
         args: tuple[object, ...] = (),
         kwargs: Mapping[str, object] | None = None,
+        written: Collection[str] | None = None,
     ) -> LazyFrame:
         """A plan that runs ``build(plan, *args, **kwargs)`` on the frame this
         plan collects to, once it runs, and goes on from the plan ``build``
         returns. The arguments are kept as :func:`owned` copies, the only thing
         a step keeps of what the caller gave: ``build`` must be a function of
-        its own, holding nothing but these."""
+        its own, holding nothing but these. ``written`` is as in :meth:`_rows`
+        for a step of that sort."""
         kept_args, kept_kwargs = owned(label, (args, {} if kwargs is None else dict(kwargs)), True)
 
         def run(plan: LazyFrame) -> LazyFrame:
             return build(plan, *kept_args, **kept_kwargs)
 
-        return self._new(_ext.LazyFrame._defer(self, label, lambda plan: run(self._new(plan))))
+        out = _ext.LazyFrame._defer(self, label, lambda plan: run(self._rows(plan)))
+        return self._new(out) if written is None else self._rows(out, written)
 
     def _later_frame(
         self,
@@ -557,7 +577,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         if not _has_undeclared(self):
             return self
         named = _ext.TraceViewer._name_scan_columns(self, list(dict.fromkeys(names)), False, True)
-        return self if named is None else self._new(named)
+        return self if named is None else self._rows(named)
 
     def _emit(self, expr: Expr, op: str, ast: list[tuple[object, ...]]) -> LazyFrame:
         """Writes ``expr`` to ``ast`` over this plan's columns and returns the
@@ -597,18 +617,18 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         if _plan_waits(self):
             predicate = owned("filter", predicate)
             if self._waits_for(as_expr(predicate)):
-                return self._later("filter", LazyFrame.filter, (predicate,))
+                return self._later("filter", LazyFrame.filter, (predicate,), written=())
         expr = as_expr(predicate)
         plan, expr, temps = self._lowered(expr, "filter")
         ast: list[tuple[object, ...]] = []
         plan = plan._emit(expr, "filter", ast)
-        out = plan._new(_ext.LazyFrame.filter(plan, ast))
+        out = plan._rows(_ext.LazyFrame.filter(plan, ast))
         return out.drop(temps) if temps else out
 
     def with_column(self, name: str, expr: Expr) -> LazyFrame:
         """Add or replace column ``name`` with ``expr``."""
         if _plan_waits(self):
-            return self._later("with_column", LazyFrame.with_column, (name, expr))
+            return self._later("with_column", LazyFrame.with_column, (name, expr), written=(name,))
         expr = as_expr(expr)
         if isinstance(expr, Lit) and expr.value is None:
             # A bare null is a String column, as the eager frame gives.
@@ -616,7 +636,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         plan, expr, temps = self._lowered(expr, "with_column", (name,))
         ast: list[tuple[object, ...]] = []
         plan = plan._emit(expr, "with_column", ast)
-        out = plan._new(_ext.LazyFrame.with_column(plan, name, ast))
+        out = plan._rows(_ext.LazyFrame.with_column(plan, name, ast), (name,))
         if out._st[1]:
             out._forget_marks((name,))
         return out.drop(temps) if temps else out
@@ -655,7 +675,8 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         for name, expr in pairs:
             if expr is not None:
                 out = out.with_column(name, expr)
-        return out._new(_ext.LazyFrame.select(out, [name for name, _ in pairs]))
+        names = [name for name, _ in pairs]
+        return out._new(_ext.LazyFrame.select(out, names), _once(names))
 
     def _schema_complete(self) -> bool:
         """Whether the schema lists every column the plan can produce. A trace
@@ -674,7 +695,11 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             schema = self._resolve("drop")
             for n in dropped:
                 schema(n)
-        return self._new(_ext.LazyFrame.drop(self, dropped))
+        return self._without(dropped)
+
+    def _without(self, names: list[str]) -> LazyFrame:
+        """This plan without the columns ``names``."""
+        return self._rows(_ext.LazyFrame.drop(self, names), names)
 
     def rename(self, names: Sequence[str] | Mapping[str, str]) -> LazyFrame:
         """Rename columns: a ``{old: new}`` mapping (pandas / polars), which
@@ -686,40 +711,42 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
                 missing = [k for k in names if k not in current]
                 if missing:
                     raise KeyError(f"rename: no column named {missing[0]!r}")
-            out = self._new(_ext.LazyFrame.rename_columns(self, list(names), list(names.values())))
-            out._move_marks(names)
-            return out
-        out = self._new(_ext.LazyFrame.rename(self, list(names)))
+            native = _ext.LazyFrame.rename_columns(self, list(names), list(names.values()))
+            return self._renamed(native, names)
+        native = _ext.LazyFrame.rename(self, list(names))
         current = list(_ext.LazyFrame.schema(self))
         if len(current) == len(names):
-            out._move_marks(dict(zip(current, names)))
-        else:
-            out._forget_marks(current)
+            return self._renamed(native, dict(zip(current, names)))
+        out = self._new(native)
+        out._forget_marks(current)
         return out
 
     def slice(self, offset: int, length: int) -> LazyFrame:
         """The row window ``[offset, offset + length)``."""
-        return self._new(_ext.LazyFrame.slice(self, offset, length))
+        return self._rows(_ext.LazyFrame.slice(self, offset, length))
 
     def head(self, n: int = 5) -> LazyFrame:
         """The first ``n`` rows."""
-        return self._new(_ext.LazyFrame.head(self, n))
+        return self._rows(_ext.LazyFrame.head(self, n))
 
     def tail(self, n: int = 5) -> LazyFrame:
         """The last ``n`` rows."""
-        return self._new(_ext.LazyFrame.tail(self, n))
+        return self._rows(_ext.LazyFrame.tail(self, n))
 
     def drop_nulls(self) -> LazyFrame:
         """Drop rows holding any null."""
-        return self._new(_ext.LazyFrame.drop_nulls(self))
+        return self._rows(_ext.LazyFrame.drop_nulls(self))
 
     def fill_null(self, value: Value) -> LazyFrame:
         """Fill nulls in every column with ``value``."""
-        return self._new(_ext.LazyFrame.fill_null(self, value))
+        return self._rows(
+            _ext.LazyFrame.fill_null(self, value),
+            [n for n, m in (self._marks or {}).items() if not _is_label(m, value)],
+        )
 
     def drop_nans(self) -> LazyFrame:
         """Drop rows holding a NaN in a float column (a null is not a NaN)."""
-        return self._new(_ext.LazyFrame.drop_nans(self))
+        return self._rows(_ext.LazyFrame.drop_nans(self))
 
     def fill_nan(self, value: int | float | None) -> LazyFrame:
         """Replace the NaN of every float column with ``value`` (null for
@@ -784,17 +811,17 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         """Every ``n``-th row from ``offset`` (polars ``gather_every``)."""
         names = self._index_unless_waiting()
         if names is None:
-            return self._later("gather_every", LazyFrame.gather_every, (n, offset))
+            return self._later("gather_every", LazyFrame.gather_every, (n, offset), written=())
         if n < 1:
             raise ValueError("gather_every: n must be at least 1")
         index = free_name("__dftu_row__", self.columns)
         step = (col(index) - offset) / n
         keep = (col(index) >= offset) & (step == step.floor())
         if not names:
-            return self._new(_ext.LazyFrame.with_row_index(self, index)).filter(keep).drop(index)
-        plain = self._new(_ext.LazyFrame.with_index(self, []))
-        out = self._new(_ext.LazyFrame.with_row_index(plain, index)).filter(keep).drop(index)
-        return out._new(_ext.LazyFrame.with_index(out, names))
+            return self.with_row_index(index).filter(keep).drop(index)
+        plain = self._rows(_ext.LazyFrame.with_index(self, []))
+        out = plain.with_row_index(index).filter(keep).drop(index)
+        return out._rows(_ext.LazyFrame.with_index(out, names))
 
     def remove(self, predicate: Expr) -> LazyFrame:
         """The rows where ``predicate`` is not true: false and null rows stay
@@ -807,7 +834,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
     def with_row_index(self, name: str = "index") -> LazyFrame:
         """Prepend an Int64 row-index column."""
-        return self._new(_ext.LazyFrame.with_row_index(self, name))
+        return self._rows(_ext.LazyFrame.with_row_index(self, name), (name,))
 
     def null_count(self) -> LazyFrame:
         """A one-row frame of each column's null count."""
@@ -918,7 +945,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
     def topk(self, name: str, k: int, largest: bool = True) -> LazyFrame:
         """The ``k`` rows with the largest (or smallest) ``name`` values."""
-        return self._new(_ext.LazyFrame.topk(self, name, k, largest))
+        return self._rows(_ext.LazyFrame.topk(self, name, k, largest))
 
     def group_by(
         self, key: str | Sequence[str] | None = None, *aggs: str, dropna: bool = True
@@ -965,7 +992,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             return LazyGroupBy(plan, keys, dropna=dropna).agg(*rest)
         if undeclared:
             plan = plan._with_scan_names(_agg_columns(rest))
-        out = plan._new(_ext.LazyFrame.group_by(plan, keys, rest))
+        out = plan._new(_ext.LazyFrame.group_by(plan, keys, rest), keys)
         return _drop_null_key_groups(out, keys) if dropna else out
 
     @_after_input("reduce", typed=True)
@@ -982,7 +1009,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         index = self.index_names()
         if not index:
             return self
-        return self._new(_ext.LazyFrame.drop(self, list(index)))
+        return self._without(list(index))
 
     def agg(
         self, func: AggForm | None = None, axis: int | str = 0, **named: AggKeyword
@@ -999,7 +1026,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     def sort_by(self, name: str, descending: bool = False, nulls_last: bool = True) -> LazyFrame:
         """Sort by one column (external merge sort, bounded memory)."""
         plan = self._with_scan_names([name])
-        return plan._new(_ext.LazyFrame.sort_by(plan, name, descending, nulls_last))
+        return plan._rows(_ext.LazyFrame.sort_by(plan, name, descending, nulls_last))
 
     def gather(self, indices: Sequence[int]) -> LazyFrame:
         """Keep the rows at ``indices`` (any order, repeats allowed); ``take``
@@ -1007,17 +1034,17 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         the indices apply. An index outside the frame, a negative one too, is
         an error when the plan runs; the eager ``DataFrame.gather`` gives a
         null row for a negative index."""
-        return self._new(_ext.LazyFrame.take(self, list(indices)))
+        return self._rows(_ext.LazyFrame.take(self, list(indices)))
 
     def filter_mask(self, mask: Series) -> LazyFrame:
         """Keep rows where the precomputed Bool ``mask`` is true, aligned by
         position to this frame's rows. A mask with rows that is not Bool raises
         ``TypeError`` here; one of another length raises when the plan runs."""
-        return self._new(_ext.LazyFrame.filter_mask(self, mask))
+        return self._rows(_ext.LazyFrame.filter_mask(self, mask))
 
     def reverse(self) -> LazyFrame:
         """Rows in reverse order. Not streaming."""
-        return self._new(_ext.LazyFrame.reverse(self))
+        return self._rows(_ext.LazyFrame.reverse(self))
 
     def sort_by_multi(
         self,
@@ -1028,7 +1055,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         """Stable lexicographic sort by several key columns. A single flag
         broadcasts; a sequence maps one flag per name."""
         plan = self._with_scan_names(names)
-        return plan._new(_ext.LazyFrame.sort_by_multi(plan, list(names), descending, nulls_last))
+        return plan._rows(_ext.LazyFrame.sort_by_multi(plan, list(names), descending, nulls_last))
 
     def sort(
         self,
@@ -1044,8 +1071,8 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         names = [by] if isinstance(by, str) else list(by)
         plan = self._with_scan_names(names)
         if isinstance(by, str) and isinstance(descending, bool) and isinstance(nulls_last, bool):
-            return plan._new(_ext.LazyFrame.sort_by(plan, by, descending, nulls_last))
-        return plan._new(_ext.LazyFrame.sort_by_multi(plan, names, descending, nulls_last))
+            return plan._rows(_ext.LazyFrame.sort_by(plan, by, descending, nulls_last))
+        return plan._rows(_ext.LazyFrame.sort_by_multi(plan, names, descending, nulls_last))
 
     def sort_values(
         self,
@@ -1093,7 +1120,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             extra = [n for n in _ext.LazyFrame.schema(right) if n not in left_names]
         if extra:
             held = _ext.TraceViewer._name_scan_columns(plan, extra, True)
-            plan = plan if held is None else plan._new(held)
+            plan = plan if held is None else plan._rows(held)
         return plan._new(
             _ext.LazyFrame.join(
                 plan,
@@ -1128,9 +1155,9 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         column (the index columns included) or on ``subset``. The pandas
         :meth:`drop_duplicates` leaves the index columns out of the key."""
         if subset is None:
-            return self._new(_ext.LazyFrame.unique(self, None))
+            return self._rows(_ext.LazyFrame.unique(self, None))
         plan = self._with_scan_names(as_names(subset)) if _has_undeclared(self) else self
-        return plan._new(_ext.LazyFrame.unique(plan, subset))
+        return plan._rows(_ext.LazyFrame.unique(plan, subset))
 
     def drop_duplicates(self, subset: str | Sequence[str] | None = None) -> LazyFrame:
         """The pandas ``drop_duplicates``: distinct rows keyed on ``subset`` or,
@@ -1145,18 +1172,18 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             plan = self._with_scan_names(as_names(subset))
         out = _ext.LazyFrame._drop_duplicates(plan, subset)
         assert out is not None
-        return plan._new(out)
+        return plan._rows(out)
 
     def sample(self, n: int, seed: int = 0) -> LazyFrame:
         """A deterministic ``n``-row sample."""
-        return self._new(_ext.LazyFrame.sample(self, n, seed))
+        return self._rows(_ext.LazyFrame.sample(self, n, seed))
 
     def head_by(self, keys: str | Sequence[str], n: int) -> LazyFrame:
         """For each distinct ``keys`` tuple, the first ``n`` rows with that
         key, in input order. A null key is its own key; equal numbers are one
         key. Streams, holding one counter per distinct key."""
         plan = self._with_scan_names(as_names(keys))
-        return plan._new(_ext.LazyFrame.head_by(plan, keys, n))
+        return plan._rows(_ext.LazyFrame.head_by(plan, keys, n))
 
     def is_duplicated(self) -> LazyFrame:
         """One Bool column: true where the whole row is duplicated."""
@@ -1200,11 +1227,11 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     def memory_budget(self, nbytes: int) -> LazyFrame:
         """Out-of-core spill budget for the pipeline breakers (bytes). 0 means
         auto (~1/3 of memory); a huge value disables spilling."""
-        return self._new(_ext.LazyFrame.memory_budget(self, nbytes))
+        return self._rows(_ext.LazyFrame.memory_budget(self, nbytes))
 
     def auto_spill(self) -> LazyFrame:
         """Set the spill budget to ~1/3 of available memory."""
-        return self._new(_ext.LazyFrame.auto_spill(self))
+        return self._rows(_ext.LazyFrame.auto_spill(self))
 
     def collect(self, batch_size: int = 0) -> DataFrame:
         """Run the pipeline and materialize a :class:`DataFrame`. ``batch_size``
@@ -1212,8 +1239,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         auto, and runs a resident source whole-column, as the eager path."""
         out = _ext.LazyFrame.collect(self, batch_size, self._runtime)
         if marks := getattr(self, "_marks", None):
-            have = set(out._names())
-            out._marks = {n: m for n, m in marks.items() if n in have}
+            out._marks = _held_marks(marks, out._names())
         return out
 
     def collect_async(self, batch_size: int = 0) -> TaskHandle[DataFrame]:
@@ -1646,7 +1672,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         return {n: d for n, d in schema.items() if n not in self._keys}
 
     def _grouped(self, native: LazyFrame) -> LazyFrame:
-        out = self._source._new(native)
+        out = self._source._new(native, self._keys)
         return _drop_null_key_groups(out, self._keys) if self._dropna else out
 
     @property

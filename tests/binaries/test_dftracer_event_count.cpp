@@ -346,6 +346,52 @@ TEST_SUITE("DFTracerEventCount") {
         CHECK(!dir_has_dftindex(dir.path()));
     }
 
+    TEST_CASE("a file with no gzip start that holds records is counted") {
+        auto binary = find_event_count_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
+
+        dftu_utils_test::OneTrace one(10);
+        dftu_utils_test::ScopedTestDir dir("event_count_no_magic");
+        dstd::Path file = dir.file("odd.pfw.gz");
+        dstd::String text = "[\n";
+        int expected = 10;
+        SUBCASE("plain text named .pfw.gz") {
+            text += event_line(1, "X") + "\n" + event_line(2, "X") + "\n";
+            expected = 12;
+        }
+        SUBCASE("plain text named .pfw") {
+            file = dir.file("odd.pfw");
+            text += event_line(1, "X") + "\n";
+            expected = 11;
+        }
+        SUBCASE("only metadata") {
+            for (int i = 0; i < 3; ++i) text += event_line(i, "M") + "\n";
+        }
+        SUBCASE("a first line that is not whole yet") {
+            text = event_line(1, "X").substr(0, 20);
+        }
+        SUBCASE("a first line after spaces that is not whole yet") {
+            text = "\n  " + event_line(1, "X").substr(0, 20);
+        }
+        SUBCASE("only a bracket") {}
+        SUBCASE("no bytes") { text.clear(); }
+        SUBCASE("a gzip member after other bytes") {
+            const auto member = dstd::fs::read_file(one.trace);
+            REQUIRE(member.has_value());
+            text = dstd::String(100, 'x') + *member;
+        }
+        REQUIRE(dstd::fs::write_file(file, text).has_value());
+
+        for (int run = 0; run < 2; ++run) {
+            CAPTURE(run);
+            const auto out = dftu_utils_test::run_tool_result(
+                binary, {one.trace, dftu_utils_test::cli_arg(file)});
+            CAPTURE(out.text);
+            CHECK(out.exit_code == 0);
+            CHECK(parse_event_count(out.text) == expected);
+        }
+    }
+
     TEST_CASE("multi-member gzip counts every member") {
         auto binary = find_event_count_binary();
         auto index_binary = find_index_binary();

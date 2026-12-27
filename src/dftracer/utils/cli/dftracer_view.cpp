@@ -1299,7 +1299,14 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
                      (unsigned long long)stats.events_matched);
     } else if (records_mode) {
         auto records = co_await base.collect_index_records();
-        if (!records) co_return records.error();
+        if (!records) {
+            // The build above goes on past a file that it refuses. A plan made
+            // now gives the error of that file.
+            const auto replanned =
+                View::from_files(view_files).collect_would_bootstrap();
+            if (!replanned.has_value()) co_return replanned.error();
+            co_return records.error();
+        }
         auto& tr = *records;
         emit_index_records(out_target, tr.regular, tr.aggregated, tr.counters);
         stats.events_matched = static_cast<std::uint64_t>(

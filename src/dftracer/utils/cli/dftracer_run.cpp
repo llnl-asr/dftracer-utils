@@ -288,10 +288,7 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
             }
             View view = View::from_files(view_files);
             auto run = co_await plugins->run(view);
-            if (!run) {
-                DFTRACER_UTILS_LOG_ERROR("{}", run.error().format());
-                co_return dstd::Result<void>{};
-            }
+            if (!run) co_return run.error();
             stats = run->stats;
             co_return dstd::Result<void>{};
         });

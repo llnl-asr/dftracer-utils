@@ -15,7 +15,10 @@
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
 
+#include <cstddef>
 #include <cstdlib>
+#include <regex>
+#include <utility>
 
 /// Ends a test case with a note when the tool under test is not built.
 #define DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, tool_name) \
@@ -169,15 +172,21 @@ inline void run_over_traces(dftracer::utils::dstd::CStringView var,
           0);
 }
 
+/// A new folder `name` in the folder of `env`.
+inline dftracer::utils::dstd::Path make_folder(
+    TestEnvironment& env, dftracer::utils::dstd::StringView name) {
+    auto folder = env.dir() / name;
+    REQUIRE(dftracer::utils::dstd::fs::create_directories(folder).has_value());
+    return folder;
+}
+
 inline void check_report_roots(
     dftracer::utils::dstd::CStringView binary,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> totals) {
     TestEnvironment env(100);
     REQUIRE(env.is_valid());
-    const auto left = env.dir() / "left";
-    const auto right = env.dir() / "right";
-    REQUIRE(dftracer::utils::dstd::fs::create_directories(left).has_value());
-    REQUIRE(dftracer::utils::dstd::fs::create_directories(right).has_value());
+    const auto left = make_folder(env, "left");
+    const auto right = make_folder(env, "right");
     const auto a = create_pfw_gz(env, 10, 0, left);
     REQUIRE(!a.empty());
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args;
@@ -263,6 +272,95 @@ inline void check_stale_index_rebuild(
     long n2 = number_after(run_tool_capture(binary, args, &rc));
     CHECK(rc == 0);
     CHECK(n2 > n1);
+}
+
+/// The number that the first group of the first match of `pattern` holds, or
+/// -1.
+inline long first_capture(dftracer::utils::dstd::StringView text,
+                          dftracer::utils::dstd::CStringView pattern) {
+    std::match_results<dftracer::utils::dstd::StringView::const_iterator> m;
+    if (std::regex_search(text.begin(), text.end(), m,
+                          std::regex(pattern.c_str())))
+        return to_number<long>(
+            dftracer::utils::dstd::String(m[1].first, m[1].second));
+    return -1;
+}
+
+/// The text of the error in `text` that says a file is not gzip, without the
+/// time in front of it. "" when there is none.
+inline dftracer::utils::dstd::StringView not_gzip_error(
+    dftracer::utils::dstd::StringView text) {
+    const auto at = text.find("is not gzip");
+    if (at == dftracer::utils::dstd::StringView::npos) return {};
+    const auto from = text.substr(0, at).rfind("ERROR");
+    if (from == dftracer::utils::dstd::StringView::npos) return {};
+    return text.substr(from, text.find('\n', at) - from);
+}
+
+/// The tool stops with one error and no result, the same in each run, at a
+/// file that the index build refuses, and counts the other files without it.
+/// The group of `result` matches a count in the output.
+inline void check_stops_at_not_gzip(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> extra,
+    dftracer::utils::dstd::CStringView result) {
+    TestEnvironment env(100);
+    REQUIRE(env.is_valid());
+    const auto indexed = make_folder(env, "indexed");
+    const auto fresh = make_folder(env, "fresh");
+    const auto bad = fresh / "bad.pfw.gz";
+    REQUIRE(dftracer::utils::dstd::fs::write_file(
+                bad, dftracer::utils::dstd::String(4096, 'x'))
+                .has_value());
+
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> good;
+    int events = 0;
+    const auto add = [&](dftracer::utils::dstd::PathView dir, int count) {
+        const auto file =
+            create_pfw_gz(env, count, static_cast<int>(good.size()), dir);
+        REQUIRE(!file.empty());
+        good.push_back(cli_arg(file));
+        events += count;
+    };
+    const auto run =
+        [&](dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args) {
+            args.insert(args.end(), extra.begin(), extra.end());
+            return run_tool_result(binary, std::move(args));
+        };
+    std::ptrdiff_t bad_at = 1;
+    SUBCASE("between two files") {
+        add(fresh, 10);
+        add(fresh, 7);
+    }
+    SUBCASE("before many files") {
+        bad_at = 0;
+        for (int i = 0; i < 100; ++i) add(fresh, 3);
+    }
+    SUBCASE("in a new folder next to an indexed one") {
+        add(indexed, 10);
+        REQUIRE(run(good).exit_code == 0);
+        add(fresh, 7);
+    }
+
+    auto all = good;
+    all.insert(all.begin() + bad_at, cli_arg(bad));
+    dftracer::utils::dstd::String first;
+    for (int i = 0; i < 2; ++i) {
+        CAPTURE(i);
+        const auto stopped = run(all);
+        CAPTURE(stopped.text);
+        CHECK(stopped.exit_code == 1);
+        CHECK(first_capture(stopped.text, result) == -1);
+        const auto error = not_gzip_error(stopped.text);
+        CHECK(has(error, cli_arg(bad)));
+        CHECK_FALSE(has(error, "stale"));
+        if (i == 0) first = dftracer::utils::dstd::String(error);
+        CHECK(error == first);
+    }
+    const auto counted = run(good);
+    CAPTURE(counted.text);
+    CHECK(counted.exit_code == 0);
+    CHECK(first_capture(counted.text, result) == events);
 }
 
 }  // namespace dftu_utils_test

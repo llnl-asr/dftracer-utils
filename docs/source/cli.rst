@@ -43,6 +43,16 @@ repeated in each tool's section.
 
    The same coercion is available from the Python API, whose byte/duration arguments accept either a number or a unit string.
 
+.. note::
+
+   **A file that is not gzip.**
+   A tool that gives rows or one total stops at an input file that the index build refuses because it is not gzip.
+   The error names the file, the tool gives no total, and the exit code is 1, in each run, with an index and without one.
+   A ``dftracer_view`` run that copies whole files to stdout (such as ``--merge`` with no ``--output``) and has no index yet can print the rows of the files before it first.
+   Leave the file out, or gzip it when it is a plain trace.
+   A tool that reports on each file (``dftracer_stats``, ``dftracer_info``, ``dftracer_validate``) goes on with the other files and exits 1.
+   ``dftracer_event_count`` also counts a plain trace, and stops only at a file with no trace text.
+
 **Runtime** (``RuntimeArgs``)
 
 - ``--executor-threads <count>``: Number of worker threads for parallel
@@ -590,6 +600,7 @@ dftracer_run
 over a directory or file list of DFTracer traces. Files are normalized to
 multi-member gzip (so every checkpoint is a real gzip member) before the
 plugins run, unless ``--no-auto-index`` is given.
+A run that fails logs the error and exits 1.
 
 **Usage:**
 

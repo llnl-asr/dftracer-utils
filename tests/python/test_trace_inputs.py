@@ -119,6 +119,33 @@ class TestOneInputRule:
             assert status.total_files == 0
             assert status.needs_work == []
 
+    @pytest.mark.parametrize(
+        "read",
+        [
+            lambda viewer: viewer.group_by("name").agg("count").collect(),
+            lambda viewer: viewer.statistics(),
+        ],
+        ids=["group_by", "statistics"],
+    )
+    def test_a_count_stops_at_a_file_that_is_not_gzip_in_each_run(self, read):
+        with Environment() as env:
+            good = [
+                env.create_dft_trace_file_with_pid(name, 1, num_events=n)
+                for name, n in (("a.pfw.gz", 10), ("b.pfw.gz", 7))
+            ]
+            bad = os.path.join(env.temp_dir, "bad.pfw.gz")
+            pathlib.Path(bad).write_bytes(b"x" * 4096)
+            index_dir = os.path.join(env.temp_dir, "idx")
+            errors = []
+            for _ in range(2):
+                with pytest.raises(dftu.errors.DFTUtilsIOError) as error:
+                    read(_viewer([good[0], bad, good[1]], index_dir))
+                errors.append(str(error.value))
+            assert errors[0].startswith(f"failed to index {bad}: ")
+            assert errors[1] == errors[0]
+            counted = _viewer(good, index_dir).group_by("name").agg("count").collect()
+            assert counted["count"].sum() == 17
+
     def test_a_non_trace_file_fails_when_it_is_read(self):
         with Environment() as env:
             junk = os.path.join(env.temp_dir, "notes.txt")

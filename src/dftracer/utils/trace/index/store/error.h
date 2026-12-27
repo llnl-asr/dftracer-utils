@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 
 namespace dftracer::utils::trace::index::store {
@@ -20,6 +21,10 @@ enum class IndexerErrorKind {
 /// An error of `code` with the message "<kind text>: <message>".
 dstd::Error indexer_error(IndexerErrorKind kind, dstd::StringView message,
                           common::ErrorCode code = common::ErrorCode::Indexer);
+
+/// The error of a read that stops because `file` got no index: "failed to
+/// index <file>: <why>".
+dstd::Error index_failure(dstd::PathView file, dstd::StringView why);
 
 }  // namespace dftracer::utils::trace::index::store
 

@@ -278,7 +278,7 @@ TEST_SUITE("dftracer_view_mpi") {
             c.view.launcher, launch, true, &code);
         CHECK(code != 0);
         // Rank 1 reports its own error, and rank 0 the abort it caused.
-        CHECK(out.find("its rebuild failed") != dstd::String::npos);
+        CHECK(out.find("is not gzip") != dstd::String::npos);
         CHECK(out.find("aborted by rank 1") != dstd::String::npos);
     }
 

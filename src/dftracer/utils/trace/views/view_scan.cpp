@@ -31,6 +31,7 @@
 #include <dftracer/utils/trace/index/plan/rowsets.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/source.h>
+#include <dftracer/utils/trace/index/store/error.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/metadata_collector_utility.h>
@@ -500,9 +501,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 // Fail loudly: dropping the file would silently omit its
                 // events from the result.
                 if (!md.success) {
-                    errors[fi] = dstd::Error::from_format<
-                        "gather_units: metadata read failed for {}: {}">(
-                        common::ErrorCode::Io, f.file_path, md.error_message);
+                    errors[fi] = trace::index::store::index_failure(
+                        f.file_path, md.error_message);
                     co_return;
                 }
                 // Each missing field is filled on its own, so a supplied

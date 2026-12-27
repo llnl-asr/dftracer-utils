@@ -1810,6 +1810,15 @@ build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
     co_return artifacts;
 }
 
+bool is_refused(const dstd::Error& error) {
+    return error.is_code(common::ErrorCode::InvalidArgument);
+}
+
+dstd::Error read_error_of(dstd::PathView gz_path, const dstd::Error& error) {
+    if (!is_refused(error)) return error;
+    return trace::index::store::index_failure(gz_path, error.message());
+}
+
 static void persist_metadata(trace::index::FileBuild& build,
                              const GzipBuildArtifacts& artifacts) {
     const bool has_mid_line_chunk =
@@ -2167,6 +2176,11 @@ std::uint64_t GzipIndexer::checkpoint_size() const {
 std::uint64_t GzipIndexer::line_count() const {
     ensure_loaded();
     return cached_line_count_.load(std::memory_order_relaxed);
+}
+
+bool GzipIndexer::is_indexed() const {
+    ensure_loaded();
+    return file_ref_.has_value();
 }
 
 bool GzipIndexer::has_damage() const {

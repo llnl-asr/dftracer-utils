@@ -1046,16 +1046,11 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
         if (!shared) co_return shared.error();
         if (world.rank() != 0) {
             dstd::StringView left(**shared);
-            const auto next = [&left] {
-                const auto name = left.substr(0, left.find('\0'));
-                left.remove_prefix(std::min(name.size() + 1, left.size()));
-                return name;
-            };
             bool is_same = true;
             std::size_t i = 0;
             for (const auto& [root, positions] : groups) {
-                is_same = is_same && next() == root.str();
-                runs[i++].dir = dstd::Path(next());
+                is_same = is_same && cli::take_name(left) == root.str();
+                runs[i++].dir = dstd::Path(cli::take_name(left));
             }
             if (!is_same || !left.empty()) {
                 auto error =
@@ -1389,6 +1384,15 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run() {
     // Only the reductions distribute; other modes fall through to rank 0
     // (single-node) below.
     if (distributes(world)) {
+        dstd::String names;
+        for (const auto& file : files) {
+            names.append(fileio::get_logical_path(file));
+            names.push_back('\0');
+        }
+        auto checking =
+            cli::check_same_names(world, std::move(names), "trace files");
+        const auto same = co_await checking;
+        if (!same) co_return same.error();
         if ((counters || aggregate || fg_mode) && shard_set_root.empty())
             co_return co_await run_distributed_aggregate(world);
         co_return co_await run_distributed_write(world);

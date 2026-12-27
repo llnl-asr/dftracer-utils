@@ -130,6 +130,13 @@ export function eventGroupValue(ev: TraceEvent, col: string): string {
   return s === "" ? NONE_GROUP : s;
 }
 
+// The lane of an event or block: its thread, split by its group (undefined
+// when no column groups the lanes).
+export function laneKey(lane: { pid: unknown; tid: unknown }, group?: string): string {
+  const base = `${lane.pid}/${lane.tid}`;
+  return group === undefined ? base : `${base}\u0000${group || NONE_GROUP}`;
+}
+
 const HASH_ALIAS: Record<string, string> = {
   fhash: "resolved.fhash.path",
   hhash: "resolved.hhash.name",
@@ -926,6 +933,7 @@ export class Timeline {
     events: TraceEvent[],
     density: DensityBlock[] = [],
     groupNames?: Record<string, string>,
+    eventGroups?: string[],
   ): void {
     const bounds = timingBounds(events);
     this.procMaxLife = bounds?.maxLife ?? 0;
@@ -945,7 +953,7 @@ export class Timeline {
     collectGroupColumns(events, this.knownColumns);
     this.groupNames = groupNames ?? {};
     const colActive = this.colGroupingActive();
-    for (const ev of events) {
+    for (const [i, ev] of events.entries()) {
       if (ev.ph === "M") continue; // metadata
       const ts = num(ev.ts);
       const dur = num(ev.dur);
@@ -965,9 +973,11 @@ export class Timeline {
           ts < bounds.validStart - bounds.maxLife
         : false;
       ev.malformed_event = malformed;
-      const key = colActive
-        ? `${ev.pid}/${ev.tid}\u0000${eventGroupValue(ev, this.groupColumn)}`
-        : `${ev.pid}/${ev.tid}`;
+      // The server's text of the group, since an id past 2^53 is rounded here.
+      const group = colActive
+        ? (eventGroups?.[i] ?? eventGroupValue(ev, this.groupColumn))
+        : undefined;
+      const key = laneKey(ev, group);
       // Extrapolated aggregate events keep the server's depth: it peeks at the
       // containment level (right under the active call stack) without occupying
       // a row, so they never add a band of their own.
@@ -1011,9 +1021,7 @@ export class Timeline {
         total: b.total,
         aggregated: true,
       } as unknown as TraceEvent;
-      const bkey = colActive
-        ? `${b.pid}/${b.tid}\u0000${b.group ? b.group : NONE_GROUP}`
-        : `${b.pid}/${b.tid}`;
+      const bkey = laneKey(b, colActive ? (b.group ?? "") : undefined);
       push(bkey, {
         ev: synthetic,
         ts: b.ts,

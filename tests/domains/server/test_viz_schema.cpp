@@ -472,6 +472,60 @@ TEST_SUITE("viz_schema") {
 
     // Needs the containment fold to read a path schema's role and label
     // fields in microseconds; the endpoint passes it the schema's names.
+    TEST_CASE("a schema field at another path groups by its own name") {
+        register_schemas();
+        auto s = serve("viz_schema_renamed", otel());
+        using Groups = dstd::Set<dstd::String>;
+        auto groups = [&s](dstd::StringView column) {
+            return block_groups(
+                get(*s, dstd::fmt<"/api/viz/density?begin=0&end=10000000"
+                                  "&width=300&group_by={}">(column)));
+        };
+        CHECK(groups("resource.service") == Groups{"api", "db"});
+        CHECK(groups("service") == Groups{"api", "db"});
+        CHECK(groups("name,service") == Groups{"handle\x1f"
+                                               "api",
+                                               "db.query\x1f"
+                                               "api",
+                                               "render\x1f"
+                                               "api",
+                                               "exec\x1f"
+                                               "db"});
+        // Only the args key of that name, which no record has.
+        CHECK(groups("args.service") == Groups{""});
+    }
+
+    TEST_CASE("the stats of a window name a file as those of the trace do") {
+        dstd::String trace = "[\n";
+        for (const char* file : {"A", "B"})
+            trace += dstd::fmt<
+                R"({"name":"FH","cat":"dftracer","ph":"M","pid":1,"tid":1,"args":{"name":"/f/{}","value":"{}"}}
+)">(file, file);
+        // No record names the file of C, and the last event has no file.
+        const char* const args[] = {R"({"fhash":"A"})", R"({"fhash":"B"})",
+                                    R"({"fhash":"C"})", "{}"};
+        for (int i = 0; i < 200; ++i)
+            trace += dstd::fmt<
+                R"({"name":"r","cat":"POSIX","ph":1,"pid":1,"tid":1,"ts":{},"dur":5,"args":{}}
+)">(1000 + i * 10, args[i % 4]);
+        auto s = serve("viz_stats_files", trace + "]\n");
+        using Rows = decltype(stat_rows(""));
+        const auto stats = [&s](dstd::StringView window, bool is_summary) {
+            const dstd::String body =
+                get(*s, dstd::fmt<"/api/viz/stats?{}&ts_normalize=0"
+                                  "&group=fhash">(window));
+            CHECK(from_summary(body) == is_summary);
+            return stat_rows(body);
+        };
+        const Rows all = {
+            {"/f/A", {50, 250.0}}, {"/f/B", {50, 250.0}}, {"C", {50, 250.0}}};
+        CHECK(stats("begin=0&end=100000", true) == all);
+        CHECK(stats("begin=0&end=100000&duql=dur%20%3E%201", false) == all);
+        CHECK(stats("begin=1000&end=1398", false) == Rows{{"/f/A", {10, 50.0}},
+                                                          {"/f/B", {10, 50.0}},
+                                                          {"C", {10, 50.0}}});
+    }
+
     TEST_CASE("nested nanosecond spans nest into a call tree" *
               doctest::may_fail()) {
         register_schemas();

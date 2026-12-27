@@ -1003,7 +1003,12 @@ export default function App() {
       );
       if (ac.signal.aborted) return;
       setMeta(res.metadata);
-      timeline?.setData(res.events, res.density, res.metadata.group_names);
+      timeline?.setData(
+        res.events,
+        res.density,
+        res.metadata.group_names,
+        res.metadata.event_groups,
+      );
       setLaneColumnOptions(timeline?.knownGroupColumns() ?? []);
 
       // Single-file view: the file's data may be a tiny sliver of the global

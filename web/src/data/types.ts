@@ -84,9 +84,11 @@ export interface VizDensityResponse {
   events: TraceEvent[];
   density: DensityBlock[];
   // group_names maps raw group values (e.g. fhash) to display names.
+  // event_groups holds the group_by value of each of `events`, in their order.
   metadata: VizMetadata & {
     density_count?: number;
     group_names?: Record<string, string>;
+    event_groups?: string[];
   };
 }
 

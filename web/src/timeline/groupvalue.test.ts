@@ -6,6 +6,7 @@ import {
   compareGroupKeys,
   eventGroupValue,
   groupKeyColumn,
+  laneKey,
   NONE_GROUP,
   resolveGroup,
   takeRow,
@@ -220,5 +221,24 @@ describe("compareGroupKeys", () => {
 
   it("handles negative and float values", () => {
     expect([...["1.5", "-3", "0.25"]].sort(compareGroupKeys)).toEqual(["-3", "0.25", "1.5"]);
+  });
+});
+
+describe("laneKey", () => {
+  const thread = { pid: 1, tid: 2 };
+
+  it("keeps two ids past 2^53 apart when the server sends their text", () => {
+    const ids = ["9007199254740992", "9007199254740993"];
+    const events = ids.map((id) => JSON.parse(`{"pid":1,"tid":2,"args":{"id":${id}}}`));
+    const rounded = events.map((e) => laneKey(e, eventGroupValue(e, "id")));
+    expect(new Set(rounded).size).toBe(1);
+    const sent = events.map((e, i) => laneKey(e, ids[i]));
+    expect(new Set(sent).size).toBe(2);
+  });
+
+  it("gives no group and an empty one the lanes that blocks use", () => {
+    expect(laneKey(thread)).toBe("1/2");
+    expect(laneKey(thread, "")).toBe(laneKey(thread, NONE_GROUP));
+    expect(laneKey(thread, "a")).not.toBe(laneKey(thread, "b"));
   });
 });

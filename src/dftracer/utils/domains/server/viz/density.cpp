@@ -9,8 +9,10 @@
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <numeric>
 
 namespace dftracer::utils::domains::server {
@@ -183,7 +185,8 @@ static dstd::String serialize_density_body(
     bool truncated, bool ts_normalized, std::uint64_t display_global_min,
     double max_dur, TraceIndex::TimeMetric metric,
     const dstd::Vector<std::uint32_t>* big_depth = nullptr,
-    const dstd::HashMap<dstd::String, dstd::String>* group_names = nullptr) {
+    const dstd::HashMap<dstd::String, dstd::String>* group_names = nullptr,
+    dstd::Span<const dstd::String> event_groups = {}) {
     // Blocks are positioned/sized in native threshold units; scale the visible
     // time fields (block ts/dur, duration sums, max_dur) to microseconds.
     const double us = dftracer::utils::trace::time_metric_us_scale(metric);
@@ -251,6 +254,10 @@ static dstd::String serialize_density_body(
             b.escape_and_append_with_quotes(name);
         }
         b.end_object();
+    }
+    if (!event_groups.empty()) {
+        b.append_comma();
+        b.append_key_value("event_groups", event_groups);
     }
     b.end_object();
     b.end_object();
@@ -478,6 +485,39 @@ static dstd::Optional<RowSetField> row_set_of(dstd::StringView col) {
     return dstd::nullopt;
 }
 
+// The columns of `cols` with each field of `schema` that lives at another path
+// named by that path in the event. A field of the event itself wins.
+static dstd::Result<dstd::String> group_paths(
+    dstd::StringView cols, const trace::index::RecordSchema& schema) {
+    static constexpr dstd::StringView EVENT_FIELDS[] = {"name", "pid", "tid",
+                                                        "ts",   "dur", "ph"};
+    dstd::String out;
+    std::size_t start = 0;
+    while (true) {
+        const auto comma = cols.find(',', start);
+        dstd::StringView col = cols.substr(start, comma - start);
+        const bool is_event_field =
+            std::ranges::find(EVENT_FIELDS, col) != std::end(EVENT_FIELDS);
+        for (const auto& field : schema.fields) {
+            if (is_event_field || field.name != col || field.path == col)
+                continue;
+            if (field.path.find(',') != dstd::StringView::npos)
+                return common::make_error<
+                    "group_by {}: its path '{}' holds a comma">(
+                    common::ErrorCode::InvalidArgument, field.name, field.path);
+            // A path record's own fields are the event's args.
+            if (schema.decoder == trace::index::Decoder::Path)
+                out.append(common::ARGS_PREFIX);
+            col = field.path;
+            break;
+        }
+        out.append(col);
+        if (comma == dstd::StringView::npos) return out;
+        out.push_back(',');
+        start = comma + 1;
+    }
+}
+
 // GET /api/viz/density: like /viz/events, but instead of dropping sub-pixel
 // events it buckets them per (pid, tid, pixel-column) into density blocks so
 // zoomed-out views still show where activity is. Returns full-size events (with
@@ -530,6 +570,11 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     bool any_resolve = false;
     for (const auto& rt : resolve_types)
         if (rt) any_resolve = true;
+    auto group_path = group_paths(group_col, index.record_schema());
+    if (!group_path)
+        co_return HttpResponse::bad_request(
+            dstd::String(group_path.error().message()));
+    group_col = std::move(*group_path);
 
     auto win = parse_viz_window(params, index, req.path);
     if (!win) co_return std::move(win.error());
@@ -1061,6 +1106,14 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         if (widest_window > max_dur) max_dur = widest_window;
     }
 
+    // The group of each whole event, so the client need not read it from a
+    // number that JSON.parse rounds.
+    dstd::Vector<dstd::String> event_groups;
+    // Stable per-event/-block depth (computed in absolute space, before ts
+    // normalization rewrites the big strings; order is preserved in place).
+    dstd::Vector<std::uint32_t> big_depth = assign_view_depths(
+        big, dens, begin, eff_threshold, group_col, event_groups);
+
     // Resolve hash group values (fhash -> path, hhash -> host, ...) for the
     // groups actually present; unresolvable hashes fall back to the raw value
     // on the client.
@@ -1086,20 +1139,14 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         };
         for (const auto& [k, a] : dens)
             if (!k.group.empty()) collect(k.group);
-        for (const auto& e : big) {
-            auto g = extract_group_from_line(e, group_col);
+        for (const auto& g : event_groups)
             if (!g.empty()) collect(g);
-        }
         for (const auto& [hash, df] : to_resolve) {
             auto name = index.resolve(df.rowset, df.key, df.value, hash);
             if (!name.empty()) group_names.emplace(hash, std::move(name));
         }
     }
 
-    // Stable per-event/-block depth (computed in absolute space, before ts
-    // normalization rewrites the big strings; order is preserved in place).
-    dstd::Vector<std::uint32_t> big_depth =
-        assign_view_depths(big, dens, begin, eff_threshold);
     // Counters get their own rows above the lane's events (assign_view_depths
     // leaves every counter block on depth 0).
     assign_counter_depths(big, big_depth, dens);
@@ -1114,7 +1161,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         truncated, global_min > 0,
         index.native_to_us(index.global_min_timestamp_us()), max_dur,
         index.time_metric(), &big_depth,
-        group_names.empty() ? nullptr : &group_names);
+        group_names.empty() ? nullptr : &group_names, event_groups);
     co_return cached_ok(req, index, cache_key, std::move(body));
 }
 

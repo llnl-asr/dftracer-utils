@@ -1167,8 +1167,8 @@ def test_status_reports_truncated_trace(tmp_path):
     assert status.truncated == [str(cut)]
 
 
-def test_status_of_a_path_with_a_nul_reads_up_to_it():
+def test_a_path_with_a_nul_is_refused():
     with Environment(lines=10) as env:
         trace = env.create_test_gzip_file()
-        status = dftu_utils.index.Indexer(files=[trace, trace + "\0x"]).status()
-        assert set(status.needs_work) == {trace}
+        with pytest.raises(ValueError, match="null"):
+            dftu_utils.index.Indexer(files=[trace, trace + "\0x"])

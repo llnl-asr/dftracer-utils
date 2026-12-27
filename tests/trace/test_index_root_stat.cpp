@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/internal/index_root.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
 
@@ -34,6 +35,19 @@ TEST_SUITE("IndexRootStat") {
         CHECK(common::input_exists(root));
 
         dstd::fs::remove_all(dir).discard();
+    }
+
+    TEST_CASE("a folder with the name of a trace holds its own index") {
+        dftu_utils_test::ScopedTestDir dir("test_index_root_gz_folder");
+        const dstd::Path folder = dir.path() / "run.gz";
+        const dstd::Path file = folder / "a.pfw.gz";
+        REQUIRE(dstd::fs::create_directories(folder).has_value());
+        const dstd::Path own = folder / ".dftindex";
+        common::InputStatScope scope;
+        REQUIRE(common::input_is_directory(folder));
+        CHECK(trace::internal::determine_index_path(folder) == own);
+        CHECK(trace::internal::determine_index_path(folder / "") == own);
+        CHECK(trace::internal::determine_index_path(file) == own);
     }
 
     TEST_CASE("forget_input without a scope does nothing") {

@@ -244,10 +244,11 @@ void print_banner(const SplitSettings& settings, dstd::PathView log_dir,
 }
 
 dstd::Result<dstd::Vector<dstd::Path>> collect_inputs(
-    const SplitArgParse& cli, dstd::PathView log_dir,
+    const SplitArgParse& cli, const dstd::Path& log_dir,
     dstd::PathView output_dir) {
     dstd::Vector<dstd::Path> input_files;
-    auto matched = cli::scan_trace_files_on_pool(cli.runtime_args, log_dir);
+    auto matched = cli::expand_inputs_on_pool(
+        cli.runtime_args, dstd::Span<const dstd::Path>(&log_dir, 1));
     if (!matched) return dstd::Unexpected<dstd::Error>(matched.error());
     // Never read back this run's own output. A file is tested by its walked
     // path, so a symlink into the output directory from outside its

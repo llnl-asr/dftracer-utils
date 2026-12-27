@@ -14,6 +14,7 @@
 #include <dftracer/utils/cli/comm_args.h>
 #include <dftracer/utils/cli/common_cli.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/coro/scope.h>
@@ -250,18 +251,29 @@ struct RunCtx {
 coro::CoroTask<void> task_scan(RunCtx* ctx, coro::Scope& scope) {
     const auto t0 = dstd::steady_now();
 
-    auto collected = co_await cli::collect_input_trace_files(
-        scope, ctx->cli->inputs, /*recursive=*/true, [](dstd::PathView in) {
+    // The checks and the scan share one stat of each input.
+    const common::InputStatScope kept_stats;
+    dstd::Vector<dstd::Path> inputs;
+    for (const auto input : ctx->cli->inputs) {
+        if (common::input_is_directory(input) ||
+            common::input_is_regular_file(input))
+            inputs.emplace_back(input);
+        else
             DFTRACER_UTILS_LOG_ERROR("Input not found or not accessible: {}",
-                                     in);
-        });
-    if (!collected) {
-        DFTRACER_UTILS_LOG_ERROR("Run failed: {}", collected.error().c_str());
+                                     input);
+    }
+    auto expanding =
+        runtime::fs::expand_inputs(scope, inputs, {.globs = false});
+    auto expanded = co_await std::move(expanding);
+    if (!expanded) {
+        DFTRACER_UTILS_LOG_ERROR("Run failed: {}", expanded.error().c_str());
         ctx->failed = true;
         ctx->exit_code = 1;
         co_return;
     }
-    for (const auto& file : *collected) ctx->trace_files.emplace_back(file);
+    for (auto& file : expanded->files)
+        ctx->trace_files.push_back(std::move(file.path));
+    std::sort(ctx->trace_files.begin(), ctx->trace_files.end());
 
     ctx->scan_ms =
         std::chrono::duration<double, std::milli>(dstd::steady_now() - t0)

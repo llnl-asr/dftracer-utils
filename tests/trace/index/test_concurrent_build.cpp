@@ -86,7 +86,7 @@ bool build_files(Runtime& rt, dstd::StringView file) {
 
 bool build_directory(Runtime& rt, dstd::PathView directory) {
     trace::index::build::ResolveAndBuildInput in;
-    in.directory = dstd::Path(directory);
+    in.inputs.emplace_back(directory);
     in.require_checkpoints = true;
     return rt
         .submit(trace::index::build::resolve_and_build_index(std::move(in)))

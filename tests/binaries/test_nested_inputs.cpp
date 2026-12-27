@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
@@ -136,5 +138,95 @@ TEST_SUITE("NestedInputs") {
                       &out) == 0);
         }
         CHECK(files_under(in.str()) == inputs);
+    }
+
+    TEST_CASE("a tool reads its folder and its files, each file once") {
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path in = env.dir() / "in";
+        const dstd::Path a = in / "a.pfw.gz";
+        const dstd::Path b = env.dir() / "b.pfw.gz";
+        const dstd::Path link = env.dir() / "link.pfw.gz";
+        const dstd::Path dotted = in / ".." / "b.pfw.gz";
+        REQUIRE(dstd::fs::create_directories(in).has_value());
+        dftu_utils_test::write_gz_trace(a, trace(0));
+        dftu_utils_test::write_gz_trace(b, trace(1));
+        REQUIRE(dstd::fs::create_symlink(a.view(), link.view()).has_value());
+
+        // `texts` gives what the output holds for so many files and events.
+        dstd::String binary;
+        dstd::Vector<dstd::String> extra;
+        dstd::Vector<dstd::String> (*texts)(int, int) = nullptr;
+        SUBCASE("dftracer_event_count") {
+            binary =
+                tool("DFTRACER_UTILS_EVENT_COUNT_PATH", "dftracer_event_count");
+            texts = [](int, int events) -> dstd::Vector<dstd::String> {
+                return {dstd::fmt<"\n{}\n">(events)};
+            };
+        }
+        SUBCASE("dftracer_info") {
+            binary = tool("DFTRACER_UTILS_INFO_PATH", "dftracer_info");
+            texts = [](int files, int events) -> dstd::Vector<dstd::String> {
+                return {dstd::fmt<"Total Files:        {}\n">(files),
+                        dstd::fmt<"Valid Events:       {}\n">(events)};
+            };
+        }
+        SUBCASE("dftracer_stats") {
+            binary = tool("DFTRACER_UTILS_STATS_PATH", "dftracer_stats");
+            texts = [](int files, int events) -> dstd::Vector<dstd::String> {
+                return {dstd::fmt<"Consolidated ({} files">(files),
+                        dstd::fmt<"Events Scanned: {}\n">(events)};
+            };
+        }
+        SUBCASE("dftracer_validate") {
+            binary = tool("DFTRACER_UTILS_VALIDATE_PATH", "dftracer_validate");
+            texts = [](int files, int events) -> dstd::Vector<dstd::String> {
+                return {
+                    dstd::fmt<"{} passed, 0 failed, {} lines">(files, events)};
+            };
+        }
+        SUBCASE("dftracer_view") {
+            binary = tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view");
+            extra = {"-q", "dur >= 0"};
+            texts = [](int files, int events) -> dstd::Vector<dstd::String> {
+                return {dstd::fmt<"Files: {} |">(files),
+                        dstd::fmt<"Events/rows: {} ">(events)};
+            };
+        }
+        SUBCASE("dftracer_replay") {
+            binary = tool("DFTRACER_UTILS_REPLAY_PATH", "dftracer_replay");
+            extra = {"--dry-run", "--no-sleep", "--dftracer-mode"};
+            texts = [](int files, int events) -> dstd::Vector<dstd::String> {
+                return {dstd::fmt<"Found {} trace file(s)">(files),
+                        dstd::fmt<"Total events: {}\n">(events)};
+            };
+        }
+        if (binary.empty()) return;
+
+        struct Shape {
+            dstd::StringView name;
+            dstd::Vector<dstd::Path> inputs;
+            int files;
+        };
+        const Shape shapes[] = {
+            {"a folder and a file", {in, b}, 2},
+            {"a file and a folder", {b, in}, 2},
+            {"one file twice", {b, b}, 1},
+            {"one file by two spellings", {b, dotted}, 1},
+            {"a folder and a file in it", {in, a}, 1},
+            {"a folder and a link to a file in it", {in, link}, 1},
+        };
+        for (const Shape& shape : shapes) {
+            CAPTURE(shape.name);
+            dstd::Vector<dstd::String> args;
+            for (const auto& input : shape.inputs)
+                args.push_back(dftu_utils_test::cli_arg(input));
+            args.insert(args.end(), extra.begin(), extra.end());
+            dstd::String out;
+            CHECK(run(binary, args, &out) == 0);
+            out.insert(0, "\n");
+            CAPTURE(out);
+            dftu_utils_test::check_all(
+                out, texts(shape.files, shape.files * EVENTS_PER_FILE));
+        }
     }
 }

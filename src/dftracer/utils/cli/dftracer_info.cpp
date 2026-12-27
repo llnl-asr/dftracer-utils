@@ -239,9 +239,7 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
     {
         common::ScopedTimer timer(stages, "collect_and_classify");
         ResolveAndBuildInput input;
-        input.directory = dstd::Path(cli->inputs.directory);
-        for (const auto file : cli->inputs.files)
-            input.files.emplace_back(file.str());
+        input.inputs = cli->inputs.owned_paths();
         input.index_dir = dstd::Path(cli->indexing.index_dir);
         input.force_rebuild = cli->indexing.force;
         input.checkpoint_size = cli->indexing.checkpoint_size;

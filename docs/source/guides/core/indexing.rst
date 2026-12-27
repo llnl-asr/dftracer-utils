@@ -132,7 +132,7 @@ build does nothing, so you can call it at the top of every script.
          * - Flag
            - Meaning
          * - ``PATH``
-           - Trace files or a folder of ``.pfw.gz`` files, as arguments (default ``.``)
+           - A folder of ``.pfw.gz`` files, as an argument (default ``.``)
          * - ``--index-dir``
            - Directory for the ``.dftindex`` store (default: next to the data)
          * - ``-f`` / ``--force``

@@ -2172,6 +2172,17 @@ def scan_files(
     a suffix, as ``*`` plus the pattern. No patterns lists every file."""
     ...
 
+def expand_inputs(
+    files: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> tuple[list[tuple[str, int]], list[str], list[tuple[int, int]]]:
+    """The (path, size) of each trace file that ``files`` names, as
+    :class:`TraceViewer` reads them: files, directories and globs, in the order
+    of ``files``, each file once. A path that does not exist stays with the
+    size 0, and the second list names it. The third list has, for each
+    different path of ``files``, the number of its files in the first one and
+    the number left out because an earlier path or a link had them."""
+    ...
+
 def index_root(index_dir: str) -> str:
     """The ``.dftindex`` directory that an ``index_dir`` argument names."""
     ...

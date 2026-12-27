@@ -576,10 +576,9 @@ ScanPlan from_file(dstd::Path file_path, dstd::Path index_path) {
 coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
                                      dstd::Path index_dir,
                                      dstd::String format) {
+    const dstd::Vector<dstd::Path> paths(inputs.begin(), inputs.end());
     auto scoped = coro::with_scope([&](coro::Scope& scope) {
-        return runtime::fs::expand_inputs(
-            scope,
-            dstd::Span<const dstd::String>(inputs.data(), inputs.size()));
+        return runtime::fs::expand_inputs(scope, paths);
     });
     auto expanded = co_await std::move(scoped);
     if (!expanded)
@@ -625,9 +624,9 @@ coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
 
     dstd::Vector<ViewFile> files;
     files.reserve(expanded->files.size());
-    for (auto& path : expanded->files) {
-        dstd::Path index = index_root(path);
-        ViewFile vf{std::move(path), std::move(index)};
+    for (auto& file : expanded->files) {
+        dstd::Path index = index_root(file.path);
+        ViewFile vf{std::move(file.path), std::move(index)};
         vf.format = format;
         files.push_back(std::move(vf));
     }

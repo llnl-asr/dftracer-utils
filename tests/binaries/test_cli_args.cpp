@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/cli/cli_args.h>
+#include <dftracer/utils/cli/common_cli.h>
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -76,6 +78,26 @@ TEST_CASE("files and folders mix in one list") {
     CHECK_FALSE(r.exit_code);
     CHECK(o.force);
     CHECK(o.inputs.size() == 3);
+}
+
+TEST_CASE("an input is stat'ed once for its relative and absolute path") {
+    common::InputStatScope scope;
+    cli::InputArgs inputs;
+    inputs.paths = {"."};
+    // A size that no stat would give.
+    common::InputFileStat marked;
+    marked.is_directory = true;
+    marked.size = 123456789012345;
+    common::remember_input(".", marked);
+    REQUIRE(inputs.after_parse().has_value());
+    const auto absolute = inputs.absolute_paths();
+    REQUIRE(absolute.has_value());
+    REQUIRE(absolute->size() == 1);
+    CHECK(absolute->front().view().is_absolute());
+    common::InputFileStat kept;
+    REQUIRE(common::cached_input(absolute->front(), kept));
+    CHECK(kept.is_directory);
+    CHECK(kept.size == marked.size);
 }
 
 TEST_CASE("a missing input is an error when required") {

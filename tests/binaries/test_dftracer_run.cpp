@@ -128,6 +128,18 @@ TEST_SUITE("DFTracerRun") {
         MESSAGE("event_counter: " << text);
     }
 
+    TEST_CASE("a folder and files are scanned, each file once") {
+        auto f = run_with_plugin("DFTRACER_UTILS_EVENT_COUNTER_PLUGIN_PATH",
+                                 "event_counter.so", 50);
+        if (!f.is_ready()) return;
+
+        dftu_utils_test::OneTrace other(7);
+        const dstd::String text = run_ok(
+            f, {dftu_utils_test::cli_arg(f.trace()), other.trace, other.trace});
+        CAPTURE(text);
+        CHECK(first_capture(text, "events=([0-9]+)") == 57);
+    }
+
     TEST_CASE("duration_histogram plugin (C++ ABI) bins every event") {
         auto f =
             run_with_plugin("DFTRACER_UTILS_DURATION_HISTOGRAM_PLUGIN_PATH",

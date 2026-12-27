@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -7,6 +8,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/runtime/fs/fs_probes.h>
 #include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -25,19 +27,20 @@ namespace {
 
 using Names = dstd::Vector<dstd::String>;
 
-ExpandedInputs expand(const Names& inputs) {
+ExpandedInputs expand(const Names& names, InputOptions options = {}) {
     Runtime rt;
     ExpandedInputs out;
+    const dstd::Vector<dstd::Path> inputs(names.begin(), names.end());
     dftu_utils_test::ok(rt.block_on(coro::named(
         "inputs test", coro::with_scope([&](coro::Scope& scope) {
-            return [](coro::Scope& s, const Names& in,
+            return [](coro::Scope& s, dstd::Span<const dstd::Path> in,
+                      InputOptions how,
                       ExpandedInputs& result) -> coro::CoroTask<void> {
-                auto expanding = expand_inputs(
-                    s, dstd::Span<const dstd::String>(in.data(), in.size()));
+                auto expanding = expand_inputs(s, in, std::move(how));
                 auto done = co_await std::move(expanding);
                 REQUIRE(done.has_value());
                 result = std::move(*done);
-            }(scope, inputs, out);
+            }(scope, inputs, options, out);
         }))));
     return out;
 }
@@ -82,8 +85,8 @@ struct Tree {
 
     Names rel(const ExpandedInputs& result) const {
         Names out;
-        for (const dstd::Path& f : result.files) {
-            dstd::StringView v = f.str();
+        for (const FoundFile& f : result.files) {
+            dstd::StringView v = f.path.str();
             if (v.size() > root.str().size() && v.starts_with(root.str()))
                 v.remove_prefix(root.str().size() + 1);
             out.push_back(dstd::String(v));
@@ -190,6 +193,76 @@ TEST_CASE("a single input lists a link as often as it names it") {
     CHECK(std::count(once.begin(), once.end(), dstd::String("alias.pfw.gz")) ==
           1);
 }
+
+TEST_CASE("files have their stat when asked, and with several inputs") {
+    Tree t(true);
+    const auto size_of = [](const ExpandedInputs& out) {
+        dstd::Vector<std::uint64_t> sizes;
+        for (const FoundFile& f : out.files) sizes.push_back(f.size);
+        return sizes;
+    };
+    using Sizes = dstd::Vector<std::uint64_t>;
+    REQUIRE(dstd::fs::write_file(t.at("sub/c.pfw.gz"), "four").has_value());
+    const InputOptions with_stat{.with_stat = true};
+    CHECK(size_of(expand(t.paths({"sub"}))) == Sizes{0, 0});
+    CHECK(size_of(expand(t.paths({"sub"}), with_stat)) == Sizes{4, 1});
+    CHECK(size_of(expand(t.paths({"sub/*.gz"}), with_stat)) == Sizes{4});
+    CHECK(size_of(expand(t.paths({"b.txt", "sub", "gone"}))) ==
+          Sizes{1, 4, 1, 0});
+}
+
+TEST_CASE("each input counts its files and its repeats") {
+    Tree t(true);
+    const auto counts = [&](std::initializer_list<dstd::StringView> inputs) {
+        dstd::Vector<dstd::Pair<std::size_t, std::size_t>> out;
+        for (const auto& source : expand(t.paths(inputs)).sources)
+            out.push_back({source.file_count, source.repeat_count});
+        return out;
+    };
+    using Counts = dstd::Vector<dstd::Pair<std::size_t, std::size_t>>;
+    CHECK(counts({"sub"}) == Counts{{2, 0}});
+    CHECK(counts({"sub/c.pfw.gz", "sub", "sub/c.pfw.gz", "gone", "no*"}) ==
+          Counts{{1, 0}, {1, 1}, {0, 1}, {1, 0}, {0, 0}});
+}
+
+TEST_CASE("a scan can take other names and stay in its folder") {
+    Tree t;
+    const InputOptions text{.patterns = {"*.txt"}, .recursive = false};
+    write_file_at(t.at("sub/c.txt"));
+    CHECK(t.rel(expand({dstd::String(t.root.str())}, text)) ==
+          names({"b.txt"}));
+}
+
+TEST_CASE("a path that is gone is no glob without globs") {
+    Tree t;
+    const auto out = expand(t.paths({"x?.pfw.gz"}), {.globs = false});
+    CHECK(t.rel(out) == names({"x?.pfw.gz"}));
+    CHECK(out.missing.size() == 1);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("only several inputs stat the files of a folder, each once") {
+    Tree t;
+    const Names folder = t.paths({"sub"});
+    const Names both = t.paths({"sub", "b.txt"});
+    const auto batches_of = [](const Names& in, InputOptions options) {
+        const auto before = stat_batch_count();
+        expand(in, options);
+        return stat_batch_count() - before;
+    };
+    // The kind of a named path is one batch, and a scan has one per folder.
+    CHECK(batches_of(folder, {}) == 1);
+    CHECK(batches_of(folder, {.with_stat = true}) == 3);
+    CHECK(batches_of(both, {}) == 3);
+    const common::InputStatScope kept_for_this_run;
+    for (const dstd::String& path : both) {
+        common::InputFileStat stat;
+        REQUIRE(common::stat_input(path, stat));
+    }
+    CHECK(batches_of(folder, {}) == 0);
+    CHECK(batches_of(both, {}) == 2);
+}
+#endif
 
 TEST_CASE("several ** in one pattern") {
     Tree t;

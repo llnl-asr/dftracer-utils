@@ -22,9 +22,13 @@ bool is_input_file_name(dstd::PathView path) {
     return false;
 }
 
+// The name of a trace file gets no stat here, only the one a run has kept.
 bool is_directory_input(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
-    return dftracer::utils::common::stat_input(path, st) && st.is_directory;
+    const bool is_known = is_input_file_name(path)
+                              ? dftracer::utils::common::cached_input(path, st)
+                              : dftracer::utils::common::stat_input(path, st);
+    return is_known && st.is_directory;
 }
 
 }  // namespace
@@ -36,8 +40,7 @@ dstd::Path determine_index_path(dstd::PathView input,
     const bool is_slashed =
         !path.empty() &&
         dstd::path_detail::is_separator(path.back(), dstd::HOST_PATH_STYLE);
-    // A trace file name needs no stat to tell it from a directory.
-    if (is_slashed || (!is_input_file_name(input) && is_directory_input(input)))
+    if (is_slashed || is_directory_input(input))
         return index::index_root_in(input);
     return index::index_root_in(input.parent());
 }

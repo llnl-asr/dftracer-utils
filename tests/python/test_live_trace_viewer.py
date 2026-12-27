@@ -177,6 +177,27 @@ def test_two_files_list_either_order_and_directory(tmp_path):
     assert _names(LiveTraceViewer(str(tmp_path)).snapshot()) == both
 
 
+def test_a_file_reached_twice_is_read_once(tmp_path):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    inside = folder / "a.pfw.gz"
+    other = tmp_path / "b.pfw.gz"
+    link = tmp_path / "link.pfw.gz"
+    inside.write_bytes(_named(1, "tool.a"))
+    other.write_bytes(_named(2, "tool.b"))
+    link.symlink_to(inside)
+    dotted = str(folder / ".." / "b.pfw.gz")
+
+    def names(*inputs):
+        return _names(LiveTraceViewer([str(p) for p in inputs]).snapshot())
+
+    assert names(folder, other) == ["tool.a", "tool.b"]
+    assert names(other, other) == ["tool.b"]
+    assert names(other, dotted) == ["tool.b"]
+    assert names(folder, inside) == ["tool.a"]
+    assert names(folder, link) == ["tool.a"]
+
+
 def test_one_file_grows_while_other_is_finished(tmp_path, members):
     a = tmp_path / "a.pfw.gz"
     b = tmp_path / "b.pfw.gz"

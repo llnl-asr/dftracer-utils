@@ -331,8 +331,8 @@ dstd::Result<dstd::String> run_golden_query(
             "dftracer_plugin golden", RuntimeArgs{},
             [input, index_root, query, folds](
                 coro::Scope&) -> coro::CoroTask<dstd::Result<dstd::String>> {
-                auto freshening = trace::index::build::ensure_index_fresh(
-                    dstd::Path(), input, index_root);
+                auto freshening =
+                    trace::index::build::ensure_index_fresh(input, index_root);
                 auto fresh = co_await freshening;
                 if (!fresh.has_value()) co_return fresh.error();
                 // The view reads the index this run built, not the default

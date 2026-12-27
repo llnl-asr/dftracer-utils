@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/fs/fs.h>
@@ -38,12 +39,15 @@ struct FileWorkItem {
 };
 
 struct ResolverInput {
-    dstd::Path directory;
+    /// The paths a user named, trace files and folders of them, read as
+    /// @ref find_input_files does. The files of @ref files and @ref entries
+    /// are read besides.
+    dstd::Vector<dstd::Path> inputs;
     dstd::Path index_dir;
+    /// Files already listed, each read as often as it is named.
     dstd::Vector<dstd::Path> files;
-    /// Files already scanned, with the size and mtime that scan read. When not
-    /// empty they replace `directory` and `files`: nothing is walked or
-    /// stat'ed again.
+    /// Files already scanned, with the size and mtime that scan read. They are
+    /// not stat'ed again.
     dstd::Vector<runtime::fs::FoundFile> entries;
 
     bool require_checkpoints = true;
@@ -132,10 +136,11 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
 dstd::Vector<runtime::fs::FoundFile> scanned_entries(
     const ResolverResult& result, dstd::Span<const FileWorkItem> items);
 
-/// The trace files under @p directory that the resolver indexes, sorted by
-/// path.
+/// The trace files of @p inputs that the resolver indexes, with their stats,
+/// each once in the order of @p inputs (see @ref runtime::fs::expand_inputs).
+/// A path that does not exist stays, with no stat. No input is a glob.
 coro::CoroTask<dstd::Result<dstd::Vector<runtime::fs::FoundFile>>>
-find_input_files(coro::Scope& scope, dstd::PathView directory);
+find_input_files(coro::Scope& scope, dstd::Span<const dstd::Path> inputs);
 
 class Resolver {
    public:

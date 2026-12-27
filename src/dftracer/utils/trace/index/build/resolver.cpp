@@ -15,7 +15,7 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
-#include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
@@ -496,15 +496,15 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
 }
 
 coro::CoroTask<dstd::Result<dstd::Vector<runtime::fs::FoundFile>>>
-find_input_files(coro::Scope& scope, dstd::PathView directory) {
-    runtime::fs::FindOptions options;
-    options.patterns =
-        runtime::fs::names_of(common::constants::indexer::INPUT_FILE_PATTERNS);
-    options.skip_dirs =
-        runtime::fs::names_of(common::constants::indexer::SCAN_SKIP_DIRS);
-    options.skip_unreadable = true;
-    co_return co_await runtime::fs::find_all(scope, directory,
-                                             std::move(options));
+find_input_files(coro::Scope& scope, dstd::Span<const dstd::Path> inputs) {
+    runtime::fs::InputOptions options;
+    options.with_stat = true;
+    options.globs = false;
+    auto expanding =
+        runtime::fs::expand_inputs(scope, inputs, std::move(options));
+    auto expanded = co_await std::move(expanding);
+    if (!expanded) co_return expanded.error();
+    co_return std::move(expanded->files);
 }
 
 static ResolveGroupInput make_group_input(const ResolverInput& input,
@@ -528,55 +528,30 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
     DFTRACER_UTILS_TRACE_SCOPE("resolve index");
     ResolverResult result;
 
-    if (!input.entries.empty()) {
-        result.all_files.reserve(input.entries.size());
-        result.all_file_sizes.reserve(input.entries.size());
-        result.all_file_mtimes.reserve(input.entries.size());
-        for (const auto& entry : input.entries) {
-            result.all_files.push_back(entry.path);
-            result.all_file_sizes.push_back(entry.size);
-            result.all_file_mtimes.push_back(entry.mtime_seconds());
-        }
-    } else if (!input.directory.empty()) {
-        auto found = co_await find_input_files(ctx, input.directory);
+    const auto add = [&result](const runtime::fs::FoundFile& file) {
+        result.all_files.push_back(file.path);
+        result.all_file_sizes.push_back(file.size);
+        result.all_file_mtimes.push_back(file.mtime_seconds());
+    };
+    const auto reserve = [&result](std::size_t count) {
+        result.all_files.reserve(count);
+        result.all_file_sizes.reserve(count);
+        result.all_file_mtimes.reserve(count);
+    };
+    reserve(input.entries.size() + input.files.size());
+    for (const auto& entry : input.entries) add(entry);
+    if (!input.inputs.empty()) {
+        auto finding = find_input_files(ctx, input.inputs);
+        const auto found = co_await std::move(finding);
         if (!found) co_return found.error();
-        const dstd::Vector<runtime::fs::FoundFile>& matched = *found;
-        result.all_files.reserve(matched.size());
-        result.all_file_sizes.reserve(matched.size());
-        result.all_file_mtimes.reserve(matched.size());
-        for (const auto& entry : matched) {
-            result.all_files.push_back(entry.path);
-            result.all_file_sizes.push_back(entry.size);
-            result.all_file_mtimes.push_back(entry.mtime_seconds());
-        }
-    } else {
-        result.all_files = input.files;
-        result.all_file_sizes.assign(input.files.size(), 0);
-        result.all_file_mtimes.assign(input.files.size(), 0);
-        dstd::Vector<dstd::Path> missed;
-        dstd::Vector<std::size_t> missed_at;
-        for (std::size_t i = 0; i < input.files.size(); ++i) {
-            common::InputFileStat kept;
-            if (!common::cached_input(input.files[i], kept)) {
-                missed.emplace_back(input.files[i]);
-                missed_at.push_back(i);
-            } else if (kept.is_regular_file) {
-                result.all_file_sizes[i] = kept.size;
-                result.all_file_mtimes[i] =
-                    static_cast<std::uint64_t>(kept.mtime);
-            }
-        }
-        auto stat_task = runtime::fs::stat_many(
-            dstd::Span<const dstd::Path>(missed.data(), missed.size()));
-        auto stats = co_await std::move(stat_task);
-        for (std::size_t j = 0; j < stats.size(); ++j) {
-            if (!stats[j] || stats[j]->kind != dstd::fs::FileKind::File)
-                continue;
-            const std::size_t i = missed_at[j];
-            result.all_file_sizes[i] = stats[j]->size;
-            result.all_file_mtimes[i] =
-                stats[j]->mtime_ns / runtime::fs::NANOS_PER_SECOND;
-        }
+        reserve(result.all_files.size() + found->size() + input.files.size());
+        for (const auto& file : *found) add(file);
+    }
+    if (!input.files.empty()) {
+        auto statting = runtime::fs::stat_inputs(input.files);
+        const auto stats = co_await std::move(statting);
+        for (std::size_t i = 0; i < stats.size(); ++i)
+            add(runtime::fs::found_input(input.files[i], stats[i]));
     }
 
     if (result.all_files.empty()) {

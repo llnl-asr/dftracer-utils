@@ -59,20 +59,26 @@ inline PyObject *list_from(Items &&items, Make make) {
     return list;
 }
 
+// The str of a file system name, as os.fsdecode makes it.
+inline PyObject *fs_name_str(dftracer::utils::dstd::StringView name) {
+    return PyUnicode_DecodeFSDefaultAndSize(
+        name.data(), static_cast<Py_ssize_t>(name.size()));
+}
+
 // New Python list of the strings of `items`, whose elements convert to a
-// StringView or are a dstd::Path. NULL with the error set on failure.
+// StringView or are a dstd::Path, which a str as os.fsdecode makes it stands
+// for. NULL with the error set on failure.
 template <class Items>
 inline PyObject *str_list_from(const Items &items) {
     return list_from(items, [](const auto &text) {
-        const dftracer::utils::dstd::StringView view = [&] {
-            if constexpr (std::is_same_v<std::decay_t<decltype(text)>,
-                                         dftracer::utils::dstd::Path>)
-                return text.str();
-            else
-                return dftracer::utils::dstd::StringView(text);
-        }();
-        return PyUnicode_FromStringAndSize(
-            view.data(), static_cast<Py_ssize_t>(view.size()));
+        if constexpr (std::is_same_v<std::decay_t<decltype(text)>,
+                                     dftracer::utils::dstd::Path>) {
+            return fs_name_str(text.str());
+        } else {
+            const dftracer::utils::dstd::StringView view(text);
+            return PyUnicode_FromStringAndSize(
+                view.data(), static_cast<Py_ssize_t>(view.size()));
+        }
     });
 }
 

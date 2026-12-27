@@ -20,7 +20,8 @@
 namespace dftracer::utils::trace::index::build {
 
 struct ResolveAndBuildInput {
-    dstd::Path directory;
+    /// See ResolverInput.
+    dstd::Vector<dstd::Path> inputs;
     dstd::Vector<dstd::Path> files;
     dstd::Vector<runtime::fs::FoundFile> entries;
     dstd::Path index_dir;
@@ -93,18 +94,17 @@ struct IndexWork {
 coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
     ResolverInput input);
 
-/// Rebuilds any index root for `directory`/`files` that is missing or stale, so
+/// Rebuilds any index root for `files` that is missing or stale, so
 /// read-before-use entry points never see a changed source. Named coroutines
 /// with by-value params (CP.53) so callers, especially coroutine lambdas, hold
 /// no vector on their own frame (GCC 12/13 frame bug).
 coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
-    dstd::Path directory, dstd::Vector<dstd::Path> files, dstd::Path index_dir,
+    dstd::Vector<dstd::Path> files, dstd::Path index_dir,
     bool force_rebuild = false);
 
-/// Single directory-or-file convenience; builds the vector inside this frame.
+/// The same for one trace file or a folder of them.
 coro::CoroTask<dstd::Result<void>> ensure_index_fresh(
-    dstd::Path directory, dstd::Path file, dstd::Path index_dir,
-    bool force_rebuild = false);
+    dstd::Path input, dstd::Path index_dir, bool force_rebuild = false);
 
 }  // namespace dftracer::utils::trace::index::build
 

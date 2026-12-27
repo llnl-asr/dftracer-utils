@@ -15,8 +15,10 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/fs_probes.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
+#include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_executor.h>
@@ -78,10 +80,10 @@ dstd::Vector<runtime::fs::FoundFile> scan_dir(dstd::PathView dir) {
 // thread.
 coro::CoroTask<dstd::Vector<runtime::fs::FoundFile>> cli_scan_task(
     dstd::Path dir) {
-    auto found =
-        runtime::fs::find_all_on_pool(WORKERS, 2, dir, input_options(true));
+    auto found = runtime::fs::expand_inputs_on_pool(
+        WORKERS, 2, dstd::Span<const dstd::Path>(&dir, 1), {.with_stat = true});
     REQUIRE(found.has_value());
-    co_return std::move(*found);
+    co_return std::move(found->files);
 }
 
 dstd::Vector<runtime::fs::FoundFile> cli_scan(dstd::PathView dir) {
@@ -119,6 +121,20 @@ dstd::Result<void> cold_count(dstd::Span<const dstd::Path> files,
     return default_runtime().block_on(coro::named(
         "serial-stages-view",
         [&]() -> coro::CoroTask<void> { (void)co_await view.collect(); }()));
+}
+
+// The paths the resolver lists for `input`, in its order.
+dstd::Vector<dstd::Path> resolved_files(
+    const trace::index::build::ResolverInput& input) {
+    const trace::index::build::Resolver resolver;
+    auto result = dftu_utils_test::ok(default_runtime().block_on(
+        coro::named("serial-stages-resolve", resolver(input))));
+    REQUIRE(result.all_file_sizes.size() == result.all_files.size());
+    REQUIRE(result.all_file_mtimes.size() == result.all_files.size());
+    for (std::size_t i = 0; i < result.all_files.size(); ++i)
+        CHECK(result.all_file_sizes[i] ==
+              dstd::fs::file_size(result.all_files[i]).value());
+    return std::move(result.all_files);
 }
 
 // Written once and shared by the cases that read it.
@@ -197,6 +213,32 @@ TEST_SUITE("SerialStages") {
         CHECK(entries.size() == SCAN_FILES);
         CHECK(runtime::fs::stat_thread_count() >= 1);
         CHECK_FALSE(runtime::fs::has_run_stat_batch());
+    }
+
+    TEST_CASE("the resolver reads all of its inputs, each named one once") {
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path dir = env.dir() / "resolve";
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const dstd::Path inside = write_small_trace(dir, 0);
+        const dstd::Path beside = write_small_trace(env.dir(), 1);
+        const dstd::Path listed = write_small_trace(env.dir(), 2);
+        const dstd::Path scanned = write_small_trace(env.dir(), 3);
+
+        trace::index::build::ResolverInput input;
+        input.index_dir = env.dir() / "resolve_index";
+        input.inputs = {beside, dir, inside, beside};
+        CHECK(resolved_files(input) ==
+              dstd::Vector<dstd::Path>{beside, inside});
+
+        input.files = {listed, listed};
+        input.entries = scan_dir(env.dir());
+        std::erase_if(input.entries, [&](const runtime::fs::FoundFile& file) {
+            return file.path != scanned;
+        });
+        REQUIRE(input.entries.size() == 1);
+        CHECK(resolved_files(input) == dstd::Vector<dstd::Path>{scanned, beside,
+                                                                inside, listed,
+                                                                listed});
     }
 
     TEST_CASE("a bootstrap that fails midway marks only complete files") {

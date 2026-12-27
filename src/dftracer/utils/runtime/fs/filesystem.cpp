@@ -53,13 +53,7 @@ dstd::PathView local_path(dstd::PathView path) noexcept {
 // A later layer that asks for this input through common::stat_input makes no
 // second syscall.
 void keep_input(dstd::PathView path, const dstd::fs::FileStat& found) noexcept {
-    common::InputFileStat kept;
-    kept.size = found.size;
-    kept.mtime = static_cast<std::int64_t>(found.mtime_ns / NANOS_PER_SECOND);
-    kept.mtime_ns = static_cast<std::int64_t>(found.mtime_ns);
-    kept.is_directory = found.kind == FileKind::Directory;
-    kept.is_regular_file = found.kind == FileKind::File;
-    common::remember_input(path.str(), kept);
+    common::remember_input(path.str(), common::input_stat_of(found));
 }
 
 dstd::Expected<dstd::fs::FileStat, dstd::Error> stat_and_keep(

@@ -194,9 +194,9 @@ int main(int argc, char** argv) {
                 query_config = agg_config;
 
             auto scan = cli::ensure_indexes_fresh_blocking(
-                "DLIO Config Generator", cli.runtime_args, cli.inputs.directory,
-                {}, cli.indexing.index_dir, cli.indexing.force, agg_config,
-                cli.indexing.checkpoint_size);
+                "DLIO Config Generator", cli.runtime_args,
+                cli.inputs.owned_paths(), cli.indexing.index_dir,
+                cli.indexing.force, agg_config, cli.indexing.checkpoint_size);
             if (!scan) return cli::report_error(scan.error());
             const auto& scanned = *scan;
             if (scanned.empty()) {

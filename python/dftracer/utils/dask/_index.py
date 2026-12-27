@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import socket
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
 
 from .._enums import coerce_bytes
 from ..dftracer_utils_ext import (
-    INPUT_FILE_PATTERNS,
     _hold_shard_run,
     _serving_aggregation_config,
     _start_shard_run,
@@ -29,10 +29,10 @@ from ..dftracer_utils_ext import (
     consolidate_shard_set,
     discard_shard_run,
     discard_shard_set,
+    expand_inputs,
     index_root,
 )
 from ..dftracer_utils_ext import plan_lpt_partition as _plan_lpt_partition
-from ..dftracer_utils_ext import scan_files as _scan_files
 from ..dftracer_utils_ext import tables_among_traces as _tables_among_traces
 from ..index import AggregationConfig, Indexer
 from ._progress import ProgressAggregator, worker_progress_forwarder
@@ -231,8 +231,9 @@ def distributed_index(
     before it builds.
 
     Args:
-        files: A trace file, a directory scanned for trace files, or a list of
-            file paths, as for :class:`~dftracer.utils.index.Indexer`.
+        files: A trace file, a directory scanned for trace files, a glob, or a
+            list of these, as for :class:`~dftracer.utils.index.Indexer`.
+            A file that is named twice is indexed once.
         index_dir: Target .dftindex path (coordinator-writable).
         client: Dask distributed Client. None -> run tasks inline.
         partition: "lpt" (greedy longest-processing-time bin-pack) or
@@ -263,20 +264,11 @@ def distributed_index(
 
     # 1. Enumerate files + sizes.
     _t0 = time.monotonic()
-    if isinstance(files, (str, os.PathLike)) and os.path.isdir(os.fspath(files)):
-        directory = os.fspath(files)
-        _log.info("distributed_index: scan_files(%s)", directory)
-        entries = _scan_files(directory, list(INPUT_FILE_PATTERNS), True, None)
-    else:
-        listed = (
-            [os.fspath(files)]
-            if isinstance(files, (str, os.PathLike))
-            else [os.fspath(f) for f in files]
-        )
-        if not listed:
-            raise ValueError("files must name at least one path")
-        _log.info("distributed_index: sizing %d pre-listed files", len(listed))
-        entries = [(p, os.path.getsize(p)) for p in listed]
+    if not isinstance(files, (str, os.PathLike)) and not files:
+        raise ValueError("files must name at least one path")
+    entries, missing, _ = expand_inputs(files)
+    if missing:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), missing[0])
     skip = _tables_among_traces([p for (p, _) in entries])
     entries = [e for e, table in zip(entries, skip) if not table]
     _log.info("distributed_index: scanned %d files in %.1fs", len(entries), time.monotonic() - _t0)

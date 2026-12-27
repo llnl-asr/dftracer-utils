@@ -179,11 +179,7 @@ coro::CoroTask<dstd::Result<void>> resolve_and_build(
     }
 
     ResolveAndBuildInput input;
-    if (common::input_is_regular_file(path)) {
-        input.files.emplace_back(path.str());
-    } else {
-        input.directory = dstd::Path(path);
-    }
+    input.inputs.emplace_back(path);
     input.index_dir = dstd::Path(index_dir);
     input.checkpoint_size = config.checkpoint_size;
     input.parallelism = parallelism;

@@ -13,6 +13,7 @@
 #include <domains/workload/replay/gz_trace_writer.h>
 #include <read_child.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -461,6 +462,25 @@ TEST_SUITE("DFTracerReplay") {
             run_replay_capture(binary, {"--dry-run", trace1, trace2}, &rc);
         CHECK(rc == 0);
         CHECK(output.find("Replay Summary") != dstd::String::npos);
+    }
+
+    TEST_CASE("an input that is no file or folder is named and left out") {
+        auto binary = find_replay_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
+
+        dftu_utils_test::TempDir dir("replay_other");
+        const dstd::String good = dir.file("trace.pfw");
+        create_sample_trace(good, 5);
+        // An open of this pipe for reading would wait for a writer.
+        const dstd::String pipe = dir.file("pipe.pfw");
+        REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+        const dstd::String gone = dir.file("gone.pfw");
+
+        int rc = 0;
+        const auto output =
+            run_replay_capture(binary, {"--dry-run", good, pipe, gone}, &rc);
+        CHECK(rc == 0);
+        CHECK(output.find("Found 1 trace file(s)") != dstd::String::npos);
     }
 
     TEST_CASE("the thread count does not change the result") {

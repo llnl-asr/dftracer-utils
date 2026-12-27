@@ -222,19 +222,22 @@ TEST_SUITE("DFTracerStats") {
                 result.text, {"Consolidated (2 files, 1 successful, 1 failed)",
                               "Events Scanned: 30\n"});
         }
-        SUBCASE("a file given twice counts twice") {
+        SUBCASE("a file given twice counts once") {
             const auto name = dftu_utils_test::cli_arg(bad);
             const auto result = dftu_utils_test::run_tool_result(
                 binary, {name, one.trace, name});
             CHECK_MESSAGE(dftu_utils_test::has(
                               result.text,
-                              "Consolidated (3 files, 1 successful, 2 failed)"),
+                              "Consolidated (2 files, 1 successful, 1 failed)"),
                           result.text);
         }
         SUBCASE("json keeps one row for each input, in their order") {
-            const auto name = dftu_utils_test::cli_arg(bad);
+            const dstd::Path worse = one.env.dir() / "trace_2.pfw.gz";
+            REQUIRE(dstd::fs::write_file(worse, "nor is this").has_value());
             const auto result = dftu_utils_test::run_tool_result(
-                binary, {name, one.trace, name, "--json"},
+                binary,
+                {dftu_utils_test::cli_arg(bad), one.trace,
+                 dftu_utils_test::cli_arg(worse), "--json"},
                 dftu_utils_test::Capture::Stdout);
             CHECK(result.exit_code == 1);
             CAPTURE(result.text);

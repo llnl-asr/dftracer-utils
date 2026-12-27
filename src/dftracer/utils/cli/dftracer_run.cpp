@@ -232,7 +232,6 @@ static int describe_plugins(const PluginArgs& plugin_args) {
 
 static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
                                        const PluginArgs* plugin_args) {
-    const dstd::PathView directory = cli->inputs.directory;
     const dstd::PathView index_dir = cli->indexing.index_dir;
     const auto checkpoint_size = cli->indexing.checkpoint_size;
     const bool no_auto_index = cli->no_auto_index;
@@ -243,17 +242,15 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
         co_return 1;
     }
 
-    dstd::Vector<dstd::Path> files;
-    if (!directory.empty()) {
-        auto matched =
-            cli::scan_trace_files_on_pool(cli->runtime_args, directory);
-        if (!matched) {
-            DFTRACER_UTILS_LOG_ERROR("Fatal: {}", matched.error().c_str());
-            co_return 1;
-        }
-        for (const auto& entry : *matched) files.emplace_back(entry.path.str());
+    auto expanded = cli::expand_inputs_on_pool(cli->runtime_args,
+                                               cli->inputs.owned_paths());
+    if (!expanded) {
+        DFTRACER_UTILS_LOG_ERROR("Fatal: {}", expanded.error().c_str());
+        co_return 1;
     }
-    for (const auto file : cli->inputs.files) files.emplace_back(file.str());
+    dstd::Vector<dstd::Path> files;
+    files.reserve(expanded->size());
+    for (auto& entry : *expanded) files.push_back(std::move(entry.path));
 
     if (files.empty()) {
         DFTRACER_UTILS_LOG_ERROR("{}", "No trace files found.");
@@ -285,7 +282,7 @@ static coro::CoroTask<int> run_plugins(const RunArgParse* cli,
             if (!no_auto_index) {
                 auto refreshing =
                     dftracer::utils::trace::index::build::ensure_indexes_fresh(
-                        {}, files, dstd::Path(index_dir));
+                        files, dstd::Path(index_dir));
                 auto fresh = co_await refreshing;
                 if (!fresh) co_return fresh.error();
             }

@@ -196,7 +196,8 @@ bool is_data_transfer_op(dstd::StringView cat, dstd::StringView name);
  * - file path: `<file_dir>/.dftindex`
  * - directory path: `<directory>/.dftindex`
  *
- * @param path Path to a data file or directory
+ * @param path Path to a data file or directory. A name that ends in .gz is a
+ * file, unless it ends in a slash or the run has already read its stat.
  * @param index_dir Optional custom directory for the index root.
  * @return Path to the owning `.dftindex` directory.
  */

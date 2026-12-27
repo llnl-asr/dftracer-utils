@@ -34,10 +34,11 @@
 #include <dftracer/utils/duql/macros.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/plugins/host/global_plugins.h>
-#include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/watchdog.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
+#include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <sys/resource.h>
@@ -240,9 +241,13 @@ enum class DirMode { DefaultDot, DefaultEmpty, Required };
 struct InputArgs : CliSchema {
     DirMode mode = DirMode::DefaultDot;
     dstd::StringView help = "Trace files or a folder of trace files";
+    /// Every path as given, the folder and the files. A tool reads all of
+    /// them through @ref runtime::fs::expand_inputs.
     dstd::Vector<dstd::PathView> paths;
+    /// The folder in `paths`, empty without one.
     dstd::PathView directory;
-    dstd::Vector<dstd::PathView> files;
+    /// The first path in `paths` that is no folder, empty without one.
+    dstd::PathView first_file;
     bool folder_only = false;
 
     InputArgs() = default;
@@ -257,6 +262,7 @@ struct InputArgs : CliSchema {
     dstd::Result<void> after_parse() override {
         if (mode == DirMode::DefaultDot && paths.empty()) {
             directory = ".";
+            paths.push_back(directory);
             return {};
         }
         for (const auto path : paths) {
@@ -271,17 +277,17 @@ struct InputArgs : CliSchema {
                     continue;
                 }
                 directory = path;
-            } else {
-                files.push_back(path);
+            } else if (first_file.empty()) {
+                first_file = path;
             }
         }
         return {};
     }
 
     bool validate() override {
-        if (folder_only && !files.empty()) {
+        if (folder_only && !first_file.empty()) {
             DFTRACER_UTILS_LOG_ERROR("This tool takes a folder, not files: {}",
-                                     files.front().str());
+                                     first_file.str());
             return false;
         }
         if (folder_error_) {
@@ -294,6 +300,27 @@ struct InputArgs : CliSchema {
             return false;
         }
         return true;
+    }
+
+    /// `paths` that own their text.
+    dstd::Vector<dstd::Path> owned_paths() const {
+        return dstd::Vector<dstd::Path>(paths.begin(), paths.end());
+    }
+
+    /// `paths` in absolute form, or the error when the current directory
+    /// cannot be read. The stat of each path is kept for its absolute form.
+    dstd::Result<dstd::Vector<dstd::Path>> absolute_paths() const {
+        dstd::Vector<dstd::Path> out;
+        out.reserve(paths.size());
+        for (const auto path : paths) {
+            auto absolute = dstd::fs::absolute(path);
+            if (!absolute) return absolute.error();
+            dftracer::utils::common::InputFileStat st;
+            if (dftracer::utils::common::cached_input(path, st))
+                dftracer::utils::common::remember_input(*absolute, st);
+            out.push_back(std::move(*absolute));
+        }
+        return out;
     }
 
    private:
@@ -642,116 +669,35 @@ inline dstd::Result<dstd::Path> absolute_path(dstd::PathView path) {
     return dstd::fs::absolute(path);
 }
 
-// The input traces below a folder, and no folder of index data, split output
-// or schemas. An unreadable folder is skipped in a recursive scan.
-inline runtime::fs::FindOptions trace_find_options(bool recursive,
-                                                   bool with_stat) {
-    runtime::fs::FindOptions options;
-    options.patterns =
-        runtime::fs::names_of(common::constants::indexer::INPUT_FILE_PATTERNS);
-    options.skip_dirs =
-        runtime::fs::names_of(common::constants::indexer::SCAN_SKIP_DIRS);
-    options.recursive = recursive;
-    options.with_stat = with_stat;
-    options.skip_unreadable = recursive;
-    return options;
-}
-
-// The trace files under `directory`, scanned recursively on a pool of its own
-// (see runtime::fs::find_all_on_pool). Stats run on I/O threads, so it needs
-// as many of them as workers.
-inline dstd::Result<dstd::Vector<runtime::fs::FoundFile>>
-scan_trace_files_on_pool(const RuntimeArgs& runtime, dstd::PathView directory,
-                         bool with_stat = true) {
-    auto found = runtime::fs::find_all_on_pool(
-        runtime.executor_threads, runtime.executor_threads, directory,
-        trace_find_options(true, with_stat));
-    return found;
-}
-
-// Parallel per-subdirectory scan of `directory` for trace files over the
-// scope's executor; sizes are not populated. Returns the matched paths.
-inline coro::CoroTask<dstd::Result<dstd::Vector<dstd::Path>>>
-scan_directory_trace_files(coro::Scope& ctx, dstd::PathView directory,
-                           bool recursive) {
-    auto options = trace_find_options(recursive, /*with_stat=*/false);
-    auto found =
-        co_await runtime::fs::find_all(ctx, directory, std::move(options));
-    if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
-    dstd::Vector<dstd::Path> files;
-    files.reserve(found->size());
-    for (auto& entry : *found) files.push_back(std::move(entry.path));
-    co_return files;
-}
-
-// Enumerate trace files from input paths (each a file or directory).
-// Directories are scanned via the parallel scanner above; results are sorted
-// for deterministic output. `on_missing(path)` runs for inputs that are
-// neither a regular file nor a directory (template param so it inlines).
-template <class OnMissing>
-coro::CoroTask<dstd::Result<dstd::Vector<dstd::Path>>>
-collect_input_trace_files(coro::Scope& ctx, dstd::Vector<dstd::PathView> inputs,
-                          bool recursive, OnMissing&& on_missing) {
-    dstd::Vector<dstd::Path> out;
-    for (const auto in : inputs) {
-        if (dftracer::utils::common::input_is_directory(in)) {
-            auto scanned =
-                co_await scan_directory_trace_files(ctx, in, recursive);
-            if (!scanned)
-                co_return dstd::Unexpected<dstd::Error>(scanned.error());
-            out.insert(out.end(), std::make_move_iterator(scanned->begin()),
-                       std::make_move_iterator(scanned->end()));
-        } else if (dftracer::utils::common::input_is_regular_file(in)) {
-            out.emplace_back(in.str());
-        } else {
-            on_missing(in);
-        }
-    }
-    std::sort(out.begin(), out.end());
-    co_return out;
-}
-
-inline coro::CoroTask<dstd::Result<dstd::Vector<dstd::Path>>>
-collect_input_trace_files(coro::Scope& ctx, dstd::Vector<dstd::PathView> inputs,
-                          bool recursive) {
-    co_return co_await collect_input_trace_files(ctx, inputs, recursive,
-                                                 [](dstd::PathView) {});
+// The files of `inputs` with their stats, scanned on a pool of its own (see
+// runtime::fs::expand_inputs_on_pool). Stats run on I/O threads, so it needs as
+// many of them as workers.
+inline dstd::Result<dstd::Vector<runtime::fs::FoundFile>> expand_inputs_on_pool(
+    const RuntimeArgs& runtime, dstd::Span<const dstd::Path> inputs,
+    runtime::fs::InputOptions options = {.with_stat = true}) {
+    options.globs = false;
+    auto expanded = runtime::fs::expand_inputs_on_pool(
+        runtime.executor_threads, runtime.executor_threads, inputs,
+        std::move(options));
+    if (!expanded) return expanded.error();
+    return std::move(expanded->files);
 }
 
 // Split out so the lambda that calls it holds no coroutine locals, which ICEs
 // GCC 12/13. Leaves the scan in `entries` so the caller resolves
 // again without scanning.
 inline coro::CoroTask<dstd::Result<int>> ensure_indexes_fresh_task(
-    coro::Scope& ctx, dstd::PathView directory,
-    dstd::Vector<dstd::PathView> files, dstd::PathView index_dir,
+    coro::Scope& ctx, dstd::Vector<dstd::Path> inputs, dstd::PathView index_dir,
     bool force_rebuild, dstd::Vector<runtime::fs::FoundFile>* entries,
     dftracer::utils::trace::index::schemas::dft::agg::AggregationConfig
         aggregation = dftracer::utils::trace::index::schemas::dft::agg::
             standard_aggregation_config(),
     std::size_t checkpoint_size = 0) {
-    if (!directory.empty()) {
-        auto options = trace_find_options(true, /*with_stat=*/true);
-        auto found =
-            co_await runtime::fs::find_all(ctx, directory, std::move(options));
-        if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
-        *entries = std::move(*found);
-    } else {
-        dstd::Vector<dstd::Path> paths;
-        paths.reserve(files.size());
-        for (const auto& f : files) paths.emplace_back(f.str());
-        auto stat_task = runtime::fs::stat_many(
-            dstd::Span<const dstd::Path>(paths.data(), paths.size()));
-        auto stats = co_await std::move(stat_task);
-        for (std::size_t i = 0; i < paths.size(); ++i) {
-            runtime::fs::FoundFile entry;
-            entry.path = paths[i];
-            if (stats[i] && stats[i]->kind == dstd::fs::FileKind::File) {
-                entry.size = stats[i]->size;
-                entry.mtime_ns = stats[i]->mtime_ns;
-            }
-            entries->push_back(std::move(entry));
-        }
-    }
+    auto finding =
+        dftracer::utils::trace::index::build::find_input_files(ctx, inputs);
+    auto found = co_await std::move(finding);
+    if (!found) co_return dstd::Unexpected<dstd::Error>(found.error());
+    *entries = std::move(*found);
     if (entries->empty()) co_return 0;
     dftracer::utils::trace::index::IndexerOptions options;
     options.index_dir = dstd::Path(index_dir);
@@ -774,22 +720,21 @@ inline coro::CoroTask<dstd::Result<int>> ensure_indexes_fresh_task(
 
 inline dstd::Result<dstd::Vector<runtime::fs::FoundFile>>
 ensure_indexes_fresh_blocking(
-    dstd::StringView name, const RuntimeArgs& runtime, dstd::PathView directory,
-    dstd::Vector<dstd::PathView> files, dstd::PathView index_dir,
+    dstd::StringView name, const RuntimeArgs& runtime,
+    dstd::Vector<dstd::Path> inputs, dstd::PathView index_dir,
     bool force_rebuild = false,
     dftracer::utils::trace::index::schemas::dft::agg::AggregationConfig
         aggregation = dftracer::utils::trace::index::schemas::dft::agg::
             standard_aggregation_config(),
     std::size_t checkpoint_size = 0) {
     dstd::Vector<runtime::fs::FoundFile> entries;
-    if (directory.empty() && files.empty()) return entries;
-    auto ran = run_on_pool(
-        name, runtime,
-        [&](coro::Scope& ctx) -> coro::CoroTask<dstd::Result<int>> {
-            co_return co_await ensure_indexes_fresh_task(
-                ctx, directory, std::move(files), index_dir, force_rebuild,
-                &entries, std::move(aggregation), checkpoint_size);
-        });
+    auto ran =
+        run_on_pool(name, runtime,
+                    [&](coro::Scope& ctx) -> coro::CoroTask<dstd::Result<int>> {
+                        co_return co_await ensure_indexes_fresh_task(
+                            ctx, std::move(inputs), index_dir, force_rebuild,
+                            &entries, std::move(aggregation), checkpoint_size);
+                    });
     if (!ran) return dstd::Unexpected<dstd::Error>(ran.error());
     return entries;
 }

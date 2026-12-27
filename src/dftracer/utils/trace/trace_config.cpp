@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -13,6 +15,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 
@@ -107,10 +110,22 @@ bool decompress_first_member(std::FILE* in, std::int64_t fsize,
     return false;
 }
 
+// Null for a file that does not open; no descriptor or memory left is an error.
+dstd::Result<dstd::ScopedFile> open_trace(dstd::CStringView path) {
+    dstd::ScopedFile in(std::fopen(path.c_str(), "rb"));
+    if (!in) {
+        const auto error = dstd::internal::errno_error(errno, path);
+        if (dstd::is_out_of_resources(error)) return error;
+    }
+    return in;
+}
+
 }  // namespace
 
-TimeMetric read_time_metric(dstd::CStringView trace_path) {
-    dstd::ScopedFile in(std::fopen(trace_path.c_str(), "rb"));
+dstd::Result<TimeMetric> read_time_metric(dstd::CStringView trace_path) {
+    const auto opened = open_trace(trace_path);
+    if (!opened) return opened.error();
+    const dstd::ScopedFile& in = *opened;
     if (!in) return TimeMetric::Us;
     const std::int64_t fsize = file_size(in.get());
     if (fsize < 18) return TimeMetric::Us;
@@ -167,9 +182,12 @@ dstd::Optional<TraceConfig> parse_end_event(dstd::StringView line) {
     return TraceConfig{ev.pid, std::move(ev.args)};
 }
 
-dstd::Vector<TraceConfig> read_trace_config(dstd::CStringView trace_path) {
+dstd::Result<dstd::Vector<TraceConfig>> read_trace_config(
+    dstd::CStringView trace_path) {
     dstd::Vector<TraceConfig> out;
-    dstd::ScopedFile in(std::fopen(trace_path.c_str(), "rb"));
+    const auto opened = open_trace(trace_path);
+    if (!opened) return opened.error();
+    const dstd::ScopedFile& in = *opened;
     if (!in) return out;
     const std::int64_t fsize = file_size(in.get());
     if (fsize < 18) return out;  // smaller than an empty gzip member

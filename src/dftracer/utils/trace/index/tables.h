@@ -303,9 +303,16 @@ dstd::Optional<store::ExtensionState> extension_state(
 /// plugin extension, which is current only for its params hash.
 bool extension_current(const Snapshot& snapshot, const FileRef& file,
                        store::IndexExtension ext);
+/// @ref extension_current, and an error when the process had no descriptor or
+/// memory left to look, for a caller that builds or drops a copy that is not
+/// current or shows the answer. The snapshot keeps what it read, so later calls
+/// for this copy do not fail so.
+dstd::Result<bool> read_extension_current(const Snapshot& snapshot,
+                                          const FileRef& file,
+                                          store::IndexExtension ext);
 /// Whether a scan is to write @p ext of the file: it is not current, or it is
 /// the statistics of evidence that names no schema, which prunes nothing. False
-/// when the schema of the evidence cannot be read.
+/// when the copy or the schema of the evidence cannot be read.
 bool lacks_scan_copy(const Snapshot& snapshot, const FileRef& file,
                      store::IndexExtension ext);
 /// How a scan may write evidence of the file.

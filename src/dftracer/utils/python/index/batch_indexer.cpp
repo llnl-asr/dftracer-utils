@@ -708,7 +708,7 @@ bool indexer_file_pids(IndexerObject* self, PidsByPath& out) {
                 trace::index::plan::open_snapshot(root));
             for (auto i : positions) {
                 auto key = fileio::get_logical_path(paths[i]);
-                const auto file = snapshot.file(key);
+                const auto file = python::core::py_unwrap(snapshot.file(key));
                 if (file)
                     out.emplace(std::move(key), file_pids(snapshot, *file));
             }
@@ -764,7 +764,8 @@ static PyObject* Indexer_query_file_pids(IndexerObject* self, PyObject* args) {
                 const auto snapshot = dftracer::utils::python::core::py_unwrap(
                     dftracer::utils::trace::index::plan::open_snapshot(
                         index_path));
-                const auto file = snapshot.file(fileio::get_logical_path(path));
+                const auto file = python::core::py_unwrap(
+                    snapshot.file(fileio::get_logical_path(path)));
                 if (!file) return PidSet{};
                 return file_pids(snapshot, *file);
             },

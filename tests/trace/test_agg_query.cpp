@@ -465,7 +465,8 @@ std::size_t partial_count(const Fixture& fx) {
         dftu_utils_test::ok(trace::index::plan::open_snapshot(fx.index_path));
     std::size_t n = 0;
     for (const auto& f : fx.files) {
-        const auto file = snapshot.file(fileio::get_logical_path(f));
+        const auto file = dftu_utils_test::index_take(
+            snapshot.file(fileio::get_logical_path(f)));
         REQUIRE(file);
         dftu_utils_test::ok(trace::index::for_each_agg_partial(
             snapshot, *file,
@@ -993,8 +994,8 @@ TEST_SUITE("AggQuery") {
             REQUIRE(opened.has_value());
             const auto snapshot = opened->snapshot();
             REQUIRE(snapshot.has_value());
-            const auto file =
-                snapshot->file(fileio::get_logical_path(fx->files[0]));
+            const auto file = dftu_utils_test::index_take(
+                snapshot->file(fileio::get_logical_path(fx->files[0])));
             REQUIRE(file.has_value());
             const auto state = trace::index::extension_state(
                 *snapshot, *file, trace::index::store::IndexExtension::Agg);

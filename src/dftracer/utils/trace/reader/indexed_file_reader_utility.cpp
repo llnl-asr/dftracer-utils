@@ -72,10 +72,14 @@ IndexedFileReaderUtility::operator()(const IndexedReadInput& input) const {
     }
     // An index that does not hold the file loads as a file with no bytes. A new
     // indexer builds it, as a loaded one misses the build of another task.
-    if (!need_build && (*created)->load() && !(*created)->is_indexed()) {
-        need_build = true;
-        created = make_indexer(false);
-        if (!created) co_return created.error();
+    if (!need_build) {
+        const auto loaded = (*created)->load();
+        if (!loaded) co_return loaded.error();
+        if (!(*created)->is_indexed()) {
+            need_build = true;
+            created = make_indexer(false);
+            if (!created) co_return created.error();
+        }
     }
     const dstd::SharedPtr<
         dftracer::utils::trace::index::gzip::CheckpointIndexer>

@@ -9,6 +9,7 @@
 #include <dftracer/utils/trace/trace_config.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <refused_lines.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -68,7 +69,7 @@ TEST_SUITE("trace-config") {
         add_completes(body, 0, 40);
         body += end_event(1, true) + "\n";
 
-        auto cfgs = read_trace_config(make_gz(env, body));
+        auto cfgs = ok(read_trace_config(make_gz(env, body)));
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 1);
         CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
@@ -85,7 +86,7 @@ TEST_SUITE("trace-config") {
         body += end_event(1, true) + "\n";
         body += end_event(2, true) + "\n";
 
-        auto cfgs = read_trace_config(make_gz(env, body));
+        auto cfgs = ok(read_trace_config(make_gz(env, body)));
         REQUIRE(cfgs.size() == 2);
         CHECK(cfgs[0].pid == 1);
         CHECK(cfgs[1].pid == 2);
@@ -98,7 +99,7 @@ TEST_SUITE("trace-config") {
         add_completes(body, 0, 20);
         body += end_event(7, false) + "\n";
 
-        auto cfgs = read_trace_config(make_gz(env, body));
+        auto cfgs = ok(read_trace_config(make_gz(env, body)));
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 7);
         CHECK_FALSE(cfgs[0].args.exists());
@@ -110,7 +111,7 @@ TEST_SUITE("trace-config") {
         dstd::String body;
         add_completes(body, 0, 40);
 
-        CHECK(read_trace_config(make_gz(env, body)).empty());
+        CHECK(ok(read_trace_config(make_gz(env, body))).empty());
     }
 
     // View::config() tail path: end in the last member, no index needed.
@@ -128,6 +129,33 @@ TEST_SUITE("trace-config") {
         CHECK(cfgs[0].args["app.model"].get<dstd::StringView>() == "resnet50");
     }
 
+    TEST_CASE("a view that failed gives its cause, not a default") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        dstd::String body;
+        add_completes(body, 0, 40);
+        body += end_event(1, true) + "\n";
+        const dstd::Path gz = make_gz(env, body);
+        const auto open = [&] {
+            return View::from_file(dstd::Path(gz), determine_index_path(gz));
+        };
+        const View failed = [&] {
+            FewFiles few;
+            few.leave(0);
+            return open();
+        }();
+        const auto status = failed.status();
+        REQUIRE_FALSE(status);
+        const auto check = [&](const auto& answer) {
+            REQUIRE_FALSE(answer.has_value());
+            CHECK(answer.error().format() == status.error().format());
+        };
+        check(failed.config());
+        check(failed.time_metric());
+        check(failed.schema_status());
+        CHECK(ok(open().config()).size() == 1);
+    }
+
     // Scattered end (not in the last member): tail probe misses it, so
     // View::config falls back to a bloom-pruned scan over the index.
     TEST_CASE("View::config finds a scattered end via the index") {
@@ -140,7 +168,8 @@ TEST_SUITE("trace-config") {
         dstd::Path gz = make_gz(env, body);
         dstd::Path idx = determine_index_path(gz);
 
-        REQUIRE(read_trace_config(gz).empty());  // tail probe alone misses it
+        REQUIRE(
+            ok(read_trace_config(gz)).empty());  // tail probe alone misses it
         auto cfgs =
             dftu_utils_test::ok(View::from_file(dstd::Path(gz), idx).config());
         REQUIRE(cfgs.size() == 1);
@@ -164,8 +193,8 @@ TEST_SUITE("trace-config") {
                     R"("num_events":41,"cfg":{"compression":1},)" +
                     member + "}}\n";
             const dstd::Path gz = make_gz(env, body);
-            CHECK(read_time_metric(gz) == TimeMetric::Ns);
-            auto cfgs = read_trace_config(gz);
+            CHECK(ok(read_time_metric(gz)) == TimeMetric::Ns);
+            auto cfgs = ok(read_trace_config(gz));
             REQUIRE(cfgs.size() == 1);
             CHECK(cfgs[0].pid == 1);
             CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
@@ -189,8 +218,8 @@ TEST_SUITE("trace-config") {
             body += dstd::String(before) + end_event(1, true) + after;
             body += "]\n";
             const dstd::Path gz = make_gz(env, body);
-            CHECK(read_time_metric(gz) == TimeMetric::Ns);
-            auto cfgs = read_trace_config(gz);
+            CHECK(ok(read_time_metric(gz)) == TimeMetric::Ns);
+            auto cfgs = ok(read_trace_config(gz));
             REQUIRE(cfgs.size() == 1);
             CHECK(cfgs[0].args["num_events"].get<std::uint64_t>() == 41);
         }

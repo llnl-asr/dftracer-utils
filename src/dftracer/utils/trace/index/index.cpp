@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/list.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
@@ -108,9 +109,9 @@ held_copies(dftracer::utils::store::Store& store,
     for (const auto& [name, spec] : latest) {
         dftracer::utils::store::Namespace ns;
         ns.spec = spec;
-        if (taken.copy_info(ns, scope).state ==
-            dftracer::utils::store::ScopeState::Absent)
-            continue;
+        const auto copy = taken.copy_info(ns, scope);
+        if (copy.error) return dstd::Unexpected<dstd::Error>(*copy.error);
+        if (copy.state == dftracer::utils::store::ScopeState::Absent) continue;
         auto registered = store.ns(spec);
         if (!registered)
             return dstd::Unexpected<dstd::Error>(registered.error());
@@ -185,6 +186,8 @@ Index::Impl::find_store() {
         if (store) return store;
     }
     const auto present = dstd::fs::exists(store_dir);
+    if (!present.has_value() && dstd::is_out_of_resources(present.error()))
+        return dstd::Unexpected<dstd::Error>(present.error());
     if (!present.has_value() || !*present)
         return dstd::Optional<dftracer::utils::store::Store>{};
     auto opened = open_store();
@@ -681,10 +684,25 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::Impl::prepare(
     co_return dstd::Expected<void, dstd::Error>{};
 }
 
-bool is_older_part(dstd::PathView path, const SourceStat& own,
-                   const SourceStat& live) {
+namespace {
+
+/// The file at `path`, or null when it cannot be opened for a cause that has
+/// to do with the file itself.
+dstd::Result<dstd::Optional<dstd::File>> open_if_readable(dstd::PathView path) {
+    auto file = dstd::File::open(path, {});
+    if (file) return dstd::Optional<dstd::File>(std::move(*file));
+    if (dstd::is_out_of_resources(file.error())) return file.error();
+    return dstd::Optional<dstd::File>{};
+}
+
+}  // namespace
+
+dstd::Result<bool> is_older_part(dstd::PathView path, const SourceStat& own,
+                                 const SourceStat& live) {
     if (live.size <= own.size) return false;
-    const auto file = dstd::File::open(path, {});
+    const auto opened = open_if_readable(path);
+    if (!opened) return opened.error();
+    const auto& file = *opened;
     if (!file) return false;
     // A file that was cut or replaced is no longer what the copy describes.
     const auto size = file->size();
@@ -693,20 +711,24 @@ bool is_older_part(dstd::PathView path, const SourceStat& own,
            fileio::calculate_file_hash(*file, live.size) == live.hash;
 }
 
-bool FileBuild::Impl::is_shorter_than_live(
+dstd::Result<bool> FileBuild::Impl::is_shorter_than_live(
     const dftracer::utils::store::Snapshot& fenced) const {
     if (!seen_stat) return false;
     const auto live = fenced.copy_info(read_ns(Ext::Members), scope);
+    if (live.error) return *live.error;
     if (!copy_exists(live.state) || live.sources.empty()) return false;
-    return !same_stat(live.sources[0], *seen_stat) &&
-           is_older_part(scope.paths[0], sources[0], live.sources[0]);
+    if (same_stat(live.sources[0], *seen_stat)) return false;
+    return is_older_part(scope.paths[0], sources[0], live.sources[0]);
 }
 
 dstd::Expected<void, dstd::Error> FileBuild::Impl::resolve_drops(
     void* context, const dftracer::utils::store::Snapshot& fenced,
     dstd::Vector<dftracer::utils::store::OwnedPublish>& more) {
     Impl& build = *static_cast<Impl*>(context);
-    if (build.is_shorter_than_live(fenced))
+    const auto is_shorter = build.is_shorter_than_live(fenced);
+    if (!is_shorter.has_value())
+        return dstd::Unexpected<dstd::Error>(is_shorter.error());
+    if (*is_shorter)
         return dstd::Unexpected<dstd::Error>(
             dftracer::utils::store::internal::conflict_error());
     if (build.drop_unwritten) {
@@ -723,9 +745,9 @@ dstd::Expected<void, dstd::Error> FileBuild::Impl::resolve_drops(
     }
     // After the last push, so the targets keep pointing into `cleared`.
     for (const dftracer::utils::store::Namespace& ns : build.cleared) {
-        if (fenced.copy_info(ns, build.scope).state ==
-            dftracer::utils::store::ScopeState::Absent)
-            continue;
+        const auto copy = fenced.copy_info(ns, build.scope);
+        if (copy.error) return dstd::Unexpected<dstd::Error>(*copy.error);
+        if (copy.state == dftracer::utils::store::ScopeState::Absent) continue;
         more.push_back({dftracer::utils::store::Publish{
                             &ns, &build.scope, 0, nullptr,
                             dftracer::utils::store::Publish::Change::Dropped},
@@ -889,18 +911,21 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> FileBuild::commit() {
     return Impl::commit_task(impl_);
 }
 
-dstd::Optional<FileRef> Snapshot::file(dstd::StringView path) const {
+dstd::Result<dstd::Optional<FileRef>> Snapshot::file(
+    dstd::StringView path) const {
     const dftracer::utils::store::Snapshot* snap =
         IndexAccess::store_snapshot(*this);
-    if (snap == nullptr) return dstd::nullopt;
+    if (snap == nullptr) return dstd::Optional<FileRef>{};
     dftracer::utils::store::ScopeKey scope =
         dftracer::utils::store::ScopeKey::file(path);
     const dftracer::utils::store::CopyInfo info =
         snap->copy_info(read_ns(Ext::Members), scope);
-    if (!copy_exists(info.state)) return dstd::nullopt;
-    return IndexAccess::make_file(
+    if (info.error && dstd::is_out_of_resources(*info.error))
+        return *info.error;
+    if (!copy_exists(info.state)) return dstd::Optional<FileRef>{};
+    return dstd::Optional<FileRef>(IndexAccess::make_file(
         dstd::String(path.data(), path.size()), std::move(scope),
-        info.sources.empty() ? SourceStat{} : info.sources[0]);
+        info.sources.empty() ? SourceStat{} : info.sources[0]));
 }
 
 dstd::Expected<dstd::Vector<FileRef>, dstd::Error> Snapshot::files() const {
@@ -922,10 +947,12 @@ dstd::Expected<dstd::Vector<FileRef>, dstd::Error> Snapshot::files() const {
     return out;
 }
 
-bool is_append_of(dstd::PathView path, std::uint64_t size,
-                  const SourceStat& stored) {
+dstd::Result<bool> is_append_of(dstd::PathView path, std::uint64_t size,
+                                const SourceStat& stored) {
     if (size <= stored.size) return false;
-    auto file = dstd::File::open(path, {});
+    const auto opened = open_if_readable(path);
+    if (!opened) return opened.error();
+    const auto& file = *opened;
     if (!file) return false;
     return fileio::calculate_file_hash(*file, stored.size) == stored.hash;
 }

@@ -190,7 +190,7 @@ class GzipIndexer : public CheckpointIndexer {
     dftracer::utils::coro::CoroTask<dstd::Result<void>> try_build_async()
         const override;
     dstd::Result<void> load() const override;
-    bool need_rebuild() const override;
+    dstd::Result<bool> need_rebuild() const override;
     bool exists() const override;
 
     void set_visitors(VisitorList visitors) override {

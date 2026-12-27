@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
@@ -118,7 +119,10 @@ dstd::Result<bool> is_past_pin(const ViewPlan& plan) {
         if (f.pinned_uc_begin > 0) return true;
         const auto snapshot = snapshot_of(plan, f.index_path);
         if (!snapshot) return snapshot.error();
-        const auto file = snapshot->file(fileio::get_logical_path(f.file_path));
+        const auto found =
+            snapshot->file(fileio::get_logical_path(f.file_path));
+        if (!found) return found.error();
+        const auto& file = *found;
         if (file && file->stat().size != f.pinned_c_end) return true;
     }
     return false;
@@ -309,8 +313,9 @@ dstd::Result<FileIndex> find_file_index(const ViewPlan* plan,
                  .emplace(dstd::String(f.index_path.str()), std::move(*opened))
                  .first;
     }
-    return FileIndex{&at->second,
-                     at->second.file(fileio::get_logical_path(f.file_path))};
+    auto file = at->second.file(fileio::get_logical_path(f.file_path));
+    if (!file) return file.error();
+    return FileIndex{&at->second, std::move(*file)};
 }
 
 struct ConfirmedFiles {
@@ -425,7 +430,11 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
                 continue;
             }
             const auto opened = find_file_index(nullptr, snapshots, f);
-            if (!opened) continue;
+            if (!opened) {
+                if (dstd::is_os_exhausted(opened.error()))
+                    return opened.error();
+                continue;
+            }
             const FileIndex& found = *opened;
             dstd::String schema;
             if (found.file) {
@@ -658,8 +667,9 @@ dstd::Result<dstd::Vector<TraceConfig>> config(const ScanPlan& plan) {
     dstd::Vector<TraceConfig> out;
     for (const auto& f : plan->files) {
         auto tail = read_trace_config(f.file_path);
-        if (!tail.empty()) {
-            for (auto& c : tail) out.push_back(std::move(c));
+        if (!tail) return tail.error();
+        if (!tail->empty()) {
+            for (auto& c : *tail) out.push_back(std::move(c));
             continue;
         }
         if (f.index_path.empty()) continue;
@@ -729,8 +739,10 @@ dstd::Result<void> for_each_catalog_path(const ScannedCatalogs* scanned,
                                          const trace::index::Snapshot& snapshot,
                                          const trace::index::FileRef& file,
                                          Each&& each) {
-    if (trace::index::extension_current(
-            snapshot, file, trace::index::store::IndexExtension::Catalog)) {
+    const auto current = trace::index::read_extension_current(
+        snapshot, file, trace::index::store::IndexExtension::Catalog);
+    if (!current.has_value()) return current.error();
+    if (*current) {
         auto listed = trace::index::catalog(snapshot, file);
         if (!listed) return listed.error();
         for (const auto& [path, stat] : *listed) each(path, stat);
@@ -841,8 +853,13 @@ dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
                     }
                     for (const ViewFile* f :
                          root_files[static_cast<std::size_t>(i)]) {
-                        const auto file = snapshot->file(
+                        const auto found = snapshot->file(
                             fileio::get_logical_path(f->file_path));
+                        if (!found) {
+                            fail(found.error());
+                            return local;
+                        }
+                        const auto& file = *found;
                         if (!file) continue;
                         auto types =
                             file_types(scanned.get(), *f, *snapshot, *file);
@@ -1302,7 +1319,7 @@ dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
     return out;
 }
 
-TimeMetric time_metric(const ScanPlan& plan) {
+dstd::Result<TimeMetric> time_metric(const ScanPlan& plan) {
     if (plan->files.empty()) return TimeMetric::Us;
     return trace::read_time_metric(plan->files.front().file_path);
 }

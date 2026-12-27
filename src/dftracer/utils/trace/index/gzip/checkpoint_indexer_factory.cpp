@@ -16,7 +16,9 @@ CheckpointIndexerFactory::try_create(dstd::PathView archive_path,
                                      dstd::PathView index_path,
                                      std::uint64_t checkpoint_size,
                                      bool force) {
-    common::ArchiveFormat format = common::FormatDetector::detect(archive_path);
+    const auto detected = common::FormatDetector::detect(archive_path);
+    if (!detected) return detected.error();
+    const common::ArchiveFormat format = *detected;
     dstd::Path final_idx_path = index_path.empty()
                                     ? generate_index_path(archive_path, format)
                                     : dstd::Path(index_path);
@@ -41,7 +43,7 @@ CheckpointIndexerFactory::try_create(dstd::PathView archive_path,
     }
 }
 
-common::ArchiveFormat CheckpointIndexerFactory::detect_format(
+dstd::Result<common::ArchiveFormat> CheckpointIndexerFactory::detect_format(
     dstd::PathView archive_path) {
     return common::FormatDetector::detect(archive_path);
 }
@@ -49,7 +51,8 @@ common::ArchiveFormat CheckpointIndexerFactory::detect_format(
 dstd::Path CheckpointIndexerFactory::generate_index_path(
     dstd::PathView archive_path, common::ArchiveFormat format) {
     if (format == common::ArchiveFormat::Unknown) {
-        format = common::FormatDetector::detect(archive_path);
+        const auto detected = common::FormatDetector::detect(archive_path);
+        if (detected) format = *detected;
     }
 
     switch (format) {

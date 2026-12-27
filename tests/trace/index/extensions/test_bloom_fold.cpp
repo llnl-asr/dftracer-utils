@@ -245,7 +245,8 @@ TEST_SUITE("BloomFold") {
         {
             const auto snapshot =
                 dftu_utils_test::index_snapshot((dropped / ".dftindex").str());
-            const auto file = snapshot.file("f.pfw.gz");
+            const auto file =
+                dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
             REQUIRE(file.has_value());
             CHECK_FALSE(dftu_utils_test::pruning_tier_current(snapshot, *file));
             CHECK(
@@ -281,7 +282,8 @@ TEST_SUITE("BloomFold") {
         auto chunks = [](dstd::PathView path) {
             const auto snapshot =
                 dftu_utils_test::index_snapshot((path / ".dftindex").str());
-            const auto file = snapshot.file("f.pfw.gz");
+            const auto file =
+                dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
             REQUIRE(file.has_value());
             return dftu_utils_test::index_take(
                 dftracer::utils::trace::index::chunk_stats(snapshot, *file));
@@ -864,7 +866,7 @@ dstd::Vector<dstd::String> stored_paths(
     dstd::PathView root, trace::index::store::IndexExtension ext) {
     const auto snapshot =
         dftu_utils_test::index_snapshot((root / ".dftindex").str());
-    const auto file = snapshot.file("f.pfw.gz");
+    const auto file = dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
     REQUIRE(file.has_value());
     return dftu_utils_test::index_take(
         dftracer::utils::trace::index::paths(snapshot, *file, ext));
@@ -1150,7 +1152,8 @@ TEST_SUITE("BloomTierWork") {
             dftracer::utils::trace::index::normalize_index_root(root));
         REQUIRE(index);
         const auto snapshot = dftu_utils_test::index_take(index->snapshot());
-        const auto file = snapshot.file("f.pfw.gz");
+        const auto file =
+            dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
         REQUIRE(file.has_value());
         auto build = index->build("f.pfw.gz", {});
         REQUIRE(build);
@@ -1197,7 +1200,8 @@ TEST_SUITE("BloomTierWork") {
             REQUIRE(index);
             const auto snapshot =
                 dftu_utils_test::index_take(index->snapshot());
-            const auto file = snapshot.file("f.pfw.gz");
+            const auto file =
+                dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
             REQUIRE(file.has_value());
             auto build = index->build("f.pfw.gz", {});
             REQUIRE(build);
@@ -1220,8 +1224,9 @@ TEST_SUITE("BloomTierWork") {
             dftu_utils_test::index_snapshot((whole / ".dftindex").str());
         const auto got =
             dftu_utils_test::index_snapshot((root / ".dftindex").str());
-        const auto want_file = want.file("f.pfw.gz");
-        const auto got_file = got.file("f.pfw.gz");
+        const auto want_file =
+            dftu_utils_test::index_take(want.file("f.pfw.gz"));
+        const auto got_file = dftu_utils_test::index_take(got.file("f.pfw.gz"));
         REQUIRE(want_file.has_value());
         REQUIRE(got_file.has_value());
         const auto want_rows = dftu_utils_test::index_take(
@@ -1388,7 +1393,8 @@ TEST_SUITE("BloomTierWork") {
         }
         const auto snapshot = dftu_utils_test::index_snapshot(
             (env.dir() / "idx" / ".dftindex").str());
-        const auto file = snapshot.file("f.pfw.gz");
+        const auto file =
+            dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
         REQUIRE(file.has_value());
         std::size_t stored = 0;
         dftu_utils_test::ok(trace::index::for_each_catalog_path(
@@ -2359,7 +2365,8 @@ TEST_SUITE("BloomTierWork") {
             trace::index::Index::open(trace::index::normalize_index_root(root));
         REQUIRE(index);
         const auto snapshot = dftu_utils_test::index_take(index->snapshot());
-        const auto file = snapshot.file("f.pfw.gz");
+        const auto file =
+            dftu_utils_test::index_take(snapshot.file("f.pfw.gz"));
         REQUIRE(file.has_value());
         auto build = index->build("f.pfw.gz", {});
         REQUIRE(build);

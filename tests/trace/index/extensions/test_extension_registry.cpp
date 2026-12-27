@@ -27,6 +27,7 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <sys/wait.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -174,7 +175,8 @@ PluginData build_three_chunks(Registered& reg, dstd::PathView dir) {
 
     auto snapshot = opened->snapshot();
     REQUIRE(snapshot.has_value());
-    const auto file = snapshot->file("/traces/a.pfw.gz");
+    const auto file =
+        dftu_utils_test::index_take(snapshot->file("/traces/a.pfw.gz"));
     REQUIRE(file.has_value());
     auto copies = plugins(*snapshot, *file);
     REQUIRE(copies.has_value());
@@ -494,7 +496,8 @@ PluginData build_columns(
     REQUIRE(run(build.commit()).has_value());
     auto snapshot = opened->snapshot();
     REQUIRE(snapshot.has_value());
-    const auto file = snapshot->file("/traces/a.pfw.gz");
+    const auto file =
+        dftu_utils_test::index_take(snapshot->file("/traces/a.pfw.gz"));
     REQUIRE(file.has_value());
     auto data = plugin(*snapshot, *file, COLUMNS_NAME);
     REQUIRE(data.has_value());

@@ -731,8 +731,8 @@ PyObject* tv_time_unit(PyObject* self, PyObject* arg) {
     }
     return build(self, [&](const View& v) {
         const double ratio =
-            static_cast<double>(
-                trace::time_metric_ns_per_unit(v.time_metric())) /
+            static_cast<double>(trace::time_metric_ns_per_unit(
+                dftracer::utils::python::core::py_unwrap(v.time_metric()))) /
             static_cast<double>(trace::time_metric_ns_per_unit(target));
         return v.time_scale(ratio);
     });
@@ -839,11 +839,14 @@ PyObject* tv_schema_tree(PyObject* self, PyObject*) {
 }
 
 PyObject* tv_time_metric(PyObject* self, PyObject*) {
-    dftracer::utils::dstd::String s(
-        dftracer::utils::trace::time_metric_to_string(
-            tv_of(self).time_metric()));
-    ::dftracer::utils::common::detail::lower_ascii(s);
-    return PyUnicode_FromString(s.c_str());
+    return guard([&] {
+        dftracer::utils::dstd::String s(
+            dftracer::utils::trace::time_metric_to_string(
+                dftracer::utils::python::core::py_unwrap(
+                    tv_of(self).time_metric())));
+        ::dftracer::utils::common::detail::lower_ascii(s);
+        return PyUnicode_FromString(s.c_str());
+    });
 }
 
 PyObject* tv_aggregates(PyObject* self, PyObject*) {

@@ -25,6 +25,7 @@
 #include <dftracer/utils/trace/schema.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
@@ -227,7 +228,8 @@ Blocks blocks_of(dstd::PathView gz, dstd::PathView idx) {
     const auto index_path = trace::internal::determine_index_path(gz, idx);
     const auto snapshot =
         dftu_utils_test::ok(trace::index::plan::open_snapshot(index_path));
-    const auto file = snapshot.file(fileio::get_logical_path(gz));
+    const auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(gz)));
     REQUIRE(file.has_value());
     dftu_utils_test::ok(trace::index::for_each_agg_chunk_columns(
         snapshot, *file,

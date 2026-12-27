@@ -54,7 +54,12 @@ inline bool lacks_extension(
         held_snapshot(snapshots, index_path, what);
     if (!held) return false;
     const auto ref = held->file(logical);
-    return ref && trace::index::lacks_scan_copy(*held, *ref, extension);
+    if (!ref) {
+        DFTRACER_UTILS_LOG_WARN("{} check failed for {}: {}", what,
+                                index_path.str(), ref.error().format());
+        return false;
+    }
+    return *ref && trace::index::lacks_scan_copy(*held, **ref, extension);
 }
 
 /// The logical path of @p file when its @p extension is to be written: the

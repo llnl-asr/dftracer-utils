@@ -637,7 +637,9 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
         co_return common::make_error<
             "aggregation query: {} is not an open index">(
             common::ErrorCode::NotFound, src_.path);
-    const auto file = src_.snapshot->file(fileio::get_logical_path(path));
+    const auto found = src_.snapshot->file(fileio::get_logical_path(path));
+    if (!found) co_return found.error();
+    const auto& file = *found;
     if (!file)
         co_return common::make_error<
             "aggregation query: {} is not in the index {}">(
@@ -746,8 +748,9 @@ coro::CoroTask<dstd::Result<void>> Task::trace_jobs(
     ++stats.files;
     dstd::Optional<trace::index::FileRef> file;
     if (src_.snapshot) {
-        if (auto found = src_.snapshot->file(fileio::get_logical_path(path)))
-            file = std::move(*found);
+        auto found = src_.snapshot->file(fileio::get_logical_path(path));
+        if (!found) co_return found.error();
+        file = std::move(*found);
     }
     if (file) {
         auto listed = trace::index::spans(*src_.snapshot, *file);

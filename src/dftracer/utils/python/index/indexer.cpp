@@ -2,9 +2,11 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/error_exception.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
@@ -275,12 +277,20 @@ static PyObject *with_handle(CheckpointIndexerObject *self, Fn fn) {
 
 using dftracer::utils::trace::index::gzip::CheckpointIndexer;
 
-template <bool (CheckpointIndexer::*Flag)() const>
-static PyObject *CheckpointIndexer_flag(CheckpointIndexerObject *self,
-                                        PyObject *Py_UNUSED(ignored)) {
+static PyObject *CheckpointIndexer_exists(CheckpointIndexerObject *self,
+                                          PyObject *Py_UNUSED(ignored)) {
     return with_handle(self, [](auto &indexer) {
-        return PyBool_FromLong(
-            release_gil([&] { return (indexer.*Flag)(); }) ? 1 : 0);
+        return PyBool_FromLong(release_gil([&] { return indexer.exists(); }));
+    });
+}
+
+static PyObject *CheckpointIndexer_need_rebuild(CheckpointIndexerObject *self,
+                                                PyObject *Py_UNUSED(ignored)) {
+    return with_handle(self, [](auto &indexer) {
+        return PyBool_FromLong(release_gil([&] {
+            return dftracer::utils::python::core::py_unwrap(
+                indexer.need_rebuild());
+        }));
     });
 }
 
@@ -297,29 +307,42 @@ static PyObject *CheckpointIndexer_count(CheckpointIndexerObject *self,
 
 static PyObject *CheckpointIndexer_has_bloom(CheckpointIndexerObject *self,
                                              void *) {
+    using dftracer::utils::dstd::Result;
     const char *idx = as_utf8(self->index_path);
     const char *gz = as_utf8(self->gz_path);
     if (!idx || !gz) {
         PyErr_Clear();
         Py_RETURN_FALSE;
     }
+    const auto look = [&]() -> Result<bool> {
+        auto opened = dftracer::utils::trace::index::Index::open(idx);
+        if (!opened) return opened.error();
+        auto snapshot = opened->snapshot();
+        if (!snapshot) return snapshot.error();
+        const dftracer::utils::dstd::String logical =
+            dftracer::utils::fileio::get_logical_path(gz);
+        const auto found = snapshot->file(logical);
+        if (!found) return found.error();
+        const auto &file = *found;
+        if (!file) return false;
+        return dftracer::utils::trace::index::read_extension_current(
+            *snapshot, *file,
+            dftracer::utils::trace::index::store::IndexExtension::Stats);
+    };
     bool has = false;
     if (!run_blocking_r(
             [&] {
-                auto opened = dftracer::utils::trace::index::Index::open(idx);
-                if (!opened) return false;
-                auto snapshot = opened->snapshot();
-                if (!snapshot) return false;
-                const dftracer::utils::dstd::String logical =
-                    dftracer::utils::fileio::get_logical_path(gz);
-                const auto file = snapshot->file(logical);
-                return file && dftracer::utils::trace::index::extension_current(
-                                   *snapshot, *file,
-                                   dftracer::utils::trace::index::store::
-                                       IndexExtension::Stats);
+                const Result<bool> answer = look();
+                // An index that cannot be used holds none, but a lack of
+                // descriptors or memory says nothing about it.
+                if (!answer.has_value() &&
+                    dftracer::utils::dstd::is_out_of_resources(answer.error()))
+                    throw dftracer::utils::python::core::PyErrorException(
+                        answer.error());
+                return answer.value_or(false);
             },
             has))
-        PyErr_Clear();
+        return nullptr;
     return PyBool_FromLong(has);
 }
 
@@ -371,13 +394,10 @@ static PyMethodDef CheckpointIndexer_methods[] = {
      "\n"
      "Start the same build on the Runtime and return at once. The handle's\n"
      "get() raises the error build() would.\n"},
-    {"need_rebuild",
-     DFTRACER_UTILS_PYCFUNCTION(
-         CheckpointIndexer_flag<&CheckpointIndexer::need_rebuild>),
-     METH_NOARGS, "Check if a rebuild is needed."},
-    {"exists",
-     DFTRACER_UTILS_PYCFUNCTION(
-         CheckpointIndexer_flag<&CheckpointIndexer::exists>),
+    {"need_rebuild", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_need_rebuild),
+     METH_NOARGS,
+     "Check if a rebuild is needed. Raises when no more files can open."},
+    {"exists", DFTRACER_UTILS_PYCFUNCTION(CheckpointIndexer_exists),
      METH_NOARGS, "Check if the .dftindex store exists."},
     {"get_max_bytes",
      DFTRACER_UTILS_PYCFUNCTION(

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -78,6 +79,14 @@ dstd::Result<const trace::index::RecordSchema*> own_schema(
     return trace::index::plan::files_schema(files);
 }
 
+// Registered record schemas live until the process exits, so the pointer never
+// dangles.
+void keep_schema(const ViewPlan& plan,
+                 const trace::index::RecordSchema* schema) {
+    plan.record_schema.set(dstd::SharedPtr<const trace::index::RecordSchema>(
+        dstd::SharedPtr<void>(), schema));
+}
+
 }  // namespace
 
 const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
@@ -96,10 +105,7 @@ const dftracer::utils::trace::index::RecordSchema& plan_record_schema(
         if (!fallback) dstd::fatal("the dftracer record schema is missing");
         found = *fallback;
     }
-    // Registered record_schemas live until the process exits, so the pointer
-    // never dangles.
-    plan.record_schema.set(dstd::SharedPtr<const trace::index::RecordSchema>(
-        dstd::SharedPtr<void>(), found));
+    keep_schema(plan, found);
     return *found;
 }
 
@@ -115,7 +121,16 @@ bool OwnSchema::operator()() {
 
 dstd::Result<void> resolve_record_schema(const ViewPlan& plan) {
     if (plan.error) return *plan.error;
-    plan_record_schema(plan);
+    if (!plan.record_schema.get()) {
+        const auto resolved = own_schema(plan);
+        if (resolved)
+            keep_schema(plan, *resolved);
+        else if (dstd::is_out_of_resources(resolved.error()))
+            // Not kept: the next call can have the descriptor or memory.
+            return resolved.error();
+        else
+            plan_record_schema(plan);
+    }
     if (const auto error = plan.record_schema_error.get()) return *error;
     return {};
 }
@@ -462,9 +477,10 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 continue;
             }
         }
-        if (const auto file =
-                held->second.file(fileio::get_logical_path(f.file_path)))
-            known[fi] = file->stat();
+        const auto file =
+            held->second.file(fileio::get_logical_path(f.file_path));
+        if (!file) co_return file.error();
+        if (*file) known[fi] = (*file)->stat();
         looked_up[fi] = 1;
         read_meta[fi] = !known[fi];
     }
@@ -532,8 +548,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
         if (snapshots.find(f.index_path) != snapshots.end()) continue;
         if (!common::input_exists(trace::index::store_of(f.index_path)))
             continue;
-        if (auto taken = snapshot_of(plan, f.index_path))
+        auto taken = snapshot_of(plan, f.index_path);
+        if (taken)
             snapshots.emplace(f.index_path, std::move(*taken));
+        else if (dstd::is_os_exhausted(taken.error()))
+            co_return taken.error();
     }
 
     const trace::index::RecordSchema& read_as = plan_record_schema(plan);
@@ -563,9 +582,13 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 if (held != snapshots.end() && !clipped[fi]) {
                     pin.with_snapshot(&held->second);
                     if (!looked_up[fi]) {
-                        if (const auto file = held->second.file(
-                                fileio::get_logical_path(f.file_path)))
-                            members = file->stat();
+                        const auto file = held->second.file(
+                            fileio::get_logical_path(f.file_path));
+                        if (!file) {
+                            errors[fi] = file.error();
+                            co_return;
+                        }
+                        if (*file) members = (*file)->stat();
                     }
                 } else {
                     members.reset();
@@ -671,9 +694,10 @@ bool any_file_missing_extension(
             if (!taken) return true;
             at = snapshots.emplace(f.index_path, std::move(*taken)).first;
         }
-        const auto file =
+        const auto found =
             at->second.file(fileio::get_logical_path(f.file_path));
-        if (!file) return true;
+        if (!found || !*found) return true;
+        const auto& file = *found;
         if (!trace::index::lacks_scan_copy(at->second, *file, ext)) continue;
         const auto evidence =
             trace::index::scan_evidence(at->second, *file, ext, schema, own);

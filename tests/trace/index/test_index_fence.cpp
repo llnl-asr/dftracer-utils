@@ -21,6 +21,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <store/fence_process.h>
 #include <testing_utilities.h>
 
@@ -128,7 +129,9 @@ TEST_CASE("the loser of a cold install builds its files into the winner") {
     REQUIRE(snapshot.has_value());
     for (const dstd::String& trace : traces) {
         INFO(trace);
-        CHECK(snapshot->file(fileio::get_logical_path(trace)).has_value());
+        CHECK(dftu_utils_test::index_take(
+                  snapshot->file(fileio::get_logical_path(trace)))
+                  .has_value());
     }
 }
 #endif
@@ -160,8 +163,9 @@ TEST_CASE("a staged build of a shard does not make its ended run again") {
     REQUIRE(opened.has_value());
     const auto snapshot = opened->snapshot();
     REQUIRE(snapshot.has_value());
-    CHECK(snapshot->file(fileio::get_logical_path(traces[0])).has_value() ==
-          is_open);
+    CHECK(dftu_utils_test::index_take(
+              snapshot->file(fileio::get_logical_path(traces[0])))
+              .has_value() == is_open);
 }
 
 TEST_CASE(
@@ -227,5 +231,5 @@ TEST_CASE(
     CHECK(state_of(late_ns, key) == ABSENT);
     auto after = opened->snapshot();
     REQUIRE(after.has_value());
-    CHECK_FALSE(after->file(key).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(after->file(key)).has_value());
 }

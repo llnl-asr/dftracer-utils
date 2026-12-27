@@ -47,9 +47,10 @@ struct Index::Impl {
 
 /// Whether an index of `path` with the stat `own` covers only a first part of
 /// what one with the stat `live` covers, while the file still holds both. Every
-/// publish asks this about the live copy that its fence shows.
-bool is_older_part(dstd::PathView path, const SourceStat& own,
-                   const SourceStat& live);
+/// publish asks this about the live copy that its fence shows. The error is as
+/// in @ref is_append_of.
+dstd::Result<bool> is_older_part(dstd::PathView path, const SourceStat& own,
+                                 const SourceStat& live);
 
 /// The drops a remove picks inside the publish fence: drop i is the copy of
 /// `scopes[i]` in `namespaces[i]`.
@@ -195,7 +196,7 @@ struct FileBuild::Impl {
         void* context, const dftracer::utils::store::Snapshot& fenced,
         dstd::Vector<dftracer::utils::store::OwnedPublish>& more);
     /// Whether `fenced` shows a copy that refuse_shorter() keeps.
-    bool is_shorter_than_live(
+    dstd::Result<bool> is_shorter_than_live(
         const dftracer::utils::store::Snapshot& fenced) const;
     /// The written copies and `watched` as `base` shows them. Empty with no
     /// base.

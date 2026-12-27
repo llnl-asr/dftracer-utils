@@ -550,10 +550,20 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
     if (input.checkpoint_size > 0) {
         reader_input.with_checkpoint_size(input.checkpoint_size);
     }
+    dstd::SharedPtr<trace::index::gzip::CheckpointIndexer> indexer =
+        input.indexer;
+    if (indexer) {
+        const auto loaded = indexer->load();
+        if (!loaded) {
+            co_yield dstd::Result<ViewScannerBatch>(loaded.error());
+            co_return;
+        }
+        // An index that lost the file since the plan is built again below.
+        if (!indexer->is_indexed()) indexer.reset();
+    }
     dstd::SharedPtr<trace::reader::internal::Reader> reader;
-    if (input.indexer) {
-        auto made =
-            trace::reader::internal::ReaderFactory::create(input.indexer);
+    if (indexer) {
+        auto made = trace::reader::internal::ReaderFactory::create(indexer);
         if (!made) {
             co_yield dstd::Result<ViewScannerBatch>(made.error());
             co_return;

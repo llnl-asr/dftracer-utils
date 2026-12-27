@@ -82,8 +82,10 @@ dstd::Result<IndexedCounts> read_index_counts(
         dftracer::utils::trace::index::plan::open_snapshot(index_path);
     if (!snapshot) return snapshot.error();
     for (const auto& entry : entries) {
-        const auto file =
+        const auto found =
             snapshot->file(fileio::get_logical_path(entry.file_path));
+        if (!found) return found.error();
+        const auto& file = *found;
         bool counted = false;
         if (file) {
             auto scalar =

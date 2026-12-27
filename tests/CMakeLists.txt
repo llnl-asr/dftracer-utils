@@ -608,6 +608,7 @@ set(TEST_CPP_SOURCES
     dstd/test_fs.cpp
     dstd/test_fs_allocations.cpp
     dstd/test_process.cpp
+    dstd/test_random.cpp
     dstd/test_raw_buffer.cpp
     dstd/test_expected.cpp
     dstd/test_error.cpp

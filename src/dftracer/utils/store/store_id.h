@@ -59,9 +59,10 @@ bool ensure_marker_file(const dstd::File& dir, std::uint64_t id);
 /// The id of the store in the open directory `dir`, made first when the
 /// directory has none. Every caller of one directory gets the same id, also
 /// when they race. 0 when there is none and the caller cannot make it, as for
-/// a reader without write access. `seen`, when given, gets what the last read
-/// of store.id found. Every file is made in `dir` itself, so a rename of its
-/// path does not move the files to another directory.
+/// a reader without write access or a system with no random bits. `seen`, when
+/// given, gets what the last read of store.id found. Every file is made in
+/// `dir` itself, so a rename of its path does not move the files to another
+/// directory.
 std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen = nullptr);
 
 }  // namespace dftracer::utils::store::detail

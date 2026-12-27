@@ -113,6 +113,9 @@ struct CopyInfo {
     std::uint64_t params_hash = 0;
     /// Empty, or one per path of the scope in its path order.
     dstd::Vector<SourceStat> sources;
+    /// Set when `state` is Bad because a read failed, such as for lack of a
+    /// file descriptor. The copy is then not known to be damaged.
+    dstd::Optional<dstd::Error> error;
 };
 
 struct ScopeEntry {

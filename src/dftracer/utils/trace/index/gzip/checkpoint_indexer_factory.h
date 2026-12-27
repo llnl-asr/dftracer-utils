@@ -42,9 +42,11 @@ class CheckpointIndexerFactory {
      * Detect the format of an archive file
      *
      * @param archive_path Path to the archive file
-     * @return Detected archive format
+     * @return Detected archive format; an error only when the process has no
+     * descriptor or memory left
      */
-    static common::ArchiveFormat detect_format(dstd::PathView archive_path);
+    static dstd::Result<common::ArchiveFormat> detect_format(
+        dstd::PathView archive_path);
 
     /**
      * Generate appropriate index file path for the given archive format

@@ -32,7 +32,9 @@ namespace dftracer::utils::trace::index::plan {
 
 dstd::Result<const RecordSchema*> recorded_schema(const Snapshot& snapshot,
                                                   dstd::CStringView trace) {
-    const auto file = snapshot.file(fileio::get_logical_path(trace));
+    const auto found = snapshot.file(fileio::get_logical_path(trace));
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return static_cast<const RecordSchema*>(nullptr);
     const auto id = trace::index::schema(snapshot, *file);
     if (!id) return id.error();
@@ -42,8 +44,8 @@ dstd::Result<const RecordSchema*> recorded_schema(const Snapshot& snapshot,
 
 // The file's entry in the snapshot, when the index holds it for the trace as
 // the trace is now.
-static dstd::Optional<FileRef> current_file(const Snapshot& snapshot,
-                                            const RowSetFile& f) {
+static dstd::Result<dstd::Optional<FileRef>> current_file(
+    const Snapshot& snapshot, const RowSetFile& f) {
     common::InputFileStat st;
     SourceStat now;
     if (common::stat_input(f.trace, st)) {
@@ -51,9 +53,10 @@ static dstd::Optional<FileRef> current_file(const Snapshot& snapshot,
         now.size = st.size;
     }
     const dstd::String logical = fileio::get_logical_path(f.trace);
-    if (snapshot.freshness(logical, now) != Freshness::Current)
-        return dstd::nullopt;
-    return snapshot.file(logical);
+    auto found = snapshot.file(logical);
+    if (!found || snapshot.freshness(logical, now) == Freshness::Current)
+        return found;
+    return dstd::Optional<FileRef>{};
 }
 
 static dstd::Result<SchemaDetection> explain_trace_schema(const RowSetFile& f) {
@@ -250,8 +253,8 @@ dstd::Optional<dataframe::DataFrame> stored_rowset(
         }
         const Snapshot& snapshot = *it->second;
         const auto file = current_file(snapshot, f);
-        if (!file) return dstd::nullopt;
-        auto bytes = trace::index::rowset(snapshot, *file, name);
+        if (!file || !*file) return dstd::nullopt;
+        auto bytes = trace::index::rowset(snapshot, **file, name);
         if (!bytes || !*bytes) return dstd::nullopt;
         auto frame = dataframe::frame_from_native(**bytes);
         if (!frame) return dstd::nullopt;
@@ -278,8 +281,9 @@ bool has_stored_rowsets(dstd::Span<const RowSetFile> files) {
         }
         const Snapshot& snapshot = *it->second;
         const auto file = current_file(snapshot, f);
-        if (!file || !trace::index::extension_current(
-                         snapshot, *file, store::IndexExtension::Rowset))
+        if (!file || !*file ||
+            !trace::index::extension_current(snapshot, **file,
+                                             store::IndexExtension::Rowset))
             return false;
     }
     return true;

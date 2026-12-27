@@ -918,7 +918,9 @@ class View : public dataframe::LazyOps<View> {
     /// declared fields (count 0 when no file holds one), sorted by path, from
     /// the index without scanning records.
     dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree() const;
-    TimeMetric time_metric() const;
+    /// The time unit of the first file. No descriptor or memory left is an
+    /// error.
+    dstd::Result<TimeMetric> time_metric() const;
     /// The spill budget set on this view, in bytes (0 = the default).
     std::uint64_t memory_budget_bytes() const;
 

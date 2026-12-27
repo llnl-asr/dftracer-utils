@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -35,7 +36,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <random>
 #include <utility>
 
 namespace dftracer::utils::store::engine {
@@ -95,7 +95,7 @@ dstd::Expected<DirectOpen, dstd::Error> open_direct(dstd::PathView path) {
     auto file = dstd::File::open(path, {.caching = dstd::Caching::Bypass});
     if (!file) {
         if (file.error().is(dstd::Condition::Unsupported)) return DirectOpen{};
-        return io_error();
+        return open_error(path, file.error());
     }
     return DirectOpen{std::move(*file), align};
 }
@@ -120,7 +120,8 @@ class AlignedChunk {
 
 dstd::Unexpected<dstd::Error> unsupported_error() {
     return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::Unsupported));
+        dstd::Error::from_format<"store: the data file has another version">(
+            dstd::Condition::Unsupported));
 }
 
 io_fault::WriteKind fault_kind_of(RecordKind kind) {
@@ -136,20 +137,11 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> pread_all(
         auto read = file.read_at(
             offset + done,
             dstd::Span<std::uint8_t>(out.data() + done, size - done));
-        if (!read) return io_error();
+        if (!read) return io_error(read.error());
         if (*read == 0) return parse_error();
         done += *read;
     }
     return out;
-}
-
-std::uint64_t random_writer_id() {
-    const auto now = dstd::steady_now_ns();
-    std::uint64_t seed = static_cast<std::uint64_t>(now) ^
-                         (static_cast<std::uint64_t>(::getpid()) << 32U) ^
-                         reinterpret_cast<std::uintptr_t>(&seed);
-    std::mt19937_64 rng(seed);
-    return rng() ^ (rng() << 32U);
 }
 
 /// How often a header with a wrong checksum is read before it counts as
@@ -268,14 +260,14 @@ dstd::Expected<dstd::Vector<Record>, dstd::Error> scan_records(
          offset += FILE_HEADER_BYTES) {
         auto length = read_record_size(file, file_size, offset);
         if (!length) {
-            if (length.error().is(dstd::Condition::Io)) {
+            if (is_read_failure(length.error())) {
                 return dstd::Unexpected<dstd::Error>(length.error());
             }
             continue;
         }
         auto bytes = pread_all(file, offset, *length);
         if (!bytes) {
-            if (bytes.error().is(dstd::Condition::Io)) {
+            if (is_read_failure(bytes.error())) {
                 return dstd::Unexpected<dstd::Error>(bytes.error());
             }
             continue;
@@ -336,7 +328,7 @@ dstd::Expected<dstd::Vector<Record>, dstd::Error> recover_from_scan(
         last_sequence = start.sequence;
         auto chain = walk_back(file, file_size, start, records_read);
         if (chain) return chain;
-        if (chain.error().is(dstd::Condition::Io)) {
+        if (is_read_failure(chain.error())) {
             return dstd::Unexpected<dstd::Error>(chain.error());
         }
     }
@@ -733,13 +725,13 @@ dstd::Expected<dstd::Vector<SummaryEntry>, dstd::Error> read_summary(
                                 : open_in(*base, SUMMARY_FILE_NAME);
     if (!file) {
         if (file.error().is(dstd::Condition::NotFound)) return entries;
-        return io_error();
+        return open_error(summary_path(dir), file.error());
     }
     auto file_bytes = file->size();
-    if (!file_bytes) return io_error();
+    if (!file_bytes) return io_error(file_bytes.error());
     auto bytes = pread_all(*file, 0, static_cast<std::size_t>(*file_bytes));
     if (!bytes) {
-        if (bytes.error().is(dstd::Condition::Io)) {
+        if (is_read_failure(bytes.error())) {
             return dstd::Unexpected<dstd::Error>(bytes.error());
         }
         return entries;
@@ -795,11 +787,11 @@ dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
                                            ? dstd::PathView(".")
                                            : path.view().parent(),
                                        dstd::OpenOptions{});
-    if (!held) return io_error();
+    if (!held) return open_error(path.view().parent(), held.error());
     auto file = dstd::File::open_at(
         *held, path.view().filename(),
         {.access = dstd::Access::Write, .creation = dstd::Creation::OnlyIfNew});
-    if (!file) return io_error();
+    if (!file) return open_error(path, file.error());
 
     DataFileWriter writer;
     writer.fd_ = std::move(*file);
@@ -809,7 +801,7 @@ dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
     writer.host_.assign(host.data(), host.size());
     writer.label_.assign(label.data(), label.size());
     writer.pid_ = static_cast<std::uint32_t>(::getpid());
-    writer.writer_random_ = random_writer_id();
+    writer.writer_random_ = dstd::unique_bits();
     writer.creation_time_ = dstd::system_now_ns();
 
     auto header = writer.write_header();
@@ -1523,7 +1515,7 @@ dstd::Expected<void, dstd::Error> DataFileWriter::sync_data() {
     auto synced = fd_.sync(dstd::SyncMode::Data);
     io_fault::on_sync(fd_.native_handle());
     if (!synced) {
-        return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
+        return io_error(synced.error());
     }
     return {};
 }
@@ -1532,9 +1524,9 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
     dstd::Path path, FooterItems footer, const dstd::Dir* base) {
     auto opened = base == nullptr ? dstd::File::open(path, {})
                                   : open_in(*base, path.view().filename());
-    if (!opened) return io_error();
+    if (!opened) return open_error(path, opened.error());
     auto size = opened->size();
-    if (!size) return io_error();
+    if (!size) return io_error(size.error());
     std::uint64_t file_size = *size;
     if (file_size < FILE_HEADER_BYTES) return parse_error();
 
@@ -1586,7 +1578,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
         // A live file grows before its header names a record, so only a size
         // read after the header holds that record.
         size = file.size();
-        if (!size) return io_error();
+        if (!size) return io_error(size.error());
         file_size = *size;
         reader.file_size_ = file_size;
         if (!header.header_crc_ok) {
@@ -1617,7 +1609,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
         auto tail = read_record_at(file, file_size, header.tail_offset,
                                    reader.records_read_);
         if (!tail) {
-            if (tail.error().is(dstd::Condition::Io)) {
+            if (is_read_failure(tail.error())) {
                 return dstd::Unexpected<dstd::Error>(tail.error());
             }
         } else if (static_cast<std::uint32_t>(tail->kind) == header.tail_kind &&
@@ -1625,7 +1617,7 @@ dstd::Expected<DataFileReader, dstd::Error> DataFileReader::open(
             auto walked = walk_back(file, file_size, std::move(*tail),
                                     reader.records_read_);
             if (!walked) {
-                if (walked.error().is(dstd::Condition::Io)) {
+                if (is_read_failure(walked.error())) {
                     return dstd::Unexpected<dstd::Error>(walked.error());
                 }
             } else {
@@ -1796,7 +1788,7 @@ dstd::Expected<bool, dstd::Error> DataFileReader::read_direct(
 #endif
                 return false;
             }
-            return io_error();
+            return io_error(got.error());
         }
         const auto got_bytes = static_cast<std::uint64_t>(*got);
         if (got_bytes <= at - window) return parse_error();
@@ -1826,7 +1818,7 @@ dstd::Expected<void, dstd::Error> DataFileReader::read_at(
     while (done < length) {
         auto got = file.read_at(offset + done, dstd::Span<std::uint8_t>(
                                                    dest + done, length - done));
-        if (!got) return io_error();
+        if (!got) return io_error(got.error());
         if (*got == 0) return parse_error();
         if (reads != nullptr) {
             ++reads->calls;
@@ -1874,9 +1866,9 @@ dstd::Expected<const dstd::File*, dstd::Error> DataFileReader::descriptor()
     if (opened_.load(std::memory_order_acquire)) return &file_;
     auto opened = base_ ? open_in(*base_, path_.view().filename())
                         : dstd::File::open(path_, {});
-    if (!opened) return io_error();
+    if (!opened) return open_error(path_, opened.error());
     auto size = opened->size();
-    if (!size) return io_error();
+    if (!size) return io_error(size.error());
     // Shorter than the summary says: not the file the entry lists.
     if (*size < file_size_) return parse_error();
     file_ = std::move(*opened);
@@ -2010,7 +2002,7 @@ dstd::Expected<BlockReads, dstd::Error> DataFileReader::read_extents(
                 bytes = dstd::Vector<std::uint8_t>(ref.length);
                 auto read = read_at(**file, ref.offset, ref.length,
                                     bytes.data(), &counts);
-                if (!read && read.error().is(dstd::Condition::Io)) {
+                if (!read && is_read_failure(read.error())) {
                     return dstd::Unexpected<dstd::Error>(read.error());
                 }
                 if (read && crc32(0, bytes.data(), bytes.size()) == ref.crc) {
@@ -2055,7 +2047,7 @@ dstd::Expected<BlockReads, dstd::Error> DataFileReader::read_extents(
                 refs[at].offset + done,
                 dstd::Span<const dstd::Span<std::uint8_t>>(
                     vecs.data() + served, vecs.size() - served));
-            if (!got) return io_error();
+            if (!got) return io_error(got.error());
             if (*got == 0) break;
             ++counts.calls;
             counts.bytes += static_cast<std::uint64_t>(*got);

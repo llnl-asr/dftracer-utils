@@ -272,10 +272,15 @@ void mark_exit_cancel() noexcept {
     g_exit_cancel.store(true, std::memory_order_release);
 }
 
+static const char *text_of(const dftracer::utils::dstd::Error &error) {
+    // A code name is a literal, so it ends in '\0'.
+    return error.message().empty() ? error.name().data() : error.c_str();
+}
+
 void set_py_error(const dftracer::utils::dstd::Error &error) {
     if (set_exit_cancel(error)) return;
     if (raise_held(error)) return;
-    PyErr_SetString(py_error_type_for(error), error.c_str());
+    PyErr_SetString(py_error_type_for(error), text_of(error));
 }
 
 void set_py_error(const dftracer::utils::dstd::Error &error,
@@ -289,7 +294,7 @@ void set_typed_py_error(const std::exception &e) {
     if (const auto *de = dynamic_cast<const PyErrorException *>(&e)) {
         if (set_exit_cancel(de->error())) return;
         if (raise_held(de->error())) return;
-        PyErr_SetString(py_error_type_for(de->error()), e.what());
+        PyErr_SetString(py_error_type_for(de->error()), text_of(de->error()));
     } else if (dynamic_cast<const std::invalid_argument *>(&e)) {
         PyErr_SetString(g_dft_value_error, e.what());
     } else if (dynamic_cast<const std::out_of_range *>(&e)) {

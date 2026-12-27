@@ -36,8 +36,10 @@ dstd::Result<dstd::Optional<MergedStatisticsResult>> merged_statistics(
             merged.stats.merge_from(row.stats);
         ++merged.chunk_count;
     }
-    if (extension_current(snapshot, file,
-                          trace::index::store::IndexExtension::Counts)) {
+    const auto has_counts = read_extension_current(
+        snapshot, file, trace::index::store::IndexExtension::Counts);
+    if (!has_counts.has_value()) return has_counts.error();
+    if (*has_counts) {
         const dstd::Pair<dstd::StringView,
                          decltype(merged.stats.category_counts)*>
             counted[] = {{"cat", &merged.stats.category_counts},

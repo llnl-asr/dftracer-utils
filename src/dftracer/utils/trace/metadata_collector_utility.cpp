@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -46,8 +47,11 @@ MetadataCollectorUtility::operator()(
             file_path);
         using trace::index::gzip::CheckpointIndexer;
         using trace::index::gzip::CheckpointIndexerFactory;
-        if (CheckpointIndexerFactory::detect_format(input.file_path) !=
-            common::ArchiveFormat::Gzip) {
+        const auto format =
+            CheckpointIndexerFactory::detect_format(input.file_path);
+        if (!format) {
+            message = dstd::String(format.error().message());
+        } else if (*format != common::ArchiveFormat::Gzip) {
             // One text for a file that the index build refuses.
             const CheckpointIndexer::VisitorList no_visitors;
             auto checking = trace::index::gzip::build_gzip_index_artifacts(
@@ -79,48 +83,51 @@ namespace {
 
 // The index record of `file` when the index holds it unchanged since the stat
 // the caller read, or a prefix of it. Only a file that grew is opened again.
-dstd::Optional<internal::IndexedFile> fresh_index_record(
+// No descriptor or memory left is an error; any other failed read is a nullopt.
+dstd::Result<dstd::Optional<internal::IndexedFile>> fresh_index_record(
     dstd::PathView index_path, dstd::PathView file,
     const dftracer::utils::common::InputFileStat& st, bool& is_prefix) {
-    auto snapshot = trace::index::plan::open_snapshot(index_path);
-    if (!snapshot) {
+    using Record = dstd::Optional<internal::IndexedFile>;
+    const auto unreadable =
+        [&](const dstd::Error& why) -> dstd::Result<Record> {
+        if (dstd::is_out_of_resources(why)) return why;
         DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
-                                 snapshot.error().message());
-        return dstd::nullopt;
-    }
+                                 why.message());
+        return Record{};
+    };
+    auto snapshot = trace::index::plan::open_snapshot(index_path);
+    if (!snapshot) return unreadable(snapshot.error());
     const auto logical = fileio::get_logical_path(file);
+    const auto found = snapshot->file(logical);
+    if (!found) return unreadable(found.error());
+    const auto& ref = *found;
+    if (!ref) return Record{};
     const bool is_current =
         snapshot->freshness(logical,
                             trace::index::SourceStat{
                                 static_cast<std::uint64_t>(st.mtime),
                                 st.size}) == trace::index::Freshness::Current;
-    const auto ref = snapshot->file(logical);
-    if (!ref) return dstd::nullopt;
     // A clean append keeps its index, which stops at the verified end. A
     // full rebuild here would read the member still being written.
-    if (!is_current && !trace::index::is_append_of(file, st.size, ref->stat()))
-        return dstd::nullopt;
+    if (!is_current) {
+        const auto is_append =
+            trace::index::is_append_of(file, st.size, ref->stat());
+        if (!is_append.has_value()) return unreadable(is_append.error());
+        if (!*is_append) return Record{};
+    }
     const auto meta = trace::index::file_metadata(*snapshot, *ref);
-    if (!meta) {
-        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
-                                 meta.error().message());
-        return dstd::nullopt;
-    }
-    if (!*meta || (*meta)->checkpoint_size == 0) return dstd::nullopt;
+    if (!meta) return unreadable(meta.error());
+    if (!*meta || (*meta)->checkpoint_size == 0) return Record{};
     if (!is_current && ((*meta)->truncated || (*meta)->has_open_line))
-        return dstd::nullopt;
+        return Record{};
     const auto members = trace::index::members(*snapshot, *ref);
-    if (!members) {
-        DFTRACER_UTILS_LOG_DEBUG("Index of {} unreadable ({})", file.str(),
-                                 members.error().message());
-        return dstd::nullopt;
-    }
+    if (!members) return unreadable(members.error());
     is_prefix = !is_current;
-    return internal::IndexedFile{{st.mtime, st.size},
-                                 (*meta)->line_count,
-                                 (*meta)->max_bytes,
-                                 (*meta)->checkpoint_size,
-                                 members->size()};
+    return Record(internal::IndexedFile{{st.mtime, st.size},
+                                        (*meta)->line_count,
+                                        (*meta)->max_bytes,
+                                        (*meta)->checkpoint_size,
+                                        members->size()});
 }
 
 // Reads the metadata of `input` into `meta`; the error is why it cannot be
@@ -128,8 +135,10 @@ dstd::Optional<internal::IndexedFile> fresh_index_record(
 coro::CoroTask<dstd::Result<void>> read_metadata(
     const MetadataCollectorUtilityInput& input,
     MetadataCollectorUtilityOutput& meta) {
-    meta.format = dftracer::utils::trace::index::gzip::
+    const auto format = dftracer::utils::trace::index::gzip::
         CheckpointIndexerFactory::detect_format(input.file_path);
+    if (!format) co_return format.error();
+    meta.format = *format;
     dftracer::utils::common::InputFileStat input_stat;
     if (!dftracer::utils::common::stat_input(input.file_path, input_stat))
         co_return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
@@ -147,6 +156,10 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
     auto take = [&](const CheckpointIndexer& indexer)
         -> dstd::Result<internal::IndexedFile> {
         if (auto loaded = indexer.load(); !loaded) return loaded.error();
+        // Its counts are 0 then, which would read as a file with no events.
+        if (!indexer.is_indexed())
+            return common::make_error<"the index {} does not hold {}">(
+                common::ErrorCode::Indexer, input.index_path, input.file_path);
         meta.has_index = true;
         const internal::IndexedFile seen{
             stamp, indexer.line_count(), indexer.max_bytes(),
@@ -177,8 +190,10 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
             // A same-size fill of a hole keeps this stat, so a record of a
             // prefix is not kept past this read.
             bool is_prefix = false;
-            seen = fresh_index_record(input.index_path, input.file_path,
-                                      input_stat, is_prefix);
+            auto record = fresh_index_record(input.index_path, input.file_path,
+                                             input_stat, is_prefix);
+            if (!record) co_return record.error();
+            seen = std::move(*record);
             if (seen && !is_prefix) {
                 std::lock_guard<std::mutex> lock(root->current_mutex);
                 root->current[file_key] = *seen;

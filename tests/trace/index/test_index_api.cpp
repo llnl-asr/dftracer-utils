@@ -38,6 +38,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -99,8 +100,7 @@ void stage(trace::index::FileBuild& build) {
 
 template <class T>
 T take(dstd::Expected<T, dstd::Error> result) {
-    REQUIRE(result.has_value());
-    return std::move(*result);
+    return dftu_utils_test::ok(std::move(result));
 }
 
 void ok(dstd::Expected<void, dstd::Error> result) {
@@ -424,10 +424,12 @@ TEST_CASE("the index api reads a built index and a plugin extension") {
     CHECK(paths == expected);
 
     for (const FileRef& file : files) {
-        CHECK(snapshot.file(file.path()).has_value());
+        CHECK(dftu_utils_test::index_take(snapshot.file(file.path()))
+                  .has_value());
         check_file(snapshot, file, true);
     }
-    CHECK_FALSE(snapshot.file("/no/such/file").has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(snapshot.file("/no/such/file"))
+                    .has_value());
 
     for (const auto& trace : traces) {
         dftracer::utils::common::InputFileStat st;
@@ -583,7 +585,8 @@ TEST_CASE("the typed agg readers read what the aggregation store reads") {
     // These traces hold no system counter rows, the only rows a block keeps.
     CHECK(block_count == 0);
     CHECK(partial_count >= files.size());
-    CHECK_FALSE(snapshot.file("/no/such/file").has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(snapshot.file("/no/such/file"))
+                    .has_value());
 }
 
 TEST_CASE("one dictionary id has the text of its own file") {
@@ -600,7 +603,7 @@ TEST_CASE("one dictionary id has the text of its own file") {
     };
     const auto texts_of = [&](dstd::StringView path) {
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         dstd::HashMap<std::uint32_t, dstd::String> texts;
         ok(trace::index::agg_file_texts(snapshot, *file, texts));
@@ -637,7 +640,8 @@ TEST_CASE("a root whose close failed closes on the next call") {
     // Only the files of a closed store move.
     CHECK(take(trace::index::adopt_root(from, fixture.root)) == 1);
     const auto snapshot = take(take(Index::open(fixture.root)).snapshot());
-    CHECK(snapshot.file("/traces/closed.pfw.gz").has_value());
+    CHECK(dftu_utils_test::index_take(snapshot.file("/traces/closed.pfw.gz"))
+              .has_value());
 }
 #endif
 
@@ -661,7 +665,8 @@ TEST_CASE("a close under another name of the root lets its store go") {
         const std::uint64_t opens = dftracer::utils::store::internal::opens();
         REQUIRE(run(trace::index::close_root(dstd::Path(closed))).has_value());
         const auto snapshot = take(take(Index::open(opened)).snapshot());
-        CHECK(snapshot.file("/traces/a.pfw.gz").has_value());
+        CHECK(dftu_utils_test::index_take(snapshot.file("/traces/a.pfw.gz"))
+                  .has_value());
         CHECK(dftracer::utils::store::internal::opens() == opens + 1);
     }
 }
@@ -694,7 +699,7 @@ TEST_CASE("a copy at another format version is not current") {
     REQUIRE(run(store->commit(std::move(batch))).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK_FALSE(trace::index::extension_current(
         snapshot, *file, trace::index::store::IndexExtension::Profile));
@@ -717,7 +722,7 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
     const SourceStat stat = stat_of(1000, 4000, 9);
 
     const auto before = take(opened->snapshot());
-    CHECK_FALSE(before.file(path).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(before.file(path)).has_value());
 
     auto build = take(opened->build(path, stat));
     put_members(build, 2);
@@ -725,13 +730,13 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
     put_catalog(build);
 
     const auto during = take(opened->snapshot());
-    CHECK_FALSE(during.file(path).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(during.file(path)).has_value());
     CHECK(during.freshness(path, stat) == Freshness::Missing);
 
     REQUIRE(run(build.commit()).has_value());
 
     const auto after = take(opened->snapshot());
-    const auto file = after.file(path);
+    const auto file = dftu_utils_test::index_take(after.file(path));
     REQUIRE(file.has_value());
     CHECK(file->stat().mtime == stat.mtime);
     CHECK(file->stat().size == stat.size);
@@ -751,8 +756,8 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
     CHECK(after.extension(*file, trace::index::store::IndexExtension::Zonemap,
                           0) == Freshness::Missing);
 
-    CHECK_FALSE(before.file(path).has_value());
-    CHECK_FALSE(during.file(path).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(before.file(path)).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(during.file(path)).has_value());
     CHECK(take(opened->snapshot()).files()->size() == 1);
 
     SUBCASE("a snapshot taken before a rebuild keeps the old data") {
@@ -760,7 +765,7 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
         commit_members(*opened, path, changed, 1, 1);
 
         const auto latest = take(opened->snapshot());
-        const auto fresh = latest.file(path);
+        const auto fresh = dftu_utils_test::index_take(latest.file(path));
         REQUIRE(fresh.has_value());
         CHECK(fresh->stat().mtime == changed.mtime);
         CHECK(take(trace::index::members(latest, *fresh)).size() == 1);
@@ -779,10 +784,10 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
     SUBCASE("remove drops every extension") {
         REQUIRE(run(opened->remove(path)).has_value());
         const auto gone = take(opened->snapshot());
-        CHECK_FALSE(gone.file(path).has_value());
+        CHECK_FALSE(dftu_utils_test::index_take(gone.file(path)).has_value());
         CHECK(gone.freshness(path, stat) == Freshness::Missing);
         CHECK(take(gone.files()).empty());
-        CHECK(after.file(path).has_value());
+        CHECK(dftu_utils_test::index_take(after.file(path)).has_value());
         REQUIRE(run(opened->remove(path)).has_value());
         REQUIRE(run(opened->remove("/traces/unknown.pfw.gz")).has_value());
     }
@@ -798,7 +803,7 @@ TEST_CASE("a FileBuild that is never committed leaves no trace") {
         put_stats(build, 2);
     }
     const auto snapshot = take(opened->snapshot());
-    CHECK_FALSE(snapshot.file(path).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(snapshot.file(path)).has_value());
     CHECK(take(snapshot.files()).empty());
     CHECK(snapshot.freshness(path, stat_of(1, 2)) == Freshness::Missing);
 }
@@ -829,7 +834,7 @@ TEST_CASE("freshness reports current, stale, missing and failed") {
           Freshness::Missing);
     CHECK(snapshot.freshness(bad, stat) == Freshness::Failed);
 
-    const auto file = snapshot.file(good);
+    const auto file = dftu_utils_test::index_take(snapshot.file(good));
     REQUIRE(file.has_value());
     CHECK(snapshot.extension(*file, trace::index::store::IndexExtension::Stats,
                              12) == Freshness::Failed);
@@ -848,7 +853,8 @@ TEST_CASE("a FileBuild with an unfinished extension does not commit") {
     put_members(build, 1);
     trace::index::put_chunk_statistics(build, 0, {});
     CHECK_FALSE(run(build.commit()).has_value());
-    CHECK_FALSE(take(opened->snapshot()).file(path).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(take(opened->snapshot()).file(path))
+                    .has_value());
 }
 
 TEST_CASE("a group of FileBuilds becomes visible together") {
@@ -866,7 +872,8 @@ TEST_CASE("a group of FileBuilds becomes visible together") {
     put_members(build_bad, 1);
     trace::index::put_chunk_statistics(build_bad, 0, {});
 
-    CHECK_FALSE(take(opened->snapshot()).file(a).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(take(opened->snapshot()).file(a))
+                    .has_value());
     trace::index::FileBuild* group[] = {&build_a, &build_bad, &build_b};
     auto errors = dftu_utils_test::ok(
         dftracer::utils::default_runtime()
@@ -879,14 +886,14 @@ TEST_CASE("a group of FileBuilds becomes visible together") {
     CHECK_FALSE(errors[2].has_value());
 
     const auto after = take(opened->snapshot());
-    const auto file_a = after.file(a);
-    const auto file_b = after.file(b);
+    const auto file_a = dftu_utils_test::index_take(after.file(a));
+    const auto file_b = dftu_utils_test::index_take(after.file(b));
     REQUIRE(file_a.has_value());
     REQUIRE(file_b.has_value());
     CHECK(take(trace::index::members(after, *file_a)).size() == 1);
     CHECK(take(trace::index::members(after, *file_b)).size() == 3);
     CHECK(take(trace::index::chunk_stats(after, *file_a)).size() == 2);
-    CHECK_FALSE(after.file(bad).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(after.file(bad)).has_value());
 }
 
 TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
@@ -934,11 +941,11 @@ TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
     CHECK(group.size() == 0);
 
     const auto after = take(opened->snapshot());
-    const auto file = after.file(key(plain));
+    const auto file = dftu_utils_test::index_take(after.file(key(plain)));
     REQUIRE(file.has_value());
     CHECK(take(trace::index::members(after, *file)).size() == 4);
-    CHECK(after.file(other).has_value());
-    CHECK_FALSE(after.file(bad).has_value());
+    CHECK(dftu_utils_test::index_take(after.file(other)).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(after.file(bad)).has_value());
 }
 
 TEST_CASE("a FileBuild writes the data the typed readers read") {
@@ -972,7 +979,7 @@ TEST_CASE("a FileBuild writes the data the typed readers read") {
     REQUIRE(run(build.commit()).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK(trace::index::file_hash(snapshot, *file).value_or(0) == 5);
     CHECK(take(trace::index::members(snapshot, *file)).size() == 3);
@@ -1053,7 +1060,7 @@ TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
         REQUIRE(run(tier.commit()).has_value());
 
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         CHECK(snapshot.extension(*file,
                                  trace::index::store::IndexExtension::Members,
@@ -1081,7 +1088,7 @@ TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
         REQUIRE(run(full.commit()).has_value());
 
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         CHECK(file->stat().mtime == changed.mtime);
         CHECK(take(trace::index::members(snapshot, *file)).size() == 1);
@@ -1104,13 +1111,13 @@ TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
         rebuild.clear(trace::index::store::IndexExtension::Catalog);
         REQUIRE(run(rebuild.commit()).has_value());
 
-        const auto before_file = before.file(path);
+        const auto before_file = dftu_utils_test::index_take(before.file(path));
         REQUIRE(before_file.has_value());
         CHECK(take(trace::index::catalog(before, *before_file)).size() == 1);
         CHECK(take(trace::index::chunk_stats(before, *before_file)).size() ==
               3);
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::catalog(after, *file)).empty());
         CHECK(take(trace::index::chunk_stats(after, *file)).size() == 1);
@@ -1135,7 +1142,7 @@ TEST_CASE("a rebuild keeps the extensions it neither writes nor clears") {
         CHECK_FALSE(run(plugin.commit()).has_value());
 
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::chunk_stats(snapshot, *file)).size() == 3);
     }
@@ -1163,7 +1170,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
             }
             stage(build);
             const auto during = take(opened->snapshot());
-            const auto file = during.file(path);
+            const auto file = dftu_utils_test::index_take(during.file(path));
             REQUIRE(file.has_value());
             CHECK(take(trace::index::chunk_stats(during, *file)).size() == 3);
         }
@@ -1172,7 +1179,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
         REQUIRE(run(build.commit()).has_value());
 
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         const auto rows = take(trace::index::chunk_stats(after, *file));
         CHECK(rows.size() == ROUNDS * PER_ROUND);
@@ -1190,7 +1197,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
         REQUIRE(run(build.commit()).has_value());
 
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(zonemap_paths(after, *file) ==
               dstd::Vector<dstd::String>{"dur", "ts"});
@@ -1213,7 +1220,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
         REQUIRE(run(build.commit()).has_value());
 
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(after.extension(*file,
                               trace::index::store::IndexExtension::Zonemap,
@@ -1266,7 +1273,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
         charge->measure(nullptr);
 
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::granules(
                        after, *file,
@@ -1354,7 +1361,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
         REQUIRE(run(build.commit()).has_value());
         charge->measure(nullptr);
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::granules(
                        after, *file,
@@ -1401,7 +1408,7 @@ TEST_CASE("staging commits the batches so far and publishes nothing") {
             stage(build);
         }
         const auto after = take(opened->snapshot());
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::chunk_stats(after, *file)).size() == 3);
     }
@@ -1563,7 +1570,7 @@ TEST_CASE("readers of scan-built data give nothing for other members") {
     const auto check = [&](bool current) {
         CAPTURE(current);
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         CHECK(take(trace::index::chunk_stats(snapshot, *file)).empty() ==
               !current);
@@ -1620,10 +1627,10 @@ TEST_CASE("remove_extension drops one extension of many files in one record") {
 
     const auto after = take(opened->snapshot());
     for (const dstd::String& path : paths) {
-        const auto old_file = before.file(path);
+        const auto old_file = dftu_utils_test::index_take(before.file(path));
         REQUIRE(old_file.has_value());
         CHECK(zonemap_paths(before, *old_file).size() == 1);
-        const auto file = after.file(path);
+        const auto file = dftu_utils_test::index_take(after.file(path));
         REQUIRE(file.has_value());
         const bool removed = path != paths[1];
         CHECK(after.extension(
@@ -1654,7 +1661,7 @@ TEST_CASE("a second build of an extension replaces the first copy") {
     REQUIRE(run(second.commit()).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK(zonemap_paths(snapshot, *file) == dstd::Vector<dstd::String>{"b"});
     CHECK(take(trace::index::granules(
@@ -1684,7 +1691,8 @@ TEST_CASE("commits land across many openings of one root") {
         const SourceStat stat =
             stat_of(1000 + static_cast<std::uint64_t>(round), 4000, 9);
         commit_members(*opened, path, stat, 2, 2);
-        CHECK(take(opened->snapshot()).file(path).has_value());
+        CHECK(dftu_utils_test::index_take(take(opened->snapshot()).file(path))
+                  .has_value());
     }
     auto reopened = Index::open(root);
     REQUIRE(reopened.has_value());
@@ -1696,7 +1704,8 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
     OpenIndex fixture;
     auto& opened = fixture.opened;
     const auto reader = take(opened->snapshot());
-    CHECK_FALSE(reader.file("/traces/none.pfw.gz").has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(reader.file("/traces/none.pfw.gz"))
+                    .has_value());
     constexpr int FILES = 24;
     const auto one = [](Index index, int i) -> coro::CoroTask<bool> {
         const dstd::String path = dstd::fmt<"/traces/conc_{}.pfw.gz">(i);
@@ -1721,7 +1730,9 @@ TEST_CASE("FileBuild commits from concurrent tasks and an open reader") {
     }
     const auto after = take(opened->snapshot());
     for (int i = 0; i < FILES; ++i) {
-        CHECK(after.file(dstd::fmt<"/traces/conc_{}.pfw.gz">(i)).has_value());
+        CHECK(dftu_utils_test::index_take(
+                  after.file(dstd::fmt<"/traces/conc_{}.pfw.gz">(i)))
+                  .has_value());
     }
     CHECK(take(after.files()).size() == FILES);
     CHECK(take(reader.files()).empty());
@@ -1757,7 +1768,7 @@ TEST_CASE("a rebuilt extension replaces only its own copy") {
     REQUIRE(run(build.commit()).has_value());
 
     const auto snapshot = take(reopened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     const auto granules = take(trace::index::granules(
         snapshot, *file, trace::index::store::IndexExtension::Bloom,
@@ -1798,7 +1809,7 @@ TEST_CASE("rebuilding one plugin leaves the other plugin of the file whole") {
         REQUIRE(run(again.commit()).has_value());
 
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         const auto alpha = take(trace::index::plugin(snapshot, *file, "alpha"));
         REQUIRE(alpha.has_value());
@@ -1826,7 +1837,7 @@ TEST_CASE("rebuilding one plugin leaves the other plugin of the file whole") {
         REQUIRE(run(again.commit()).has_value());
 
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(path);
+        const auto file = dftu_utils_test::index_take(snapshot.file(path));
         REQUIRE(file.has_value());
         const auto plugins = take(trace::index::plugins(snapshot, *file));
         REQUIRE(plugins.size() == 2);
@@ -1852,7 +1863,7 @@ TEST_CASE("a finished extension without data is a current empty copy") {
     REQUIRE(run(build.commit()).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK(snapshot.extension(*file,
                              trace::index::store::IndexExtension::Catalog,
@@ -1891,7 +1902,7 @@ TEST_CASE("erasing a path of a staged copy hides only its records") {
     REQUIRE(run(build.commit()).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK(zonemap_paths(snapshot, *file) ==
           dstd::Vector<dstd::String>{"args.dur", "args.name"});
@@ -1939,7 +1950,8 @@ TEST_CASE("commits from many threads all land") {
 
     const auto snapshot = take(opened->snapshot());
     for (int t = 0; t < THREADS; ++t) {
-        const auto file = snapshot.file(dstd::fmt<"/traces/t{}">(t));
+        const auto file = dftu_utils_test::index_take(
+            snapshot.file(dstd::fmt<"/traces/t{}">(t)));
         REQUIRE(file.has_value());
         CHECK(snapshot.extension(*file,
                                  trace::index::store::IndexExtension::Catalog,
@@ -1969,7 +1981,9 @@ TEST_CASE("a commit lands from a worker, a process worker and a plain thread") {
                 }())));
         dftracer::utils::configure_default_runtime({.threads = previous});
         CHECK(committed);
-        CHECK(take(opened->snapshot()).file("/traces/worker").has_value());
+        CHECK(dftu_utils_test::index_take(
+                  take(opened->snapshot()).file("/traces/worker"))
+                  .has_value());
     }
 
     SUBCASE("a worker of the process runtime") {
@@ -1984,14 +1998,18 @@ TEST_CASE("a commit lands from a worker, a process worker and a plain thread") {
                     committed = done.has_value();
                 }())));
         CHECK(committed);
-        CHECK(take(opened->snapshot()).file("/traces/async").has_value());
+        CHECK(dftu_utils_test::index_take(
+                  take(opened->snapshot()).file("/traces/async"))
+                  .has_value());
     }
 
     SUBCASE("a plain thread drives the task") {
         auto build = take(opened->build("/traces/plain", stat_of(1, 2)));
         put_members(build, 1);
         CHECK(build.commit().get().has_value());
-        CHECK(take(opened->snapshot()).file("/traces/plain").has_value());
+        CHECK(dftu_utils_test::index_take(
+                  take(opened->snapshot()).file("/traces/plain"))
+                  .has_value());
     }
 }
 
@@ -2028,7 +2046,7 @@ TEST_CASE("freshness follows the size and the mtime of the trace file") {
         const auto a = write_bytes(dir / "a.pfw", "hello world");
         register_traces(*opened, {a});
         const auto snapshot = take(opened->snapshot());
-        const auto file = snapshot.file(a);
+        const auto file = dftu_utils_test::index_take(snapshot.file(a));
         REQUIRE(file.has_value());
         CHECK(file->stat().size == dstd::fs::file_size(a).value());
         CHECK(file->stat().mtime != 0);
@@ -2070,7 +2088,8 @@ TEST_CASE("freshness follows the size and the mtime of the trace file") {
 
         CHECK(snapshot.freshness(added, stat_of_file(added)) ==
               Freshness::Missing);
-        CHECK_FALSE(snapshot.file(added).has_value());
+        CHECK_FALSE(
+            dftu_utils_test::index_take(snapshot.file(added)).has_value());
 
         const dstd::Set<dstd::String> wanted{a, added};
         dstd::Set<dstd::String> indexed;
@@ -2098,18 +2117,18 @@ TEST_CASE("a snapshot sees a commit made after the first one") {
     auto opened = Index::open(index_path.str());
     REQUIRE(opened.has_value());
     const auto before = take(opened->snapshot());
-    CHECK_FALSE(before.file(key).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(before.file(key)).has_value());
 
     REQUIRE(dftu_utils_test::build_index(
         dstd::String(trace.str()), dstd::String(index_path.str()), CHECKPOINT));
 
     const auto after = take(opened->snapshot());
-    const auto file = after.file(key);
+    const auto file = dftu_utils_test::index_take(after.file(key));
     REQUIRE(file.has_value());
     const auto meta = take(trace::index::file_metadata(after, *file));
     REQUIRE(meta.has_value());
     CHECK(meta->line_count > 0);
-    CHECK_FALSE(before.file(key).has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(before.file(key)).has_value());
 }
 
 TEST_CASE("an index root without a store reads nothing and stays absent") {
@@ -2123,7 +2142,8 @@ TEST_CASE("an index root without a store reads nothing and stays absent") {
     REQUIRE(opened.has_value());
     const auto snapshot = take(opened->snapshot());
     CHECK(take(snapshot.files()).empty());
-    CHECK_FALSE(snapshot.file(trace.str()).has_value());
+    CHECK_FALSE(
+        dftu_utils_test::index_take(snapshot.file(trace.str())).has_value());
     CHECK(snapshot.freshness(trace.str(), stat_of(1, 2)) == Freshness::Missing);
     CHECK_FALSE(dstd::fs::exists(root / ".dftindex").value());
 }
@@ -2146,7 +2166,7 @@ TEST_CASE("pid and tid counts round trip with large pids") {
     commit_members(*opened, "/traces/nopids.pfw.gz", stat_of(1, 2), 1);
 
     const auto snapshot = take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     const auto read = take(trace::index::pid_tid_counts(snapshot, *file));
     REQUIRE(read.has_value());
@@ -2156,7 +2176,8 @@ TEST_CASE("pid and tid counts round trip with large pids") {
         REQUIRE(at != read->end());
         CHECK(at->second == count);
     }
-    const auto none = snapshot.file("/traces/nopids.pfw.gz");
+    const auto none =
+        dftu_utils_test::index_take(snapshot.file("/traces/nopids.pfw.gz"));
     REQUIRE(none.has_value());
     CHECK_FALSE(
         take(trace::index::pid_tid_counts(snapshot, *none)).has_value());
@@ -2202,7 +2223,8 @@ TEST_CASE("column types come from the path catalog of a file") {
     REQUIRE(run(second.commit()).has_value());
 
     const auto snapshot = take(opened->snapshot());
-    const auto one = snapshot.file("/traces/a.pfw.gz");
+    const auto one =
+        dftu_utils_test::index_take(snapshot.file("/traces/a.pfw.gz"));
     REQUIRE(one.has_value());
     const auto catalog = take(trace::index::catalog(snapshot, *one));
     REQUIRE(catalog.size() == 2);
@@ -2211,7 +2233,8 @@ TEST_CASE("column types come from the path catalog of a file") {
     CHECK(catalog[0].second.count == 5);
     CHECK(str(catalog[1].first) == "cat");
 
-    const auto two = snapshot.file("/traces/b.pfw.gz");
+    const auto two =
+        dftu_utils_test::index_take(snapshot.file("/traces/b.pfw.gz"));
     REQUIRE(two.has_value());
     const auto types = take(trace::index::file_column_types(snapshot, *two));
     REQUIRE(types.size() == 2);
@@ -2243,8 +2266,11 @@ TEST_CASE("a dotted trace directory keeps its index separate from its parent") {
         CHECK(take(take(local.snapshot()).files()).empty());
         commit_members(local, "/traces/b.pfw.gz", stat_of(2, 20, 1), 2, 2);
         const auto snapshot = take(old.snapshot());
-        CHECK(snapshot.file("/traces/a.pfw.gz").has_value());
-        CHECK_FALSE(snapshot.file("/traces/b.pfw.gz").has_value());
+        CHECK(dftu_utils_test::index_take(snapshot.file("/traces/a.pfw.gz"))
+                  .has_value());
+        CHECK_FALSE(
+            dftu_utils_test::index_take(snapshot.file("/traces/b.pfw.gz"))
+                .has_value());
     }
 }
 
@@ -2336,8 +2362,10 @@ TEST_CASE("an index handle kept across a delete is not served again") {
     commit_members(reopened, "/traces/b.pfw.gz", stat_of(2, 20, 1), 2, 2);
     const auto snapshot = take(reopened.snapshot());
     CHECK(take(snapshot.files()).size() == 1);
-    CHECK(snapshot.file("/traces/b.pfw.gz").has_value());
-    CHECK_FALSE(snapshot.file("/traces/a.pfw.gz").has_value());
+    CHECK(dftu_utils_test::index_take(snapshot.file("/traces/b.pfw.gz"))
+              .has_value());
+    CHECK_FALSE(dftu_utils_test::index_take(snapshot.file("/traces/a.pfw.gz"))
+                    .has_value());
 }
 
 #if DFTRACER_UTILS_TEST_PROBES

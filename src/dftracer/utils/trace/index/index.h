@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -24,8 +25,10 @@ using SourceStat = dftracer::utils::store::SourceStat;
 /// True when the file at `path`, now `size` bytes, holds more than `stored` and
 /// its first `stored.size` bytes still match the sampled hash in `stored`. The
 /// bytes past `stored.size` are not read and may be short or bad.
-bool is_append_of(dstd::PathView path, std::uint64_t size,
-                  const SourceStat& stored);
+/// The error is why the file could not be opened for lack of descriptors or
+/// memory; a file that cannot be opened for another cause is not an append.
+dstd::Result<bool> is_append_of(dstd::PathView path, std::uint64_t size,
+                                const SourceStat& stored);
 
 /// One recorded source equals another: mtime, size and hash.
 bool same_source(const SourceStat& a, const SourceStat& b);
@@ -58,8 +61,9 @@ class FileRef {
 /// visible in it.
 class Snapshot {
    public:
-    /// Null when the index holds no usable copy of the file.
-    dstd::Optional<FileRef> file(dstd::StringView path) const;
+    /// Null when the index holds no usable copy of the file. An error when the
+    /// process had no descriptor or memory left to look.
+    dstd::Result<dstd::Optional<FileRef>> file(dstd::StringView path) const;
     /// Every indexed file, in path order.
     dstd::Expected<dstd::Vector<FileRef>, dstd::Error> files() const;
     /// Compares the stored stat with `now`. Only mtime and size count, for a

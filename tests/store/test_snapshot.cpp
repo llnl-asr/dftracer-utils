@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -30,6 +31,7 @@
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <few_files.h>
 #include <mmix_lcg.h>
 #include <store/test_support.h>
 #include <sys/stat.h>
@@ -2027,6 +2029,57 @@ TEST_SUITE("index store snapshot") {
         CHECK(dstd::String(snapshot->skipped()[1].name) == "w-tail-two.dfs");
         CHECK(snapshot->skipped()[1].error.is(dstd::Condition::Unsupported));
         check_text(*snapshot, spec, scope, "key-a", "a");
+    }
+
+    TEST_CASE("a file that lacks a descriptor is an error, a cut one a skip") {
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_few_files", "/traces/few.pfw");
+        dstd::String last;
+        for (int i = 0; i < 4; ++i)
+            last = write_one_put(dir, spec, file_scope(key_of(i)), key_of(i),
+                                 value_of(i));
+        dstd::Vector<std::uint8_t> cut = read_file(last);
+        cut.resize(cut.size() / 2);
+        cut[HEADER_CRC_AT] ^= 0xFFU;
+        write_file(dir.file("w-cut.dfs"), cut);
+
+        const auto is_whole = [&]() -> dstd::Expected<void, dstd::Error> {
+            auto snapshot = engine::Snapshot::open(dir.path());
+            if (!snapshot) return dstd::Unexpected(snapshot.error());
+            REQUIRE(snapshot->skipped().size() == 1);
+            CHECK(snapshot->skipped()[0].name == "w-cut.dfs");
+            for (int i = 0; i < 4; ++i) {
+                const dstd::String key = key_of(i);
+                auto found = snapshot->get(spec, file_scope(key), view_of(key));
+                if (!found) return dstd::Unexpected(found.error());
+                REQUIRE(found->has_value());
+                CHECK(to_std((*found)->bytes()) == value_of(i));
+            }
+            return {};
+        };
+        {
+            const auto read = is_whole();
+            REQUIRE(read.has_value());
+        }
+        for (const bool with_summary : {true, false}) {
+            CAPTURE(with_summary);
+            if (!with_summary) drop_summary(dir.path());
+            int failures = 0;
+            for (rlim_t limit = 0; limit < 32; ++limit) {
+                CAPTURE(limit);
+                const dftu_utils_test::FewFiles few(limit);
+                const auto read = is_whole();
+                if (read.has_value()) continue;
+                ++failures;
+                CHECK(dstd::is_out_of_resources(read.error()));
+                CHECK(dstd::StringView(read.error().c_str())
+                          .find("Too many open files") !=
+                      dstd::StringView::npos);
+            }
+            CHECK(failures > 0);
+            const auto read = is_whole();
+            CHECK(read.has_value());
+        }
     }
 
     TEST_CASE("scans follow the given scope order and fold across scopes") {

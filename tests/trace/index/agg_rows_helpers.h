@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 
 #include <algorithm>
@@ -36,7 +37,8 @@ inline trace::index::Snapshot open_index(dstd::PathView index_path) {
 
 inline trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
                                      dstd::PathView path) {
-    auto file = snapshot.file(fileio::get_logical_path(path));
+    auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path)));
     REQUIRE(file.has_value());
     return std::move(*file);
 }

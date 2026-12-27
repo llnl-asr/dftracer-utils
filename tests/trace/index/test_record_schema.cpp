@@ -17,6 +17,7 @@
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
+#include <index_test_helpers.h>
 #include <refused_lines.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -122,7 +123,8 @@ TEST_SUITE("Schemas") {
         {
             const auto snapshot = dftu_utils_test::ok(
                 trace::index::plan::open_snapshot(files[0].index_path));
-            const auto file = snapshot.file(fileio::get_logical_path(trace));
+            const auto file = dftu_utils_test::index_take(
+                snapshot.file(fileio::get_logical_path(trace)));
             REQUIRE(file.has_value());
             dstd::Map<dstd::String, trace::index::store::PathStat> cat;
             for (auto& [p, st] :

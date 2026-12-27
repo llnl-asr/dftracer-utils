@@ -28,16 +28,12 @@ time_t get_file_modification_time(dstd::PathView file_path) {
     return static_cast<time_t>(st.mtime);
 }
 
-std::uint64_t calculate_file_hash(dstd::PathView file_path) {
+dstd::Result<std::uint64_t> calculate_file_hash(dstd::PathView file_path) {
     auto file = dstd::File::open(file_path, {});
-    if (!file) {
-        DFTRACER_UTILS_LOG_ERROR("Cannot open file for hash calculation: {}",
-                                 file_path.str());
-        return 0;
-    }
+    if (!file) return file.error();
 
     const auto size = file->size();
-    if (!size) return 0;
+    if (!size) return size.error();
     return calculate_file_hash(*file, *size);
 }
 

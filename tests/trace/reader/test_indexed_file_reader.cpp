@@ -16,6 +16,7 @@
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
 #include <dftracer/utils/trace/reader/internal/reader_factory.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/reader/built_indexer.h>
@@ -216,8 +217,8 @@ TEST_SUITE("IndexedFileReader") {
 
         const auto chunk_count = [&] {
             const auto snapshot = ok(trace::index::plan::open_snapshot(root));
-            const auto found =
-                snapshot.file(dftracer::utils::fileio::get_logical_path(file));
+            const auto found = dftu_utils_test::index_take(
+                snapshot.file(dftracer::utils::fileio::get_logical_path(file)));
             REQUIRE(found.has_value());
             const auto scalar =
                 ok(trace::index::scalar_stats(snapshot, *found));

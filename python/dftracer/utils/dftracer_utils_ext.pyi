@@ -335,7 +335,7 @@ class CheckpointIndexer:
         ...
 
     def need_rebuild(self) -> bool:
-        """Check if index needs rebuilding."""
+        """Check if index needs rebuilding. Raises when no more files can open."""
         ...
 
     def exists(self) -> bool:
@@ -371,7 +371,10 @@ class CheckpointIndexer:
 
     @property
     def has_bloom(self) -> bool:
-        """Whether bloom filter data exists in the `.dftindex` store."""
+        """Whether bloom filter data exists in the `.dftindex` store.
+
+        Raises when no more files can open.
+        """
         ...
 
     def __enter__(self) -> CheckpointIndexer:

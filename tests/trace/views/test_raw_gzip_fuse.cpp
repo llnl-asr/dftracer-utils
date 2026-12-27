@@ -228,7 +228,8 @@ TEST_SUITE("RawGzipFuse") {
         // Persist the index this one pass produced.
         {
             auto logical = fileio::get_logical_path(gz);
-            const auto hash = fileio::calculate_file_hash(gz);
+            const auto hash =
+                dftu_utils_test::ok(fileio::calculate_file_hash(gz));
             const auto mtime = static_cast<std::uint64_t>(
                 fileio::get_file_modification_time(gz));
             const auto bytes = fileio::file_size_bytes(gz);

@@ -530,6 +530,7 @@ dftu_status dftu_store_snapshot_copy_info(
     auto key = scope_of(scope);
     if (!key) return common::fill_error(err, key.error());
     const CopyInfo info = snapshot->snapshot.copy_info(ns->ns, *key);
+    if (info.error) return common::fill_error(err, *info.error);
     if (sources) {
         const std::size_t copied = info.sources.size() < capacity
                                        ? info.sources.size()

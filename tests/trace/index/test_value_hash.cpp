@@ -437,7 +437,7 @@ void check_older_copy_is_not_current(IndexExtension ext) {
     REQUIRE(committed.has_value());
 
     const auto snapshot = dftu_utils_test::index_take(opened->snapshot());
-    const auto file = snapshot.file(path);
+    const auto file = dftu_utils_test::index_take(snapshot.file(path));
     REQUIRE(file.has_value());
     CHECK_FALSE(trace::index::extension_current(snapshot, *file, ext));
     CHECK(snapshot.extension(*file, ext, 0) !=

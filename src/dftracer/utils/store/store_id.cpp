@@ -3,12 +3,12 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/store/store_id.h>
 
 #include <algorithm>
 #include <chrono>
-#include <random>
 #include <thread>
 
 namespace dftracer::utils::store::detail {
@@ -20,11 +20,6 @@ namespace {
 /// system, so they say nothing about how long a creator took.
 constexpr std::uint64_t CREATOR_LIMIT_NS = 2'000'000'000ULL;
 constexpr std::chrono::milliseconds LONGEST_PAUSE{16};
-
-std::uint64_t random_bits() {
-    std::random_device device;
-    return (static_cast<std::uint64_t>(device()) << 32U) | device();
-}
 
 /// True when `text` is made of hex digits only, and so is an id or the start
 /// of one.
@@ -60,12 +55,16 @@ dstd::Expected<dstd::String, dstd::Error> read_at(const dstd::File& dir,
     return text;
 }
 
-/// Replaces store.id with a whole file in one rename, so no reader sees a
-/// short one.
-bool replace_store_id(const dstd::File& dir, std::uint64_t id) {
+/// Replaces store.id with a whole file with a new id in one rename, so no
+/// reader sees a short one.
+bool replace_store_id(const dstd::File& dir) {
+    const auto id = dstd::random_bits();
+    if (!id) return false;
+    const auto temp_id = dstd::random_bits();
+    if (!temp_id) return false;
     const dstd::String name =
-        dstd::fmt<"{}.{:016x}.tmp">(STORE_ID_FILE, random_bits());
-    const dstd::String text = dstd::fmt<"{:016x}">(id);
+        dstd::fmt<"{}.{:016x}.tmp">(STORE_ID_FILE, *temp_id);
+    const dstd::String text = dstd::fmt<"{:016x}">(*id);
     {
         auto temp =
             dstd::File::open_at(dir, name,
@@ -138,8 +137,9 @@ std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
     StoreIdRead found = read_store_id(dir);
     if (seen) *seen = found.state;
     if (found.state == IdFile::Missing) {
-        const std::uint64_t mine = random_bits();
-        const dstd::String text = dstd::fmt<"{:016x}">(mine);
+        const auto mine = dstd::random_bits();
+        if (!mine) return 0;
+        const dstd::String text = dstd::fmt<"{:016x}">(*mine);
         auto made =
             dstd::File::open_at(dir, STORE_ID_FILE,
                                 {.access = dstd::Access::Write,
@@ -148,7 +148,7 @@ std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
             const bool written =
                 made->write_all_at(0, {text.data(), text.size()}).has_value();
             made->close().discard();
-            if (written && ensure_marker_file(dir, mine)) return mine;
+            if (written && ensure_marker_file(dir, *mine)) return *mine;
             return 0;
         }
         // Another process made it first, or this one cannot write.
@@ -158,7 +158,7 @@ std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
     if (found.state == IdFile::Invalid) {
         // The creator died before it wrote the id. Racing repairs each rename
         // a whole file, and every one of them reads the winner's.
-        if (!replace_store_id(dir, random_bits())) return 0;
+        if (!replace_store_id(dir)) return 0;
         found = read_store_id(dir);
         if (seen) *seen = found.state;
     }

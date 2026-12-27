@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
@@ -167,12 +168,14 @@ dftracer::utils::store::Namespace read_ns(Ext ext) {
     return read_ns(ext_spec(ext));
 }
 
-bool ready(const Snapshot& snapshot, const FileRef& file, Ext ext) {
+dstd::Result<bool> ready(const Snapshot& snapshot, const FileRef& file,
+                         Ext ext) {
     const dftracer::utils::store::Snapshot* snap =
         IndexAccess::store_snapshot(snapshot);
     if (snap == nullptr) return false;
-    return snap->copy_info(read_ns(ext), IndexAccess::scope(file)).state ==
-           dftracer::utils::store::ScopeState::Ready;
+    const auto info = snap->copy_info(read_ns(ext), IndexAccess::scope(file));
+    if (info.error) return *info.error;
+    return info.state == dftracer::utils::store::ScopeState::Ready;
 }
 
 /// Calls step(cursor) at each record under `prefix`. step returns false to
@@ -313,6 +316,7 @@ plugin_namespace(const Snapshot& snapshot, const FileRef& file,
         read_ns(plugin_spec(name, known->second));
     const dftracer::utils::store::CopyInfo info =
         snap->copy_info(ns, IndexAccess::scope(file));
+    if (info.error) return dstd::Unexpected<dstd::Error>(*info.error);
     if (info.state != dftracer::utils::store::ScopeState::Ready &&
         info.state != dftracer::utils::store::ScopeState::Failed)
         return dstd::Optional<dftracer::utils::store::Namespace>{};
@@ -384,6 +388,29 @@ dstd::Result<GranuleList> collect_granules(
     return out;
 }
 
+/// decode(chunk, value) of each chunk record of `kind` in `ext`. None when
+/// `is_usable` is false, and its error when it is one.
+template <class T, class Decode>
+dstd::Result<dstd::Vector<T>> read_chunks(const Snapshot& snapshot,
+                                          const FileRef& file, Ext ext,
+                                          std::uint8_t kind,
+                                          const dstd::Result<bool>& is_usable,
+                                          Decode&& decode) {
+    dstd::Vector<T> out;
+    if (!is_usable.has_value()) return is_usable.error();
+    if (!*is_usable) return out;
+    auto scanned = scan_chunks(
+        snapshot, file, ext, kind,
+        [&](std::uint32_t chunk, dstd::StringView body) -> dstd::Result<void> {
+            auto record = decode(chunk, body);
+            if (!record) return record.error();
+            out.push_back(std::move(*record));
+            return {};
+        });
+    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
+    return out;
+}
+
 }  // namespace
 
 dftracer::utils::store::NamespaceSpec ext_spec(store::IndexExtension ext) {
@@ -421,19 +448,10 @@ dftracer::utils::store::NamespaceSpec plugin_spec(dstd::StringView name,
 
 dstd::Result<dstd::Vector<gzip::GzipMemberRecord>> members(
     const Snapshot& snapshot, const FileRef& file) {
-    dstd::Vector<gzip::GzipMemberRecord> out;
-    if (!ready(snapshot, file, Ext::Members)) return out;
-    auto scanned = scan_chunks(
+    return read_chunks<gzip::GzipMemberRecord>(
         snapshot, file, Ext::Members, store::layout::members::MEMBER,
-        [&](std::uint32_t chunk, dstd::StringView body) -> dstd::Result<void> {
-            auto member =
-                store::internal::decoding::decode_gzip_member(chunk, body);
-            if (!member) return member.error();
-            out.push_back(std::move(*member));
-            return {};
-        });
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
-    return out;
+        ready(snapshot, file, Ext::Members),
+        store::internal::decoding::decode_gzip_member);
 }
 
 dstd::Result<dstd::Vector<gzip::ChunkSpan>> spans(const Snapshot& snapshot,
@@ -466,24 +484,23 @@ dstd::Result<dstd::Optional<store::FileMetadataResult>> file_metadata(
 
 dstd::Result<dstd::Vector<schemas::dft::ChunkStatisticsResult>> chunk_stats(
     const Snapshot& snapshot, const FileRef& file) {
-    dstd::Vector<schemas::dft::ChunkStatisticsResult> out;
-    if (!extension_current(snapshot, file, Ext::Stats)) return out;
-    auto scanned = scan_chunks(
+    using Stats = schemas::dft::ChunkStatisticsResult;
+    return read_chunks<Stats>(
         snapshot, file, Ext::Stats, store::layout::stats_kind::CHUNK_STATS,
-        [&](std::uint32_t chunk, dstd::StringView body) -> dstd::Result<void> {
+        read_extension_current(snapshot, file, Ext::Stats),
+        [](std::uint32_t chunk, dstd::StringView body) -> dstd::Result<Stats> {
             auto stats =
                 store::internal::decoding::decode_chunk_statistics_value(body);
             if (!stats) return stats.error();
-            out.push_back({chunk, std::move(*stats)});
-            return {};
+            return Stats{chunk, std::move(*stats)};
         });
-    if (!scanned) return dstd::Unexpected<dstd::Error>(scanned.error());
-    return out;
 }
 
 dstd::Result<dstd::Optional<schemas::dft::MergedStatisticsResult>> scalar_stats(
     const Snapshot& snapshot, const FileRef& file) {
-    if (!extension_current(snapshot, file, Ext::Stats))
+    const auto current = read_extension_current(snapshot, file, Ext::Stats);
+    if (!current.has_value()) return current.error();
+    if (!*current)
         return dstd::Optional<schemas::dft::MergedStatisticsResult>{};
     return get_decoded(
         snapshot, file, read_ns(Ext::Stats),
@@ -495,8 +512,9 @@ dstd::Result<dstd::Optional<schemas::dft::MergedStatisticsResult>> scalar_stats(
 
 dstd::Result<dstd::Optional<dstd::StringViewMap<std::uint64_t>>> pid_tid_counts(
     const Snapshot& snapshot, const FileRef& file) {
-    if (!extension_current(snapshot, file, Ext::Stats))
-        return dstd::Optional<dstd::StringViewMap<std::uint64_t>>{};
+    const auto current = read_extension_current(snapshot, file, Ext::Stats);
+    if (!current.has_value()) return current.error();
+    if (!*current) return dstd::Optional<dstd::StringViewMap<std::uint64_t>>{};
     return get_decoded(
         snapshot, file, read_ns(Ext::Stats),
         file_key(store::layout::stats_kind::FILE_PID_TID_COUNTS),
@@ -508,8 +526,9 @@ dstd::Result<dstd::Optional<dstd::StringViewMap<std::uint64_t>>> pid_tid_counts(
 dstd::Result<dstd::Optional<dstd::HashMap<std::uint64_t, store::ChunkMetadata>>>
 chunk_meta(const Snapshot& snapshot, const FileRef& file) {
     using Map = dstd::HashMap<std::uint64_t, store::ChunkMetadata>;
-    if (!extension_current(snapshot, file, Ext::Metadata))
-        return dstd::Optional<Map>{};
+    const auto current = read_extension_current(snapshot, file, Ext::Metadata);
+    if (!current.has_value()) return current.error();
+    if (!*current) return dstd::Optional<Map>{};
     Map out;
     auto scanned = scan_chunks(
         snapshot, file, Ext::Metadata, store::layout::metadata_kind::CHUNK,
@@ -525,7 +544,9 @@ chunk_meta(const Snapshot& snapshot, const FileRef& file) {
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::PathStat>>> catalog(
     const Snapshot& snapshot, const FileRef& file) {
     dstd::Vector<dstd::Pair<dstd::String, store::PathStat>> out;
-    if (!extension_current(snapshot, file, Ext::Catalog)) return out;
+    const auto current = read_extension_current(snapshot, file, Ext::Catalog);
+    if (!current.has_value()) return current.error();
+    if (!*current) return out;
     auto read = for_each_catalog_path(
         snapshot, file,
         [&](dstd::StringView path, const store::PathStat& stat) {
@@ -572,8 +593,9 @@ dstd::Result<void> for_each_catalog_path(
 
 dstd::Result<dstd::Optional<dstd::String>> schema(const Snapshot& snapshot,
                                                   const FileRef& file) {
-    if (!ready(snapshot, file, Ext::Profile))
-        return dstd::Optional<dstd::String>{};
+    const auto is_ready = ready(snapshot, file, Ext::Profile);
+    if (!is_ready.has_value()) return is_ready.error();
+    if (!*is_ready) return dstd::Optional<dstd::String>{};
     return get_string(snapshot, file, Ext::Profile,
                       file_key(store::layout::profile_kind::ID));
 }
@@ -688,7 +710,8 @@ namespace {
 // is of the file itself, whatever it holds.
 dstd::Result<bool> has_evidence_schema(const Snapshot& snapshot,
                                        const FileRef& file) {
-    if (extension_current(snapshot, file, Ext::Profile)) return true;
+    const auto current = read_extension_current(snapshot, file, Ext::Profile);
+    if (!current.has_value() || *current) return current;
     const auto id = schema(snapshot, file);
     if (!id.has_value()) return id.error();
     return id->has_value();
@@ -698,7 +721,9 @@ dstd::Result<bool> has_evidence_schema(const Snapshot& snapshot,
 
 bool lacks_scan_copy(const Snapshot& snapshot, const FileRef& file,
                      store::IndexExtension ext) {
-    if (!extension_current(snapshot, file, ext)) return true;
+    const auto current = read_extension_current(snapshot, file, ext);
+    if (!current.has_value()) return false;
+    if (!*current) return true;
     if (ext != Ext::Stats) return false;
     const auto has = has_evidence_schema(snapshot, file);
     return has.has_value() && !*has;
@@ -716,24 +741,27 @@ dstd::Result<ScanEvidence> scan_evidence(
     }
     if (!is_own_schema()) return ScanEvidence::Refused;
     // A catalog alone does not vouch for the evidence next to it.
-    return ext == Ext::Stats || !extension_current(snapshot, file, Ext::Stats)
-               ? ScanEvidence::First
-               : ScanEvidence::Same;
+    if (ext == Ext::Stats) return ScanEvidence::First;
+    const auto stats = read_extension_current(snapshot, file, Ext::Stats);
+    if (!stats.has_value()) return stats.error();
+    return *stats ? ScanEvidence::Same : ScanEvidence::First;
 }
 
 dstd::Result<dstd::Optional<dstd::String>> rowset(const Snapshot& snapshot,
                                                   const FileRef& file,
                                                   dstd::StringView name) {
-    if (!extension_current(snapshot, file, Ext::Rowset))
-        return dstd::Optional<dstd::String>{};
+    const auto current = read_extension_current(snapshot, file, Ext::Rowset);
+    if (!current.has_value()) return current.error();
+    if (!*current) return dstd::Optional<dstd::String>{};
     return get_string(snapshot, file, Ext::Rowset,
                       path_prefix(store::layout::rowset_kind::FRAME, name));
 }
 
 dstd::Result<dstd::Optional<store::FormatRecord>> format_record(
     const Snapshot& snapshot, const FileRef& file) {
-    if (!extension_current(snapshot, file, Ext::Format))
-        return dstd::Optional<store::FormatRecord>{};
+    const auto current = read_extension_current(snapshot, file, Ext::Format);
+    if (!current.has_value()) return current.error();
+    if (!*current) return dstd::Optional<store::FormatRecord>{};
     auto body = get_string(snapshot, file, Ext::Format,
                            file_key(store::layout::format_kind::RECORD));
     if (!body) return dstd::Unexpected<dstd::Error>(body.error());
@@ -950,6 +978,7 @@ dstd::Result<dstd::Vector<PluginCopy>> plugins(const Snapshot& snapshot,
     for (const auto& [name, version] : *versions) {
         const dftracer::utils::store::CopyInfo info = snap->copy_info(
             read_ns(plugin_spec(name, version)), IndexAccess::scope(file));
+        if (info.error) return dstd::Unexpected<dstd::Error>(*info.error);
         if (info.state != dftracer::utils::store::ScopeState::Ready &&
             info.state != dftracer::utils::store::ScopeState::Failed)
             continue;
@@ -1186,13 +1215,21 @@ dstd::Optional<store::ExtensionState> extension_state(
 
 bool extension_current(const Snapshot& snapshot, const FileRef& file,
                        store::IndexExtension ext) {
+    return read_extension_current(snapshot, file, ext).value_or(false);
+}
+
+dstd::Result<bool> read_extension_current(const Snapshot& snapshot,
+                                          const FileRef& file,
+                                          store::IndexExtension ext) {
     if (!builtin_ext(ext)) return false;
     const dftracer::utils::store::Snapshot* snap =
         IndexAccess::store_snapshot(snapshot);
     if (snap == nullptr) return false;
-    return IndexAccess::copy_current(
-        snap->copy_info(read_ns(ext), IndexAccess::scope(file)), file,
-        ext == Ext::Catalog);
+    const dftracer::utils::store::CopyInfo info =
+        snap->copy_info(read_ns(ext), IndexAccess::scope(file));
+    if (info.error && dstd::is_out_of_resources(*info.error))
+        return *info.error;
+    return IndexAccess::copy_current(info, file, ext == Ext::Catalog);
 }
 
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>>>
@@ -1584,7 +1621,9 @@ void clear_chunk_copies(FileBuild& build) {
 dstd::Result<FileBuild> rebuild(const Index& index, dstd::StringView path) {
     auto snapshot = index.snapshot();
     if (!snapshot) return dstd::Unexpected<dstd::Error>(snapshot.error());
-    const auto file = snapshot->file(path);
+    const auto found = snapshot->file(path);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
+    const auto& file = *found;
     if (!file)
         return dstd::Unexpected<dstd::Error>(dstd::Error(
             dstd::Condition::NotFound, "index: the file is not indexed"));
@@ -1663,8 +1702,9 @@ coro::CoroTask<dstd::Result<void>> delete_agg_meta(const Index& index,
             *static_cast<const dftracer::utils::store::Namespace*>(context);
         const dftracer::utils::store::ScopeKey scope =
             dftracer::utils::store::ScopeKey::root();
-        if (fenced.copy_info(meta, scope).state !=
-            dftracer::utils::store::ScopeState::Absent)
+        const auto copy = fenced.copy_info(meta, scope);
+        if (copy.error) return dstd::Unexpected<dstd::Error>(*copy.error);
+        if (copy.state != dftracer::utils::store::ScopeState::Absent)
             drops.add(meta, scope);
         return {};
     };
@@ -1699,9 +1739,9 @@ dstd::Expected<void, dstd::Error> pick_file_scopes(
     for (const dstd::StringView path : want.paths) {
         dftracer::utils::store::ScopeKey scope =
             dftracer::utils::store::ScopeKey::file(path);
-        if (fenced.copy_info(*want.ns, scope).state ==
-            dftracer::utils::store::ScopeState::Absent)
-            continue;
+        const auto copy = fenced.copy_info(*want.ns, scope);
+        if (copy.error) return dstd::Unexpected<dstd::Error>(*copy.error);
+        if (copy.state == dftracer::utils::store::ScopeState::Absent) continue;
         drops.add(*want.ns, std::move(scope));
     }
     return {};

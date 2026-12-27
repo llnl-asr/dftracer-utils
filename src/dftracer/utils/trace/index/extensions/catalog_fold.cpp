@@ -51,11 +51,13 @@ dstd::Expected<Rebuild, dstd::Error> rebuild_from(
     if (!opened) return dstd::Unexpected<dstd::Error>(opened.error());
     auto snapshot = opened->snapshot();
     if (!snapshot) return dstd::Unexpected<dstd::Error>(snapshot.error());
+    const auto found = snapshot->file(logical);
+    if (!found) return dstd::Unexpected<dstd::Error>(found.error());
     if (!snapshot->holds_members(logical, members))
         return Rebuild{dstd::nullopt, false};
     using trace::index::ScanEvidence;
     ScanEvidence evidence = ScanEvidence::Same;
-    if (const auto file = snapshot->file(logical); file && schema) {
+    if (const auto& file = *found; file && schema) {
         const auto asked = trace::index::scan_evidence(*snapshot, *file, ext,
                                                        *schema, is_own_schema);
         if (!asked.has_value())
@@ -229,11 +231,11 @@ void CatalogFold::put_file(trace::index::FileBuild& build,
     build.finish(trace::index::store::IndexExtension::Catalog, params_hash_);
 }
 
-bool CatalogFold::writes() const {
-    return continue_snapshot_ == nullptr ||
-           trace::index::extension_current(
-               *continue_snapshot_, *continue_file_,
-               trace::index::store::IndexExtension::Catalog);
+dstd::Result<bool> CatalogFold::writes() const {
+    if (continue_snapshot_ == nullptr) return true;
+    return trace::index::read_extension_current(
+        *continue_snapshot_, *continue_file_,
+        trace::index::store::IndexExtension::Catalog);
 }
 
 dstd::Result<const CatalogPaths*> CatalogFold::written_paths() {
@@ -251,7 +253,9 @@ dstd::Result<const CatalogPaths*> CatalogFold::written_paths() {
 dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) {
     using trace::index::store::IndexExtension;
     if (written_) return *written_;
-    if (!writes()) {
+    const auto has_catalog = writes();
+    if (!has_catalog.has_value()) return has_catalog.error();
+    if (!*has_catalog) {
         // A scan may have written one for the old members since the snapshot.
         build.clear(IndexExtension::Catalog);
         return {};
@@ -267,7 +271,9 @@ dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) {
 coro::CoroTask<dstd::Result<void>> CatalogFold::write_on_claim(
     trace::index::Claim& held, trace::index::FileCharge* charge) {
     using trace::index::store::IndexExtension;
-    if (!writes()) {
+    const auto has_catalog = writes();
+    if (!has_catalog.has_value()) co_return *(written_ = has_catalog.error());
+    if (!*has_catalog) {
         held.build().clear(IndexExtension::Catalog);
         written_.emplace();
         co_return *written_;

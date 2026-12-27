@@ -55,11 +55,14 @@ dstd::Expected<void, dstd::Error> pick_stale(
 }
 
 /// Whether `into` covers more of the file `path` than `from` does.
-bool keeps_longer(const Snapshot& from, const Snapshot& into,
-                  dstd::StringView path) {
+dstd::Result<bool> keeps_longer(const Snapshot& from, const Snapshot& into,
+                                dstd::StringView path) {
     const auto own = from.file(path);
+    if (!own) return own.error();
     const auto live = into.file(path);
-    return own && live && is_older_part(path, own->stat(), live->stat());
+    if (!live) return live.error();
+    if (!*own || !*live) return false;
+    return is_older_part(path, (*own)->stat(), (*live)->stat());
 }
 
 /// Whether the index-wide aggregation records of `into` stay as they are: it
@@ -76,11 +79,14 @@ dstd::Expected<bool, dstd::Error> keeps_meta(const Snapshot& from,
         if (!held) return Failure(held.error());
         return !held->empty();
     }
-    const auto is_kept = [&](const FileRef& file) {
-        return keeps_longer(from, into, file.path());
-    };
-    if (std::none_of(files->begin(), files->end(), is_kept)) return false;
-    if (std::all_of(files->begin(), files->end(), is_kept)) return true;
+    std::size_t kept_count = 0;
+    for (const FileRef& file : *files) {
+        const auto is_kept = keeps_longer(from, into, file.path());
+        if (!is_kept.has_value()) return Failure(is_kept.error());
+        kept_count += *is_kept ? 1 : 0;
+    }
+    if (kept_count == 0) return false;
+    if (kept_count == files->size()) return true;
     const auto theirs = read_config(from);
     if (!theirs) return Failure(theirs.error());
     const auto own = read_config(into);
@@ -127,7 +133,9 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> copy_clashes(
         if (!held) co_return Failure(held.error());
         ReplacedFile& file = files[at];
         file.scope = scope;
-        file.keeps_own = keeps_longer(theirs, own, scope.paths[0]);
+        const auto is_longer = keeps_longer(theirs, own, scope.paths[0]);
+        if (!is_longer.has_value()) co_return Failure(is_longer.error());
+        file.keeps_own = *is_longer;
         for (const dftracer::utils::store::Namespace& ns : *held) {
             copies.push_back({ns.spec, scope, false, nullptr, file.keeps_own});
             file.written.push_back(ns.spec.name);

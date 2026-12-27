@@ -64,9 +64,7 @@ inline dftracer::utils::dstd::Optional<dftracer::utils::trace::index::FileRef>
 find_indexed_file(const dftracer::utils::trace::index::Snapshot& snapshot,
                   dftracer::utils::dstd::PathView trace_path) {
     const dftracer::utils::dstd::String key = index_key(trace_path);
-    auto found = snapshot.file(dftracer::utils::dstd::StringView(key));
-    if (!found) return dftracer::utils::dstd::nullopt;
-    return std::move(*found);
+    return index_take(snapshot.file(dftracer::utils::dstd::StringView(key)));
 }
 
 inline dftracer::utils::trace::index::FileRef require_indexed_file(

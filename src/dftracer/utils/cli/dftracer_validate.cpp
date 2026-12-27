@@ -58,8 +58,9 @@ coro::CoroTask<dstd::Result<void>> validate_lines(FileValResult* result) {
     // entry is absent from a shared root index resolves to zero bytes, so
     // validate would read no lines and still count the file as passing
     // without ever decompressing it.
-    if (CheckpointIndexerFactory::detect_format(result->path) !=
-        common::ArchiveFormat::Gzip) {
+    const auto format = CheckpointIndexerFactory::detect_format(result->path);
+    if (!format) co_return format.error();
+    if (*format != common::ArchiveFormat::Gzip) {
         co_return dstd::Unexpected<dstd::Error>(dstd::Error{
             dstd::Condition::Parse,
             "not a gzip trace (dftracer traces must be gzip-compressed)"});

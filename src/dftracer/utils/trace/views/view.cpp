@@ -1028,10 +1028,12 @@ coro::CoroTask<dstd::Result<ExportStats>> View::run_folds(
 }
 
 dstd::Result<dstd::Vector<TraceConfig>> View::config() const {
+    if (auto kept = lf_.status(); !kept) return kept.error();
     return detail::scan::config(plan_);
 }
 
 dstd::Result<void> View::schema_status() const {
+    if (auto kept = lf_.status(); !kept) return kept.error();
     return detail::resolve_record_schema(*plan_);
 }
 
@@ -1088,7 +1090,8 @@ dstd::String schema_tree_json(dstd::Span<const SchemaLeaf> leaves) {
     return out;
 }
 
-TimeMetric View::time_metric() const {
+dstd::Result<TimeMetric> View::time_metric() const {
+    if (auto kept = lf_.status(); !kept) return kept.error();
     return detail::scan::time_metric(plan_);
 }
 

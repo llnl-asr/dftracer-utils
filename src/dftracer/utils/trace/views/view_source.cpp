@@ -539,6 +539,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
                 .read_as = read_as};
             auto out =
                 co_await trace::index::plan::prune_file(std::move(prune_req));
+            // The scan reads every chunk of a file with no plan.
+            if (!out) continue;
             if (!out->file_may_match) {
                 dyn_prune_->exclude_file(f.file_path);
                 any = true;

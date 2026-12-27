@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/builder.h>
@@ -89,14 +90,12 @@ void count(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) {
 // -- the first line ---------------------------------------------------------
 
 // The text of line 1 of `path`, inflating only as much of its first gzip
-// member as that takes; empty when the file does not open, is not gzip or a
+// member as that takes; empty when the file is not gzip or a
 // JSON object per line, or its first line is cut short by an inflate error.
-dstd::Optional<dstd::String> first_line(dstd::PathView path) {
-    auto file = dstd::File::open(path, {});
-    if (!file) return dstd::nullopt;
+dstd::Optional<dstd::String> first_line(const dstd::File& file) {
     dstd::Vector<std::uint8_t> in(PROBE_READ);
     auto first =
-        file->read_at(0, dstd::Span<std::uint8_t>(in.data(), in.size()));
+        file.read_at(0, dstd::Span<std::uint8_t>(in.data(), in.size()));
     if (!first || *first == 0) return dstd::nullopt;
     std::uint64_t got = *first;
     const bool gzip = detail::has_gzip_magic(in.data(), got);
@@ -119,7 +118,7 @@ dstd::Optional<dstd::String> first_line(dstd::PathView path) {
             line.append(text, got);
             if (line.size() > PROBE_MAX_LINE) return dstd::nullopt;
             at += got;
-            auto more = file->read_at(
+            auto more = file.read_at(
                 at, dstd::Span<std::uint8_t>(in.data(), in.size()));
             if (!more || *more == 0) return line;
             got = *more;
@@ -165,7 +164,7 @@ dstd::Optional<dstd::String> first_line(dstd::PathView path) {
         }
         at += got;
         auto more =
-            file->read_at(at, dstd::Span<std::uint8_t>(in.data(), in.size()));
+            file.read_at(at, dstd::Span<std::uint8_t>(in.data(), in.size()));
         if (!more || *more == 0) {
             if (produced == 0) return dstd::nullopt;
             line.append(reinterpret_cast<const char*>(out.data()), produced);
@@ -181,7 +180,13 @@ struct Probed {
 };
 
 dstd::Result<dstd::Optional<Probed>> probe_file(dstd::PathView path) {
-    dstd::Optional<dstd::String> line = first_line(path);
+    const auto file = dstd::File::open(path, {});
+    if (!file) {
+        // A table that does not open now must not be read as a trace.
+        if (dstd::is_out_of_resources(file.error())) return file.error();
+        return dstd::Optional<Probed>{};
+    }
+    const dstd::Optional<dstd::String> line = first_line(*file);
     if (!line) return dstd::Optional<Probed>{};
     std::size_t i = 0;
     while (i < line->size() && ((*line)[i] == ' ' || (*line)[i] == '\t')) ++i;
@@ -420,8 +425,9 @@ coro::CoroTask<dstd::Result<dstd::Optional<ReadPlan>>> plan_indexed(
     if (!opened) co_return dstd::Optional<ReadPlan>{};
     const index::Snapshot& snapshot = *opened;
     const dstd::String logical = fileio::get_logical_path(file.path);
-    const auto ref = snapshot.file(logical);
-    if (!ref) co_return dstd::Optional<ReadPlan>{};
+    const auto found = snapshot.file(logical);
+    if (!found || !*found) co_return dstd::Optional<ReadPlan>{};
+    const auto& ref = *found;
     if (snapshot.freshness(
             logical, index::SourceStat{static_cast<std::uint64_t>(st.mtime),
                                        st.size}) != Freshness::Current)

@@ -96,12 +96,14 @@ dstd::Optional<dstd::Vector<Root>> covering_roots(const ViewPlan& plan,
             it = at.emplace(f.index_path, roots.size() - 1).first;
         }
         Root& root = roots[it->second];
-        const auto file =
+        const auto found =
             root.snapshot.file(fileio::get_logical_path(f.file_path));
-        if (!file) {
-            why = "a file missing from its index";
+        if (!found || !*found) {
+            why = found ? dstd::String("a file missing from its index")
+                        : dstd::String(found.error().message());
             return dstd::nullopt;
         }
+        const auto& file = *found;
         if (root.snapshot.extension(
                 *file, trace::index::store::IndexExtension::Agg,
                 root.params_hash) != trace::index::Freshness::Current) {
@@ -290,12 +292,17 @@ dstd::Result<bool> system_collect(const ViewPlan& plan,
     Groups groups;
     for (const Root& root : *roots) {
         for (const ViewFile* f : root.files) {
-            const auto file =
+            const auto found =
                 root.snapshot.file(fileio::get_logical_path(f->file_path));
-            if (!file) {
-                if (why_out) *why_out = "a file missing from its index";
+            if (!found || !*found) {
+                if (why_out)
+                    *why_out = found ? dstd::String(
+                                           "a file missing from its "
+                                           "index")
+                                     : dstd::String(found.error().message());
                 return false;
             }
+            const auto& file = *found;
             const auto walked = trace::index::for_each_agg_chunk_columns(
                 root.snapshot, *file,
                 [&](std::uint64_t,

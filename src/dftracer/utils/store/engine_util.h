@@ -7,6 +7,8 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/os_error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -20,17 +22,38 @@
 
 namespace dftracer::utils::store::engine {
 
+inline dstd::Error damaged_data() {
+    return dstd::Error::from_format<"store: cut or damaged data">(
+        dstd::Condition::Parse);
+}
+
 inline dstd::Unexpected<dstd::Error> parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
+    return dstd::Unexpected<dstd::Error>(damaged_data());
 }
 
 inline dstd::Unexpected<dstd::Error> invalid_error() {
     return dstd::Unexpected<dstd::Error>(
-        dstd::Error(dstd::Condition::InvalidArgument));
+        dstd::Error::from_format<"store: invalid argument">(
+            dstd::Condition::InvalidArgument));
 }
 
-inline dstd::Unexpected<dstd::Error> io_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
+inline dstd::Unexpected<dstd::Error> io_error(const dstd::Error& cause) {
+    return dstd::Unexpected<dstd::Error>(dstd::reword_error<"store: {}">(
+        cause, dstd::Condition::Io, cause.message()));
+}
+
+/// The error of an open of the file or directory `path` that failed.
+inline dstd::Unexpected<dstd::Error> open_error(dstd::PathView path,
+                                                const dstd::Error& cause) {
+    return dstd::Unexpected<dstd::Error>(
+        dstd::reword_error<"store: cannot open {}: {}">(
+            cause, dstd::Condition::Io, path.str(), cause.message()));
+}
+
+/// True when the bytes could not be read, so they are not known to be
+/// damaged.
+inline bool is_read_failure(const dstd::Error& error) {
+    return error.is(dstd::Condition::Io) || dstd::is_out_of_resources(error);
 }
 
 inline dstd::ByteView bytes_of(dstd::Span<const std::uint8_t> bytes) {

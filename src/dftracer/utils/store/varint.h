@@ -32,7 +32,9 @@ inline dstd::Expected<std::uint64_t, dstd::Error> decode_varint(
             return value;
         }
     }
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
+    return dstd::Unexpected<dstd::Error>(
+        dstd::Error::from_format<"store: cut or damaged number">(
+            dstd::Condition::Parse));
 }
 
 }  // namespace dftracer::utils::store::engine

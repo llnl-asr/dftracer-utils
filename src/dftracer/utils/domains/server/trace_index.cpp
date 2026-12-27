@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -136,6 +137,9 @@ dstd::Result<bool> index_is_stale(dstd::PathView root,
             now.mtime = static_cast<std::uint64_t>(st.mtime);
             now.size = st.size;
         }
+        // Freshness alone gives a failed lookup as a file that is not indexed.
+        const auto held = snapshot.file(logical_paths.back());
+        if (!held) return held.error();
         if (snapshot.freshness(logical_paths.back(), now) !=
             trace::index::Freshness::Current)
             changed = true;
@@ -160,7 +164,9 @@ dstd::Result<dstd::SharedPtr<const TraceIndex::FileChunkMeta>> read_chunk_meta(
     auto opened = trace::index::plan::open_snapshot(file.index_path);
     if (!opened) return opened.error();
     const auto& snapshot = *opened;
-    const auto ref = snapshot.file(fileio::get_logical_path(file.path));
+    const auto found = snapshot.file(fileio::get_logical_path(file.path));
+    if (!found) return found.error();
+    const auto& ref = *found;
     if (!ref) return dstd::SharedPtr<const TraceIndex::FileChunkMeta>{};
     auto m = dstd::make_shared<TraceIndex::FileChunkMeta>();
     auto spans = trace::index::spans(snapshot, *ref);
@@ -180,7 +186,9 @@ dstd::Result<void> read_file_bounds(
     auto opened = trace::index::plan::open_snapshot(info.index_path);
     if (!opened) return opened.error();
     const auto& snapshot = *opened;
-    const auto file = snapshot.file(fileio::get_logical_path(info.path));
+    const auto found = snapshot.file(fileio::get_logical_path(info.path));
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return {};
     if (auto loaded = trace::index::load_index_schemas(info.index_path);
         !loaded)
@@ -749,6 +757,9 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                 index_is_stale(root, paths, directory_, unlisted);
             if (checked.has_value()) {
                 stale = *checked;
+            } else if (dstd::is_out_of_resources(checked.error())) {
+                // The index may be good, so it is not dropped.
+                co_return checked.error();
             } else {
                 DFTRACER_UTILS_LOG_WARN(
                     "TraceIndex: stale check failed for {}: {}; rebuilding",
@@ -913,18 +924,26 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                     if (auto opened = trace::index::plan::open_snapshot(ipath);
                         opened.has_value())
                         snapshot.emplace(std::move(*opened));
+                    else if (dstd::is_out_of_resources(opened.error()))
+                        co_return opened.error();
 
                     for (auto idx : idxs) {
                         auto* info = &(*files_ptr)[idx];
                         bool bloom_ok = false;
                         if (snapshot) {
-                            const auto file = snapshot->file(
+                            const auto listed = snapshot->file(
                                 fileio::get_logical_path(info->path));
-                            bloom_ok =
-                                file &&
-                                trace::index::extension_current(
-                                    *snapshot, *file,
-                                    trace::index::store::IndexExtension::Stats);
+                            if (!listed) co_return listed.error();
+                            if (const auto& file = *listed) {
+                                const auto current =
+                                    trace::index::read_extension_current(
+                                        *snapshot, *file,
+                                        trace::index::store::IndexExtension::
+                                            Stats);
+                                if (!current.has_value())
+                                    co_return current.error();
+                                bloom_ok = *current;
+                            }
                         }
                         if (bloom_ok) {
                             info->index_path = ipath;

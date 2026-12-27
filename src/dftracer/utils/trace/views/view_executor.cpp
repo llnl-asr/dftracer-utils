@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -228,26 +229,24 @@ struct BootstrapSource {
     dstd::SharedPtr<dstd::File> fd;
     std::uint64_t size = 0;
     std::uint64_t hash = 0;
-    bool ok = false;
 };
 
-BootstrapSource open_bootstrap_source(dstd::PathView file,
-                                      dstd::SharedPtr<dstd::File> shared) {
+dstd::Result<BootstrapSource> open_bootstrap_source(
+    dstd::PathView file, dstd::SharedPtr<dstd::File> shared) {
     // A region, not an async op: a task that resumes on another worker frees
     // its memory away from the owning heap, and the view's peak grows.
     coro::BlockingRegion blocking;
     BootstrapSource out;
     if (!shared) {
         auto opened = dstd::File::open(file, {});
-        if (!opened) return out;
+        if (!opened) return opened.error();
         shared = dstd::make_shared<dstd::File>(std::move(*opened));
     }
     const auto size = shared->size();
-    if (!size) return out;
+    if (!size) return size.error();
     out.fd = std::move(shared);
     out.size = *size;
     out.hash = fileio::calculate_file_hash(*out.fd, out.size);
-    out.ok = true;
     return out;
 }
 
@@ -370,6 +369,8 @@ class SinkWriterVisitor
    public:
     SinkWriterVisitor(ExportSink& sink, bool drop_metadata)
         : sink_(&sink), drop_metadata_(drop_metadata) {}
+    /// Whether the sink has lines of this file.
+    bool has_written() const { return has_written_; }
     void begin(std::size_t) override {}
     coro::CoroTask<dstd::Result<void>> on_checkpoint(std::size_t) override {
         co_return dstd::Result<void>{};
@@ -407,6 +408,7 @@ class SinkWriterVisitor
 
    private:
     void write(dstd::StringView lines) {
+        has_written_ = true;
         std::lock_guard<std::mutex> lk(SinkAccess::mutex(*sink_));
         sink_->write(lines);
     }
@@ -419,6 +421,7 @@ class SinkWriterVisitor
 
     ExportSink* sink_;
     bool drop_metadata_;
+    bool has_written_ = false;
     dstd::String buf_;
     dstd::String kept_;
     json::Document doc_;
@@ -430,6 +433,7 @@ class SinkWriterVisitor
 // plain full dump (no filter, window, pagination, or phase/metadata selection),
 // so anything else falls through to the streaming scanner path. A file that the
 // index refuses is an error; the lines of the files before it are in the sink.
+// So is any failure after the first line, as a scan would write it twice.
 coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
                                                         ExportSink& sink) {
     if (!export_bootstrap_eligible(plan)) co_return false;
@@ -446,11 +450,13 @@ coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
         const auto& f = plan.files[i];
         const std::size_t slot = slot_of.find(f.index_path)->second;
         BootstrapRoot& root = *stores.roots[slot];
-        const auto source = open_bootstrap_source(f.file_path, f.fd);
-        if (!source.ok) {
+        const auto opened = open_bootstrap_source(f.file_path, f.fd);
+        if (!opened) {
             for (auto& group : pending) co_await commit_bootstrap(group);
+            if (i > 0) co_return opened.error();
             co_return false;
         }
+        const BootstrapSource& source = *opened;
         auto started = open_bootstrap_build(
             root, f.file_path,
             static_cast<std::uint64_t>(
@@ -488,6 +494,7 @@ coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
             if (trace::index::gzip::is_refused(arts.error()))
                 co_return trace::index::gzip::read_error_of(f.file_path,
                                                             arts.error());
+            if (i > 0 || writer.has_written()) co_return arts.error();
             co_return false;
         }
         driver.seal();
@@ -942,8 +949,10 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
 #endif
     dftracer::utils::dstd::StringIntern intern;
     const auto& schema = plan_record_schema(*plan);
-    const auto source = open_bootstrap_source(f.file_path, f.fd);
-    if (!source.ok) co_return out;
+    const auto opened = open_bootstrap_source(f.file_path, f.fd);
+    // The scan opens the file again, and its failure is an error.
+    if (!opened) co_return out;
+    const BootstrapSource& source = *opened;
     auto started = open_bootstrap_build(
         *root, f.file_path,
         static_cast<std::uint64_t>(
@@ -1380,8 +1389,9 @@ coro::CoroTask<dstd::Result<bool>> try_serve_aggregate_no_scan(
 // from the index zone maps (no event scan), in the post-time_scale unit the
 // fold buckets in. Idempotent: a plan not requesting min alignment (or with no
 // bucket) is returned unchanged, so terminals can call it defensively. A
-// missing/locked index leaves the origin at 0 (absolute).
-ViewPlan resolve_bucket_origin(const ViewPlan& plan) {
+// missing/locked index leaves the origin at 0 (absolute). No descriptor or
+// memory left is an error, as the origin would be a later one.
+dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan) {
     if (!plan.bucket_origin_min || plan.time_bucket_us == 0) return plan;
     std::uint64_t global_min = std::numeric_limits<std::uint64_t>::max();
     const bool by_path = plan_by_path(plan);
@@ -1393,7 +1403,9 @@ ViewPlan resolve_bucket_origin(const ViewPlan& plan) {
         auto held = held_snapshot(plan, snapshots, f.index_path);
         if (!held) return held.error();
         const trace::index::Snapshot& snapshot = **held;
-        const auto file = snapshot.file(fileio::get_logical_path(f.file_path));
+        const auto found = snapshot.file(fileio::get_logical_path(f.file_path));
+        if (!found) return found.error();
+        const auto& file = *found;
         if (!file) return {};
         const bool is_past =
             f.pinned_c_end > 0 &&
@@ -1448,7 +1460,9 @@ ViewPlan resolve_bucket_origin(const ViewPlan& plan) {
         if (f.index_path.empty() ||
             !common::input_exists(trace::index::store_of(f.index_path)))
             continue;
-        file_minimum(f).discard();
+        auto read = file_minimum(f);
+        if (!read && dstd::is_out_of_resources(read.error()))
+            return read.error();
     }
     ViewPlan p = plan;
     p.bucket_origin_min = false;
@@ -2658,17 +2672,36 @@ coro::CoroTask<dstd::Result<dstd::String>> run_aggregate_partial(
     co_return encode_agg_partial(**state);
 }
 
+namespace {
+
+struct PartialsMerge {
+    ViewPlan plan;
+    // Null when no partial holds a group.
+    dataframe::AggStatePtr state;
+};
+
+// The plan with its schema and bucket origin resolved, and the merged partials.
+dstd::Result<PartialsMerge> open_merge(
+    const ViewPlan& plan, dstd::Span<const dstd::StringView> partials) {
+    if (auto resolved = resolve_record_schema(plan); !resolved)
+        return resolved.error();
+    auto origin = resolve_bucket_origin(plan);
+    if (!origin) return origin.error();
+    ensure_schema(*origin);
+    auto decoded = decode_partials(partials);
+    if (!decoded) return decoded.error();
+    return PartialsMerge{std::move(*origin), std::move(*decoded)};
+}
+
+}  // namespace
+
 // Merge partials and emit each combined group as a ph=2 counter event.
 dstd::Result<ExportStats> merge_counters_partials(
     const ViewPlan& plan, dstd::Span<const dstd::StringView> partials,
     ExportSink& sink) {
-    if (auto resolved = resolve_record_schema(plan); !resolved)
-        return resolved.error();
-    const ViewPlan p = resolve_bucket_origin(plan);
-    ensure_schema(p);
-    auto decoded = decode_partials(partials);
-    if (!decoded) return decoded.error();
-    dataframe::AggStatePtr state = std::move(*decoded);
+    auto merge = open_merge(plan, partials);
+    if (!merge) return merge.error();
+    auto& [p, state] = *merge;
     ExportStats st;
     if (state) {
         if (auto emitted = emit_counters_from_state(*state, p, sink); !emitted)
@@ -2682,13 +2715,9 @@ dstd::Result<ExportStats> merge_counters_partials(
 // Merge partials into a materialized DataFrame (distributed collect()).
 dstd::Result<dataframe::DataFrame> merge_partials_to_table(
     const ViewPlan& plan, dstd::Span<const dstd::StringView> partials) {
-    if (auto resolved = resolve_record_schema(plan); !resolved)
-        return resolved.error();
-    const ViewPlan p = resolve_bucket_origin(plan);
-    ensure_schema(p);
-    auto decoded = decode_partials(partials);
-    if (!decoded) return decoded.error();
-    dataframe::AggStatePtr state = std::move(*decoded);
+    auto merge = open_merge(plan, partials);
+    if (!merge) return merge.error();
+    auto& [p, state] = *merge;
     if (!state) {
         auto empty = empty_engine_state(p);
         if (!empty) return empty.error();

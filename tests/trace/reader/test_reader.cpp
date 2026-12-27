@@ -55,11 +55,11 @@ TEST_CASE("C++ Indexer - Basic functionality") {
         auto indexer = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
                                                        mb_to_b(1.0));
         REQUIRE(indexer != nullptr);
-        CHECK(indexer->need_rebuild());  // Should need rebuild initially
+        CHECK(ok(indexer->need_rebuild()));  // Should need rebuild initially
 
         dftu_utils_test::build_indexer(*indexer);
-        CHECK_FALSE(
-            indexer->need_rebuild());  // Should not need rebuild after building
+        // Should not need rebuild after building
+        CHECK_FALSE(ok(indexer->need_rebuild()));
     }
 
     SUBCASE("Getter methods") {
@@ -359,8 +359,8 @@ TEST_CASE("C++ API - Advanced indexer functionality") {
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer2));
 
         // After first build, rebuild should not be needed
-        CHECK_FALSE(indexer1->need_rebuild());
-        CHECK_FALSE(indexer2->need_rebuild());
+        CHECK_FALSE(ok(indexer1->need_rebuild()));
+        CHECK_FALSE(ok(indexer2->need_rebuild()));
     }
 
     SUBCASE("Different checkpoint sizes") {
@@ -386,10 +386,10 @@ TEST_CASE("C++ API - Advanced indexer functionality") {
                                                        mb_to_b(1.0));
         REQUIRE(indexer != nullptr);
 
-        CHECK(indexer->need_rebuild());
+        CHECK(ok(indexer->need_rebuild()));
 
         dftu_utils_test::build_indexer(*indexer);
-        CHECK_FALSE(indexer->need_rebuild());  // Should not need rebuild
+        CHECK_FALSE(ok(indexer->need_rebuild()));  // Should not need rebuild
 
         // Can build again
         CHECK_NOTHROW(dftu_utils_test::build_indexer(*indexer));
@@ -1198,7 +1198,7 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
         auto indexer1 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
                                                         mb_to_b(1.0), false);
         dftu_utils_test::build_indexer(*indexer1);
-        CHECK_FALSE(indexer1->need_rebuild());
+        CHECK_FALSE(ok(indexer1->need_rebuild()));
 
         // Force rebuild should rebuild even if not needed
         auto indexer2 = dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file,
@@ -1207,9 +1207,8 @@ TEST_CASE("C++ Advanced Functions - Error Paths and Edge Cases") {
         CHECK_NOTHROW(dftu_utils_test::build_indexer(
             *indexer2));  // Should succeed even if forced
         // Note: force_rebuild flag behavior needs further investigation
-        CHECK_FALSE(
-            indexer2
-                ->need_rebuild());  // After building, shouldn't need rebuild
+        // After building, shouldn't need rebuild
+        CHECK_FALSE(ok(indexer2->need_rebuild()));
     }
 
     SUBCASE("Multiple readers on same index") {

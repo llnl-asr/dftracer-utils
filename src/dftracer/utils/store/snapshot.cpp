@@ -15,6 +15,8 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -131,10 +133,6 @@ dstd::Result<void> for_each_index(Runtime* runtime, std::size_t count,
                                  });
 }
 
-dstd::Unexpected<dstd::Error> bad_extent_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
-}
-
 /// Each part is length-prefixed, so no two keys give the same bytes.
 dstd::String group_key(dstd::StringView name, std::uint32_t version,
                        ScopeKind kind, dstd::Span<const dstd::String> paths) {
@@ -164,10 +162,10 @@ dstd::Expected<ByteView, dstd::Error> decode_covering(
     ByteView run, std::uint64_t run_begin, dstd::Vector<std::uint8_t>& owned,
     const PageDict* dict) {
     if (offset > pages.raw_size() || length > pages.raw_size() - offset) {
-        return bad_extent_error();
+        return parse_error();
     }
     const auto covered = pages.covering(offset, length);
-    if (covered.first >= covered.second) return bad_extent_error();
+    if (covered.first >= covered.second) return parse_error();
     const PageEntry& first = pages.entry(covered.first);
     const PageEntry& last = pages.entry(covered.second - 1);
     const std::uint32_t base = first.raw_offset;
@@ -179,13 +177,13 @@ dstd::Expected<ByteView, dstd::Error> decode_covering(
             entry.stored_offset - run_begin > run.size() ||
             entry.stored_size >
                 run.size() - (entry.stored_offset - run_begin)) {
-            return bad_extent_error();
+            return parse_error();
         }
         const ByteView stored{run.data() + (entry.stored_offset - run_begin),
                               entry.stored_size};
         auto decoded = ExtentPages::decode_page(
             entry, stored, owned.data() + (entry.raw_offset - base), dict);
-        if (!decoded) return bad_extent_error();
+        if (!decoded) return parse_error();
     }
     return ByteView{owned.data() + (offset - base), length};
 }
@@ -200,7 +198,7 @@ constexpr std::size_t TABLE_HEAD_BYTES = 4096;
 detail::LoadState read_table(const DataFileReader& reader, const ExtentRef& ref,
                              detail::ExtentSlot& slot, BlockReads& reads) {
     const auto state_of = [&](const dstd::Error& error) {
-        if (!error.is(dstd::Condition::Io)) return detail::LoadState::Bad;
+        if (!is_read_failure(error)) return detail::LoadState::Bad;
         slot.error = error;
         return detail::LoadState::Failed;
     };
@@ -472,8 +470,7 @@ dstd::Expected<void, dstd::Error> build_file_directory(detail::FileData& file) {
     file.directory_levels = tail.directory_levels;
     auto table = SlotTable::open(bytes_of(file.top_table));
     if (!table) {
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error(dstd::Condition::Parse));
+        return parse_error();
     }
     file.top = *table;
     for (std::size_t i = 0; i < table->size(); ++i) {
@@ -481,8 +478,7 @@ dstd::Expected<void, dstd::Error> build_file_directory(detail::FileData& file) {
         std::size_t at = 0;
         const ByteView payload = table->payload(i);
         if (!read_block_handle(payload, at, handle) || at != payload.size()) {
-            return dstd::Unexpected<dstd::Error>(
-                dstd::Error(dstd::Condition::Parse));
+            return parse_error();
         }
         auto block = dstd::make_unique<detail::LazyBlock>();
         block->handle = handle;
@@ -563,7 +559,9 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
             common::constants::store::STORE_PAGE_CACHE_BYTES_ENV);
         if (!parsed.has_value()) {
             return dstd::Unexpected<dstd::Error>(
-                dstd::Error(dstd::Condition::InvalidArgument));
+                dstd::Error::from_format<"store: {} is not a byte count">(
+                    dstd::Condition::InvalidArgument,
+                    common::constants::store::STORE_PAGE_CACHE_BYTES_ENV));
         }
         cache_bytes = static_cast<std::size_t>(*parsed);
     }
@@ -574,16 +572,19 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
     dstd::Optional<dstd::Dir> by_path;
     if (!base) {
         auto opened = dstd::Dir::open(dir);
-        if (!opened) return io_error();
+        if (!opened) return open_error(dir, opened.error());
         by_path.emplace(std::move(*opened));
     }
     const dstd::Dir& dir_handle = base ? *base : *by_path;
     auto listing = dir_handle.entries();
-    if (!listing) return io_error();
+    if (!listing) return open_error(dir, listing.error());
     for (const dstd::DirEntry& entry : *listing) {
         if (has_data_file_suffix(entry.name)) names.emplace_back(entry.name);
     }
-    if (listing->error() != 0) return io_error();
+    if (listing->error() != 0) {
+        return open_error(
+            dir, dstd::internal::errno_error(listing->error(), "readdir"));
+    }
     std::sort(names.begin(), names.end());
     // A summary that cannot be read only leaves every file to open as before.
     auto summary = read_summary(dir, base.get());
@@ -639,6 +640,8 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
 
     for (std::size_t index = 0; index < names.size(); ++index) {
         if (open_errors[index]) {
+            if (dstd::is_out_of_resources(*open_errors[index]))
+                return dstd::Unexpected<dstd::Error>(*open_errors[index]);
             warn_skipped(dir, names[index], *open_errors[index]);
             skipped_.push_back({names[index], *open_errors[index]});
             continue;
@@ -669,6 +672,8 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
     for (detail::FileData& file : files_) {
         auto directory = build_file_directory(file);
         if (!directory) {
+            if (dstd::is_out_of_resources(directory.error()))
+                return dstd::Unexpected<dstd::Error>(directory.error());
             warn_skipped(dir, file.name, directory.error());
             skipped_.push_back({file.name, directory.error()});
             continue;
@@ -771,9 +776,8 @@ struct Snapshot::FileCheck {
     }
 
     static dstd::Error block_error(const detail::LoadStatus& status) {
-        return status.state == detail::LoadState::Failed
-                   ? status.error
-                   : dstd::Error(dstd::Condition::Parse);
+        return status.state == detail::LoadState::Failed ? status.error
+                                                         : damaged_data();
     }
 
     bool walkable(const detail::ExtentSlot& extent,
@@ -897,7 +901,7 @@ struct Snapshot::FileCheck {
         for (std::size_t i = 0; i < node.directory->size(); ++i) {
             auto entry = node.directory->entry(i);
             if (!entry) {
-                fail(dstd::Error(dstd::Condition::Parse));
+                fail(damaged_data());
                 return false;
             }
             for (const DirectoryCopy& copy : entry->copies) {
@@ -1099,7 +1103,7 @@ dstd::Expected<void, dstd::Error> Snapshot::walk_directory(
         if (status.state != detail::LoadState::Good) {
             failure = status.state == detail::LoadState::Failed
                           ? status.error
-                          : dstd::Error(dstd::Condition::Parse);
+                          : damaged_data();
             return;
         }
         if (level > 1) {
@@ -1222,8 +1226,7 @@ Snapshot::generations() const {
                 auto key = directory.key(index);
                 auto highest = directory.highest_generation(index);
                 if (!key || !highest) {
-                    return dstd::Unexpected<dstd::Error>(
-                        dstd::Error(dstd::Condition::Parse));
+                    return parse_error();
                 }
                 items.push_back({std::move(*key), *highest});
                 return {};
@@ -1501,9 +1504,8 @@ dstd::Expected<const detail::ScopeGroup*, dstd::Error> Snapshot::find_group(
     const dstd::Span<const dstd::String> paths(scope.paths.data(),
                                                scope.paths.size());
     const auto block_error = [](const detail::LoadStatus& status) {
-        return status.state == detail::LoadState::Failed
-                   ? status.error
-                   : dstd::Error(dstd::Condition::Parse);
+        return status.state == detail::LoadState::Failed ? status.error
+                                                         : damaged_data();
     };
     dstd::String key =
         group_key(spec.name, spec.format_version, scope.kind, paths);
@@ -1715,10 +1717,9 @@ CopyInfo Snapshot::copy_info(const NamespaceSpec& spec,
                              const ScopeKey& scope) const {
     CopyInfo info;
     auto found = find_group(spec, scope);
-    // The state has no channel for the error of a block that could not be
-    // read, so it reads Bad. `get` and a cursor report the error itself.
     if (!found) {
         info.state = ScopeState::Bad;
+        if (is_read_failure(found.error())) info.error = found.error();
         return info;
     }
     const detail::ScopeGroup* group = *found;
@@ -1730,11 +1731,11 @@ CopyInfo Snapshot::copy_info(const NamespaceSpec& spec,
     info.params_hash = copy.params_hash;
     info.sources = copy.sources;
     const detail::LoadStatus status = ensure_copy(copy);
-    // The state has no channel for the error of a commit whose block could not
-    // be read, so it reads Bad. `get` and a cursor report the error itself.
     if (status.state == detail::LoadState::Bad ||
         status.state == detail::LoadState::Failed) {
         info.state = ScopeState::Bad;
+        if (status.state == detail::LoadState::Failed)
+            info.error = status.error;
         return info;
     }
     info.state = copy.state == CopyState::Failed ? ScopeState::Failed
@@ -1745,12 +1746,13 @@ CopyInfo Snapshot::copy_info(const NamespaceSpec& spec,
 namespace {
 
 detail::LoadState state_of_error(const dstd::Error& error) {
-    return error.is(dstd::Condition::Io) ? detail::LoadState::Failed
-                                         : detail::LoadState::Bad;
+    return is_read_failure(error) ? detail::LoadState::Failed
+                                  : detail::LoadState::Bad;
 }
 
 /// Runs `load` once for an item whose state is `Unknown`, under its mutex, and
-/// records the state it returns. Every call returns the recorded state, and
+/// records the state it returns, except Failed for lack of descriptors or
+/// memory, which the next call tries again. Every call returns the state, and
 /// the error unless the state is Good (`keep_bad_error`) or Failed.
 template <typename Load>
 detail::LoadStatus load_once(std::atomic<std::uint8_t>& state_slot,
@@ -1772,6 +1774,9 @@ detail::LoadStatus load_once(std::atomic<std::uint8_t>& state_slot,
     if (again != detail::LoadState::Unknown) return state_of(again);
 
     const detail::LoadState state = load();
+    // A later call can have the descriptor or memory this one lacked.
+    if (state == detail::LoadState::Failed && dstd::is_out_of_resources(error))
+        return state_of(state);
     state_slot.store(static_cast<std::uint8_t>(state),
                      std::memory_order_release);
     return state_of(state);
@@ -1839,7 +1844,7 @@ detail::LoadStatus Snapshot::verify_commit(detail::Commit& commit) const {
                     auto dict =
                         page_dict(files_[commit.file_index], pages->dict());
                     if (!dict) {
-                        if (dict.error().is(dstd::Condition::Io)) {
+                        if (is_read_failure(dict.error())) {
                             failure = dict.error();
                         } else {
                             any_bad = true;
@@ -1960,7 +1965,7 @@ dstd::Expected<void, dstd::Error> index_result(
     if (status.state == detail::LoadState::Failed) {
         return dstd::Unexpected<dstd::Error>(status.error);
     }
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
+    return parse_error();
 }
 
 }  // namespace
@@ -2166,7 +2171,7 @@ Snapshot::page_dict(const detail::FileData& file, const DictRef& ref) const {
         if (known->ref().offset == ref.offset) {
             if (known->ref().length != ref.length ||
                 known->ref().crc != ref.crc) {
-                return bad_extent_error();
+                return parse_error();
             }
             return known;
         }
@@ -2177,7 +2182,7 @@ Snapshot::page_dict(const detail::FileData& file, const DictRef& ref) const {
     reads_->add_metadata(reads);
     if (!read) return dstd::Unexpected<dstd::Error>(read.error());
     auto dict = PageDict::for_decode(bytes_of(bytes), ref);
-    if (!dict) return bad_extent_error();
+    if (!dict) return parse_error();
     cache.dicts.push_back(*dict);
     return std::move(*dict);
 }
@@ -2188,14 +2193,14 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_raw(
     detail::PageHold& hold) const {
     hold.page.reset();
     hold.joined.clear();
-    if (!extent.pages.has_value()) return bad_extent_error();
+    if (!extent.pages.has_value()) return parse_error();
     const ExtentPages& pages = *extent.pages;
     if (offset_in_extent > pages.raw_size() ||
         length > pages.raw_size() - offset_in_extent) {
-        return bad_extent_error();
+        return parse_error();
     }
     const auto covered = pages.covering(offset_in_extent, length);
-    if (covered.first >= covered.second) return bad_extent_error();
+    if (covered.first >= covered.second) return parse_error();
     const std::size_t count = covered.second - covered.first;
     const auto file_key = static_cast<std::uint64_t>(&file - files_.data());
     const auto place = [&](std::size_t page) {
@@ -2216,27 +2221,27 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_raw(
     if (first_missing < covered.second) {
         auto dict = page_dict(file, pages.dict());
         if (!dict) {
-            if (dict.error().is(dstd::Condition::Io)) {
+            if (is_read_failure(dict.error())) {
                 return dstd::Unexpected<dstd::Error>(dict.error());
             }
-            return bad_extent_error();
+            return parse_error();
         }
         const PageEntry& first = pages.entry(first_missing);
         const PageEntry& last = pages.entry(last_missing);
         const std::uint64_t run_begin = first.stored_offset;
         const std::uint64_t run_end =
             static_cast<std::uint64_t>(last.stored_offset) + last.stored_size;
-        if (run_end < run_begin) return bad_extent_error();
+        if (run_end < run_begin) return parse_error();
         dstd::RawBuffer<std::uint8_t> run;
         auto read = file.reader.read_range(
             extent.ref.offset + run_begin,
             static_cast<std::size_t>(run_end - run_begin), run, &reads);
         if (!read) {
             reads_->add_pages(0, 0, reads);
-            if (read.error().is(dstd::Condition::Io)) {
+            if (is_read_failure(read.error())) {
                 return dstd::Unexpected<dstd::Error>(read.error());
             }
-            return bad_extent_error();
+            return parse_error();
         }
         for (std::size_t page = first_missing; page <= last_missing; ++page) {
             CachedPage& slot = held[page - covered.first];
@@ -2247,7 +2252,7 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_raw(
                 entry.stored_offset - run_begin >
                     run.size() - entry.stored_size) {
                 reads_->add_pages(decoded, 0, reads);
-                return bad_extent_error();
+                return parse_error();
             }
             // Uninitialized: the decode writes every byte.
             auto fresh = dstd::make_shared<dstd::RawBuffer<std::uint8_t>>(
@@ -2259,7 +2264,7 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_raw(
                 fresh->data(), dict->get());
             if (!ok) {
                 reads_->add_pages(decoded, 0, reads);
-                return bad_extent_error();
+                return parse_error();
             }
             ++decoded;
             slot = pages_->insert(file_key, place(page), std::move(fresh));
@@ -2287,7 +2292,7 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_raw(
 dstd::Expected<const detail::ExtentSlot*, dstd::Error> Snapshot::loaded_extent(
     const detail::FileData& file, detail::LazyBlock& block,
     std::size_t index) const {
-    if (index >= block.segments.size()) return bad_extent_error();
+    if (index >= block.segments.size()) return parse_error();
     const detail::SegmentSlot& slot = block.segments[index];
     if (block.owner == nullptr) {
         const detail::LoadStatus status =
@@ -2295,7 +2300,7 @@ dstd::Expected<const detail::ExtentSlot*, dstd::Error> Snapshot::loaded_extent(
         if (status.state == detail::LoadState::Failed) {
             return dstd::Unexpected<dstd::Error>(status.error);
         }
-        if (status.state != detail::LoadState::Good) return bad_extent_error();
+        if (status.state != detail::LoadState::Good) return parse_error();
         return &file.extent_slots.slot(slot.extent_index);
     }
     detail::Commit& commit = *block.owner;
@@ -2304,10 +2309,10 @@ dstd::Expected<const detail::ExtentSlot*, dstd::Error> Snapshot::loaded_extent(
         if (status.state == detail::LoadState::Failed) {
             return dstd::Unexpected<dstd::Error>(status.error);
         }
-        if (status.state != detail::LoadState::Good) return bad_extent_error();
+        if (status.state != detail::LoadState::Good) return parse_error();
     } else if (static_cast<detail::LoadState>(commit.state.load(
                    std::memory_order_acquire)) != detail::LoadState::Good) {
-        return bad_extent_error();
+        return parse_error();
     }
     return &commit.extent_slots[slot.block];
 }
@@ -2334,16 +2339,16 @@ dstd::Expected<ByteView, dstd::Error> Snapshot::read_head(
 dstd::Expected<Snapshot::SegmentPlace, dstd::Error> Snapshot::segment_place(
     const detail::FileData& file, detail::LazyBlock& block,
     std::size_t index) const {
-    if (index >= block.segments.size()) return bad_extent_error();
+    if (index >= block.segments.size()) return parse_error();
     const detail::SegmentSlot& slot = block.segments[index];
     auto loaded = loaded_extent(file, block, index);
     if (!loaded) return dstd::Unexpected<dstd::Error>(loaded.error());
     const detail::ExtentSlot& extent = **loaded;
-    if (!extent.pages.has_value()) return bad_extent_error();
+    if (!extent.pages.has_value()) return parse_error();
     const ExtentPages& pages = *extent.pages;
     if (slot.offset_in_extent > pages.raw_size() ||
         slot.length > pages.raw_size() - slot.offset_in_extent) {
-        return bad_extent_error();
+        return parse_error();
     }
     return SegmentPlace{&slot, &extent};
 }
@@ -2354,7 +2359,7 @@ dstd::Expected<dstd::ByteView, dstd::Error> Snapshot::segment_head(
     const detail::SegmentSlot& slot = *place.slot;
     const auto covered =
         place.extent->pages->covering(slot.offset_in_extent, slot.length);
-    if (covered.first >= covered.second) return bad_extent_error();
+    if (covered.first >= covered.second) return parse_error();
     if (covered.second - covered.first <= whole_pages) return ByteView{};
     return read_head(file, *place.extent, slot, covered.first, covered.second,
                      hold);
@@ -2367,7 +2372,7 @@ dstd::Expected<SegmentView, dstd::Error> Snapshot::open_whole_segment(
                           place.slot->length, hold);
     if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
     auto opened = SegmentView::open_index(*bytes);
-    if (!opened) return bad_extent_error();
+    if (!opened) return parse_error();
     return std::move(*opened);
 }
 
@@ -2393,7 +2398,7 @@ Snapshot::open_segment(const detail::FileData& file, detail::LazyBlock& block,
     if (!head) return dstd::Unexpected<dstd::Error>(head.error());
     if (head->empty()) return whole();
     auto opened = SegmentView::open_head(*head, slot.length);
-    if (!opened) return bad_extent_error();
+    if (!opened) return parse_error();
     if (opened->granule_count() == 0) return whole();
     const SegmentView::GranuleSpan span = opened->range_span(begin, end);
     detail::PageHold hold;
@@ -2401,7 +2406,7 @@ Snapshot::open_segment(const detail::FileData& file, detail::LazyBlock& block,
                            span.length, hold);
     if (!window) return dstd::Unexpected<dstd::Error>(window.error());
     auto view = std::move(*opened).with_window(*window, span.offset);
-    if (!view) return bad_extent_error();
+    if (!view) return parse_error();
     return dstd::make_unique<detail::SegmentBody>(
         std::move(hold), std::move(*view), std::move(head_hold));
 }
@@ -2425,17 +2430,17 @@ Snapshot::find_in_segment(const detail::FileData& file,
     if (!head) return dstd::Unexpected<dstd::Error>(head.error());
     if (head->empty()) return whole();
     auto granule = SegmentView::find_granule(*head, slot.length, key);
-    if (!granule) return bad_extent_error();
+    if (!granule) return parse_error();
     if (!granule->has_value()) return dstd::Optional<SegmentView::Entry>{};
     const SegmentView::GranuleSpan span = **granule;
     if (span.offset > slot.length || span.length > slot.length - span.offset) {
-        return bad_extent_error();
+        return parse_error();
     }
     auto bytes = read_raw(file, extent, slot.offset_in_extent + span.offset,
                           span.length, holder);
     if (!bytes) return dstd::Unexpected<dstd::Error>(bytes.error());
     auto found = SegmentView::find_in_granule(*bytes, key);
-    if (!found) return bad_extent_error();
+    if (!found) return parse_error();
     return *found;
 }
 
@@ -2447,7 +2452,7 @@ dstd::Expected<detail::SegmentRun, dstd::Error> Snapshot::copy_segments(
         if (status.state == detail::LoadState::Failed) {
             return dstd::Unexpected<dstd::Error>(status.error);
         }
-        return bad_extent_error();
+        return parse_error();
     };
     if (held.commit != nullptr) {
         auto indexed = index_result(load_index(*held.commit));
@@ -2700,7 +2705,8 @@ dstd::Expected<std::uint64_t, dstd::Error> Snapshot::highest_generation(
 #if DFTRACER_UTILS_TEST_PROBES
     g_floor_reads.fetch_add(1, std::memory_order_relaxed);
     if (g_fail_floor_reads.load()) {
-        return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Io));
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error(dstd::Condition::Io, "test failure"));
     }
 #endif
     auto found = find_group(spec, scope);
@@ -3271,6 +3277,8 @@ dstd::Expected<dstd::Vector<ScopeEntry>, dstd::Error> Snapshot::scopes(
     for (const ScopeKey& scope : *listed) {
         CopyInfo info = copy_info(spec, scope);
         if (info.state == ScopeState::Absent) continue;
+        if (info.error && dstd::is_out_of_resources(*info.error))
+            return dstd::Unexpected<dstd::Error>(*info.error);
         entries.push_back(ScopeEntry{scope, std::move(info)});
     }
     return entries;
@@ -3342,8 +3350,7 @@ dstd::Expected<dstd::Vector<ScopeKey>, dstd::Error> Snapshot::namespace_scopes(
                       std::size_t index) -> dstd::Expected<void, dstd::Error> {
                 auto key = directory.key(index);
                 if (!key) {
-                    return dstd::Unexpected<dstd::Error>(
-                        dstd::Error(dstd::Condition::Parse));
+                    return parse_error();
                 }
                 scopes.push_back(scope_of(*key));
                 return {};
@@ -3391,10 +3398,12 @@ dstd::Expected<dstd::Vector<internal::ScopeCopy>, dstd::Error> clashing_scopes(
     const auto differs =
         [&](const NamespaceSpec& spec,
             const ScopeKey& scope) -> dstd::Expected<bool, dstd::Error> {
-        if (!same_copy(left.copy_info(spec, scope),
-                       right.copy_info(spec, scope))) {
-            return true;
+        const CopyInfo left_copy = left.copy_info(spec, scope);
+        const CopyInfo right_copy = right.copy_info(spec, scope);
+        for (const CopyInfo* copy : {&left_copy, &right_copy}) {
+            if (copy->error) return dstd::Unexpected<dstd::Error>(*copy->error);
         }
+        if (!same_copy(left_copy, right_copy)) return true;
         bool left_may_add = false;
         bool right_may_add = false;
         if (spec.shared) {

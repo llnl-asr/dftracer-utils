@@ -23,9 +23,10 @@ template <class Visit>
 dstd::Result<void> for_each_zone(const trace::index::Snapshot& snapshot,
                                  const trace::index::FileRef& file,
                                  dstd::StringView path, Visit visit) {
-    if (!trace::index::extension_current(
-            snapshot, file, trace::index::store::IndexExtension::Zonemap))
-        return {};
+    const auto current = trace::index::read_extension_current(
+        snapshot, file, trace::index::store::IndexExtension::Zonemap);
+    if (!current.has_value()) return current.error();
+    if (!*current) return {};
     const auto stored = trace::index::granules(
         snapshot, file, trace::index::store::IndexExtension::Zonemap, path);
     if (!stored) return stored.error();

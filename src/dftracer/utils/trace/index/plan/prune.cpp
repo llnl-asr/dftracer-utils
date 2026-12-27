@@ -46,6 +46,18 @@ dstd::Vector<std::uint64_t> filter_by_time(
     return kept;
 }
 
+dstd::Unexpected<dstd::Error> read_failed(dstd::PathView file_path,
+                                          const dstd::Error& error) {
+    return common::make_error<"prune_file: index read failed for {}: {}">(
+        common::ErrorCode::Indexer, file_path.str(), error.message());
+}
+
+// The file of a request, none when the index does not hold it.
+struct IndexedFile {
+    const trace::index::Snapshot& snapshot;
+    dstd::Optional<trace::index::FileRef> file;
+};
+
 // The request's snapshot, or one taken on first use and kept for the call.
 class Reads {
    public:
@@ -62,17 +74,20 @@ class Reads {
         return snapshot_;
     }
 
+    dstd::Result<IndexedFile> file() {
+        const auto taken = get();
+        if (!taken) return read_failed(request_.file_path, taken.error());
+        auto found =
+            (*taken)->file(fileio::get_logical_path(request_.file_path));
+        if (!found) return read_failed(request_.file_path, found.error());
+        return IndexedFile{**taken, std::move(*found)};
+    }
+
    private:
     const PruneRequest& request_;
     const trace::index::Snapshot* snapshot_;
     dstd::Optional<trace::index::Snapshot> owned_;
 };
-
-dstd::Unexpected<dstd::Error> read_failed(dstd::PathView file_path,
-                                          const dstd::Error& error) {
-    return common::make_error<"prune_file: index read failed for {}: {}">(
-        common::ErrorCode::Indexer, file_path.str(), error.message());
-}
 
 coro::CoroTask<dstd::Result<PruneResult>> prune_data(
     const PruneRequest& request, Reads& reads) {
@@ -114,11 +129,9 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_data(
         bounds;
     dstd::HashSet<std::uint64_t> no_starts;
     {
-        const auto taken = reads.get();
-        if (!taken) co_return read_failed(request.file_path, taken.error());
-        const trace::index::Snapshot& snapshot = **taken;
-        const auto file =
-            snapshot.file(fileio::get_logical_path(request.file_path));
+        const auto indexed = reads.file();
+        if (!indexed) co_return indexed.error();
+        const auto& [snapshot, file] = *indexed;
         if (!file) co_return result;
         auto read_bounds =
             request.by_start
@@ -182,11 +195,10 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_chunks(
     // whose records are asked for, or every chunk without evidence.
     dstd::Optional<dstd::HashMap<std::uint64_t, store::ChunkMetadata>> meta;
     if (!request.index_path.empty()) {
-        const auto taken = reads.get();
-        if (!taken) co_return read_failed(request.file_path, taken.error());
-        const trace::index::Snapshot& snapshot = **taken;
-        if (const auto file =
-                snapshot.file(fileio::get_logical_path(request.file_path))) {
+        const auto indexed = reads.file();
+        if (!indexed) co_return indexed.error();
+        const auto& [snapshot, file] = *indexed;
+        if (file) {
             auto read_meta = trace::index::chunk_meta(snapshot, *file);
             if (!read_meta)
                 co_return read_failed(request.file_path, read_meta.error());
@@ -247,19 +259,18 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_file(PruneRequest request) {
     const bool prunes = request.query || request.time_range ||
                         request.metadata == MetadataUse::Records;
     if (request.read_as && prunes && !request.index_path.empty()) {
-        const auto taken = reads.get();
-        if (!taken) co_return read_failed(request.file_path, taken.error());
-        const auto file =
-            (*taken)->file(fileio::get_logical_path(request.file_path));
+        const auto indexed = reads.file();
+        if (!indexed) co_return indexed.error();
+        const auto& [snapshot, file] = *indexed;
         if (!file) co_return PruneResult{};
-        auto same = trace::index::made_with(**taken, *file, *request.read_as);
+        auto same = trace::index::made_with(snapshot, *file, *request.read_as);
         if (same.has_value() && !*same) {
             if (request.metadata == MetadataUse::Records) {
-                same = trace::index::shares_metadata(**taken, *file,
+                same = trace::index::shares_metadata(snapshot, *file,
                                                      *request.read_as);
             } else {
                 if (request.query)
-                    same = trace::index::shares_fields(**taken, *file,
+                    same = trace::index::shares_fields(snapshot, *file,
                                                        *request.read_as,
                                                        request.query->fields());
                 if (same.has_value() && !*same &&
@@ -267,7 +278,7 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_file(PruneRequest request) {
                     // The window alone, since the evidence of the query is of
                     // another schema.
                     request.query = request.time_query;
-                    same = trace::index::shares_times(**taken, *file,
+                    same = trace::index::shares_times(snapshot, *file,
                                                       *request.read_as);
                 }
             }
@@ -281,11 +292,9 @@ coro::CoroTask<dstd::Result<PruneResult>> prune_file(PruneRequest request) {
     if (!pruned || pruned->all_chunks || pruned->candidates.empty() ||
         request.index_path.empty() || pruned->candidates.back() == 0)
         co_return pruned;
-    const auto taken = reads.get();
-    if (!taken) co_return read_failed(request.file_path, taken.error());
-    const trace::index::Snapshot& snapshot = **taken;
-    const auto file =
-        snapshot.file(fileio::get_logical_path(request.file_path));
+    const auto indexed = reads.file();
+    if (!indexed) co_return indexed.error();
+    const auto& [snapshot, file] = *indexed;
     if (file) {
         const auto meta = trace::index::file_metadata(snapshot, *file);
         if (!meta) co_return read_failed(request.file_path, meta.error());

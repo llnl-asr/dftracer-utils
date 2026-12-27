@@ -75,7 +75,7 @@ TEST_CASE_TEMPLATE("Indexer creation and destruction", FormatType, GZIPFormat) {
             fixture.test_file(), fixture.index_file(), 1024 * 1024);
         REQUIRE(indexer != nullptr);
         CHECK_FALSE(indexer->exists());
-        CHECK(indexer->need_rebuild());
+        CHECK(ok(indexer->need_rebuild()));
     }
 
     SUBCASE("Invalid file path") {
@@ -100,7 +100,7 @@ TEST_CASE_TEMPLATE("Index building", FormatType, GZIPFormat) {
             fixture.test_file(), fixture.index_file(), 1024 * 1024);
 
         // Check if rebuild is needed (should not be needed after fresh build)
-        CHECK_FALSE(indexer->need_rebuild());
+        CHECK_FALSE(ok(indexer->need_rebuild()));
     }
 
     SUBCASE("Force rebuild") {

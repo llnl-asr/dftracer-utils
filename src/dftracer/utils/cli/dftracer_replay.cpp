@@ -460,6 +460,7 @@ coro::CoroTask<void> task_execute(RunCtx* ctx, coro::Scope* scope) {
 
 int run(int argc, char** argv) {
     common::logger::init();
+    cli::raise_open_file_limit();
     if (auto configured = common::configure_memory_from_env(); !configured) {
         DFTRACER_UTILS_LOG_ERROR("Error: {}", configured.error().format());
         return 1;

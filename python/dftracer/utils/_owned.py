@@ -200,7 +200,7 @@ def owned(label: str, value: object, plans: bool = False) -> Any:  # noqa: ANN40
         return value
     if plans and kind is LazyFrame:
         plan = cast("LazyFrame", value)
-        return plan._new(_ext.LazyFrame.share(plan))
+        return plan._rows(_ext.LazyFrame.share(plan))
     if plans:
         from .trace._viewer import TraceViewer
 

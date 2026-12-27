@@ -76,7 +76,9 @@ dtypes, categories and index. NA and NaN stay apart in a nullable float column.
 A new frame (a filter, a join) has no header, and a frame changed in place
 (``df["a"] = ...``, ``df.loc[...] = ...``) drops it. ``to_pandas`` with an explicit ``arrow``, ``nullable`` or ``index``
 argument ignores the header too. Each of these gives what ``to_pandas`` gives
-any frame.
+any frame. An ordered category keeps all its categories in their order through
+a filter, a sort, a selection or a rename. A join or a reshape drops that
+order.
 
 Look at the file
 ----------------

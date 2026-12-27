@@ -1103,7 +1103,7 @@ def _numbered(lf: LazyFrame) -> LazyFrame:
     row = row_name(lf)
     if not names:
         return lf.with_row_index(row)
-    plain = lf._new(_ext.LazyFrame.with_index(lf, []))
+    plain = lf._rows(_ext.LazyFrame.with_index(lf, []))
     return plain.with_row_index(row).set_index(names)
 
 
@@ -1155,6 +1155,7 @@ def lazy_assign_rows(lf: LazyFrame, rows: Rows, columns: list[str], value: objec
     # The positional steps above add a row index column, which has no index.
     plan = _ext.LazyFrame.with_index(plan, index)
     _ext.LazyFrame._replace(lf, plan)
+    lf._forget_marks(columns)
 
 
 def lazy_rows_by_position(key: object) -> Rows:
@@ -1222,6 +1223,7 @@ class _LazyAccessor:
     def _set_later(self, key: object, value: object) -> None:
         step = self._lf._later_frame(self._NAME, _eager_write, (self._NAME, key, value))
         _ext.LazyFrame._replace(self._lf, step)
+        self._lf._marks = step._marks
 
 
 class LazyILoc(_LazyAccessor):

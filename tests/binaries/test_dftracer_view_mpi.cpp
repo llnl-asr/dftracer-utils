@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -171,7 +172,8 @@ struct ViewMpiCase {
 
     // The output of `ranks` ranks that count by name over `input` with `extra`
     // flags, with one line "exit <code>" per rank. Each rank runs in its folder
-    // `<env>/<rank>` when there is one.
+    // `<env>/<rank>` when there is one, and takes the argument in its file
+    // `arg` too.
     dstd::String exits_of(int ranks, dstd::StringView out_name,
                           dstd::PathView input,
                           dstd::Span<const dstd::String> extra = {}) const {
@@ -183,7 +185,8 @@ struct ViewMpiCase {
             "sh",
             "-c",
             "cd \"$1/${OMPI_COMM_WORLD_RANK:-${PMI_RANK:-none}}\" 2>/dev/null; "
-            "secs=$2; shift 2; \"$@\" & run=$!; "
+            "secs=$2; shift 2; [ ! -f arg ] || set -- \"$@\" \"$(cat arg)\"; "
+            "\"$@\" & run=$!; "
             "if [ $secs -gt 0 ]; then "
             "(sleep $secs; kill -9 $run) >/dev/null 2>&1 & limit=$!; fi; "
             "wait $run; echo \"exit $?\"; "
@@ -210,6 +213,18 @@ struct ViewMpiCase {
         return env.dir() / out_name;
     }
 };
+
+// The index names its files by the real path, as a rank that runs in the folder
+// does. The temp folder can be behind a link.
+void build_index_of(dstd::PathView input,
+                    const trace::index::IndexerOptions& options = {}) {
+    const auto real = dstd::fs::canonical(input);
+    REQUIRE(real.has_value());
+    auto indexer =
+        trace::index::Indexer::open({dstd::String(real->str())}, options);
+    REQUIRE(indexer.has_value());
+    REQUIRE(indexer->build().has_value());
+}
 
 }  // namespace
 
@@ -367,12 +382,11 @@ TEST_SUITE("dftracer_view_mpi") {
         SUBCASE("rank 0 sees it") { holder = "0"; }
         SUBCASE("rank 1 sees it") { holder = "1"; }
         const auto root_of = [&](dstd::StringView rank) {
-            return c.env.dir() / rank / "in" / ".dftindex";
+            return c.env.dir() / rank / "idx" / ".dftindex";
         };
-        for (const char* rank : {"0", "1"}) {
+        write_two_shards(c.in);
+        for (const char* rank : {"0", "1"})
             REQUIRE(dstd::fs::create_directories(root_of(rank)).has_value());
-            write_two_shards(root_of(rank).view().parent());
-        }
         const dstd::Path runs = trace::index::shards_dir(root_of("0"));
         REQUIRE(dstd::fs::create_directories(runs).has_value());
         const dstd::Path link = trace::index::shards_dir(root_of("1"));
@@ -383,16 +397,13 @@ TEST_SUITE("dftracer_view_mpi") {
             shards.push_back(c.env.dir() / "set" / name);
             trace::index::IndexerOptions options;
             options.index_dir = shards.back();
-            const dstd::Path trace = root_of(holder).view().parent() / name;
-            auto indexer = trace::index::Indexer::open(
-                {dstd::String(trace.str())}, options);
-            REQUIRE(indexer.has_value());
-            REQUIRE(indexer->build().has_value());
+            build_index_of(c.in / name, options);
         }
         REQUIRE(
             trace::views::write_shard_set(root_of(holder), shards).has_value());
 
-        const dstd::String done = c.exits_of(2, "s.json", dstd::PathView("in"));
+        const dstd::String index_dir[] = {"--index-dir", "idx"};
+        const dstd::String done = c.exits_of(2, "s.json", c.in, index_dir);
         const auto first = done.find("exit 0");
         REQUIRE_MESSAGE(first != dstd::String::npos, done);
         CHECK_MESSAGE(done.find("exit 0", first + 1) != dstd::String::npos,
@@ -491,6 +502,35 @@ TEST_SUITE("dftracer_view_mpi") {
         }
     }
 
+    // Rank 1 finds one more file. By their place in the list one file would be
+    // read twice and another not at all.
+    TEST_CASE("ranks that find other files end with an error") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        // As the ranks name the files, also when the temp folder is a link.
+        const auto root = dstd::fs::canonical(c.env.dir());
+        REQUIRE(root.has_value());
+        const auto in = *root / "in";
+        const auto more = *root / "more";
+        for (const auto& dir : {*root / "1", more})
+            REQUIRE(dstd::fs::create_directories(dir).has_value());
+        write_two_shards(in);
+        write_event_file(more / "a.pfw.gz", "new", 1, 10);
+        const dstd::String file((more / "a.pfw.gz").str());
+        dftu_utils_test::FileOut(*root / "1" / "arg") << file;
+        dstd::Vector<dstd::String> extra;
+        SUBCASE("a merge of partial results") {}
+        SUBCASE("with the index as it is") {
+            extra = {"--no-auto-index"};
+            for (const auto& dir : {in, more}) build_index_of(dir);
+        }
+        const auto done = c.exits_of(2, "o.json", in, extra);
+        CAPTURE(done);
+        CHECK(done.find(dstd::fmt<"rank 1 has {} where rank 0 has ">(file)) !=
+              dstd::String::npos);
+        CHECK(done.find("exit 0") == dstd::String::npos);
+    }
+
     // The ranks see other folders, as after a change between their scans. The
     // link gives rank 1 the run folder of rank 0.
     TEST_CASE("ranks that find other index roots end before a merge") {
@@ -507,7 +547,7 @@ TEST_SUITE("dftracer_view_mpi") {
         write_two_shards(b);
         const auto done = c.exits_of(2, "o.json", dstd::PathView("in"));
         CAPTURE(done);
-        CHECK(done.find("MPI ranks found different index roots") !=
+        CHECK(done.find("MPI ranks found different trace files") !=
               dstd::String::npos);
         CHECK(done.find("exit 0") == dstd::String::npos);
         CHECK_FALSE(

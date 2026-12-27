@@ -4,6 +4,7 @@
 #include <dftracer/utils/comm/group.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
 #include <dftracer/utils/common/str_format.h>
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <tuple>
@@ -167,10 +169,36 @@ dstd::String shard_tag(Shard shard) {
     return dstd::fmt<"[genesis {}/{}]">(shard.index, shard.count);
 }
 
+// All that take_shard() goes by, and the files of each group. The paths are
+// below the roots, which ranks may reach by other names.
+dstd::String names_of(
+    dstd::Span<const domains::workload::genesis::RunGroup> groups) {
+    dstd::String names;
+    for (const auto& group : groups) {
+        dstd::fmt_append<"{} of {} bytes in root {}">(
+            names, group.rel_dir, group.compressed_bytes, group.root + 1);
+        names.push_back('\0');
+        for (const auto& file : group.files) {
+            names.append(dstd::relative(file, group.dir).str());
+            names.push_back('\0');
+        }
+    }
+    return names;
+}
+
+// The check that every rank found the same runs.
+enum class RunCheck : std::uint8_t {
+    // The peers may wait for this rank in it.
+    Pending,
+    Same,
+    Different,
+};
+
 // What one process wrote, for the summary line and the MPI join.
 struct Report {
     std::size_t runs = 0;
     std::size_t skips = 0;
+    RunCheck check = RunCheck::Pending;
 };
 
 coro::CoroTask<void> group_feeder(coro::ChannelProducer<std::size_t> producer,
@@ -614,6 +642,21 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
         co_return 1;
     }
     domains::workload::genesis::Discovery discovery = std::move(*discovered);
+    comm::Group world = cli->comm_args.world();
+    if (world.size() > 1) {
+        auto checking =
+            cli::check_same_names(world, names_of(discovery.groups), "runs");
+        const auto same = co_await checking;
+        if (!same) {
+            DFTRACER_UTILS_LOG_ERROR("{}", same.error().c_str());
+            // Any other error is one of the messages, which a peer may miss.
+            if (common::errorcode_of(same.error()) ==
+                common::ErrorCode::InvalidArgument)
+                report->check = RunCheck::Different;
+            co_return 1;
+        }
+        report->check = RunCheck::Same;
+    }
     if (shard.count > 1) {
         discovery.groups = take_shard(std::move(discovery.groups), shard);
         // Every part sees the same discovery, so only the first reports it.
@@ -881,6 +924,10 @@ int run_distributed(GenDistArgParse& cli) {
     const dstd::Path part(dstd::fmt<"{}.{}.part">(cli.output, rank));
     Report report;
     const int rc = run_local(cli, shard, part, &report);
+    if (report.check != RunCheck::Same) {
+        if (report.check == RunCheck::Pending) cli.comm_args.abort_run();
+        return 1;
+    }
     return join_parts(world, cli.output, part, rc == 0, report);
 }
 }  // namespace

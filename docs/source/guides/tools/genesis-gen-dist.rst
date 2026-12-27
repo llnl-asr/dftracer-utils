@@ -211,6 +211,8 @@ members:
    flux queue drain
    cat part-0.pfw.gz part-1.pfw.gz part-2.pfw.gz part-3.pfw.gz > genesis.pfw.gz
 
+The jobs do not talk to each other, so each one must see the same folder: start them after the last trace is written.
+
 Under an MPI launcher, the tool splits the groups between its ranks without ``--shard``.
 This needs the MPI backend library (built with ``DFTRACER_UTILS_ENABLE_MPI=ON``).
 The tool refuses ``--shard`` with more than one rank.
@@ -218,6 +220,7 @@ The tool refuses ``--shard`` with more than one rank.
 - Rank ``r`` of ``N`` takes part ``r`` and writes it to ``<output>.<r>.part``.
 - The ranks then copy their parts into ``-o`` at their offsets at the same time and remove them.
 - Rank 0 prints the totals.
+- Every rank ends with an error when one of them finds other runs than rank 0.
 - Ranks on one node share its cores and, when ``--memory-budget`` is not set, its automatic budget.
 - The exit status is 1 when any rank cannot write its part or its copy.
 

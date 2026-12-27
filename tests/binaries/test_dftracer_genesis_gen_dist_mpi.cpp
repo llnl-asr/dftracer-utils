@@ -93,3 +93,63 @@ TEST_CASE("--shard is refused with more than one rank") {
                    dftu_utils_test::cli_arg(d.file("o.pfw.gz")), "--shard",
                    "0/2"})) != 0);
 }
+
+// Each rank walks the folder "in" of its own folder.
+TEST_CASE("ranks compare the runs they find") {
+    const dstd::String launcher = dftu_utils_test::find_mpi_launcher();
+    if (binary().empty() || launcher.empty()) {
+        MESSAGE("skipped: no dftracer_genesis_gen_dist or MPI launcher");
+        return;
+    }
+    dftu_utils_test::set_test_library_path(binary());
+    ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
+    ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
+    dftu_utils_test::ScopedTestDir d("gen_dist_mpi_compare");
+    const dstd::Path out(d.file("o.pfw.gz"));
+    for (const char* rank : {"0", "1"})
+        write_run(d.path() / rank / "in", "b", 100);
+    bool is_same = true;
+    SUBCASE("the same runs in two folders") {}
+    SUBCASE("rank 1 finds one more") {
+        is_same = false;
+        write_run(d.path() / "1" / "in", "a", 100);
+    }
+    const dstd::Vector<dstd::String> launch = {
+        "-n",
+        "2",
+        "sh",
+        "-c",
+        "cd \"$1/${OMPI_COMM_WORLD_RANK:-${PMI_RANK:-none}}\" || exit 9; "
+        "shift; \"$@\"; echo \"exit $?\"",
+        "sh",
+        dftu_utils_test::cli_arg(d.path()),
+        binary(),
+        "in",
+        "-o",
+        dftu_utils_test::cli_arg(out)};
+    int code = 0;
+    const auto done =
+        dftu_utils_test::run_process_capture(launcher, launch, true, &code);
+    CAPTURE(done);
+    const auto count_of = [&](dstd::StringView text) {
+        std::size_t count = 0;
+        for (std::size_t at = done.find(text); at != dstd::String::npos;
+             at = done.find(text, at + text.size()))
+            ++count;
+        return count;
+    };
+    CHECK(count_of(is_same ? "exit 0" : "exit 1") == 2);
+    CHECK(dstd::fs::exists(out).value() == is_same);
+    for (int r = 0; r < 2; ++r)
+        CHECK_FALSE(
+            dstd::fs::exists(d.file(dstd::fmt<"o.pfw.gz.{}.part">(r))).value());
+    if (is_same) {
+        CHECK_FALSE(sorted_gz_lines(out.c_str()).empty());
+        return;
+    }
+    // Rank 0 has no other list to name, and rank 1 names the run it adds.
+    CHECK(count_of("MPI ranks found different runs") == 2);
+    CHECK(count_of("MPI ranks found different runs: rank 1 has "
+                   "app/sys/a/nodes_1/ppn_1 of ") == 1);
+    CHECK(count_of(" where rank 0 has app/sys/b/nodes_1/ppn_1 of ") == 1);
+}

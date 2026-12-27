@@ -323,8 +323,9 @@ dstd::String run_id(const RunKeys& k) {
 coro::CoroTask<dstd::Result<Discovery>> discover(
     coro::Scope& ctx, dstd::Vector<dstd::Path> roots) {
     Discovery out;
-    for (const auto& r : roots) {
-        auto absolute = dstd::fs::absolute(r);
+    for (std::size_t r = 0; r < roots.size(); ++r) {
+        const std::size_t before = out.groups.size();
+        auto absolute = dstd::fs::absolute(roots[r]);
         if (!absolute) co_return absolute.error();
         const dstd::Path root = std::move(*absolute);
         runtime::fs::FindOptions options;
@@ -376,6 +377,8 @@ coro::CoroTask<dstd::Result<Discovery>> discover(
                 discover_dir(root.view(), dstd::PathView(dir), files, out);
             if (!done) co_return done.error();
         }
+        for (std::size_t g = before; g < out.groups.size(); ++g)
+            out.groups[g].root = r;
     }
     co_return out;
 }

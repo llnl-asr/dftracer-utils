@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/cli/comm_args.h>
+#include <dftracer/utils/comm/codec.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -141,6 +143,43 @@ void CommArgs::abort_run() const {
     if (world_.size() < 2) return;
     world().abort(dstd::Error(dstd::Condition::Internal,
                               "a rank ended before the distributed run"));
+}
+
+dstd::StringView take_name(dstd::StringView& left) {
+    const auto name = left.substr(0, left.find('\0'));
+    left.remove_prefix(std::min(name.size() + 1, left.size()));
+    return name;
+}
+
+coro::CoroTask<dstd::Result<void>> check_same_names(comm::Group& world,
+                                                    dstd::String names,
+                                                    dstd::StringView what) {
+    dstd::String from_root;
+    if (world.rank() == 0) from_root = names;
+    auto sharing =
+        world.broadcast_object(0, std::move(from_root), comm::StringCodec{});
+    const auto shared = co_await sharing;
+    if (!shared) co_return shared.error();
+    const bool is_same = **shared == names;
+    auto agreeing = world.all_reduce<int>(is_same ? 1 : 0, comm::ReduceOp::Min);
+    const auto agreed = co_await agreeing;
+    if (!agreed) co_return agreed.error();
+    if (*agreed == 1) co_return dstd::Result<void>{};
+    if (is_same)
+        co_return common::make_error<"MPI ranks found different {}">(
+            common::ErrorCode::InvalidArgument, what);
+    dstd::StringView ours(names);
+    dstd::StringView theirs(**shared);
+    dstd::StringView mine;
+    dstd::StringView root;
+    while (mine == root && !(ours.empty() && theirs.empty())) {
+        mine = take_name(ours);
+        root = take_name(theirs);
+    }
+    co_return common::make_error<
+        "MPI ranks found different {}: rank {} has {} where rank 0 has {}">(
+        common::ErrorCode::InvalidArgument, what, world.rank(),
+        mine.empty() ? "nothing" : mine, root.empty() ? "nothing" : root);
 }
 
 }  // namespace dftracer::utils::cli

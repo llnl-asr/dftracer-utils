@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/cli/common_cli.h>
 #include <dftracer/utils/comm/group.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
@@ -53,6 +54,17 @@ struct CommArgs : CliSchema {
     comm::Group world_;
     comm::Group node_;
 };
+
+/// Takes the first name off @p left, where each ends with a '\0'.
+dstd::StringView take_name(dstd::StringView& left);
+
+/// Collective: an error on every rank when the @p names of one rank are not
+/// those of rank 0 in the same order. Ranks take their work by its place in
+/// the list, so another list leaves work out or does it twice. Each name ends
+/// with a '\0', and @p what says what they name, as in "trace files".
+coro::CoroTask<dstd::Result<void>> check_same_names(comm::Group& world,
+                                                    dstd::String names,
+                                                    dstd::StringView what);
 
 }  // namespace dftracer::utils::cli
 

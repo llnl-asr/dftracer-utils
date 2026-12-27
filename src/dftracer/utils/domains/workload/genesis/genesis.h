@@ -48,6 +48,8 @@ struct SetSpec {
 /// counter list found in the traces becomes a set.
 struct RunGroup {
     dstd::Path dir;
+    /// The place of the root it was found in among those given.
+    std::size_t root = 0;
     dstd::String rel_dir;
     dstd::Vector<dstd::Path> files;
     std::uint64_t compressed_bytes = 0;

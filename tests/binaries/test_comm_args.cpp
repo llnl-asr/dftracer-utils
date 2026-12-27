@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <comm/clean_environment.h>
+#include <comm/support.h>
 #include <dftracer/utils/cli/comm_args.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
@@ -173,4 +174,40 @@ TEST_SUITE("CliCommArgs") {
         REQUIRE(code.has_value());
         CHECK(*code != 0);
     }
+}
+
+TEST_CASE("one rank with other names than rank 0 ends every rank") {
+    dstd::Vector<const char*> second = {"a", "z"};
+    const char* named = nullptr;
+    SUBCASE("the same names") {}
+    SUBCASE("another name") {
+        second = {"b", "z"};
+        named = "different runs: rank 1 has b where rank 0 has a";
+    }
+    SUBCASE("one name more") {
+        second = {"a", "z", "z1"};
+        named = "different runs: rank 1 has z1 where rank 0 has nothing";
+    }
+    SUBCASE("no names") {
+        second = {};
+        named = "different runs: rank 1 has nothing where rank 0 has a";
+    }
+    dftu_comm_test::World world(3);
+    const auto errors = world.run([&](comm::Group group, std::uint32_t rank)
+                                      -> coro::CoroTask<dstd::Result<void>> {
+        const dstd::Vector<const char*> usual = {"a", "z"};
+        dstd::String names;
+        for (const char* name : rank == 1 ? second : usual) {
+            names += name;
+            names.push_back('\0');
+        }
+        auto checking = cli::check_same_names(group, std::move(names), "runs");
+        co_return co_await checking;
+    });
+    REQUIRE(errors.size() == 3);
+    for (const auto& error : errors)
+        CHECK(error.has_value() == (named != nullptr));
+    if (named)
+        CHECK(dstd::StringView(errors[1]->message()).find(named) !=
+              dstd::StringView::npos);
 }

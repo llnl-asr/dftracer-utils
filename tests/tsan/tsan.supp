@@ -13,3 +13,8 @@ race:std::runtime_error::~runtime_error
 # zstd's dictionary builder stores its log level in a global on every call.
 # Parallel trainings write the same value. The level only gates debug output.
 race:g_displayLevel
+
+# TSan does not see io_uring close a file, nor opendir open one. When opendir
+# gets the number of a file that another thread wrote, its closedir looks like
+# a race with that write.
+race:closedir

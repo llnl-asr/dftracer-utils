@@ -39,6 +39,9 @@ static void append_file_flags(simdjson::builder::string_builder& b,
                               const TraceIndex::FileInfo& f) {
     append_members(b, "path", f.path.str(), "has_bloom_data", f.has_bloom_data,
                    "has_checkpoint_index", f.has_checkpoint_index);
+    if (f.error.empty()) return;
+    b.append_comma();
+    append_members(b, "error", dstd::StringView(f.error));
 }
 
 // --- GET /api/files ---

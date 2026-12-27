@@ -109,18 +109,15 @@ dstd::Result<dftracer::utils::trace::index::gzip::TimeBounds> timeline_bounds(
     return bounds;
 }
 
-// True when the index at `root` no longer matches `paths` in `directory`: a
-// path is not indexed, its stat changed, or the index holds another path from
-// the same directory that is not listed. `unlisted` reports those entries, the
-// ones a stale rebuild drops from the root: no other directory names them, so
-// keeping them makes this directory stale on every start. A path from another
-// directory that shares the root makes neither stale. A file belongs to the
-// directory only when its parent directory is the directory, because the scan
-// is not recursive and a subfolder is a trace folder of its own.
+// True when a path of `paths` changed since it was indexed at `root`, or the
+// root holds a file right in `directory` that is not listed: `unlisted` gets
+// those, or each start would find the folder stale. `missing` gets the paths
+// with no index, which need a build but make the others no staler.
 dstd::Result<bool> index_is_stale(dstd::PathView root,
                                   dstd::Span<const dstd::Path> paths,
                                   dstd::PathView directory,
-                                  dstd::Vector<dstd::String>& unlisted) {
+                                  dstd::Vector<dstd::String>& unlisted,
+                                  dstd::Vector<dstd::Path>& missing) {
     auto opened = trace::index::plan::open_snapshot(root);
     if (!opened) return opened.error();
     const auto& snapshot = *opened;
@@ -140,8 +137,10 @@ dstd::Result<bool> index_is_stale(dstd::PathView root,
         // Freshness alone gives a failed lookup as a file that is not indexed.
         const auto held = snapshot.file(logical_paths.back());
         if (!held) return held.error();
-        if (snapshot.freshness(logical_paths.back(), now) !=
-            trace::index::Freshness::Current)
+        if (!held->has_value())
+            missing.push_back(path);
+        else if (snapshot.freshness(logical_paths.back(), now) !=
+                 trace::index::Freshness::Current)
             changed = true;
     }
     const auto files = snapshot.files();
@@ -176,6 +175,86 @@ dstd::Result<dstd::SharedPtr<const TraceIndex::FileChunkMeta>> read_chunk_meta(
     if (!stats) return stats.error();
     m->stats = std::move(*stats);
     return dstd::SharedPtr<const TraceIndex::FileChunkMeta>(std::move(m));
+}
+
+// Indexes `entries` in one build and adds the cause of each one that fails to
+// `causes`. The tables among traces are left out, and returned.
+coro::CoroTask<dstd::Vector<runtime::fs::FoundFile>> build_files(
+    dstd::Vector<runtime::fs::FoundFile> entries,
+    trace::index::IndexerOptions opts,
+    dstd::HashMap<dstd::Path, dstd::String>& causes) {
+    const auto fail_all = [&](const dstd::Error& error) {
+        for (const auto& entry : entries)
+            causes.emplace(entry.path, error.message());
+    };
+    auto opened = trace::index::detail::open_scanned(entries, opts);
+    if (!opened) {
+        // One damaged table header fails the open of every file.
+        std::erase_if(entries, [&](const runtime::fs::FoundFile& entry) {
+            dstd::Vector<runtime::fs::FoundFile> one;
+            one.push_back(entry);
+            const auto alone =
+                trace::index::detail::open_scanned(std::move(one), opts);
+            if (!alone) causes.emplace(entry.path, alone.error().message());
+            return !alone;
+        });
+        if (entries.empty()) co_return entries;
+        opened = trace::index::detail::open_scanned(entries, std::move(opts));
+    }
+    if (!opened) {
+        fail_all(opened.error());
+        co_return dstd::Vector<runtime::fs::FoundFile>{};
+    }
+    const dstd::HashSet<dstd::Path> taken(opened->paths().begin(),
+                                          opened->paths().end());
+    auto building = coro::with_scope([&](coro::Scope& scope) {
+        return trace::index::detail::build_each(*opened, scope);
+    });
+    const auto failures = co_await std::move(building);
+    if (failures) {
+        for (const auto& failure : *failures)
+            causes.emplace(failure.path, failure.error.message());
+    } else {
+        fail_all(failures.error());
+    }
+    std::erase_if(entries, [&](const runtime::fs::FoundFile& entry) {
+        return taken.contains(entry.path);
+    });
+    co_return entries;
+}
+
+// Builds the index at `root` of the files `idxs`, whose scan is `entries`, and
+// gives each one that is not in it after that the cause as its error.
+coro::CoroTask<dstd::Result<void>> build_index(
+    dstd::PathView root, dstd::Span<TraceIndex::FileInfo> files,
+    dstd::Span<const std::size_t> idxs,
+    dstd::Vector<runtime::fs::FoundFile> entries,
+    trace::index::IndexerOptions opts) {
+    dstd::HashMap<dstd::Path, dstd::String> causes;
+    auto building = build_files(std::move(entries), opts, causes);
+    auto tables = co_await std::move(building);
+    if (!tables.empty()) {
+        auto adding = build_files(std::move(tables), std::move(opts), causes);
+        co_await std::move(adding);
+    }
+    const auto snapshot = trace::index::plan::open_snapshot(root);
+    if (!snapshot && dstd::is_out_of_resources(snapshot.error()))
+        co_return snapshot.error();
+    for (const std::size_t idx : idxs) {
+        auto& info = files[idx];
+        if (const auto cause = causes.find(info.path); cause != causes.end()) {
+            info.error = cause->second;
+            continue;
+        }
+        if (!snapshot) {
+            info.error = snapshot.error().message();
+            continue;
+        }
+        const auto held = snapshot->file(fileio::get_logical_path(info.path));
+        if (!held) co_return held.error();
+        if (!*held) info.error = "it has no index";
+    }
+    co_return dstd::Result<void>{};
 }
 
 // Read one file's record schema and time bounds from its index into `info`
@@ -693,6 +772,41 @@ coro::CoroTask<void> flush_viz_store(dftracer::utils::store::Store store,
     co_return;
 }
 
+// Drops the summary and the responses that `store` holds for the folder.
+coro::CoroTask<void> drop_viz_values(const TraceIndex& index,
+                                     dstd::Path store) {
+    auto viz_store = dftracer::utils::store::Store::open(store);
+    if (!viz_store) {
+        DFTRACER_UTILS_LOG_WARN("TraceIndex: failed to open {}: {}", store,
+                                viz_store.error().message());
+        co_return;
+    }
+    const auto scope = viz_folder_scope(index);
+    const dftracer::utils::store::NamespaceSpec specs[] = {
+        viz_summary_namespace(), viz_result_namespace()};
+    for (const auto& spec : specs) {
+        auto ns = viz_store->ns(spec);
+        if (!ns) {
+            DFTRACER_UTILS_LOG_WARN(
+                "TraceIndex: failed to register {} for {}: {}", spec.name,
+                store, ns.error().message());
+            continue;
+        }
+        const auto dropped = viz_store->drop(*ns, scope);
+        if (!dropped) {
+            DFTRACER_UTILS_LOG_WARN("TraceIndex: failed to drop {} of {}: {}",
+                                    spec.name, store,
+                                    dropped.error().message());
+        }
+    }
+    const auto flushed = co_await viz_store->flush();
+    if (!flushed) {
+        DFTRACER_UTILS_LOG_WARN(
+            "TraceIndex: failed to flush the viz cache drops for {}: {}", store,
+            flushed.error().message());
+    }
+}
+
 }  // namespace
 
 TraceIndex::TraceIndex(dstd::Path directory, dstd::Path index_dir,
@@ -729,6 +843,8 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
     dstd::Vector<std::size_t> needs_build;
     dstd::Vector<std::size_t> large_files;
     dstd::HashSet<dstd::String> dropped_paths;
+    // The files that an index store does not hold yet.
+    dstd::Vector<dstd::Pair<dstd::Path, dstd::Path>> added;
     dstd::Vector<const dftracer::utils::trace::index::RecordSchema*>
         file_schemas(entries.size(), nullptr);
     auto default_schema = trace::index::get_schema("dftracer");
@@ -753,8 +869,13 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
             }
             bool stale = false;
             dstd::Vector<dstd::String> unlisted;
+            dstd::Vector<dstd::Path> missing;
             const auto checked =
-                index_is_stale(root, paths, directory_, unlisted);
+                index_is_stale(root, paths, directory_, unlisted, missing);
+            for (auto& path : missing) {
+                dropped_paths.insert(dstd::String(path.str()));
+                added.emplace_back(store, std::move(path));
+            }
             if (checked.has_value()) {
                 stale = *checked;
             } else if (dstd::is_out_of_resources(checked.error())) {
@@ -772,39 +893,7 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                     root.str());
                 for (const auto& path : paths)
                     dropped_paths.insert(dstd::String(path.str()));
-                auto viz_store = dftracer::utils::store::Store::open(store);
-                if (viz_store) {
-                    const auto scope = viz_folder_scope(*this);
-                    const dftracer::utils::store::NamespaceSpec specs[] = {
-                        viz_summary_namespace(), viz_result_namespace()};
-                    for (const auto& spec : specs) {
-                        auto ns = viz_store->ns(spec);
-                        if (!ns) {
-                            DFTRACER_UTILS_LOG_WARN(
-                                "TraceIndex: failed to register {} for {}: "
-                                "{}",
-                                spec.name, root, ns.error().message());
-                            continue;
-                        }
-                        const auto dropped = viz_store->drop(*ns, scope);
-                        if (!dropped) {
-                            DFTRACER_UTILS_LOG_WARN(
-                                "TraceIndex: failed to drop {} of {}: {}",
-                                spec.name, root, dropped.error().message());
-                        }
-                    }
-                    const auto flushed = co_await viz_store->flush();
-                    if (!flushed) {
-                        DFTRACER_UTILS_LOG_WARN(
-                            "TraceIndex: failed to flush the viz cache drops "
-                            "for {}: {}",
-                            root, flushed.error().message());
-                    }
-                } else {
-                    DFTRACER_UTILS_LOG_WARN(
-                        "TraceIndex: failed to open store for {}: {}", root,
-                        viz_store.error().message());
-                }
+                co_await drop_viz_values(*this, store);
                 auto index = trace::index::Index::open(root);
                 if (index) {
                     // Every entry this directory owns: the listed paths, whose
@@ -871,6 +960,7 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                                      TOOL_DEADLOCK_TIMEOUT_SECONDS);
 
         auto* files_ptr = &files_;
+        const auto* entries_ptr = &entries;
         auto* needs_build_ptr = &needs_build;
         auto* large_files_ptr = &large_files;
         auto* global_min_ts_ptr = &global_min_ts_;
@@ -881,9 +971,9 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
         std::size_t checkpoint_size = checkpoint_size_;
 
         auto init_task =
-            [files_ptr, needs_build_ptr, large_files_ptr, global_min_ts_ptr,
-             global_max_ts_ptr, schemas_ptr, index_dir, max_concurrent,
-             checkpoint_size](
+            [files_ptr, entries_ptr, needs_build_ptr, large_files_ptr,
+             global_min_ts_ptr, global_max_ts_ptr, schemas_ptr, index_dir,
+             max_concurrent, checkpoint_size](
                 coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
             if (!needs_build_ptr->empty()) {
                 DFTRACER_UTILS_LOG_INFO(
@@ -897,66 +987,29 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                     by_index[(*files_ptr)[idx].index_path].push_back(idx);
 
                 for (auto& [ipath, idxs] : by_index) {
-                    dstd::Vector<dstd::String> paths;
-                    paths.reserve(idxs.size());
+                    dstd::Vector<runtime::fs::FoundFile> scanned;
+                    scanned.reserve(idxs.size());
                     for (auto idx : idxs)
-                        paths.emplace_back((*files_ptr)[idx].path.str());
+                        scanned.push_back((*entries_ptr)[idx]);
                     dftracer::utils::trace::index::IndexerOptions opts;
                     opts.index_dir = index_dir;
                     opts.checkpoint_size = checkpoint_size;
                     opts.parallelism = max_concurrent;
-                    auto ix = dftracer::utils::trace::index::Indexer::open(
-                        std::move(paths), std::move(opts));
-                    if (!ix) {
-                        DFTRACER_UTILS_LOG_WARN("TraceIndex: {}",
-                                                ix.error().message());
-                    } else {
-                        auto built =
-                            co_await coro::with_scope([&](coro::Scope& scope) {
-                                return ix->build(scope);
-                            });
-                        if (!built)
-                            DFTRACER_UTILS_LOG_WARN("TraceIndex: {}",
-                                                    built.error().message());
-                    }
-
-                    dstd::Optional<trace::index::Snapshot> snapshot;
-                    if (auto opened = trace::index::plan::open_snapshot(ipath);
-                        opened.has_value())
-                        snapshot.emplace(std::move(*opened));
-                    else if (dstd::is_out_of_resources(opened.error()))
-                        co_return opened.error();
-
-                    for (auto idx : idxs) {
-                        auto* info = &(*files_ptr)[idx];
-                        bool bloom_ok = false;
-                        if (snapshot) {
-                            const auto listed = snapshot->file(
-                                fileio::get_logical_path(info->path));
-                            if (!listed) co_return listed.error();
-                            if (const auto& file = *listed) {
-                                const auto current =
-                                    trace::index::read_extension_current(
-                                        *snapshot, *file,
-                                        trace::index::store::IndexExtension::
-                                            Stats);
-                                if (!current.has_value())
-                                    co_return current.error();
-                                bloom_ok = *current;
-                            }
+                    auto building =
+                        build_index(ipath, *files_ptr, idxs, std::move(scanned),
+                                    std::move(opts));
+                    const auto built = co_await std::move(building);
+                    if (!built) co_return built.error();
+                    for (const std::size_t idx : idxs) {
+                        auto& info = (*files_ptr)[idx];
+                        if (!info.error.empty()) {
+                            DFTRACER_UTILS_LOG_WARN("TraceIndex: {}: {}",
+                                                    info.path, info.error);
+                            continue;
                         }
-                        if (bloom_ok) {
-                            info->index_path = ipath;
-                            info->has_bloom_data = true;
-                            const auto has_index = dstd::fs::exists(ipath);
-                            if (!has_index.has_value())
-                                co_return has_index.error();
-                            info->has_checkpoint_index = *has_index;
-                            large_files_ptr->push_back(idx);
-                        } else {
-                            DFTRACER_UTILS_LOG_WARN(
-                                "TraceIndex: failed to index {}", info->path);
-                        }
+                        info.has_bloom_data = true;
+                        info.has_checkpoint_index = true;
+                        large_files_ptr->push_back(idx);
                     }
                 }
             }
@@ -993,11 +1046,7 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                                     if (auto read = read_file_bounds(
                                             *info, (*schemas_ptr)[fi]);
                                         !read)
-                                        DFTRACER_UTILS_LOG_WARN(
-                                            "TraceIndex: failed to read time "
-                                            "bounds from {}: {}",
-                                            info->index_path.str(),
-                                            read.error().message());
+                                        info->error = read.error().message();
                                 }
 
                                 auto meta_input =
@@ -1017,7 +1066,14 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                                         metadata.compressed_size;
                                     info->line_count = metadata.line_count;
                                     info->size_mb = metadata.size_mb;
+                                } else if (info->error.empty()) {
+                                    info->error = metadata.error_message;
                                 }
+                                if (!info->error.empty())
+                                    DFTRACER_UTILS_LOG_WARN(
+                                        "TraceIndex: failed to read the index "
+                                        "of {}: {}",
+                                        info->path, info->error);
                             }
                             co_return;
                         });
@@ -1048,10 +1104,18 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
         }
     }
 
+    dstd::Set<dstd::Path> grown;
+    for (const auto& [store, path] : added) {
+        const FileInfo* info = find_file(path);
+        if (info && info->has_bloom_data) grown.insert(store);
+    }
+    for (const auto& store : grown) co_await drop_viz_values(*this, store);
+
     // One time unit per trace: resolve it once from the first file's CM.
-    if (!files_.empty()) {
+    const auto readable = indexed_files();
+    if (!readable.empty()) {
         trace::reader::TraceReaderConfig cfg;
-        cfg.file_path = files_.front().path;
+        cfg.file_path = readable.front()->path;
         cfg.index_dir = index_dir_;
         trace::reader::TraceReader reader(cfg);
         auto metric = co_await reader.read_time_metric();
@@ -1071,11 +1135,11 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
     // A viewer reads one record schema, voted by the files that hold
     // records; files of another are reported, and a request that reads them
     // fails with the View's error.
-    if (!files_.empty()) {
+    if (!readable.empty()) {
         dstd::Vector<dftracer::utils::trace::index::plan::RowSetFile> sources;
-        sources.reserve(files_.size());
-        for (const FileInfo& f : files_)
-            sources.push_back({f.path, f.index_path});
+        sources.reserve(readable.size());
+        for (const FileInfo* f : readable)
+            sources.push_back({f->path, f->index_path});
         auto voted = dftracer::utils::trace::index::plan::files_schema(sources);
         if (voted) {
             record_schema_ = *voted;
@@ -1451,18 +1515,21 @@ dstd::SharedPtr<const TraceIndex::FileChunkMeta> TraceIndex::chunk_meta(
         .first->second;
 }
 
+dstd::Vector<const TraceIndex::FileInfo*> TraceIndex::indexed_files() const {
+    dstd::Vector<const FileInfo*> out;
+    out.reserve(files_.size());
+    for (const auto& f : files_)
+        if (f.has_bloom_data) out.push_back(&f);
+    return out;
+}
+
 dstd::Vector<const TraceIndex::FileInfo*> collect_candidate_files(
     TraceIndex& index, const QueryParams& params) {
-    dstd::Vector<const TraceIndex::FileInfo*> files;
     auto file_param = params.get("file");
-    if (!file_param.empty()) {
-        auto* f = index.find_file(file_param);
-        if (f) files.push_back(f);
-    } else {
-        for (const auto& f : index.files()) {
-            files.push_back(&f);
-        }
-    }
+    if (file_param.empty()) return index.indexed_files();
+    dstd::Vector<const TraceIndex::FileInfo*> files;
+    auto* f = index.find_file(file_param);
+    if (f) files.push_back(f);
     return files;
 }
 

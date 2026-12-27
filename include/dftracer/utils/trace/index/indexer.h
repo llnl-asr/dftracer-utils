@@ -116,7 +116,9 @@ struct IndexStatus {
 struct IndexedFile {
     dstd::Path path;
     dstd::Path index_path;
-    /// Size and modification time recorded when the file was indexed.
+    /// Size and modification time recorded when the file was indexed. The time
+    /// is all ones for a file with a hole that a writer could still fill in the
+    /// same second: the next use builds its index again.
     std::uint64_t size_bytes = 0;
     std::uint64_t mtime = 0;
     /// The last gzip member was cut short when the file was indexed.
@@ -198,6 +200,17 @@ namespace detail {
 /// error when `files` is empty or an option is invalid.
 dstd::Result<Indexer> open_scanned(dstd::Vector<runtime::fs::FoundFile> files,
                                    IndexerOptions options);
+
+/// A file that a build could not index, and why.
+struct FileFailure {
+    dstd::Path path;
+    dstd::Error error;
+};
+/// @ref Indexer::build that goes on past the files it cannot index and returns
+/// each with its own cause. An index that cannot be written is a failure of
+/// each of its files.
+coro::CoroTask<dstd::Result<dstd::Vector<FileFailure>>> build_each(
+    Indexer indexer, coro::Scope& scope);
 }  // namespace detail
 
 /// Builds and inspects the index of a fixed set of traces.
@@ -280,12 +293,17 @@ class Indexer {
    private:
     friend dstd::Result<Indexer> detail::open_scanned(
         dstd::Vector<runtime::fs::FoundFile> files, IndexerOptions options);
+    friend coro::CoroTask<dstd::Result<dstd::Vector<detail::FileFailure>>>
+    detail::build_each(Indexer indexer, coro::Scope& scope);
     struct Impl;
     explicit Indexer(dstd::SharedPtr<Impl> impl);
     static dstd::Result<void> validate_options(Impl& impl);
     static dstd::Result<Indexer> finish_open(dstd::SharedPtr<Impl> impl);
     coro::CoroTask<dstd::Result<IndexStatus>> status_of(
         coro::Scope& scope, dstd::Vector<runtime::fs::FoundFile> entries) const;
+    /// Fails at the first file it cannot index, or adds each to `failures`.
+    coro::CoroTask<dstd::Result<IndexStatus>> build_files(
+        coro::Scope& scope, dstd::Vector<detail::FileFailure>* failures);
     dstd::SharedPtr<Impl> impl_;
 };
 

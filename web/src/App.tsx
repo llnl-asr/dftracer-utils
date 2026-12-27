@@ -31,6 +31,7 @@ import type {
 } from "./data/types";
 import { CONFIG } from "./data/config";
 import { entityClause, laneClause, setEntityLabels, setSchema, textClause } from "./data/fields";
+import { failedFiles } from "./data/files";
 import { onHostMessage, post } from "./data/vscode";
 import {
   eventGroupValue,
@@ -3077,6 +3078,13 @@ export default function App() {
           </Show>
           <Show when={error()}>
             <span class="err">{error()}</span>
+          </Show>
+          <Show when={failedFiles(info())}>
+            {(f) => (
+              <span class="err" title={f().details}>
+                {f().summary}
+              </span>
+            )}
           </Show>
           <Show when={meta()}>
             {(m) => (

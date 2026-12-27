@@ -51,6 +51,9 @@ class TraceIndex {
         std::uint64_t checkpoint_size = 0;
         std::uint64_t line_count = 0;
         double size_mb = 0;
+        /// Why the file has no index, or why its index could not be read.
+        /// Empty when both went well.
+        dstd::String error;
     };
 
     /// Per-file chunk metadata read once from the immutable index: byte spans
@@ -71,12 +74,14 @@ class TraceIndex {
     ~TraceIndex();
 
     /// Scan directory and populate the file list. The error is the directory
-    /// scan or index lookup that failed; a file whose index cannot be read is
-    /// logged and served without it.
+    /// scan or index lookup that failed; a file whose index cannot be made or
+    /// read says so in @ref FileInfo::error, and the others are served.
     coro::CoroTask<dstd::Result<void>> initialize();
 
     std::size_t file_count() const { return files_.size(); }
     const dstd::Vector<FileInfo>& files() const { return files_; }
+    /// The files that a request over all files reads: those with an index.
+    dstd::Vector<const FileInfo*> indexed_files() const;
 
     /// Find a file by its path. Returns nullptr if not found.
     const FileInfo* find_file(dstd::PathView path) const;

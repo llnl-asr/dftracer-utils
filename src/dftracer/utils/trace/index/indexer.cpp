@@ -29,6 +29,7 @@
 #include <dftracer/utils/trace/index/plan/rowsets.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
+#include <dftracer/utils/trace/index/store/error.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/index/write_feed.h>
@@ -252,8 +253,7 @@ IndexStatus to_status(const build::ResolverResult& r) {
 dstd::Result<void> check_failures(const build::ResolverResult& r) {
     if (r.failures.empty()) return {};
     const auto& f = r.failures.front();
-    return common::make_error<"failed to index {}: {}">(common::ErrorCode::Io,
-                                                        f.file_path, f.message);
+    return store::index_failure(f.file_path, f.message);
 }
 
 dstd::Unexpected<dstd::Error> failed(dstd::StringView what,

@@ -47,6 +47,7 @@ constexpr int NESTED_FILES = 10;
 constexpr std::size_t WORKERS = 8;
 constexpr int VIEW_FILES = 12;
 constexpr std::size_t VIEW_WORKERS = 4;
+constexpr int SMALL_EVENTS = 40;
 
 void write_sized_file(dstd::PathView path, std::size_t bytes) {
     dstd::fs::write_file(path, dstd::String(bytes, 'x')).discard();
@@ -106,8 +107,9 @@ dstd::Path view_index_root(dstd::PathView file, dstd::PathView index_dir) {
     return trace::internal::determine_index_path(file, index_dir);
 }
 
-dstd::Result<void> cold_count(dstd::Span<const dstd::Path> files,
-                              dstd::PathView index_dir) {
+// The events of `files` by name, over an index in `index_dir`.
+dstd::Result<dataframe::DataFrame> count_by_name(
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir) {
     dstd::Vector<trace::views::ViewFile> view_files;
     for (const auto& f : files) {
         trace::views::ViewFile vf;
@@ -118,9 +120,8 @@ dstd::Result<void> cold_count(dstd::Span<const dstd::Path> files,
     const auto view = trace::views::View::from_files(std::move(view_files))
                           .group_by({trace::views::GroupKey::name()})
                           .agg({{trace::views::AggOp::Count, "", "n"}});
-    return default_runtime().block_on(coro::named(
-        "serial-stages-view",
-        [&]() -> coro::CoroTask<void> { (void)co_await view.collect(); }()));
+    return default_runtime().block_on(
+        coro::named("serial-stages-view", view.collect()));
 }
 
 // The paths the resolver lists for `input`, in its order.
@@ -247,7 +248,12 @@ TEST_SUITE("SerialStages") {
         files.push_back(write_corrupt_trace(run.env.dir(), VIEW_FILES));
         const auto index_dir = run.env.dir() / "failed";
         configure_default_runtime({.threads = 2, .eager = true});
-        cold_count(files, index_dir).discard();
+        const auto stopped = count_by_name(files, index_dir);
+        REQUIRE_FALSE(stopped.has_value());
+        const dstd::String error(stopped.error().message());
+        CHECK(error == dstd::fmt<"failed to index {}: Indexer: {} is not gzip; "
+                                 "an index reads gzip traces only. Gzip it "
+                                 "first">(files.back(), files.back()));
 
         const auto root = view_index_root(files.front(), index_dir);
         const auto snapshot = dftu_utils_test::index_snapshot(root);
@@ -278,5 +284,14 @@ TEST_SUITE("SerialStages") {
         CHECK(marked < files.size());
         CHECK_FALSE(dftu_utils_test::find_indexed_file(snapshot, files.back())
                         .has_value());
+
+        const auto again = count_by_name(files, index_dir);
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error().message() == error);
+        const auto counted =
+            dftu_utils_test::ok(count_by_name(run.files, index_dir));
+        REQUIRE(counted.num_rows() == 1);
+        CHECK(counted.columns[counted.column_index("n")]
+                  .values<std::int64_t>()[0] == VIEW_FILES * SMALL_EVENTS);
     }
 }

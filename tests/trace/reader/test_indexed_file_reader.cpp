@@ -6,7 +6,11 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
+#include <dftracer/utils/trace/index/plan/prune.h>
+#include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/file_process_types.h>
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
@@ -100,14 +104,20 @@ auto open_over(dstd::PathView gz_path, dstd::PathView index_path) {
     return dftu_utils_test::ok(reader_utility(input).get());
 }
 
-void expect_open_not_found(dstd::PathView gz_path, dstd::PathView index_path) {
+void expect_open_error(dstd::PathView gz_path, dstd::PathView index_path,
+                       dftracer::utils::common::ErrorCode code,
+                       dstd::Optional<dstd::StringView> text = {}) {
     dftracer::utils::trace::reader::IndexedFileReaderUtility reader_utility;
     dftracer::utils::trace::reader::IndexedReadInput input =
         dftracer::utils::trace::reader::IndexedReadInput::from_file(
             dstd::Path(gz_path))
             .with_index(dstd::Path(index_path));
-    dftu_utils_test::expect_error(reader_utility(input).get(),
-                                  dftracer::utils::common::ErrorCode::NotFound);
+    dftu_utils_test::expect_error(reader_utility(input).get(), code, text);
+}
+
+void expect_open_not_found(dstd::PathView gz_path, dstd::PathView index_path) {
+    expect_open_error(gz_path, index_path,
+                      dftracer::utils::common::ErrorCode::NotFound);
 }
 
 }  // namespace
@@ -164,6 +174,60 @@ TEST_SUITE("IndexedFileReader") {
             // Reader should work
             CHECK(reader->line_count() > 0);
         }
+    }
+
+    TEST_CASE("a file that an existing index does not hold is indexed first") {
+        BuiltIndex built(5);
+        const dstd::Path fresh = built.env.dir() / "fresh.pfw.gz";
+        SUBCASE("a trace") {
+            write_gz_trace(fresh, "{\"id\":1}\n{\"id\":2}\n");
+            const auto reader = open_over(fresh, built.db_root);
+            CHECK(reader->line_count() == 2);
+        }
+        SUBCASE("no gzip") {
+            const auto check_refused = [&](const dstd::Path& file) {
+                REQUIRE(dstd::fs::write_file(file, dstd::String(4096, 'x'))
+                            .has_value());
+                const dstd::String error = dstd::fmt<
+                    "failed to index {}: Indexer: {} is not gzip; an "
+                    "index reads gzip traces only. Gzip it first">(file, file);
+                expect_open_error(file, built.db_root,
+                                  dftracer::utils::common::ErrorCode::Io,
+                                  error);
+            };
+            check_refused(fresh);
+            check_refused(built.env.dir() / "fresh.pfw");
+        }
+        const auto reader = open_over(built.gz_path, built.db_root);
+        CHECK(reader->line_count() > 0);
+    }
+
+    TEST_CASE("a file with the default checkpoint size is not built again") {
+        TestEnvironment env(50);
+        const dstd::Path file(env.create_test_gzip_file());
+        const dstd::Path root = determine_index_path(file);
+        trace::index::build::ResolveAndBuildInput input;
+        input.files.push_back(file);
+        input.checkpoint_size = 0;
+        const auto built =
+            ok(trace::index::build::resolve_and_build_index(std::move(input))
+                   .get());
+        REQUIRE(built.failures.empty());
+
+        const auto chunk_count = [&] {
+            const auto snapshot = ok(trace::index::plan::open_snapshot(root));
+            const auto found =
+                snapshot.file(dftracer::utils::fileio::get_logical_path(file));
+            REQUIRE(found.has_value());
+            const auto scalar =
+                ok(trace::index::scalar_stats(snapshot, *found));
+            return scalar ? scalar->chunk_count : 0;
+        };
+        REQUIRE(chunk_count() > 0);
+        const auto reader = open_over(file, root);
+        CHECK(reader->line_count() > 0);
+        // A new build by the reader drops the statistics.
+        CHECK(chunk_count() > 0);
     }
 
     TEST_CASE("IndexedFileReader - Configuration") {

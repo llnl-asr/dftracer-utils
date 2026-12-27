@@ -202,29 +202,24 @@ bool collect_bootstrap_eligible(const ViewPlan& plan) {
 namespace {
 
 // Builds the gzip index artifacts of `file` with `visitors` in `scope` into
-// `*arts` and sets `*ok` when it did. A named coroutine with by-value
-// parameters rather than a capturing lambda that holds the visitor list on its
-// frame (CP.51; see the GCC frame notes in the coroutine caveats).
+// `*out`. A named coroutine with by-value parameters rather than a capturing
+// lambda that holds the visitor list on its frame (CP.51; see the GCC frame
+// notes in the coroutine caveats).
 //
 // The descriptor is the one open_bootstrap_source hashed.
 coro::CoroTask<void> build_bootstrap_artifacts(
     coro::Scope& scope, dstd::Path file,
     dftracer::utils::trace::index::gzip::CheckpointIndexer::VisitorList
         visitors,
-    dftracer::utils::trace::index::gzip::GzipBuildArtifacts* arts, bool* ok,
-    std::size_t ways, dstd::SharedPtr<dstd::File> source) {
-    const int fd = source->native_handle();
-    if (fd < 0) co_return;
+    dstd::Result<trace::index::gzip::GzipBuildArtifacts>* out, std::size_t ways,
+    dstd::SharedPtr<dstd::File> source) {
     auto built = co_await dftracer::utils::trace::index::gzip::
         build_gzip_index_artifacts(
-            fd, file,
+            source->native_handle(), file,
             dftracer::utils::trace::index::gzip::CheckpointIndexer::
                 DEFAULT_CHECKPOINT_SIZE,
             visitors, &scope, nullptr, ways);
-    if (built) {
-        *arts = std::move(*built);
-        *ok = true;
-    }
+    *out = std::move(built);
 }
 
 // The file's descriptor, its size and its hash: the build needs them before
@@ -433,9 +428,10 @@ class SinkWriterVisitor
 // raw-gzip pass per file streams every line to the sink AND builds the index.
 // Returns false unless every file is a clean first touch and the export is a
 // plain full dump (no filter, window, pagination, or phase/metadata selection),
-// so anything else falls through to the streaming scanner path.
-coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
-                                          ExportSink& sink) {
+// so anything else falls through to the streaming scanner path. A file that the
+// index refuses is an error; the lines of the files before it are in the sink.
+coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
+                                                        ExportSink& sink) {
     if (!export_bootstrap_eligible(plan)) co_return false;
 
     BootstrapStores stores;
@@ -476,18 +472,22 @@ coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
                                            !schema.data.empty() &&
                                            !plan_by_path(plan));
 
-        trace::index::gzip::GzipBuildArtifacts arts;
-        bool ok = false;
+        dstd::Result<trace::index::gzip::GzipBuildArtifacts> arts =
+            trace::index::gzip::GzipBuildArtifacts{};
         trace::index::gzip::CheckpointIndexer::VisitorList visitors;
         visitors.emplace_back(driver);
         visitors.emplace_back(writer);
         co_await coro::with_scope([&](coro::Scope& scope) {
             return build_bootstrap_artifacts(scope, f.file_path,
-                                             std::move(visitors), &arts, &ok,
+                                             std::move(visitors), &arts,
                                              std::size_t{0}, source.fd);
         });
-        if (!ok) {
+        if (!arts) {
             for (auto& group : pending) co_await commit_bootstrap(group);
+            // After any other failure the scan still reads the file.
+            if (trace::index::gzip::is_refused(arts.error()))
+                co_return trace::index::gzip::read_error_of(f.file_path,
+                                                            arts.error());
             co_return false;
         }
         driver.seal();
@@ -497,7 +497,7 @@ coro::CoroTask<bool> try_export_bootstrap(const ViewPlan& plan,
             continue;
         }
         const auto filled =
-            fill_bootstrap_file(*started.build, arts, schema, bloom, rowsets);
+            fill_bootstrap_file(*started.build, *arts, schema, bloom, rowsets);
         if (!filled) {
             DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
                                      f.file_path, filled.error().message());
@@ -548,8 +548,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export(const ViewPlan& base_plan,
     const ViewPlan plan = std::move(*redirected);
     // First touch: one raw-gzip pass dumps the trace and builds its index.
     // Named, not awaited in the condition; see try_serve_aggregate_no_scan.
-    const bool bootstrapped = co_await try_export_bootstrap(plan, sink);
-    if (bootstrapped) co_return ExportStats{};
+    const auto bootstrapped = co_await try_export_bootstrap(plan, sink);
+    if (!bootstrapped.has_value()) co_return bootstrapped.error();
+    if (*bootstrapped) co_return ExportStats{};
 
     auto made = make_vdef(plan, /*for_aggregation=*/false);
     if (!made) co_return made.error();
@@ -981,23 +982,29 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
     driver.share_buffers(run->buffers);
     driver.set_parse_gate(run->admission->gate());
 
-    trace::index::gzip::GzipBuildArtifacts arts;
-    bool built = false;
+    dstd::Result<trace::index::gzip::GzipBuildArtifacts> arts =
+        trace::index::gzip::GzipBuildArtifacts{};
     trace::index::gzip::CheckpointIndexer::VisitorList visitors;
     visitors.emplace_back(driver);
     co_await coro::with_scope([&](coro::Scope& scope) {
         return build_bootstrap_artifacts(
-            scope, f.file_path, std::move(visitors), &arts, &built,
+            scope, f.file_path, std::move(visitors), &arts,
             run->admission->inflate_ways(), source.fd);
     });
-    if (!built) co_return out;
+    if (!arts) {
+        // After any other failure the scan still reads the file.
+        if (trace::index::gzip::is_refused(arts.error()))
+            co_return trace::index::gzip::read_error_of(f.file_path,
+                                                        arts.error());
+        co_return out;
+    }
     ExportStats read;
-    read.chunks_scanned = arts.members.size();
-    read.events_scanned = arts.total_lines;
+    read.chunks_scanned = arts->members.size();
+    read.events_scanned = arts->total_lines;
     counted(*plan, read);
     driver.seal();
     const auto filled =
-        fill_bootstrap_file(*started.build, arts, schema, bloom, rowsets);
+        fill_bootstrap_file(*started.build, *arts, schema, bloom, rowsets);
     if (!filled) {
         DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
                                  f.file_path, filled.error().message());

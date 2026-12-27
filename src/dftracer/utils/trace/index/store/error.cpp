@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/store/error.h>
 
@@ -27,5 +28,10 @@ dstd::Error indexer_error(IndexerErrorKind kind, dstd::StringView message,
             break;
     }
     return dstd::Error::from_format<"{}: {}">(code, prefix, message);
+}
+
+dstd::Error index_failure(dstd::PathView file, dstd::StringView why) {
+    return dstd::Error::from_format<"failed to index {}: {}">(
+        common::ErrorCode::Io, file, why);
 }
 }  // namespace dftracer::utils::trace::index::store

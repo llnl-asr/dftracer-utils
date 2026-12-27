@@ -14,6 +14,7 @@
 #include <dftracer/utils/fileio/hash/hasher_utility.h>
 #include <dftracer/utils/json/line.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
+#include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -40,9 +41,21 @@ MetadataCollectorUtility::operator()(
 
     const dstd::StringView file_path = input.file_path.str();
     if (file_path.size() <= 3 || !file_path.ends_with(".gz")) {
-        const dstd::String message = dstd::fmt<
+        dstd::String message = dstd::fmt<
             "Not a gzip trace: {} (dftracer traces must be gzip-compressed)">(
             file_path);
+        using trace::index::gzip::CheckpointIndexer;
+        using trace::index::gzip::CheckpointIndexerFactory;
+        if (CheckpointIndexerFactory::detect_format(input.file_path) !=
+            common::ArchiveFormat::Gzip) {
+            // One text for a file that the index build refuses.
+            const CheckpointIndexer::VisitorList no_visitors;
+            auto checking = trace::index::gzip::build_gzip_index_artifacts(
+                input.file_path, CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE,
+                no_visitors);
+            const auto checked = co_await std::move(checking);
+            if (!checked) message = dstd::String(checked.error().message());
+        }
         DFTRACER_UTILS_LOG_ERROR("Failed to collect metadata for {}: {}",
                                  file_path, message);
         meta.error_message = message;

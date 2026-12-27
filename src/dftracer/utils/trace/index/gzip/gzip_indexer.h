@@ -150,6 +150,14 @@ coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
     coro::Scope *scope = nullptr, const GzipMemberSlice *slice = nullptr,
     std::size_t ways = 0, MemberSink sink = {});
 
+/// True when `error` of build_gzip_index_artifacts says that the file is not
+/// gzip, so no read of it can give records.
+bool is_refused(const dstd::Error &error);
+
+/// The error of a read of `gz_path` whose build failed with `error`: one text
+/// for a refused file, whoever reads it, and `error` as it is otherwise.
+dstd::Error read_error_of(dstd::PathView gz_path, const dstd::Error &error);
+
 /// Write the file's members, restart windows and metadata into `build`, which
 /// is the one its sink had, and finish its Members extension.
 void persist_gzip_index_artifacts(trace::index::FileBuild &build,
@@ -196,6 +204,7 @@ class GzipIndexer : public CheckpointIndexer {
     std::uint64_t checkpoint_size() const override;
     std::uint64_t max_bytes() const override;
     std::uint64_t line_count() const override;
+    bool is_indexed() const override;
     bool has_damage() const override;
 
     // Lookup

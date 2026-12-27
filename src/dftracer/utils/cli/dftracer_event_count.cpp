@@ -3,8 +3,10 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -18,8 +20,10 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
+#include <dftracer/utils/plugins/host/global_plugins.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
+#include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/tables.h>
@@ -115,12 +119,22 @@ class StreamCounter {
 
     std::size_t count() const { return count_; }
     std::size_t dropped_count() const { return dropped_; }
+    /// True when the text held an object, or can be the start of a trace that
+    /// is still being written.
+    bool is_trace_text() const {
+        return count_ > 0 || has_uncounted_ ||
+               (dropped_ == 0 && (first_ == '[' || first_ == '{'));
+    }
 
     // Whole lines go into work_ because parse_lines needs SIMDJSON_PADDING
     // after them and strip_array_delimiters writes in place.
     // A line the DOM parser refuses is read on demand, as in the index build.
     // A last line with no newline is never parsed, as in the index build.
     void feed(dstd::StringView chunk) {
+        if (first_ == '\0') {
+            const dstd::StringView text = common::detail::trim_ws(chunk);
+            if (!text.empty()) first_ = text.front();
+        }
         const std::size_t cut = chunk.rfind('\n');
         if (cut == dstd::StringView::npos) {
             carry_.append(chunk);
@@ -139,6 +153,8 @@ class StreamCounter {
                 if (path_decoder_ ? root.is_object()
                                   : trace::views::detail::counts_as_event(root))
                     ++count_;
+                else
+                    has_uncounted_ |= root.is_object();
             },
             [&](dstd::StringView line, std::size_t capacity) {
                 auto parsed = document_.parse_in_place(line, capacity);
@@ -161,6 +177,8 @@ class StreamCounter {
                     ++dropped_;
                 else if (counted)
                     ++count_;
+                else
+                    has_uncounted_ = true;
             });
     }
 
@@ -175,8 +193,30 @@ class StreamCounter {
     trace::views::detail::DecodeHints hints_;
     std::size_t count_ = 0;
     std::size_t dropped_ = 0;
+    // An object that is no event, such as a metadata record.
+    bool has_uncounted_ = false;
+    // The first character that is no space, or 0.
+    char first_ = '\0';
     bool path_decoder_;
 };
+
+// The error of the index build when it refuses the open file, which gave no
+// record as plain text. A file that a format of a plugin claims is not
+// refused.
+coro::CoroTask<dstd::Result<void>> check_indexable(int fd, dstd::Path path) {
+    const auto loaded = plugins::host::ensure_global_plugins();
+    if (!loaded) co_return loaded.error();
+    const auto reader = dataframe::claim_trace_reader(path, {});
+    if (reader && !reader->is_builtin()) co_return dstd::Result<void>{};
+    const trace::index::gzip::CheckpointIndexer::VisitorList no_visitors;
+    auto building = trace::index::gzip::build_gzip_index_artifacts(
+        fd, path,
+        trace::index::gzip::CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE,
+        no_visitors, nullptr, nullptr, 1);
+    const auto built = co_await std::move(building);
+    if (!built) co_return built.error();
+    co_return dstd::Result<void>{};
+}
 
 coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
     const dstd::OpenOptions open_options;
@@ -222,6 +262,11 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
             counter.feed(
                 dstd::StringView(buf.data(), static_cast<std::size_t>(got)));
             offset += static_cast<std::uint64_t>(got);
+        }
+        if (size > 0 && !counter.is_trace_text()) {
+            auto checking = check_indexable(fd, path);
+            const auto checked = co_await std::move(checking);
+            if (!checked) co_return checked.error();
         }
     }
     if (counter.dropped_count() > 0)

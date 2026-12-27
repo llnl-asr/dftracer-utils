@@ -4,6 +4,7 @@
 #include <binaries/tool_fixture.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -20,6 +21,7 @@
 #include <string>
 
 using namespace dftracer::utils;
+using dftu_utils_test::first_capture;
 
 namespace {
 
@@ -39,15 +41,6 @@ bool read_gzip_text(dstd::CStringView path, dstd::String& out) {
     while ((n = gzread(gz, buf, sizeof(buf))) > 0)
         out.append(buf, static_cast<std::size_t>(n));
     return gzclose(gz) == Z_OK && n == 0;
-}
-
-long first_capture(dstd::StringView text, dstd::CStringView pattern) {
-    std::match_results<dstd::StringView::const_iterator> m;
-    if (std::regex_search(text.begin(), text.end(), m,
-                          std::regex(pattern.c_str())))
-        return dftu_utils_test::to_number<long>(
-            dstd::String(m[1].first, m[1].second));
-    return -1;
 }
 
 // The run tool with the one plugin found through `var`, over a trace of
@@ -138,6 +131,15 @@ TEST_SUITE("DFTracerRun") {
             f, {dftu_utils_test::cli_arg(f.trace()), other.trace, other.trace});
         CAPTURE(text);
         CHECK(first_capture(text, "events=([0-9]+)") == 57);
+    }
+
+    TEST_CASE("a run stops at a file that is not gzip, in each run") {
+        auto f = run_with_plugin("DFTRACER_UTILS_EVENT_COUNTER_PLUGIN_PATH",
+                                 "event_counter.so", 0);
+        if (!f.is_ready()) return;
+
+        dftu_utils_test::check_stops_at_not_gzip(
+            f.tool(), {"--plugin", f.at(1)}, "events=([0-9]+)");
     }
 
     TEST_CASE("duration_histogram plugin (C++ ABI) bins every event") {

@@ -37,6 +37,7 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/source.h>
+#include <dftracer/utils/trace/index/store/error.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -380,6 +381,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
     struct Pending {
         dstd::String key;
         dstd::Path file;
+        bool is_indexed;
     };
     struct Group {
         dstd::Path root;
@@ -463,7 +465,8 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
                 aggregation.emplace(f.index_path, std::move(*kept));
             }
             groups[{f.index_path, f.checkpoint_size, std::move(schema)}]
-                .push_back({std::move(key), f.file_path});
+                .push_back(
+                    {std::move(key), f.file_path, found.file.has_value()});
         }
         for (auto& k : confirmed) confirmed_files().keys().insert(std::move(k));
     }
@@ -480,11 +483,19 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
             trace::index::build::resolve_and_build_index(std::move(in))));
         if (!built) return built.error();
         const trace::index::build::ResolverResult& result = *built;
-        if (!result.failures.empty())
+        if (!result.failures.empty()) {
+            const auto& failure = result.failures.front();
+            const bool was_indexed = std::any_of(
+                pending.begin(), pending.end(), [&](const Pending& p) {
+                    return p.is_indexed && p.file == failure.file_path;
+                });
+            if (!was_indexed)
+                return trace::index::store::index_failure(failure.file_path,
+                                                          failure.message);
             return common::make_error<
                 "index of {} is stale and its rebuild failed: {}">(
-                common::ErrorCode::Io, result.failures.front().file_path.str(),
-                result.failures.front().message);
+                common::ErrorCode::Io, failure.file_path, failure.message);
+        }
         std::lock_guard<std::mutex> lock(confirmed_files().mu);
         for (auto& p : pending)
             confirmed_files().keys().insert(std::move(p.key));

@@ -201,3 +201,19 @@ TEST_CASE("the summary of a mixed folder counts plugin and trace files") {
     CHECK(output.find("Files processed: 2") != dstd::String::npos);
     CHECK(output.find("Files failed: 0") != dstd::String::npos);
 }
+
+TEST_CASE(
+    "a count stops at a file that is not gzip unless a format claims it") {
+    const Folder folder;
+    const dstd::String counter =
+        binary_named("DFTRACER_UTILS_EVENT_COUNT_PATH", "dftracer_event_count");
+    dstd::String output;
+    CHECK(exit_of(counter, {folder.file}, &output) == 1);
+    CHECK(output.find("rows.pfw.gz is not gzip") != dstd::String::npos);
+
+    ::setenv(PLUGINS_ENV, chunked_plugin().c_str(), 1);
+    const int code = exit_of(counter, {folder.file}, &output);
+    ::unsetenv(PLUGINS_ENV);
+    INFO(output.c_str());
+    CHECK(code == 0);
+}

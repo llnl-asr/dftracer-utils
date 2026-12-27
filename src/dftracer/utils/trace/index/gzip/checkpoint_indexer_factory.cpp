@@ -34,7 +34,7 @@ CheckpointIndexerFactory::try_create(dstd::PathView archive_path,
 
         case common::ArchiveFormat::Unknown:
         default:
-            DFTRACER_UTILS_LOG_ERROR(
+            DFTRACER_UTILS_LOG_DEBUG(
                 "Unsupported or unrecognized archive format for file: {}",
                 archive_path.str());
             return dstd::SharedPtr<CheckpointIndexer>();

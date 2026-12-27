@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/hasher.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/runtime/fs/fs.h>
@@ -144,8 +145,12 @@ coro::CoroTask<Files> expand_glob(coro::Scope& scope, dstd::StringView pattern,
 
         auto listing = list_dir(where);
         auto entries = co_await std::move(listing);
-        // An unreadable or missing directory is left out, as in a scan.
-        if (!entries) continue;
+        if (!entries) {
+            if (dstd::is_out_of_resources(entries.error()))
+                co_return Failure(entries.error());
+            // An unreadable or missing directory is left out, as in a scan.
+            continue;
+        }
         for (const Entry& entry : *entries) {
             const dstd::StringView name = entry.path.view().filename();
             if (is_staging(name) || dstd::fs::match_name(".dftindex*", name))
@@ -280,7 +285,11 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
         auto reading = is_glob ? expand_glob(scope, input.str(), scan)
                                : scan_directory(scope, input, scan);
         auto found = co_await std::move(reading);
-        if (!found) co_return Failure(found.error());
+        if (!found) {
+            // The stats of the inputs after this one are not read.
+            for (const auto& later : stats) later.discard();
+            co_return Failure(found.error());
+        }
         if (!check_overlap) {
             out.files = std::move(*found);
             source.file_count = out.files.size();

@@ -4,6 +4,8 @@
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -12,6 +14,7 @@
 #include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -345,6 +348,23 @@ TEST_CASE("an existing file whose name has a wildcard is taken literally") {
     Tree t;
     CHECK(t.expand_rel({"x[1].pfw.gz"}) == names({"x[1].pfw.gz"}));
     CHECK(t.expand_rel({"x[1]*"}) == names({"x1.pfw.gz"}));
+}
+
+TEST_CASE("a lack of open files at the first of two globs is an error") {
+    Tree t;
+    const dstd::Vector<dstd::Path> in{t.at("*.pfw.gz"), t.at("sub/*.pfw.gz")};
+    dstd::Optional<dstd::Error> failure;
+    Runtime rt;
+    dftu_utils_test::ok(rt.block_on(coro::named(
+        "inputs test",
+        coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
+            const dftu_utils_test::FewFiles few(0);
+            auto expanding = expand_inputs(scope, in, {});
+            auto done = co_await std::move(expanding);
+            REQUIRE_FALSE(done.has_value());
+            failure = done.error();
+        }))));
+    CHECK(dstd::is_out_of_resources(*failure));
 }
 
 TEST_CASE("a glob that matches nothing adds nothing and is not missing") {

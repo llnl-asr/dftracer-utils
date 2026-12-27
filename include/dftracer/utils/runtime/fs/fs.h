@@ -41,7 +41,8 @@ struct WalkOptions {
     dstd::Vector<dstd::String> skip_dirs;
     bool recursive = true;
     /// false: the first directory that cannot be read ends the stream with its
-    /// error. true: it is left out.
+    /// error. true: it is left out, except when the process had no file
+    /// descriptor or memory left to read it, which stays an error.
     bool skip_unreadable = false;
 };
 
@@ -56,8 +57,9 @@ struct FindOptions {
     bool with_stat = true;
     /// Stat calls in flight at most. 0 uses the concurrency of the executor.
     std::size_t limit = 0;
-    /// true: a folder that cannot be read is left out. A file whose stat fails
-    /// is found with every number 0, so the reader that opens it reports it.
+    /// true: a folder that cannot be read is left out, as in
+    /// @ref WalkOptions. A file whose stat fails is found with every number 0,
+    /// so the reader that opens it reports it.
     bool skip_unreadable = false;
 };
 

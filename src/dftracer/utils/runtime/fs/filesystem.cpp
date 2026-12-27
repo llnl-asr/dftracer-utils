@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/runtime/fs/filesystem.h>
 #include <dftracer/utils/runtime/fs/fs.h>
@@ -63,12 +64,17 @@ dstd::Expected<dstd::fs::FileStat, dstd::Error> stat_and_keep(
     return found;
 }
 
+dstd::Error list_error(dstd::PathView dir, const dstd::Error& cause) {
+    return dstd::reword_error<"Cannot read directory {}: {}">(
+        cause, dstd::Condition::Io, dir.str(), cause.message());
+}
+
 dstd::Expected<dstd::Vector<Entry>, dstd::Error> list_sync(
     dstd::PathView dir) noexcept {
     auto opened = dstd::Dir::open(dir);
     if (!opened) return dstd::Unexpected(opened.error());
     auto entries = opened->entries();
-    if (!entries) return dstd::Unexpected(entries.error());
+    if (!entries) return dstd::Unexpected(list_error(dir, entries.error()));
     dstd::Vector<Entry> listing;
     for (const dstd::DirEntry& entry : *entries) {
         FileKind kind = entry.kind;
@@ -79,9 +85,8 @@ dstd::Expected<dstd::Vector<Entry>, dstd::Error> list_sync(
         listing.push_back(Entry{dir / entry.name, kind});
     }
     if (entries->error() != 0) {
-        return dstd::Unexpected(
-            dstd::Error::from_format<"Cannot read directory: {}">(
-                dstd::Condition::Io, dir.str()));
+        return dstd::Unexpected(list_error(
+            dir, dstd::internal::errno_error(entries->error(), "readdir")));
     }
     return listing;
 }

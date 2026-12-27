@@ -1109,9 +1109,16 @@ class View : public dataframe::LazyOps<View> {
     /// ones, with the metadata records unless the record schema leaves out
     /// others too. The parts of a view that several ranks save hold these.
     View saved_records() const;
+    /// The folder that the ranks of a save fill, empty when the view has no
+    /// views root. An error when it cannot be made.
     dstd::Result<dstd::Path> materialize_dir() const;
-    /// An error too when a trace changed after @ref materialize_dir gave `dir`.
-    dstd::Result<void> register_materialized(dstd::PathView dir) const;
+    /// Publishes the parts in `written`, each named by its path or that of its
+    /// folder, and removes any other part from `dir`: it is of a save that
+    /// died. An error when `written` is empty or a linked folder holds one of
+    /// its parts and another file, before anything is removed. An error too
+    /// when a trace changed after @ref materialize_dir gave `dir`.
+    dstd::Result<void> register_materialized(
+        dstd::PathView dir, dstd::Span<const dstd::Path> written) const;
 
     /// Whether the files are dftu.table files: the plan then reads them as a
     /// table, so the trace builders (phase, time range, time buckets, group

@@ -818,24 +818,16 @@ class DaskTraceViewer:
             client.gather(futures)
             with suppress(FileNotFoundError):
                 os.remove(manifest)
-            # A part that stays would add its rows to this save. The rest of its
-            # folder stays, since plugins keep their stores there.
-            for part in list(_parts(parts, 2)):
-                if part.path in own:
-                    continue
-                folder = os.path.dirname(part.path)
-                with suppress(FileNotFoundError):
-                    os.remove(folder if os.path.islink(folder) else part.path)
 
             # A file system with no locks lets another save add or remove parts.
-            def is_mixed() -> bool:
-                return {part.path for part in _parts(parts, 2)} != own
+            def found() -> set[str]:
+                return {part.path for part in _parts(parts, 2)}
 
-            mixed = is_mixed()
+            mixed = not own <= found()
             if not mixed:
-                coord.register_materialized(mv_dir)
+                coord.register_materialized(mv_dir, sorted(own))
                 # With no manifest the view went to make room in the cache.
-                mixed = os.path.exists(manifest) and is_mixed()
+                mixed = os.path.exists(manifest) and found() != own
             if mixed:
                 with suppress(FileNotFoundError):
                     os.remove(manifest)

@@ -1928,13 +1928,15 @@ dstd::Result<SavedView> saved_view(const ScanPlan& plan) {
 }
 
 dstd::Result<void> register_materialized(const ScanPlan& plan,
-                                         dstd::PathView dir) {
+                                         dstd::PathView dir,
+                                         dstd::Span<const dstd::Path> written) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
     if (auto uncut = detail::require_uncut(*plan, "register_materialized");
         !uncut)
         return uncut.error();
-    return dftracer::utils::trace::index::cache::register_view(dir, *plan);
+    return dftracer::utils::trace::index::cache::register_view(dir, *plan,
+                                                               written);
 }
 
 dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan) {

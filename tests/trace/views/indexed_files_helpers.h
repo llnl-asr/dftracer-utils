@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
@@ -56,6 +57,17 @@ inline dftracer::utils::dstd::Path index_files(
             .build());
     return dftracer::utils::trace::internal::determine_index_path(
         gz.front(), options.index_dir);
+}
+
+// Registers every part in the folder of the saved view `dir`.
+inline dftracer::utils::dstd::Result<void> register_parts(
+    const dftracer::utils::trace::views::View& view,
+    dftracer::utils::dstd::PathView dir) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> parts;
+    for (const auto& entry : dftu_utils_test::list_dir(
+             dftracer::utils::trace::index::view_parts_dir(dir)))
+        parts.push_back(entry.path);
+    return view.register_materialized(dir, parts);
 }
 
 struct IndexedFiles {

@@ -481,7 +481,7 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
     write.build_index = true;
     write.part_size = 1024 * 1024;
     dftu_utils_test::ok(events.sink_trace(write).get());
-    dftu_utils_test::ok(events.register_materialized(saved));
+    dftu_utils_test::ok(indexed_files_helpers::register_parts(events, saved));
     CHECK(store_status(events) == DFTU_OK);
     // The saved view has the two events of the window.
     CHECK(events_read == one_scan + 2);
@@ -505,7 +505,8 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
             rank == 0 ? wide({files[0], files[1]}) : wide({files[2]});
         dftu_utils_test::ok(part.sink_trace(write).get());
     }
-    dftu_utils_test::ok(wide(files).register_materialized(ranks));
+    dftu_utils_test::ok(
+        indexed_files_helpers::register_parts(wide(files), ranks));
     const auto read = events.phase(Phase::Any).mv_source();
     REQUIRE(dftu_utils_test::ok(read).size() == 2);
     CHECK(store_status(events.phase(Phase::Any)) == DFTU_E_INVALID);
@@ -533,7 +534,8 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
             dftu_utils_test::ok(
                 reads({file}).saved_records().sink_trace(write).get());
         }
-        dftu_utils_test::ok(both.saved_records().register_materialized(apart));
+        dftu_utils_test::ok(
+            indexed_files_helpers::register_parts(both.saved_records(), apart));
         REQUIRE(dftu_utils_test::ok(both.mv_source()).size() == 2);
         return both;
     };

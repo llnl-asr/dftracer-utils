@@ -758,6 +758,7 @@ class TestDaskTraceViewer:
 
         from dftracer.utils import TraceWriteOptions
         from dftracer.utils.dask import DaskTraceViewer, _viewer
+        from dftracer.utils.errors import DFTUtilsIOError
         from dftracer.utils.trace import TraceViewer
 
         line = '{"ph":1,"name":"%s","cat":"c","pid":1,"tid":1,"ts":1,"dur":%d}\n'
@@ -901,8 +902,12 @@ class TestDaskTraceViewer:
             both.filter("dur > 2").materialize()
             assert [os.stat(source).st_ino for source in sources] == files
 
-            # A save of another layout ran while this one wrote.
-            def beside_a_save_of_two_parts(futures):
+            whole = DaskTraceViewer([path, other], str(tmp_path), client=client, files_per_task=2)
+            whole = whole.views_root(views)
+
+            # A save of another layout failed while this one wrote: its parts
+            # add no rows to this save.
+            def beside_a_save_that_lost_a_part(futures):
                 done = real_wait(futures)
                 with monkeypatch.context() as patch:
                     patch.setattr(distributed, "wait", removes_a_part)
@@ -910,14 +915,36 @@ class TestDaskTraceViewer:
                         both.filter("dur > 0").materialize()
                 return done
 
-            whole = DaskTraceViewer([path, other], str(tmp_path), client=client, files_per_task=2)
-            whole = whole.views_root(views).filter("dur > 0")
+            with monkeypatch.context() as patch:
+                patch.setattr(_viewer.fcntl, "flock", no_locks)
+                patch.setattr(distributed, "wait", beside_a_save_that_lost_a_part)
+                whole.filter("dur > 0").materialize()
+            (alone,) = pair.filter("dur > 0").mv_source()
+            assert glob.glob(os.path.join(views, "dur-gt-0*", "parts", "*", "*.gz")) == [alone]
+            with gzip.open(alone, "rt") as f:
+                saved_rows = sorted(line for line in f if '"dur"' in line)
+            traces = [gzip.open(trace, "rt").read().splitlines(True) for trace in (path, other)]
+            assert saved_rows == sorted(
+                line for lines in traces for line in lines if json.loads(line).get("dur", 0) > 0
+            )
+
+            # A save of another layout ended while this one wrote.
+            def beside_a_save_of_two_parts(futures):
+                done = real_wait(futures)
+                with monkeypatch.context() as patch:
+                    patch.setattr(distributed, "wait", real_wait)
+                    both.filter("dur > 3").materialize()
+                return done
+
             with monkeypatch.context() as patch:
                 patch.setattr(_viewer.fcntl, "flock", no_locks)
                 patch.setattr(distributed, "wait", beside_a_save_of_two_parts)
                 with pytest.raises(RuntimeError, match="another save"):
-                    whole.materialize()
-            assert not glob.glob(os.path.join(views, "dur-gt-0*", "manifest"))
+                    whole.filter("dur > 3").materialize()
+            assert not glob.glob(os.path.join(views, "dur-gt-3*", "manifest"))
+
+            def part_files(saved):
+                return glob.glob(os.path.join(saved, "parts", "**", "*.gz"), recursive=True)
 
             # A view that a caller saved with no metadata records.
             apart = str(tmp_path / "apart")
@@ -926,7 +953,7 @@ class TestDaskTraceViewer:
             plain.sink_trace(
                 os.path.join(saved, "parts", "part.pfw.gz"), options=TraceWriteOptions()
             )
-            plain.register_materialized(saved)
+            plain.register_materialized(saved, part_files(saved))
             assert len(plain.mv_source()) == 1
             assert plain.phase("any").mv_source() == []
             every = both.views_root(apart).filter("dur > 1").phase("any")
@@ -947,7 +974,9 @@ class TestDaskTraceViewer:
             named.sink_trace(
                 os.path.join(saved, "parts", "part.pfw.gz"), options=TraceWriteOptions()
             )
-            query.views_root(spelled).filter("dur > 1").register_materialized(saved)
+            query.views_root(spelled).filter("dur > 1").register_materialized(
+                saved, part_files(saved)
+            )
             assert named.mv_source() == []
             again = DaskTraceViewer([alias], str(tmp_path), client=client).views_root(spelled)
             again.filter("dur > 1").materialize()
@@ -961,10 +990,14 @@ class TestDaskTraceViewer:
             written = os.stat(source).st_ino
             wild.filter("dur > 1").materialize()
             assert os.stat(source).st_ino == written
-            query.views_root(spelled).filter("dur > 1").register_materialized(saved)
+            query.views_root(spelled).filter("dur > 1").register_materialized(
+                saved, part_files(saved)
+            )
             wild.filter("dur > 1").materialize()
             assert len(named.mv_source()) == 1
-            query.views_root(spelled).filter("dur > 1").register_materialized(saved)
+            query.views_root(spelled).filter("dur > 1").register_materialized(
+                saved, part_files(saved)
+            )
             with monkeypatch.context() as patch:
                 patch.setattr(_viewer, "_dv_materialize_shard_task", no_room)
                 with pytest.raises(OSError, match="no room"):
@@ -973,7 +1006,7 @@ class TestDaskTraceViewer:
             again.filter("dur > 1").materialize()
 
             # A caller registered a view of fewer rows in the folder.
-            by_alias.filter("dur > 100").register_materialized(saved)
+            by_alias.filter("dur > 100").register_materialized(saved, part_files(saved))
             assert named.mv_source() == []
             again.filter("dur > 1").materialize()
             assert len(named.mv_source()) == 1
@@ -1099,22 +1132,21 @@ class TestDaskTraceViewer:
 
             # A part that cannot be removed would add its rows to the next save.
             os.remove(os.path.join(folder, "manifest"))
-            os.mkdir(os.path.join(folder, "parts", "shard-7"))
-            shutil.copy(part, os.path.join(folder, "parts", "shard-7"))
-            with monkeypatch.context() as patch:
-                remove = os.remove
-
-                def refuse(path):
-                    if path.endswith(".pfw.gz"):
-                        raise PermissionError(path)
-                    remove(path)
-
-                patch.setattr(os, "remove", refuse)
-                with pytest.raises(PermissionError):
-                    DaskTraceViewer([path], str(tmp_path), client=client).views_root(views).filter(
-                        "dur > 1"
-                    ).materialize()
-            assert not os.path.exists(os.path.join(folder, "manifest"))
+            stray = os.path.join(folder, "parts", "shard-7")
+            os.mkdir(stray)
+            shutil.copy(part, stray)
+            save = DaskTraceViewer([path], str(tmp_path), client=client).views_root(views)
+            if os.geteuid() != 0:
+                os.chmod(stray, 0o555)
+                try:
+                    with pytest.raises(DFTUtilsIOError, match=f"{stray}.*Permission denied"):
+                        save.filter("dur > 1").materialize()
+                finally:
+                    os.chmod(stray, 0o755)
+                assert not os.path.exists(os.path.join(folder, "manifest"))
+            save.filter("dur > 1").materialize()
+            assert query.filter("dur > 1").mv_source() == [part]
+            assert os.listdir(stray) == []
 
     def test_pages_cover_all_events_once(self, tmp_path):
         import gzip

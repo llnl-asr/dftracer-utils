@@ -1216,10 +1216,11 @@ dstd::Result<detail::SavedView> detail::saved_view_of(const View& v) {
     return detail::scan::saved_view(*plan);
 }
 
-dstd::Result<void> View::register_materialized(dstd::PathView dir) const {
+dstd::Result<void> View::register_materialized(
+    dstd::PathView dir, dstd::Span<const dstd::Path> written) const {
     auto v = absorbed("register_materialized", Need::Any);
     if (!v) return v.error();
-    return detail::scan::register_materialized(*v, dir);
+    return detail::scan::register_materialized(*v, dir, written);
 }
 
 View View::select(dstd::Vector<dstd::String> names) const {

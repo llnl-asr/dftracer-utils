@@ -8,8 +8,10 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/hex.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
@@ -481,12 +483,12 @@ void evict_views(dstd::PathView root, dstd::PathView keep) {
               });
     auto drop = [&](const Entry& e) {
         // The caller wrote `keep` and may hold its lock.
-        dstd::File lock;
+        dstd::Result<dstd::File> lock = dstd::File{};
         const bool is_kept = e.dir.str() == keep.str();
         if (!is_kept) lock = lock_view_dir(e.dir);
-        if (!lock.is_open() && !is_kept) return;
+        if (!lock || (!lock->is_open() && !is_kept)) return;
         const auto removed = remove_view(e.dir);
-        unlock_view_dir(lock);
+        unlock_view_dir(*lock);
         if (removed) total -= e.bytes;
     };
     const auto kept =
@@ -538,6 +540,75 @@ dstd::Vector<trace::views::ViewFile> gather_view_files(dstd::PathView dir) {
             out.push_back(view_file(t, sidx));
     }
     return out;
+}
+
+// Leaves only the parts that a save wrote in the view `dir`: `written` names
+// each by its path or by the path of its folder.
+dstd::Result<void> keep_written_parts(dstd::PathView dir,
+                                      dstd::Span<const dstd::Path> written) {
+    if (written.empty())
+        return common::make_error<
+            "no parts are given for the view at {}: a save with no rows gives "
+            "its empty part">(common::ErrorCode::InvalidArgument, dir.str());
+    dstd::Vector<dstd::Path> own;
+    own.reserve(written.size());
+    for (const dstd::Path& path : written) {
+        auto real = dstd::fs::canonical(path);
+        if (!real)
+            return common::make_error<"the part {} of the view at {}: {}">(
+                common::ErrorCode::Io, path.str(), dir.str(),
+                real.error().message());
+        own.push_back(std::move(*real));
+    }
+    dstd::Vector<char> has_part(own.size(), 0);
+    dstd::Vector<dstd::Path> strays;
+    dstd::HashSet<dstd::String> own_folders;
+    dstd::HashSet<dstd::String> stray_links;
+    for (const auto& file : gather_view_files(dir)) {
+        const auto real = dstd::fs::canonical(file.file_path);
+        if (!real) return real.error();
+        bool is_own = false;
+        for (std::size_t i = 0; i < own.size(); ++i) {
+            if (own[i].str() != real->str() &&
+                own[i].str() != real->view().parent().str())
+                continue;
+            has_part[i] = 1;
+            is_own = true;
+        }
+        const dstd::Path folder(file.file_path.view().parent());
+        if (is_own) {
+            own_folders.emplace(folder.str());
+            continue;
+        }
+        // The files behind a link are not of this view, so the link goes.
+        const auto st = dstd::fs::lstat(folder);
+        if (!st) return st.error();
+        const bool is_link = st->kind == dstd::fs::FileKind::Symlink;
+        if (!is_link)
+            strays.push_back(file.file_path);
+        else if (stray_links.emplace(folder.str()).second)
+            strays.push_back(folder);
+    }
+    for (const dstd::String& link : stray_links) {
+        if (own_folders.contains(link))
+            return common::make_error<
+                "the folder {} of the view at {} is a link that holds a saved "
+                "part and other files: save the part in a folder of its own">(
+                common::ErrorCode::InvalidArgument, link, dir.str());
+    }
+    for (std::size_t i = 0; i < own.size(); ++i) {
+        if (!has_part[i])
+            return common::make_error<"{} is no part of the view at {}">(
+                common::ErrorCode::InvalidArgument, written[i].str(),
+                dir.str());
+    }
+    // The manifest speaks for the parts as they were.
+    if (!strays.empty()) strays.insert(strays.begin(), manifest_path(dir));
+    for (const dstd::Path& stray : strays) {
+        const auto removed = dstd::fs::remove(stray);
+        if (!removed.has_value()) return removed.error();
+    }
+    return {};
 }
 
 std::uint64_t total_size(dstd::Span<const trace::views::ViewFile> files) {
@@ -663,15 +734,35 @@ trace::views::detail::SavedView saved_view(
     return SavedView::Match;
 }
 
-dstd::File lock_view_dir(dstd::PathView dir) {
-    const dstd::Path path = dir / ".lock";
-    auto file = dstd::File::open(path, {.access = dstd::Access::ReadWrite,
-                                        .creation = dstd::Creation::IfNeeded,
-                                        .mode = 0666});
-    if (!file) return {};
+namespace {
+
+dstd::Result<dstd::File> open_view_lock(dstd::PathView dir,
+                                        dstd::StringView name) {
+    auto file =
+        dstd::File::open(dir / name, {.access = dstd::Access::ReadWrite,
+                                      .creation = dstd::Creation::IfNeeded,
+                                      .mode = 0666});
+    if (!file)
+        return dstd::reword_error<
+            "cannot open the lock of the saved view {}: {}">(
+            file.error(), common::ErrorCode::Io, dir, file.error().message());
+    return std::move(*file);
+}
+
+dstd::Error lock_failed(dstd::PathView dir, const dstd::Error& error) {
+    return dstd::reword_error<"cannot lock the saved view {}: {}">(
+        error, common::ErrorCode::Io, dir, error.message());
+}
+
+}  // namespace
+
+dstd::Result<dstd::File> lock_view_dir(dstd::PathView dir) {
+    auto file = open_view_lock(dir, ".lock");
+    if (!file) return file.error();
     const auto locked = file->try_lock();
-    if (!locked.has_value() || !*locked) return {};  // another builder holds it
-    return std::move(*file);  // released by unlock_view_dir
+    if (!locked.has_value()) return lock_failed(dir, locked.error());
+    if (!*locked) return dstd::File{};  // another builder holds it
+    return std::move(*file);            // released by unlock_view_dir
 }
 
 void unlock_view_dir(dstd::File& lock) {
@@ -680,19 +771,32 @@ void unlock_view_dir(dstd::File& lock) {
     lock.close().discard();
 }
 
-dstd::Path materialize_view_dir(const trace::views::detail::ViewPlan& plan) {
+dstd::Result<dstd::Path> materialize_view_dir(
+    const trace::views::detail::ViewPlan& plan) {
     const dstd::Path root = views_root(plan);
-    if (root.empty()) return {};
+    if (root.empty()) return dstd::Path{};
     dstd::Path dir = root / view_slug(plan);
-    if (!dstd::fs::create_directories(trace::index::view_parts_dir(dir))
-             .has_value()) {
-        return {};
-    }
+    const auto made =
+        dstd::fs::create_directories(trace::index::view_parts_dir(dir));
+    if (!made.has_value())
+        return common::make_error<
+            "cannot create the folder of the saved view {}: {}">(
+            common::ErrorCode::Io, dir.str(), made.error().message());
     return dir;
 }
 
 dstd::Result<void> register_view(dstd::PathView dir,
-                                 const trace::views::detail::ViewPlan& plan) {
+                                 const trace::views::detail::ViewPlan& plan,
+                                 dstd::Span<const dstd::Path> written) {
+    // Two saves that end at once would each remove the parts of the other. The
+    // saver can hold the lock of lock_view_dir(), so this is one of its own. A
+    // file system with no locks goes on without it.
+    const auto turn = open_view_lock(dir, ".register.lock");
+    if (!turn) return turn.error();
+    if (const auto locked = turn->lock();
+        !locked && !locked.error().is(dstd::Condition::Unsupported))
+        return lock_failed(dir, locked.error());
+    if (auto kept = keep_written_parts(dir, written); !kept) return kept;
     const dstd::String schema = dstd::fmt<"{:016x}">(static_cast<std::uint64_t>(
         plan.record_schema ? plan.record_schema->params_hash() : 0));
     dstd::String j = "{\n";
@@ -747,9 +851,9 @@ dstd::Result<void> register_view(dstd::PathView dir,
     auto stage = dstd::TempDir::create("manifest.tmp.", dir);
     if (!stage) return stage.error();
     const dstd::Path staged = stage->path() / MANIFEST_NAME;
-    auto written = dstd::fs::write_file(staged, j);
-    if (written) written = dstd::fs::rename(staged, manifest_path(dir));
-    if (!written) return written.error();
+    auto stored = dstd::fs::write_file(staged, j);
+    if (stored) stored = dstd::fs::rename(staged, manifest_path(dir));
+    if (!stored) return stored.error();
     if (!is_current)
         return common::make_error<
             "the view at {} was not saved: a trace changed while "
@@ -794,10 +898,10 @@ dstd::Optional<dstd::Vector<trace::views::ViewFile>> find_subsuming_view(
         // can never be served again, and nobody reads a non-matching MV.
         if (manifest_is_stale(*m)) {
             // A view whose builder holds its lock stays.
-            dstd::File lock = lock_view_dir(dir);
-            if (lock.is_open()) {
+            auto lock = lock_view_dir(dir);
+            if (lock && lock->is_open()) {
                 remove_view(dir).discard();
-                unlock_view_dir(lock);
+                unlock_view_dir(*lock);
             }
             continue;
         }

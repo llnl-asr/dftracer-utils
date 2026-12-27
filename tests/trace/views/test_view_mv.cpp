@@ -22,12 +22,14 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
+#include <trace/views/indexed_files_helpers.h>
 #include <trace/views/test_view_common.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <latch>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -296,6 +298,31 @@ std::uint64_t rollup_sig(dstd::String key) {
     return dstd::hash::xxh3_64(key);
 }
 
+// A view that two ranks save by hand.
+struct RankedSave {
+    SizedTrace t{IndexMode::Full};
+    View wide = t.view().duql("size > 100");
+    dstd::Path dir = dftu_utils_test::ok(wide.materialize_dir());
+    dstd::Path parts = dftracer::utils::trace::index::view_parts_dir(dir);
+    dstd::Path first = parts / "rank-0" / "part.pfw.gz";
+    dstd::Path second = parts / "rank-1" / "part.pfw.gz";
+
+    void write(const View& rows, const dstd::Path& part) const {
+        TraceWriteOptions opts;
+        opts.output_path = part;
+        opts.index_dir = dir;
+        opts.build_index = true;
+        const auto made = dstd::fs::create_directories(part.view().parent());
+        REQUIRE(made.has_value());
+        dftu_utils_test::ok(rows.sink_trace(opts).get());
+    }
+
+    void write_halves() const {
+        write(wide.time_range(0, 1500), first);
+        write(wide.time_range(1500, 1e9), second);
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("ViewMV") {
@@ -441,8 +468,8 @@ TEST_SUITE("ViewMV") {
         materialize_reads(gz, idx);
         REQUIRE(mv_dir_count(gz) == 1);
         const dstd::String dir = mv_root(gz);
-        dstd::File lock =
-            dftracer::utils::trace::index::cache::lock_view_dir(dir);
+        dstd::File lock = dftu_utils_test::ok(
+            dftracer::utils::trace::index::cache::lock_view_dir(dir));
         REQUIRE(lock.is_open());
 
         create_mixed_trace(mixed.env, 100, 0);
@@ -454,6 +481,36 @@ TEST_SUITE("ViewMV") {
         StringSink second;
         dftu_utils_test::ok(reads_view(gz, idx).sink_json(second).get());
         CHECK(mv_dir_count(gz) == 0);
+    }
+
+    TEST_CASE("MV - a lock that cannot be opened is an error, a held one not") {
+        MixedTrace mixed(30, 20);
+        const auto save = [&] {
+            return reads_view(mixed.gz, mixed.idx).materialize().get();
+        };
+        materialize_reads(mixed.gz, mixed.idx);
+        const dstd::Path dir(mv_root(mixed.gz));
+        dstd::fs::remove(dir / "manifest").discard();
+        const dstd::Path lock = dir / ".lock";
+        {
+            dstd::File held = dftu_utils_test::ok(
+                dftracer::utils::trace::index::cache::lock_view_dir(dir));
+            REQUIRE(held.is_open());
+            CHECK(save().has_value());
+            dftracer::utils::trace::index::cache::unlock_view_dir(held);
+        }
+        REQUIRE(dstd::fs::remove(lock).has_value());
+        REQUIRE(dstd::fs::create_directories(lock).has_value());
+        const auto failed = save();
+        REQUIRE_FALSE(failed.has_value());
+        const dstd::StringView why = failed.error().message();
+        CAPTURE(why);
+        CHECK(why.find("cannot open the lock of the saved view") !=
+              dstd::StringView::npos);
+        CHECK(why.find("irectory") != dstd::StringView::npos);
+
+        REQUIRE(dstd::fs::remove(lock).has_value());
+        CHECK(save().has_value());
     }
 
     TEST_CASE("MV - distributed materialize across shards read as one") {
@@ -516,7 +573,7 @@ TEST_SUITE("ViewMV") {
                                     .sink_trace(opts)
                                     .get());
         }
-        dftu_utils_test::ok(full().register_materialized(dir));
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(full(), dir));
         // The parts of both ranks sit under the one view root.
         dstd::Vector<dstd::String> parts;
         collect_parts(dftracer::utils::trace::index::view_parts_dir(dir),
@@ -588,7 +645,7 @@ TEST_SUITE("ViewMV") {
                 determine_index_path(sub, "")));
             REQUIRE(dstd::fs::exists(stores.back().view()).value());
         }
-        dftu_utils_test::ok(full().register_materialized(dir));
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(full(), dir));
 
         // The base changes, so the next read removes the view, and the store
         // of one rank's part cannot retire.
@@ -756,7 +813,7 @@ source: |
         opts.output_path =
             dftracer::utils::trace::index::view_parts_dir(dir) / "part.pfw.gz";
         dftu_utils_test::ok(large.sink_trace(opts).get());
-        dftu_utils_test::ok(large.register_materialized(dir));
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(large, dir));
         for (const View& v : {large, large.phase(Phase::Any)}) {
             StringSink out;
             const ExportStats read =
@@ -813,10 +870,33 @@ source: |
         check(true);
     }
 
+    TEST_CASE("MV - one of two saves of one view at once succeeds") {
+        const RankedSave save;
+        const auto& [t, wide, dir, parts, first, second] = save;
+        for (int round = 0; round < 40; ++round) {
+            save.write_halves();
+            std::atomic<int> saved{0};
+            std::latch start(2);
+            dstd::Vector<dstd::Thread> threads;
+            for (const dstd::Path* own : {&first, &second})
+                threads.emplace_back([&, own] {
+                    start.arrive_and_wait();
+                    if (wide.register_materialized(
+                            dir, dstd::Span<const dstd::Path>(own, 1)))
+                        ++saved;
+                });
+            for (auto& thread : threads) thread.join();
+            CAPTURE(round);
+            CHECK(saved == 1);
+            CHECK(dstd::fs::exists(first).value() !=
+                  dstd::fs::exists(second).value());
+        }
+    }
+
     TEST_CASE("MV - threads that register one view do not fail each other") {
-        const SizedTrace t(INDEX_MODES[0]);
-        const View wide = t.view().duql("size > 100").saved_records();
-        const dstd::Path dir = dftu_utils_test::ok(wide.materialize_dir());
+        const RankedSave save;
+        const auto& [t, wide, dir, parts, first, second] = save;
+        save.write_halves();
         // The files that a process with this id on another host writes.
         const auto theirs = [&](int n) {
             return dir / dstd::fmt<"manifest.tmp.{}.{}">(::getpid(), n);
@@ -828,7 +908,8 @@ source: |
         for (int i = 0; i < 4; ++i)
             threads.emplace_back([&] {
                 for (int n = 0; n < 50; ++n)
-                    if (!wide.register_materialized(dir)) ++failed;
+                    if (!indexed_files_helpers::register_parts(wide, dir))
+                        ++failed;
             });
         for (auto& thread : threads) thread.join();
         CHECK(failed == 0);
@@ -850,7 +931,8 @@ source: |
             opts.build_index = true;
             dftu_utils_test::ok(
                 wide.select({"ts", "name"}).sink_trace(opts).get());
-            dftu_utils_test::ok(wide.register_materialized(dir));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, dir));
             t.after_save();
             drop_manifest_key(dir, "whole");
 
@@ -918,27 +1000,12 @@ source: |
     }
 
     TEST_CASE("MV - a view that lost a part serves nothing") {
-        const SizedTrace t(IndexMode::Full);
-        const View wide = t.view().duql("size > 100");
-        const dstd::Path dir = dftu_utils_test::ok(wide.materialize_dir());
-        const dstd::Path parts =
-            dftracer::utils::trace::index::view_parts_dir(dir);
-        for (const char* rank : {"rank-0", "rank-1"}) {
-            TraceWriteOptions opts;
-            opts.output_path = parts / rank / "part.pfw.gz";
-            REQUIRE(dstd::fs::create_directories(parts / rank).has_value());
-            opts.index_dir = dir;
-            opts.build_index = true;
-            const bool first = dstd::StringView(rank) == "rank-0";
-            dftu_utils_test::ok(
-                wide.time_range(first ? 0 : 1500, first ? 1500 : 1e9)
-                    .sink_trace(opts)
-                    .get());
-        }
-        dftu_utils_test::ok(wide.register_materialized(dir));
+        const RankedSave save;
+        const auto& [t, wide, dir, parts, first, last] = save;
+        save.write_halves();
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(wide, dir));
         check_export(wide, t.over(100, false), true);
 
-        const dstd::Path last = parts / "rank-1" / "part.pfw.gz";
         SUBCASE("whole") { dftu_utils_test::ok(dstd::fs::remove(last)); }
         SUBCASE("in part") {
             const auto size = dftu_utils_test::ok(dstd::fs::file_size(last));
@@ -947,6 +1014,98 @@ source: |
         check_export(wide, t.over(100, false), false);
         CHECK(dftu_utils_test::ok(wide.materialize().get()).events_scanned > 0);
         check_export(wide, t.over(100, false), true);
+    }
+
+    TEST_CASE("MV - the parts of a save that died add no rows") {
+        const RankedSave save;
+        const auto& [t, wide, dir, parts, first, second] = save;
+        // Two ranks wrote a half each, and nothing registered them.
+        save.write_halves();
+        SUBCASE("a save by one process") {
+            dftu_utils_test::ok(wide.materialize().get());
+        }
+        SUBCASE("a save by one rank") {
+            save.write(wide, first);
+            dstd::Vector<dstd::Path> written;
+            written.push_back(first);
+            dftu_utils_test::ok(wide.register_materialized(dir, written));
+            CHECK_FALSE(dstd::fs::exists(second).value());
+        }
+        SUBCASE("a save by one rank beside a link to a folder") {
+            const dstd::Path away = t.env.dir() / "away";
+            save.write(wide, away / "part.pfw.gz");
+            dftu_utils_test::ok(dstd::fs::create_symlink(away, parts / "link"));
+            dstd::Vector<dstd::Path> written;
+            written.emplace_back(first.view().parent());
+            written.push_back(second);
+            dftu_utils_test::ok(wide.register_materialized(dir, written));
+            CHECK(dstd::fs::exists(away / "part.pfw.gz").value());
+        }
+        SUBCASE("a save that names no part") {
+            const auto none =
+                wide.register_materialized(dir, dstd::Span<const dstd::Path>());
+            REQUIRE_FALSE(none.has_value());
+            CHECK(none.error().message().find(dir.str()) !=
+                  dstd::StringView::npos);
+            CHECK(dstd::fs::exists(first).value());
+            CHECK(dstd::fs::exists(second).value());
+            return;
+        }
+        SUBCASE("a linked folder that holds a part and another file") {
+            const dstd::Path away = t.env.dir() / "away";
+            const dstd::Path link = parts / "link";
+            save.write(wide, away / "part.pfw.gz");
+            save.write(wide, away / "other.pfw.gz");
+            dftu_utils_test::ok(dstd::fs::create_symlink(away, link));
+            dstd::Vector<dstd::Path> written;
+            written.push_back(link / "part.pfw.gz");
+            const auto mixed = wide.register_materialized(dir, written);
+            REQUIRE_FALSE(mixed.has_value());
+            CHECK(mixed.error().message().find(link.str()) !=
+                  dstd::StringView::npos);
+            CHECK(dstd::fs::exists(link / "part.pfw.gz").value());
+            CHECK(dstd::fs::exists(first).value());
+            dftu_utils_test::ok(dstd::fs::remove(away / "other.pfw.gz"));
+            dftu_utils_test::ok(wide.register_materialized(dir, written));
+            CHECK_FALSE(dstd::fs::exists(first).value());
+        }
+        SUBCASE("a rank that wrote no part") {
+            dftu_utils_test::ok(dstd::fs::remove(second));
+            dstd::Vector<dstd::Path> written;
+            written.push_back(second);
+            const auto missing = wide.register_materialized(dir, written);
+            REQUIRE_FALSE(missing.has_value());
+            CHECK(missing.error().message().find(second.str()) !=
+                  dstd::StringView::npos);
+            written.back() = t.gz;
+            const auto outside = wide.register_materialized(dir, written);
+            REQUIRE_FALSE(outside.has_value());
+            CHECK(outside.error().message().find(t.gz.str()) !=
+                  dstd::StringView::npos);
+            // The part of the other rank stays.
+            CHECK(dstd::fs::exists(first).value());
+            check_export(wide, t.over(100, false), false);
+            return;
+        }
+        check_export(wide, t.over(100, false), true);
+    }
+
+    TEST_CASE("MV - a view folder that cannot be made is an error") {
+        const SizedTrace t(IndexMode::Full);
+        REQUIRE(dstd::fs::write_file(t.views, "x").has_value());
+        const View wide = t.view().duql("size > 100");
+        const auto made = dstd::fs::create_directories(t.views / "x");
+        REQUIRE_FALSE(made.has_value());
+        const dstd::String cause(made.error().message());
+        const auto check = [&](const auto& result) {
+            REQUIRE_FALSE(result.has_value());
+            const dstd::String text(result.error().message());
+            CHECK(text.find(t.views.str()) != dstd::String::npos);
+            CAPTURE(text);
+            CHECK(text.ends_with(dstd::fmt<": {}">(cause)));
+        };
+        check(wide.materialize_dir());
+        check(wide.materialize().get());
     }
 
     TEST_CASE("MV - a part of no records counts as saved") {
@@ -960,7 +1119,7 @@ source: |
         opts.compress = false;
         dftu_utils_test::ok(none.sink_trace(opts).get());
         REQUIRE(dftu_utils_test::ok(dstd::fs::file_size(part)) == 0);
-        dftu_utils_test::ok(none.register_materialized(dir));
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(none, dir));
         CHECK(dftu_utils_test::ok(none.mv_source()).size() == 1);
 
         dftu_utils_test::ok(dstd::fs::remove(part));
@@ -1005,8 +1164,8 @@ source: |
                 dftu_utils_test::ok(dstd::fs::rename(dir, volume));
                 dftu_utils_test::ok(dstd::fs::create_symlink(volume, dir));
             }
-            dftu_utils_test::ok(
-                wide(t.gz, "size>100").register_materialized(dir));
+            dftu_utils_test::ok(indexed_files_helpers::register_parts(
+                wide(t.gz, "size>100"), dir));
             check_export(wide(t.gz), t.over(100, false), true);
             dftu_utils_test::ok(dstd::fs::remove_all(dir));
             dftu_utils_test::ok(dstd::fs::remove_all(volume));
@@ -1051,7 +1210,8 @@ source: |
                         dftracer::utils::trace::index::view_parts_dir(dir))
                         .has_value());
             dftu_utils_test::ok(wide.sink_trace(opts).get());
-            dftu_utils_test::ok(wide.register_materialized(dir));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, dir));
         };
         SUBCASE("as an older version or a user names it") {
             for (const dstd::StringView name :
@@ -1081,7 +1241,8 @@ source: |
             };
             // Room for the view, and not for it twice.
             leave_room(part + 2 * size_of(archive / "manifest"));
-            dftu_utils_test::ok(wide.register_materialized(archive));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, archive));
             check_export(wide, t.over(100, false), true);
             // Another view takes the room, not that of the links alone.
             leave_room(part + part / 2);
@@ -1100,7 +1261,8 @@ source: |
                             .has_value());
             save(t.views / "a-link");
             // Its size is known once a link is resolved.
-            dftu_utils_test::ok(wide.register_materialized(outside));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, outside));
             const auto part = dftu_utils_test::ok(dstd::fs::file_size(
                 dftracer::utils::trace::index::view_parts_dir(outside) /
                 "part.pfw.gz"));
@@ -1145,7 +1307,8 @@ source: |
             }
             ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
                      dstd::to_string(2 * part).c_str(), 1);
-            dftu_utils_test::ok(wide.register_materialized(large));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, large));
             ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
             CHECK_FALSE(dstd::fs::exists(large).value());
             CHECK(dstd::fs::exists(small / "manifest").value());
@@ -1168,8 +1331,8 @@ source: |
                         theirs / "link")
                         .has_value());
             // Taken out of the text, the ".." names the other view.
-            dftu_utils_test::ok(
-                wide.register_materialized(theirs / "link" / ".."));
+            dftu_utils_test::ok(indexed_files_helpers::register_parts(
+                wide, theirs / "link" / ".."));
             check_export(wide, t.over(100, false), true);
         }
         SUBCASE("with a link to a folder that is named as another view") {
@@ -1233,7 +1396,8 @@ source: |
         const dstd::Path dir = dftu_utils_test::ok(wide.materialize_dir());
         REQUIRE(
             dstd::fs::create_directories(dir / "manifest" / "x").has_value());
-        CHECK_FALSE(wide.register_materialized(dir).has_value());
+        CHECK_FALSE(
+            indexed_files_helpers::register_parts(wide, dir).has_value());
         for (const auto& e : dftu_utils_test::list_dir(dir))
             CHECK_FALSE(e.path.view().filename().starts_with("manifest.tmp"));
     }
@@ -1250,7 +1414,8 @@ source: |
         dftu_utils_test::ok(wide.sink_trace(opts).get());
         const auto written = dstd::fs::mtime_ns(t.gz).value();
         dftu_utils_test::ok(dstd::fs::set_mtime_ns(t.gz, written + 1000));
-        CHECK_FALSE(wide.register_materialized(dir).has_value());
+        CHECK_FALSE(
+            indexed_files_helpers::register_parts(wide, dir).has_value());
 
         check_export(t.view().duql("size > 100"), t.over(100, false), false);
         CHECK(t.view_dirs().empty());
@@ -1268,13 +1433,15 @@ source: |
         dftu_utils_test::ok(data.sink_trace(opts).get());
         SUBCASE("in the folder itself") {
             // Another way to write the same folder.
-            dftu_utils_test::ok(data.register_materialized(dir / "." / ""));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(data, dir / "." / ""));
         }
         SUBCASE("in a folder that the views link to") {
             const dstd::Path moved = t.env.dir() / "moved";
             dftu_utils_test::ok(dstd::fs::rename(dir, moved));
             dftu_utils_test::ok(dstd::fs::create_symlink(moved, dir));
-            dftu_utils_test::ok(data.register_materialized(dir));
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(data, dir));
         }
 
         check_export(data, t.over(100, false), true);
@@ -1304,7 +1471,7 @@ source: |
         opts.index_dir = dir;
         opts.build_index = true;
         dftu_utils_test::ok(early.sink_trace(opts).get());
-        dftu_utils_test::ok(early.register_materialized(dir));
+        dftu_utils_test::ok(indexed_files_helpers::register_parts(early, dir));
         REQUIRE(dftu_utils_test::ok(early.mv_source()).size() == 1);
 
         dstd::Vector<dftracer::utils::dataframe::LazyFrame> plans;
@@ -1419,7 +1586,7 @@ source: |
                          ErrorCode::InvalidArgument,
                          dstd::StringView("View::materialize_dir" + why));
             expect_error(trace::views::detail::scan::register_materialized(
-                             p, t.views / "x"),
+                             p, t.views / "x", {}),
                          ErrorCode::InvalidArgument,
                          dstd::StringView("View::register_materialized" + why));
         }
@@ -1427,7 +1594,7 @@ source: |
         expect_error(
             some.materialize_dir(), ErrorCode::InvalidArgument,
             dstd::StringView("View::materialize_dir cannot follow 'select'"));
-        expect_error(some.register_materialized(t.views / "x"),
+        expect_error(indexed_files_helpers::register_parts(some, t.views / "x"),
                      ErrorCode::InvalidArgument,
                      dstd::StringView(
                          "View::register_materialized cannot follow 'select'"));

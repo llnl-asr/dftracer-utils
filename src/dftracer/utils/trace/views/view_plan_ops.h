@@ -173,7 +173,8 @@ ScanPlan saved_records(const ScanPlan& plan);
 dstd::Result<dstd::Path> materialize_dir(const ScanPlan& plan);
 dstd::Result<SavedView> saved_view(const ScanPlan& plan);
 dstd::Result<void> register_materialized(const ScanPlan& plan,
-                                         dstd::PathView dir);
+                                         dstd::PathView dir,
+                                         dstd::Span<const dstd::Path> written);
 dstd::Result<dstd::Vector<dstd::Path>> mv_source(const ScanPlan& plan);
 coro::CoroTask<dstd::Result<IndexRecords>> collect_index_records(
     ScanPlan plan, int shard_begin, int shard_end,

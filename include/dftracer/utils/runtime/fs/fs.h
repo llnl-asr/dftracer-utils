@@ -25,6 +25,9 @@ struct FoundFile {
     dstd::Path path;
     std::uint64_t size = 0;
     std::uint64_t mtime_ns = 0;
+    /// The device and inode, both 0 when the file was not stat'ed.
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
 
     /// The mtime in whole seconds, which the index stores.
     std::uint64_t mtime_seconds() const noexcept {
@@ -48,11 +51,13 @@ struct FindOptions {
     dstd::Vector<dstd::String> patterns;
     dstd::Vector<dstd::String> skip_dirs;
     bool recursive = true;
-    /// false: size and mtime_ns stay 0, except for a symlink, which needs a
-    /// stat to tell a file from a directory.
+    /// false: every number of a @ref FoundFile stays 0, except for a symlink,
+    /// which needs a stat to tell a file from a directory.
     bool with_stat = true;
     /// Stat calls in flight at most. 0 uses the concurrency of the executor.
     std::size_t limit = 0;
+    /// true: a folder that cannot be read is left out. A file whose stat fails
+    /// is found with every number 0, so the reader that opens it reports it.
     bool skip_unreadable = false;
 };
 
@@ -99,13 +104,6 @@ coro::AsyncGenerator<dstd::Expected<FoundFile, dstd::Error>> find(
 /// The results of @ref find, sorted by path.
 coro::CoroTask<dstd::Expected<dstd::Vector<FoundFile>, dstd::Error>> find_all(
     coro::Scope& scope, dstd::PathView root, FindOptions options = {});
-
-/// @ref find_all on a runtime of its own with @p threads workers and
-/// @p io_threads I/O threads, run to the end on the calling thread. For a tool
-/// whose main thread runs no executor, so the stat calls fan out over a pool.
-dstd::Expected<dstd::Vector<FoundFile>, dstd::Error> find_all_on_pool(
-    std::size_t threads, std::size_t io_threads, dstd::PathView root,
-    FindOptions options = {});
 
 /// A list of names for @ref FindOptions::patterns or @ref
 /// FindOptions::skip_dirs.

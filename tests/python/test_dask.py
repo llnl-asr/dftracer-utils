@@ -320,6 +320,108 @@ class TestDaskTraceViewer:
                 client.close()
                 cluster.close()
 
+    def test_a_file_reached_twice_is_read_once(self):
+        from dask.distributed import Client, LocalCluster
+
+        from dftracer.utils.dask import DaskTraceViewer
+        from dftracer.utils.trace import TraceViewer
+
+        with Environment(lines=100) as env:
+            files = self._cluster_files(env)
+            folder = os.path.dirname(files[0])
+            dotted = os.path.join(folder, "..", "f1", "t1.pfw.gz")
+            link = os.path.join(env.temp_dir, "link.pfw.gz")
+            os.symlink(files[0], link)
+            cluster = LocalCluster(processes=False, n_workers=1, threads_per_worker=2)
+            client = Client(cluster)
+
+            linked = os.path.join(env.temp_dir, "linked")
+            os.mkdir(linked)
+            for name in ("a.pfw.gz", "b.pfw.gz"):
+                os.symlink(files[0], os.path.join(linked, name))
+
+            def rows(viewer):
+                table = viewer.group_by("cat").agg("count").collect().to_dict()
+                (column,) = [name for name in table if name != "cat"]
+                return sum(table[column])
+
+            try:
+                one = rows(TraceViewer(files[0], index_dir=env.temp_dir))
+                assert one > 0
+                for spec, file_count in (
+                    ([folder, files[1]], 2),
+                    ([files[1], files[1]], 1),
+                    ([files[1], dotted], 1),
+                    ([folder, files[0]], 1),
+                    ([files[0], folder, files[1]], 2),
+                    ([folder, link], 1),
+                    ([linked, files[1]], 2),
+                ):
+                    # One file a task, so no shard can see the repeat.
+                    dist = DaskTraceViewer(spec, env.temp_dir, client=client, files_per_task=1)
+                    assert rows(dist) == file_count * one, spec
+                    assert rows(TraceViewer(spec, index_dir=env.temp_dir)) == file_count * one, spec
+            finally:
+                client.close()
+                cluster.close()
+
+    def test_an_input_that_only_the_workers_see_is_sent(self):
+        from dftracer.utils.dask import DaskTraceViewer
+
+        with Environment(lines=10) as env:
+            here = self._cluster_files(env)[0]
+            away = os.path.join(env.temp_dir, "away")
+            given = [os.path.join(away, "*.pfw.gz"), away, here, os.path.dirname(here)]
+            viewer = DaskTraceViewer(given, env.temp_dir)
+            assert viewer._shards() == [[path] for path in given[:3]]
+            # One worker reads them all, and drops the repeats itself.
+            whole = DaskTraceViewer(given, env.temp_dir, files_per_task=4)
+            assert whole._shards() == [given]
+            # A repeat that goes moves no other input to another worker.
+            pairs = [here, os.path.dirname(here), os.path.join(away, "b.pfw.gz"), away]
+            two = DaskTraceViewer(pairs, env.temp_dir, files_per_task=2)
+            assert two._shards() == [pairs[:1], pairs[2:]]
+            twice = [here, here, *pairs[2:]]
+            two = DaskTraceViewer(twice, env.temp_dir, files_per_task=2)
+            assert two._shards() == [[here], pairs[2:]]
+
+    def test_the_name_of_a_file_that_is_not_here(self):
+        from dftracer.utils.dask import DaskTraceViewer
+        from dftracer.utils.dftracer_utils_ext import expand_inputs, tables_among_traces
+
+        raw = os.fsdecode(b"/away/rank-\xff.pfw.gz")
+        assert expand_inputs(raw) == ([(raw, 0)], [raw], [(1, 0)])
+        assert DaskTraceViewer([raw, "/away/b.pfw.gz"])._shards() == [[raw], ["/away/b.pfw.gz"]]
+        for call in (expand_inputs, tables_among_traces):
+            with pytest.raises(ValueError, match="null"):
+                call(["/away/a.pfw.gz\0b.pfw.gz"])
+            with pytest.raises(TypeError):
+                call([123])
+
+    def test_a_name_that_is_no_utf8_is_read_beside_a_repeat(self, tmp_path):
+        from dftracer.utils.dask import DaskTraceViewer
+        from dftracer.utils.trace import TraceViewer
+
+        with Environment(lines=10) as env:
+            trace = env.create_test_gzip_file("t.pfw.gz")
+            folder = tmp_path / "odd"
+            folder.mkdir()
+            plain = str(folder / "plain.pfw.gz")
+            raw = os.fsdecode(os.fsencode(folder) + b"/rank-\xff.pfw.gz")
+            shutil.copy(trace, plain)
+            try:
+                shutil.copy(trace, raw)
+            except OSError:
+                pytest.skip("this file system takes only UTF-8 names")
+
+            def shards_of(files, files_per_task=1):
+                return DaskTraceViewer(files, files_per_task=files_per_task)._shards()
+
+            assert shards_of([str(folder), trace]) == [[str(folder)], [trace]]
+            assert shards_of([plain, str(folder)], 2) == [[plain, str(folder)]]
+            assert shards_of([plain, str(folder), trace]) == [[plain], [raw], [trace]]
+            assert TraceViewer([plain, raw], env.temp_dir)._trace_files() == [plain, raw]
+
     def test_plan_order_is_free_and_limit_applies_to_merged_rows(self):
         from dask.distributed import Client, LocalCluster
 

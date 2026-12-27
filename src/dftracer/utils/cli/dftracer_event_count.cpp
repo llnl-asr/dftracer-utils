@@ -241,24 +241,15 @@ int main(int argc, char** argv) {
 }
 
 static int run_event_count(const EventCountArgParse* cli) {
-    dstd::Path log_dir;
-    if (!cli->inputs.directory.empty()) {
-        auto absolute = cli::absolute_path(cli->inputs.directory);
-        if (!absolute) return cli::report_error(absolute.error());
-        log_dir = std::move(*absolute);
-    }
+    auto inputs = cli->inputs.absolute_paths();
+    if (!inputs) return cli::report_error(inputs.error());
     const dstd::PathView index_dir = cli->indexing.index_dir;
     const auto force = cli->indexing.force;
     const auto executor_threads = cli->runtime_args.executor_threads;
 
     Resolver resolver;
     ResolverInput resolve_input;
-    resolve_input.directory = log_dir;
-    for (const auto file : cli->inputs.files) {
-        auto absolute = cli::absolute_path(file);
-        if (!absolute) return cli::report_error(absolute.error());
-        resolve_input.files.push_back(std::move(*absolute));
-    }
+    resolve_input.inputs = std::move(*inputs);
     resolve_input.index_dir = dstd::Path(index_dir);
     resolve_input.require_checkpoints = true;
 
@@ -270,7 +261,8 @@ static int run_event_count(const EventCountArgParse* cli) {
     auto& resolve_result = *resolved;
 
     if (resolve_result.all_files.empty()) {
-        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", log_dir.str());
+        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}",
+                                 resolve_input.inputs.front());
         return 1;
     }
 

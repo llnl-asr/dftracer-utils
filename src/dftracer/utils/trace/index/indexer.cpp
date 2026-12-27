@@ -196,8 +196,6 @@ struct Indexer::Impl {
     template <class Input>
     void fill_common(Input& in,
                      dstd::Vector<runtime::fs::FoundFile> entries) const {
-        in.files.reserve(entries.size());
-        for (const auto& e : entries) in.files.emplace_back(e.path.str());
         in.entries = std::move(entries);
         in.index_dir = options.index_dir;
         in.require_checkpoints = options.checkpoints;
@@ -575,17 +573,18 @@ dstd::Result<Indexer> Indexer::open(dstd::Vector<dstd::String> paths,
     impl->options = std::move(options);
     const auto valid = validate_options(*impl);
     if (!valid) return valid.error();
-    auto expanded = impl->runtime().block_on(coro::named(
-        "indexer-open", coro::with_scope([&](coro::Scope& scope) {
-            return runtime::fs::expand_inputs(
-                scope,
-                dstd::Span<const dstd::String>(paths.data(), paths.size()));
-        })));
+    const dstd::Vector<dstd::Path> inputs(paths.begin(), paths.end());
+    auto expanded = impl->runtime().block_on(
+        coro::named("indexer-open", coro::with_scope([&](coro::Scope& scope) {
+                        return runtime::fs::expand_inputs(scope, inputs);
+                    })));
     if (!expanded) return expanded.error();
     if (!expanded->missing.empty())
         return common::make_error<"Indexer::open: no such path: {}">(
             common::ErrorCode::NotFound, expanded->missing.front().str());
-    impl->paths = std::move(expanded->files);
+    impl->paths.reserve(expanded->files.size());
+    for (auto& file : expanded->files)
+        impl->paths.push_back(std::move(file.path));
     return finish_open(std::move(impl));
 }
 

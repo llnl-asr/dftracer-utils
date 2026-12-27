@@ -557,6 +557,14 @@ TEST_SUITE("DFTracerView") {
         CHECK(sorted_lines(shaped).size() == 1);
         CHECK(shaped.find("\"count\"") != dstd::String::npos);
         CHECK(shaped.find("sum_dur") == dstd::String::npos);
+
+        dstd::String refused;
+        CHECK(run_view_stderr(v.binary,
+                              {"--group-by", "cat", "--agg", "count",
+                               dstd::String(set.str()),
+                               dstd::String((both / "a.pfw.gz").str())},
+                              v.cap, refused) == 1);
+        CHECK(refused.find("takes no file besides") != dstd::String::npos);
     }
 
     // --select projects raw (non-aggregate) events to the chosen fields,

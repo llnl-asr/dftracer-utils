@@ -486,7 +486,7 @@ TEST_CASE("a build fails when the index of one of its folders cannot be") {
     auto indexer = take(Indexer::open({str(a.str()), str(b.str())}, {}));
     CHECK_FALSE(indexer.build().has_value());
     CHECK_FALSE(default_runtime()
-                    .block_on(build::ensure_indexes_fresh({}, {a, b}, {}))
+                    .block_on(build::ensure_indexes_fresh({a, b}, {}))
                     .has_value());
 }
 

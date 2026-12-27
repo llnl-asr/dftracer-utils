@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/str_format.h>
@@ -12,7 +11,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
-#include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/new_members.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
@@ -32,40 +31,16 @@ namespace dftracer::utils::trace::views {
 
 namespace {
 
-dstd::Result<dstd::Vector<dstd::Path>> trace_files_under(dstd::PathView dir) {
-    runtime::fs::FindOptions options;
-    options.patterns =
-        runtime::fs::names_of(common::constants::indexer::INPUT_FILE_PATTERNS);
-    options.with_stat = false;
-    options.skip_unreadable = true;
-
-    auto scoped = coro::with_scope([&](coro::Scope& scope) {
-        return runtime::fs::find_all(scope, dir, options);
-    });
-    auto found = default_runtime().block_on(std::move(scoped));
-    if (!found) return found.error();
-
-    dstd::Vector<dstd::Path> out;
-    out.reserve(found->size());
-    for (auto& e : *found) out.push_back(std::move(e.path));
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
 dstd::Result<dstd::Vector<dstd::Path>> files_of(
     dstd::Span<const dstd::Path> paths) {
-    dstd::Set<dstd::Path> seen;
+    auto scoped = coro::with_scope([&](coro::Scope& scope) {
+        return runtime::fs::expand_inputs(scope, paths);
+    });
+    auto expanded = default_runtime().block_on(std::move(scoped));
+    if (!expanded) return expanded.error();
     dstd::Vector<dstd::Path> out;
-    for (const dstd::Path& p : paths) {
-        if (dstd::fs::is_directory(p).value_or(false)) {
-            auto under = trace_files_under(p);
-            if (!under) return under.error();
-            for (dstd::Path& f : *under)
-                if (seen.insert(f).second) out.push_back(std::move(f));
-        } else if (seen.insert(p).second) {
-            out.push_back(p);
-        }
-    }
+    out.reserve(expanded->files.size());
+    for (auto& file : expanded->files) out.push_back(std::move(file.path));
     return out;
 }
 

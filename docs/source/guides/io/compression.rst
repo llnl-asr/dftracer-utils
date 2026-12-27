@@ -17,8 +17,8 @@ Two CLI binaries cover the common cases.
 Parallel-compress with dftracer_pgzip
 -------------------------------------
 
-``dftracer_pgzip`` compresses every ``.pfw`` file in a directory, splitting each
-file into fixed-size chunks and compressing them in parallel as independent gzip
+``dftracer_pgzip`` compresses each ``.pfw`` file that you name and every one in a
+folder, splitting each file into fixed-size chunks and compressing them in parallel as independent gzip
 members.
 
 .. code-block:: bash
@@ -35,7 +35,7 @@ members.
      - Meaning
    * - ``PATH``
      - ``.``
-     - Files or a folder of ``.pfw`` files to compress, as arguments.
+     - ``.pfw`` files and a folder of them to compress, as arguments.
    * - ``-l``, ``--compression-level``
      - ``6``
      - Compression level (0-12).
@@ -65,7 +65,7 @@ processing.
      - Meaning
    * - ``PATH``
      - ``.``
-     - Trace files or a folder of them, as arguments.
+     - A folder of trace files, as an argument.
    * - ``-o``, ``--output``
      - ``./split``
      - Output directory for the chunks.

@@ -1100,9 +1100,7 @@ PyObject* tv_saved_view(PyObject* self, PyObject*) {
 PyObject* tv_trace_files(PyObject* self, PyObject*) {
     const auto plan = trace::views::detail::scan_plan_of(tv_of(self));
     return list_from(plan->files, [](const trace::views::ViewFile& f) {
-        const dftracer::utils::dstd::StringView text = f.file_path.str();
-        return PyUnicode_DecodeFSDefaultAndSize(
-            text.data(), static_cast<Py_ssize_t>(text.size()));
+        return fs_name_str(f.file_path.str());
     });
 }
 

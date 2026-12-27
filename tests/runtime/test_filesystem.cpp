@@ -31,6 +31,8 @@ using runtime::fs::FoundFile;
 struct MemoryStore {
     std::mutex mutex;
     dstd::HashMap<dstd::String, dstd::String> files;
+    // The file whose stat fails.
+    dstd::String broken;
     int closes = 0;
     int stats = 0;
     int lists = 0;
@@ -97,6 +99,9 @@ class MemoryFileSystem final : public FileSystem {
         std::lock_guard<std::mutex> lock(store_.mutex);
         ++store_.stats;
         const dstd::String key(path.str());
+        if (key == store_.broken)
+            co_return dstd::Unexpected(
+                dstd::Error(dstd::Condition::Io, "broken"));
         dstd::fs::FileStat info;
         const auto found = store_.files.find(key);
         if (found != store_.files.end()) {
@@ -189,6 +194,30 @@ TEST_CASE("file system: find runs on a registered file system") {
     // The base stat_batch calls stat, so every matched file came through it.
     CHECK(mounted.store.stats >= 3);
     CHECK(mounted.store.lists == 2);
+}
+
+TEST_CASE("file system: a file whose stat fails is found or ends the scan") {
+    Mounted mount;
+    mount.store.files["mem://t/a.pfw.gz"] = "aaaa";
+    mount.store.files["mem://t/b.pfw.gz"] = "bb";
+    mount.store.broken = "mem://t/b.pfw.gz";
+    Runtime runtime(2);
+    const auto scan = [&](bool skip_unreadable) {
+        return runtime.block_on(coro::with_scope([skip_unreadable](
+                                                     coro::Scope& scope) {
+            runtime::fs::FindOptions options;
+            options.skip_unreadable = skip_unreadable;
+            return runtime::fs::find_all(scope, "mem://t", std::move(options));
+        }));
+    };
+    const auto strict = scan(false);
+    REQUIRE_FALSE(strict.has_value());
+    CHECK(strict.error().is(dstd::Condition::Io));
+    const auto files = dftu_utils_test::ok(scan(true));
+    REQUIRE(files.size() == 2);
+    CHECK(files[0].size == 4);
+    CHECK(files[1].path.str() == "mem://t/b.pfw.gz");
+    CHECK(files[1].size == 0);
 }
 
 TEST_CASE("file system: read_file and write_file take short transfers") {

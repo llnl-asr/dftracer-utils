@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define PY_SSIZE_T_CLEAN
 #include <dftracer/utils/common/config.h>
-#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -31,7 +30,7 @@
 #include <dftracer/utils/python/frame/lazyframe.h>
 #include <dftracer/utils/python/plugins/plugin_host.h>
 #include <dftracer/utils/python/runtime/runtime.h>
-#include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -107,26 +106,12 @@ coro::CoroTask<void> run_host_scan(
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> inputs,
     dftracer::utils::dstd::Path index_dir, const Plugins* plugins,
     bool auto_index, PluginRun* out) {
+    auto expanding = dftracer::utils::runtime::fs::expand_inputs(scope, inputs);
+    auto expanded = co_await std::move(expanding);
+    auto found = co_await std::move(expanded);
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> files;
-    for (const auto& p : inputs) {
-        const auto is_dir = dftracer::utils::dstd::fs::is_directory(p);
-        if (is_dir.has_value() && *is_dir) {
-            dftracer::utils::runtime::fs::FindOptions options;
-            options.patterns = dftracer::utils::runtime::fs::names_of(
-                dftracer::utils::common::constants::indexer::
-                    INPUT_FILE_PATTERNS);
-            options.skip_dirs = dftracer::utils::runtime::fs::names_of(
-                dftracer::utils::common::constants::indexer::SCAN_SKIP_DIRS);
-            options.with_stat = false;
-            options.skip_unreadable = true;
-            auto found = co_await dftracer::utils::runtime::fs::find_all(
-                scope, p, std::move(options));
-            auto entries = co_await std::move(found);
-            for (auto& e : entries) files.push_back(std::move(e.path));
-        } else {
-            files.push_back(p);
-        }
-    }
+    files.reserve(found.files.size());
+    for (auto& file : found.files) files.push_back(std::move(file.path));
     std::sort(files.begin(), files.end());
     if (files.empty()) {
         auto failure =
@@ -139,7 +124,7 @@ coro::CoroTask<void> run_host_scan(
     if (auto_index) {
         auto refreshing =
             dftracer::utils::trace::index::build::ensure_indexes_fresh(
-                {}, files, index_dir);
+                files, index_dir);
         auto fresh = co_await refreshing;
         co_await std::move(fresh);
     }

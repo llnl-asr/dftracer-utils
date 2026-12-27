@@ -7,7 +7,6 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
-#include <dftracer/utils/dstd/files_with_extension.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -181,17 +180,19 @@ static int run_pgzip(const PgzipArgParse& cli) {
     const auto compression_level = cli.compression_level;
     const auto chunk_size = cli.chunk_size;
 
+    const auto inputs = cli.inputs.absolute_paths();
+    if (!inputs) return cli::report_error(inputs.error());
+    auto expanded = cli::expand_inputs_on_pool(
+        cli.runtime_args, *inputs, {.patterns = {"*.pfw"}, .recursive = false});
+    if (!expanded) return cli::report_error(expanded.error());
     dstd::Vector<dstd::Path> input_files;
-    if (!cli.inputs.directory.empty()) {
-        auto found = dstd::fs::files_with_extension(input_dir, ".pfw");
-        if (!found) return cli::report_error(found.error());
-        for (dstd::Path& file : *found) input_files.push_back(std::move(file));
-    }
-    for (const auto file : cli.inputs.files) {
-        if (file.extension() != ".pfw") continue;
-        auto absolute = cli::absolute_path(file);
-        if (!absolute) return cli::report_error(absolute.error());
-        input_files.push_back(std::move(*absolute));
+    input_files.reserve(expanded->size());
+    for (auto& file : *expanded) {
+        if (file.path.view().extension() != ".pfw") {
+            DFTRACER_UTILS_LOG_ERROR("Not a .pfw file: {}", file.path);
+            return 1;
+        }
+        input_files.push_back(std::move(file.path));
     }
 
     if (input_files.empty()) {

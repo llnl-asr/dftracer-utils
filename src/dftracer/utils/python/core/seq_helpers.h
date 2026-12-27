@@ -84,18 +84,33 @@ inline bool parse_string_seq(
     });
 }
 
-// Append the UTF-8 strings of a Python sequence to `out` as paths. Errors as
-// @ref parse_string_seq.
+// Append the file system name of the str `obj` to `out`. A name that is no
+// UTF-8 is a str as os.fsdecode makes it. False with a Python error set for any
+// other type, a NUL or a character that no name has.
+template <class Path>
+inline bool add_fs_name(PyObject* obj,
+                        dftracer::utils::dstd::Vector<Path>& out) {
+    PyObject* name = PyUnicode_EncodeFSDefault(obj);
+    if (!name) return false;
+    const dftracer::utils::dstd::StringView text(
+        PyBytes_AS_STRING(name),
+        static_cast<std::size_t>(PyBytes_GET_SIZE(name)));
+    const bool is_name = text.find('\0') == text.npos;
+    if (is_name)
+        out.emplace_back(text);
+    else
+        PyErr_SetString(PyExc_ValueError, "embedded null character");
+    Py_DECREF(name);
+    return is_name;
+}
+
+// Append the strings of a Python sequence to `out` as paths, each as
+// @ref add_fs_name reads it. `msg` is the not-a-sequence error.
 inline bool parse_path_seq(
     PyObject* obj, const char* msg,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>& out) {
     return parse_seq(obj, msg, out, [](PyObject* item, auto& paths) {
-        Py_ssize_t len = 0;
-        const char* s = PyUnicode_AsUTF8AndSize(item, &len);
-        if (!s) return false;
-        paths.emplace_back(dftracer::utils::dstd::StringView(
-            s, static_cast<std::size_t>(len)));
-        return true;
+        return add_fs_name(item, paths);
     });
 }
 
@@ -134,20 +149,10 @@ inline bool add_trace_path(
                         "a path must be a str or an os.PathLike of str");
         return false;
     }
-    Py_ssize_t len = 0;
-    const char* s = PyUnicode_AsUTF8AndSize(fs, &len);
-    if (!s) {
-        Py_DECREF(fs);
-        return false;
-    }
-    const dftracer::utils::dstd::StringView path(s,
-                                                 static_cast<std::size_t>(len));
-    if (known.find(path) == known.end()) {
-        paths.emplace_back(path);
-        known.emplace(path);
-    }
+    const bool is_added = add_fs_name(fs, paths);
     Py_DECREF(fs);
-    return true;
+    if (is_added && !known.emplace(paths.back()).second) paths.pop_back();
+    return is_added;
 }
 
 // Read the `files` argument of TraceViewer and Indexer: one path or a sequence

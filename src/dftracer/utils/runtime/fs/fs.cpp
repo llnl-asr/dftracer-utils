@@ -29,9 +29,7 @@ constexpr std::size_t STREAM_SLOTS = 256;
 constexpr std::size_t READ_CHUNK = 64 * 1024;
 
 struct Found {
-    dstd::Path path;
-    std::uint64_t size = 0;
-    std::uint64_t mtime_ns = 0;
+    FoundFile file;
     FileKind kind = FileKind::Unknown;
 };
 
@@ -105,7 +103,7 @@ coro::CoroTask<void> stat_slice(dstd::SharedPtr<WalkPlan> plan,
     dstd::Vector<dstd::PathView> paths;
     paths.reserve(count);
     for (std::size_t i = begin; i < stop; ++i) {
-        paths.push_back((*items)[i].path.view());
+        paths.push_back((*items)[i].file.path.view());
     }
     dstd::Vector<dstd::Expected<dstd::fs::FileStat, dstd::Error>> stats;
     stats.reserve(count);
@@ -127,15 +125,19 @@ coro::CoroTask<void> stat_slice(dstd::SharedPtr<WalkPlan> plan,
         Found& item = (*items)[begin + i];
         auto& found = stats[i];
         if (!found) {
-            if (!found.error().is(dstd::Condition::NotFound) &&
-                !plan->skip_unreadable) {
+            if (found.error().is(dstd::Condition::NotFound)) continue;
+            if (!plan->skip_unreadable) {
                 failure = found.error();
+            } else if (item.kind == FileKind::File) {
+                files.push_back(std::move(item));
             }
             continue;
         }
         if (found->kind != FileKind::File) continue;
-        item.size = found->size;
-        item.mtime_ns = found->mtime_ns;
+        item.file.size = found->size;
+        item.file.mtime_ns = found->mtime_ns;
+        item.file.dev = found->dev;
+        item.file.ino = found->ino;
         item.kind = FileKind::File;
         files.push_back(std::move(item));
     }
@@ -174,12 +176,12 @@ coro::CoroTask<void> walk_dir(dstd::SharedPtr<WalkPlan> plan, dstd::Path dir,
                     walk_dir(plan, entry.path, plan->channel->producer()));
             }
             if (plan->every_entry) {
-                ready.push_back(Found{std::move(entry.path), 0, 0, entry.kind});
+                ready.push_back(Found{{std::move(entry.path)}, entry.kind});
             }
             continue;
         }
         if (plan->every_entry) {
-            ready.push_back(Found{std::move(entry.path), 0, 0, entry.kind});
+            ready.push_back(Found{{std::move(entry.path)}, entry.kind});
             continue;
         }
         if (entry.kind != FileKind::File && entry.kind != FileKind::Symlink) {
@@ -189,9 +191,9 @@ coro::CoroTask<void> walk_dir(dstd::SharedPtr<WalkPlan> plan, dstd::Path dir,
             continue;
         }
         if (plan->with_stat || entry.kind == FileKind::Symlink) {
-            to_stat->push_back(Found{std::move(entry.path), 0, 0, entry.kind});
+            to_stat->push_back(Found{{std::move(entry.path)}, entry.kind});
         } else {
-            ready.push_back(Found{std::move(entry.path), 0, 0, entry.kind});
+            ready.push_back(Found{{std::move(entry.path)}, entry.kind});
         }
     }
     if (!ready.empty()) {
@@ -295,19 +297,13 @@ coro::AsyncGenerator<dstd::Expected<Entry, dstd::Error>> entries_of(
     StreamEnd stream) {
     return items_of<Entry>(std::move(stream), [](Found& found) {
         Entry entry;
-        entry.path = std::move(found.path);
+        entry.path = std::move(found.file.path);
         entry.kind = found.kind;
         return entry;
     });
 }
 
-FoundFile found_file(Found& found) {
-    FoundFile file;
-    file.path = std::move(found.path);
-    file.size = found.size;
-    file.mtime_ns = found.mtime_ns;
-    return file;
-}
+FoundFile found_file(Found& found) { return std::move(found.file); }
 
 coro::AsyncGenerator<dstd::Expected<FoundFile, dstd::Error>> files_of(
     StreamEnd stream) {

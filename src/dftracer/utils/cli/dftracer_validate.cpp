@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/lines/sources/async_streaming_gz_line_generator.h>
 #include <dftracer/utils/json/line.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
 #include <simdjson.h>
 
@@ -47,24 +48,6 @@ struct FileValResult {
     bool ok = true;
     dstd::String error;  // set when the file could not be read at all
 };
-
-// The file inputs plus a recursive trace file scan of the directory. The
-// scanner is spawned on the scope so its recursive walk fans out per
-// subdirectory (parallel readdir); sizes are not needed here.
-coro::CoroTask<dstd::Result<dstd::Vector<dstd::Path>>> collect_files(
-    coro::Scope& ctx, dstd::PathView directory,
-    const dstd::Vector<dstd::PathView>* cli_files) {
-    dstd::Vector<dstd::Path> files;
-    for (const auto f : *cli_files) files.emplace_back(f.str());
-    if (!directory.empty()) {
-        auto scanned = co_await cli::scan_directory_trace_files(
-            ctx, directory, /*recursive=*/true);
-        if (!scanned) co_return dstd::Unexpected<dstd::Error>(scanned.error());
-        files.insert(files.end(), std::make_move_iterator(scanned->begin()),
-                     std::make_move_iterator(scanned->end()));
-    }
-    co_return files;
-}
 
 // Stream every line and confirm each non-wrapper line is valid JSON. Wrapper
 // lines ("[" / "]"), blanks, and boundary artifacts are skipped, matching the
@@ -110,6 +93,17 @@ coro::CoroTask<dstd::Result<void>> validate_lines(FileValResult* result) {
     co_return dstd::Result<void>{};
 }
 
+coro::CoroTask<dstd::Result<void>> collect_files(
+    coro::Scope& scope, dstd::Vector<dstd::Path> inputs,
+    dstd::Vector<dstd::Path>* files) {
+    auto expanding =
+        runtime::fs::expand_inputs(scope, inputs, {.globs = false});
+    auto expanded = co_await std::move(expanding);
+    if (!expanded) co_return expanded.error();
+    for (auto& file : expanded->files) files->push_back(std::move(file.path));
+    co_return dstd::Result<void>{};
+}
+
 coro::CoroTask<void> validate_file(dstd::Path path, FileValResult* result) {
     result->path = std::move(path);
     auto validated = co_await validate_lines(result);
@@ -130,11 +124,10 @@ static coro::CoroTask<int> run_validate(const ValidateArgParse* cli) {
         "DFTracer Validate", cli->runtime_args,
         [cli, files, &results, executor_threads](
             coro::Scope& scope) -> coro::CoroTask<dstd::Result<void>> {
-            auto collected = co_await collect_files(
-                scope, cli->inputs.directory, &cli->inputs.files);
-            if (!collected)
-                co_return dstd::Unexpected<dstd::Error>(collected.error());
-            *files = std::move(*collected);
+            auto collecting =
+                collect_files(scope, cli->inputs.owned_paths(), files.get());
+            auto collected = co_await std::move(collecting);
+            if (!collected) co_return collected.error();
             if (files->empty()) co_return dstd::Result<void>{};
             results.resize(files->size());
             cli::parallel_for_each(

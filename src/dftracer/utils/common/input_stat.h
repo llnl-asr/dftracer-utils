@@ -22,6 +22,9 @@ struct InputFileStat {
     std::int64_t mtime = 0;
     /// Nanoseconds since the epoch, to tell two writes within one second.
     std::int64_t mtime_ns = 0;
+    /// Two paths with the same pair name one file.
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
     bool is_directory = false;
     bool is_regular_file = false;
 };
@@ -37,16 +40,23 @@ inline std::int64_t stat_mtime_ns(const struct stat& st) {
            static_cast<std::int64_t>(ts.tv_nsec);
 }
 
+inline InputFileStat input_stat_of(const dstd::fs::FileStat& st) noexcept {
+    InputFileStat out;
+    out.size = st.size;
+    out.mtime_ns = static_cast<std::int64_t>(st.mtime_ns);
+    out.mtime = out.mtime_ns / 1000000000;
+    out.dev = st.dev;
+    out.ino = st.ino;
+    out.is_directory = st.kind == dstd::fs::FileKind::Directory;
+    out.is_regular_file = st.kind == dstd::fs::FileKind::File;
+    return out;
+}
+
 /// One stat of `path`. Returns false when the path cannot be stat'ed.
 inline bool stat_path(dstd::PathView path, InputFileStat& out) {
     const auto st = dstd::fs::stat(path);
-    if (!st) return false;
-    out.size = st->size;
-    out.mtime_ns = static_cast<std::int64_t>(st->mtime_ns);
-    out.mtime = out.mtime_ns / 1000000000;
-    out.is_directory = st->kind == dstd::fs::FileKind::Directory;
-    out.is_regular_file = st->kind == dstd::fs::FileKind::File;
-    return true;
+    if (st) out = input_stat_of(*st);
+    return st.has_value();
 }
 
 /// The stat results of the paths one run has read, so an input is stat'ed once

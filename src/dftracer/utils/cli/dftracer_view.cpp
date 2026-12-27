@@ -349,7 +349,7 @@ static coro::CoroTask<dstd::Result<void>> verify_output(
     dstd::Path final_output, dstd::Path index_dir, std::size_t checkpoint_size,
     Configure&& configure, std::uint64_t expected_events, bool& verify_failed) {
     auto refreshing = dftracer::utils::trace::index::build::ensure_index_fresh(
-        {}, final_output, index_dir);
+        final_output, index_dir);
     auto fresh = co_await refreshing;
     if (!fresh) co_return fresh.error();
     ViewFile ovf = make_view_file(
@@ -520,7 +520,7 @@ static coro::CoroTask<dstd::Result<void>> refresh_indexes(
     dstd::Vector<dstd::Path> files, dstd::Path index_dir) {
     auto refreshing =
         dftracer::utils::trace::index::build::ensure_indexes_fresh(
-            {}, std::move(files), std::move(index_dir));
+            std::move(files), std::move(index_dir));
     auto fresh = co_await refreshing;
     if (!fresh) co_return fresh.error();
     co_return dstd::Result<void>{};
@@ -652,40 +652,22 @@ static bool parse_phase(dstd::StringView phase, Phase& out) {
     return true;
 }
 
-static bool collect_input_files(const ViewArgParse& cli,
-                                dstd::PathView shard_set_root,
+static bool collect_input_files(const cli::InputArgs& inputs,
+                                const cli::RuntimeArgs& runtime_args,
                                 dstd::Vector<dstd::Path>& files) {
-    const dstd::PathView directory = cli.inputs.directory;
-    if (!shard_set_root.empty()) {
-        // Self-describing: ShardedView enumerates files from each shard index.
-    } else if (!directory.empty()) {
-        if (!common::input_exists(directory)) {
-            DFTRACER_UTILS_LOG_ERROR("Directory does not exist: {}", directory);
-            return false;
-        }
-
-        auto matched =
-            cli::scan_trace_files_on_pool(cli.runtime_args, directory,
-                                          /*populate_size=*/false);
-        if (!matched) {
-            DFTRACER_UTILS_LOG_ERROR("Fatal: {}", matched.error().c_str());
-            return false;
-        }
-
-        for (const auto& entry : *matched) {
-            files.emplace_back(entry.path.str());
-        }
-        std::sort(files.begin(), files.end());
-
-        if (files.empty()) {
-            DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}", directory);
-            return false;
-        }
-    }
-    for (const auto file : cli.inputs.files) files.emplace_back(file.str());
-    if (shard_set_root.empty() && files.empty()) {
+    if (inputs.paths.empty()) {
         DFTRACER_UTILS_LOG_ERROR(
             "{}", "No files or folder specified. Use --help for usage.");
+        return false;
+    }
+    auto expanded =
+        cli::expand_inputs_on_pool(runtime_args, inputs.owned_paths(), {});
+    if (!expanded) return fatal(expanded.error());
+    files.reserve(expanded->size());
+    for (auto& entry : *expanded) files.push_back(std::move(entry.path));
+    if (files.empty()) {
+        DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}",
+                                 inputs.directory);
         return false;
     }
     return true;
@@ -1222,7 +1204,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_write(
         } else if (!no_index) {
             auto refreshing =
                 dftracer::utils::trace::index::build::ensure_index_fresh(
-                    {}, final_output, index_dir);
+                    final_output, index_dir);
             auto fresh = co_await refreshing;
             if (!fresh) co_return fresh.error();
         }
@@ -1549,7 +1531,17 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         co_return 1;
     }
 
-    if (!collect_input_files(*cli, run.shard_set_root, run.files)) co_return 1;
+    // A shard set names its files itself.
+    if (!run.shard_set_root.empty() && !cli->inputs.first_file.empty()) {
+        DFTRACER_UTILS_LOG_ERROR(
+            "A shard set answers for all of its files and takes no file "
+            "besides: {}",
+            cli->inputs.first_file);
+        co_return 1;
+    }
+    if (run.shard_set_root.empty() &&
+        !collect_input_files(cli->inputs, cli->runtime_args, run.files))
+        co_return 1;
 
     // One View over every file; the executor plans and scans them in parallel.
     run.view_files.reserve(run.files.size());

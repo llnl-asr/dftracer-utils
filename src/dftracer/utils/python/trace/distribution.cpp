@@ -23,7 +23,7 @@
 #include <dftracer/utils/python/runtime/runtime.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
 #include <dftracer/utils/python/trace/distribution.h>
-#include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/file_partition.h>
@@ -43,6 +43,7 @@ using dftracer::utils::python::core::parse_kw;
 using dftracer::utils::python::core::parse_seq;
 
 using dftracer::utils::Runtime;
+using dftracer::utils::python::core::parse_path_seq;
 using dftracer::utils::python::core::parse_string_seq;
 using dftracer::utils::runtime::fs::FoundFile;
 using dftracer::utils::trace::index::build::BatchBuilder;
@@ -56,8 +57,8 @@ using namespace dftracer::utils::trace::index::schemas::dft;
 // ---------------------------------------------------------------------------
 
 static PyObject *tables_among_traces_fn(PyObject * /*self*/, PyObject *arg) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> paths;
-    if (!parse_string_seq(arg, "paths must be a sequence of str", paths))
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> paths;
+    if (!parse_path_seq(arg, "paths must be a sequence of str", paths))
         return NULL;
     dftracer::utils::dstd::Vector<std::uint8_t> skip;
     if (!run_blocking([&] {
@@ -76,6 +77,11 @@ static PyObject *tables_among_traces_fn(PyObject * /*self*/, PyObject *arg) {
     }
     return list_from(skip,
                      [](std::uint8_t flag) { return PyBool_FromLong(flag); });
+}
+
+static PyObject *path_and_size(const FoundFile &file) {
+    return Py_BuildValue("(Nn)", fs_name_str(file.path.str()),
+                         static_cast<Py_ssize_t>(file.size));
 }
 
 static PyObject *scan_files_fn(PyObject * /*self*/, PyObject *args,
@@ -148,10 +154,43 @@ static PyObject *scan_files_fn(PyObject * /*self*/, PyObject *args,
         return NULL;
     }
 
-    return list_from(entries, [](const auto &entry) {
-        return Py_BuildValue("(sn)", entry.path.c_str(),
-                             static_cast<Py_ssize_t>(entry.size));
-    });
+    return list_from(entries, path_and_size);
+}
+
+static PyObject *expand_inputs_fn(PyObject * /*self*/, PyObject *arg) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> paths;
+    if (!dftracer::utils::python::core::parse_trace_files(arg, paths))
+        return NULL;
+    dftracer::utils::runtime::fs::ExpandedInputs expanded;
+    if (!run_blocking([&] {
+            const dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path>
+                inputs(paths.begin(), paths.end());
+            auto expanding = dftracer::utils::coro::with_scope(
+                [&](dftracer::utils::coro::Scope &scope) {
+                    return dftracer::utils::runtime::fs::expand_inputs(
+                        scope, inputs, {.with_stat = true});
+                });
+            expanded = dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::python::runtime::get_default_runtime()
+                    ->submit(std::move(expanding), "expand-inputs")
+                    .get());
+        }))
+        return NULL;
+    using Source = dftracer::utils::runtime::fs::ExpandedInputs::Source;
+    PyObject *files = list_from(expanded.files, path_and_size);
+    if (!files) return NULL;
+    PyObject *missing = str_list_from(expanded.missing);
+    if (!missing) {
+        Py_DECREF(files);
+        return NULL;
+    }
+    return Py_BuildValue("(NNN)", files, missing,
+                         list_from(expanded.sources, [](const Source &source) {
+                             return Py_BuildValue(
+                                 "(nn)",
+                                 static_cast<Py_ssize_t>(source.file_count),
+                                 static_cast<Py_ssize_t>(source.repeat_count));
+                         }));
 }
 
 // ---------------------------------------------------------------------------
@@ -276,8 +315,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
     // Unpack files.
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> files;
     {
-        if (!dftracer::utils::python::core::parse_path_seq(
-                files_obj, "files must be a sequence", files))
+        if (!parse_path_seq(files_obj, "files must be a sequence", files))
             return NULL;
     }
     if (files.empty()) Py_RETURN_NONE;
@@ -475,8 +513,8 @@ static PyObject *write_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     PyObject *shard_dirs_obj;
     if (!PyArg_ParseTuple(args, "sO", &root, &shard_dirs_obj)) return NULL;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> shard_dirs;
-    if (!dftracer::utils::python::core::parse_path_seq(
-            shard_dirs_obj, "shard_dirs must be a sequence", shard_dirs))
+    if (!parse_path_seq(shard_dirs_obj, "shard_dirs must be a sequence",
+                        shard_dirs))
         return NULL;
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
@@ -495,8 +533,8 @@ static PyObject *consolidate_shard_set_fn(PyObject * /*self*/, PyObject *args) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> shard_dirs;
     const bool has_dirs = shard_dirs_obj != Py_None;
     if (has_dirs &&
-        !dftracer::utils::python::core::parse_path_seq(
-            shard_dirs_obj, "shard_dirs must be a sequence", shard_dirs))
+        !parse_path_seq(shard_dirs_obj, "shard_dirs must be a sequence",
+                        shard_dirs))
         return NULL;
     std::size_t files = 0;
     if (!run_blocking_r(
@@ -610,6 +648,11 @@ static PyMethodDef DistributionMethods[] = {
      "-> list[(path, size)]\n"
      "Parallel directory scan returning (path, size) tuples for regular "
      "files matching the patterns."},
+    {"expand_inputs", DFTRACER_UTILS_PYCFUNCTION(expand_inputs_fn), METH_O,
+     "expand_inputs(files) -> (list[(path, size)], list[path], list[(files, "
+     "repeats)])\n"
+     "The trace files that `files` names, each once, as TraceViewer reads "
+     "them, the paths that do not exist and the counts of each input."},
     {"index_root", DFTRACER_UTILS_PYCFUNCTION(index_root_fn), METH_VARARGS,
      "index_root(index_dir) -> str\n"
      "The `.dftindex` directory that an `index_dir` argument names."},

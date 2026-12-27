@@ -47,6 +47,25 @@ class TestPlugins:
             run = plugins.run(gz)
             assert run.stats["events_scanned"] == 17
 
+    def test_run_reads_each_named_file_once(self):
+        with Environment() as env:
+            inside = env.create_dft_trace_file("in/a.pfw.gz", num_events=10)
+            other = env.create_dft_trace_file("b.pfw.gz", num_events=7)
+            folder = os.path.dirname(inside)
+            link = os.path.join(env.temp_dir, "link.pfw.gz")
+            os.symlink(inside, link)
+            dotted = os.path.join(folder, "..", "b.pfw.gz")
+            plugins = Plugins([_PLUGIN])
+
+            def scanned(*traces):
+                return plugins.run(list(traces)).stats["events_scanned"]
+
+            assert scanned(folder, other) == 17
+            assert scanned(other, other) == 7
+            assert scanned(other, dotted) == 7
+            assert scanned(folder, inside) == 10
+            assert scanned(folder, link) == 10
+
     def test_load_with_config_dict(self):
         # event_counter ignores config; this exercises the dict -> JSON ->
         # ConfigTree path end to end without error.

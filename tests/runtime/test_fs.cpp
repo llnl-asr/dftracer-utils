@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <sys/stat.h>
@@ -494,18 +495,20 @@ TEST_CASE("find_all - folders are never listed, and recursion is optional") {
     CHECK(find_names(root, {}, true).size() == 4);
 }
 
-TEST_CASE("find_all_on_pool - finds files and returns the error of a root") {
+TEST_CASE("expand_inputs_on_pool - finds files with their sizes") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
     const dstd::Path root = make_tree(dir);
-    auto found = find_all_on_pool(2, 1, root, trace_options());
+    const dstd::Path inputs[] = {root, root / "gone"};
+    auto found = expand_inputs_on_pool(2, 1, inputs, {.with_stat = true});
     REQUIRE(found.has_value());
-    CHECK(names_below(root, *found) ==
+    REQUIRE(found->missing.size() == 1);
+    CHECK(found->missing[0] == inputs[1]);
+    REQUIRE(found->files.size() == 4);
+    CHECK(found->files[0].size == 4);
+    CHECK(found->files.back().path == inputs[1]);
+    found->files.pop_back();
+    CHECK(names_below(root, found->files) ==
           expected_names({"a.pfw.gz", "sub/c.pfw.gz", "sub/deep/d.pfw.gz"}));
-    CHECK((*found)[0].size == 4);
-
-    auto missing = find_all_on_pool(2, 1, root / "gone");
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
 }
 
 TEST_CASE("mtime_seconds - drops the fraction of a second") {

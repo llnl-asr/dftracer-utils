@@ -125,6 +125,45 @@ TEST_SUITE("DFTracerPgzip") {
         CHECK(!dstd::fs::exists(pfw1).value());
     }
 
+    TEST_CASE("a folder and files are compressed, each file once") {
+        auto binary = find_pgzip_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_pgzip");
+
+        dftu_utils_test::OneTrace one(15, true);
+        const dstd::Path sub = one.env.dir() / "sub";
+        REQUIRE(dstd::fs::create_directories(sub).has_value());
+        const dstd::Path other = sub / "other.pfw";
+        REQUIRE(dstd::fs::copy_file(one.trace, other,
+                                    dstd::fs::CopyMode::FailIfExists)
+                    .has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            binary, {dstd::String(one.env.dir().str()), one.trace,
+                     dftu_utils_test::cli_arg(other),
+                     dftu_utils_test::cli_arg(sub / ".." / "sub" / "other.pfw"),
+                     "--disable-watchdog"});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        CHECK(dftu_utils_test::has(result.text, "  Files: 2\n"));
+        CHECK(dstd::fs::exists(one.trace + ".gz").value());
+        CHECK(dstd::fs::exists(sub / "other.pfw.gz").value());
+    }
+
+    TEST_CASE("a named file that is not a .pfw file is an error") {
+        auto binary = find_pgzip_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_pgzip");
+
+        dftu_utils_test::OneTrace one(15, true);
+        const dstd::Path notes = one.env.dir() / "notes.txt";
+        REQUIRE(dstd::fs::write_file(notes, "x\n").has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            binary,
+            {one.trace, dftu_utils_test::cli_arg(notes), "--disable-watchdog"});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 1);
+        CHECK(dftu_utils_test::has(result.text, "notes.txt"));
+        CHECK(dstd::fs::exists(notes).value());
+    }
+
     TEST_CASE("empty directory succeeds with nothing to do") {
         auto binary = find_pgzip_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_pgzip");

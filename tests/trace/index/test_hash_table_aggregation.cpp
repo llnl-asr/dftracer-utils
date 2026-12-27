@@ -55,7 +55,7 @@ TEST_SUITE("hash_table_aggregation") {
         gzip_member_helpers::write_single_member(gz, make_trace_with_fh(50));
 
         trace::index::build::ResolveAndBuildInput input;
-        input.directory = dir.str();
+        input.inputs.push_back(dir);
         input.index_dir = index_dir;
         input.require_checkpoints = true;
         input.require_bloom = false;

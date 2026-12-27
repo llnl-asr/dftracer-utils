@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
+from itertools import islice
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +41,7 @@ from .._dataframe import DataFrame, PhaseArg, TimeUnitArg
 from .._discover import _without_tables
 from .._enums import coerce_bytes, coerce_duration
 from .._sink import TraceWriteOptions
-from ..dftracer_utils_ext import NUM_SHARDS
+from ..dftracer_utils_ext import NUM_SHARDS, expand_inputs
 from ..trace._index_records import IndexRecords
 from ..trace._viewer import TraceViewer
 from ._workers import _require_workers
@@ -349,6 +350,10 @@ class DaskTraceViewer:
     Dask ships them (buffer-shared for threaded workers, Arrow-serialized across
     processes). Single-node callers should use TraceViewer directly - Dask only
     distributes across workers/nodes.
+
+    A path that the client and a worker both have must name the same files for
+    both, as on a shared file system. One that only the workers have is read
+    there.
     """
 
     def __init__(
@@ -456,10 +461,29 @@ class DaskTraceViewer:
         return self._agg_clone(replace(self._plan, auto_numeric=True))
 
     def _shards(self) -> list[list[str]]:
-        # Before the split: a shard of tables only would read them as a table.
+        # A shard sees neither the tables nor the repeats of another, so they
+        # go here. An input with no repeat stays as it is given, since only the
+        # workers may have its files, which drop the repeats in their shard.
         files = _without_tables(self._files)
+        own = {path: [path] for path in files}
         step = max(1, self._files_per_task)
-        return [files[i : i + step] for i in range(0, len(files), step)]
+        if len(files) > step:
+            found, _, sources = expand_inputs(list(own))
+            names = (path for path, _ in found)
+            for given, (file_count, repeat_count) in zip(own, sources):
+                read = list(islice(names, file_count))
+                if repeat_count:
+                    own[given] = read
+            if any(repeat_count for _, repeat_count in sources):
+                traces = set(_without_tables([path for read in own.values() for path in read]))
+                own = {given: [p for p in read if p in traces] for given, read in own.items()}
+        # A path given again has an empty slot, so no other changes its shard.
+        slots = [own.pop(path, []) for path in files]
+        shards = [
+            [path for read in slots[i : i + step] for path in read]
+            for i in range(0, len(slots), step)
+        ]
+        return [shard for shard in shards if shard]
 
     def _resolve_client(self) -> Client:
         if self._client is not None:
@@ -774,6 +798,8 @@ class DaskTraceViewer:
                 traces = {folder: traces_of(s) for folder, s in open_shards.items()}
                 if traces and traces_of(self._files) != given:
                     raise RuntimeError(_CHANGED)
+            if known.difference(*(traces.get(folder, s) for folder, s in shards.items())):
+                raise RuntimeError(_CHANGED)
             futures = [
                 client.submit(
                     _dv_materialize_shard_task,

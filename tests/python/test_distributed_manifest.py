@@ -280,6 +280,33 @@ class TestDistributedIndexIdempotent:
             assert part["total_files"] == 3
             assert sum(part["per_worker"]) == 1
 
+    def test_a_file_reached_twice_is_built_once(self):
+        with Environment(lines=50) as env:
+            inside = env.create_dft_trace_file_with_pid("in/a.pfw.gz", 1, 100)
+            other = env.create_dft_trace_file_with_pid("b.pfw.gz", 2, 100)
+            folder = os.path.dirname(inside)
+            link = os.path.join(env.temp_dir, "link.pfw.gz")
+            os.symlink(inside, link)
+            dotted = os.path.join(folder, "..", "b.pfw.gz")
+            for n, (files, total) in enumerate(
+                [
+                    ([folder, other], 2),
+                    ([other, other], 1),
+                    ([other, dotted], 1),
+                    ([folder, inside], 1),
+                    ([folder, link], 1),
+                ]
+            ):
+                built = self._run(files, os.path.join(env.temp_dir, f"idx{n}", ".dftindex"))
+                assert built["total_files"] == total
+                assert sum(built["per_worker"]) == total
+
+    def test_a_missing_file_is_named(self):
+        with Environment(lines=50) as env:
+            files, index_path = self._setup(env, [1])
+            with pytest.raises(FileNotFoundError, match="gone"):
+                self._run([*files, os.path.join(env.temp_dir, "gone.pfw.gz")], index_path)
+
     def test_force_reparses_all(self):
         with Environment(lines=50) as env:
             files, index_path = self._setup(env, [1, 2])

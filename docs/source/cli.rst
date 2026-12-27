@@ -102,7 +102,9 @@ before any tool parses its arguments, so their formats are known to
 
 **Inputs** (``DirectoryArgs`` / ``FilesArgs``)
 
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing trace files
+- ``<path>...``: Positional inputs, trace files and at most one folder mixed. Every one of them is read.
+  A file that is reached twice counts once: named twice, named and in the folder, or named through a link.
+  ``dftracer_index``, ``dftracer_split``, ``dftracer_server`` and ``dftracer_gen_dlio_config`` take one folder and refuse files.
 
 **Logging**
 
@@ -201,7 +203,7 @@ dftracer_split
 **Options:**
 
 - ``--app-name <name>``: Application name for output files (default: app)
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
+- ``<path>``: One folder. A file is refused with an error. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
 - ``-o, --output <dir>``: Output directory for split files (default: ./split)
 - ``--chunk-size <bytes>``: Output file size, approximate **compressed** on-disk size, with a unit (default: 4MB, e.g. ``512KB``, ``4MB``)
 - ``--compress``: Compress output files with gzip (a value-less flag;
@@ -329,7 +331,7 @@ dftracer_pgzip
 
 **Options:**
 
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing .pfw files (default: .)
+- ``<path>...``: Positional inputs, ``.pfw`` files and a folder of them mixed (default: .). A named file that does not end in ``.pfw`` is refused
 - ``--compression-level <0-12>``: Compression level (default: 6)
 - ``--chunk-size <bytes>``: Gzip member size: a member ends at the first line end after this many uncompressed bytes, and members are compressed in parallel (default: 4194304 B / 4 MB). A last line without a newline is kept as is.
 - ``--executor-threads <count>``: Number of worker threads for parallel processing (default: number of CPU cores)
@@ -365,7 +367,7 @@ dftracer_server
 
 - ``-b, --bind <address>``: Bind address (default: 127.0.0.1; use 0.0.0.0 to expose on all interfaces)
 - ``-p, --port <number>``: Listen port (default: 8080)
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Directory containing trace files [required]
+- ``<path>``: One folder. A file is refused with an error. Directory containing trace files [required]
 - ``--index-dir <path>``: Directory for root-local ``.dftindex`` stores (default: the input folder)
 - ``--token <token>``: Optional access token; when set, every request must
   supply it via ``?token=`` or an ``Authorization: Bearer <token>`` header
@@ -547,7 +549,7 @@ dftracer_index
 
 **Options:**
 
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
+- ``<path>``: One folder. A file is refused with an error. Input directory containing gzip trace files (every ``*.gz`` file), read with all of its subfolders (default: .)
 - ``--dimensions <dims>``: Comma-separated args fields to index by name, nested ones included (e.g., level,mode,io.size)
 - ``--schema <id>``: Record schema of every trace: a registered id, such as ``dftracer`` or ``generic`` (default: detected per file from its first lines)
 - ``--memory-budget <bytes>``: Bytes the build may hold at once.
@@ -657,7 +659,7 @@ are present.
 
 **Options:**
 
-- ``<path>...``: Positional inputs, trace files and a folder mixed. Input directory containing .pfw.gz traces (default: .)
+- ``<path>``: One folder. A file is refused with an error. Input directory containing .pfw.gz traces (default: .)
 - ``-o, --output <path>``: Output path for the DLIO YAML config [required]
 - ``--max-bound-percentile <pct>``: Initial max_bound percentile, 0-100 (default: 95)
 - ``--simulation-iterations <n>``: Max simulator iterations for percentile refinement (default: 5)

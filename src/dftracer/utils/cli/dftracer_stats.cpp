@@ -58,8 +58,7 @@ using dftracer::utils::trace::index::schemas::dft::ChunkStatistics;
 using duql::Query;
 
 struct StatsConfig {
-    dstd::Path directory;
-    dstd::Vector<dstd::Path> files;
+    dstd::Vector<dstd::Path> inputs;
     dstd::Path index_dir;
     bool json_output = false;
     std::uint64_t top_n = 0;
@@ -72,6 +71,13 @@ struct StatsConfig {
     dstd::Vector<dstd::String> filter_cats;
     dstd::Vector<dstd::String> group_by;
     StatisticsQueryType report_type = StatisticsQueryType::Summary;
+
+    /// What the heading of a total over every file names.
+    dstd::Path total_name() const {
+        if (inputs.size() < 2) return inputs.empty() ? dstd::Path() : inputs[0];
+        return dstd::Path(
+            dstd::fmt<"{} and {} more">(inputs[0], inputs.size() - 1));
+    }
 };
 
 class StatsArgParse : public dftracer::utils::cli::ArgParse {
@@ -100,9 +106,7 @@ class StatsArgParse : public dftracer::utils::cli::ArgParse {
     }
 
     bool to_config(StatsConfig& config) const {
-        config.directory = dstd::Path(inputs.directory);
-        for (const auto file : inputs.files)
-            config.files.emplace_back(file.str());
+        config.inputs = inputs.owned_paths();
         config.index_dir = dstd::Path(indexing.index_dir);
         config.json_output = json_output;
         config.top_n = top_n;
@@ -916,7 +920,7 @@ static coro::CoroTask<int> run_detailed_stats(
         std::printf("Consolidated Detailed (%zu files)\n", files_ptr->size());
         std::printf("==========================================\n");
         dstd::HashMap<dstd::String, dstd::String> no_resolutions;
-        print_text_detailed(config_ptr->directory, *aggregate_detailed,
+        print_text_detailed(config_ptr->total_name(), *aggregate_detailed,
                             aggregate_detailed->chunks_scanned +
                                 aggregate_detailed->chunks_skipped,
                             config_ptr->top_n, no_resolutions);
@@ -1160,7 +1164,7 @@ static coro::CoroTask<AggregateStatsResult> run_aggregate_stats(
     dstd::Span<const ResolverResult::Failure> failures) {
     auto agg = dstd::make_unique<AggregateStatsResult>();
     agg->total.success = true;
-    agg->total.file_path = config_ptr->directory;
+    agg->total.file_path = config_ptr->total_name();
 
     const bool needs_per_file_results = config_ptr->json_output;
     dstd::HashMap<dstd::StringView, dstd::StringView> why_failed;
@@ -1289,8 +1293,7 @@ static coro::CoroTask<dstd::Result<int>> run_stats(const StatsArgParse* args) {
         common::ScopedTimer timer(stages, "collect_and_classify");
         if (config.no_auto_index) {
             ResolverInput input;
-            input.files = std::move(config.files);
-            input.directory = config.directory;
+            input.inputs = config.inputs;
             input.index_dir = config.index_dir;
             Resolver resolver;
             auto resolved = co_await resolver(std::move(input));
@@ -1309,8 +1312,7 @@ static coro::CoroTask<dstd::Result<int>> run_stats(const StatsArgParse* args) {
             inputs = std::move(*resolved);
         } else {
             ResolveAndBuildInput input;
-            input.files = std::move(config.files);
-            input.directory = config.directory;
+            input.inputs = config.inputs;
             input.index_dir = config.index_dir;
             input.checkpoint_size = config.checkpoint_size;
             input.parallelism = config.executor_threads;
@@ -1325,12 +1327,12 @@ static coro::CoroTask<dstd::Result<int>> run_stats(const StatsArgParse* args) {
     }
     const std::size_t file_count = inputs.all_files.size();
     if (file_count == 0) {
-        if (config.directory.empty())
+        if (config.inputs.empty())
             DFTRACER_UTILS_LOG_ERROR(
                 "{}", "No files or directory specified. Use --help for usage.");
         else
             DFTRACER_UTILS_LOG_ERROR("No trace files found in: {}",
-                                     config.directory);
+                                     config.inputs.front());
         co_return 1;
     }
 

@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <system_error>
 
 namespace dftracer::utils::trace::index::build {
@@ -113,7 +114,6 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
 
     Resolver resolver;
     ResolverInput resolve_input;
-    resolve_input.directory = std::move(input.directory);
     resolve_input.files = std::move(input.files);
     resolve_input.entries = std::move(input.entries);
     resolve_input.index_dir = input.index_dir;
@@ -340,7 +340,6 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                 scratch.reset();
                 input.files = result.all_files;
                 input.entries.clear();
-                input.directory = {};
                 input.force_rebuild = false;
                 auto again = co_await resolve_and_build_once(std::move(input));
                 co_return again;
@@ -406,30 +405,34 @@ coro::CoroTask<dstd::Result<IndexWork>> files_needing_index(
     co_return work;
 }
 
-coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
-    dstd::Path directory, dstd::Vector<dstd::Path> files, dstd::Path index_dir,
-    bool force_rebuild) {
-    ResolveAndBuildInput in;
-    in.directory = std::move(directory);
-    in.files = std::move(files);
-    in.index_dir = std::move(index_dir);
+namespace {
+
+coro::CoroTask<dstd::Result<void>> ensure_fresh(ResolveAndBuildInput in) {
     in.require_checkpoints = true;
-    in.force_rebuild = force_rebuild;
     auto built = co_await resolve_and_build_index(std::move(in));
     if (!built) co_return built.error();
     co_return dstd::Result<void>{};
 }
 
-coro::CoroTask<dstd::Result<void>> ensure_index_fresh(dstd::Path directory,
-                                                      dstd::Path file,
+}  // namespace
+
+coro::CoroTask<dstd::Result<void>> ensure_indexes_fresh(
+    dstd::Vector<dstd::Path> files, dstd::Path index_dir, bool force_rebuild) {
+    ResolveAndBuildInput in;
+    in.files = std::move(files);
+    in.index_dir = std::move(index_dir);
+    in.force_rebuild = force_rebuild;
+    return ensure_fresh(std::move(in));
+}
+
+coro::CoroTask<dstd::Result<void>> ensure_index_fresh(dstd::Path input,
                                                       dstd::Path index_dir,
                                                       bool force_rebuild) {
-    dstd::Vector<dstd::Path> files;
-    if (!file.empty()) files.push_back(std::move(file));
-    auto fresh =
-        co_await ensure_indexes_fresh(std::move(directory), std::move(files),
-                                      std::move(index_dir), force_rebuild);
-    co_return fresh;
+    ResolveAndBuildInput in;
+    in.inputs.push_back(std::move(input));
+    in.index_dir = std::move(index_dir);
+    in.force_rebuild = force_rebuild;
+    return ensure_fresh(std::move(in));
 }
 
 namespace {
@@ -445,17 +448,18 @@ bool mentions_corruption(dstd::StringView text) {
 // the caller with the index directories named. Any other error is passed on.
 coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_index(
     ResolveAndBuildInput input) {
-    // The files of a directory are found once, here, so the roots they write
-    // to are known before the first lock and the resolver does not walk again.
-    if (input.entries.empty() && input.files.empty() &&
-        !input.directory.empty()) {
-        auto walking = coro::with_scope([&](coro::Scope& scope) {
-            return find_input_files(scope, input.directory);
+    // The files are found once, here, so the roots they write to are known
+    // before the first lock and the resolver does not walk again.
+    if (!input.inputs.empty()) {
+        auto finding = coro::with_scope([&](coro::Scope& scope) {
+            return find_input_files(scope, input.inputs);
         });
-        auto found = co_await std::move(walking);
+        auto found = co_await std::move(finding);
         if (!found) co_return found.error();
-        input.entries = std::move(*found);
-        input.directory = {};
+        input.entries.insert(input.entries.end(),
+                             std::make_move_iterator(found->begin()),
+                             std::make_move_iterator(found->end()));
+        input.inputs.clear();
     }
     dstd::Set<dstd::Path> roots;
     for (const auto& file : input.files)

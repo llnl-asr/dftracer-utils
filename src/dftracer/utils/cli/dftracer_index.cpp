@@ -250,7 +250,8 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
         stage_start = now;
     };
 
-    auto scanned = cli::scan_trace_files_on_pool(cli->runtime_args, log_dir);
+    auto scanned = cli::expand_inputs_on_pool(
+        cli->runtime_args, dstd::Span<const dstd::Path>(&log_dir, 1));
     if (!scanned) co_return cli::report_error(scanned.error());
     auto matched_entries = std::move(*scanned);
 

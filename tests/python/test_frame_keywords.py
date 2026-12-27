@@ -24,7 +24,7 @@ OLD_KEYWORDS = [
     ("DataFrame", "__arrow_c_stream__", ("requested_schema",)),
     ("DataFrame", "column_index", ("name",)),
     ("DataFrame", "partition_id", ("keys", "n_parts")),
-    ("TraceViewer", "register_materialized", ("dir",)),
+    ("TraceViewer", "register_materialized", ("dir", "written")),
 ]
 
 # Forwarders deleted with no argument besides self.

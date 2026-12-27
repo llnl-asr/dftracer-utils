@@ -339,6 +339,7 @@ A saved row view holds whole records, also after a ``.select``, so it serves eac
 Unless ``.phase`` names one phase, it holds the metadata records too and serves reads with and without them.
 A view of a part of the rows, after ``.head`` or a skip, is refused with an error.
 A Dask save waits for another save of the same view, but on a file system with no file locks it cannot, so save a view from one process at a time there.
+A save that cannot make the folder of the view or open its lock is an error, and one that meets another save of the same view leaves the work to that one.
 ``.materialize`` returns a ``coro::CoroTask<ExportStats>``.
 ``co_await`` it, or call ``.get()`` outside a coroutine.
 
@@ -356,7 +357,7 @@ coordinator publishing the result:
 1. The coordinator (a ``View`` over the **full** file set, with the query's
    filters/plan applied) calls ``materialize_dir()`` to create and return the
    shared view root (empty if the view has no views anchor; see
-   ``.views_root()``). A ``select`` is refused with an error, because a view
+   ``.views_root()``). A folder that cannot be made is an error. A ``select`` is refused with an error, because a view
    holds whole records.
 2. Each rank exports its own slice of files' filtered events into a rank
    subdir of that view's parts dir, e.g. via ``sink_trace`` with
@@ -364,8 +365,13 @@ coordinator publishing the result:
    ``<dir>/parts/shard-<rank>/part.pfw.gz``. Every rank indexes into the
    one view root, so the view holds a single index of all its parts.
 3. Once every rank has finished, the coordinator calls
-   ``register_materialized(dir)`` to write the manifest describing the full
-   base file set. A later matching read gathers the parts across all subdirs.
+   ``register_materialized(dir, written)`` to write the manifest describing the
+   full base file set. ``written`` names the parts of this save, each by its path
+   or by the path of its rank subdir. Any other part in the folder is of a save
+   that died, so it is removed and its rows are not counted twice. A name with no
+   part is an error, as is an empty ``written``: a rank with no rows gives its
+   empty part. A linked rank subdir that holds a part and another file is an error too.
+   A later matching read gathers the parts across all subdirs.
    When a trace changed since step 1 this is an error, and the view serves no
    read.
 
@@ -392,11 +398,14 @@ Either way it is the folder that ``materialize()`` fills, and ``materialize()`` 
        .get();
 
    // Coordinator, after every rank has finished exporting:
-   coordinator.register_materialized(mv_dir);
+   dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> written;
+   for (int rank = 0; rank < rank_count; ++rank)
+       written.emplace_back(mv_dir + "/parts/shard-" + std::to_string(rank));
+   coordinator.register_materialized(mv_dir, written);
 
 In Python the same steps are ``TraceViewer.materialize_dir()``,
 ``TraceViewer.sink_trace(path)`` and
-``TraceViewer.register_materialized(dir)``. Either way it is a building block
+``TraceViewer.register_materialized(dir, written)``. Either way it is a building block
 for a caller-driven distributed materialize (the caller owns rank coordination
 and the barrier between steps 2 and 3, same as the distributed patterns in
 :doc:`../scale/distributed-aggregation`).

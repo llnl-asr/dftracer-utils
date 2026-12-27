@@ -1271,16 +1271,18 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
             co_return uncut.error();
         if (dftracer::utils::trace::index::cache::view_is_fresh(stored))
             co_return ExportStats{};  // already built
-        const dstd::Path dir =
+        auto made =
             dftracer::utils::trace::index::cache::materialize_view_dir(stored);
+        if (!made) co_return made.error();
+        const dstd::Path dir = std::move(*made);
         if (dir.empty()) co_return ExportStats{};
         // Single-flight: one builder per view root. A loser skips - the winner
         // produces the MV. Re-check freshness under the lock in case the winner
         // just finished.
-        dstd::File lock =
-            dftracer::utils::trace::index::cache::lock_view_dir(dir);
-        if (!lock.is_open()) co_return ExportStats{};
-        ViewDirLock lock_guard(std::move(lock));
+        auto lock = dftracer::utils::trace::index::cache::lock_view_dir(dir);
+        if (!lock) co_return lock.error();
+        if (!lock->is_open()) co_return ExportStats{};
+        ViewDirLock lock_guard(std::move(*lock));
         if (dftracer::utils::trace::index::cache::view_is_fresh(stored))
             co_return ExportStats{};
         constexpr std::uint64_t DEFAULT_PART_SIZE = 128ull * 1024 * 1024;
@@ -1297,8 +1299,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
         auto exported = co_await run_export_trace(stored, opts, progress);
         if (!exported) co_return exported.error();
         if (auto registered =
-                dftracer::utils::trace::index::cache::register_view(dir,
-                                                                    stored);
+                dftracer::utils::trace::index::cache::register_view(
+                    dir, stored,
+                    dstd::Span<const dstd::Path>(&opts.output_path, 1));
             !registered)
             co_return registered.error();
         co_return *exported;

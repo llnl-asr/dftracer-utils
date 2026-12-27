@@ -760,6 +760,19 @@ class TestTraceViewer:
             assert stdio_count() == base
             assert stdio_view().statistics()["duration_count"] == base_stats["duration_count"]
 
+    def test_register_materialized_needs_a_part(self, tmp_path):
+        with Environment(lines=200) as env:
+            view = TraceViewer(_indexed(env)).filter('cat == "STDIO"').views_root(str(tmp_path))
+            view = view.saved_records()
+            folder = view.materialize_dir()
+            part = os.path.join(folder, "parts", "shard-0", "part.pfw.gz")
+            view.sink_trace(part)
+            with pytest.raises(dftu_utils.errors.DFTUtilsError, match="no parts are given"):
+                view.register_materialized(folder, [])
+            assert os.path.exists(part)
+            view.register_materialized(folder, [part])
+            assert view.mv_source() == [part]
+
     def test_stream_yields_all_events_as_dataframes(self):
         with Environment(lines=500) as env:
             gz = _indexed(env)

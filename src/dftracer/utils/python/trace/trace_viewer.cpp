@@ -1113,14 +1113,28 @@ PyObject* tv_trace_files(PyObject* self, PyObject*) {
     });
 }
 
-PyObject* tv_register_materialized(PyObject* self, PyObject* arg) {
-    const char* dir = as_utf8(arg);
+PyObject* tv_register_materialized(PyObject* self, PyObject* args,
+                                   PyObject* kwds) {
+    PyObject* dir_arg = nullptr;
+    PyObject* written_arg = nullptr;
+    if (!parse_kw<"OO">(args, kwds, {"dir", "written"}, &dir_arg, &written_arg))
+        return nullptr;
+    const char* dir = as_utf8(dir_arg);
     if (!dir) return nullptr;
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> written;
+    if (PyUnicode_Check(written_arg)) {
+        PyErr_SetString(PyExc_TypeError, "written must be a sequence of paths");
+        return nullptr;
+    }
+    if (!python::core::parse_path_seq(
+            written_arg, "written must be a sequence of paths", written))
+        return nullptr;
     if (!run_blocking([&] {
             dftracer::utils::python::core::py_unwrap(
                 tv_of(self).register_materialized(
                     dftracer::utils::dstd::PathView(
-                        dftracer::utils::dstd::StringView(dir))));
+                        dftracer::utils::dstd::StringView(dir)),
+                    written));
         }))
         return nullptr;
     Py_RETURN_NONE;
@@ -1283,11 +1297,10 @@ PyMethodDef tv_methods[] = {
     {"_trace_files", tv_trace_files, METH_NOARGS,
      "The paths of the files that this viewer reads."},
     {"register_materialized",
-     DFTRACER_UTILS_PYCFUNCTION(
-         (dftracer::utils::python::core::kw_one<"register_materialized", "dir",
-                                                tv_register_materialized>)),
+     DFTRACER_UTILS_PYCFUNCTION(tv_register_materialized),
      METH_VARARGS | METH_KEYWORDS,
-     "Write the materialized-view manifest at `dir`."},
+     "Write the materialized-view manifest at `dir` for the parts in "
+     "`written`."},
     {"compare", tv_compare, METH_O,
      "Plan comparing this aggregation against another viewer's events."},
     {"plugins", tv_plugins, METH_O,

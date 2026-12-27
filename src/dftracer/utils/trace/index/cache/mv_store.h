@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -39,24 +40,30 @@ trace::views::detail::SavedView saved_view(
     const trace::views::detail::ViewPlan& reader);
 
 /// The view root `<views_root>/<slug>` a materialize() writes into, created on
-/// demand with its parts directory. Empty if there is no views_root.
-dstd::Path materialize_view_dir(const trace::views::detail::ViewPlan& plan);
+/// demand with its parts directory. Empty if there is no views_root, and an
+/// error if the folder cannot be made.
+dstd::Result<dstd::Path> materialize_view_dir(
+    const trace::views::detail::ViewPlan& plan);
 
 /// Single-flight guard for one view root: an advisory, non-blocking exclusive
 /// lock on `<view root>/.lock`. Returns the open lock file to pass to
 /// unlock_view_dir on success, or a closed File if another builder holds it
-/// (the caller should skip and let the winner finish). The lock is released on
-/// unlock and, on a crash, by the OS.
-dstd::File lock_view_dir(dstd::PathView dir);
+/// (the caller should skip and let the winner finish). An error when the lock
+/// file cannot be opened or locked. The lock is released on unlock and, on a
+/// crash, by the OS.
+dstd::Result<dstd::File> lock_view_dir(dstd::PathView dir);
 void unlock_view_dir(dstd::File& lock);
 
 /// Record the manifest (predicate, phase, window, base-file identities) for an
-/// MV materialized at `dir`, so a later query can match and reuse it. The parts
+/// MV materialized at `dir`, so a later query can match and reuse it. `written`
+/// names the parts of this save, each by its path or that of its folder; any
+/// other part is the leftover of a save that died and is removed. The parts
 /// must hold whole records, with the metadata ones if plan.all_records. An
-/// error when the name of `dir` says that a base file changed after
-/// materialize_view_dir gave it.
+/// error when `written` names no part of the view, and when the name of `dir`
+/// says that a base file changed after materialize_view_dir gave it.
 dstd::Result<void> register_view(dstd::PathView dir,
-                                 const trace::views::detail::ViewPlan& plan);
+                                 const trace::views::detail::ViewPlan& plan,
+                                 dstd::Span<const dstd::Path> written);
 
 /// Find a materialized view that subsumes `plan` - same base files (unchanged),
 /// a compatible phase, a window covering the query's, a predicate the query

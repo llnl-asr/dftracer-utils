@@ -2434,7 +2434,8 @@ class TraceViewer:
         out others too."""
         ...
     def materialize_dir(self) -> str:
-        """Create and return the shared materialized-view directory."""
+        """Create and return the shared materialized-view directory. Empty with
+        no views root, and an error when it cannot be made."""
         ...
     def _saved_view(self) -> Literal["none", "other", "match"]:
         """What a save left in the directory of ``materialize()``: no complete
@@ -2444,8 +2445,11 @@ class TraceViewer:
     def _trace_files(self) -> list[str]:
         """The paths of the files that this viewer reads."""
         ...
-    def register_materialized(self, dir: str, /) -> None:
-        """Write the materialized-view manifest at ``dir``."""
+    def register_materialized(self, dir: str, written: Sequence[str]) -> None:
+        """Write the materialized-view manifest at ``dir`` for the parts in
+        ``written``, each named by its path or that of its folder. Any other
+        part there is of a save that died, and is removed. An empty ``written``
+        is an error, as is a linked folder that holds a part and another file."""
         ...
     def compare(self, other: PublicTraceViewer, /) -> PublicLazyFrame:
         """Plan comparing this aggregation against ``other``'s events."""

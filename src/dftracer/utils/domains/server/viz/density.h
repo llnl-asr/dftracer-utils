@@ -138,17 +138,14 @@ inline dstd::Optional<dstd::String> text_at(simdjson::dom::element node,
 
 inline dstd::Optional<dstd::String> text_at(json::Value& node,
                                             dstd::StringView path) {
-    if (path.find('.') != dstd::StringView::npos)
-        return json::at_raw_path(node, path,
-                                 [](json::Value& v) { return scalar_text(v); });
-    if (auto v = node.find(path)) return scalar_text(*v);
-    return dstd::nullopt;
+    return json::at_raw_path(node, path,
+                             [](json::Value& v) { return scalar_text(v); });
 }
 
 inline auto find_args(simdjson::dom::element root) {
     return find_path(root, "args");
 }
-inline auto find_args(json::Value& root) { return root.find("args"); }
+inline auto find_args(json::Value& root) { return root.find_first("args"); }
 
 // Value of `col` in the event for group_by, as a display string. "args.x" is
 // the arg only; any other name is the event's own field, else the arg.
@@ -188,19 +185,6 @@ inline dstd::String extract_group_value(Root&& root, dstd::StringView col) {
         start = comma + 1;
     }
     return out;
-}
-
-inline dstd::String extract_group_from_line(dstd::StringView event,
-                                            dstd::StringView col) {
-    thread_local dftracer::utils::json::RecordParser parser;
-    thread_local dstd::String buf;
-    buf.assign(event);
-    auto res = parse_string(parser, buf);
-    if (res.error()) res = json::parse_refused(parser, event);
-    if (res.error()) return "";
-    auto root = res.value_unsafe();
-    if (!root.is_object()) return "";
-    return extract_group_value(root, col);
 }
 
 // Aggregate one event (its scalars read, with its duration) into the density
@@ -369,11 +353,14 @@ inline bool parse_lane_ts_dur(dstd::StringView event, std::int64_t& pid,
 // ancestors are always longer and so survive any threshold that kept it. A
 // block is nested only under big events that fully cover its bucket interval
 // [ts, ts+threshold]; a bucket-sized sibling that merely overlaps it is not an
-// ancestor, so folded events stay on their sibling's row.
+// ancestor, so folded events stay on their sibling's row. With a `group_col`,
+// `groups` gets the group of each big event from the same parse.
 inline dstd::Vector<std::uint32_t> assign_view_depths(
     dstd::Span<const dstd::String> big, DensityMap& dens, double begin,
-    double threshold) {
+    double threshold, dstd::StringView group_col,
+    dstd::Vector<dstd::String>& groups) {
     dstd::Vector<std::uint32_t> depth(big.size(), 0);
+    if (!group_col.empty()) groups.resize(big.size());
 
     struct Item {
         double ts;          // interval start (big) or bucket left edge (block)
@@ -384,14 +371,19 @@ inline dstd::Vector<std::uint32_t> assign_view_depths(
     };
     dstd::HashMap<PidTid, dstd::Vector<Item>, PidTidHash> lanes;
 
+    json::Document document;
     for (std::size_t i = 0; i < big.size(); ++i) {
-        std::int64_t pid = 0, tid = 0;
-        double ts = 0, dur = 0;
-        if (!parse_lane_ts_dur(big[i], pid, tid, ts, dur)) continue;
-        double end = ts + (dur > 0 ? dur : 0);
+        auto root = document.parse(big[i]);
+        if (!root) continue;
+        EventScalars s;
+        const bool is_read = parse_event_scalars(*root, s);
+        if (!group_col.empty())
+            groups[i] = extract_group_value(*root, group_col);
+        if (!is_read || !s.has_ts || !s.has_dur) continue;
+        double end = s.ts + (s.dur > 0 ? s.dur : 0);
         bool est = big[i].find("\"est\":true") != dstd::String::npos;
-        lanes[PidTid{pid, tid}].push_back(
-            Item{ts, end, static_cast<int>(i), nullptr, est});
+        lanes[PidTid{s.pid, s.tid}].push_back(
+            Item{s.ts, end, static_cast<int>(i), nullptr, est});
     }
     if (threshold > 0) {
         for (auto& kv : dens) {

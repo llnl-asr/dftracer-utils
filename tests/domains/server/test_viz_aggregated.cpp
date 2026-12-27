@@ -270,6 +270,79 @@ TEST_SUITE("viz_aggregated") {
         CHECK(names("args.fhash") == R"({"A":"/f/A"})");
     }
 
+    // JSON.parse rounds an integer past 2^53, so the response names the group
+    // of each whole event as it names the group of a block.
+    TEST_CASE("density names the group of each whole event") {
+        const char* const ids[] = {"9007199254740992", "9007199254740993",
+                                   "18446744073709551615", "1.250"};
+        const char* const groups[] = {"9007199254740992", "9007199254740993",
+                                      "18446744073709551615", "1.25"};
+        dstd::String trace = "[\n" + regular_event(500);
+        for (int i = 0; i < 4; ++i)
+            trace += group_record(i, "", dstd::fmt<R"({"id":{}})">(ids[i]));
+        const auto s = serve("viz_event_groups", trace + "]\n");
+        const dstd::StringView view = "/api/viz/density?begin=900&end=";
+        const auto event_groups = [&](dstd::StringView rest) {
+            const dstd::String body =
+                get(*s, dstd::fmt<"{}{}&ts_normalize=0&summary=1">(view, rest));
+            simdjson::dom::parser p;
+            auto root = p.parse(simdjson::padded_string(body)).value();
+            dstd::Vector<dstd::String> out;
+            auto listed = root["metadata"]["event_groups"];
+            if (listed.error()) return out;
+            CHECK(listed.get_array().size() ==
+                  root["events"].get_array().size());
+            for (auto g : listed.get_array())
+                out.emplace_back(g.get_string().value());
+            std::sort(out.begin(), out.end());
+            return out;
+        };
+        dstd::Vector<dstd::String> want(std::begin(groups), std::end(groups));
+        std::sort(want.begin(), want.end());
+        CHECK(event_groups("1100&width=2000&group_by=id") == want);
+        CHECK(event_groups("1100&width=2000").empty());
+
+        const dstd::String blocks = get(
+            *s, dstd::fmt<"{}9000&width=100&ts_normalize=0&group_by=id">(view));
+        CHECK(block_groups(blocks) ==
+              dstd::Set<dstd::String>(want.begin(), want.end()));
+    }
+
+    TEST_CASE("density groups on a list item and on an escaped name") {
+        struct Column {
+            dstd::StringView name;
+            dstd::StringView args[2];
+        };
+        const Column columns[] = {
+            {"args.0", {"[7]", "[9]"}},
+            {"args.id", {R"({"i\u0064":7})", R"({"i\u0064":9})"}}};
+        int k = 0;
+        for (const Column& column : columns) {
+            CAPTURE(column.name);
+            const auto s =
+                serve(dstd::fmt<"viz_group_name_{}">(k++),
+                      "[\n" + regular_event(500) +
+                          group_record(0, "", column.args[0]) +
+                          group_record(1, "", column.args[1]) + "]\n");
+            const dstd::String view =
+                dstd::fmt<"/api/viz/density?begin=900&group_by={}">(
+                    column.name);
+            const dstd::String body = get(
+                *s,
+                dstd::fmt<"{}&end=1100&width=2000&ts_normalize=0&summary=1">(
+                    view));
+            simdjson::dom::parser p;
+            auto root = p.parse(simdjson::padded_string(body)).value();
+            dstd::Set<dstd::String> groups;
+            for (auto g : root["metadata"]["event_groups"].get_array())
+                groups.emplace(g.get_string().value());
+            CHECK(groups == dstd::Set<dstd::String>{"7", "9"});
+            CHECK(block_groups(
+                      get(*s, dstd::fmt<"{}&end=9000&width=100&ts_normalize=0">(
+                                  view))) == groups);
+        }
+    }
+
     // ph=3 records surface on the unfiltered density path (the summary's
     // has_aggregated flag routes past the duration-built pyramid) and, since
     // the viewport is wider than the window here, extrapolate into one

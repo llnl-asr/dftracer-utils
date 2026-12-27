@@ -164,7 +164,8 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     double original_begin = win->original_begin;
     double original_end = win->original_end;
 
-    GroupBy group = parse_group_by(params.get("group"));
+    const GroupBy group = parse_group_by(params.get("group"));
+    const TraceFields fields(index.record_schema());
 
     const dstd::String cache_key = viz_cache_key(req, params);
     if (auto hit = index.viz_cache().get(cache_key))
@@ -209,7 +210,6 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // query carries only the user's field filters (a wide-open ts range keeps
     // build_viz_view's own ts clause a no-op) - otherwise it would reject the
     // enclosers, whose ts precedes `begin`.
-    const TraceFields fields(index.record_schema());
     ViewDefinition view = build_viz_view(params, 0.0, 4e18, 0, fields);
 
     // Whole-run enclosers (started long before the window) are taken from the
@@ -385,6 +385,9 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // An event with no file has no row of files, as in the summary.
     if (group == GroupBy::Fhash) by_key.erase("");
 
+    // A file goes by its path, as in the summary.
+    dstd::Vector<dstd::String> paths;
+    if (group == GroupBy::Fhash) paths.reserve(by_key.size());
     dstd::Vector<StatRow> rows;
     rows.reserve(by_key.size());
     std::uint64_t total_count = 0;
@@ -394,7 +397,12 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
         double mn = kv.second.min == std::numeric_limits<double>::infinity()
                         ? 0
                         : kv.second.min;
-        rows.push_back({&kv.first, cnt, kv.second.total, mn, kv.second.max,
+        const dstd::String* key = &kv.first;
+        if (group == GroupBy::Fhash)
+            if (auto path = index.resolve("files", "fhash", "path", kv.first);
+                !path.empty())
+                key = &paths.emplace_back(std::move(path));
+        rows.push_back({key, cnt, kv.second.total, mn, kv.second.max,
                         kv.second.coverage(cov_bw)});
         total_count += cnt;
         total_dur += kv.second.total;

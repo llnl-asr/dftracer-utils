@@ -326,7 +326,9 @@ Takes the same ``begin``, ``end``, and ``summary`` parameters as ``/api/viz/even
 Optional ``group_by=<column>`` splits blocks by an event column.
 The column is a top-level field, or an ``args`` key when the event has no such field.
 Write ``args.<key>`` to read only the ``args`` key.
+A field of the record schema goes by its name, such as ``service`` for the path ``resource.service``.
 Each block gets a ``group`` value.
+``metadata.event_groups`` holds the group of each entry of ``events``, in the same order.
 
 A hash column keeps the raw key and adds a ``group_names`` map in metadata.
 The map comes from a row set:
@@ -397,6 +399,9 @@ GET /api/viz/stats
 Return server-side per-name aggregation over a time range for the Analyze panel.
 Returns a ``names`` table with ``count``, ``total``, ``avg``, ``min``, and ``max`` per operation name.
 Takes ``begin``, ``end``, and ``summary``.
+Optional ``group=cat``, ``group=pid``, or ``group=fhash`` makes a row per category, process, or file.
+A file row is named by its path, or by its hash when no record names the file.
+While an index holds a part that was added to a file later, a time range can name its files by hash.
 Whole-trace, unfiltered queries are served from a prebuilt summary.
 
 .. code-block:: bash

@@ -1141,8 +1141,8 @@ dstd::String TraceIndex::resolve(dstd::StringView rowset, dstd::StringView key,
 dstd::String TraceIndex::compute_folder_fingerprint() const {
     BufWriter w;
     w.u32(VIZ_SUMMARY_FORMAT_VERSION);
-    // Copies stored before the file groups read the record's own hash first.
-    w.str("fhash=root");
+    // Older copies group files by the arg hash, or name a window's by hash.
+    w.str("fhash=path");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

@@ -1139,7 +1139,8 @@ dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path,
     if (!reg) return reg.error();
     if (const auto hit = cached_detection(**reg, file_path, size, mtime_ns))
         return *hit;
-    Detector d((*reg)->plan());
+    const auto plan = (*reg)->plan();
+    Detector d(plan);
     if (auto read = for_each_head_line(
             file, file_path,
             [&](dstd::StringView line) { return d.add(line); });
@@ -1148,11 +1149,12 @@ dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path,
     SchemaDetection out = d.finish();
     {
         std::lock_guard lock(detection_cache().mu);
+        DFTRACER_UTILS_TABLE_PROBE("detected");
         auto& map = detection_cache().map;
         if (!map) map = dstd::make_unique<DetectionMap>();
         map->insert_or_assign(
             dstd::String(file_path.str()),
-            CachedDetection{mtime_ns, size, (*reg)->size(), out});
+            CachedDetection{mtime_ns, size, plan->candidates.size(), out});
     }
     return out;
 }

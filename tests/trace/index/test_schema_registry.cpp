@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -888,6 +889,30 @@ TEST_SUITE("SchemaDetection") {
         CHECK(dftu_utils_test::ok_ref(trace::index::detect_file_schema(path))
                   .id == "dftracer");
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a schema registered during a detection is tried next time") {
+        dftu_utils_test::TestEnvironment env(1);
+        const auto path =
+            write_file(env, "late.ndjson", "{\"late_only\":1}\n", false);
+        static bool is_registered;
+        is_registered = false;
+        common::t_table_probe = [](dstd::StringView table) {
+            if (table != "detected") return;
+            common::t_table_probe = nullptr;
+            is_registered =
+                trace::index::register_schema(
+                    "id: late\nfields: {late_only: {type: int}}\n", "test")
+                    .has_value();
+        };
+        const auto first = trace::index::detect_file_schema(path);
+        common::t_table_probe = nullptr;
+        REQUIRE(is_registered);
+        CHECK(dftu_utils_test::ok_ref(first).id == "generic");
+        CHECK(dftu_utils_test::ok_ref(trace::index::detect_file_schema(path))
+                  .id == "late");
+    }
+#endif
 
     TEST_CASE("built-in sources equal their previous literals") {
         const dstd::String dft_old =

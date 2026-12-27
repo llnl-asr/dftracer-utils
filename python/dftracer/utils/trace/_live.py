@@ -23,7 +23,9 @@ class LiveFileStatus(NamedTuple):
     ``state`` is ``"whole"`` when every byte is in a whole gzip member, ``"tail"``
     when the file ends in a member that is short or bad, and ``"hole"`` when bytes
     that are not a member come before a whole member. ``hole_bytes`` is the size
-    of that gap.
+    of that gap. ``verified_bytes`` ends at the last whole member before any such
+    bytes. An index that another query built can hold rows after it, and the
+    viewer keeps them.
     """
 
     path: str
@@ -70,7 +72,8 @@ class LiveTraceViewer:
         """As :meth:`snapshot`, and return a viewer of only the rows that no
         earlier call of this method returned, or ``None`` when there are none. A
         file that a new file replaced starts over. A file whose last whole member
-        ends inside a line is held back until a later member ends that line."""
+        ends inside a line is held back until a later member ends that line, and
+        so are the rows behind a hole until it is filled."""
         native = self._live.new_rows()
         return None if native is None else self._viewer(native)
 

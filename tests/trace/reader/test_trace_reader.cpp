@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -20,6 +21,7 @@
 #include <refused_lines.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 #include <trace/reader/built_indexer.h>
 #include <unistd.h>
 
@@ -374,6 +376,29 @@ void check_kept(dstd::Span<const dstd::StringView> bodies,
     }
 }
 
+dstd::String member_bytes(dstd::StringView text) {
+    const auto bytes = gzip_member_helpers::gzip_member(text);
+    return dstd::String(reinterpret_cast<const char*>(bytes.data()),
+                        bytes.size());
+}
+
+// The text of the file at `gz`, read in order through `cache`, or without one.
+dstd::String inflate_all(dstd::PathView gz,
+                         internal::MemberDecodeCache* cache) {
+    const auto file = dstd::File::open(gz, {});
+    REQUIRE(file.has_value());
+    internal::ReaderInflater inflater;
+    inflater.set_cache(cache, 1);
+    dstd::String text;
+    const auto sink = [&](const unsigned char* data, std::size_t n) {
+        text.append(reinterpret_cast<const char*>(data), n);
+    };
+    CHECK(ok(
+        gzip_member_helpers::inflate_into(inflater, file->native_handle(), sink)
+            .get()));
+    return text;
+}
+
 }  // namespace
 
 TEST_SUITE("TraceReader") {
@@ -572,6 +597,76 @@ TEST_SUITE("TraceReader") {
         TraceReader reader({.file_path = dstd::Path()});
         auto counted = count_lines_until_error(reader.read_lines()).get();
         CHECK((!counted.has_value() || counted.value() == 0));
+    }
+
+    TEST_CASE("A cache keeps no part that a writer can still change") {
+        const dstd::String line = R"({"name":"a"})";
+        const dstd::String first = member_bytes(line + "\n");
+        dstd::String many;
+        for (int i = 0; i < 4000; ++i)
+            many += dstd::fmt<"{{\"name\":\"{}\"}}\n">(i * 7919);
+        const dstd::String second = member_bytes(many);
+        dstd::String early;
+        SUBCASE("a hole") { early = first + dstd::String(second.size(), '\0'); }
+        SUBCASE("a cut member") {
+            early = first + second.substr(0, second.size() / 2);
+        }
+        TestEnvironment env(10);
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
+        internal::MemberDecodeCache cache(std::size_t{1} << 20);
+        REQUIRE(dstd::fs::write_file(gz, early).has_value());
+        CHECK(inflate_all(gz, &cache).size() < line.size() + many.size());
+        REQUIRE(dstd::fs::write_file(gz, first + second).has_value());
+        CHECK(inflate_all(gz, &cache) == line + "\n" + many);
+    }
+
+    TEST_CASE("Zeros around and between the members are passed over") {
+        const dstd::String line = R"({"name":"a"})";
+        const dstd::String first =
+            member_bytes(line + "\n" + line.substr(0, 5));
+        const dstd::String second = member_bytes(line.substr(5) + "\n" + line);
+        const dstd::Vector<dstd::String> want = {line, line, line};
+        TestEnvironment env(10);
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
+        for (const std::size_t size : {1u, 20u, 200'000u, 3'000'000u}) {
+            const dstd::String zeros(size, '\0');
+            for (const auto& bytes :
+                 {first + zeros + second, zeros + first + second,
+                  first + second + zeros,
+                  zeros + first + zeros + second + zeros}) {
+                CAPTURE(size);
+                CAPTURE(bytes.size());
+                REQUIRE(dstd::fs::write_file(gz, bytes).has_value());
+                TraceReader reader({.file_path = gz});
+                CHECK(ok(collect_lines(ok_items(reader.read_lines())).get()) ==
+                      want);
+
+                internal::MemberDecodeCache cache(std::size_t{1} << 20);
+                CHECK(inflate_all(gz, nullptr) ==
+                      line + "\n" + line + "\n" + line);
+                CHECK(inflate_all(gz, &cache) ==
+                      line + "\n" + line + "\n" + line);
+            }
+        }
+    }
+
+    TEST_CASE("A file of zeros only is an error item, an empty member is not") {
+        TestEnvironment env(10);
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
+        for (const std::size_t size : {1u, 200'000u, 3'000'000u}) {
+            CAPTURE(size);
+            REQUIRE(
+                dstd::fs::write_file(gz, dstd::String(size, '\0')).has_value());
+            TraceReader reader({.file_path = gz});
+            const auto counted =
+                count_lines_until_error(reader.read_lines()).get();
+            CHECK_FALSE(counted.has_value());
+        }
+        REQUIRE(
+            dstd::fs::write_file(gz, dstd::String(20, '\0') + member_bytes(""))
+                .has_value());
+        TraceReader reader({.file_path = gz});
+        CHECK(ok(count_lines_until_error(reader.read_lines()).get()) == 0);
     }
 
     TEST_CASE("A file that is not gzip is an error item") {

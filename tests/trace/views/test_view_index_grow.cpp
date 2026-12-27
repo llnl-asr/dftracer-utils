@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -11,16 +12,20 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/fs/fs.h>
+#include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/metadata_collector_utility.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
+#include <dftracer/utils/trace/views/live_view.h>
 #include <generator_ok.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 
@@ -249,6 +254,57 @@ struct BuiltTrace {
     }
 };
 
+// Counts the files that a build writes to an index while it lives.
+class WriteCount {
+   public:
+    WriteCount() {
+        g_writes = 0;
+        trace::index::build::g_before_write_probe.store([] { ++g_writes; });
+    }
+    ~WriteCount() { trace::index::build::g_before_write_probe.store(nullptr); }
+    WriteCount(const WriteCount&) = delete;
+    WriteCount& operator=(const WriteCount&) = delete;
+
+    /// The writes since the last call.
+    int take() const { return g_writes.exchange(0); }
+
+   private:
+    inline static std::atomic<int> g_writes{0};
+};
+
+// Moves the mtime `seconds` into the past, so no writer can still fill a hole
+// of the file with no change of its mtime.
+void settle(dstd::PathView gz, std::uint64_t seconds) {
+    const auto now = static_cast<std::uint64_t>(dstd::system_now_ns());
+    REQUIRE(dstd::fs::set_mtime_ns(gz, now - seconds * 1'000'000'000ULL)
+                .has_value());
+}
+
+// The mtime of a write a moment ahead, so a slow machine is as close to it.
+std::uint64_t write_now(dstd::PathView gz) {
+    const auto at =
+        static_cast<std::uint64_t>(dstd::system_now_ns()) + 1'000'000'000ULL;
+    REQUIRE(dstd::fs::set_mtime_ns(gz, at).has_value());
+    return at;
+}
+
+// A build of the grown trace gives what a first build of its bytes gives, and
+// the next one builds nothing. `appended` is how the build took the new bytes.
+void check_like_first_build(const BuiltTrace& built, std::size_t appended) {
+    {
+        const WriteCount writes;
+        CHECK(run(build_tier(built.gz)) == appended);
+        CHECK(writes.take() == 1);
+        CHECK(run(build_tier(built.gz)) == 0);
+        (void)rows(built.dir, R"(ts >= 1000)");
+        CHECK(writes.take() == 0);
+    }
+    const Rebuilt fresh(built.gz);
+    const auto lines = all_lines(built.dir);
+    CHECK(lines == all_lines(fresh.dir));
+    CHECK(rows(built.dir, R"(ts >= 1000)") == lines.size());
+}
+
 }  // namespace
 
 TEST_SUITE("ViewIndexGrow") {
@@ -326,26 +382,32 @@ TEST_SUITE("ViewIndexGrow") {
         CHECK(refresh().stale_detected);
     }
 
-    TEST_CASE("a member still being written waits for the next refresh") {
-        const BuiltTrace built;
-        const dstd::Path& dir = built.dir;
-        const dstd::Path& gz = built.gz;
+    TEST_CASE("a cut member gives its whole lines, and all once it is whole") {
+        const dstd::String second =
+            member(BuiltTrace().dir,
+                   events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        for (const std::size_t cut :
+             {std::size_t{1}, std::size_t{9}, second.size() / 4,
+              second.size() / 2, second.size() - 9, second.size() - 8,
+              second.size() - 1}) {
+            CAPTURE(cut);
+            const BuiltTrace built;
+            append_bytes(built.gz, second.substr(0, cut));
+            check_like_first_build(built, 0);
 
-        const dstd::String whole =
-            member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
-        const std::size_t half = whole.size() / 2;
-        append_bytes(gz, whole.substr(0, half));
-        CHECK(run(build_tier(gz)) == 0);
-        CHECK(rows(dir, R"(ts >= 1000)") == MEMBER_EVENTS);
-        CHECK(rows(dir, R"(name == "second")") == 0);
+            append_bytes(built.gz, second.substr(cut));
+            check_like_first_build(built, 0);
+            CHECK(rows(built.dir, R"(name == "second")") == MEMBER_EVENTS);
 
-        append_bytes(gz, whole.substr(half));
-        CHECK(run(build_tier(gz)) == 1);
-        CHECK(rows(dir, R"(ts >= 1000)") == 2 * MEMBER_EVENTS);
-        CHECK(rows(dir, R"(name == "second")") == MEMBER_EVENTS);
+            append_bytes(built.gz, member(built.dir,
+                                          events(2 * MEMBER_EVENTS,
+                                                 MEMBER_EVENTS, "C", "third")));
+            check_like_first_build(built, 1);
+            CHECK(rows(built.dir, R"(ts >= 1000)") == 3 * MEMBER_EVENTS);
+        }
     }
 
-    TEST_CASE("a hole stops at the verified end and fills later") {
+    TEST_CASE("a member after a hole is read, and one that fills it later") {
         const BuiltTrace built;
         const dstd::Path& dir = built.dir;
         const dstd::Path& gz = built.gz;
@@ -357,16 +419,395 @@ TEST_SUITE("ViewIndexGrow") {
             member(dir, events(2 * MEMBER_EVENTS, MEMBER_EVENTS, "C", "third"));
         append_bytes(gz, dstd::String(second.size(), '\0'));
         append_bytes(gz, third);
-        CHECK(run(build_tier(gz)) == 0);
-        CHECK(rows(dir, R"(ts >= 1000)") == MEMBER_EVENTS);
-        CHECK(rows(dir, R"(name == "third")") == 0);
+        settle(gz, 20);
+        // One build: a hole that no writer fills does not cost another.
+        check_like_first_build(built, 0);
+        CHECK(rows(dir, R"(name == "third")") == MEMBER_EVENTS);
 
         write_at(gz, old_size, second);
-        CHECK(run(build_tier(gz)) == 1);
-        CHECK(rows(dir, R"(name == "second")") == MEMBER_EVENTS);
-        CHECK(rows(dir, R"(name == "third")") == MEMBER_EVENTS);
+        settle(gz, 10);
+        check_like_first_build(built, 0);
+        CHECK(rows(dir, R"(ts >= 1000)") == 3 * MEMBER_EVENTS);
+    }
+
+    TEST_CASE("a hole filled with the size and mtime kept is read") {
+        const BuiltTrace scratch_trace;
+        const dstd::Path& scratch = scratch_trace.dir;
+        const dstd::String first =
+            member(scratch, events(0, MEMBER_EVENTS, "A", "first"));
+        const dstd::String second = member(
+            scratch, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        const dstd::String third = member(
+            scratch, events(2 * MEMBER_EVENTS, MEMBER_EVENTS, "C", "third"));
+        const dstd::String zeros(second.size(), '\0');
+        dstd::String holed;
+        dstd::String full;
+        SUBCASE("between two members") {
+            holed = first + zeros + third;
+            full = first + second + third;
+        }
+        SUBCASE("before the first member") {
+            holed = zeros + third;
+            full = second + third;
+        }
+        SUBCASE("after the last member") {
+            holed = first + zeros;
+            full = first + second;
+        }
+        SUBCASE("before a cut header") {
+            holed = first + zeros + third.substr(0, 9);
+            full = first + second + third.substr(0, 9);
+        }
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        const dstd::Path dir = env.dir();
+        const dstd::Path gz = dir / "t.pfw.gz";
+        const auto check_step = [&](std::int64_t second_rows) {
+            CHECK(rows(dir, R"(name == "second")") == second_rows);
+            CHECK(count_of(dir, "b") == second_rows);
+            const auto saved =
+                dir_view(dir).duql(R"(name == "second")").materialize().get();
+            // Nothing that the next bytes make wrong is kept.
+            CHECK_FALSE(saved.has_value());
+        };
+        append_bytes(gz, holed);
+        const std::uint64_t written = write_now(gz);
+        check_step(0);
+        write_at(gz, 0, full);
+        REQUIRE(dstd::fs::set_mtime_ns(gz, written).has_value());
         const Rebuilt fresh(gz);
+        CHECK(rows(dir, R"(name == "second")") == MEMBER_EVENTS);
+        CHECK(count_of(dir, "b") == MEMBER_EVENTS);
         CHECK(all_lines(dir) == all_lines(fresh.dir));
+        const auto saved =
+            dir_view(dir).duql(R"(name == "second")").materialize().get();
+        CHECK(saved.has_value());
+        const WriteCount writes;
+        CHECK(rows(dir, R"(ts >= 1000)") == all_lines(fresh.dir).size());
+        CHECK(writes.take() == 0);
+    }
+
+    TEST_CASE("a file with a hole is not grown from its index") {
+        // The sampled hash of a file reads 64 KiB at each end.
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        dstd::fs::remove(gz).discard();
+        dstd::String holed;
+        dstd::String full;
+        for (int i = 0; i < 9; ++i) {
+            const dstd::String part =
+                stored_member(events(1000 * (i + 1), 500, "A", "part"));
+            holed += i == 4 ? dstd::String(part.size(), '\0') : part;
+            full += part;
+        }
+        REQUIRE(full.size() > (std::size_t{256} << 10));
+        append_bytes(gz, holed);
+        settle(gz, 20);
+        CHECK(run(build_tier(gz)) == 0);
+        CHECK(rows(built.dir, R"(ts >= 1000)") == 8 * 500);
+
+        write_at(gz, 0, full);
+        append_bytes(gz, stored_member(events(20000, 500, "A", "last")));
+        settle(gz, 10);
+        SUBCASE("a query") {
+            check_like_first_build(built, 0);
+            CHECK(rows(built.dir, R"(ts >= 1000)") == 10 * 500);
+        }
+        SUBCASE("the counts of the file") {
+            trace::MetadataCollectorUtility collector;
+            const auto input =
+                trace::MetadataCollectorUtilityInput::from_file(dstd::Path(gz))
+                    .with_index(built.dir / ".dftindex");
+            const auto counts = dftu_utils_test::ok(collector(input).get());
+            CHECK(counts.line_count == 10 * 500);
+        }
+    }
+
+    TEST_CASE("a line that goes on past zeros is one event") {
+        const BuiltTrace built;
+        const dstd::String text = events(MEMBER_EVENTS, 3, "B", "second");
+        const std::size_t cut = text.size() / 2;
+        const auto split = [&](std::size_t zeros) {
+            return member(built.dir, text.substr(0, cut)) +
+                   dstd::String(zeros, '\0') +
+                   member(built.dir, text.substr(cut));
+        };
+        for (const std::size_t zeros : {0u, 20u, 100'000u}) {
+            CAPTURE(zeros);
+            const BuiltTrace joined;
+            append_bytes(joined.gz, split(zeros));
+            settle(joined.gz, 20);
+            CHECK(rows(joined.dir, R"(name == "second")") == 3);
+            CHECK(rows(joined.dir, R"(id == 401)") == 1);
+            CHECK(all_lines(joined.dir).size() == MEMBER_EVENTS + 3);
+        }
+    }
+
+    TEST_CASE("a live refresh of a tail that is not whole builds nothing") {
+        const BuiltTrace built;
+        const dstd::Path& dir = built.dir;
+        const dstd::Path& gz = built.gz;
+        const std::size_t old_size = read_bytes(gz).size();
+        const dstd::String second =
+            member(dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        dstd::String tail;
+        dstd::String rest;
+        LiveFileState state = LiveFileState::Tail;
+        SUBCASE("a cut member") {
+            tail = second.substr(0, second.size() / 2);
+            rest = second.substr(second.size() / 2);
+        }
+        SUBCASE("a hole") {
+            tail = dstd::String(second.size(), '\0') + second;
+            state = LiveFileState::Hole;
+        }
+        append_bytes(gz, tail);
+
+        LiveView live({gz});
+        const WriteCount writes;
+        for (int call = 0; call < 2; ++call) {
+            const View now = dftu_utils_test::ok(live.snapshot());
+            CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() ==
+                  MEMBER_EVENTS);
+            REQUIRE(live.status().size() == 1);
+            CHECK(live.status()[0].state == state);
+            CHECK(live.status()[0].verified_bytes == old_size);
+        }
+        CHECK(writes.take() == 0);
+
+        if (rest.empty())
+            write_at(gz, old_size, second);
+        else
+            append_bytes(gz, rest);
+        const View whole = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(whole.collect().get()).num_rows() ==
+              (rest.empty() ? 3 : 2) * MEMBER_EVENTS);
+        CHECK(writes.take() == 1);
+    }
+
+    TEST_CASE("a live view reads on from a cut tail that a query indexed") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const std::size_t old_size = read_bytes(gz).size();
+        const dstd::String second = member(
+            built.dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        LiveView live({gz});
+        // The rows of the cut tail are served and its bytes are not verified.
+        const auto check_status = [&](LiveFileState state,
+                                      std::size_t skipped) {
+            REQUIRE(live.status().size() == 1);
+            const LiveFileStatus& st = live.status()[0];
+            CHECK(st.state == state);
+            CHECK(st.skipped_bytes == skipped);
+            CHECK(st.verified_bytes + skipped == read_bytes(gz).size());
+        };
+        std::int64_t returned = 0;
+        const auto take_new_rows = [&] {
+            const auto fresh = dftu_utils_test::ok(live.new_rows());
+            if (fresh)
+                returned +=
+                    dftu_utils_test::ok(fresh->collect().get()).num_rows();
+        };
+        take_new_rows();
+        append_bytes(gz, second.substr(0, second.size() / 2));
+        const std::size_t with_tail = rows(built.dir, R"(ts >= 1000)");
+        CHECK(with_tail > MEMBER_EVENTS);
+        const View cut = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(cut.collect().get()).num_rows() == with_tail);
+        check_status(LiveFileState::Tail, second.size() / 2);
+
+        append_bytes(gz, second.substr(second.size() / 2, 40));
+        const WriteCount writes;
+        const View now = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == with_tail);
+        take_new_rows();
+        CHECK(writes.take() == 0);
+        check_status(LiveFileState::Tail, second.size() / 2 + 40);
+        CHECK(live.status()[0].verified_bytes == old_size);
+
+        append_bytes(gz, second.substr(second.size() / 2 + 40));
+        take_new_rows();
+        CHECK(writes.take() == 1);
+        CHECK(returned == 2 * MEMBER_EVENTS);
+        check_status(LiveFileState::Whole, 0);
+    }
+
+    TEST_CASE("a live view keeps the rows behind a hole that a query indexed") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const std::size_t old_size = read_bytes(gz).size();
+        const dstd::String second = member(
+            built.dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        const dstd::String third = member(
+            built.dir, events(2 * MEMBER_EVENTS, MEMBER_EVENTS, "C", "third"));
+        append_bytes(gz, dstd::String(second.size(), '\0') +
+                             dstd::String(third.size(), '\0') + second);
+        CHECK(rows(built.dir, R"(ts >= 1000)") == 2 * MEMBER_EVENTS);
+
+        LiveView live({gz});
+        const auto check_live = [&](std::int64_t want, std::size_t verified,
+                                    std::uint64_t hole, int builds) {
+            const WriteCount writes;
+            const View now = dftu_utils_test::ok(live.snapshot());
+            CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == want);
+            CHECK(writes.take() == builds);
+            REQUIRE(live.status().size() == 1);
+            const LiveFileStatus& st = live.status()[0];
+            CHECK(st.state ==
+                  (hole == 0 ? LiveFileState::Whole : LiveFileState::Hole));
+            CHECK(st.verified_bytes == verified);
+            CHECK(st.hole_bytes == hole);
+        };
+        check_live(2 * MEMBER_EVENTS, old_size, second.size() + third.size(),
+                   0);
+        write_at(gz, old_size, second);
+        check_live(3 * MEMBER_EVENTS, old_size + second.size(), third.size(),
+                   1);
+        check_live(3 * MEMBER_EVENTS, old_size + second.size(), third.size(),
+                   0);
+        write_at(gz, old_size + second.size(), third);
+        check_live(4 * MEMBER_EVENTS, read_bytes(gz).size(), 0, 1);
+    }
+
+    TEST_CASE("a live view reads a member after padding once it is whole") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const dstd::String second = member(
+            built.dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        append_bytes(gz, dstd::String(16, '\0') + second.substr(0, 20));
+        CHECK(rows(built.dir, R"(ts >= 1000)") == MEMBER_EVENTS);
+        append_bytes(gz, second.substr(20));
+        LiveView live({gz});
+        const View now = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() ==
+              2 * MEMBER_EVENTS);
+        REQUIRE(live.status().size() == 1);
+        CHECK(live.status()[0].state == LiveFileState::Whole);
+    }
+
+    TEST_CASE("the rows before a hole and a cut header are new rows") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const dstd::String second = member(
+            built.dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        append_bytes(gz, dstd::String(4096, '\0') + second.substr(0, 9));
+        CHECK(rows(built.dir, R"(ts >= 1000)") == MEMBER_EVENTS);
+        LiveView live({gz});
+        const auto fresh = dftu_utils_test::ok(live.new_rows());
+        REQUIRE(fresh.has_value());
+        CHECK(dftu_utils_test::ok(fresh->collect().get()).num_rows() ==
+              MEMBER_EVENTS);
+    }
+
+    TEST_CASE(
+        "a live view reads a filled hole before another and a cut header") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const auto stored = [](int from) {
+            return stored_member(events(from, 800, "A", "part"));
+        };
+        // Filled or not, the first hole is outside the 64 KiB that the sampled
+        // hash of a file reads at each end.
+        dstd::fs::remove(gz).discard();
+        const dstd::String first = stored(1000) + stored(2000);
+        const dstd::String second = stored(3000);
+        REQUIRE(second.size() > 32 * 1024);
+        append_bytes(gz, first + dstd::String(3 * second.size(), '\0') +
+                             second.substr(0, 9));
+        settle(gz, 20);
+        CHECK(rows(built.dir, R"(ts >= 1000)") == 1600);
+        write_at(gz, first.size(), second);
+        settle(gz, 10);
+        LiveView live({gz});
+        const View now = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == 2400);
+        REQUIRE(live.status().size() == 1);
+        CHECK(live.status()[0].verified_bytes == first.size() + second.size());
+    }
+
+    TEST_CASE("a live view reads a member that was cut after a restart point") {
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        const dstd::Path dir = env.dir();
+        const dstd::Path gz = dir / "t.pfw.gz";
+        // The last line is longer than some pieces of the member, so the cut
+        // piece has no whole line.
+        dstd::String name;
+        std::uint32_t seed = 1;
+        for (int i = 0; i < 400'000; ++i) {
+            seed = seed * 1664525 + 1013904223;
+            name.push_back(static_cast<char>('A' + (seed >> 16) % 26));
+        }
+        const dstd::String bytes =
+            member(dir, dstd::String("[\n") + events(1000, 10, "A", "a") +
+                            events(1010, 1, "A", name));
+        append_bytes(gz, bytes.substr(0, bytes.size() / 2));
+        trace::index::build::ResolveAndBuildInput in;
+        in.files.emplace_back(gz.str());
+        in.require_checkpoints = true;
+        in.checkpoint_size = 32 * 1024;
+        (void)run(trace::index::build::resolve_and_build_index(std::move(in)));
+        CHECK(rows(dir, R"(ts >= 1000)") == 10);
+        append_bytes(gz, bytes.substr(bytes.size() / 2));
+        LiveView live({gz});
+        const View now = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == 11);
+    }
+
+    TEST_CASE("new rows behind a hole come once, after it is filled") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        dstd::fs::remove(gz).discard();
+        // The sampled hash of a file reads 64 KiB at each end, so it changes
+        // only for the small one when the hole in the middle is filled.
+        int part_rows = 0;
+        SUBCASE("small file") { part_rows = 5; }
+        SUBCASE("large file") { part_rows = 500; }
+        dstd::String holed;
+        dstd::String full;
+        for (int i = 0; i < 9; ++i) {
+            const dstd::String part =
+                stored_member(events(1000 * (i + 1), part_rows, "A", "part"));
+            holed += i == 4 ? dstd::String(part.size(), '\0') : part;
+            full += part;
+        }
+        append_bytes(gz, holed);
+        settle(gz, 20);
+        CHECK(rows(built.dir, R"(ts >= 1000)") == 8 * part_rows);
+        LiveView live({gz});
+        const auto check_new = [&](std::int64_t want) {
+            const auto fresh = dftu_utils_test::ok(live.new_rows());
+            const std::int64_t got =
+                fresh ? dftu_utils_test::ok(fresh->collect().get()).num_rows()
+                      : 0;
+            CHECK(got == want);
+        };
+        check_new(4 * part_rows);
+        check_new(0);
+        write_at(gz, 0, full);
+        settle(gz, 10);
+        check_new(5 * part_rows);
+        check_new(0);
+    }
+
+    TEST_CASE("a live view reads past a filled hole when the tail is bad") {
+        const BuiltTrace built;
+        const dstd::Path& gz = built.gz;
+        const std::size_t old_size = read_bytes(gz).size();
+        const dstd::String second = member(
+            built.dir, events(MEMBER_EVENTS, MEMBER_EVENTS, "B", "second"));
+        const std::size_t hole = second.size();
+        append_bytes(gz, dstd::String(2 * hole, '\0') + second);
+        CHECK(rows(built.dir, R"(ts >= 1000)") == 2 * MEMBER_EVENTS);
+        write_at(gz, old_size, second);
+        append_bytes(gz, "no gzip member");
+        LiveView live({gz});
+        const View now = dftu_utils_test::ok(live.snapshot());
+        CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() >=
+              2 * MEMBER_EVENTS);
+        REQUIRE(live.status().size() == 1);
+        CHECK(live.status()[0].state == LiveFileState::Hole);
+        CHECK(live.status()[0].verified_bytes == old_size + hole);
     }
 
     TEST_CASE("a member with false header bytes in it keeps every event") {

@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/fileio/serialization/binary_codec.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
 #include <dftracer/utils/trace/index/cache/plan_inputs.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
+#include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/view_agg_engine.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 
@@ -173,6 +175,22 @@ void add_rest_fields(dstd::String& sig,
 dstd::SharedPtr<CacheStore> open_rollup_db(dstd::PathView path,
                                            CacheStore::Mode mode) {
     return CacheStore::open(path, mode);
+}
+
+bool has_unsettled_file(const trace::views::detail::ViewPlan& plan) {
+    PlanSnapshots snaps;
+    return std::any_of(
+        plan.files.begin(), plan.files.end(), [&](const auto& f) {
+            const trace::index::Snapshot* opened = snaps.open(f);
+            if (!opened) return false;
+            const auto found =
+                opened->file(fileio::get_logical_path(f.file_path));
+            if (!found) return true;
+            if (!*found) return false;
+            const auto unseen =
+                trace::index::can_change_unseen(*opened, **found, f.file_path);
+            return !unseen.has_value() || *unseen;
+        });
 }
 
 dstd::Result<void> persist_rollup(

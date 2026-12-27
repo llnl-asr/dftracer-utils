@@ -16,11 +16,21 @@
 #include <dftracer/utils/trace/index/store/file.h>
 
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::trace::index {
 
 using SourceStat = dftracer::utils::store::SourceStat;
+
+/// The recorded mtime of a file that a writer can still change with no change
+/// of its size and mtime. No file has it, so the next look builds again.
+inline constexpr std::uint64_t UNSETTLED_MTIME =
+    std::numeric_limits<std::uint64_t>::max();
+
+/// Whether a write at `now_s` or later can leave the whole-second `mtime` as it
+/// is. The clock of a file server may be some seconds from ours.
+bool can_keep_mtime(std::int64_t mtime, std::int64_t now_s);
 
 /// True when the file at `path`, now `size` bytes, holds more than `stored` and
 /// its first `stored.size` bytes still match the sampled hash in `stored`. The

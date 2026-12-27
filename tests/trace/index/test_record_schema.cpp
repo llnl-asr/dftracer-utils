@@ -109,6 +109,34 @@ TEST_SUITE("Schemas") {
                   .id == "generic");
     }
 
+    TEST_CASE("zeros around the members do not change the schema") {
+        const dftu_utils_test::TestEnvironment env(1);
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
+        // The first member ends in a line, so both decide the schema.
+        const auto member = [&](dstd::StringView text) {
+            REQUIRE(!dftu_utils_test::write_gz_trace(gz, text).empty());
+            return dstd::fs::read_file(gz).value();
+        };
+        const dstd::String meta =
+            R"({"name":"FH","cat":"dftracer","pid":1,"tid":1,"ph":"M"})";
+        const dstd::String event =
+            R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1,"dur":1,)"
+            R"("ph":"X"})";
+        const dstd::String first = member("[\n" + meta + "\n" + event);
+        const dstd::String second = member("\n" + event + "\n");
+        for (const std::size_t size : {1u, 20u, 200'000u}) {
+            CAPTURE(size);
+            const dstd::String zeros(size, '\0');
+            for (const auto& bytes :
+                 {first + second, zeros + first + second,
+                  first + zeros + second, member("") + zeros + first}) {
+                REQUIRE(dstd::fs::write_file(gz, bytes).has_value());
+                CHECK(dftu_utils_test::ok(trace::index::detect_file_schema(gz))
+                          ->id == "dftracer");
+            }
+        }
+    }
+
     TEST_CASE("generic NDJSON is indexed and pruned by path") {
         dftu_utils_test::TestEnvironment env(10);
         const auto trace = write_ndjson(env.dir(), 4000);

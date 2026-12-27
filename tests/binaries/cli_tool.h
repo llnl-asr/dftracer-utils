@@ -286,34 +286,36 @@ inline long first_capture(dftracer::utils::dstd::StringView text,
     return -1;
 }
 
-/// The text of the error in `text` that says a file is not gzip, without the
-/// time in front of it. "" when there is none.
-inline dftracer::utils::dstd::StringView not_gzip_error(
-    dftracer::utils::dstd::StringView text) {
-    const auto at = text.find("is not gzip");
-    if (at == dftracer::utils::dstd::StringView::npos) return {};
-    const auto from = text.substr(0, at).rfind("ERROR");
-    if (from == dftracer::utils::dstd::StringView::npos) return {};
-    return text.substr(from, text.find('\n', at) - from);
+/// The first error in `text` that names `file`, without the time in front of
+/// it. "" when there is none.
+inline dftracer::utils::dstd::StringView error_naming(
+    dftracer::utils::dstd::StringView text,
+    dftracer::utils::dstd::StringView file) {
+    using dftracer::utils::dstd::StringView;
+    for (auto at = text.find("ERROR"); at != StringView::npos;
+         at = text.find("ERROR", at + 1)) {
+        const auto line = text.substr(at, text.find('\n', at) - at);
+        if (has(line, file)) return line;
+    }
+    return {};
 }
 
 /// The tool stops with one error and no result, the same in each run, at a
 /// file that the index build refuses, and counts the other files without it.
 /// The group of `result` matches a count in the output.
-inline void check_stops_at_not_gzip(
+inline void check_stops_at_refused_file(
     dftracer::utils::dstd::CStringView binary,
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> extra,
     dftracer::utils::dstd::CStringView result) {
+    using dftracer::utils::dstd::String;
+    using dftracer::utils::dstd::fs::write_file;
     TestEnvironment env(100);
     REQUIRE(env.is_valid());
     const auto indexed = make_folder(env, "indexed");
     const auto fresh = make_folder(env, "fresh");
     const auto bad = fresh / "bad.pfw.gz";
-    REQUIRE(dftracer::utils::dstd::fs::write_file(
-                bad, dftracer::utils::dstd::String(4096, 'x'))
-                .has_value());
 
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> good;
+    dftracer::utils::dstd::Vector<String> good;
     int events = 0;
     const auto add = [&](dftracer::utils::dstd::PathView dir, int count) {
         const auto file =
@@ -322,11 +324,10 @@ inline void check_stops_at_not_gzip(
         good.push_back(cli_arg(file));
         events += count;
     };
-    const auto run =
-        [&](dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> args) {
-            args.insert(args.end(), extra.begin(), extra.end());
-            return run_tool_result(binary, std::move(args));
-        };
+    const auto run = [&](dftracer::utils::dstd::Vector<String> args) {
+        args.insert(args.end(), extra.begin(), extra.end());
+        return run_tool_result(binary, std::move(args));
+    };
     std::ptrdiff_t bad_at = 1;
     SUBCASE("between two files") {
         add(fresh, 10);
@@ -342,25 +343,52 @@ inline void check_stops_at_not_gzip(
         add(fresh, 7);
     }
 
+    const auto member =
+        dftracer::utils::dstd::fs::read_file(create_pfw_gz(env, 20, 1000));
+    REQUIRE(member.has_value());
+    auto broken = *member;
+    broken[broken.size() / 2] ^= 0x55;
+    const String garbage(100, 'x');
+    struct Refused {
+        String name;
+        String bytes;
+        bool is_gzip;
+    };
+    const Refused files[] = {
+        {"no gzip", String(4096, 'x'), false},
+        {"other bytes before a member", garbage + *member, false},
+        {"other bytes after a member", *member + garbage, true},
+        {"other bytes between members", *member + garbage + *member, true},
+        {"a damaged member after a good one", *member + broken, true},
+    };
     auto all = good;
     all.insert(all.begin() + bad_at, cli_arg(bad));
-    dftracer::utils::dstd::String first;
-    for (int i = 0; i < 2; ++i) {
-        CAPTURE(i);
-        const auto stopped = run(all);
-        CAPTURE(stopped.text);
-        CHECK(stopped.exit_code == 1);
-        CHECK(first_capture(stopped.text, result) == -1);
-        const auto error = not_gzip_error(stopped.text);
-        CHECK(has(error, cli_arg(bad)));
-        CHECK_FALSE(has(error, "stale"));
-        if (i == 0) first = dftracer::utils::dstd::String(error);
-        CHECK(error == first);
+    for (const auto& file : files) {
+        CAPTURE(file.name);
+        dftracer::utils::dstd::fs::remove_all(fresh / ".dftindex").discard();
+        REQUIRE(write_file(bad, file.bytes).has_value());
+        String first;
+        for (int i = 0; i < 2; ++i) {
+            CAPTURE(i);
+            const auto stopped = run(all);
+            CAPTURE(stopped.text);
+            CHECK(stopped.exit_code == 1);
+            CHECK(first_capture(stopped.text, result) == -1);
+            const auto error = error_naming(stopped.text, cli_arg(bad));
+            // A count with no index has its own words for damage.
+            const bool says_damaged =
+                has(error, "is damaged") || has(error, "failed to decompress");
+            CHECK(has(error, "is not gzip") == !file.is_gzip);
+            CHECK(says_damaged == file.is_gzip);
+            CHECK_FALSE(has(error, "stale"));
+            if (i == 0) first = String(error);
+            CHECK(error == first);
+        }
+        const auto counted = run(good);
+        CAPTURE(counted.text);
+        CHECK(counted.exit_code == 0);
+        CHECK(first_capture(counted.text, result) == events);
     }
-    const auto counted = run(good);
-    CAPTURE(counted.text);
-    CHECK(counted.exit_code == 0);
-    CHECK(first_capture(counted.text, result) == events);
 }
 
 }  // namespace dftu_utils_test

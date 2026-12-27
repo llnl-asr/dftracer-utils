@@ -1116,7 +1116,8 @@ class View : public dataframe::LazyOps<View> {
     /// folder, and removes any other part from `dir`: it is of a save that
     /// died. An error when `written` is empty or a linked folder holds one of
     /// its parts and another file, before anything is removed. An error too
-    /// when a trace changed after @ref materialize_dir gave `dir`.
+    /// when a trace changed after @ref materialize_dir gave `dir`, or when a
+    /// writer can still fill a hole in one with its size and mtime kept.
     dstd::Result<void> register_materialized(
         dstd::PathView dir, dstd::Span<const dstd::Path> written) const;
 

@@ -85,9 +85,11 @@ typedef struct dftu_indexer_file {
     const char* path;       /**< borrowed from the file list */
     const char* index_path; /**< borrowed from the file list */
     uint64_t size_bytes;    /**< as recorded when indexed */
-    uint64_t mtime;         /**< as recorded when indexed */
-    int32_t truncated;      /**< bool: last gzip member was cut short */
-    const char* schema;     /**< borrowed from the file list */
+    /** As recorded when indexed. All ones for a file with a hole that a writer
+     * could still fill in the same second: the next use builds it again. */
+    uint64_t mtime;
+    int32_t truncated;  /**< bool: last gzip member was cut short */
+    const char* schema; /**< borrowed from the file list */
 } dftu_indexer_file;
 
 /** The defaults of @ref dftracer::utils::trace::index::IndexerOptions

@@ -505,9 +505,16 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
                 "index of {} is stale and its rebuild failed: {}">(
                 common::ErrorCode::Io, failure.file_path, failure.message);
         }
+        Snapshots after;
         std::lock_guard<std::mutex> lock(confirmed_files().mu);
-        for (auto& p : pending)
+        for (auto& p : pending) {
+            const auto held =
+                find_file_index(nullptr, after, ViewFile{p.file, group.root});
+            if (held && held->file &&
+                held->file->stat().mtime == trace::index::UNSETTLED_MTIME)
+                continue;
             confirmed_files().keys().insert(std::move(p.key));
+        }
     }
     return {};
 }

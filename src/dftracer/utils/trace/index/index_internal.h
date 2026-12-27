@@ -263,6 +263,7 @@ struct IndexAccess {
     static void charge_to(FileBuild& build,
                           dstd::SharedPtr<trace::index::FileCharge> charge);
     static void stage_in(FileBuild& build, memory::Pool* pool);
+    static void mark_unsettled(FileBuild& build);
     static memory::Pool* pool_of(const FileBuild& build);
     static bool stage_due(const FileBuild& build);
     static coro::CoroTask<dstd::Vector<dstd::Optional<dstd::Error>>>

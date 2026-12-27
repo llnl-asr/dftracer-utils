@@ -580,6 +580,9 @@ File cases:
 - A file that a new file replaced starts over.
 - A file whose last whole member ends inside a line is held back until a later member ends that line.
 - A file stops at its first short or bad member.
+- A normal query can index rows after such a member.
+  A later snapshot keeps those rows, and ``verified_bytes`` still ends before the member.
+  ``new_rows()`` returns the rows behind a hole when the hole is filled.
 - A file that is named and missing raises at ``snapshot()``.
 - Plain ``.pfw`` files have no member boundaries and are not read.
 

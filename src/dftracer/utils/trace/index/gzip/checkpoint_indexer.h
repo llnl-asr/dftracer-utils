@@ -85,6 +85,10 @@ class CheckpointIndexer {
     /// of a loaded indexer, so one indexer serves all tasks of a scan.
     virtual dstd::Span<const std::uint64_t> piece_heads() const = 0;
 
+    /// False when a writer can still fill a hole in the file with no change of
+    /// its size and mtime, so what this index gives may not be kept under them.
+    virtual bool is_settled() const = 0;
+
     /// The end of the compressed bytes the index covers. A reader stops there,
     /// so it never sees a member the index did not verify. 0 means no bound.
     virtual std::uint64_t compressed_end() const = 0;

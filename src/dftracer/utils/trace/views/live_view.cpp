@@ -102,21 +102,22 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
     for (PinnedFile& p : refreshed) {
         if (p.has_open_line) continue;
         ViewFile& f = p.file;
+        f.pinned_c_end = p.new_rows_end.c_end;
+        f.pinned_uc_end = p.new_rows_end.uc_end;
         const auto seen = returned_.find(f.file_path.str());
         if (seen != returned_.end()) {
             trace::index::SourceStat stored;
             stored.size = seen->second.c_end;
             stored.hash = seen->second.hash;
             const bool is_same = f.pinned_c_end == seen->second.c_end &&
-                                 p.hash == seen->second.hash;
+                                 p.new_rows_end.hash == seen->second.hash;
             if (is_same) continue;
             const auto is_append =
                 trace::index::is_append_of(f.file_path, f.pinned_c_end, stored);
             if (!is_append.has_value()) return is_append.error();
             if (*is_append) f.pinned_uc_begin = seen->second.uc_end;
         }
-        ends.emplace_back(dstd::String(f.file_path.str()),
-                          ReturnedEnd{f.pinned_c_end, f.pinned_uc_end, p.hash});
+        ends.emplace_back(dstd::String(f.file_path.str()), p.new_rows_end);
         if (f.pinned_uc_end > f.pinned_uc_begin) {
             fresh.push_back(std::move(f));
             snapshots.push_back(std::move(p.index));
@@ -179,11 +180,14 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
         const dstd::Path& path = files[i];
         LiveFileStatus st;
         st.path = path;
+        // What the index holds, which a build of every line takes past the
+        // verified bytes.
+        std::uint64_t served = 0;
         const dstd::Path root =
             internal::determine_index_path(path, index_dir_);
         std::uint64_t uc_end = 0;
         std::size_t members = 0;
-        std::uint64_t hash = 0;
+        ReturnedEnd new_rows_end;
         bool has_open_line = false;
         dstd::SharedPtr<const trace::index::Snapshot> held;
         if (common::input_exists(trace::index::store_of(root))) {
@@ -210,8 +214,7 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
             // A record of old bytes that a new file replaced holds no rows of
             // this one until a member of it is whole.
             if (is_held) {
-                st.verified_bytes = ref->stat().size;
-                hash = ref->stat().hash;
+                served = ref->stat().size;
                 const auto meta = trace::index::file_metadata(snap, *ref);
                 if (!meta) return meta.error();
                 if (*meta) {
@@ -221,6 +224,34 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
                 const auto listed_members = trace::index::members(snap, *ref);
                 if (!listed_members) return listed_members.error();
                 members = listed_members->size();
+                auto finding = trace::index::build::find_indexed_end(
+                    path, *listed_members, *meta && (*meta)->truncated);
+                const auto end = default_runtime().block_on(std::move(finding));
+                if (!end) return end.error();
+                st.verified_bytes = *end;
+                new_rows_end = {served, uc_end, ref->stat().hash};
+                // An index with a hole names no next member.
+                if (*meta && (*meta)->next_member_idx == 0) {
+                    const auto behind = std::find_if(
+                        listed_members->begin(), listed_members->end(),
+                        [&](const auto& m) { return m.c_offset >= *end; });
+                    if (behind != listed_members->end()) {
+                        new_rows_end.uc_end = behind->uc_offset;
+                        has_open_line = behind->opens_mid_line;
+                    } else if ((*meta)->truncated &&
+                               (members == 0 ||
+                                listed_members->back().uc_offset +
+                                        listed_members->back().uc_size !=
+                                    uc_end)) {
+                        // No record tells where the text of the cut member is.
+                        has_open_line = true;
+                    }
+                    const auto file = dstd::File::open(path, {});
+                    if (!file) return file.error();
+                    new_rows_end.c_end = *end;
+                    new_rows_end.hash =
+                        fileio::calculate_file_hash(*file, *end);
+                }
             }
         }
         st.skipped_bytes = stats[i].size - st.verified_bytes;
@@ -238,15 +269,15 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
                 st.hole_bytes = *after - st.verified_bytes;
             }
         }
-        if (st.verified_bytes > 0) {
+        if (served > 0) {
             ViewFile vf{path, root};
-            vf.pinned_c_end = st.verified_bytes;
+            vf.pinned_c_end = served;
             vf.pinned_uc_end = uc_end;
             // From the pinned index, so a scan plans the chunks the pin saw.
             vf.uncompressed_size = uc_end;
             vf.checkpoint_count = members;
-            pinned.push_back(PinnedFile{std::move(vf), std::move(held), hash,
-                                        has_open_line});
+            pinned.push_back(PinnedFile{std::move(vf), std::move(held),
+                                        new_rows_end, has_open_line});
         }
         status_.push_back(std::move(st));
     }

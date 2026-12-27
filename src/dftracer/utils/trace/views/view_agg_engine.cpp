@@ -1269,7 +1269,9 @@ namespace {
 void persist_rollup(const ViewPlan& plan, const dataframe::AggState& state) {
     const dstd::Path rdir =
         dftracer::utils::trace::index::cache::rollup_cache_path(plan);
-    if (rdir.empty()) return;
+    if (rdir.empty() ||
+        dftracer::utils::trace::index::cache::has_unsettled_file(plan))
+        return;
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(
         rdir,
         dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);

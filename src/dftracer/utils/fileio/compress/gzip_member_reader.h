@@ -6,10 +6,12 @@
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/runtime/io/io.h>
 
 #include <algorithm>
@@ -24,8 +26,10 @@ namespace dftracer::utils::fileio::compress {
 /// bytes is streamed in steps of whole lines, losing at most that much work. A
 /// last member cut short yields its complete lines when `recover_truncated` is
 /// set, else it yields an error. A failure is yielded as an error item
-/// (Compression or Io), after which the generator ends. Decoding starts at
-/// byte `start`, which must be a member start.
+/// (Compression or Io), after which the generator ends. Zeros before, between
+/// and after members are passed over, but a file of only zeros is an error
+/// (InvalidArgument). Decoding starts at byte `start`, which must be a member
+/// start.
 inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
     int fd, std::uint64_t file_size,
     std::size_t stream_above = std::size_t{32} << 20,
@@ -75,6 +79,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
     dstd::UniquePtr<unsigned char[]> comp;
     std::uint64_t comp_off = start;
     std::uint64_t next_read = start;
+    bool has_member = false;
 
     while (comp_off < file_size) {
         DecompressResult res{};
@@ -82,6 +87,11 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
         bool too_big = false;
 
         while (!decoded && !too_big) {
+            // No member starts with a zero.
+            const std::size_t zeros = leading_zeros(
+                dstd::Span<const std::uint8_t>(comp.get() + head, tail - head));
+            head += zeros;
+            comp_off += zeros;
             if (tail > head) {
                 const GzipDecode status = dec.decompress_status(
                     comp.get() + head, tail - head, out.get(), out_cap, res);
@@ -105,6 +115,14 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
             }
 
             if (next_read >= file_size) {
+                if (head == tail) {
+                    if (start == 0 && !has_member)
+                        co_yield dstd::Result<dstd::StringView>(
+                            common::make_error(
+                                common::ErrorCode::InvalidArgument,
+                                "there is no gzip member"));
+                    co_return;
+                }
                 // The last member was cut short: yield its complete lines.
                 dstd::Vector<std::uint8_t> rest;
                 auto keep = recover_truncated
@@ -161,6 +179,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
             next_read += static_cast<std::uint64_t>(n);
         }
 
+        has_member = true;
         if (too_big) {
             // A step ends at its last newline. The rest is kept for the next
             // one.

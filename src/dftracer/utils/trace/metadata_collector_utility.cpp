@@ -82,11 +82,12 @@ MetadataCollectorUtility::operator()(
 namespace {
 
 // The index record of `file` when the index holds it unchanged since the stat
-// the caller read, or a prefix of it. Only a file that grew is opened again.
+// the caller read, or a prefix of it, or its bytes with no settled stat. Only a
+// file that grew or has a hole is opened again.
 // No descriptor or memory left is an error; any other failed read is a nullopt.
 dstd::Result<dstd::Optional<internal::IndexedFile>> fresh_index_record(
     dstd::PathView index_path, dstd::PathView file,
-    const dftracer::utils::common::InputFileStat& st, bool& is_prefix) {
+    const dftracer::utils::common::InputFileStat& st, bool& is_settled) {
     using Record = dstd::Optional<internal::IndexedFile>;
     const auto unreadable =
         [&](const dstd::Error& why) -> dstd::Result<Record> {
@@ -107,22 +108,32 @@ dstd::Result<dstd::Optional<internal::IndexedFile>> fresh_index_record(
                             trace::index::SourceStat{
                                 static_cast<std::uint64_t>(st.mtime),
                                 st.size}) == trace::index::Freshness::Current;
+    const bool has_same_size = ref->stat().size == st.size;
     // A clean append keeps its index, which stops at the verified end. A
     // full rebuild here would read the member still being written.
-    if (!is_current) {
+    if (!is_current && !has_same_size) {
         const auto is_append =
             trace::index::is_append_of(file, st.size, ref->stat());
         if (!is_append.has_value()) return unreadable(is_append.error());
         if (!*is_append) return Record{};
+    } else if (!is_current &&
+               ref->stat().mtime != trace::index::UNSETTLED_MTIME) {
+        return Record{};
+    }
+    if (!is_current) {
+        const auto empty = trace::index::holes_are_empty(*snapshot, *ref, file);
+        if (!empty.has_value()) return unreadable(empty.error());
+        if (!*empty) return Record{};
     }
     const auto meta = trace::index::file_metadata(*snapshot, *ref);
     if (!meta) return unreadable(meta.error());
     if (!*meta || (*meta)->checkpoint_size == 0) return Record{};
-    if (!is_current && ((*meta)->truncated || (*meta)->has_open_line))
+    if (!is_current && !has_same_size &&
+        ((*meta)->truncated || (*meta)->has_open_line))
         return Record{};
     const auto members = trace::index::members(*snapshot, *ref);
     if (!members) return unreadable(members.error());
-    is_prefix = !is_current;
+    is_settled = is_current;
     return Record(internal::IndexedFile{{st.mtime, st.size},
                                         (*meta)->line_count,
                                         (*meta)->max_bytes,
@@ -164,6 +175,7 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
         const internal::IndexedFile seen{
             stamp, indexer.line_count(), indexer.max_bytes(),
             indexer.checkpoint_size(), indexer.members().size()};
+        if (!indexer.is_settled()) return seen;
         std::lock_guard<std::mutex> lock(root->current_mutex);
         root->current[file_key] = seen;
         return seen;
@@ -187,14 +199,14 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
         const internal::RootPermit reading(*root, 1);
         if (common::input_exists(
                 dftracer::utils::trace::index::store_of(input.index_path))) {
-            // A same-size fill of a hole keeps this stat, so a record of a
-            // prefix is not kept past this read.
-            bool is_prefix = false;
+            // A same-size fill of a hole keeps this stat, so only a settled
+            // record is kept past this read.
+            bool is_settled = false;
             auto record = fresh_index_record(input.index_path, input.file_path,
-                                             input_stat, is_prefix);
+                                             input_stat, is_settled);
             if (!record) co_return record.error();
             seen = std::move(*record);
-            if (seen && !is_prefix) {
+            if (seen && is_settled) {
                 std::lock_guard<std::mutex> lock(root->current_mutex);
                 root->current[file_key] = *seen;
             }

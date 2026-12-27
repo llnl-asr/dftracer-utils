@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/fileio/compress/zng_stream.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/build/new_members.h>
@@ -70,8 +72,8 @@ coro::CoroTask<std::uint64_t> skip_padding(int fd, std::uint64_t offset,
         std::min<std::uint64_t>(MAX_PADDING, file_size - offset));
     const ssize_t got = co_await runtime::io::pread(fd, buf, want, offset);
     if (got <= 0) co_return offset;
-    std::size_t zeros = 0;
-    while (zeros < static_cast<std::size_t>(got) && buf[zeros] == 0) ++zeros;
+    const std::size_t zeros = fileio::compress::leading_zeros(
+        dstd::Span<const std::uint8_t>(buf, static_cast<std::size_t>(got)));
     // A longer run is a hole, which the next member check reports.
     co_return zeros == static_cast<std::size_t>(got) &&
             static_cast<std::size_t>(got) == MAX_PADDING
@@ -172,6 +174,27 @@ find_member_after_hole(int fd, std::uint64_t from, std::uint64_t file_size) {
             co_return dstd::Optional<std::uint64_t>(candidate.c_offset);
     }
     co_return dstd::Optional<std::uint64_t>{};
+}
+
+coro::CoroTask<dstd::Result<std::uint64_t>> find_indexed_end(
+    dstd::PathView path, dstd::Span<const gzip::GzipMemberRecord> records,
+    bool truncated) {
+    std::uint64_t at = 0;
+    std::uint64_t last_member = 0;
+    for (const gzip::GzipMemberRecord& record : records) {
+        if (record.c_offset != at) co_return at;
+        if (record.kind != gzip::GzipRecordKind::Restart) last_member = at;
+        at += record.c_size;
+    }
+    if (!truncated) co_return at;
+    const auto file = dstd::File::open(path, {});
+    if (!file) co_return file.error();
+    const int fd = file->native_handle();
+    // Past the records the file can have a whole member that the index lacks.
+    const auto whole = co_await walk_members(fd, last_member, at);
+    if (!whole) co_return whole.error();
+    // A record holds the padding after its member too.
+    co_return co_await skip_padding(fd, *whole, at);
 }
 
 }  // namespace dftracer::utils::trace::index::build

@@ -375,10 +375,12 @@ TEST_SUITE("DFTracerEventCount") {
         }
         SUBCASE("only a bracket") {}
         SUBCASE("no bytes") { text.clear(); }
-        SUBCASE("a gzip member after other bytes") {
+        SUBCASE("zeros around gzip members") {
             const auto member = dstd::fs::read_file(one.trace);
             REQUIRE(member.has_value());
-            text = dstd::String(100, 'x') + *member;
+            const dstd::String zeros(700, '\0');
+            text = zeros + *member + zeros + *member + zeros;
+            expected = 30;
         }
         REQUIRE(dstd::fs::write_file(file, text).has_value());
 
@@ -389,6 +391,28 @@ TEST_SUITE("DFTracerEventCount") {
             CAPTURE(out.text);
             CHECK(out.exit_code == 0);
             CHECK(parse_event_count(out.text) == expected);
+        }
+    }
+
+    TEST_CASE("zeros before the first member do not change the count") {
+        auto binary = find_event_count_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
+        dftu_utils_test::ScopedTestDir dir("event_count_zeros");
+        const dstd::Path gz = dir.file("t.pfw.gz");
+        REQUIRE(!dftu_utils_test::write_gz_trace(
+                     gz, "[\n" + event_line(1, "M") + "\n" +
+                             event_line(2, "X") + "\n" + event_line(3, "X") +
+                             "\n")
+                     .empty());
+        const auto bytes = dstd::fs::read_file(gz);
+        REQUIRE(bytes.has_value());
+        for (const std::size_t zeros : {0u, 20u, 200'000u}) {
+            CAPTURE(zeros);
+            REQUIRE(dstd::fs::write_file(gz, dstd::String(zeros, '\0') + *bytes)
+                        .has_value());
+            const auto out = run_event_count_capture(
+                binary, {dftu_utils_test::cli_arg(dir.path())});
+            CHECK_MESSAGE(out.starts_with("2\n"), out);
         }
     }
 

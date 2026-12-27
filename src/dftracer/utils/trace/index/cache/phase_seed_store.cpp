@@ -98,7 +98,8 @@ dstd::Optional<InputStats> index_input_stats(
 
 dstd::Optional<dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>>>
 input_file_keys(const trace::views::detail::ViewPlan& plan) {
-    if (trace::views::detail::has_pin(plan)) return dstd::nullopt;
+    if (trace::views::detail::has_pin(plan) || has_unsettled_file(plan))
+        return dstd::nullopt;
     dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> keys;
     keys.reserve(plan.files.size());
     for (const auto& f : plan.files) {

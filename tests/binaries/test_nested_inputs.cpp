@@ -230,20 +230,20 @@ TEST_SUITE("NestedInputs") {
         }
     }
 
-    TEST_CASE("a count stops at a file that is not gzip, in each run") {
+    TEST_CASE("a count stops at a file that an index refuses, in each run") {
         SUBCASE("dftracer_event_count") {
-            dftu_utils_test::check_stops_at_not_gzip(
+            dftu_utils_test::check_stops_at_refused_file(
                 tool("DFTRACER_UTILS_EVENT_COUNT_PATH", "dftracer_event_count"),
                 {}, "(?:^|\n)([0-9]+)\n");
         }
         const dstd::CStringView view_total = "\"count\":([0-9]+)";
         SUBCASE("dftracer_view") {
-            dftu_utils_test::check_stops_at_not_gzip(
+            dftu_utils_test::check_stops_at_refused_file(
                 tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
                 {"--group-by", "hhash"}, view_total);
         }
         SUBCASE("dftracer_view --index-records") {
-            dftu_utils_test::check_stops_at_not_gzip(
+            dftu_utils_test::check_stops_at_refused_file(
                 tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
                 {"--group-by", "hhash", "--index-records"}, view_total);
         }

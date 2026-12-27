@@ -131,18 +131,28 @@ class TestOneInputRule:
         ],
         ids=["group_by", "statistics"],
     )
-    def test_a_count_stops_at_a_file_that_is_not_gzip_in_each_run(self, read):
+    @pytest.mark.parametrize(
+        "spoil, why",
+        [
+            (lambda member: b"x" * 4096, "is not gzip"),
+            (lambda member: b"x" * 100 + member, "is not gzip"),
+            (lambda member: member + b"x" * 100, "is damaged"),
+            (lambda member: member[:-8] + bytes(4) + member[-4:], "is damaged"),
+        ],
+        ids=["no_gzip", "bytes_before", "bytes_after", "checksum"],
+    )
+    def test_a_count_stops_at_a_file_that_an_index_refuses_in_each_run(self, read, spoil, why):
         with Environment() as env:
             good = [
                 env.create_dft_trace_file_with_pid(name, 1, num_events=n)
                 for name, n in (("a.pfw.gz", 10), ("b.pfw.gz", 7))
             ]
             bad = os.path.join(env.temp_dir, "bad.pfw.gz")
-            pathlib.Path(bad).write_bytes(b"x" * 4096)
+            pathlib.Path(bad).write_bytes(spoil(pathlib.Path(good[0]).read_bytes()))
             index_dir = os.path.join(env.temp_dir, "idx")
             errors = []
             for _ in range(2):
-                with pytest.raises(dftu.errors.DFTUtilsIOError) as error:
+                with pytest.raises(dftu.errors.DFTUtilsIOError, match=why) as error:
                     read(_viewer([good[0], bad, good[1]], index_dir))
                 errors.append(str(error.value))
             assert errors[0].startswith(f"failed to index {bad}: ")

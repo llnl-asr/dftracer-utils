@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -249,6 +251,40 @@ TEST_CASE("find_all - an unreadable folder ends it or is left out") {
     CHECK(failure->is(dstd::Condition::Io));
     CHECK(names_below(root, files) ==
           expected_names({"a.pfw.gz", "sub/c.pfw.gz"}));
+}
+
+TEST_CASE("find_all - many folders that fail give the first error") {
+    if (::geteuid() == 0) return;
+    dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
+    constexpr int FOLDERS = 40;
+    const dstd::Path root = wide_tree(dir, "locked", FOLDERS, 1);
+    for (int i = 0; i < FOLDERS; ++i)
+        REQUIRE(::chmod((root / dstd::to_string(i)).c_str(), 0) == 0);
+    bool has_failed = false;
+    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
+        auto found = co_await find_all(scope, root);
+        has_failed = !found.has_value();
+    });
+    for (int i = 0; i < FOLDERS; ++i)
+        REQUIRE(::chmod((root / dstd::to_string(i)).c_str(), 0755) == 0);
+    CHECK(has_failed);
+}
+
+TEST_CASE("find_all - a folder is never left out for lack of open files") {
+    dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
+    const dstd::Path root = make_tree(dir);
+    dstd::Optional<dstd::Error> failure;
+    run_in_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
+        FindOptions options = trace_options();
+        options.skip_unreadable = true;
+        const dftu_utils_test::FewFiles few(0);
+        auto found = co_await find_all(scope, root, std::move(options));
+        REQUIRE_FALSE(found.has_value());
+        failure = found.error();
+    });
+    CHECK(dstd::is_out_of_resources(*failure));
+    CHECK(dstd::StringView(failure->c_str()).find(root.str()) !=
+          dstd::StringView::npos);
 }
 
 TEST_CASE("find - a stream gives each file once and can be dropped") {

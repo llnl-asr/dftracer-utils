@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/local_stat.h>
 #include <dftracer/utils/runtime/fs/on_io.h>
@@ -33,7 +34,12 @@ struct Found {
     FileKind kind = FileKind::Unknown;
 };
 
-using Batch = dstd::Expected<dstd::Vector<Found>, dstd::Error>;
+// No Expected: many folders can fail at once, and only the first failure is
+// read.
+struct Batch {
+    dstd::Vector<Found> files;
+    dstd::Optional<dstd::Error> failure;
+};
 using BatchChannel = coro::Channel<Batch>;
 using BatchProducer = decltype(std::declval<BatchChannel&>().producer());
 
@@ -90,7 +96,8 @@ class StreamEnd {
 coro::CoroTask<void> report(const dstd::SharedPtr<WalkPlan>& plan,
                             BatchProducer& out, dstd::Error error) {
     plan->stopped.store(true, std::memory_order_relaxed);
-    Batch failed = dstd::Unexpected(std::move(error));
+    Batch failed;
+    failed.failure = std::move(error);
     co_await out.send(std::move(failed));
 }
 
@@ -126,7 +133,8 @@ coro::CoroTask<void> stat_slice(dstd::SharedPtr<WalkPlan> plan,
         auto& found = stats[i];
         if (!found) {
             if (found.error().is(dstd::Condition::NotFound)) continue;
-            if (!plan->skip_unreadable) {
+            if (!plan->skip_unreadable ||
+                dstd::is_out_of_resources(found.error())) {
                 failure = found.error();
             } else if (item.kind == FileKind::File) {
                 files.push_back(std::move(item));
@@ -144,7 +152,7 @@ coro::CoroTask<void> stat_slice(dstd::SharedPtr<WalkPlan> plan,
     // The first error stands for the slice; the stats after it are not read.
     for (const auto& stat : stats) stat.discard();
     if (!files.empty()) {
-        Batch batch(std::move(files));
+        Batch batch{std::move(files), {}};
         co_await out.send(std::move(batch));
     }
     if (failure) {
@@ -159,7 +167,8 @@ coro::CoroTask<void> walk_dir(dstd::SharedPtr<WalkPlan> plan, dstd::Path dir,
     auto list_call = plan->file_system->list(dir.view());
     auto listed = co_await std::move(list_call);
     if (!listed) {
-        if (plan->skip_unreadable) co_return;
+        if (plan->skip_unreadable && !dstd::is_out_of_resources(listed.error()))
+            co_return;
         auto reported = report(plan, out, std::move(listed.error()));
         co_await std::move(reported);
         co_return;
@@ -197,7 +206,7 @@ coro::CoroTask<void> walk_dir(dstd::SharedPtr<WalkPlan> plan, dstd::Path dir,
         }
     }
     if (!ready.empty()) {
-        Batch batch(std::move(ready));
+        Batch batch{std::move(ready), {}};
         co_await out.send(std::move(batch));
     }
     for (std::size_t begin = 0; begin < to_stat->size(); begin += STAT_BATCH) {
@@ -280,13 +289,13 @@ coro::AsyncGenerator<dstd::Expected<T, dstd::Error>> items_of(StreamEnd stream,
     for (;;) {
         auto item = co_await stream.channel().receive();
         if (!item) co_return;
-        if (!*item) {
+        if (item->failure) {
             dstd::Expected<T, dstd::Error> failed =
-                dstd::Unexpected(item->error());
+                dstd::Unexpected(std::move(*item->failure));
             co_yield std::move(failed);
             co_return;
         }
-        for (Found& found : **item) {
+        for (Found& found : item->files) {
             dstd::Expected<T, dstd::Error> value(convert(found));
             co_yield std::move(value);
         }
@@ -316,8 +325,9 @@ coro::CoroTask<dstd::Expected<dstd::Vector<FoundFile>, dstd::Error>> drain(
     for (;;) {
         auto item = co_await stream.channel().receive();
         if (!item) break;
-        if (!*item) co_return dstd::Unexpected(item->error());
-        for (Found& found : **item) files.push_back(found_file(found));
+        if (item->failure)
+            co_return dstd::Unexpected(std::move(*item->failure));
+        for (Found& found : item->files) files.push_back(found_file(found));
     }
     std::sort(files.begin(), files.end(),
               [](const FoundFile& a, const FoundFile& b) {

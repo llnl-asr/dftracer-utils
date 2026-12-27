@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -453,6 +454,33 @@ TEST_CASE("storage errors preserve the portable condition") {
           dstd::Condition::NoSpace);
     CHECK(dstd::internal::condition_from_errno(ENOMEM) ==
           dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("a lack of files or memory is told apart from a bad file") {
+    for (const int code : {EMFILE, ENFILE}) {
+        const auto error = dstd::internal::errno_error(code, "open");
+        CHECK(dstd::is_out_of_resources(error));
+        CHECK(error.is(dstd::Condition::Io));
+    }
+    const auto no_memory = dstd::internal::errno_error(ENOMEM, "open");
+    CHECK(dstd::is_os_exhausted(no_memory));
+    CHECK(no_memory.is(dstd::Condition::OutOfMemory));
+    const dstd::Error full_budget(dstd::Condition::OutOfMemory);
+    CHECK(dstd::is_out_of_resources(full_budget));
+    CHECK_FALSE(dstd::is_os_exhausted(full_budget));
+    CHECK_FALSE(
+        dstd::is_out_of_resources(dstd::internal::errno_error(EIO, "open")));
+
+    const auto cause = dstd::internal::errno_error(EMFILE, "open");
+    const auto named = dstd::reword_error<"read {}: {}">(
+        cause, dstd::Condition::Parse, "a.dfs", cause.c_str());
+    CHECK(dstd::is_os_exhausted(named));
+    CHECK(named.is(dstd::Condition::Io));
+    CHECK(dstd::StringView(named.c_str()).starts_with("read a.dfs: "));
+    const auto damaged =
+        dstd::reword_error<"read {}">(dstd::internal::errno_error(EIO, "read"),
+                                      dstd::Condition::Parse, "a.dfs");
+    CHECK(damaged.is(dstd::Condition::Parse));
 }
 
 TEST_CASE("a full lock table is a later-retry error, not no lock support") {

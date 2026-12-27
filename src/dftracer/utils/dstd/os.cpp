@@ -2,6 +2,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 
 #include <cerrno>
 #include <cstring>
@@ -79,8 +80,11 @@ String errno_text(int error) {
 }
 
 Error errno_error(int error, StringView first, StringView second) {
-    return Error(condition_from_errno(error),
-                 make_message(first, second, errno_text(error)));
+    const String text = make_message(first, second, errno_text(error));
+    if (error == EMFILE || error == ENFILE)
+        return Error(OsError::TooManyOpenFiles, text);
+    if (error == ENOMEM) return Error(OsError::OutOfMemory, text);
+    return Error(condition_from_errno(error), text);
 }
 
 Error unlink_failed(File file, StringView path, int error) {

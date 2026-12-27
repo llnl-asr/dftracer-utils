@@ -29,6 +29,10 @@ namespace dftracer::utils::trace::reader::internal {
 struct DecodedMember {
     dstd::Vector<std::uint8_t> data;
     std::uint64_t compressed_size = 0;
+    /// The compressed bytes are zeros and no member.
+    bool is_hole = false;
+    /// The file ended inside the member, and `data` is its complete lines.
+    bool is_cut = false;
 };
 
 /// Cache key: a file token (e.g. hash of path) plus a member index.
@@ -141,7 +145,10 @@ class MemberDecodeCache {
             entry->size = entry->bytes ? entry->bytes->data.size() : 0;
             entry->ready.store(true, std::memory_order_release);
             decodes_.fetch_add(1, std::memory_order_relaxed);
-            if (capacity_ == 0) {
+            // A writer can still fill a hole or end a cut member.
+            const bool can_change =
+                entry->bytes && (entry->bytes->is_hole || entry->bytes->is_cut);
+            if (capacity_ == 0 || can_change) {
                 std::lock_guard<std::mutex> g(shard.mu);
                 shard.map.erase(key);  // retain nothing; coalesce-only
             } else {

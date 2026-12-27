@@ -107,6 +107,7 @@ namespace {
 void persist_rollup_state(const ViewPlan& plan, dstd::PathView rdir,
                           const dataframe::AggState& state,
                           dstd::StringView what) {
+    if (dftracer::utils::trace::index::cache::has_unsettled_file(plan)) return;
     auto db = dftracer::utils::trace::index::cache::open_rollup_db(
         rdir,
         dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
@@ -397,12 +398,6 @@ class SinkWriterVisitor
             if (!kept_.empty()) write(kept_);
         }
         buf_.erase(0, last_nl + 1);
-        co_return dstd::Result<void>{};
-    }
-    // The carried text ends where a damaged member broke, so it is no whole
-    // record; joined to the next member it would export a garbled line.
-    coro::CoroTask<dstd::Result<void>> on_line_cut(std::size_t) override {
-        buf_.clear();
         co_return dstd::Result<void>{};
     }
 
@@ -2177,7 +2172,9 @@ void add_materialize_branch(ViewSessionState& state,
                             state_out = std::move(*built);
                             co_return dstd::Result<void>{};
                         }()));
-        if (!ran || !state_out) return {};
+        if (!ran || !state_out ||
+            dftracer::utils::trace::index::cache::has_unsettled_file(*plan))
+            return {};
         auto db = dftracer::utils::trace::index::cache::open_rollup_db(
             rdir,
             dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);

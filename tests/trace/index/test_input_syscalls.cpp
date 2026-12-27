@@ -18,7 +18,6 @@
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_scanner.h>
 #include <doctest/doctest.h>
-#include <simdjson.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
@@ -396,8 +395,8 @@ struct Shape {
     // Each member is one record. A member past the checkpoint size is cut into
     // several, and a cut member keeps only its whole lines.
     bool exact_pieces = true;
-    // Lines of a member that cannot be read whole; a pass may recover some.
-    std::uint64_t lost_lines = 0;
+    // The byte a pass must name when the file is damaged.
+    std::uint64_t damaged_at = 0;
 };
 
 std::uint32_t g_seed = 1;
@@ -456,22 +455,22 @@ Shape garbage_gap(std::size_t count, std::size_t raw_bytes, std::size_t after,
     Shape s{"garbage_gap", {}, {}, false};
     for (std::size_t i = 0; i < count; ++i) {
         add_member(s, raw_bytes);
-        if (i == after) s.bytes.insert(s.bytes.end(), gap, 0xAB);
+        if (i != after) continue;
+        s.damaged_at = s.bytes.size();
+        s.bytes.insert(s.bytes.end(), gap, 0xAB);
     }
     return s;
 }
 
-// Members with ten bytes flipped in the middle of member `bad`, which is lost;
-// the lines of the others are the lines of the file.
+// Members with ten bytes flipped in the middle of member `bad`.
 Shape corrupt_member(std::size_t count, std::size_t raw_bytes,
                      std::size_t bad) {
     Shape s{"corrupt_member", {}, {}, false};
     for (std::size_t i = 0; i < count; ++i) add_member(s, raw_bytes);
-    const Piece lost = s.pieces[bad];
-    s.lost_lines = lost.lines;
+    const Piece& broken = s.pieces[bad];
+    s.damaged_at = broken.c_offset;
     for (std::size_t k = 0; k < 10; ++k)
-        s.bytes[lost.c_offset + lost.c_size / 2 + k] ^= 0xFF;
-    s.pieces.erase(s.pieces.begin() + static_cast<std::ptrdiff_t>(bad));
+        s.bytes[broken.c_offset + broken.c_size / 2 + k] ^= 0xFF;
     return s;
 }
 
@@ -590,6 +589,7 @@ namespace {
 
 struct Built {
     bool ok = false;
+    dstd::String error;
     trace::index::gzip::GzipBuildArtifacts artifacts;
     // What a visitor folded from the chunks it was given.
     std::uint64_t seen_bytes = 0;
@@ -650,6 +650,8 @@ Built build_artifacts(dstd::CStringView path, std::uint64_t ckpt,
         if (built) {
             b.ok = true;
             b.artifacts = std::move(*built);
+        } else {
+            b.error = built.error().message();
         }
     });
     return b;
@@ -658,6 +660,7 @@ Built build_artifacts(dstd::CStringView path, std::uint64_t ckpt,
 void check_same(const Built& a, const Built& b, dstd::StringView what) {
     INFO(dstd::String(what));
     REQUIRE(a.ok == b.ok);
+    CHECK(a.error == b.error);
     if (!a.ok) return;
     gzip_member_helpers::check_same_artifacts(a.artifacts, b.artifacts);
     CHECK(a.seen_bytes == b.seen_bytes);
@@ -730,10 +733,7 @@ TEST_CASE("member ranges cut by bytes index like a pass over scanned members") {
     ::unsetenv("DFTRACER_UTILS_INDEX_RANGE_BYTES");
 }
 
-// A pass over scanned members stops at a member it cannot read, and the pass
-// that cuts ranges by bytes must lose no more than that: it finds the next
-// header and goes on, so only the unreadable member is lost.
-TEST_CASE("unreadable bytes between or inside members lose only those bytes") {
+TEST_CASE("unreadable bytes between or inside members refuse the file") {
     constexpr std::uint64_t RANGE = std::uint64_t{64} << 10;
     ::setenv("DFTRACER_UTILS_INDEX_RANGE_BYTES", dstd::to_string(RANGE).c_str(),
              1);
@@ -752,29 +752,19 @@ TEST_CASE("unreadable bytes between or inside members lose only those bytes") {
             dir.file(dstd::fmt<"{}_{}.pfw.gz">(n++, s.name)));
         write_bytes(path, s.bytes);
         INFO(path);
-        std::uint64_t lines = 0;
-        for (const Piece& p : s.pieces) lines += p.lines;
+        const auto at = dstd::fmt<"at byte {}">(s.damaged_at);
         for (const std::uint64_t ckpt :
              {std::uint64_t{512} << 10, std::uint64_t{4} << 20}) {
             CAPTURE(ckpt);
             const Built one = build_artifacts(path, ckpt, 1, false);
-            const Built many = build_artifacts(path, ckpt, 4, false);
-            const Built scanned = build_artifacts(path, ckpt, 4, true);
-            REQUIRE(one.ok);
-            REQUIRE(many.ok);
-            // A member cut by the damage may give up the lines before it.
-            const std::uint64_t most = lines + s.lost_lines;
-            CHECK(one.artifacts.total_lines >= lines);
-            CHECK(one.artifacts.total_lines <= most);
-            CHECK(many.artifacts.total_lines >= lines);
-            CHECK(many.artifacts.total_lines <= most);
-            CHECK(one.seen_lines == one.artifacts.total_lines);
-            CHECK(many.seen_lines == many.artifacts.total_lines);
-            check_same(one, many, "one and four workers");
-            if (scanned.ok) {
-                CHECK(many.artifacts.total_lines >=
-                      scanned.artifacts.total_lines);
-            }
+            CAPTURE(one.error);
+            CHECK_FALSE(one.ok);
+            CHECK(one.error.find(path) != dstd::String::npos);
+            CHECK(one.error.ends_with(at));
+            check_same(one, build_artifacts(path, ckpt, 4, false),
+                       "four workers");
+            check_same(one, build_artifacts(path, ckpt, 4, true),
+                       "scanned members");
         }
     }
     ::unsetenv("DFTRACER_UTILS_INDEX_RANGE_BYTES");
@@ -799,160 +789,68 @@ TEST_CASE("a file shorter than a gzip member indexes like the scanned pass") {
 
 namespace {
 
-dstd::String run_capture(dstd::StringView tool,
-                         dstd::Vector<dstd::String> args) {
-    const dstd::Path binary =
-        dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) / tool;
-    dftu_utils_test::set_test_library_path(binary.str());
-    int code = -1;
-    const dstd::String out =
-        dftu_utils_test::run_process_capture(binary, args, false, &code);
-    REQUIRE_MESSAGE(code == 0, tool << " exited with " << code);
-    return out;
-}
-
-struct ViewedEvents {
-    std::size_t count = 0;
-    dstd::String viewed;
-};
-
-ViewedEvents index_then_view(dstd::StringView ckpt_text,
-                             dstd::StringView idx_text,
-                             dstd::StringView in_text) {
-    const dstd::String ckpt(ckpt_text);
-    const dstd::String idx(idx_text);
-    const dstd::String in(in_text);
-    run_capture("dftracer_index",
-                {"--executor-threads", "2", "--checkpoint-size", ckpt,
-                 "--index-dir", idx, in});
-    const dstd::String counted = run_capture(
-        "dftracer_view",
-        {"--index-dir", idx, "--checkpoint-size", ckpt, "--agg", "count", in});
-    ViewedEvents out;
-    out.viewed = run_capture(
-        "dftracer_view",
-        {"--index-dir", idx, "--checkpoint-size", ckpt, "-q", "id >= 0", in});
-    const std::size_t digits = counted.find_first_of("0123456789");
-    REQUIRE(digits != dstd::String::npos);
-    const auto count =
-        dstd::from_chars<std::size_t>(dstd::StringView(counted).substr(
-            digits, counted.find_first_not_of("0123456789", digits) - digits));
-    REQUIRE(count.has_value());
-    out.count = *count;
-    return out;
-}
-
-struct LineTally {
-    std::size_t events = 0;
-    std::size_t unparsed = 0;
-    dstd::Map<dstd::String, std::size_t> seen;
-};
-
-LineTally tally_json_lines(dstd::StringView viewed) {
-    LineTally tally;
-    simdjson::dom::parser parser;
-    for (std::size_t at = 0; at < viewed.size();) {
-        std::size_t end = viewed.find('\n', at);
-        if (end == dstd::String::npos) end = viewed.size();
-        const dstd::String line(viewed.substr(at, end - at));
-        at = end + 1;
-        if (line.empty()) continue;
-        ++tally.events;
-        const simdjson::padded_string padded(line.data(), line.size());
-        simdjson::dom::element root;
-        if (parser.parse(padded).get(root)) ++tally.unparsed;
-        const std::size_t fh = line.find("\"fh\":\"");
-        if (fh != dstd::String::npos && line.size() >= fh + 38)
-            ++tally.seen[line.substr(fh, 38)];
+// `file` as the only trace of a folder: the index build and each read of it
+// under the checkpoint size `ckpt` name the file and print no event.
+void check_refused(dstd::StringView tag, const Bytes& file,
+                   dstd::StringView ckpt) {
+    dftu_utils_test::ScopedTestDir dir{dstd::String(tag)};
+    const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
+    REQUIRE(dstd::fs::create_directories(in).has_value());
+    write_bytes(dstd::PathView(in) / "damaged.pfw.gz", file);
+    const dstd::Vector<dstd::String> common = {
+        "--index-dir", dftu_utils_test::cli_arg(dir.file("idx")),
+        "--checkpoint-size", dstd::String(ckpt), in};
+    struct Call {
+        const char* tool;
+        dstd::Vector<dstd::String> args;
+    };
+    const Call calls[] = {{"dftracer_index", {}},
+                          {"dftracer_view", {"--agg", "count"}},
+                          {"dftracer_view", {"-q", "id >= 0"}}};
+    for (const Call& call : calls) {
+        const dstd::Path binary =
+            dstd::PathView(DFTRACER_UTILS_TEST_BIN_DIR) / call.tool;
+        dftu_utils_test::set_test_library_path(binary.str());
+        auto args = call.args;
+        args.insert(args.end(), common.begin(), common.end());
+        int code = -1;
+        const dstd::String out =
+            dftu_utils_test::run_process_capture(binary, args, true, &code);
+        INFO(call.tool << " with checkpoints of " << dstd::String(ckpt));
+        CAPTURE(out);
+        CHECK(code == 1);
+        CHECK(out.find("damaged.pfw.gz is damaged") != dstd::String::npos);
+        CHECK(out.find("\"fh\"") == dstd::String::npos);
+        CHECK(out.find("\"count\"") == dstd::String::npos);
     }
-    return tally;
 }
 
 }  // namespace
 
-// One `file` as the only trace of a fresh folder, indexed and read back under
-// the checkpoint size `ckpt`. The folder lives as long as the object.
-struct IndexedRead {
-    dftu_utils_test::ScopedTestDir dir;
-    ViewedEvents run;
-    LineTally tally;
-
-    IndexedRead(dstd::StringView tag, dstd::StringView name,
-                dstd::StringView ckpt, const Bytes& file)
-        : dir(dstd::String(tag)) {
-        const dstd::String in = dftu_utils_test::cli_arg(dir.file("in"));
-        REQUIRE(dstd::fs::create_directories(in).has_value());
-        write_bytes(dstd::PathView(in) / name, file);
-        const dstd::String idx = dftu_utils_test::cli_arg(dir.file("idx"));
-        run = index_then_view(ckpt, idx, in);
-        tally = tally_json_lines(run.viewed);
-    }
-};
-
-// What a damaged member leaves in the index is what a read returns: every
-// line read parses as JSON, the event count is the number of lines read but
-// for a garbled line the index reads only in part, each event of the intact
-// members comes back once, and the damaged member gives at most its text.
-TEST_CASE("events read back after a damaged member match the index count") {
+TEST_CASE("a damaged member among good ones is refused by index and reads") {
     constexpr std::size_t MEMBERS = 12;
     constexpr std::size_t BAD = 5;
     for (const std::size_t raw :
          {std::size_t{3} << 10, std::size_t{2200} << 10}) {
-        const dstd::String ckpts[] = {dstd::String("1MB"),
-                                      dstd::String("32MB")};
-        for (const dstd::String& ckpt : ckpts) {
-            Bytes file;
-            dstd::Vector<Text> texts;
-            for (std::size_t i = 0; i < MEMBERS; ++i) {
-                texts.push_back(hex_lines(raw, g_seed++));
-                Bytes m = gzip_member(texts.back().bytes);
-                if (i == BAD) {
-                    for (std::size_t k = 0; k < 8; ++k)
-                        m[m.size() * 4 / 5 + k] ^= 0xA5;
-                }
-                put(file, m);
+        Bytes file;
+        for (std::size_t i = 0; i < MEMBERS; ++i) {
+            Bytes m = gzip_member(hex_lines(raw, g_seed++).bytes);
+            if (i == BAD) {
+                for (std::size_t k = 0; k < 8; ++k)
+                    m[m.size() * 4 / 5 + k] ^= 0xA5;
             }
-            const IndexedRead read("index_damaged_read", "damaged.pfw.gz", ckpt,
-                                   file);
-            const ViewedEvents& run = read.run;
-            const std::size_t events = read.tally.events;
-            const std::size_t unparsed = read.tally.unparsed;
-            const auto& seen = read.tally.seen;
-            CHECK_MESSAGE(unparsed == 0,
-                          unparsed << " printed lines are not JSON");
-            std::size_t intact = 0;
-            for (std::size_t i = 0; i < MEMBERS; ++i) {
-                if (i == BAD) continue;
-                for (std::size_t at = 0; at < texts[i].bytes.size();) {
-                    const std::size_t end = texts[i].bytes.find('\n', at);
-                    const dstd::String line =
-                        texts[i].bytes.substr(at, end - at);
-                    ++intact;
-                    at = end + 1;
-                    const auto it =
-                        seen.find(line.substr(line.find("\"fh\":\""), 38));
-                    const bool once = it != seen.end() && it->second == 1;
-                    CHECK_MESSAGE(once, "an event of member "
-                                            << i << " is not read once");
-                }
-            }
-            INFO("raw " << raw << " ckpt " << dstd::String(ckpt));
-            // The index reads the fields it indexes of a garbled line that
-            // still parses lazily; a read prints only whole records, so it
-            // can show fewer lines by a few of the garbled ones.
-            CHECK(events <= run.count);
-            CHECK(run.count - events <= texts[BAD].lines / 100 + 1);
-            CHECK(events >= intact);
-            CHECK(events <= intact + texts[BAD].lines);
+            put(file, m);
         }
+        CAPTURE(raw);
+        for (const char* ckpt : {"1MB", "32MB"})
+            check_refused("index_damaged_read", file, ckpt);
     }
 }
 
 namespace {
 
 // A member of stored blocks of 65535 bytes, so the text is plain in the file,
-// whose block `bad` has an invalid header: the text before that block is
-// readable and the rest is not.
+// whose block `bad` has an invalid header: the text before it is readable.
 Bytes stored_member_with_bad_block(dstd::StringView text, std::size_t bad) {
     constexpr std::size_t BLOCK = 65535;
     Bytes m = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF};
@@ -973,34 +871,17 @@ Bytes stored_member_with_bad_block(dstd::StringView text, std::size_t bad) {
 
 }  // namespace
 
-// A member that breaks early keeps the lines before the break, however large
-// the member is, and the index and a read agree on them. Every line a read
-// prints parses as JSON.
-TEST_CASE("the text before an early break in a member is read back") {
+TEST_CASE("a member that breaks early is refused by index and reads") {
     constexpr std::size_t RAW = 800 << 10;
-    const dstd::String ckpts[] = {dstd::String("128KB"), dstd::String("1MB")};
     for (const std::size_t bad :
          {std::size_t{3}, std::size_t{4}, std::size_t{11}}) {
-        for (const dstd::String& ckpt : ckpts) {
-            const Text before = hex_lines(40 << 10, g_seed++);
-            const Text damaged = hex_lines(RAW, g_seed++);
-            const Text after = hex_lines(40 << 10, g_seed++);
-            Bytes file;
-            put(file, gzip_member(before.bytes));
-            put(file, stored_member_with_bad_block(damaged.bytes, bad));
-            put(file, gzip_member(after.bytes));
-            std::size_t kept = 0;
-            for (std::size_t i = 0; i < bad * 65535; ++i)
-                kept += damaged.bytes[i] == '\n';
-            const IndexedRead read("index_early_break", "early.pfw.gz", ckpt,
-                                   file);
-            const ViewedEvents& run = read.run;
-            const std::size_t events = read.tally.events;
-            const std::size_t unparsed = read.tally.unparsed;
-            INFO("bad block " << bad << " ckpt " << dstd::String(ckpt));
-            CHECK(unparsed == 0);
-            CHECK(run.count == before.lines + kept + after.lines);
-            CHECK(events == run.count);
-        }
+        Bytes file;
+        put(file, gzip_member(hex_lines(40 << 10, g_seed++).bytes));
+        put(file,
+            stored_member_with_bad_block(hex_lines(RAW, g_seed++).bytes, bad));
+        put(file, gzip_member(hex_lines(40 << 10, g_seed++).bytes));
+        CAPTURE(bad);
+        for (const char* ckpt : {"128KB", "1MB"})
+            check_refused("index_early_break", file, ckpt);
     }
 }

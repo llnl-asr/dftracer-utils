@@ -415,12 +415,6 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
 
     // The parse and the folds run in the pool the driver was made in, which
     // the build audit reads, not in the pool of the reader that feeds it.
-    coro::CoroTask<dstd::Result<void>> on_line_cut(
-        std::size_t checkpoint_idx) override {
-        StateScope in_state(state_pool_);
-        return line_cut_task(checkpoint_idx);
-    }
-
     coro::CoroTask<dstd::Result<void>> on_chunk(
         dstd::StringView chunk, std::size_t checkpoint_idx) override {
         StateScope in_state(state_pool_);
@@ -457,16 +451,6 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         }
         dstd::Optional<memory::detail::Scope> scope;
     };
-
-    coro::CoroTask<dstd::Result<void>> line_cut_task(
-        std::size_t checkpoint_idx) {
-        if (partial_.empty()) co_return dstd::Result<void>{};
-        static constexpr char NEWLINE = '\n';
-        auto parsed =
-            co_await on_chunk(dstd::StringView(&NEWLINE, 1), checkpoint_idx);
-        plain_offset_ -= 1;
-        co_return parsed;
-    }
 
     coro::CoroTask<dstd::Result<void>> chunk_task(dstd::StringView chunk,
                                                   std::size_t checkpoint_idx) {

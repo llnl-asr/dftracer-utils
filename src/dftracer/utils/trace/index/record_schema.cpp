@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -27,6 +28,7 @@
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/fileio/compress/zng_stream.h>
 #include <dftracer/utils/fileio/hash/hasher_utility.h>
 #include <dftracer/utils/json/dom_form.h>
@@ -47,6 +49,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -79,10 +82,21 @@ dstd::Result<void> for_each_head_line(const dstd::File& file,
         offset += *got;
         return static_cast<ssize_t>(*got);
     };
-    const bool gz = read_chunk(2) == 2 &&
-                    static_cast<unsigned char>(comp[0]) == 0x1f &&
-                    static_cast<unsigned char>(comp[1]) == 0x8b;
-    offset = 0;
+    const auto opens_gzip = [&] {
+        return read_chunk(2) == 2 &&
+               static_cast<unsigned char>(comp[0]) == 0x1f &&
+               static_cast<unsigned char>(comp[1]) == 0x8b;
+    };
+    std::uint64_t start = 0;
+    bool gz = opens_gzip();
+    if (!gz && comp[0] == 0) {
+        DFTRACER_UTILS_TRY(
+            start, fileio::compress::skip_zeros(
+                       file, 0, std::numeric_limits<std::uint64_t>::max()));
+        offset = start;
+        gz = opens_gzip();
+    }
+    offset = gz ? start : 0;
     dstd::String text;
     std::size_t consumed = 0;
     bool done = false;
@@ -117,12 +131,21 @@ dstd::Result<void> for_each_head_line(const dstd::File& file,
                 common::ErrorCode::Io, path);
         dstd::Vector<char> out(CHUNK);
         bool eof = false;
+        bool is_between_members = false;
         while (!done) {
             if (zs.avail_in == 0 && !eof) {
                 const ssize_t got = read_chunk(CHUNK);
                 eof = got <= 0;
                 zs.next_in = reinterpret_cast<const std::uint8_t*>(comp.data());
                 zs.avail_in = eof ? 0 : static_cast<std::uint32_t>(got);
+            }
+            if (is_between_members) {
+                const std::size_t zeros = fileio::compress::leading_zeros(
+                    dstd::Span<const std::uint8_t>(zs.next_in, zs.avail_in));
+                zs.next_in += zeros;
+                zs.avail_in -= static_cast<std::uint32_t>(zeros);
+                if (zs.avail_in == 0 && !eof) continue;
+                is_between_members = false;
             }
             zs.next_out = reinterpret_cast<std::uint8_t*>(out.data());
             zs.avail_out = static_cast<std::uint32_t>(out.size());
@@ -133,6 +156,7 @@ dstd::Result<void> for_each_head_line(const dstd::File& file,
                 if ((eof && zs.avail_in == 0) ||
                     fileio::compress::reset_inflate_stream(zs) != Z_OK)
                     break;
+                is_between_members = true;
             } else if ((rc != Z_OK && rc != Z_BUF_ERROR) ||
                        (eof && zs.avail_in == 0 && got == 0)) {
                 break;

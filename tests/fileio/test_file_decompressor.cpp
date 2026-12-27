@@ -294,6 +294,22 @@ TEST_SUITE("FileDecompressor") {
     }
 }
 
+TEST_CASE("a file of zeros only is not decompressed") {
+    const fileio_test::ScratchDir dir("dftracer_test_decompress_zeros");
+    const dstd::Path gz = dir.file("t.txt.gz");
+    for (const std::size_t zeros : {0u, 1u, 200'000u}) {
+        CAPTURE(zeros);
+        REQUIRE(
+            dstd::fs::write_file(gz, dstd::String(zeros, '\0')).has_value());
+        FileDecompressorUtility decompressor;
+        const auto size =
+            decompressed_size(decompressor,
+                              FileDecompressionUtilityInput::from_file(gz))
+                .get();
+        CHECK(size.has_value() == (zeros == 0));
+    }
+}
+
 TEST_CASE("decompression reports the cause of a buffered write failure") {
     const fileio_test::ScratchDir dir("dftu_flush");
     const auto path = dir.file("small.txt");

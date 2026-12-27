@@ -161,6 +161,20 @@ TEST_SUITE("dftracer_validate") {
         expect_validate(binary, {dstd::String(plain.str())}, 1, "1 failed");
     }
 
+    TEST_CASE("a file of zeros only fails and an empty one passes") {
+        auto binary = find_validate_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");
+        dftu_utils_test::ScopedTestDir dir("dftu_test_validate_zeros");
+        const dstd::Path gz = dir.file("t.pfw.gz");
+        for (const std::size_t zeros : {0u, 1u, 200'000u}) {
+            CAPTURE(zeros);
+            REQUIRE(dstd::fs::write_file(gz, dstd::String(zeros, '\0'))
+                        .has_value());
+            expect_validate(binary, {dftu_utils_test::cli_arg(gz)}, zeros != 0,
+                            zeros == 0 ? "1 passed" : "1 failed");
+        }
+    }
+
     TEST_CASE("no files is an error") {
         auto binary = find_validate_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_validate");

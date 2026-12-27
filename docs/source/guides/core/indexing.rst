@@ -238,8 +238,12 @@ The file is indexed through the same resolver ``dftracer_index`` uses.
 That resolver replaces all of that file's evidence.
 A file already checked in this process with the same size and time costs one
 ``stat``. So a View over a trace that was appended to or replaced reads the
-new content; the first View after the change pays the rebuild. A change that
-keeps both the size and the modification time is not seen.
+new content; the first View after the change pays the rebuild.
+
+A change that keeps both the size and the modification time is not seen, with
+one exception. A parallel writer can leave a hole, a run of zero bytes between
+or after gzip members, and fill it in the same second. A file with a hole is
+indexed again by each use until it has not changed for some seconds.
 
 Upgrading the library can invalidate an index: a build with another
 ``FORMAT_VERSION`` rebuilds it. Changing a bloom setting rebuilds only the
@@ -618,14 +622,35 @@ Traces cut short
 
 A job killed while writing its trace leaves the last gzip member cut short.
 The index and every reader decode that member up to the cut and keep its
-complete lines, so a query sees every event up to the last full line. A member
-whose data is corrupt is dropped.
+complete lines, so a query sees every event up to the last full line.
 
 Such a trace is reported as truncated, because the recovered lines have no
 gzip checksum to check. ``IndexStatus.truncated`` (Python) and
 ``IndexStatus::truncated`` (C++) list it, and ``Indexer::files`` flags it. A
 trace that is still being written looks truncated too. Once it grows, the next
 build indexes it again.
+
+A build of a trace that grew gives what a first build of the same bytes gives.
+When the new part is whole gzip members, the build reads only those. When the
+new part ends in a cut member or holds zero bytes before a member, the build
+reads the whole trace again, once for each growth. To query a trace while it is
+written, use ``LiveTraceViewer`` (Python) or ``LiveView`` (C++): they stop at the
+last whole member, read only new members and report the tail in ``status()``.
+When another query has indexed the lines of a cut tail, they serve those too.
+
+Damaged traces
+--------------
+
+A trace is damaged when its bytes are wrong and not only cut short: a member
+does not decompress, its checksum does not match, or other bytes come before,
+between or after the members. Zero bytes around members are padding, and every
+reader skips them.
+
+An index build stops at a damaged trace. The error names the file, the cause and
+the byte where the member starts. The other files of the build are indexed, so
+a query without the damaged file works. A query that includes it gives the same
+error in each run, and never the rows that are left. An index that an older
+version built of a damaged trace stays until a build with ``force``.
 
 See also
 --------

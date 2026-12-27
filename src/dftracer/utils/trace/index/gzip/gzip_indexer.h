@@ -66,15 +66,17 @@ struct GzipBuildArtifacts {
     /// The whole file is a dftu.table that read clean (see
     /// table_rows_complete).
     bool table_rows_complete = false;
+    /// Bytes that no record covers lie before, between or after the members. A
+    /// parallel writer can fill them later.
+    bool has_hole = false;
+    /// A hole, in a file that changed so lately that a writer can still fill it
+    /// in the same second.
+    bool is_unsettled = false;
     /// The records that left `members` while the file was read, all before the
     /// ones it holds (see @ref MemberSink).
     struct Written {
         std::uint64_t records = 0;
         std::uint64_t next_member_idx = 0;
-        std::uint64_t c_begin = 0;
-        std::uint64_t c_end = 0;
-        /// Some compressed bytes between them are in no record.
-        bool has_gap = false;
     } written;
 };
 
@@ -126,16 +128,20 @@ struct GzipMemberSlice {
 /// the headers of the ranges it spans, which are then inflated after it, one
 /// after the other. The plaintext a range holds ahead of the visitors is at
 /// most `ckpt_size / 4` (4 MiB at least), and at most `ways + 2` ranges are
-/// ahead. A member that cannot be read is skipped up to the next member
-/// header, with a warning. A caller that indexes several files at once divides
-/// its cores between them with `ways`.
+/// ahead. A caller that indexes several files at once divides its cores between
+/// them with `ways`.
+///
+/// A last member that the end of the file cuts gives its whole lines. Zeros
+/// before, between and after members are passed over. Any other bytes that are
+/// no whole member fail the pass.
 ///
 /// When `slice` is non-null, only the specified member range is
 /// processed. The caller is responsible for ensuring `slice->members`
 /// outlives this coroutine.
 
-/// An InvalidArgument error when the file is not gzip, a Build error when the
-/// pass fails, or the error a visitor returned.
+/// An InvalidArgument error when the file is not gzip or is damaged, an Io
+/// error when it cannot be read, a Build error when the pass cannot start, or
+/// the error a visitor returned.
 coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
     dstd::PathView gz_path, std::uint64_t ckpt_size,
     const CheckpointIndexer::VisitorList &visitors,
@@ -151,7 +157,7 @@ coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
     std::size_t ways = 0, MemberSink sink = {});
 
 /// True when `error` of build_gzip_index_artifacts says that the file is not
-/// gzip, so no read of it can give records.
+/// gzip or is damaged, so no read of it can give all its records.
 bool is_refused(const dstd::Error &error);
 
 /// The error of a read of `gz_path` whose build failed with `error`: one text
@@ -212,6 +218,7 @@ class GzipIndexer : public CheckpointIndexer {
                      GzipMemberRecord &member) const override;
     dstd::Vector<GzipMemberRecord> members() const override;
     dstd::Span<const std::uint64_t> piece_heads() const override;
+    bool is_settled() const override;
     std::uint64_t compressed_end() const override;
     dstd::String restart_window(std::uint64_t member_idx) const override;
 

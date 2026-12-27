@@ -202,8 +202,6 @@ PathResult indexer_stream(dstd::CStringView path) {
             dstd::String(path), CKPT, no_visitors, &scope);
         if (built) art = std::move(*built);
     });
-    // A corrupt member is flagged as damaged, and what it gave before the
-    // damage is all that is indexed of it.
     if (!art || art->truncated || art->total_uc_size != FULL_TEXT_SIZE)
         return dstd::nullopt;
     return dstd::String(art->total_uc_size, 'x');

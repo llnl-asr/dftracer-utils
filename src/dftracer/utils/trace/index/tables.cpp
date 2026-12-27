@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/dstd/big_endian.h>
+#include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/map.h>
@@ -7,6 +10,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/index_internal.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -1243,6 +1247,44 @@ file_column_types(const Snapshot& snapshot, const FileRef& file) {
         out.emplace_back(std::move(path), type);
     }
     return out;
+}
+
+dstd::Result<bool> holes_are_empty(const Snapshot& snapshot,
+                                   const FileRef& file, dstd::PathView path) {
+    const auto meta = file_metadata(snapshot, file);
+    if (!meta) return meta.error();
+    const auto records = members(snapshot, file);
+    if (!records) return records.error();
+    const auto trace = dstd::File::open(path, {});
+    if (!trace) return trace.error();
+    const auto is_empty = [&](std::uint64_t from,
+                              std::uint64_t to) -> dstd::Result<bool> {
+        const auto data = fileio::compress::skip_zeros(*trace, from, to);
+        if (!data) return data.error();
+        return *data >= to;
+    };
+    std::uint64_t at = 0;
+    for (const auto& record : *records) {
+        const auto empty = is_empty(at, record.c_offset);
+        if (!empty.has_value() || !*empty) return empty;
+        at = record.c_offset + record.c_size;
+    }
+    // No record tells where the zeros before a cut member end.
+    if (*meta && (*meta)->truncated) return false;
+    return is_empty(at, file.stat().size);
+}
+
+dstd::Result<bool> can_change_unseen(const Snapshot& snapshot,
+                                     const FileRef& file, dstd::PathView path) {
+    if (file.stat().mtime != UNSETTLED_MTIME) return false;
+    const auto now_s =
+        static_cast<std::int64_t>(dstd::system_now_ns() / 1000000000);
+    common::InputFileStat now;
+    if (!common::stat_path(path, now) || can_keep_mtime(now.mtime, now_s))
+        return true;
+    const auto empty = holes_are_empty(snapshot, file, path);
+    if (!empty.has_value()) return empty;
+    return !*empty;
 }
 
 void put_file_metadata(FileBuild& build, std::uint64_t checkpoint_size,

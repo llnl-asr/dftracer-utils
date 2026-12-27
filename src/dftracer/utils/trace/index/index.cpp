@@ -570,6 +570,12 @@ memory::Pool* IndexAccess::pool_of(const FileBuild& build) {
     return build.impl_->pool;
 }
 
+void IndexAccess::mark_unsettled(FileBuild& build) {
+    build.impl_->sources[0].mtime = UNSETTLED_MTIME;
+}
+
+void mark_unsettled(FileBuild& build) { IndexAccess::mark_unsettled(build); }
+
 void stage_in(FileBuild& build, memory::Pool* pool) {
     IndexAccess::stage_in(build, pool);
 }
@@ -945,6 +951,11 @@ dstd::Expected<dstd::Vector<FileRef>, dstd::Error> Snapshot::files() const {
             entry.copy.sources.empty() ? SourceStat{} : entry.copy.sources[0]));
     }
     return out;
+}
+
+bool can_keep_mtime(std::int64_t mtime, std::int64_t now_s) {
+    constexpr std::int64_t CLOCK_SLACK_S = 2;
+    return mtime >= now_s - CLOCK_SLACK_S && mtime <= now_s + CLOCK_SLACK_S;
 }
 
 dstd::Result<bool> is_append_of(dstd::PathView path, std::uint64_t size,

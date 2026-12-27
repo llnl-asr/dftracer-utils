@@ -581,6 +581,16 @@ dstd::String multimember_trace(dftu_utils_test::TestEnvironment& env,
     return gz;
 }
 
+// A build fails, and names the file and the byte where it is damaged.
+void check_build_refuses(Indexer& ix, dstd::StringView path, std::size_t at) {
+    const auto built = ix.build();
+    REQUIRE_FALSE(built.has_value());
+    const auto message = built.error().message();
+    CAPTURE(message);
+    CHECK(message.find(path) != dstd::String::npos);
+    CHECK(message.find(dstd::fmt<"at byte {}">(at)) != dstd::String::npos);
+}
+
 }  // namespace
 
 TEST_SUITE("Truncated") {
@@ -617,15 +627,12 @@ TEST_SUITE("Truncated") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto full = multimember_trace(env, 4000, "full.pfw.gz");
-        const auto cut = write_prefix(
-            full, dstd::String((dstd::Path(env.dir()) / "cut.pfw.gz").str()),
-            0.5);
-        {
-            auto f = dstd::File::open(cut, WRITE_EXISTING);
-            REQUIRE(f);
-            REQUIRE(f->write_all_at(f->size().value() - 4,
-                                    dstd::ByteView("\xfe\xff\xff\xff", 4)));
-        }
+        const auto bytes = dstd::fs::read_file(full);
+        REQUIRE(bytes.has_value());
+        std::size_t size = bytes->size() / 2;
+        while (static_cast<unsigned char>((*bytes)[size - 1]) < 0xF0) ++size;
+        const dstd::String cut((dstd::Path(env.dir()) / "cut.pfw.gz").str());
+        REQUIRE(dstd::fs::write_file(cut, bytes->substr(0, size)).has_value());
         dftu_utils_test::ok(
             dftu_utils_test::ok(
                 Indexer::open({dstd::String(dstd::StringView(cut))},
@@ -681,7 +688,7 @@ TEST_SUITE("Truncated") {
         rt.shutdown();
     }
 
-    TEST_CASE("a corrupt last member is neither recovered nor reported") {
+    TEST_CASE("a corrupt last member is an error that names the file") {
         Runtime rt(4);
         dftu_utils_test::TestEnvironment env(10);
         const auto full = multimember_trace(env, 4000, "full.pfw.gz");
@@ -696,15 +703,12 @@ TEST_SUITE("Truncated") {
             REQUIRE(
                 f->write_all_at(last + 10, dstd::ByteView(noise.data(), n)));
         }
-        dftu_utils_test::ok(
-            dftu_utils_test::ok(
-                Indexer::open({dstd::String(dstd::StringView(full))},
-                              with_runtime(rt)))
-                .build());
-        const auto got = indexed(full);
-        CHECK(got.lines == zlib_prefix(full).lines);
-        CHECK(got.members == ref.complete_members - 1);
-        CHECK_FALSE(got.truncated);
+        auto ix = dftu_utils_test::ok(Indexer::open(
+            {dstd::String(dstd::StringView(full))}, with_runtime(rt)));
+        for (int run = 0; run < 2; ++run) {
+            CAPTURE(run);
+            check_build_refuses(ix, full, last);
+        }
         rt.shutdown();
     }
 
@@ -725,6 +729,35 @@ TEST_SUITE("Truncated") {
         const auto got = indexed(path);
         CHECK_FALSE(got.truncated);
         CHECK(got.lines == zlib_prefix(full).lines);
+        rt.shutdown();
+    }
+
+    TEST_CASE("an indexed trace that grows by bytes that are no gzip fails") {
+        Runtime rt(4);
+        dftu_utils_test::TestEnvironment env(10);
+        const auto path = multimember_trace(env, 4000, "live.pfw.gz");
+        const auto member =
+            dstd::fs::read_file(multimember_trace(env, 10, "more.pfw.gz"));
+        REQUIRE(member.has_value());
+        dstd::String good;
+        SUBCASE("at once") {}
+        SUBCASE("after a good member") { good = *member; }
+        const dstd::String grown = good + "no gzip";
+        const auto size = dstd::fs::file_size(path).value();
+        auto ix = dftu_utils_test::ok(Indexer::open(
+            {dstd::String(dstd::StringView(path))}, with_runtime(rt)));
+        dftu_utils_test::ok(ix.build());
+        {
+            auto f = dstd::File::open(path, WRITE_EXISTING);
+            REQUIRE(f);
+            REQUIRE(f->write_all_at(
+                size, dstd::ByteView(grown.data(), grown.size())));
+        }
+        touch_later(path);
+        for (int run = 0; run < 2; ++run) {
+            CAPTURE(run);
+            check_build_refuses(ix, path, size + good.size());
+        }
         rt.shutdown();
     }
 

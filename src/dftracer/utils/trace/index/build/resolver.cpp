@@ -258,11 +258,17 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
         d.kind = FileDecision::Kind::Grown;
         return d;
     }
-    if (!has_grown &&
-        (stored_stat.mtime != mtime || stored_stat.size != size)) {
-        DFTRACER_UTILS_LOG_WARN(
-            "Index stale for {} (source changed since indexing); rebuilding",
-            f.file_path);
+    const bool is_unsettled =
+        stored_stat.mtime == trace::index::UNSETTLED_MTIME;
+    // The caller just built it.
+    const bool is_built = is_unsettled && input.tail_is_current;
+    if (!has_grown && (stored_stat.size != size ||
+                       (stored_stat.mtime != mtime && !is_built))) {
+        if (!is_unsettled)
+            DFTRACER_UTILS_LOG_WARN(
+                "Index stale for {} (source changed since indexing); "
+                "rebuilding",
+                f.file_path);
         d.kind = FileDecision::Kind::Stale;
         return d;
     }

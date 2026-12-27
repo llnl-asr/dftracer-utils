@@ -817,8 +817,9 @@ dstd::Result<void> register_view(dstd::PathView dir,
     if (!led || *led != *real) given = *real;
     dstd::StringView name = given.view().filename();
     if (!has_state_tag(name)) name = real->view().filename();
-    const bool is_current =
-        !has_state_tag(name) || name.ends_with(state_tag(bases));
+    const bool is_unsettled = has_unsettled_file(plan);
+    const bool is_current = !is_unsettled && (!has_state_tag(name) ||
+                                              name.ends_with(state_tag(bases)));
     j += dstd::fmt<"  \"whole\": {},\n">(is_current);
     const auto files = gather_view_files(dir);
     j += dstd::fmt<"  \"parts\": {},\n  \"part_bytes\": {},\n">(
@@ -854,6 +855,11 @@ dstd::Result<void> register_view(dstd::PathView dir,
     auto stored = dstd::fs::write_file(staged, j);
     if (stored) stored = dstd::fs::rename(staged, manifest_path(dir));
     if (!stored) return stored.error();
+    if (is_unsettled)
+        return common::make_error<
+            "the view at {} was not saved: a writer can still fill a hole in a "
+            "trace; save it again when the trace has not changed for some "
+            "seconds">(common::ErrorCode::Io, dir.str());
     if (!is_current)
         return common::make_error<
             "the view at {} was not saved: a trace changed while "

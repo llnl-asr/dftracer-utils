@@ -10,24 +10,25 @@ Troubleshoot common problems
    through the whole guide tree. Each entry is symptom, then cause, then fix, with
    a link to the guide that covers the mechanism in depth.
 
-A query returns nothing, "No trace files found" or "is not gzip"
-----------------------------------------------------------------------
+A query returns nothing, "No trace files found", "is not gzip" or "is damaged"
+------------------------------------------------------------------------------
 
 **Symptom**: ``TraceViewer("traces/")`` (or ``dftracer_view traces/``)
 collects an empty result, the CLI logs ``No trace files found in: <dir>``,
-or a query fails with ``failed to index <file>: ... is not gzip``.
+or a query fails with ``failed to index <file>: ... is not gzip`` or
+``... is damaged: ...``.
 
 **Cause**: a directory scan lists only gzip files (``*.gz``), so a
 directory of plain ``.pfw``, ``.jsonl`` or ``.ndjson`` files looks empty.
 An index reads gzip only, so one file that is not gzip, such as a plain file
-passed by name or a damaged copy, stops a query over many files in each run.
-The error names the file. The other
+passed by name, or a damaged copy stops a query over many files in each run.
+The error names the file, and for a damaged one the byte. The other
 common cause is a typo'd or relative path resolved from the wrong working
 directory.
 
 **Fix**: compress plain files (``dftracer_pgzip``, see
-:doc:`io/compression`), leave out a file that is no trace, and confirm the
-path with ``ls`` before re-running.
+:doc:`io/compression`), copy a damaged file again, leave out a file that is no
+trace, and confirm the path with ``ls`` before re-running.
 
 The first query is slow, but a later one on the same data is fast
 ------------------------------------------------------------------------

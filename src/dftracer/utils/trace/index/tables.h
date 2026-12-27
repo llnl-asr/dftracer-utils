@@ -333,6 +333,16 @@ dstd::Result<ScanEvidence> scan_evidence(
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>>>
 file_column_types(const Snapshot& snapshot, const FileRef& file);
 
+/// Whether the bytes of the file at `path` that no member record of `file`
+/// covers are all zeros, as they were when the index was built. False for a
+/// file with a cut last member, whose bytes no record covers.
+dstd::Result<bool> holes_are_empty(const Snapshot& snapshot,
+                                   const FileRef& file, dstd::PathView path);
+/// Whether the file at `path` can hold other bytes than `file` describes, or
+/// get them, with no change of its size and mtime.
+dstd::Result<bool> can_change_unseen(const Snapshot& snapshot,
+                                     const FileRef& file, dstd::PathView path);
+
 // Writers. Each writes the keys and values of the current format into the
 // building copy of the extension. A failed put is reported by commit().
 
@@ -536,6 +546,8 @@ coro::CoroTask<dstd::UniquePtr<Claim>> claim(FileBuild& build);
 void charge_to(FileBuild& build, dstd::SharedPtr<FileCharge> charge);
 /// Puts and stages the build's batches in @p pool, which outlives the build.
 void stage_in(FileBuild& build, memory::Pool* pool);
+/// Records the file with @ref UNSETTLED_MTIME. Call before the commit.
+void mark_unsettled(FileBuild& build);
 /// Whether the puts found the file past its mark, so the task that claims the
 /// build stages it before it puts more.
 bool stage_due(const FileBuild& build);

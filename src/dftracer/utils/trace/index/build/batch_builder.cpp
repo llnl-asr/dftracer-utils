@@ -55,20 +55,40 @@ using trace::internal::determine_index_path;
 
 namespace {
 
-// False when the inflate pass left a gap between the records, so a member after
-// the gap is not proven to follow the ones before it.
-bool covers_every_byte(const trace::index::gzip::GzipBuildArtifacts& arts,
-                       std::uint64_t from, std::uint64_t to) {
-    std::uint64_t at = from;
-    if (const auto& written = arts.written; written.records != 0) {
-        if (written.has_gap || written.c_begin != from) return false;
-        at = written.c_end;
-    }
-    for (const auto& member : arts.members) {
-        if (member.c_offset != at) return false;
-        at += member.c_size;
-    }
-    return at == to;
+// What a build of whole members may do with a file that the index knows.
+enum class WholeMembers : std::uint8_t {
+    /// Index them. They reach the end of what the index holds.
+    Build,
+    /// Nothing new is whole.
+    Keep,
+    /// Some are new, but the index also holds rows past them, of a cut tail or
+    /// behind a hole, so only a build of every line loses none.
+    ReadAll,
+};
+
+// `is_same` tells whether the sampled bytes of the file are those of `known`.
+coro::CoroTask<dstd::Result<WholeMembers>> compare_whole_members(
+    const trace::index::Snapshot& snapshot, const trace::index::FileRef& known,
+    const dstd::Path& path, int fd, std::uint64_t file_size, bool is_same) {
+    const auto meta = trace::index::file_metadata(snapshot, known);
+    if (!meta) co_return meta.error();
+    // The sample also changes when a writer fills a hole in it.
+    if (!is_same)
+        co_return *meta && (*meta)->next_member_idx == 0 ? WholeMembers::ReadAll
+                                                         : WholeMembers::Build;
+    const auto records = trace::index::members(snapshot, known);
+    if (!records) co_return records.error();
+    const std::uint64_t held = known.stat().size;
+    auto indexing =
+        find_indexed_end(path, *records, *meta && (*meta)->truncated);
+    const auto indexed = co_await std::move(indexing);
+    if (!indexed) co_return indexed.error();
+    if (*indexed >= held) co_return WholeMembers::Build;
+    auto walking = find_new_members_end(fd, *indexed, file_size, true);
+    const auto whole = co_await std::move(walking);
+    if (!whole) co_return whole.error();
+    if (*whole == *indexed) co_return WholeMembers::Keep;
+    co_return *whole < held ? WholeMembers::ReadAll : WholeMembers::Build;
 }
 
 struct PreparedFile {
@@ -367,6 +387,11 @@ static coro::CoroTask<void> parse_and_write_worker(
                     break;
                 }
                 const auto& known = *found_known;
+                const auto starts_with_known = [&] {
+                    return fileio::calculate_file_hash(*input_fd,
+                                                       known->stat().size) ==
+                           known->stat().hash;
+                };
                 dstd::Optional<trace::index::store::FileMetadataResult> stored;
                 // The build that changed it meanwhile may have read it all.
                 const bool may_be_current =
@@ -391,10 +416,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                         !stored->has_open_line &&
                         (checkpoint_size == 0 ||
                          stored->checkpoint_size == checkpoint_size) &&
-                        fileio::calculate_file_hash(*input_fd,
-                                                    known->stat().size) ==
-                            known->stat().hash &&
-                        stored->next_member_idx > 0) {
+                        starts_with_known() && stored->next_member_idx > 0) {
                         dstd::Result<bool> appends = false;
                         if (auto found = find_schema(); found) {
                             ChunkTiers tiers;
@@ -415,8 +437,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                         is_appending = *appends;
                     }
                 }
-                const bool whole_only =
-                    is_appending || admission->whole_members;
+                bool whole_only = is_appending || admission->whole_members;
                 if (whole_only) {
                     const std::uint64_t from =
                         is_appending ? known->stat().size : 0;
@@ -428,16 +449,41 @@ static coro::CoroTask<void> parse_and_write_worker(
                             dstd::String(found.error().message());
                         break;
                     }
-                    if (*found == from) {
+                    if (*found < pf.file_size && !admission->whole_members) {
+                        // Only a full build reads the lines of a cut member,
+                        // or names bad bytes.
+                        is_appending = false;
+                        whole_only = false;
+                    } else if (*found == from) {
                         result.success = true;
                         result.was_skipped = true;
                         break;
+                    } else if (known && !is_appending &&
+                               pf.file_size >= known->stat().size) {
+                        auto comparing = compare_whole_members(
+                            *writer->snapshot, *known, pf.file_path, fd,
+                            pf.file_size, starts_with_known());
+                        const auto compared = co_await std::move(comparing);
+                        if (!compared) {
+                            result.error_message =
+                                dstd::String(compared.error().message());
+                            break;
+                        }
+                        if (*compared == WholeMembers::Keep) {
+                            result.success = true;
+                            result.was_skipped = true;
+                            break;
+                        }
+                        whole_only = *compared == WholeMembers::Build ||
+                                     admission->walk_members;
                     }
-                    member_slice.c_begin = from;
-                    member_slice.c_end = *found;
-                    member_slice.idx_base =
-                        is_appending ? stored->next_member_idx : 0;
-                    pf.file_size = member_slice.c_end;
+                    if (whole_only) {
+                        member_slice.c_begin = from;
+                        member_slice.c_end = *found;
+                        member_slice.idx_base =
+                            is_appending ? stored->next_member_idx : 0;
+                        pf.file_size = member_slice.c_end;
+                    }
                 }
                 pf.file_hash =
                     fileio::calculate_file_hash(*input_fd, pf.file_size);
@@ -584,17 +630,14 @@ static coro::CoroTask<void> parse_and_write_worker(
                         return coro::with_scope(read_file);
                     }();
                     auto arts = co_await std::move(building);
-                    // A false header or a hole in the new bytes is a
-                    // Compression error or a truncated build. The walk finds
-                    // the part that is whole.
+                    // A false header or a hole in the new bytes is a refusal
+                    // or a truncated build. The walk finds the part that is
+                    // whole.
                     const bool not_whole =
-                        whole_only &&
-                        (arts.has_value()
-                             ? (arts->truncated ||
-                                !covers_every_byte(*arts, member_slice.c_begin,
-                                                   member_slice.c_end))
-                             : arts.error().is_code(
-                                   common::ErrorCode::Compression));
+                        arts.has_value()
+                            ? whole_only && (arts->truncated || arts->has_hole)
+                            : (whole_only || admission->whole_members) &&
+                                  trace::index::gzip::is_refused(arts.error());
                     if (not_whole) {
                         result.needs_member_walk = !admission->walk_members;
                         result.error_message =

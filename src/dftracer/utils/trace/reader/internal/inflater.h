@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_record.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
@@ -165,8 +166,9 @@ class ReaderInflater {
                     co_await decode_next_member(fd, offset);
                 if (!decode_next_member_ok) co_return false;
                 if (member_size_ == 0) {
-                    exhausted_ = true;
-                    break;
+                    // An empty member and a run of zeros give no text.
+                    exhausted_ = comp_off_ >= file_size_;
+                    continue;
                 }
             }
             const std::size_t avail = member_size_ - member_pos_;
@@ -188,8 +190,9 @@ class ReaderInflater {
                     co_await decode_next_member(fd, offset);
                 if (!decode_next_member_ok) co_return false;
                 if (member_size_ == 0) {
-                    exhausted_ = true;
-                    break;
+                    // An empty member and a run of zeros give no text.
+                    exhausted_ = comp_off_ >= file_size_;
+                    continue;
                 }
             }
             const std::size_t avail = member_size_ - member_pos_;
@@ -210,6 +213,7 @@ class ReaderInflater {
         member_pos_ = 0;
         comp_off_ = 0;
         next_read_ = 0;
+        zeros_end_ = 0;
         first_read_ = 0;
         file_size_ = 0;
         exhausted_ = false;
@@ -456,7 +460,8 @@ class ReaderInflater {
         member_size_ = member_shared_->data.size();
         comp_off_ += member_shared_->compressed_size;
         offset = static_cast<off_t>(comp_off_);
-        co_return true;
+        co_return !member_shared_->is_hole ||
+            note_zeros(member_shared_->compressed_size);
     }
 
     /// Decode the member at comp_off_ into the reused local buffer, or leave
@@ -469,6 +474,12 @@ class ReaderInflater {
 
         fileio::compress::DecompressResult res{};
         while (true) {
+            if (const std::size_t zeros = fileio::compress::leading_zeros(
+                    dstd::Span<const std::uint8_t>(comp_.data(), comp_.size()));
+                zeros > 0) {
+                take_input(offset, zeros);
+                co_return note_zeros(zeros);
+            }
             if (!comp_.empty()) {
                 const fileio::compress::GzipDecode status =
                     dec_.decompress_status(comp_.data(), comp_.size(),
@@ -522,16 +533,29 @@ class ReaderInflater {
 
         member_data_ = member_owned_.data();
         member_size_ = res.out_bytes;
-        comp_off_ += res.in_bytes;
-        const std::size_t rest = comp_.size() - res.in_bytes;
-        std::memmove(comp_.data(), comp_.data() + res.in_bytes, rest);
-        comp_.resize(rest);
-        offset = static_cast<off_t>(comp_off_);
+        take_input(offset, res.in_bytes);
         co_return true;
     }
 
+    /// Called with comp_off_ past `count` zeros. False when the file holds
+    /// nothing else.
+    bool note_zeros(std::uint64_t count) {
+        if (comp_off_ - count == zeros_end_) zeros_end_ = comp_off_;
+        return zeros_end_ < file_size_;
+    }
+
+    /// Moves comp_off_ past the first `bytes` of comp_, which leave it.
+    void take_input(off_t& offset, std::size_t bytes) {
+        comp_off_ += bytes;
+        const std::size_t rest = comp_.size() - bytes;
+        std::memmove(comp_.data(), comp_.data() + bytes, rest);
+        comp_.resize(rest);
+        offset = static_cast<off_t>(comp_off_);
+    }
+
     /// Decode the single gzip member starting at `off`, returning its bytes
-    /// and the compressed size it consumed. nullopt on read/decode failure.
+    /// and the compressed size it consumed, or no bytes and the size of the
+    /// zeros read there. nullopt on read/decode failure.
     /// Self-contained (own decompressor and buffers) so it is safe to run as a
     /// cache producer independent of any reader's state.
     static coro::CoroTask<dstd::Optional<DecodedMember>> decode_member_at(
@@ -546,6 +570,10 @@ class ReaderInflater {
         fileio::compress::DecompressResult res{};
 
         while (true) {
+            if (const std::size_t zeros = fileio::compress::leading_zeros(
+                    dstd::Span<const std::uint8_t>(comp.data(), comp.size()));
+                zeros > 0)
+                co_return DecodedMember{{}, zeros, true};
             if (!comp.empty()) {
                 const fileio::compress::GzipDecode status =
                     dec.decompress_status(comp.data(), comp.size(), out.data(),
@@ -566,7 +594,8 @@ class ReaderInflater {
                     comp.data(), comp.size(), out);
                 if (!keep) co_return dstd::nullopt;
                 out.resize(*keep);
-                co_return DecodedMember{std::move(out), comp.size()};
+                co_return DecodedMember{std::move(out), comp.size(), false,
+                                        true};
             }
             const std::size_t want =
                 static_cast<std::size_t>(std::min<std::uint64_t>(
@@ -593,6 +622,8 @@ class ReaderInflater {
     std::size_t member_pos_ = 0;
     std::uint64_t comp_off_ = 0;
     std::uint64_t next_read_ = 0;
+    // The zeros that the file opens with end here.
+    std::uint64_t zeros_end_ = 0;
     // The compressed size of the member the reader was put at; 0 once read.
     std::uint64_t first_read_ = 0;
     std::uint64_t file_size_ = 0;

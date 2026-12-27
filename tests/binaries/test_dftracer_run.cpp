@@ -133,12 +133,12 @@ TEST_SUITE("DFTracerRun") {
         CHECK(first_capture(text, "events=([0-9]+)") == 57);
     }
 
-    TEST_CASE("a run stops at a file that is not gzip, in each run") {
+    TEST_CASE("a run stops at a file that an index refuses, in each run") {
         auto f = run_with_plugin("DFTRACER_UTILS_EVENT_COUNTER_PLUGIN_PATH",
                                  "event_counter.so", 0);
         if (!f.is_ready()) return;
 
-        dftu_utils_test::check_stops_at_not_gzip(
+        dftu_utils_test::check_stops_at_refused_file(
             f.tool(), {"--plugin", f.at(1)}, "events=([0-9]+)");
     }
 

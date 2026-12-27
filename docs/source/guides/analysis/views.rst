@@ -339,6 +339,7 @@ A saved row view holds whole records, also after a ``.select``, so it serves eac
 Unless ``.phase`` names one phase, it holds the metadata records too and serves reads with and without them.
 A view of a part of the rows, after ``.head`` or a skip, is refused with an error.
 A Dask save waits for another save of the same view, but on a file system with no file locks it cannot, so save a view from one process at a time there.
+A trace with a hole that changed in the last seconds is refused with an error, because a writer can still fill the hole.
 A save that cannot make the folder of the view or open its lock is an error, and one that meets another save of the same view leaves the work to that one.
 ``.materialize`` returns a ``coro::CoroTask<ExportStats>``.
 ``co_await`` it, or call ``.get()`` outside a coroutine.

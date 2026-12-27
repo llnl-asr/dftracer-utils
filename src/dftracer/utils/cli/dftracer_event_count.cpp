@@ -202,14 +202,26 @@ class StreamCounter {
     bool path_decoder_;
 };
 
-// The error of the index build when it refuses the open file, which gave no
-// record as plain text. A file that a format of a plugin claims is not
-// refused.
-coro::CoroTask<dstd::Result<void>> check_indexable(int fd, dstd::Path path) {
+coro::CoroTask<dstd::Result<void>> count_members(int fd, std::uint64_t size,
+                                                 StreamCounter* counter) {
+    auto members =
+        fileio::compress::decode_gzip_members(fd, size, INFLATE_STEP_BYTES);
+    for (;;) {
+        auto chunk = co_await members.next();
+        if (!chunk) co_return dstd::Result<void>{};
+        if (!*chunk) co_return chunk->error();
+        counter->feed(**chunk);
+    }
+}
+
+// Whether the index build reads the open file, which gave no record as plain
+// text, as gzip. The error of the build when it refuses the file. False when a
+// format of a plugin claims it.
+coro::CoroTask<dstd::Result<bool>> check_indexable(int fd, dstd::Path path) {
     const auto loaded = plugins::host::ensure_global_plugins();
     if (!loaded) co_return loaded.error();
     const auto reader = dataframe::claim_trace_reader(path, {});
-    if (reader && !reader->is_builtin()) co_return dstd::Result<void>{};
+    if (reader && !reader->is_builtin()) co_return false;
     const trace::index::gzip::CheckpointIndexer::VisitorList no_visitors;
     auto building = trace::index::gzip::build_gzip_index_artifacts(
         fd, path,
@@ -217,7 +229,7 @@ coro::CoroTask<dstd::Result<void>> check_indexable(int fd, dstd::Path path) {
         no_visitors, nullptr, nullptr, 1);
     const auto built = co_await std::move(building);
     if (!built) co_return built.error();
-    co_return dstd::Result<void>{};
+    co_return true;
 }
 
 coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
@@ -238,19 +250,15 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
                                                      common::stat_mtime_ns(st));
     if (!detected) co_return detected.error();
     const auto& schema = **detected;
-    StreamCounter counter(schema.decoder == trace::index::Decoder::Path);
+    const bool by_path = schema.decoder == trace::index::Decoder::Path;
+    dstd::Optional<StreamCounter> counter;
+    counter.emplace(by_path);
 
     unsigned char magic[2] = {0, 0};
     const auto magic_read = co_await runtime::io::pread(fd, magic, 2, 0);
     if (magic_read == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
-        auto members =
-            fileio::compress::decode_gzip_members(fd, size, INFLATE_STEP_BYTES);
-        for (;;) {
-            auto chunk = co_await members.next();
-            if (!chunk) break;
-            if (!*chunk) co_return chunk->error();
-            counter.feed(**chunk);
-        }
+        const auto counted = co_await count_members(fd, size, &*counter);
+        if (!counted) co_return counted.error();
     } else {
         dstd::String buf(PLAIN_READ_BYTES, '\0');
         std::uint64_t offset = 0;
@@ -261,20 +269,27 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
                 co_return common::make_error<"cannot read {}">(
                     common::ErrorCode::Io, path.str());
             if (got == 0) break;
-            counter.feed(
+            counter->feed(
                 dstd::StringView(buf.data(), static_cast<std::size_t>(got)));
             offset += static_cast<std::uint64_t>(got);
         }
-        if (size > 0 && !counter.is_trace_text()) {
+        if (size > 0 && !counter->is_trace_text()) {
             auto checking = check_indexable(fd, path);
-            const auto checked = co_await std::move(checking);
-            if (!checked) co_return checked.error();
+            const auto is_gzip = co_await std::move(checking);
+            if (!is_gzip.has_value()) co_return is_gzip.error();
+            if (*is_gzip) {
+                // Zeros before the first member hide it from the magic check.
+                counter.emplace(by_path);
+                const auto counted =
+                    co_await count_members(fd, size, &*counter);
+                if (!counted) co_return counted.error();
+            }
         }
     }
-    if (counter.dropped_count() > 0)
+    if (counter->dropped_count() > 0)
         DFTRACER_UTILS_LOG_WARN("{}: {} line(s) could not be read in full",
-                                path.str(), counter.dropped_count());
-    co_return counter.count();
+                                path.str(), counter->dropped_count());
+    co_return counter->count();
 }
 
 }  // namespace

@@ -176,9 +176,10 @@ Public behavior spans four surfaces, and a change updates every one it affects: 
 ## Tests and proof
 
 - A bug fix reproduces the failure before the fix and exercises the same path after it.
-- The published wheels are a pair: CI builds one full wheel with `-DDFTRACER_UTILS_NATIVE_DIR=dftracer_utils_native`, tests it, and `scripts/ci/packaging.py` splits it into `dftracer-utils` and `dftracer-utils-native` with no change to a binary. `pip install -e .` and a build from git keep all files in `dftracer/`. A new file that reaches the libraries, tools or headers from outside the paths in `scripts/ci/version.sh` goes into that list, or a Python-only release pins an old native package.
-- CI picks its jobs from the changed files. A pull request runs the C++ and Python tests on x86, the C++ tests on ARM and one wheel per platform with the Python tests. A change in the `risky` paths of `.github/workflows/ci.yml` (memory, coroutines, storage, spill) also runs the C++ tests on macOS and a sanitizer job. The night on `develop` runs everything but Valgrind, which runs on Sunday.
+- The published wheels are a pair: CI builds one full wheel with `-DDFTRACER_UTILS_NATIVE_DIR=dftracer_utils_native`, `scripts/ci/packaging.py` splits it into `dftracer-utils` and `dftracer-utils-native` with no change to a binary, and the Python tests run on the installed pair. `pip install -e .` and a build from git keep all files in `dftracer/`. A new file that reaches the libraries, tools or headers from outside the paths in `scripts/ci/version.sh` goes into that list, or a Python-only release pins an old native package.
+- CI picks its jobs from the changed files. A pull request runs the C++ and Python tests on x86, the C++ tests on ARM and one wheel per platform with the Python tests. A change in the `risky` paths of `.github/workflows/ci.yml` (memory, coroutines, storage, spill) also runs the C++ tests on macOS and a sanitizer job. The night on `develop` (`.github/workflows/python-publish.yaml`) runs everything but Valgrind, which runs on Sunday, and publishes a dev build: the Linux files first, the macOS files when they are done.
 - Add the label `ci:full` to a pull request that fixes a failed night, that changes concurrency, memory or spill code outside the `risky` paths, or that changes a CI job its own run leaves out. For a stack, run `gh workflow run ci.yml --ref <top branch> -f full=true` once on the top. For Valgrind, run `gh workflow run valgrind.yml --ref <branch>`.
+- `.github/workflows/sweep.yml` restarts jobs that got no machine and gives a failed test one more try, on each branch whose tip it is. While a release needs macOS machines, it stops pull request runs that hold them and restarts them after, so leave such a run alone. The same failure twice on one commit is real. `scripts/ci/sweep.py` has the rules.
 - Fix or revert a change that turns `develop` red within a day.
 - A skipped test proves nothing. `duql_grammar` skips without `uv`, the typing tests skip without `uvx`, `tests/python/test_wheel_contents.py` skips unless `DFTRACER_UTILS_WHEEL` is set, and many Python tests skip when the extension does not import. Read the skip count and report what was skipped.
 - Python tests run in parallel by file (`python -m pytest tests/python -q -n auto --maxprocesses 4 --dist loadfile`), in any file order. A test that measures peak memory, threads or time takes `@pytest.mark.serial`, and in ctest the property `RUN_SERIAL TRUE`, so it runs alone. A test must not depend on or leave process state: a registered record schema lasts for the process, so it must require a field that no other test's records have.
@@ -201,14 +202,14 @@ Public behavior spans four surfaces, and a change updates every one it affects: 
 
 Each step is the maintainer's to start. An agent prepares it and gives the command.
 
-1. Get a green full CI run on the newest code of `develop`, because the publish job refuses a commit without one.
-   - Nightly run: the full CI runs on `develop` every night. When it was green and no code was merged after it, there is no command to run.
-   - Manual run, when code was merged after that night or the release cannot wait for the next one: `gh workflow run full.yml --ref develop`.
+1. Get a run of `python-publish.yaml` on the newest code of `develop` with green `Linux lane` and `Mac lane` jobs, because the release refuses a commit without one.
+   - Nightly run: it runs on `develop` every night. When both lanes were green and no code was merged after it, there is no command to run.
+   - Manual run, when code was merged after that night or the release cannot wait for the next one: `gh workflow run python-publish.yaml --ref develop`.
 
    A later commit that changes only `.md` files or the `.rst` files in `docs/` keeps the run valid.
-   The job also wants a green Valgrind run on `develop` from the last 8 days. It runs every Sunday, or by hand: `gh workflow run valgrind.yml --ref develop`.
+   The release also wants a green Valgrind run on `develop` from the last 8 days. It runs every Sunday, or by hand: `gh workflow run valgrind.yml --ref develop`.
 2. Open a pull request that changes only `CHANGELOG.md`, with the title `docs: cut the X.Y.Z changelog`. Collect the `Changelog:` lines of the pull requests merged since the last tag, and read the title and the diff of each one that has none. Put them under a new `## [X.Y.Z] - YYYY-MM-DD` heading, group them as in the earlier sections, join lines on one feature, leave out fixes of unreleased code, and update the links at the end of the file.
-3. After the merge, publish a GitHub release with the new tag `vX.Y.Z` on that commit and the new changelog section as its text. The tag sets the version, and `.github/workflows/python-publish.yaml` then builds and publishes the packages.
+3. After the merge, publish a GitHub release with the new tag `vX.Y.Z` on that commit and the new changelog section as its text. The tag sets the version, and `.github/workflows/python-publish.yaml` then builds and publishes the packages: Linux first, macOS and the source distributions later in the same run. To repair such a run, use `gh run rerun <id> --failed`, never "Re-run all jobs", because the files that are out must keep their build.
 
 ## Boundaries
 

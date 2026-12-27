@@ -1,0 +1,60 @@
+name: Restart lost jobs
+
+# scripts/ci/sweep.py says what it restarts and what it stops for a release. The code of
+# develop runs here with a token that can restart runs, so never check out anything else.
+on:
+  workflow_run:
+    workflows: [CI, Full CI, Packages, Valgrind]
+    types: [completed]
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only print what it would do.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.name == 'Packages'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # On the job, so that a run it skips does not replace one that waits.
+    concurrency:
+      group: sweep
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRY_RUN: ${{ inputs.dry-run && 'yes' || '' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: develop
+          persist-credentials: false
+      - name: Fetch the record of the last sweep
+        run: scripts/ci/sweep_record.sh
+      # `shell: bash` sets pipefail, so a sweep that breaks stops no run.
+      - name: Sweep
+        shell: bash
+        run: python3 -u scripts/ci/sweep.py sweep ${DRY_RUN:+--dry-run} | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always() && !inputs.dry-run
+        with:
+          name: sweep-record
+          path: sweep-record.json
+          retention-days: 90
+          if-no-files-found: ignore
+      # After the upload: a stopped run that no record names never comes back.
+      - name: Stop the runs that hold Macs a release needs
+        shell: bash
+        run: python3 -u scripts/ci/sweep.py stop ${DRY_RUN:+--dry-run} | tee -a "$GITHUB_STEP_SUMMARY"

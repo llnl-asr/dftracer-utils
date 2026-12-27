@@ -1,8 +1,8 @@
 name: CI
 
 # A pull request runs what finds most bugs per minute, plus two jobs for a `risky` path.
-# A push to develop tests the merged result on one platform. `full` runs everything:
-# each night, or with the `ci:full` label.
+# A push to develop tests the merged result on one platform. `full` runs everything but
+# the upload, for the `ci:full` label. The night is in python-publish.yaml.
 on:
   push:
     branches: [develop]
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: Run every job, whatever the change touches. full.yml does the same.
+        description: Run every job, whatever the change touches. The label ci:full does the same.
         type: boolean
         default: false
   workflow_call:
@@ -22,9 +22,9 @@ on:
         type: boolean
         default: false
 
-# Forks can reuse a branch name, and a small run must not cancel the night.
+# Forks can reuse a branch name.
 concurrency:
-  group: ci-${{ github.event.pull_request.head.repo.fork && github.ref || github.head_ref || github.ref_name }}${{ github.ref == 'refs/heads/develop' && inputs.full && '-full' || '' }}
+  group: ci-${{ github.event.pull_request.head.repo.fork && github.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
 
 jobs:
@@ -63,6 +63,8 @@ jobs:
               - '.github/workflows/test.yml'
               - '.github/workflows/sanitizers.yml'
               - '.github/workflows/full.yml'
+              - '.github/workflows/linux-tests.yml'
+              - '.github/workflows/package.yml'
               - '.github/actions/**'
               - 'scripts/**'
               - 'examples/**'
@@ -126,7 +128,7 @@ jobs:
   # against; ctest `plugin_abi_manifest` guards the rest of the work.
   abi-manifest:
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.native == 'true' && needs.changes.outputs.full != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -137,10 +139,19 @@ jobs:
       - name: Diff the plugin ABI manifest against the newest tag
         run: python3 scripts/check_plugin_abi_manifest_diff.py
 
+  linux-tests:
+    needs: [changes, web]
+    if: needs.changes.outputs.full == 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/linux-tests.yml
+    secrets: inherit
+
   # The C++ tests are left out when only Python files changed.
   test-ubuntu-22-04:
     needs: [changes, web]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'
     permissions:
       contents: read
       actions: write
@@ -150,93 +161,10 @@ jobs:
       os: ubuntu-22.04
       suites: ${{ (needs.changes.outputs.native == 'true' || github.event_name == 'push') && '["cpp","python"]' || '["python"]' }}
 
-  coverage-ubuntu-22-04:
-    needs: [changes, web]
-    if: needs.changes.outputs.full == 'true'
-    permissions:
-      contents: read
-      actions: write
-    uses: ./.github/workflows/test.yml
-    secrets: inherit
-    with:
-      os: ubuntu-22.04
-      suites: '["cpp","python"]'
-      coverage: true
-
-  test-single-ubuntu-22-04:
-    needs: [changes, web]
-    if: needs.changes.outputs.full == 'true'
-    permissions:
-      contents: read
-      actions: write
-    runs-on: ubuntu-22.04
-    # The run of a fork has no compile cache: the build alone takes 90 minutes.
-    timeout-minutes: 240
-    env:
-      CMAKE_POLICY_VERSION_MINIMUM: 3.5
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      CMAKE_ASM_COMPILER_LAUNCHER: sccache
-      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
-      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
-      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
-      SCCACHE_REGION: auto
-      SCCACHE_IDLE_TIMEOUT: "0"
-      SCCACHE_S3_USE_SSL: "true"
-      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
-      UV_HTTP_RETRIES: 6
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Fetch the web UI that the CI web job built
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Set up Python
-        uses: actions/setup-python@v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Restore dependency installs
-        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
-
-      - name: Cache CPM dependency sources
-        uses: actions/cache@v6.1.0
-        with:
-          path: ${{ github.workspace }}/.cpmsource
-          key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
-          restore-keys: |
-            cpmsource-lite-v1-
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake zlib1g-dev libsqlite3-dev pkg-config ninja-build
-          # The project needs GCC 12 or later; Ubuntu 22.04 ships GCC 11.
-          if [ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]; then
-            sudo apt-get install -y gcc-12 g++-12
-            echo "CC=gcc-12" >> "$GITHUB_ENV"
-            echo "CXX=g++-12" >> "$GITHUB_ENV"
-          fi
-
-      - name: Run single library tests
-        run: |
-          ulimit -c unlimited || true
-          make test-single
-
   # The wheels run the Python tests on ARM and macOS.
   test-ubuntu-22-04-arm:
     needs: [changes, web]
-    if: needs.changes.outputs.native == 'true'
+    if: needs.changes.outputs.native == 'true' && needs.changes.outputs.full != 'true'
     permissions:
       contents: read
       actions: write
@@ -244,18 +172,6 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04-arm
-
-  test-ubuntu-24-04:
-    needs: [changes, web]
-    if: needs.changes.outputs.full == 'true'
-    permissions:
-      contents: read
-      actions: write
-    uses: ./.github/workflows/test.yml
-    secrets: inherit
-    with:
-      os: ubuntu-24.04
-      suites: '["cpp","python"]'
 
   test-macos:
     needs: [changes, web]
@@ -270,37 +186,12 @@ jobs:
 
   sanitizers:
     needs: [changes, web]
-    if: needs.changes.outputs.risky == 'true'
+    if: needs.changes.outputs.risky == 'true' && needs.changes.outputs.full != 'true'
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/sanitizers.yml
     secrets: inherit
-
-  ubsan:
-    needs: [changes, web]
-    if: needs.changes.outputs.full == 'true'
-    permissions:
-      contents: read
-      actions: write
-    uses: ./.github/workflows/ubsan.yml
-    secrets: inherit
-    with:
-      long: true
-
-  coverage-finish:
-    needs: coverage-ubuntu-22-04
-    if: ${{ !cancelled() && needs.coverage-ubuntu-22-04.result != 'skipped' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Coveralls finished
-        uses: coverallsapp/github-action@v2.3.8
-        continue-on-error: true
-        with:
-          parallel-finished: true
-        env:
-          COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
 
   web:
     needs: changes
@@ -329,10 +220,11 @@ jobs:
           name: web-dist
           path: web/dist/*.html
           retention-days: 7
+          overwrite: true
 
   web-check:
     needs: changes
-    if: needs.changes.outputs.web == 'true'
+    if: needs.changes.outputs.web == 'true' && needs.changes.outputs.full != 'true'
     name: Web UI checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -403,10 +295,9 @@ jobs:
 
   # The one check that a pull request needs. A job that this change does not need is
   # skipped; a job that got no machine is "abandoned", which GitHub does not show as red.
-  # Only for pull requests: restart.yml takes a red job in the night for a real failure.
   summary:
     name: Summary
-    needs: [changes, abi-manifest, test-ubuntu-22-04, coverage-ubuntu-22-04, test-single-ubuntu-22-04, test-ubuntu-22-04-arm, test-ubuntu-24-04, test-macos, sanitizers, ubsan, coverage-finish, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
+    needs: [changes, abi-manifest, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
     if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

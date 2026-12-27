@@ -1,108 +1,51 @@
 name: Packages
 
+# The night and the release: one run builds, tests and publishes. Linux files go out when the
+# Linux lane is green, the macOS files and the sdists follow in the same run and version.
 on:
   release:
     types: [published]
-  # A green night publishes a dev build (scripts/ci/version.sh).
-  workflow_run:
-    workflows: [Full CI]
-    types: [completed]
-    branches: [develop]
-  # From develop it publishes; from another branch it only builds.
+  schedule:
+    - cron: "17 22 * * *"
+  # On develop the same as a night. On another branch it uploads nothing.
   workflow_dispatch:
-    inputs:
-      linux-only:
-        description: Leave out macOS and the sdist, after a night that got no macOS machine.
-        type: boolean
-        default: false
+
 permissions:
   contents: read
 
+# On develop and for a release each run has its own group, so none replaces a waiting one.
 concurrency:
-  group: publish-${{ github.ref }}
-  cancel-in-progress: false
+  group: packages-${{ (github.event_name == 'release' || github.ref == 'refs/heads/develop') && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'success')
-    name: Check the commit may be published
+    name: Plan the run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
-      checks: read
     outputs:
-      publish: ${{ steps.check.outputs.publish }}
-      version: ${{ steps.check.outputs.version }}
-      native-version: ${{ steps.check.outputs.native-version }}
-      native-published: ${{ steps.check.outputs.native-published }}
+      run: ${{ steps.plan.outputs.run }}
+      tests: ${{ steps.plan.outputs.tests }}
+      upload: ${{ steps.plan.outputs.upload }}
+      version: ${{ steps.plan.outputs.version }}
+      native-version: ${{ steps.plan.outputs.native-version }}
+      native-published: ${{ steps.plan.outputs.native-published }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - id: check
+      - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          LINUX_ONLY: ${{ inputs.linux-only || false }}
-        run: |
-          publish=true
-          tags=(--match 'nightly-*')
-          linux_only=()
-          if [ "$LINUX_ONLY" = true ]; then
-            tags+=(--match 'linux-nightly-*')
-            linux_only=(--linux-only)
-          fi
-          if [ "$GITHUB_EVENT_NAME" = workflow_run ] || [ "$LINUX_ONLY $GITHUB_REF" = "true refs/heads/develop" ]; then
-            last=$(git describe --tags --abbrev=0 "${tags[@]}" 2>/dev/null || true)
-            if git describe --tags --exact-match --match 'v*' >/dev/null 2>&1; then
-              echo "This commit is a release."
-              publish=false
-            elif [ -n "$last" ] && git diff --quiet "$last" HEAD -- CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build; then
-              echo "No shipped file changed since $last."
-              publish=false
-            elif ! scripts/ci/full_ci_green.sh "${linux_only[@]}"; then
-              echo "No full CI run allows this commit, such as when develop moved; the next night publishes it."
-              publish=false
-            elif [ -n "$(git tag --list "*nightly-$(scripts/ci/version.sh)")" ]; then
-              echo "::error::Another commit has this version."
-              exit 1
-            fi
-          elif [ "$GITHUB_EVENT_NAME" = release ] || [ "$GITHUB_REF" = refs/heads/develop ]; then
-            if ! scripts/ci/full_ci_green.sh; then
-              echo "::error::Full CI is not green for $GITHUB_SHA. Run: gh workflow run full.yml --ref $GITHUB_REF_NAME, then rerun this job."
-              exit 1
-            fi
-          fi
-          if [ "$GITHUB_EVENT_NAME" = release ]; then
-            since=$(date -u -d '8 days ago' +%FT%TZ)
-            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/valgrind.yml/runs?branch=develop&status=success&created=%3E%3D$since&per_page=1" --jq .total_count)
-            if [ "$green" = 0 ]; then
-              echo "::error::Valgrind was not green on develop since $since. Run: gh workflow run valgrind.yml --ref develop, then rerun this job."
-              exit 1
-            fi
-          fi
-          if [ "$publish" = false ]; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          native=$(LINUX_ONLY=false scripts/ci/version.sh native)
-          state=$(python3 scripts/ci/packaging.py published "$native")
-          if [ "$LINUX_ONLY" = true ] && [ "$state" = absent ]; then
-            native=$(scripts/ci/version.sh native)
-            state=$(python3 scripts/ci/packaging.py published "$native" --linux-only)
-          fi
-          {
-            echo "publish=$publish"
-            echo "version=$(scripts/ci/version.sh)"
-            echo "native-version=$native"
-            echo "native-published=$([ "$state" = complete ] && echo true || echo false)"
-          } | tee -a "$GITHUB_OUTPUT"
+        run: python3 scripts/ci/plan_packages.py
 
-  # One web UI build, embedded in every wheel and package.
+  # One web UI build, embedded in every wheel, package and test build.
   web:
     needs: check
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.run == 'true'
     name: Web UI
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -123,13 +66,47 @@ jobs:
         with:
           name: web-dist
           path: web/dist/*.html
-          retention-days: 7
+          retention-days: 14
+          overwrite: true
 
-  # The wheels build with Release dependencies, restored from the R2 bucket
-  # that the CI wheel jobs fill.
+  # The bot stops pull request runs that hold Macs while a release needs them.
+  make-room:
+    needs: check
+    if: github.event_name == 'release'
+    name: Ask the bot for free Macs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run sweep.yml --ref develop --repo "$GITHUB_REPOSITORY"
+
+  linux-tests:
+    needs: [check, web]
+    if: needs.check.outputs.tests == 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/linux-tests.yml
+    secrets: inherit
+
+  test-macos:
+    needs: [check, web]
+    if: needs.check.outputs.tests == 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: macos-latest
+
   wheel-linux:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/wheel.yml
@@ -143,7 +120,7 @@ jobs:
 
   wheel-linux-arm:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/wheel.yml
@@ -157,7 +134,7 @@ jobs:
 
   wheel-macos:
     needs: [check, web]
-    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/wheel.yml
@@ -169,10 +146,10 @@ jobs:
       native-version: ${{ needs.check.outputs.native-version }}
       native-published: ${{ needs.check.outputs.native-published == 'true' }}
 
-  # The C and C++ install layout per platform, for the GitHub pre-release.
+  # The C and C++ install layout per platform.
   package-linux:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
@@ -184,7 +161,7 @@ jobs:
 
   package-linux-arm:
     needs: [check, web]
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
@@ -196,7 +173,7 @@ jobs:
 
   package-macos:
     needs: [check, web]
-    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
+    if: needs.check.outputs.run == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
@@ -209,7 +186,7 @@ jobs:
   sdist:
     name: Source distribution (${{ matrix.project }})
     needs: [check, web]
-    if: ${{ needs.check.outputs.publish == 'true' && !inputs.linux-only }}
+    if: needs.check.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -237,18 +214,17 @@ jobs:
         with:
           name: cibw-${{ matrix.project }}-sdist
           path: dist/*.tar.gz
-          retention-days: 7
+          retention-days: 14
+          overwrite: true
 
-  # Every file is attested before any upload, so the PyPI and GitHub copies verify.
-  attest:
-    name: Check and attest the files
-    needs: [check, web, wheel-linux, wheel-linux-arm, wheel-macos, sdist, package-linux, package-linux-arm, package-macos]
-    # A job that got no machine has the result "abandoned", so ask for success by name.
+  # plan_packages.py takes these two jobs as the proof of a commit, by name. A lane that
+  # lacks a job is skipped, so the bot sees only the job that failed.
+  linux-lane:
+    name: Linux lane
+    needs: [check, wheel-linux, wheel-linux-arm, package-linux, package-linux-arm, linux-tests]
     if: >-
-      ${{ !cancelled() && needs.check.outputs.publish == 'true' && needs.web.result == 'success'
-      && needs.wheel-linux.result == 'success' && needs.wheel-linux-arm.result == 'success'
-      && needs.package-linux.result == 'success' && needs.package-linux-arm.result == 'success'
-      && (inputs.linux-only || (needs.wheel-macos.result == 'success' && needs.package-macos.result == 'success' && needs.sdist.result == 'success')) }}
+      ${{ !cancelled() && needs.wheel-linux.result == 'success' && needs.wheel-linux-arm.result == 'success' && needs.package-linux.result == 'success' && needs.package-linux-arm.result == 'success'
+      && (needs.check.outputs.tests != 'true' || needs.linux-tests.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -259,35 +235,126 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: cibw-main-*
+          pattern: cibw-main-Linux-*
           path: dist/main
           merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
         if: needs.check.outputs.native-published != 'true'
         with:
-          pattern: cibw-native-*
+          pattern: cibw-native-Linux-*
           path: dist/native
           merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: package-*
+          pattern: package-linux-*
           path: dist/package
           merge-multiple: true
-      - name: Check that each package is complete
+      - name: Check that no file is missing
         run: |
           for package in main ${{ needs.check.outputs.native-published != 'true' && 'native' || '' }}; do
-            python3 scripts/ci/packaging.py check "dist/$package" ${{ inputs.linux-only && '--linux-only' || '' }}
+            python3 scripts/ci/packaging.py check "dist/$package" --lane linux
           done
       - uses: actions/attest@v4.2.2
-        if: github.event_name == 'release' || github.ref == 'refs/heads/develop'
+        if: needs.check.outputs.upload == 'true'
         with:
           subject-path: dist/*/*
 
-  # pypi-publish may run once per job.
-  deploy-native:
-    name: Publish dftracer-utils-native to PyPI
-    needs: [check, attest]
-    if: ${{ !cancelled() && needs.attest.result == 'success' && needs.check.outputs.native-published != 'true' && (github.event_name == 'release' || github.ref == 'refs/heads/develop') }}
+  mac-lane:
+    name: Mac lane
+    needs: [check, wheel-macos, package-macos, sdist, test-macos]
+    if: >-
+      ${{ !cancelled() && needs.wheel-macos.result == 'success' && needs.package-macos.result == 'success' && needs.sdist.result == 'success'
+      && (needs.check.outputs.tests != 'true' || needs.test-macos.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-main-{macOS-*,sdist}
+          path: dist/main
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        if: needs.check.outputs.native-published != 'true'
+        with:
+          pattern: cibw-native-{macOS-*,sdist}
+          path: dist/native
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: package-macos-*
+          path: dist/package
+          merge-multiple: true
+      - name: Check that no file is missing
+        run: |
+          for package in main ${{ needs.check.outputs.native-published != 'true' && 'native' || '' }}; do
+            python3 scripts/ci/packaging.py check "dist/$package" --lane mac
+          done
+      - uses: actions/attest@v4.2.2
+        if: needs.check.outputs.upload == 'true'
+        with:
+          subject-path: dist/*/*
+
+  # pypi-publish may run once per job, and PyPI trusts only a job of this file.
+  native-linux:
+    name: Publish dftracer-utils-native to PyPI (Linux)
+    needs: [check, linux-lane]
+    if: ${{ !cancelled() && needs.linux-lane.result == 'success' && needs.check.outputs.native-published != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-native-Linux-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/ci/packaging.py check dist --lane linux
+      # sweep.py looks for this step name.
+      - name: Upload to PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
+        with:
+          skip-existing: true
+
+  main-linux:
+    name: Publish dftracer-utils to PyPI (Linux)
+    needs: [check, linux-lane, native-linux]
+    if: ${{ !cancelled() && needs.linux-lane.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.native-linux.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-main-Linux-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/ci/packaging.py check dist --lane linux
+      - name: Check that PyPI still has the native package it pins
+        if: needs.check.outputs.upload == 'true' && needs.check.outputs.native-published == 'true'
+        run: test "$(python3 scripts/ci/packaging.py published dftracer-utils-native ${{ needs.check.outputs.native-version }})" = complete
+      # sweep.py looks for this step name.
+      - name: Upload to PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
+        with:
+          skip-existing: true
+
+  native-mac:
+    name: Publish dftracer-utils-native to PyPI (macOS)
+    needs: [check, mac-lane, main-linux]
+    if: ${{ !cancelled() && needs.mac-lane.result == 'success' && needs.main-linux.result == 'success' && needs.check.outputs.native-published != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -300,16 +367,17 @@ jobs:
           pattern: cibw-native-*
           path: dist
           merge-multiple: true
-      # A late rerun can find that some files have expired.
-      - run: python3 scripts/ci/packaging.py check dist ${{ inputs.linux-only && '--linux-only' || '' }}
+      - run: python3 scripts/ci/packaging.py check dist --lane all
+      - run: rm dist/*manylinux*
       - uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
         with:
           skip-existing: true
 
-  deploy:
-    name: Publish dftracer-utils to PyPI
-    needs: [attest, deploy-native]
-    if: ${{ !cancelled() && needs.attest.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.deploy-native.result) && (github.event_name == 'release' || github.ref == 'refs/heads/develop') }}
+  main-mac:
+    name: Publish dftracer-utils to PyPI (macOS)
+    needs: [check, mac-lane, main-linux, native-mac]
+    if: ${{ !cancelled() && needs.mac-lane.result == 'success' && needs.main-linux.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.native-mac.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -322,98 +390,101 @@ jobs:
           pattern: cibw-main-*
           path: dist
           merge-multiple: true
-      # A late rerun can find that some files have expired.
-      - run: python3 scripts/ci/packaging.py check dist ${{ inputs.linux-only && '--linux-only' || '' }}
+      - run: python3 scripts/ci/packaging.py check dist --lane all
+      - name: Check that PyPI still has the native package it pins
+        if: needs.check.outputs.upload == 'true' && needs.check.outputs.native-published == 'true'
+        run: test "$(python3 scripts/ci/packaging.py published dftracer-utils-native ${{ needs.check.outputs.native-version }})" = complete
+      - run: rm dist/*manylinux*
       - uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
         with:
           skip-existing: true
 
   # No tag here may start with "v": version.sh reads v* tags.
-  github-prerelease:
-    name: Publish a GitHub pre-release
-    needs: [check, deploy]
-    if: ${{ !cancelled() && needs.deploy.result == 'success' && github.event_name != 'release' }}
+  github-linux:
+    name: Publish the Linux files on GitHub
+    needs: [check, main-linux]
+    if: ${{ !cancelled() && needs.main-linux.result == 'success' && needs.check.outputs.upload == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.check.outputs.version }}
       NATIVE_VERSION: ${{ needs.check.outputs.native-version }}
-      TAG: ${{ inputs.linux-only && 'linux-nightly' || 'nightly' }}-${{ needs.check.outputs.version }}
-      NOTE: ${{ inputs.linux-only && 'Linux only, because GitHub had no free macOS machine. ' || '' }}
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || format('nightly-{0}', needs.check.outputs.version) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-*-Linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: package-linux-*
+          path: package
+          merge-multiple: true
+      - run: scripts/ci/github_files.sh linux
+
+  github-mac:
+    name: Publish the macOS files on GitHub
+    needs: [check, github-linux, main-mac]
+    if: ${{ !cancelled() && needs.github-linux.result == 'success' && needs.main-mac.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+      NATIVE_VERSION: ${{ needs.check.outputs.native-version }}
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || format('nightly-{0}', needs.check.outputs.version) }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: cibw-*
           path: dist
           merge-multiple: true
-
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: package-*
           path: package
           merge-multiple: true
-
-      - name: Create the pre-release
-        run: |
-          (cd package && sha256sum -- *.tar.gz > SHA256SUMS)
-          gh release create "$TAG" dist/* package/* \
-            --target "$GITHUB_SHA" --prerelease \
-            --title "$VERSION (${GITHUB_SHA::8})" \
-            --notes "Built from $GITHUB_SHA on develop. ${NOTE}PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-
-      # A Linux-only build would take the macOS files away.
-      - name: Move develop-latest to this commit
-        if: ${{ !inputs.linux-only }}
-        run: |
-          gh release delete develop-latest --cleanup-tag --yes || true
-          gh release create develop-latest dist/* package/* \
-            --target "$GITHUB_SHA" --prerelease \
-            --title "develop-latest: $VERSION (${GITHUB_SHA::8})" \
-            --notes "Latest build of develop, from $GITHUB_SHA. PyPI: dftracer-utils $VERSION with dftracer-utils-native $NATIVE_VERSION. Verify a file: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-
-      - name: Delete pre-releases beyond the ten newest
-        run: |
-          gh release list --limit 200 --json tagName,isPrerelease,createdAt \
-            --jq '[.[] | select(.isPrerelease and (.tagName | test("^((linux-)?nightly|pre)-")))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
-            while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
+      - run: scripts/ci/github_files.sh all
 
   pypi-cleanup:
-    needs: deploy
-    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
+    needs: [check, main-linux]
+    if: ${{ !cancelled() && needs.main-linux.result == 'success' && needs.check.outputs.upload == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/pypi-cleanup.yml
     secrets: inherit
 
-  # A published release gets the C and C++ packages too. SHA256SUMS lets the
-  # VS Code extension verify its download.
-  release-assets:
-    name: Attach the C/C++ packages to the release
-    needs: attest
-    if: github.event_name == 'release'
+  report:
+    needs: [check, web, linux-tests, test-macos, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
+    if: always() && github.ref == 'refs/heads/develop' && (needs.check.result != 'success' || needs.check.outputs.run == 'true')
+    name: Report on the develop issue
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.event.release.tag_name }}
+      GH_REPO: ${{ github.repository }}
+      GREEN: ${{ needs.linux-lane.result == 'success' && needs.mac-lane.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/checkout@v7.0.1
         with:
-          pattern: package-*
-          path: package
-          merge-multiple: true
-
-      - name: Upload to the release
-        run: |
-          (cd package && sha256sum -- *.tar.gz > SHA256SUMS)
-          gh release upload "$TAG" package/* --clobber \
-            --repo "$GITHUB_REPOSITORY"
+          fetch-depth: 0
+      - run: scripts/ci/report_night.sh

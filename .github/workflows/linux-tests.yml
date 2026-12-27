@@ -1,0 +1,187 @@
+name: Linux tests
+
+# Every test on Linux but Valgrind: each night (python-publish.yaml) and with `ci:full`.
+# The caller uploads the web UI as the artifact web-dist first.
+on:
+  workflow_call:
+
+jobs:
+  abi-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Diff the plugin ABI manifest against the newest tag
+        run: python3 scripts/check_plugin_abi_manifest_diff.py
+
+  web-check:
+    name: Web UI checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Check web UI (typecheck, lint, test)
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+
+  ubuntu-22-04:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: ubuntu-22.04
+      suites: '["cpp","python"]'
+
+  ubuntu-22-04-arm:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: ubuntu-22.04-arm
+
+  ubuntu-24-04:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: ubuntu-24.04
+      suites: '["cpp","python"]'
+
+  coverage:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: ubuntu-22.04
+      suites: '["cpp","python"]'
+      coverage: true
+
+  coverage-finish:
+    needs: coverage
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Coveralls finished
+        uses: coverallsapp/github-action@v2.3.8
+        continue-on-error: true
+        with:
+          parallel-finished: true
+        env:
+          COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
+
+  single-library:
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-22.04
+    # The run of a fork has no compile cache: the build alone takes 90 minutes.
+    timeout-minutes: 240
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: 3.5
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      CMAKE_ASM_COMPILER_LAUNCHER: sccache
+      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_IDLE_TIMEOUT: "0"
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      UV_HTTP_RETRIES: 6
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Fetch the web UI that the CI web job built
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Restore dependency installs
+        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-lite-v1-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake zlib1g-dev libsqlite3-dev pkg-config ninja-build
+          # The project needs GCC 12 or later; Ubuntu 22.04 ships GCC 11.
+          if [ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]; then
+            sudo apt-get install -y gcc-12 g++-12
+            echo "CC=gcc-12" >> "$GITHUB_ENV"
+            echo "CXX=g++-12" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run single library tests
+        run: |
+          ulimit -c unlimited || true
+          make test-single
+
+  asan:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/sanitizers.yml
+    secrets: inherit
+
+  tsan:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/sanitizers.yml
+    secrets: inherit
+    with:
+      preset: tsan
+      shards: '[1, 2, 3, 4]'
+
+  ubsan:
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ubsan.yml
+    secrets: inherit
+    with:
+      long: true

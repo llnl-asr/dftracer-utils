@@ -6,7 +6,7 @@ A wheel built with DFTRACER_UTILS_NATIVE_DIR=dftracer_utils_native holds both
 packages. ``split`` sorts its files into two wheels and changes no binary.
 ``sdist`` edits pyproject.toml in a CI checkout for one of the two projects.
 ``check`` compares the metadata of the files of one version, as uv expects it to match.
-``published`` prints whether PyPI has a native version, and fails on a partial one.
+``published`` prints which files of a version PyPI has.
 """
 
 from __future__ import annotations
@@ -29,7 +29,11 @@ NATIVE = "dftracer-utils-native"
 NATIVE_DIR = "dftracer_utils_native"
 SUMMARY = "Libraries, tools and headers of dftracer-utils"
 README = "Install `dftracer-utils`. It needs one exact version of this package."
-PLATFORMS = ("manylinux.*_x86_64", "manylinux.*_aarch64", "macosx_.*_arm64")
+LANES = {
+    "manylinux.*_x86_64": "linux",
+    "manylinux.*_aarch64": "linux",
+    "macosx_.*_arm64": "mac",
+}
 PYTHONS = ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
 
 
@@ -172,43 +176,39 @@ def _native_layout(text: str) -> str:
     )
 
 
-def is_complete(filenames: list[str], linux_only: bool = False) -> bool:
-    """True when ``filenames`` is the sdist and one wheel per platform and Python version.
+def is_complete(filenames: list[str], lane: str = "all") -> bool:
+    """True when ``filenames`` is every file of ``lane``: ``linux``, ``mac`` or ``all``.
 
-    The native wheels have no Python version. A Linux-only version has no sdist, or pip
-    would build it on macOS in place of taking the last version with a macOS wheel.
+    The native wheels have no Python version. The sdist belongs to the Mac lane: before the
+    macOS wheels are up, pip would build it on macOS in place of taking the last version.
     """
     native = any(name.startswith(f"{NATIVE_DIR}-") for name in filenames)
     tags = ["py3-none"] if native else [f"{python}-{python}" for python in PYTHONS]
-    platforms = [p for p in PLATFORMS if p.startswith("manylinux") or not linux_only]
+    platforms = [platform for platform, its in LANES.items() if lane in ("all", its)]
     wanted = [rf"-{tag}-{platform}\.whl" for tag in tags for platform in platforms]
-    if not linux_only:
+    if lane != "linux":
         wanted.append(r"\.tar\.gz")
     return len(filenames) == len(wanted) and all(
         any(re.search(rf"{end}$", name) for name in filenames) for end in wanted
     )
 
 
-def state(files: list[dict], linux_only: bool = False) -> str:
-    """``absent`` or ``complete`` from the PyPI file list; anything between is an error."""
+def state(files: list[dict]) -> str:
+    """``absent``, ``linux``, ``complete`` or ``partial`` from the PyPI file list."""
     if not files:
         return "absent"
-    if is_complete([file["filename"] for file in files if not file["yanked"]], linux_only):
+    names = [file["filename"] for file in files if not file["yanked"]]
+    if is_complete(names):
         return "complete"
-    raise SystemExit(
-        "packaging.py: PyPI has only a part of this native version, or a yanked file. "
-        "Rerun the failed jobs of the run that uploaded it, which still has the same files. "
-        "For a yanked file, or when that run's files have expired, change a native file, "
-        "which makes a new version."
-    )
+    return "linux" if is_complete(names, "linux") else "partial"
 
 
-def published(version: str, linux_only: bool = False) -> str:
+def published(project: str, version: str) -> str:
     try:
         with urllib.request.urlopen(
-            f"https://pypi.org/pypi/{NATIVE}/{version}/json", timeout=60
+            f"https://pypi.org/pypi/{project}/{version}/json", timeout=60
         ) as reply:
-            return state(json.load(reply)["urls"], linux_only)
+            return state(json.load(reply)["urls"])
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return "absent"
@@ -229,10 +229,10 @@ def _dependencies(path: Path) -> tuple[str, ...]:
     return tuple(sorted(line for line in _headers(text)[0] if line.startswith(keys)))
 
 
-def check(folder: Path, linux_only: bool = False) -> None:
-    """Fail unless ``folder`` holds every file of one version, all with the same dependencies."""
+def check(folder: Path, lane: str = "all") -> None:
+    """Fail unless ``folder`` holds every file of ``lane``, all with the same dependencies."""
     files = sorted(folder.iterdir())
-    if not is_complete([file.name for file in files], linux_only):
+    if not is_complete([file.name for file in files], lane):
         raise SystemExit(
             f"packaging.py: a file is missing or extra: {[file.name for file in files]}"
         )
@@ -269,12 +269,12 @@ def main() -> int:
     command.add_argument("--native-version", required=True)
     command = commands.add_parser("check")
     command.add_argument("folder", type=Path)
-    command.add_argument("--linux-only", action="store_true")
+    command.add_argument("--lane", choices=("linux", "mac", "all"), default="all")
     command = commands.add_parser("check-sdist")
     command.add_argument("sdist", type=Path)
     command = commands.add_parser("published")
+    command.add_argument("project", choices=(MAIN, NATIVE))
     command.add_argument("version")
-    command.add_argument("--linux-only", action="store_true")
     args = parser.parse_args()
 
     if args.command == "split":
@@ -289,11 +289,11 @@ def main() -> int:
             else native_pyproject(text)
         )
     elif args.command == "check":
-        check(args.folder, args.linux_only)
+        check(args.folder, args.lane)
     elif args.command == "check-sdist":
         check_sdist(args.sdist)
     else:
-        print(published(args.version, args.linux_only))
+        print(published(args.project, args.version))
     return 0
 
 

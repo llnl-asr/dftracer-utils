@@ -169,6 +169,7 @@ jobs:
           path: build/valgrind-logs/
           if-no-files-found: ignore
           retention-days: 1
+          overwrite: true
 
   valgrind-mpi:
     permissions:
@@ -246,6 +247,7 @@ jobs:
           path: build/valgrind-logs/
           if-no-files-found: ignore
           retention-days: 1
+          overwrite: true
 
   valgrind-python-warm:
     permissions:
@@ -420,3 +422,4 @@ jobs:
           path: build/valgrind-logs/
           if-no-files-found: ignore
           retention-days: 1
+          overwrite: true

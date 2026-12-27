@@ -297,29 +297,23 @@ TEST_SUITE("index kinds") {
         }
     }
 
-    TEST_CASE("a ts bound that is not an integer is an error") {
+    // A scan compares a number with text as unknown, so a query that a scan
+    // answers is no error once the file has an index.
+    TEST_CASE("a ts bound that is not an integer is no error") {
         auto dir = dftu_utils_test::make_unique_test_path("kinds_bad_ts");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
         const dstd::String trace = "/fake/bad_ts.pfw.gz";
         const auto index = build_index(dstd::String(dir.str()), trace);
 
-        auto bad = duql::Query::from_string(R"(ts > "abc")");
-        REQUIRE(bad.has_value());
-        const auto refused =
-            trace::index::plan::prune_file(
-                {index, dstd::Path(trace), &*bad, nullptr, dstd::nullopt})
-                .get();
-        REQUIRE_FALSE(refused.has_value());
-        CHECK(common::errorcode_of(refused.error()) ==
-              common::ErrorCode::InvalidArgument);
-        CHECK(dstd::String(refused.error().message()).find("abc") !=
-              dstd::String::npos);
-
-        auto fraction = duql::Query::from_string("ts > 1.5");
-        REQUIRE(fraction.has_value());
-        CHECK(
-            trace::index::plan::prune_file(
-                {index, dstd::Path(trace), &*fraction, nullptr, dstd::nullopt})
-                .get());
+        for (const char* text :
+             {R"(ts > "abc")", R"(ts <= "1.5")", "ts > 1.5", "ts > -1"}) {
+            CAPTURE(text);
+            const auto query = duql::Query::from_string(text);
+            REQUIRE(query.has_value());
+            CHECK(
+                trace::index::plan::prune_file(
+                    {index, dstd::Path(trace), &*query, nullptr, dstd::nullopt})
+                    .get());
+        }
     }
 }

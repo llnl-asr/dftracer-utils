@@ -1875,6 +1875,7 @@ class OnDemandReader {
                     }
                     break;
                 default:
+                    trace::mark_arg_key(s.loose, *key);
                     break;
             }
             const std::size_t pos = counted ? top_pos++ : 0;
@@ -4727,6 +4728,7 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
                 }
                 break;
             default:
+                trace::mark_arg_key(loose, key);
                 break;
         }
         if (leaf) hints.walked.push_back({key, val});

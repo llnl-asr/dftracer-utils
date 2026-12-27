@@ -341,6 +341,28 @@ inline const FoldEvent::ArgValue* find_value(
     return nullptr;
 }
 
+/// Calls `fn` with the name below args of each schema leaf that a top-level
+/// member such as "args.b" holds and the args of `ev` do not.
+template <class Fn>
+void for_each_arg_key(const FoldEvent& ev,
+                      const dftracer::utils::dstd::StringIntern& intern,
+                      Fn&& fn) {
+    if (!is_loose(ev.loose, LooseAxis::ArgKey)) return;
+    // The two hashes are held in their own fields, off ev.args.
+    const auto is_held = [&](dstd::StringView name) {
+        constexpr auto NO_ID = dftracer::utils::dstd::StringIntern::NO_ID;
+        if (name == "fhash" && ev.fhash_id != NO_ID) return true;
+        if (name == "hhash" && ev.hhash_id != NO_ID) return true;
+        return find_value(ev.args, intern.find(name)) != nullptr;
+    };
+    for (const auto& [leaf, tag] : ev.schema_leaves) {
+        const dstd::StringView path = intern.resolve(leaf);
+        if (!common::has_args_prefix(path)) continue;
+        const dstd::StringView name = common::strip_args_prefix(path);
+        if (!is_held(name)) fn(name);
+    }
+}
+
 /// The special `ev` holds under `key_id` on `side`, or nullptr.
 inline const FoldEvent::Special* find_special(const FoldEvent& ev,
                                               std::uint32_t key_id,

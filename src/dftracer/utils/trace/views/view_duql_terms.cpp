@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/pipeline.h>
+#include <dftracer/utils/json/path_index.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -264,7 +265,15 @@ dstd::Vector<dataframe::query::VectorColumn> as_terms_read(
 }  // namespace
 
 dstd::Vector<dataframe::query::VectorColumn> Applier::term_columns() const {
-    return as_terms_read(cols_);
+    auto cols = as_terms_read(cols_);
+    if (!schema_.args_fallback ||
+        schema_.decoder == trace::index::Decoder::Path)
+        return cols;
+    // The scan names the args fhash and hhash without their prefix.
+    for (auto& c : cols)
+        if (c.record && (c.name == "fhash" || c.name == "hhash"))
+            c.name.insert(0, common::ARGS_PREFIX);
+    return cols;
 }
 
 dstd::Vector<dstd::String> Applier::hidden_reads(dstd::StringView name) const {
@@ -494,10 +503,11 @@ namespace {
 
 // The keys of the object whose columns in `cols` start with `prefix` into
 // `keys`, `args` and `types`, one per key; a key over deeper columns reads
-// whether any of them holds a value.
+// whether any of them holds a value. With `has_lists`, some rows hold a list
+// there, whose items are no fields.
 Status keys_under(dstd::Span<const dataframe::query::VectorColumn> cols,
                   dstd::StringView prefix, dstd::StringView text, bool values,
-                  dstd::Vector<dstd::String>& keys,
+                  bool has_lists, dstd::Vector<dstd::String>& keys,
                   dstd::Vector<dataframe::Expr>& args,
                   dstd::Vector<dataframe::DataType>& types) {
     auto col = [](std::size_t i) {
@@ -512,9 +522,14 @@ Status keys_under(dstd::Span<const dataframe::query::VectorColumn> cols,
     for (const auto& [key, at] : under) {
         const dstd::String direct = dstd::String(prefix) + key;
         const dstd::StringView shown = detail::window_inner(direct);
+        const bool is_plain = at.size() == 1 &&
+                              cols[at.front()].name == direct &&
+                              !cols[at.front()].json;
+        if (std::size_t item = 0; values && has_lists && !is_plain &&
+                                  json::detail::read_digit_key(key, item))
+            continue;
         keys.push_back(common::decode_column_key(key, false));
-        if (at.size() == 1 && cols[at.front()].name == direct &&
-            !cols[at.front()].json) {
+        if (is_plain) {
             args.push_back(col(at.front()));
             types.push_back(cols[at.front()].type);
             continue;
@@ -576,7 +591,7 @@ Status Applier::object_fields(const duql::TField& f, dstd::StringView text,
     }
     const auto cols = term_columns();
     return keys_under(cols, object_prefix(cols, f.base, schema_.args_fallback),
-                      text, values, keys, args, types);
+                      text, values, false, keys, args, types);
 }
 
 namespace {
@@ -718,8 +733,8 @@ dstd::Result<dataframe::DataFrame> batch_object_call(
             dataframe::expr_col(static_cast<std::int32_t>(st - have.begin())));
         types.push_back(st->type);
     } else if (!all_lists) {
-        if (auto done =
-                keys_under(have, prefix, text, values, keys, args, types);
+        if (auto done = keys_under(have, prefix, text, values, ls != have.end(),
+                                   keys, args, types);
             !done)
             return done.error();
         if (!has_members && ls != have.end()) {

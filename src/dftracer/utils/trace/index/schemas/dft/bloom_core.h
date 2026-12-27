@@ -182,6 +182,9 @@ class BloomCore {
     /// as holding a value the chunk does not know, so it keeps no zone, count
     /// or bloom of them and a filter on them never prunes it.
     static void observe_loose(ChunkState& chunk, std::uint8_t loose);
+    /// Leaves the chunk without evidence for the hash `name` ("fhash" or
+    /// "hhash") that a top-level member holds in place of the args.
+    static void observe_arg_hash(ChunkState& chunk, dstd::StringView name);
     /// One value of extra dimension `e` (init_chunk_state's extra_dims
     /// order): its canonical hash joins the bloom and its value the zone,
     /// kept in the dimension's own type. A dimension that holds both numbers
@@ -246,6 +249,8 @@ class BloomCore {
             trace::index::extensions::BloomBuilder bloom;
             /// A chunk kept no bloom for the dimension, so the file has none.
             bool skip = false;
+            /// The index holds a bloom of the file before it grew.
+            bool is_stored = false;
         };
         ExtraBloom& extra(dstd::StringView dim);
 
@@ -253,6 +258,8 @@ class BloomCore {
         dstd::Vector<trace::index::extensions::BloomBuilder> fixed_blooms;
         /// A chunk kept no bloom for fixed bloom `b`, so the file has none.
         std::array<bool, BfCount> fixed_bloom_skip{};
+        /// ExtraBloom::is_stored of fixed bloom `b`.
+        std::array<bool, BfCount> has_stored_bloom{};
         dftracer::utils::dstd::StringViewMap<ExtraBloom> extras;
         /// The hashes of the file's event names, its name postings.
         trace::index::extensions::PostingsBuilder names;

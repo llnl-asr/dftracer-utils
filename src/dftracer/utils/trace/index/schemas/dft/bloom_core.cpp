@@ -137,6 +137,13 @@ void put_file_bloom(T& t, dstd::StringView path, BloomBuilder& bloom) {
     t.path_file(IndexExtension::Bloom, path, out.bytes);
 }
 
+// Hides the bloom of the file before it grew, which lacks the values added
+// since. An empty record reads as no bloom.
+template <class T>
+void hide_file_bloom(T& t, dstd::StringView path) {
+    t.path_file(IndexExtension::Bloom, path, {});
+}
+
 // The hashes of the names a chunk or a file holds, as its postings.
 PostingsBuilder name_postings(
     const dstd::StringViewMap<std::uint64_t>& name_counts) {
@@ -293,6 +300,8 @@ void finish_fixed_bloom_to(T& t, BloomCore::FileAccumulator& acc,
     if (!acc.fixed_bloom_skip[b]) {
         put_file_bloom(t, FIXED_BLOOM_NAMES[b], acc.fixed_blooms[b]);
         acc.fixed_blooms[b] = BloomBuilder();
+    } else if (acc.has_stored_bloom[b]) {
+        hide_file_bloom(t, FIXED_BLOOM_NAMES[b]);
     }
     t.path(IndexExtension::Bloom, FIXED_BLOOM_NAMES[b]);
 }
@@ -306,6 +315,8 @@ void finish_extra_bloom_to(T& t, BloomCore::FileAccumulator& acc,
     if (!file_bloom.skip) {
         put_file_bloom(t, dim, file_bloom.bloom);
         file_bloom.bloom = BloomBuilder();
+    } else if (file_bloom.is_stored) {
+        hide_file_bloom(t, dim);
     }
     t.path(IndexExtension::Bloom, dim);
 }
@@ -464,6 +475,7 @@ dstd::Result<dstd::Vector<dstd::String>> BloomCore::seed_accumulator(
             continue;
         auto bloom = file_bloom(FIXED_BLOOM_NAMES[b]);
         if (failed) return *failed;
+        acc.has_stored_bloom[b] = bloom.has_value();
         if (bloom)
             acc.fixed_blooms[b].filter() = std::move(*bloom);
         else if (acc.chunks > 0)
@@ -490,6 +502,7 @@ dstd::Result<dstd::Vector<dstd::String>> BloomCore::seed_accumulator(
                          ? file_bloom(name)
                          : dstd::nullopt;
         if (failed) return *failed;
+        extra.is_stored = bloom.has_value();
         if (bloom) {
             extra.bloom.filter() = std::move(*bloom);
         } else {
@@ -935,6 +948,15 @@ void BloomCore::observe_loose(ChunkState& chunk, std::uint8_t loose) {
     if (is_loose(loose, LooseAxis::Dur)) dims[FdDur].opaque = true;
     if (is_loose(loose, LooseAxis::Ts) || is_loose(loose, LooseAxis::Dur))
         chunk.te_opaque = true;
+}
+
+void BloomCore::observe_arg_hash(ChunkState& chunk, dstd::StringView name) {
+    const auto mark = [&chunk](std::size_t dim, int bloom) {
+        chunk.fixed_dim_stats[dim].opaque = true;
+        chunk.fixed_bloom_skip[bloom] = true;
+    };
+    if (name == "fhash") mark(FdFhash, BfFhash);
+    if (name == "hhash") mark(FdHhash, BfHhash);
 }
 
 void BloomCore::merge_dimension_stats(ChunkDimensionStats& dst,

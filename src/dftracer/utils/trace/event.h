@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/export.h>
+#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -536,8 +537,15 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool walk_args(It& it, const It& end,
 /// A top-level pid, tid, ts or dur whose value is not an unsigned integer,
 /// such as 77.5, -5 or "12". The event's field then holds 0. A number that
 /// spells an unsigned integer another way, such as 7.7e1 or 77.0, is not
-/// loose: it reads as that integer.
-enum class LooseAxis : std::uint8_t { Pid = 1, Tid = 2, Ts = 4, Dur = 8 };
+/// loose: it reads as that integer. ArgKey is a top-level member such as
+/// "args.b", which the path args.b reads and the args of the event leave out.
+enum class LooseAxis : std::uint8_t {
+    Pid = 1,
+    Tid = 2,
+    Ts = 4,
+    Dur = 8,
+    ArgKey = 16,
+};
 
 /// The unsigned integer `d` equals, as 77 for 7.7e1; false for a fraction, a
 /// negative number, a NaN or a value of 2^64 or more.
@@ -575,6 +583,11 @@ bool whole_unsigned(simdjson::dom::element v, std::uint64_t& out,
 
 inline void mark_loose(std::uint8_t& bits, LooseAxis axis) {
     bits |= static_cast<std::uint8_t>(axis);
+}
+
+/// Marks the top-level member `key` when it is a LooseAxis::ArgKey.
+inline void mark_arg_key(std::uint8_t& bits, dstd::StringView key) {
+    if (common::has_args_prefix(key)) mark_loose(bits, LooseAxis::ArgKey);
 }
 
 inline bool is_loose(std::uint8_t bits, LooseAxis axis) {
@@ -776,6 +789,7 @@ struct DFTracerEvent {
                 }
                 break;
             default:
+                mark_arg_key(out.loose, key);
                 break;
         }
     }

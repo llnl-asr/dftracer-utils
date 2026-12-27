@@ -44,7 +44,8 @@ class PluginColumns {
         dstd::Vector<Column> columns;
         dstd::Vector<dstd::String> mixed;
         /// Fixed fields with a value that is not an unsigned integer (such as
-        /// pid 77.5); they have no column, and the chunk must store nothing.
+        /// pid 77.5), and args that a top-level key such as "args.b" holds;
+        /// they have no column, and the chunk must store nothing.
         dstd::Vector<dstd::String> loose;
         /// Paths asked for by name that the schema marks never_index; they
         /// have no column, and the chunk must store nothing.

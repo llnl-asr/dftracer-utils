@@ -678,6 +678,44 @@ TEST_CASE("a loose pid, tid, ts or dur stores nothing for the chunk") {
     }
 }
 
+TEST_CASE("an arg that a top-level key spells stores nothing for the chunk") {
+    struct Case {
+        dstd::StringView leaf;
+        dstd::StringView wanted;
+        bool has_hashes;
+        std::size_t stored;
+    };
+    // The args of the event hold `v`, and both hashes when `has_hashes`. Its
+    // top-level member spells `leaf`.
+    const Case cases[] = {
+        {"args.x", "args.x", false, 0}, {"args.fhash", "fhash", false, 0},
+        {"args.v", "args.v", false, 1}, {"args.x", "args.v", false, 1},
+        {"args.x", "fhash", true, 1},   {"args.x", "hhash", true, 1}};
+    for (const Case& c : cases) {
+        CAPTURE(c.leaf);
+        CAPTURE(c.wanted);
+        dftu_utils_test::TestEnvironment env;
+        REQUIRE(env.is_valid());
+        dftracer::utils::dstd::StringIntern intern;
+        ColumnLog log;
+        log.wanted = {dstd::String(c.wanted)};
+        FoldEvent e = make_event(intern, "read", 1, dstd::nullopt);
+        trace::mark_arg_key(e.loose, c.leaf);
+        CHECK(is_loose(e.loose, trace::LooseAxis::ArgKey));
+        e.schema_leaves.push_back({intern.get_or_insert(c.leaf), 0});
+        if (c.has_hashes) {
+            e.fhash_id = intern.get_or_insert("f0");
+            e.hhash_id = intern.get_or_insert("h0");
+            for (const char* leaf : {"args.fhash", "args.hhash"})
+                e.schema_leaves.push_back({intern.get_or_insert(leaf), 0});
+        }
+        const auto chunks = one_event_chunks(std::move(e));
+        const auto data = build_columns_in(env, log, chunks, intern);
+        CHECK(data.granules.size() == c.stored);
+        CHECK(data.file.has_value() == (c.stored == 1));
+    }
+}
+
 TEST_CASE("a failing step_column stores nothing for the chunk") {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());

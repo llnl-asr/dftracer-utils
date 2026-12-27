@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/lazyframe_handle.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/udaf_registry.h>
@@ -606,6 +607,7 @@ std::int32_t dftu_lazyframe_sink(const dftu_lazyframe* lf, const char* name,
 
 char* dftu_lazyframe_schema(const dftu_lazyframe* lf) {
     if (!lf) return nullptr;
+    if (!dftracer::utils::dataframe::detail::load_names(lf->lf)) return nullptr;
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names =
         lf->lf.schema();
     dftracer::utils::dstd::String joined;

@@ -393,8 +393,8 @@ class Applier {
     // The scan applied a select, so its columns are fixed.
     void selected_at_scan() { scan_selected_ = true; }
 
-    // The first error the catalog read met, else the error of the View the
-    // stages built.
+    // The last error a catalog or column read met, else the error of the View
+    // the stages built.
     Status status() const;
 
     View take() && { return std::move(v_); }
@@ -446,6 +446,9 @@ class Applier {
     // several.
     dataframe::TypeId observed(dstd::StringView name);
 
+    // The columns of the View; status() has the error when they could not be
+    // read for lack of open files or memory.
+    dataframe::Schema view_schema();
     void columns_from_view(bool records = false);
 
     // A field read by the raw scan: a scanned column, or, while the view

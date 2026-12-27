@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -1572,6 +1573,7 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
                                const LazyFrame& other, std::uint64_t budget) {
     const OwnedFrameOpArgs* args = &args_ref;
     if (sch.empty() || has_rest(sch)) return no_cursor();
+    if (auto loaded = load_schema(other); !loaded) return loaded.error();
     const dstd::Vector<dstd::String> rsch = other.schema();
     if (rsch.empty() || has_rest(rsch)) return no_cursor();
 
@@ -1651,6 +1653,43 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
         budget, args->i32_at(6) != 0);
 }
 
+namespace {
+
+using SideNames =
+    dstd::Pair<dstd::Vector<dstd::String>, dstd::Vector<dstd::String>>;
+
+dstd::Result<SideNames> read_names(const LazyFrame& left,
+                                   const LazyFrame& other) {
+    if (auto loaded = load_both(detail::load_names, left, other); !loaded)
+        return loaded.error();
+    return SideNames{left.schema(), other.schema()};
+}
+
+/// The columns of the join of two plans with the columns @p held, once both
+/// have each key of @p by and the types of the keys fit.
+dstd::Result<dstd::Vector<dstd::String>> check_sides(
+    const LazyFrame& left, const LazyFrame& other, const SideNames& held,
+    dstd::StringView who, dstd::StringView ltime, dstd::StringView rtime,
+    dstd::Span<const dstd::String> by,
+    dstd::Span<const dstd::String> right_also,
+    dstd::Span<const dstd::String> skip) {
+    for (const dstd::String& n : by) {
+        auto left_by = require_col(held.first, n, who);
+        if (!left_by) return left_by.error();
+        auto right_by = require_col(held.second, n, who);
+        if (!right_by) return right_by.error();
+    }
+    if (auto loaded = load_both(load_schema, left, other); !loaded)
+        return loaded.error();
+    auto typed = check_field_types(left.output_schema().fields,
+                                   other.output_schema().fields, who, ltime,
+                                   rtime, by, right_also);
+    if (!typed) return typed.error();
+    return joined_names(held.first, held.second, skip, who);
+}
+
+}  // namespace
+
 dstd::Result<LazyFrame> compose_asof(const LazyFrame& left, LazyFrame other,
                                      dstd::StringView on,
                                      dstd::Span<const dstd::String> by,
@@ -1658,8 +1697,9 @@ dstd::Result<LazyFrame> compose_asof(const LazyFrame& left, LazyFrame other,
                                      dstd::Optional<double> tolerance) {
     if (tolerance && !(*tolerance >= 0))
         return invalid_argument<"asof: tolerance must not be negative">();
-    const dstd::Vector<dstd::String> lnames = left.schema();
-    const dstd::Vector<dstd::String> rnames = other.schema();
+    auto held = read_names(left, other);
+    if (!held) return held.error();
+    const auto& [lnames, rnames] = *held;
     dstd::Vector<dstd::String> skip(by.begin(), by.end());
     skip.emplace_back(on);
     dstd::Vector<dstd::String> names;
@@ -1668,17 +1708,8 @@ dstd::Result<LazyFrame> compose_asof(const LazyFrame& left, LazyFrame other,
         if (!left_on) return left_on.error();
         auto right_on = require_col(rnames, on, ASOF_WHO);
         if (!right_on) return right_on.error();
-        for (const dstd::String& n : by) {
-            auto left_by = require_col(lnames, n, ASOF_WHO);
-            if (!left_by) return left_by.error();
-            auto right_by = require_col(rnames, n, ASOF_WHO);
-            if (!right_by) return right_by.error();
-        }
-        auto typed = check_field_types(left.output_schema().fields,
-                                       other.output_schema().fields, ASOF_WHO,
-                                       on, on, by, {});
-        if (!typed) return typed.error();
-        auto joined = joined_names(lnames, rnames, skip, ASOF_WHO);
+        auto joined =
+            check_sides(left, other, *held, ASOF_WHO, on, on, by, {}, skip);
         if (!joined) return joined.error();
         names = std::move(*joined);
     }
@@ -1701,8 +1732,9 @@ dstd::Result<LazyFrame> compose_interval(const LazyFrame& left, LazyFrame other,
                                          dstd::StringView hi,
                                          dstd::Span<const dstd::String> by,
                                          bool outer) {
-    const dstd::Vector<dstd::String> lnames = left.schema();
-    const dstd::Vector<dstd::String> rnames = other.schema();
+    auto held = read_names(left, other);
+    if (!held) return held.error();
+    const auto& [lnames, rnames] = *held;
     dstd::Vector<dstd::String> skip(by.begin(), by.end());
     skip.emplace_back(lo);
     skip.emplace_back(hi);
@@ -1715,18 +1747,9 @@ dstd::Result<LazyFrame> compose_interval(const LazyFrame& left, LazyFrame other,
         if (!lo_at) return lo_at.error();
         auto hi_at = require_col(rnames, hi, INTERVAL_WHO);
         if (!hi_at) return hi_at.error();
-        for (const dstd::String& n : by) {
-            auto left_by = require_col(lnames, n, INTERVAL_WHO);
-            if (!left_by) return left_by.error();
-            auto right_by = require_col(rnames, n, INTERVAL_WHO);
-            if (!right_by) return right_by.error();
-        }
-        auto typed = check_field_types(
-            left.output_schema().fields, other.output_schema().fields,
-            INTERVAL_WHO, point, lo, by,
-            dstd::Span<const dstd::String>(&hi_name, 1));
-        if (!typed) return typed.error();
-        auto joined = joined_names(lnames, rnames, skip, INTERVAL_WHO);
+        auto joined =
+            check_sides(left, other, *held, INTERVAL_WHO, point, lo, by,
+                        dstd::Span<const dstd::String>(&hi_name, 1), skip);
         if (!joined) return joined.error();
         names = std::move(*joined);
     }

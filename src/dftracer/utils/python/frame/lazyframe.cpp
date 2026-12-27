@@ -20,6 +20,7 @@
 #include <dftracer/utils/memory/budget.h>  // NO_SPILL_BUDGET
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/error_exception.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/gil.h>
 #include <dftracer/utils/python/core/list_helpers.h>
@@ -427,7 +428,7 @@ PyObject* LazyFrame_window(PyObject* self, PyObject* args, PyObject* kwds) {
 
             // A window keeps every input column and appends one per spec.
             dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names =
-                lf.schema();
+                python::frame::checked_names(lf);
             if (!names.empty())
                 for (const dftu_window_spec& s : w.specs.specs)
                     names.emplace_back(s.out);
@@ -465,7 +466,8 @@ PyObject* LazyFrame_column_op(PyObject* self, PyObject* args, PyObject* kwds) {
     a.str(1, column).str(2, op).str(3, c2).scalar(4, sa).scalar(5, sb).str(6,
                                                                            tx);
     return run_lazy_op([&] {
-        return b->lf.frame_op("dftu.frame.column_op", a, {}, b->lf.schema());
+        return b->lf.frame_op("dftu.frame.column_op", a, {},
+                              python::frame::checked_names(b->lf));
     });
 }
 
@@ -486,7 +488,8 @@ PyObject* LazyFrame_gap_fill(PyObject* self, PyObject* args, PyObject* kwds) {
                 .i32(5, static_cast<std::int32_t>(g.mode))
                 .i64list(6, range);
 
-            return lf.frame_op("dftu.frame.gap_fill", a, {}, lf.schema());
+            auto names = python::frame::checked_names(lf);
+            return lf.frame_op("dftu.frame.gap_fill", a, {}, std::move(names));
         });
 }
 
@@ -837,7 +840,8 @@ PyObject* LazyFrame_defer_frame(PyObject* self, PyObject* args) {
 PyObject* LazyFrame_schema(PyObject* self, PyObject*) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
-    return guard([&] { return str_list_from(b->lf.schema()); });
+    return guard(
+        [&] { return str_list_from(python::frame::checked_names(b->lf)); });
 }
 
 namespace {
@@ -1065,6 +1069,8 @@ PyObject* LazyFrame_output_schema(PyObject* self, PyObject*) {
     if (!b) return nullptr;
     dataframe::Schema schema;
     if (!guard([&] {
+            if (auto loaded = dataframe::load_schema(b->lf); !loaded)
+                throw python::core::PyErrorException(loaded.error());
             schema = b->lf.output_schema();
             return true;
         }))
@@ -1481,6 +1487,13 @@ PyObject* wrap_lazyframe(dataframe::LazyFrame&& lf) {
 const dataframe::LazyFrame* lazyframe_of(PyObject* o) {
     LazyFrameObject* b = as_native<LazyFrameObject>(o);
     return b ? &b->lf : nullptr;
+}
+
+dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> checked_names(
+    const dataframe::LazyFrame& lf) {
+    if (auto loaded = dataframe::detail::load_names(lf); !loaded)
+        throw core::PyErrorException(loaded.error());
+    return lf.schema();
 }
 
 }  // namespace dftracer::utils::python::frame

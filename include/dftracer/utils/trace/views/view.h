@@ -722,8 +722,9 @@ View with_named_columns(const View& v, dstd::Vector<dataframe::Field> columns,
 /// for an op that reads whole rows, or for a name the scan gives no column.
 /// With `held_only`, each missing catalog is built first and only the names
 /// the catalogs list are named, as an indexed scan does; dstd::nullopt when
-/// that names none.
-dstd::Optional<dataframe::LazyFrame> name_scan_columns(
+/// that names none. An error only when no file descriptor or memory is left to
+/// read the columns.
+dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_scan_columns(
     const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> names,
     bool held_only = false);
 /// The leaves of `v`'s catalogs as they stand; unlike View::schema_tree it
@@ -927,7 +928,8 @@ class View : public dataframe::LazyOps<View> {
     TraceSession session() const { return {}; }
 
     /// True when this viewer's ops all absorb into an aggregating trace scan.
-    bool aggregates() const;
+    /// No descriptor or memory left is an error.
+    dstd::Result<bool> aggregates() const;
 
     /// Containment terminals: a plan over the events this viewer selects:
     /// call_tree gives the events plus level/parent_id per lane of

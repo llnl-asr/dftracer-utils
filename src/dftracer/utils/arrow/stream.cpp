@@ -284,6 +284,8 @@ class LazyBody final : public StreamBody {
     nanoarrow::UniqueSchema fixed_;
     /// The plan's columns, for the schema of a query that yields no batch.
     Schema declared_;
+    /// Why the plan's columns could not be read, if so.
+    dstd::Optional<dstd::Error> declared_error_;
     dstd::Optional<DataFrame> pending_;
     /// The first batch as one struct column, joined for the schema.
     Series joined_first_;
@@ -296,9 +298,14 @@ class LazyBody final : public StreamBody {
 
 LazyBody::LazyBody(LazyFrame plan, Runtime& runtime)
     : runtime_(&runtime),
-      channel_(coro::make_channel<QueryBatch>(LAZY_CHANNEL_CAPACITY)),
-      open_(plan.has_undeclared_columns()) {
-    if (!open_) declared_ = plan.output_schema();
+      channel_(coro::make_channel<QueryBatch>(LAZY_CHANNEL_CAPACITY)) {
+    auto loaded = dataframe::detail::load_named(plan, true);
+    if (loaded) open_ = plan.has_undeclared_columns();
+    if (loaded && !open_) loaded = dataframe::load_schema(plan);
+    if (!loaded)
+        declared_error_ = loaded.error();
+    else if (!open_)
+        declared_ = plan.output_schema();
     coro::CoroTask<void> drain = drain_query(channel_, std::move(plan));
     drain.handle().promise().cancel_source = &cancel_;
     task_.emplace(runtime_->submit(std::move(drain), "arrow-to-stream"));
@@ -318,6 +325,7 @@ int LazyBody::prepare() {
     DataFrame first;
     const Step step = pull(first);
     if (step == Step::Error) return fail(message_, EIO);
+    if (declared_error_) return fail(declared_error_->c_str(), EIO);
     if (!open_) {
         if (step == Step::Frame) {
             joined_first_ = detail::for_export(detail::struct_column(first));

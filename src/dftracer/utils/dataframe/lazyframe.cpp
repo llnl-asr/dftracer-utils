@@ -2621,6 +2621,10 @@ using IndexList = dstd::Vector<dstd::String>;
 
 IndexList plan_index(const LazyFrame& lf);
 
+// As load_schema, for plan_index() and without_index_columns(), which read
+// nothing for a plan with no index.
+dstd::Result<void> load_index(const LazyFrame& lf);
+
 // Whether a join adds columns of a right plan that names them only when it
 // runs (pivot, to_dummies): the plan schema has none of them.
 bool names_right_from_data(const LazyFrame& other, JoinHow how) {
@@ -2955,6 +2959,8 @@ class JoinCursor : public EndingCursor {
         std::int64_t max_rows) const {
         const RowPick pick = ordered_right_ ? RowPick::ByPlace : RowPick::Any;
         if (!right_rest_) return stream_side(*other_, max_rows, pick, run_);
+        if (auto loaded = load_schema(*other_); !loaded)
+            return failed_stream(loaded.error());
         dstd::Vector<dstd::String> names = other_->schema();
         names.emplace_back(RIGHT_REST_COLUMN);
         auto side = concat_side(*other_, true, pick, run_);
@@ -3193,7 +3199,9 @@ class JoinCursor : public EndingCursor {
     // that sent no frame to take the columns from.
     dstd::Result<DataFrame> empty_right() const {
         DataFrame f;
-        for (const Field& field : other_->output_schema().fields) {
+        if (auto loaded = load_schema(*other_); !loaded) return loaded.error();
+        const Schema declared = other_->output_schema();
+        for (const Field& field : declared.fields) {
             f.names.push_back(dstd::SharedString{field.name});
             auto column = null_column_of(field, 0, "join",
                                          "the right side produced no rows");
@@ -4247,10 +4255,12 @@ void read_right(JoinOp& join) {
     join.right_rest = can_carry_rest(join.other);
 }
 
-void set_right(JoinOp& join, LazyFrame other) {
+dstd::Result<void> set_right(JoinOp& join, LazyFrame other) {
+    if (auto loaded = load_schema(other); !loaded) return loaded;
     join.output.reset();
     join.other = std::move(other);
     read_right(join);
+    return {};
 }
 
 struct ConcatOp {
@@ -4271,9 +4281,12 @@ void read_other(ConcatOp& concat) {
     concat.other_index = plan_index(concat.other);
 }
 
-void set_other(ConcatOp& concat, LazyFrame other) {
+dstd::Result<void> set_other(ConcatOp& concat, LazyFrame other) {
+    if (auto loaded = detail::load_named(other, true); !loaded) return loaded;
+    if (auto loaded = load_index(other); !loaded) return loaded;
     concat.other = std::move(other);
     read_other(concat);
+    return {};
 }
 
 ConcatOp make_concat(LazyFrame other) {
@@ -4787,11 +4800,31 @@ IndexList plan_index(const LazyFrame& lf) {
     return index;
 }
 
+dstd::Result<void> load_index(const LazyFrame& lf) {
+    const Source& source = detail::PlanAccess::source(lf);
+    if (source.index_names().empty() && !detail::PlanAccess::index_decl(lf))
+        return {};
+    return source.load_schema();
+}
+
+// An error when the columns of `plan` cannot be read, or when it declares its
+// columns and lacks one of `cols`.
+dstd::Result<void> check_held(const LazyFrame& plan,
+                              dstd::Span<const dstd::String> cols,
+                              dstd::StringView op) {
+    if (auto loaded = detail::load_names(plan); !loaded) return loaded.error();
+    const dstd::Vector<dstd::String> names = plan.schema();
+    if (names.empty()) return {};
+    return require_cols(names, cols, op);
+}
+
 // `lf` without the columns of its index, except those named in `keep`: the
 // operand of an op whose rule drops the index, so no label column outlives it.
 // A plan with no such column is returned as it is.
 LazyFrame without_index_columns(const LazyFrame& lf,
                                 dstd::Span<const dstd::String> keep) {
+    if (auto loaded = load_index(lf); !loaded)
+        return detail::PlanAccess::failed(lf, loaded.error());
     const IndexList index = plan_index(lf);
     if (index.empty()) return lf;
     const dstd::Vector<dstd::String> all = lf.schema();
@@ -4810,6 +4843,8 @@ LazyFrame without_index_columns(const LazyFrame& lf,
 
 // `lf` without the hidden default label columns of its index, and no index.
 LazyFrame without_hidden_index_columns(const LazyFrame& lf) {
+    if (auto loaded = load_index(lf); !loaded)
+        return detail::PlanAccess::failed(lf, loaded.error());
     const IndexList index = plan_index(lf);
     if (index.empty()) return lf;
     dstd::Vector<dstd::String> names;
@@ -6042,7 +6077,11 @@ PlanParts absorb_into_source(dstd::Span<const dstd::String> source_names,
                 "it changes the schema",
                 describe_op(op).c_str());
         source = std::move(app.source);
-        if (schema_changing) names = source->names();
+        if (schema_changing) {
+            // The ops left run over the source when its columns cannot be read.
+            offering = source->load_schema().has_value();
+            if (offering) names = source->names();
+        }
         return app.status;
     };
     const dstd::Span<const dstd::SharedPtr<const LazyOp>> ops = plan.ops;
@@ -6103,7 +6142,10 @@ PlanParts run_plan_rule(detail::PlanRule rule,
 PlanParts optimize_parts(dstd::SharedPtr<const Source> source,
                          dstd::Vector<dstd::SharedPtr<const LazyOp>> ops,
                          RowPick after) {
-    if (ops.empty()) return PlanParts{std::move(source), std::move(ops)};
+    // A plan whose columns cannot be read runs as it is, and the run says why
+    // when they still cannot.
+    if (ops.empty() || !source->load_schema())
+        return PlanParts{std::move(source), std::move(ops)};
     const dstd::Vector<dstd::String> names = source->names();
     PlanParts plan{std::move(source), std::move(ops)};
     for (detail::PlanRule rule : detail::PLAN_PIPELINE)
@@ -7083,12 +7125,16 @@ LazyFrame LazyFrame::with_column(dstd::String name, Expr expr) const {
 }
 
 LazyFrame LazyFrame::rename(dstd::Vector<dstd::String> names) const {
+    if (auto loaded = detail::load_named(*this, false); !loaded)
+        return failed(loaded.error());
     if (data_named(*this))
         return failed(
             invalid_argument<
                 "rename by a name list needs a known column list; pass a "
                 "dict">()
                 .error());
+    if (auto loaded = detail::load_names(*this); !loaded)
+        return failed(loaded.error());
     if (const auto known = schema(); !known.empty() &&
                                      !has_undeclared_columns() &&
                                      known.size() != names.size())
@@ -7109,6 +7155,8 @@ LazyFrame LazyFrame::rename_columns(dstd::Vector<dstd::String> from,
         return failed(
             invalid_argument<"rename_columns: from and to differ in length">()
                 .error());
+    if (auto loaded = detail::load_names(*this); !loaded)
+        return failed(loaded.error());
     if (dstd::Vector<dstd::String> names = schema(); !names.empty())
         if (auto renamed =
                 renamed_names(std::move(names), rename_map(from, to));
@@ -7209,6 +7257,7 @@ LazyFrame LazyFrame::group_by(dstd::Vector<dstd::String> keys,
 
 dstd::Result<dstd::Vector<GroupAgg>> LazyFrame::reduce_specs(
     Agg agg, dstd::Span<const dstd::String> keys) const {
+    if (auto loaded = load_schema(*this); !loaded) return loaded.error();
     const Schema in = output_schema();
     dstd::Vector<dstd::String> names;
     dstd::Vector<TypeId> types;
@@ -7234,10 +7283,8 @@ LazyGroupBy LazyFrame::group_by(dstd::Vector<dstd::String> keys) const {
 
 LazyGroupBy::LazyGroupBy(LazyFrame plan, dstd::Vector<dstd::String> keys)
     : plan_(std::move(plan)), keys_(std::move(keys)) {
-    const dstd::Vector<dstd::String> names = plan_.schema();
-    if (names.empty()) return;
-    if (auto bad = require_cols(names, keys_, "group_by"); !bad)
-        plan_ = detail::PlanAccess::failed(plan_, bad.error());
+    if (auto held = check_held(plan_, keys_, "group_by"); !held)
+        plan_ = detail::PlanAccess::failed(plan_, held.error());
 }
 
 LazyFrame LazyGroupBy::agg(dstd::Vector<GroupAgg> aggs) const {
@@ -7261,6 +7308,8 @@ namespace {
 LazyFrame desugar_expr_group_by(const LazyFrame& self, dstd::Vector<Expr> keys,
                                 dstd::Vector<AggExprSpec> aggs,
                                 bool single_key) {
+    if (auto loaded = detail::load_names(self); !loaded)
+        return detail::PlanAccess::failed(self, loaded.error());
     LazyFrame lf = self;
     dstd::Vector<dstd::String> sch = lf.schema();
     int tmp = 0;
@@ -7345,15 +7394,14 @@ LazyFrame LazyFrame::sort_by_multi(dstd::Vector<dstd::String> by,
 }
 
 LazyFrame LazyFrame::unique(dstd::Vector<dstd::String> subset) const {
-    const dstd::Vector<dstd::String> names = schema();
-    if (!names.empty())
-        if (auto bad = require_cols(names, subset, "unique"); !bad)
-            return failed(bad.error());
+    if (auto held = check_held(*this, subset, "unique"); !held)
+        return failed(held.error());
     return with_op(LazyOp{UniqueOp{std::move(subset), {}}});
 }
 
 LazyFrame LazyFrame::drop_duplicates(dstd::Vector<dstd::String> subset) const {
     if (!subset.empty()) return unique(std::move(subset));
+    if (auto loaded = load_index(*this); !loaded) return failed(loaded.error());
     dstd::Vector<dstd::String> index = index_names();
     if (index.empty()) return unique();
     return with_op(LazyOp{UniqueOp{{}, std::move(index)}});
@@ -7369,10 +7417,8 @@ LazyFrame LazyFrame::sample(std::int64_t n, std::uint64_t seed) const {
 
 LazyFrame LazyFrame::head_by(dstd::Vector<dstd::String> keys,
                              std::int64_t n) const {
-    const dstd::Vector<dstd::String> names = schema();
-    if (!names.empty())
-        if (auto bad = require_cols(names, keys, "head_by"); !bad)
-            return failed(bad.error());
+    if (auto held = check_held(*this, keys, "head_by"); !held)
+        return failed(held.error());
     return with_op(LazyOp{HeadByOp{std::move(keys), n}});
 }
 
@@ -7430,6 +7476,41 @@ bool has_named_aggregate(const LazyFrame& plan) {
 
 }  // namespace
 
+dstd::Result<void> load_schema(const LazyFrame& plan) {
+    if (joined_schema(plan)) return {};
+    return detail::PlanAccess::source(plan).load_schema();
+}
+
+namespace detail {
+
+dstd::Result<void> load_names(const LazyFrame& plan) {
+    const auto& ops = PlanAccess::ops(plan);
+    if (!ops.empty() && std::holds_alternative<GroupByOp>(ops.back()->node))
+        return {};
+    return load_schema(plan);
+}
+
+dstd::Result<void> load_named(const LazyFrame& plan, bool with_rest) {
+    const PlanFlags& flags = PlanAccess::flags(plan);
+    if (flags.schema == SchemaState::Empty ||
+        flags.schema == SchemaState::Filled || PlanAccess::ops(plan).empty() ||
+        (flags.named && !(with_rest && flags.rest_from_source)))
+        return {};
+    return load_schema(plan);
+}
+
+}  // namespace detail
+
+namespace lazy_internal {
+
+dstd::Result<void> load_both(dstd::Result<void> (*load)(const LazyFrame&),
+                             const LazyFrame& left, const LazyFrame& right) {
+    if (auto loaded = load(left); !loaded) return loaded;
+    return load(right);
+}
+
+}  // namespace lazy_internal
+
 LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                           dstd::Vector<dstd::String> right_on, JoinHow how,
                           dstd::String suffix, bool nulls_equal) const {
@@ -7456,6 +7537,8 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
             invalid_argument<"join: left_on and right_on differ in length">()
                 .error());
     other = detail::reads_within(std::move(other), memory_budget_);
+    if (auto loaded = load_both(load_index, *this, other); !loaded)
+        return failed(loaded.error());
     {
         const IndexList left_index = plan_index(*this);
         const IndexList right_index = plan_index(other);
@@ -7471,6 +7554,8 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
                                       std::move(suffix), nulls_equal);
         }
     }
+    if (auto loaded = load_both(load_schema, *this, other); !loaded)
+        return failed(loaded.error());
     auto left_fields = joined_schema(*this);
     const bool can_keep = left_fields || !has_named_aggregate(*this);
     if (!left_fields)
@@ -7564,6 +7649,8 @@ dstd::Result<dstd::Vector<dstd::String>> unnest_out_names(
 }  // namespace
 
 LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
+    if (auto loaded = load_schema(*this); !loaded)
+        return failed(loaded.error());
     auto names = unnest_out_names(output_schema(), column);
     if (!names) return failed(names.error());
     return with_op(
@@ -7700,6 +7787,8 @@ LazyFrame LazyFrame::frame_op(dstd::String name, OpArgs args,
     }
     auto owned = OwnedFrameOpArgs::make(*op, args, std::move(others));
     if (!owned) return failed(owned.error());
+    if (auto loaded = load_schema(*this); !loaded)
+        return failed(loaded.error());
     return with_op(LazyOp{FrameOp{std::move(name),
                                   std::move(*found),
                                   std::move(*owned),
@@ -7816,11 +7905,15 @@ LazyFrame LazyFrame::compare_agg(LazyFrame variant, std::int64_t n_key) const {
     if (auto variant_status = variant.status(); !variant_status)
         return failed(variant_status.error());
     variant = detail::reads_within(std::move(variant), memory_budget_);
+    if (auto loaded = load_both(load_index, *this, variant); !loaded)
+        return failed(loaded.error());
     if (!plan_index(*this).empty() || !plan_index(variant).empty())
         return without_hidden_index_columns(*this).compare_agg(
             without_hidden_index_columns(variant), n_key);
     if (n_key < 1)
         return failed(invalid_argument<"compare_agg: n_key < 1">().error());
+    if (auto loaded = load_both(load_schema, *this, variant); !loaded)
+        return failed(loaded.error());
     const dstd::Vector<Field> lhs = output_schema().fields;
     const dstd::Vector<Field> rhs = variant.output_schema().fields;
     const auto nk = static_cast<std::size_t>(n_key);
@@ -7901,10 +7994,14 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
     other = detail::reads_within(std::move(other), memory_budget_);
+    if (auto loaded = load_both(load_index, *this, other); !loaded)
+        return failed(loaded.error());
     if (!index_same<dstd::String, dstd::String>(plan_index(*this),
                                                 plan_index(other))) {
         // The index is dropped, so a label column the other side lacks goes
         // with it.
+        if (auto loaded = load_both(detail::load_names, *this, other); !loaded)
+            return failed(loaded.error());
         const dstd::Vector<dstd::String> left_names = schema();
         const dstd::Vector<dstd::String> right_names = other.schema();
         const LazyFrame bare_left = without_index_columns(*this, right_names);
@@ -7916,9 +8013,15 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
     // A plan named by its data is joined by name when it runs, also one that
     // holds a pivot, to_dummies or describe earlier than its last op: the run
     // takes the union of the frames then too.
+    if (auto loaded = detail::load_named(*this, false); !loaded)
+        return failed(loaded.error());
+    if (auto loaded = detail::load_named(other, true); !loaded)
+        return failed(loaded.error());
     if (data_named(*this) || data_named(other) || flags_.names_columns ||
         other.flags_.names_columns)
         return with_op(LazyOp{make_concat(std::move(other))});
+    if (auto loaded = load_both(load_schema, *this, other); !loaded)
+        return failed(loaded.error());
     const dstd::Vector<Field> lhs = output_schema().fields;
     const dstd::Vector<Field> rhs = other.output_schema().fields;
     if (lhs.size() != rhs.size())
@@ -7978,6 +8081,8 @@ dstd::Vector<Field> pivot_fields(const Schema& in, dstd::StringView index,
 
 LazyFrame LazyFrame::pivot(dstd::String index, dstd::String on,
                            dstd::String values, dstd::String agg) const {
+    if (auto loaded = load_schema(*this); !loaded)
+        return failed(loaded.error());
     dstd::Vector<Field> fields =
         pivot_fields(output_schema(), index, on, values);
     return with_op(
@@ -7986,8 +8091,14 @@ LazyFrame LazyFrame::pivot(dstd::String index, dstd::String on,
 }
 
 LazyFrame LazyFrame::to_dummies(dstd::String column) const {
+    if (auto loaded = detail::load_named(*this, true); !loaded)
+        return failed(loaded.error());
     dstd::Vector<Field> fields;
-    if (!has_undeclared_columns()) fields = output_schema().fields;
+    if (!has_undeclared_columns()) {
+        if (auto loaded = load_schema(*this); !loaded)
+            return failed(loaded.error());
+        fields = output_schema().fields;
+    }
     return with_op(LazyOp{ToDummiesOp{std::move(column), std::move(fields)}});
 }
 
@@ -8298,6 +8409,7 @@ dstd::Vector<dstd::String> LazyFrame::index_names() const {
 
 dstd::Result<LazyFrame> LazyFrame::with_index(
     dstd::Vector<dstd::String> names) const {
+    if (auto loaded = load_schema(*this); !loaded) return loaded.error();
     const Schema schema = output_schema();
     const bool complete = !has_undeclared_columns();
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -8498,20 +8610,22 @@ class StatsCursor final : public Cursor {
 // of filters after it into the scan, then stack every op the source did not
 // apply exactly. This is the plan's lowering (b); the driver below runs it.
 
-dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(const LazyFrame& lf);
+using HeldNames = dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>>;
+
+HeldNames plan_held_names(const LazyFrame& lf);
 
 // The names of every column of the source and the first `op_count` ops of `lf`,
 // as plan_held_names gives them.
-dstd::Optional<dstd::Vector<dstd::String>> held_names_before(
-    const LazyFrame& lf, std::size_t op_count) {
+HeldNames held_names_before(const LazyFrame& lf, std::size_t op_count) {
     const Source& src = detail::PlanAccess::source(lf);
     const std::uint64_t budget = detail::PlanAccess::memory_budget(lf);
     dstd::Vector<dstd::String> out;
     if (src.undeclared_columns()) {
         auto held = src.held_names();
-        if (!held) return dstd::nullopt;
-        out = std::move(*held);
+        if (!held || !*held) return held;
+        out = std::move(**held);
     } else {
+        if (auto loaded = src.load_schema(); !loaded) return loaded.error();
         out = src.names();
     }
     const auto add = [&out](dstd::StringView name) {
@@ -8524,16 +8638,16 @@ dstd::Optional<dstd::Vector<dstd::String>> held_names_before(
                               .first(op_count)) {
         if (const auto* c = std::get_if<ConcatOp>(&op->node)) {
             auto other = plan_held_names(within_budget(c->other, budget));
-            if (!other) return dstd::nullopt;
-            for (const dstd::String& n : *other) add(n);
+            if (!other || !*other) return other;
+            for (const dstd::String& n : **other) add(n);
         } else if (const auto* j = std::get_if<JoinOp>(&op->node)) {
             if (j->how == JoinHow::Nest) return dstd::nullopt;
             if (j->how == JoinHow::Semi || j->how == JoinHow::Anti) continue;
             auto other = plan_held_names(within_budget(j->other, budget));
-            if (!other) return dstd::nullopt;
+            if (!other || !*other) return other;
             const dstd::String sfx = j->suffix.empty() ? "_right" : j->suffix;
             const dstd::Vector<dstd::String> left = out;
-            for (const dstd::String& n : *other) {
+            for (const dstd::String& n : **other) {
                 if (std::find(j->right_on.begin(), j->right_on.end(), n) !=
                     j->right_on.end())
                     continue;
@@ -8560,8 +8674,7 @@ dstd::Optional<dstd::Vector<dstd::String>> held_names_before(
 // each op can list them before a scan, else none. A join adds the right side's
 // names, with the suffix on a name the plan already holds. The plans that `lf`
 // concatenates last are read in turn, so nested concats take no stack.
-dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
-    const LazyFrame& lf) {
+HeldNames plan_held_names(const LazyFrame& lf) {
     dstd::Vector<dstd::String> out;
     dstd::Vector<LazyFrame> pending{lf};
     while (!pending.empty()) {
@@ -8573,8 +8686,8 @@ dstd::Optional<dstd::Vector<dstd::String>> plan_held_names(
                std::holds_alternative<ConcatOp>(ops[last - 1]->node))
             --last;
         auto held = held_names_before(plan, last);
-        if (!held) return dstd::nullopt;
-        for (dstd::String& name : *held)
+        if (!held || !*held) return held;
+        for (dstd::String& name : **held)
             if (std::find(out.begin(), out.end(), name) == out.end())
                 out.push_back(std::move(name));
         for (std::size_t i = ops.size(); i-- > last;)
@@ -8594,6 +8707,7 @@ dstd::Result<CursorChain> lower_cursor_chain(
     dstd::SharedPtr<const dstd::Vector<dstd::SharedPtr<const LazyOp>>>
         shared_ops;
     const Source& source = *source_ptr;
+    if (auto loaded = source.load_schema(); !loaded) return loaded.error();
     const dstd::Vector<dstd::String> names = source.names();
 
     PlannedScan planned = plan_scan_request(ops, budget, after);
@@ -8614,10 +8728,13 @@ dstd::Result<CursorChain> lower_cursor_chain(
                     [](const dstd::SharedPtr<const LazyOp>& op) {
                         return rest_partner(*op) != nullptr &&
                                std::holds_alternative<JoinOp>(op->node);
-                    }))
-        if (auto held = source.held_names())
+                    })) {
+        auto held = source.held_names();
+        if (!held) return held.error();
+        if (*held)
             listed = dstd::make_shared<const dstd::Vector<dstd::String>>(
-                std::move(*held));
+                std::move(**held));
+    }
 
     auto planned_scan = source.plan(req);
     if (!planned_scan) return planned_scan.error();
@@ -8704,7 +8821,9 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 : none;
         if (const LazyFrame* partner = rest_partner(*ops[i]);
             partner && held_now) {
-            auto added = plan_held_names(within_budget(*partner, budget));
+            auto read = plan_held_names(within_budget(*partner, budget));
+            if (!read) return read.error();
+            const auto& added = *read;
             if (!added) {
                 held_now.reset();
             } else if (const auto* j = std::get_if<JoinOp>(&ops[i]->node)) {
@@ -9096,8 +9215,9 @@ coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
             JoinOp next = *j;
             // The collected side leaves out the columns of its index, as the
             // builder leaves them out of a side that names its index.
-            set_right(next,
-                      without_index_columns(swapped.front(), j->right_on));
+            auto set = set_right(
+                next, without_index_columns(swapped.front(), j->right_on));
+            if (!set) co_return set.error();
             op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
         } else {
             FrameOp next = std::get<FrameOp>(op->node);
@@ -9372,7 +9492,10 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
         }
         // The columns each op after the waiting one was planned over, and the
         // columns it runs over now that its input is a frame.
-        Schema was = PlanAccess::source(lf).schema();
+        const Source& planned = PlanAccess::source(lf);
+        if (auto loaded = planned.load_schema(); !loaded)
+            co_return loaded.error();
+        Schema was = planned.schema();
         for (std::size_t i = 0; i < from; ++i)
             was = out_types(*ops[i], std::move(was));
         Schema now = next.output_schema();
@@ -9395,11 +9518,12 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
             if (const auto* c = std::get_if<ConcatOp>(&ops[i]->node);
                 named && c && !must_collect_first(c->other)) {
                 ConcatOp held = *c;
-                set_other(held,
-                          defer(c->other, "concat",
+                auto set = set_other(
+                    held, defer(c->other, "concat",
                                 [](LazyFrame in) -> dstd::Result<LazyFrame> {
                                     return in;
                                 }));
+                if (!set) co_return set.error();
                 next = with_added_op(
                     next, dstd::make_shared<LazyOp>(LazyOp{std::move(held)}));
                 named = names_after(named, *ops[i]);
@@ -9656,8 +9780,10 @@ CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick,
     CursorChain chain = std::move(*opened);
     if (!rest) return without_rest_column(chain);
     if (has_rest(chain.schema)) return std::move(chain.cursor);
+    if (auto loaded = load_schema(other); !loaded) return loaded.error();
+    Schema declared = other.output_schema();
     return dstd::make_unique<AlignCursor>(std::move(chain.cursor),
-                                          other.output_schema().fields, true);
+                                          std::move(declared.fields), true);
 }
 
 // A public cursor can outlive both the plan and the thread that opened it.
@@ -9976,6 +10102,7 @@ coro::CoroTask<dstd::Result<AnalyzedFrame>> collect_analyzed(LazyFrame lf,
         optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf), after);
     std::uint64_t budget = PlanAccess::memory_budget(lf);
     text += plan_text(plan, budget);
+    if (auto loaded = load_index(lf); !loaded) co_return loaded.error();
     const IndexList index = plan_index(lf);
     if (const DataFrame* f = whole_frame_source(plan, batch_size, budget)) {
         AnalyzeRun whole;
@@ -10289,31 +10416,33 @@ class CollectedSource final : public Source {
 };
 
 // Sets `op` to a copy of it that reads the plans `rebuilt`.
-void set_children(dstd::SharedPtr<const LazyOp>& op,
-                  dstd::Vector<LazyFrame> rebuilt) {
-    const auto replace_op = [&op](auto next) {
+dstd::Result<void> set_children(dstd::SharedPtr<const LazyOp>& op,
+                                dstd::Vector<LazyFrame> rebuilt) {
+    using Set = dstd::Result<void>;
+    const auto replace_op = [&op](auto next) -> Set {
         op = dstd::make_shared<LazyOp>(LazyOp{std::move(next)});
+        return {};
     };
-    std::visit(Overloaded{[&](JoinOp next) {
-                              set_right(next, std::move(rebuilt.front()));
-                              replace_op(std::move(next));
-                          },
-                          [&](ConcatOp next) {
-                              set_other(next, std::move(rebuilt.front()));
-                              replace_op(std::move(next));
-                          },
-                          [&](FrameOp next) {
-                              next.args =
-                                  next.args->with_frames(std::move(rebuilt));
-                              replace_op(std::move(next));
-                          },
-                          [](const auto&) {}},
-               op->node);
+    return std::visit(
+        Overloaded{[&](JoinOp next) -> Set {
+                       auto set = set_right(next, std::move(rebuilt.front()));
+                       return set ? replace_op(std::move(next)) : set;
+                   },
+                   [&](ConcatOp next) -> Set {
+                       auto set = set_other(next, std::move(rebuilt.front()));
+                       return set ? replace_op(std::move(next)) : set;
+                   },
+                   [&](FrameOp next) -> Set {
+                       next.args = next.args->with_frames(std::move(rebuilt));
+                       return replace_op(std::move(next));
+                   },
+                   [](const auto&) -> Set { return {}; }},
+        op->node);
 }
 
 // The parts of the plan of `tree`, with every op that reads a plan pointing at
 // the one rebuilt from its node.
-PlanParts finish_tree(PlannedTree tree) {
+dstd::Result<PlanParts> finish_tree(PlannedTree tree) {
     // Last first: a plan is whole before the one that reads it.
     for (std::size_t at = tree.size(); at-- > 0;) {
         for (const auto& [op, kids] : tree[at].children) {
@@ -10325,7 +10454,10 @@ PlanParts finish_tree(PlannedTree tree) {
                     std::move(k.parts.source), std::move(k.parts.ops),
                     k.memory_budget));
             }
-            set_children(tree[at].parts.ops[op], std::move(rebuilt));
+            if (auto set =
+                    set_children(tree[at].parts.ops[op], std::move(rebuilt));
+                !set)
+                return set.error();
         }
     }
     return std::move(tree.front().parts);
@@ -10399,13 +10531,18 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
             dstd::fatal(
                 "Source::collect_batch returned a frame count that differs "
                 "from its member count");
-        for (std::size_t k = 0; k < members.size(); ++k)
-            members[k]->parts.source =
-                sources[k]->undeclared_columns()
-                    ? dstd::SharedPtr<const Source>(
-                          dstd::make_shared<CollectedSource>(
-                              sources[k]->schema(), std::move(frames[k])))
-                    : dstd::make_shared<InMemorySource>(std::move(frames[k]));
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            if (!sources[k]->undeclared_columns()) {
+                members[k]->parts.source =
+                    dstd::make_shared<InMemorySource>(std::move(frames[k]));
+                continue;
+            }
+            if (auto loaded = sources[k]->load_schema(); !loaded)
+                co_return loaded.error();
+            Schema declared = sources[k]->schema();
+            members[k]->parts.source = dstd::make_shared<CollectedSource>(
+                std::move(declared), std::move(frames[k]));
+        }
         co_return dstd::Result<void>{};
     };
     struct Read {
@@ -10518,10 +10655,14 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                             m->memory_budget, share::SPILL_STATE);
                 }
             }
-            for (std::size_t k = 0; k < members.size(); ++k)
+            for (std::size_t k = 0; k < members.size(); ++k) {
+                if (auto loaded = sources[k]->load_schema(); !loaded)
+                    co_return loaded.error();
+                Schema declared = sources[k]->schema();
                 members[k]->parts.source = dstd::make_shared<OpenedSource>(
-                    sources[k]->schema(), std::move(cursors[k]),
+                    std::move(declared), std::move(cursors[k]),
                     sources[k]->undeclared_columns());
+            }
             continue;
         }
         auto buffering = collect_buffered(std::move(members));
@@ -10557,6 +10698,7 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
         auto collected = co_await std::move(collecting);
         co_return collected;
     }
+    if (auto loaded = load_index(plan); !loaded) co_return loaded.error();
     const IndexList index = plan_index(plan);
     PlannedTree tree = plan_tree(plan, after);
     if (tree.size() > 1) {
@@ -10568,9 +10710,11 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
         if (!batched) co_return batched.error();
         budget = tree.front().memory_budget;
     }
-    auto collecting = collect_plan(
-        finish_tree(std::move(tree)), budget, batch_size,
-        detail::PlanAccess::run_counters(plan), plan, nullptr, after, run);
+    auto whole = finish_tree(std::move(tree));
+    if (!whole) co_return whole.error();
+    auto collecting = collect_plan(std::move(*whole), budget, batch_size,
+                                   detail::PlanAccess::run_counters(plan), plan,
+                                   nullptr, after, run);
     auto collected = co_await std::move(collecting);
     if (collected) apply_index_names(index, *collected);
     co_return collected;
@@ -10678,6 +10822,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
     dstd::Vector<IndexList> indexes;
     indexes.reserve(plans.size());
     for (const LazyFrame& lf : plans) {
+        if (auto loaded = load_index(lf); !loaded) co_return loaded.error();
         indexes.push_back(plan_index(lf));
         trees.push_back(plan_tree(lf));
     }
@@ -10699,9 +10844,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> collect_all(
         PlannedTree& t = trees[i];
         const std::uint64_t budget =
             common::share_spill_budget(t.front().memory_budget, trees.size());
-        runs.push_back(collect_plan(finish_tree(std::move(t)), budget, 0,
-                                    nullptr, plans[i], nullptr, RowPick::Any,
-                                    nullptr, pools[i]));
+        auto parts = finish_tree(std::move(t));
+        if (!parts) co_return parts.error();
+        runs.push_back(collect_plan(std::move(*parts), budget, 0, nullptr,
+                                    plans[i], nullptr, RowPick::Any, nullptr,
+                                    pools[i]));
     }
     auto results = co_await coro::when_all(std::move(runs));
     dstd::Vector<DataFrame> frames;
@@ -11197,7 +11344,7 @@ dstd::Optional<LazyFrame> rebase_wider(
             dstd::Optional<LazyFrame> wider_right = widen_join(held);
             if (!wider_right) return dstd::nullopt;
             JoinOp next = *j;
-            set_right(next, std::move(*wider_right));
+            if (!set_right(next, std::move(*wider_right))) return dstd::nullopt;
             next.left_fields = dstd::make_shared<JoinSchema>(
                 PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
                                  PlanAccess::index_decl(lf))

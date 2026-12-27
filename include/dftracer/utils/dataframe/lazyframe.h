@@ -431,9 +431,11 @@ class Source {
     /// it can list them without running its scan (an index lists them), and
     /// dstd::nullopt when it cannot. A join of a plan over this source reads
     /// it to tell which column of the right side takes the join suffix. Asked
-    /// only when undeclared_columns() is true. The default says nothing.
-    virtual dstd::Optional<dstd::Vector<dstd::String>> held_names() const {
-        return dstd::nullopt;
+    /// only when undeclared_columns() is true. The default says nothing. An
+    /// error is one that load_schema() gives.
+    virtual dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>>
+    held_names() const {
+        return dstd::Optional<dstd::Vector<dstd::String>>{};
     }
     /// This source with every read it runs held to `bytes`, also one that only
     /// finds its columns while a plan is built (0: the automatic budget).
@@ -449,6 +451,11 @@ class Source {
     /// on, not in the background, so no write comes after the collect ended.
     /// The default is false.
     virtual bool has_output() const { return false; }
+    /// Reads the columns that schema() gives. After success schema() gives them
+    /// for the life of this source. The error says that the process had no
+    /// file descriptor or memory left, so schema() would list no column or too
+    /// few; any other failure is left to scan(). The default reads nothing.
+    virtual dstd::Result<void> load_schema() const { return {}; }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.
@@ -1154,6 +1161,10 @@ using FrameStep = dstd::Function<dstd::Result<DataFrame>(DataFrame)>;
 /// exactly those columns, as the ops after it are planned over them.
 LazyFrame defer_frame(const LazyFrame& plan, dstd::String label, FrameStep step,
                       dstd::Vector<dstd::String> names = {});
+
+/// Reads the columns that @ref LazyFrame::output_schema gives, as @ref
+/// Source::load_schema does. Reads nothing when `plan` knows them.
+dstd::Result<void> load_schema(const LazyFrame& plan);
 
 /// Collect every plan, one @ref DataFrame per plan in input order. After each
 /// plan is optimized, plans whose sources share a Source::batch_key() read

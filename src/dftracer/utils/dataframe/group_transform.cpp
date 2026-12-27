@@ -855,6 +855,7 @@ dstd::Result<LazyFrame> composed_transform(const LazyFrame& plan,
                                            dstd::Span<const dstd::String> keys,
                                            GroupwiseOp kind, std::int64_t n,
                                            RankMethod method, bool ascending) {
+    if (auto loaded = load_schema(plan); !loaded) return loaded.error();
     const Scratch s(plan);
     if (!runs_on_halves(kind))
         return transform_kind(plan, s, keys, kind, n, method, ascending);

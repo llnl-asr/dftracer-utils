@@ -278,8 +278,9 @@ Status Applier::stage(const duql::PipelineGroup& group) {
     if (!grouped) return grouped;
     rename(out);
     cols_.clear();
-    for (const auto& f : v_.output_schema().fields)
+    for (const auto& f : view_schema().fields)
         cols_.push_back({dstd::String(f.name), f.type, false});
+    if (auto kept = status(); !kept) return kept;
     for (std::size_t i = 0; i < out.size(); ++i) {
         const dstd::Optional<dataframe::TypeId> want =
             i < key_types.size() ? key_types[i]
@@ -773,7 +774,7 @@ void Applier::fold_group(dstd::Span<const dstd::String> keys,
 void Applier::finish(FrameFn fn, dstd::StringView line,
                      dstd::Optional<dataframe::Schema> schema) {
     lines.emplace_back(line);
-    if (!schema) schema = v_.output_schema();
+    if (!schema) schema = view_schema();
     v_ = v_.with_lazy(
         finish_source(v_.lazy(), std::move(*schema), std::move(fn)));
 }

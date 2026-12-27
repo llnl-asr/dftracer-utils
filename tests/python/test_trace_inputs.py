@@ -527,11 +527,21 @@ import os
 import resource
 import sys
 
+from dftracer.utils import lit
 from dftracer.utils.dftracer_utils_ext import CheckpointIndexer
+from dftracer.utils.trace import TraceViewer
 
 name, path, index = sys.argv[1:4]
-indexer = CheckpointIndexer(path, index)
-ask = {"need_rebuild": indexer.need_rebuild, "has_bloom": lambda: indexer.has_bloom}[name]
+if name in ("need_rebuild", "has_bloom"):
+    indexer = CheckpointIndexer(path, index)
+    ask = {"need_rebuild": indexer.need_rebuild, "has_bloom": lambda: indexer.has_bloom}[name]
+else:
+    # The default index root is empty, so the columns come from the trace.
+    plan = TraceViewer(path).lazy()
+    ask = {
+        "schema": lambda: list(plan.with_column("x", lit(1)).schema),
+        "output_schema": lambda: list(plan.with_column("x", lit(1)).output_schema()),
+    }[name]
 
 
 def answer():
@@ -599,7 +609,7 @@ class TestFewOpenFiles:
                     if limit == enough and has_enough:
                         assert answers == [folders * events] * 3
 
-    @pytest.mark.parametrize("name", ["need_rebuild", "has_bloom"])
+    @pytest.mark.parametrize("name", ["need_rebuild", "has_bloom", "schema", "output_schema"])
     def test_an_answer_with_no_open_files_left_is_the_cause(self, name):
         with Environment() as env:
             path = env.create_dft_trace_file_with_pid("t.pfw.gz", 1, num_events=5)
@@ -609,4 +619,10 @@ class TestFewOpenFiles:
                 index = indexer.get_checkpoint_indexer(path).index_dir
             refused, answer = self._run(_ASK_WITH_NO_FILES, name, path, index)
             assert "Too many open files" in str(refused)
-            assert answer is (name == "has_bloom")
+            if name == "need_rebuild":
+                assert answer is False
+            elif name == "has_bloom":
+                assert answer is True
+            else:
+                names = [column if name == "schema" else column[0] for column in answer]
+                assert names == ["name", "cat", "pid", "tid", "ts", "dur", "ph", "x"]

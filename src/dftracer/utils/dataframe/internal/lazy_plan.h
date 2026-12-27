@@ -33,6 +33,14 @@ inline constexpr std::array<PlanRule, 3> PLAN_PIPELINE{
 
 const char* plan_rule_name(PlanRule rule) noexcept;
 
+// As load_schema, for the names that LazyFrame::schema gives. A group by at the
+// end of `plan` gives them without a read.
+dstd::Result<void> load_names(const LazyFrame& plan);
+
+// As load_schema, for what tells whether only the data names the columns of
+// `plan` and, `with_rest`, for LazyFrame::has_undeclared_columns.
+dstd::Result<void> load_named(const LazyFrame& plan, bool with_rest);
+
 // `lf` with one rule applied to its source and op list. Child plans are
 // untouched.
 LazyFrame apply_plan_rule(const LazyFrame& lf, PlanRule rule);

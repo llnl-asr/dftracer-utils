@@ -30,9 +30,17 @@
 
 namespace dftracer::utils::trace::views::duql_detail {
 
+dataframe::Schema Applier::view_schema() {
+    if (auto loaded = dataframe::load_schema(v_.lazy()); !loaded) {
+        tree_error_ = loaded.error();
+        return {};
+    }
+    return v_.output_schema();
+}
+
 void Applier::columns_from_view(bool records) {
     cols_.clear();
-    for (const auto& f : v_.output_schema().fields) {
+    for (const auto& f : view_schema().fields) {
         dataframe::DataType type = f.type;
         const dstd::StringView field = detail::window_inner(f.name);
         if (detail::is_own_token(f.name) && schema_.args_fallback &&

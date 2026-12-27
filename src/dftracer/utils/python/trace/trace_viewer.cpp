@@ -491,7 +491,7 @@ PyObject* tv_name_scan_columns(PyObject*, PyObject* args) {
             const auto& source =
                 dftracer::utils::dataframe::detail::plan_source(*lf);
             if (!source || !source->undeclared_columns()) Py_RETURN_NONE;
-            const auto has = lf->schema();
+            const auto has = python::frame::checked_names(*lf);
             names.erase(std::remove_if(names.begin(), names.end(),
                                        [&](const auto& name) {
                                            return std::find(has.begin(),
@@ -503,8 +503,9 @@ PyObject* tv_name_scan_columns(PyObject*, PyObject* args) {
         }
         auto named = dftracer::utils::trace::views::detail::name_scan_columns(
             *lf, names, held_only != 0);
-        if (!named) Py_RETURN_NONE;
-        return python::frame::wrap_lazyframe(std::move(*named));
+        if (!named) throw python::core::PyErrorException(named.error());
+        if (!*named) Py_RETURN_NONE;
+        return python::frame::wrap_lazyframe(std::move(**named));
     });
 }
 
@@ -850,7 +851,12 @@ PyObject* tv_time_metric(PyObject* self, PyObject*) {
 }
 
 PyObject* tv_aggregates(PyObject* self, PyObject*) {
-    return guard([&] { return PyBool_FromLong(tv_of(self).aggregates()); });
+    return guard([&] {
+        const auto answer = tv_of(self).aggregates();
+        if (!answer.has_value())
+            throw python::core::PyErrorException(answer.error());
+        return PyBool_FromLong(*answer);
+    });
 }
 
 // True while a filter still selects raw events: no trace aggregation and no

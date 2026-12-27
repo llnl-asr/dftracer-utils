@@ -254,6 +254,8 @@ Status Applier::join_side(const duql::PipelineLookup& l) {
     if (!nest) {
         // The key columns name the row set in the join's errors.
         // dstd::Vector<dstd::String>
+        if (auto loaded = dataframe::load_schema(side); !loaded)
+            return loaded.error();
         dstd::Vector<dstd::String> renamed = side.schema();
         for (auto& n : renamed)
             if (std::find(right.begin(), right.end(), dstd::StringView(n)) !=

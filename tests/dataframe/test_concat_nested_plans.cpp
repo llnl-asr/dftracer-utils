@@ -141,8 +141,9 @@ class WiderSource final : public Source {
         return s;
     }
     bool undeclared_columns() const override { return true; }
-    dstd::Optional<dstd::Vector<dstd::String>> held_names() const override {
-        return dstd::Vector<dstd::String>{"k", "x"};
+    dstd::Result<dstd::Optional<dstd::Vector<dstd::String>>> held_names()
+        const override {
+        return dstd::Optional<dstd::Vector<dstd::String>>{{"k", "x"}};
     }
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         ScanResult r;

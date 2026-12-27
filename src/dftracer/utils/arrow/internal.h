@@ -74,9 +74,11 @@ dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(
 
 /// Wraps `array`, which it takes ownership of, as a Series; `keep` is co-owned
 /// by every wrapped buffer and outlives the last of them. An invalid Series for
-/// an Arrow type the engine cannot hold.
-dataframe::Series import_series(const ArrowSchema* schema, ArrowArray* array,
-                                dstd::SharedPtr<void> keep);
+/// an Arrow type the engine cannot hold. An error that names the column when a
+/// non-null row has a dictionary code outside its dictionary.
+dstd::Result<dataframe::Series> import_series(const ArrowSchema* schema,
+                                              ArrowArray* array,
+                                              dstd::SharedPtr<void> keep);
 
 /// The schema metadata key that carries DataFrame::index_names, a JSON array
 /// of column names.
@@ -99,8 +101,9 @@ dstd::Result<void> frame_schema(const dataframe::DataFrame& frame,
                                 ArrowSchema* schema);
 
 /// The same for a struct `array`: one column per child.
-dataframe::DataFrame import_frame(const ArrowSchema* schema, ArrowArray* array,
-                                  dstd::SharedPtr<void> keep);
+dstd::Result<dataframe::DataFrame> import_frame(const ArrowSchema* schema,
+                                                ArrowArray* array,
+                                                dstd::SharedPtr<void> keep);
 
 /// True when `schema` describes a struct array, the only shape a
 /// `dataframe::DataFrame` has.

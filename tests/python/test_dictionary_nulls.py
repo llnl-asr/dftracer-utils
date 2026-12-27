@@ -54,11 +54,9 @@ def test_null_count_through_a_nested_arrow_dictionary():
     assert s.to_list() == ["y", None, "x", "y"]
 
 
-def test_a_code_without_an_entry_reads_as_null():
+def test_null_codes_and_null_entries_both_count_as_null():
     pa = pytest.importorskip("pyarrow")
-    codes = pa.array([0, 100_000, 1, -1, 2], pa.int32())
-    s = Series.from_arrow(
-        pa.DictionaryArray.from_arrays(codes, pa.array(["a", None, "b"]), safe=False)
-    )
+    codes = pa.array([0, None, 1, None, 2], pa.int32())
+    s = Series.from_arrow(pa.DictionaryArray.from_arrays(codes, pa.array(["a", None, "b"])))
     assert s.null_count == 3
     assert list(s._null_bytes()) == [0, 1, 1, 1, 0]

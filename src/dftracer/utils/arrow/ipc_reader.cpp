@@ -270,8 +270,11 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
                                    &nano_error) != NANOARROW_OK)
         return common::make_error<"arrow ipc read: bad batch body: {}">(
             common::ErrorCode::Parse, nano_error.message);
-    DataFrame frame = detail::import_frame(&schema, &decoded, keep);
+    dstd::Result<DataFrame> read =
+        detail::import_frame(&schema, &decoded, keep);
     if (decoded.release != nullptr) decoded.release(&decoded);
+    if (!read) return read.error();
+    DataFrame& frame = *read;
     if (frame.names.empty() && schema.n_children > 0)
         return common::make_error<"arrow ipc read: a batch is not a struct">(
             common::ErrorCode::Parse);

@@ -13,7 +13,9 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -292,25 +294,33 @@ dftu_series* expand_bool_dictionary(const dftu_series& v,
     return out;
 }
 
+// `Code` is the unsigned type of the code width, so a negative code is past
+// every values column.
+template <class Code>
+bool codes_in_range(const dftu_series& v) {
+    if (v.length == 0) return true;
+    const auto entries = static_cast<Code>(
+        std::min(static_cast<std::uint64_t>(v.child()->length),
+                 std::uint64_t{std::numeric_limits<Code>::max() / 2} + 1));
+    const auto* codes = reinterpret_cast<const Code*>(v.data.data());
+    // Most null rows hold a code in range too, so the bitmap is read only when
+    // some row does not.
+    Code outside = 0;
+    for (std::int64_t i = 0; i < v.length; ++i) outside |= codes[i] >= entries;
+    if (outside == 0) return true;
+    if (v.null_count == 0 || !v.validity.block()) return false;
+    const std::uint8_t* own = v.validity.data();
+    for (std::int64_t i = 0; i < v.length; ++i)
+        if (((own[i >> 3] >> (i & 7)) & 1) && codes[i] >= entries) return false;
+    return true;
+}
+
 }  // namespace
 
 bool dftu_dictionary_codes_in_range(const dftu_series& v) {
-    if (v.length == 0) return true;
-    const auto entries = static_cast<std::uint32_t>(v.child()->length);
-    const auto* codes = reinterpret_cast<const std::int32_t*>(v.data.data());
-    const std::uint8_t* own =
-        v.null_count > 0 && v.validity.block() ? v.validity.data() : nullptr;
-    std::uint32_t outside = 0;
-    if (!own) {
-        for (std::int64_t i = 0; i < v.length; ++i)
-            outside |= static_cast<std::uint32_t>(codes[i]) >= entries;
-        return outside == 0;
-    }
-    for (std::int64_t i = 0; i < v.length; ++i)
-        if (((own[i >> 3] >> (i & 7)) & 1) &&
-            static_cast<std::uint32_t>(codes[i]) >= entries)
-            return false;
-    return true;
+    return v.encoding == dftracer::utils::dataframe::Encoding::Selection
+               ? codes_in_range<std::uint64_t>(v)
+               : codes_in_range<std::uint32_t>(v);
 }
 
 dftu_series* dftu_dictionary_elementwise(const dftu_series& v,

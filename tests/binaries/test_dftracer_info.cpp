@@ -2,13 +2,17 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -100,6 +104,30 @@ TEST_SUITE("DFTracerInfo") {
     TEST_CASE("info with directory") {
         dftu_utils_test::run_over_traces("DFTRACER_UTILS_INFO_PATH",
                                          "dftracer_info", 2, 20);
+    }
+
+    TEST_CASE("info reads more folders than the soft open-file limit allows") {
+        constexpr int FOLDERS = 60;
+        constexpr rlim_t FEW = 64;
+        const dftu_utils_test::ScopedTestDir root("info_few_files");
+        for (int i = 0; i < FOLDERS; ++i) {
+            const dstd::Path dir = root.path() / dstd::fmt<"f{}">(i);
+            dftu_utils_test::require_ok(
+                dstd::fs::create_directories(dir.view()), "create_directories");
+            dftu_utils_test::write_gz_trace(
+                dir / "t.pfw.gz",
+                R"({"ph":1,"name":"read","cat":"io","pid":1,"tid":1,"ts":1,"dur":2})"
+                "\n");
+        }
+        const dftu_utils_test::FewFiles few(FEW);
+        const auto result = dftu_utils_test::run_tool_result(
+            find_info_binary(), {dftu_utils_test::cli_arg(root.path())});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        auto text = result.text;
+        std::erase(text, ' ');
+        dftu_utils_test::check_all(text,
+                                   {"TotalFiles:60\n", "Successful:60\n"});
     }
 
     TEST_CASE("info counts every selected trace across folders") {

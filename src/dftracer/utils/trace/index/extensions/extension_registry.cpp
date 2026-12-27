@@ -159,7 +159,8 @@ void ExtensionBuilders::end_granule() {
                     b, "step_column",
                     common::make_error<
                         "a value of path '{}' in the chunk is not an unsigned "
-                        "integer, such as 77.5 or \"12\"">(
+                        "integer, such as 77.5 or \"12\", or a top-level key "
+                        "spells an args path">(
                         common::ErrorCode::InvalidArgument, taken.loose.front())
                         .error());
             }

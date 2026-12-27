@@ -127,6 +127,23 @@ void JsonFeeder::observe_arg_dur(
     }
 }
 
+void JsonFeeder::mark_arg_key(ChunkState& chunk, AutoChunk& auto_chunk,
+                              dstd::StringView name, bool has_dur) const {
+    const std::uint32_t key = intern_->get_or_insert(name);
+    if (config_->fixed_dimensions) {
+        BV::observe_arg_hash(chunk, name);
+        if (key == dur_key_ && !has_dur)
+            chunk.fixed_dim_stats[BV::FdDur].opaque = true;
+    }
+    const auto mark = [](BV::ChunkDimensionStats& stats) {
+        ++stats.present;
+        stats.opaque = true;
+    };
+    for (std::size_t x = 0; x < extra_keys_.size(); ++x)
+        if (extra_keys_[x] == key) mark(chunk.extra_dim_stats[x]);
+    if (!auto_skip_.count(key)) mark(auto_chunk[key].stats);
+}
+
 void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
                       const trace::views::detail::FoldBatch& batch) const {
     // A parse never suspends, so no two feeds share a thread's cache.
@@ -146,6 +163,9 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
             for (const auto& [k, v] : e.args)
                 BV::observe_metadata_path(
                     chunk, "args." + dstd::String(intern_->resolve(k)));
+            // The leaves of a metadata record may not be listed.
+            if (is_loose(e.loose, LooseAxis::ArgKey))
+                chunk.metadata.paths.reset();
             continue;
         }
 
@@ -206,6 +226,10 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
             }
         }
         feed_auto(auto_chunk, e);
+        trace::views::detail::for_each_arg_key(
+            e, *intern_, [&](dstd::StringView arg) {
+                mark_arg_key(chunk, auto_chunk, arg, e.has_dur);
+            });
     }
 }
 

@@ -150,6 +150,13 @@ void PluginColumns::add(
                 else
                     put_id(acc, std::get<std::uint32_t>(value));
             }
+            trace::views::detail::for_each_arg_key(
+                e, intern, [&](dstd::StringView name) {
+                    const bool is_hash = name == "fhash" || name == "hhash";
+                    put_axis(index_of(is_hash ? dstd::String(name)
+                                              : dstd::fmt<"args.{}">(name)),
+                             0, true);
+                });
         }
         ++rows_;
     }

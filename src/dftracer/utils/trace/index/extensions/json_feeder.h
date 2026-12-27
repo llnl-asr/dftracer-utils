@@ -49,6 +49,10 @@ class JsonFeeder {
     /// Widens the dur zone to the args.dur of `e`, which has no top-level dur.
     void observe_arg_dur(ChunkState& chunk,
                          const trace::views::detail::FoldEvent& e) const;
+    /// Leaves the chunk without evidence for the arg `name`, which a top-level
+    /// member of an event holds, so no filter on it skips the chunk.
+    void mark_arg_key(ChunkState& chunk, AutoChunk& auto_chunk,
+                      dstd::StringView name, bool has_dur) const;
     void feed_auto(AutoChunk& chunk,
                    const trace::views::detail::FoldEvent& e) const;
 

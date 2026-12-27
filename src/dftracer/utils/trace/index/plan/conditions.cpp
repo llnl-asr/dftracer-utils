@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/column_name.h>
-#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -213,20 +212,12 @@ bool is_range_op(duql::CompareOp op) {
 }
 
 // The histogram counts whole timestamps, so a bound that is not a
-// non-negative integer (a fraction, a negative number) leaves it out. A string
-// that is not an integer is a malformed query.
-dstd::Optional<std::uint64_t> timestamp_bound(
-    FileIndexData& data, dstd::StringView text,
-    const duql::detail::CompareNode& n) {
+// non-negative integer (a fraction, a negative number, a text) leaves it out.
+dstd::Optional<std::uint64_t> timestamp_bound(dstd::StringView text) {
     std::uint64_t out = 0;
     const char* end = text.data() + text.size();
     const auto parsed = dstd::from_chars(text, out);
     if (parsed.ec == std::errc{} && parsed.ptr == end) return out;
-    if (std::holds_alternative<dstd::String>(n.value.value))
-        data.fail(common::make_error<
-                      "ts compared with \"{}\", which is not an integer "
-                      "timestamp">(common::ErrorCode::InvalidArgument, text)
-                      .error());
     return dstd::nullopt;
 }
 
@@ -714,7 +705,7 @@ class Zonemap final : public Condition {
         const auto& zones = d_.zones(dstd::String(n->field.path));
         dstd::Optional<std::uint64_t> ts_val;
         if (!d_.by_path && n->field.path == "ts" && is_range_op(n->op))
-            ts_val = timestamp_bound(d_, literal_to_string(n->value), *n);
+            ts_val = timestamp_bound(literal_to_string(n->value));
         ChunkSet out;
         for (auto ckpt : candidates) {
             auto it = zones.find(ckpt);

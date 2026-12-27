@@ -926,9 +926,7 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
 
     // The summary reads the metadata records (hosts, file paths, ranks, app
     // names) along with the data events.
-    dstd::Vector<const TraceIndex::FileInfo*> files;
-    files.reserve(index.files().size());
-    for (const auto& f : index.files()) files.push_back(&f);
+    const auto files = index.indexed_files();
     std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
 
     // The levels cover the traced run, so a few records with a broken clock

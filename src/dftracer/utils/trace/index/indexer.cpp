@@ -250,10 +250,15 @@ IndexStatus to_status(const build::ResolverResult& r) {
     return s;
 }
 
-dstd::Result<void> check_failures(const build::ResolverResult& r) {
-    if (r.failures.empty()) return {};
-    const auto& f = r.failures.front();
-    return store::index_failure(f.file_path, f.message);
+/// The first failure of `r`, or no error with each added to `failures`.
+dstd::Result<void> take_failures(const build::ResolverResult& r,
+                                 dstd::Vector<detail::FileFailure>* failures) {
+    for (const auto& f : r.failures) {
+        auto error = store::index_failure(f.file_path, f.message);
+        if (!failures) return error;
+        failures->push_back({f.file_path, std::move(error)});
+    }
+    return {};
 }
 
 dstd::Unexpected<dstd::Error> failed(dstd::StringView what,
@@ -317,13 +322,15 @@ dstd::Result<T> block_on(Runtime& rt, dstd::StringView name, Fn fn) {
         name, coro::with_scope([&](coro::Scope& scope) { return fn(scope); })));
 }
 
-/// Builds the trace files of `in`, failing when any of them failed.
+/// Builds the trace files of `in`. See Indexer::build_files for `failures`.
 coro::CoroTask<dstd::Result<void>> build_traces(
-    build::ResolveAndBuildInput in) {
+    build::ResolveAndBuildInput in,
+    dstd::Vector<detail::FileFailure>* failures) {
+    in.report_failed_roots = failures != nullptr;
     auto building = build::resolve_and_build_index(std::move(in));
     auto built = co_await building;
     if (!built) co_return built.error();
-    co_return check_failures(*built);
+    co_return take_failures(*built, failures);
 }
 
 coro::CoroTask<dstd::Result<bool>> has_store(dstd::PathView index_path) {
@@ -381,11 +388,50 @@ dstd::Result<dstd::Vector<bool>> format_files_current(
     return current;
 }
 
+/// Indexes `format`, which replaces only its own copy of the index.
+coro::CoroTask<dstd::Result<void>> build_format_file(
+    const FormatEntry& format, const IndexerOptions& options,
+    const FormatIndexSettings& settings) {
+    const dstd::PathView path = format.entry.path;
+    const auto stat = source_stat(path);
+    if (!stat)
+        co_return common::make_error<"failed to index {}: cannot stat it">(
+            common::ErrorCode::Io, path.str());
+    auto opened = format.factory->open(path, "");
+    if (!opened)
+        co_return common::make_error<"failed to index {}: {}">(
+            common::errorcode_of(opened.error()), path.str(),
+            opened.error().message());
+    const dstd::Path root =
+        trace::internal::determine_index_path(path, options.index_dir);
+    auto index = Index::open(normalize_index_root(root));
+    if (!index)
+        co_return common::make_error<"failed to index {}: {}">(
+            common::errorcode_of(index.error()), path.str(),
+            index.error().message());
+    SourceStat recorded = *stat;
+    const auto hash = fileio::calculate_file_hash(path);
+    if (!hash)
+        co_return common::make_error<"failed to index {}: {}">(
+            common::errorcode_of(hash.error()), path.str(),
+            hash.error().message());
+    recorded.hash = *hash;
+    auto building = build_format_index(*index, fileio::get_logical_path(path),
+                                       recorded, **opened, settings);
+    auto built = co_await std::move(building);
+    if (!built)
+        co_return common::make_error<"failed to index {}: {}">(
+            common::errorcode_of(built.error()), path.str(),
+            built.error().message());
+    co_return dstd::Result<void>{};
+}
+
 /// Indexes the files of `formats` that lack a current index, or all of them
-/// when `force`. Each file replaces only its own copy of the index.
+/// when `force`. See Indexer::build_files for `failures`.
 coro::CoroTask<dstd::Result<void>> build_format_files(
     dstd::Vector<FormatEntry> formats, IndexerOptions options,
-    FormatIndexSettings settings, bool force) {
+    FormatIndexSettings settings, bool force,
+    dstd::Vector<detail::FileFailure>* failures) {
     dstd::Vector<bool> current(formats.size(), false);
     if (!force) {
         auto checked = format_files_current(formats, options, settings);
@@ -394,38 +440,11 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
     }
     for (std::size_t i = 0; i < formats.size(); ++i) {
         if (current[i]) continue;
-        const dstd::PathView path = formats[i].entry.path;
-        const auto stat = source_stat(path);
-        if (!stat)
-            co_return common::make_error<"failed to index {}: cannot stat it">(
-                common::ErrorCode::Io, path.str());
-        auto opened = formats[i].factory->open(path, "");
-        if (!opened)
-            co_return common::make_error<"failed to index {}: {}">(
-                common::errorcode_of(opened.error()), path.str(),
-                opened.error().message());
-        const dstd::Path root =
-            trace::internal::determine_index_path(path, options.index_dir);
-        auto index = Index::open(normalize_index_root(root));
-        if (!index)
-            co_return common::make_error<"failed to index {}: {}">(
-                common::errorcode_of(index.error()), path.str(),
-                index.error().message());
-        SourceStat recorded = *stat;
-        const auto hash = fileio::calculate_file_hash(path);
-        if (!hash)
-            co_return common::make_error<"failed to index {}: {}">(
-                common::errorcode_of(hash.error()), path.str(),
-                hash.error().message());
-        recorded.hash = *hash;
-        auto building =
-            build_format_index(*index, fileio::get_logical_path(path), recorded,
-                               **opened, settings);
+        auto building = build_format_file(formats[i], options, settings);
         auto built = co_await std::move(building);
-        if (!built)
-            co_return common::make_error<"failed to index {}: {}">(
-                common::errorcode_of(built.error()), path.str(),
-                built.error().message());
+        if (built) continue;
+        if (!failures) co_return built.error();
+        failures->push_back({formats[i].entry.path, built.error()});
     }
     co_return dstd::Result<void>{};
 }
@@ -436,9 +455,9 @@ template <class Status>
 coro::CoroTask<dstd::Result<IndexStatus>> build_formats_then(
     dstd::Vector<FormatEntry> formats, IndexerOptions options,
     FormatIndexSettings settings, bool force, std::size_t indexed,
-    Status status) {
+    dstd::Vector<detail::FileFailure>* failures, Status status) {
     auto forming = build_format_files(std::move(formats), std::move(options),
-                                      std::move(settings), force);
+                                      std::move(settings), force, failures);
     const auto formed = co_await std::move(forming);
     if (!formed) co_return formed.error();
     auto counting = status();
@@ -672,7 +691,28 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
 }
 
 coro::CoroTask<dstd::Result<IndexStatus>> Indexer::build(coro::Scope& scope) {
+    return build_files(scope, nullptr);
+}
+
+coro::CoroTask<dstd::Result<dstd::Vector<detail::FileFailure>>>
+detail::build_each(Indexer indexer, coro::Scope& scope) {
+    dstd::Vector<FileFailure> failures;
+    auto building = indexer.build_files(scope, &failures);
+    const auto built = co_await std::move(building);
+    if (!built) co_return built.error();
+    co_return failures;
+}
+
+coro::CoroTask<dstd::Result<IndexStatus>> Indexer::build_files(
+    coro::Scope& scope, dstd::Vector<detail::FileFailure>* failures) {
     auto entries = impl_->take_entries();
+    if (failures)
+        std::erase_if(entries, [&](const runtime::fs::FoundFile& entry) {
+            const auto reader = dataframe::claim_trace_reader(
+                entry.path.str(), dstd::StringView(impl_->options.format));
+            if (!reader) failures->push_back({entry.path, reader.error()});
+            return !reader;
+        });
     auto counting_entries = entries;
     auto counting = status_of(scope, std::move(counting_entries));
     auto before = co_await counting;
@@ -685,14 +725,15 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::build(coro::Scope& scope) {
     auto readers = impl_->split_readers(entries);
     if (!readers) co_return readers.error();
     if (!readers->trace.empty()) {
-        auto building =
-            build_traces(impl_->build_input(false, std::move(readers->trace)));
+        auto building = build_traces(
+            impl_->build_input(false, std::move(readers->trace)), failures);
         auto built = co_await building;
         if (!built) co_return built.error();
     }
     auto finishing = build_formats_then(
         std::move(readers->formats), impl_->options, impl_->format_settings(),
-        false, indexed, [&] { return status_of(scope, std::move(entries)); });
+        false, indexed, failures,
+        [&] { return status_of(scope, std::move(entries)); });
     co_return co_await std::move(finishing);
 }
 
@@ -701,14 +742,14 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild(coro::Scope& scope) {
     auto readers = impl_->split_readers(entries);
     if (!readers) co_return readers.error();
     if (!readers->trace.empty()) {
-        auto building =
-            build_traces(impl_->build_input(true, std::move(readers->trace)));
+        auto building = build_traces(
+            impl_->build_input(true, std::move(readers->trace)), nullptr);
         auto built = co_await building;
         if (!built) co_return built.error();
     }
     auto finishing = build_formats_then(
         std::move(readers->formats), impl_->options, impl_->format_settings(),
-        true, impl_->paths.size(),
+        true, impl_->paths.size(), nullptr,
         [&] { return status_of(scope, std::move(entries)); });
     co_return co_await std::move(finishing);
 }
@@ -902,7 +943,7 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild_extension(
         in.bloom_config = impl_->bloom_config();
         in.bloom_config.extensions.add(ext);
         in.rebuild_extensions.add(ext);
-        auto building = build_traces(std::move(in));
+        auto building = build_traces(std::move(in), nullptr);
         auto built = co_await building;
         if (!built) co_return built.error();
     }
@@ -913,7 +954,7 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::rebuild_extension(
         settings.config.extensions.add(ext);
     auto finishing = build_formats_then(
         std::move(readers->formats), impl_->options, settings, true,
-        impl_->paths.size(),
+        impl_->paths.size(), nullptr,
         [&] { return status_of(scope, std::move(entries)); });
     co_return co_await std::move(finishing);
 }

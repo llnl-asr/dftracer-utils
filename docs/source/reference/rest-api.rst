@@ -30,6 +30,12 @@ List all indexed trace files.
         "count": 1
     }
 
+A file has an ``error`` string when the server could not index it or could not read its index, such as a damaged gzip file.
+The string names the cause.
+A file with ``"has_bloom_data": false`` is left out of each request that reads all files, so look for ``error`` before you trust a total.
+``/api/files/info`` and ``/api/info`` give the same string.
+The viewer shows these files in its status bar.
+
 GET /api/files/info
 ~~~~~~~~~~~~~~~~~~~
 

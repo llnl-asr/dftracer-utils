@@ -149,6 +149,9 @@ Start with ``/api/info`` and ``/api/files``:
    {"files":[{"path":"./traces/trace-0.pfw.gz","has_bloom_data":true,
     "has_checkpoint_index":true}],"count":1}
 
+A file that the server cannot index, such as a damaged one, has an ``error`` string there that names the cause.
+The server serves the other files, and the viewer shows the failed ones in its status bar.
+
 The trace timestamps run from 1000 to 2008 microseconds.
 ``schema`` names the record schema the server read the trace with and the field that plays each role.
 Because the server reads traces through their schema, the viewer's time, lane, and name fields follow it.

@@ -120,6 +120,13 @@ export interface TraceSchema {
   };
 }
 
+export interface TraceFile {
+  path: string;
+  has_bloom_data: boolean;
+  // Why the file has no index, or why its index could not be read.
+  error?: string;
+}
+
 export interface InfoResponse {
   file_count: number;
   schema?: TraceSchema;
@@ -128,7 +135,7 @@ export interface InfoResponse {
     min_timestamp_us: number;
     max_timestamp_us: number;
   };
-  files?: unknown[];
+  files?: TraceFile[];
 }
 
 export interface VizQuery {

@@ -738,6 +738,39 @@ TEST_CASE("DFTracer Server - multi-run break detection") {
               "\"begin\":2010000,\"end\":2020000");
 }
 
+TEST_CASE("DFTracer Server - a damaged file is named and left out") {
+    ServerFixture fx(1);
+    if (!fx.ready()) return;
+    fx.install_multirun("good.pfw.gz", 2);
+    const auto bad = fx.env.dir() / "bad.pfw.gz";
+    const auto good = dstd::fs::read_file(fx.env.dir() / "good.pfw.gz");
+    REQUIRE(good.has_value());
+    REQUIRE(
+        dstd::fs::write_file(bad, *good + dstd::String(100, 'x')).has_value());
+
+    const dstd::String said =
+        "\"error\":\"failed to index " + dstd::String(bad.str()) + ": ";
+    const dstd::StringView why = "is damaged: there is no gzip member at byte ";
+    const dstd::StringView window = "begin=0&end=100000000&summary=1";
+    const auto events = dstd::fmt<"/api/viz/events?{}">(window);
+    dstd::String served;
+    for (int start = 0; start < 2; ++start) {
+        CAPTURE(start);
+        ServerProcess proc;
+        const int port = fx.start_in(proc);
+        get_object(port, "/api/files", dstd::StringView(said), why);
+        get_object(port, "/api/info", dstd::StringView(said), why);
+        get_object(port, dstd::fmt<"/api/files/info?file={}">(bad.str()),
+                   dstd::StringView(said), why);
+        const auto body = get_object(port, events, "\"events\":[{");
+        if (start == 0) served = body;
+        CHECK(body == served);
+        get_body(port, dstd::fmt<"{}&file={}">(events, bad.str()), 500);
+    }
+    dstd::fs::remove(bad).discard();
+    CHECK(fx.serve_get(events) == served);
+}
+
 // A changed source under an existing index must be re-indexed on startup, not
 // served stale. The extra run (extra gap) after the change proves the rebuild.
 TEST_CASE("DFTracer Server - rebuilds stale index on changed source") {

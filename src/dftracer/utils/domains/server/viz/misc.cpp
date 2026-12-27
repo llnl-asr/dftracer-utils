@@ -49,10 +49,8 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
     // harvested scalar leaf (nested args as dotted paths), and resolved
     // columns, each with its type. Shares View::column_info() with the
     // C++/Python API instead of re-implementing a column union here.
-    dstd::Vector<const TraceIndex::FileInfo*> all_files;
-    all_files.reserve(index.files().size());
-    for (const auto& f : index.files()) all_files.push_back(&f);
-    views::View v = views::View::from_files(to_view_files(all_files));
+    views::View v =
+        views::View::from_files(to_view_files(index.indexed_files()));
     if (auto status = v.schema_status(); !status)
         co_return HttpResponse::bad_request(
             dstd::String(status.error().message()));
@@ -101,9 +99,7 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
 // counted apart.
 static coro::CoroTask<dstd::Result<std::uint64_t>> count_outside(
     const HttpRequest& req, TraceIndex& index, double begin, double end) {
-    dstd::Vector<const TraceIndex::FileInfo*> files;
-    files.reserve(index.files().size());
-    for (const auto& f : index.files()) files.push_back(&f);
+    const auto files = index.indexed_files();
     const std::size_t slots = std::max<std::size_t>(1, index.max_concurrent());
     constexpr double LOWEST = std::numeric_limits<double>::lowest();
     // Past the latest start the index holds, and below 2^64: the chunk

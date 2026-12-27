@@ -15,7 +15,9 @@ namespace dftracer::utils::trace::reader::internal {
 dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
     dstd::PathView archive_path, dstd::PathView index_path,
     std::size_t index_ckpt_size) {
-    common::ArchiveFormat format = common::FormatDetector::detect(archive_path);
+    const auto detected = common::FormatDetector::detect(archive_path);
+    if (!detected) return detected.error();
+    const common::ArchiveFormat format = *detected;
 
     DFTRACER_UTILS_LOG_DEBUG(
         "ReaderFactory::create_reader - detected format: {} for file: {}",
@@ -40,16 +42,7 @@ dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
                                     "Failed to initialize reader with "
                                     "indexer: no indexer for the file");
             }
-            if (const auto loaded = indexer->load(); !loaded) {
-                return reader_error<ReaderErrorType::InitializationError,
-                                    "Failed to initialize reader with "
-                                    "indexer: {}">(loaded.error().message());
-            }
-            DFTRACER_UTILS_LOG_DEBUG(
-                "Successfully created GZIP reader for gz: {} and index: {}",
-                archive_path.str(), index_path.str());
-            return dstd::SharedPtr<Reader>(
-                dstd::make_shared<GzipReader>(std::move(indexer)));
+            return create(std::move(indexer));
         }
 
         default:
@@ -71,6 +64,13 @@ dstd::Result<dstd::SharedPtr<Reader>> ReaderFactory::create(
         return reader_error<ReaderErrorType::InitializationError,
                             "Failed to initialize reader with indexer: {}">(
             loaded.error().message());
+    }
+    // A reader over it would give no bytes, as for an empty file.
+    if (!indexer->is_indexed()) {
+        return reader_error<ReaderErrorType::InitializationError,
+                            "Failed to initialize reader with indexer: the "
+                            "index {} does not hold {}">(
+            indexer->index_path(), indexer->archive_path());
     }
     return dstd::SharedPtr<Reader>(
         dstd::make_shared<GzipReader>(std::move(indexer)));

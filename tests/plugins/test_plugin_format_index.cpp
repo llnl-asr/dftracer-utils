@@ -25,6 +25,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <plugins/lazy_queries.h>
 #include <plugins/plugin_load.h>
 #include <plugins/scratch_dirs.h>
@@ -137,7 +138,8 @@ trace::index::Snapshot snapshot_of(const trace::index::IndexStatus& status) {
 
 trace::index::store::FormatRecord record_of(
     const trace::index::Snapshot& snapshot, dstd::PathView path) {
-    const auto file = snapshot.file(fileio::get_logical_path(path));
+    const auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path)));
     REQUIRE(file.has_value());
     auto record =
         dftu_utils_test::ok(trace::index::format_record(snapshot, *file));
@@ -215,7 +217,8 @@ TEST_CASE("the indexer indexes a plugin-format file, a granule per chunk") {
         CHECK(record.tokens[static_cast<std::size_t>(c)] ==
               offsets[static_cast<std::size_t>(c * CHUNK_ROWS)]);
 
-    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
+    const auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path.str())));
     REQUIRE(file.has_value());
     for (auto ext : {trace::index::store::IndexExtension::Zonemap,
                      trace::index::store::IndexExtension::Bloom,
@@ -390,7 +393,8 @@ TEST_CASE("rebuild_extension builds the summary a format file lacks") {
     const auto has = [&](const trace::index::IndexStatus& status,
                          IndexExtension ext) {
         const auto snapshot = snapshot_of(status);
-        const auto file = snapshot.file(fileio::get_logical_path(path.str()));
+        const auto file = dftu_utils_test::index_take(
+            snapshot.file(fileio::get_logical_path(path.str())));
         REQUIRE(file.has_value());
         const auto state = trace::index::extension_state(snapshot, *file, ext);
         return state.has_value() && state->ready;
@@ -501,7 +505,8 @@ TEST_CASE("a format with no chunk tokens is one chunk to the index") {
     CHECK(record.format == "chunked_format.plain");
     CHECK(record.tokens.empty());
     CHECK(record.chunk_count == 4);
-    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
+    const auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path.str())));
     REQUIRE(file.has_value());
     CHECK(dftu_utils_test::ok(trace::index::granules(
                                   snapshot, *file,
@@ -636,7 +641,8 @@ TEST_CASE("plugin column extensions get a granule per chunk") {
     CHECK(range->current);
 
     const auto snapshot = snapshot_of(built);
-    const auto file = snapshot.file(fileio::get_logical_path(path.str()));
+    const auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path.str())));
     REQUIRE(file.has_value());
     const auto data = dftu_utils_test::ok(
         trace::index::plugin(snapshot, *file, "index_columns.range"));
@@ -659,7 +665,8 @@ TEST_CASE("a trace the built-in reader indexes is not a format's index") {
     const auto built = build_all(ix, 2);
 
     const auto snapshot = snapshot_of(built);
-    const auto trace_file = snapshot.file(fileio::get_logical_path(gz.str()));
+    const auto trace_file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(gz.str())));
     REQUIRE(trace_file.has_value());
     CHECK_FALSE(
         dftu_utils_test::ok(trace::index::format_record(snapshot, *trace_file))
@@ -759,7 +766,8 @@ TEST_CASE("a summary choice applies to the columns of a format file") {
         auto ix = open_indexer({dstd::String(path.str())}, o);
         const auto built = dftu_utils_test::ok(ix.build());
         const auto snapshot = snapshot_of(built);
-        const auto file = snapshot.file(fileio::get_logical_path(path.str()));
+        const auto file = dftu_utils_test::index_take(
+            snapshot.file(fileio::get_logical_path(path.str())));
         REQUIRE(file.has_value());
         const auto count = [&](IndexExtension ext) {
             return dftu_utils_test::ok(

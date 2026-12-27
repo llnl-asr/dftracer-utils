@@ -4,12 +4,11 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/clock.h>
-#include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -27,7 +26,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <random>
 #include <utility>
 
 namespace dftracer::utils::store::engine {
@@ -115,18 +113,6 @@ struct SegmentSizer {
         return dstd::bits::align_up(index_bytes + body_bytes, SEGMENT_ALIGN);
     }
 };
-
-std::uint64_t random_bits() {
-    static std::atomic<std::uint64_t> counter{0};
-    const auto now = dstd::steady_now_ns();
-    std::uint64_t seed = static_cast<std::uint64_t>(now) ^
-                         (static_cast<std::uint64_t>(::getpid()) << 32U) ^
-                         reinterpret_cast<std::uintptr_t>(&seed) ^
-                         (counter.fetch_add(1, std::memory_order_relaxed) *
-                          dstd::hash::GOLDEN_RATIO);
-    std::mt19937_64 rng(seed);
-    return rng() ^ (rng() << 32U);
-}
 
 /// Frees a batch whose extent no write carried and releases the bytes it
 /// charged, so no wait outlives the failure. A discard means a failed write or
@@ -480,7 +466,7 @@ dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
 
     dstd::String name =
         data_file_name(options.host, static_cast<std::uint32_t>(::getpid()),
-                       random_bits(), options.label);
+                       dstd::unique_bits(), options.label);
     dstd::Path path = dir / name;
     auto file = DataFileWriter::create(path, extent_size, options.host,
                                        options.label, held);
@@ -1131,9 +1117,10 @@ dstd::Expected<void, dstd::Error> Writer::group_error(
         return dstd::Unexpected<dstd::Error>(*failure_locked());
     }
     for (const Batch& batch : group) {
+        // A batch with no writer holds the error of the open that failed.
+        if (batch.error_) return dstd::Unexpected<dstd::Error>(*batch.error_);
         if (batch.writer_serial_ != serial_)
             return invalid_error("store: the batch was made by another writer");
-        if (batch.error_) return dstd::Unexpected<dstd::Error>(*batch.error_);
         if (batch.building_ != group[0].building_) {
             return invalid_error(
                 "store: a group holds both building and plain batches");

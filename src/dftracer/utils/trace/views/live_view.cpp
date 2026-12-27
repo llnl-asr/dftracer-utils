@@ -54,11 +54,12 @@ dstd::Unexpected<dstd::Error> stat_error(const dstd::Path& path) {
 
 /// A View of `pinned` that reads each index through the snapshot its pin came
 /// from, so a later refresh cannot show it rows past the pin.
-View pinned_view(
+dstd::Result<View> pinned_view(
     dstd::Vector<ViewFile> files,
     dstd::Span<const dstd::SharedPtr<const trace::index::Snapshot>> snapshots) {
     auto plan = dstd::make_shared<detail::ViewPlan>(
         *detail::scan::from_files(std::move(files)));
+    if (plan->error) return *plan->error;
     for (std::size_t i = 0; i < plan->files.size(); ++i) {
         const dstd::Path& root = plan->files[i].index_path;
         const bool is_known = std::any_of(
@@ -96,6 +97,8 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
     dstd::Vector<PinnedFile> refreshed = std::move(*fresh_files);
     dstd::Vector<ViewFile> fresh;
     dstd::Vector<dstd::SharedPtr<const trace::index::Snapshot>> snapshots;
+    // Kept only when the call succeeds, so the next one returns these rows.
+    dstd::Vector<dstd::Pair<dstd::String, ReturnedEnd>> ends;
     for (PinnedFile& p : refreshed) {
         if (p.has_open_line) continue;
         ViewFile& f = p.file;
@@ -107,19 +110,27 @@ dstd::Result<dstd::Optional<View>> LiveView::new_rows() {
             const bool is_same = f.pinned_c_end == seen->second.c_end &&
                                  p.hash == seen->second.hash;
             if (is_same) continue;
-            if (trace::index::is_append_of(f.file_path, f.pinned_c_end, stored))
-                f.pinned_uc_begin = seen->second.uc_end;
+            const auto is_append =
+                trace::index::is_append_of(f.file_path, f.pinned_c_end, stored);
+            if (!is_append.has_value()) return is_append.error();
+            if (*is_append) f.pinned_uc_begin = seen->second.uc_end;
         }
-        returned_.insert_or_assign(
-            dstd::String(f.file_path.str()),
-            ReturnedEnd{f.pinned_c_end, f.pinned_uc_end, p.hash});
+        ends.emplace_back(dstd::String(f.file_path.str()),
+                          ReturnedEnd{f.pinned_c_end, f.pinned_uc_end, p.hash});
         if (f.pinned_uc_end > f.pinned_uc_begin) {
             fresh.push_back(std::move(f));
             snapshots.push_back(std::move(p.index));
         }
     }
-    if (fresh.empty()) return dstd::Optional<View>{};
-    return dstd::Optional<View>(pinned_view(std::move(fresh), snapshots));
+    dstd::Optional<View> rows;
+    if (!fresh.empty()) {
+        auto pinned = pinned_view(std::move(fresh), snapshots);
+        if (!pinned) return pinned.error();
+        rows = std::move(*pinned);
+    }
+    for (auto& [path, end] : ends)
+        returned_.insert_or_assign(std::move(path), end);
+    return rows;
 }
 
 dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
@@ -186,12 +197,19 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
                 opened.emplace_back(root, held);
             }
             const trace::index::Snapshot& snap = *held;
-            const auto ref = snap.file(fileio::get_logical_path(path));
+            const auto found = snap.file(fileio::get_logical_path(path));
+            if (!found) return found.error();
+            const auto& ref = *found;
+            bool is_held = ref && stats[i].size == ref->stat().size;
+            if (ref && !is_held) {
+                const auto is_append = trace::index::is_append_of(
+                    path, stats[i].size, ref->stat());
+                if (!is_append.has_value()) return is_append.error();
+                is_held = *is_append;
+            }
             // A record of old bytes that a new file replaced holds no rows of
             // this one until a member of it is whole.
-            if (ref && (stats[i].size == ref->stat().size ||
-                        trace::index::is_append_of(path, stats[i].size,
-                                                   ref->stat()))) {
+            if (is_held) {
                 st.verified_bytes = ref->stat().size;
                 hash = ref->stat().hash;
                 const auto meta = trace::index::file_metadata(snap, *ref);

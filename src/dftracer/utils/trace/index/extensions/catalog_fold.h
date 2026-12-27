@@ -211,7 +211,7 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     void put_file(trace::index::FileBuild& build, const FileState& fs) const;
     /// Whether write() writes a catalog: an appended file needs a current one
     /// to add to.
-    bool writes() const;
+    dstd::Result<bool> writes() const;
     /// The paths of the file write() puts, null when it stepped none. The
     /// first call adds the stored catalog of an appended file to them.
     dstd::Result<const CatalogPaths*> written_paths();

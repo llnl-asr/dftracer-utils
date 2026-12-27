@@ -148,7 +148,8 @@ dstd::Expected<void, dstd::Error> check_fold_value(FoldKind kind,
                                                    dstd::ByteView value) {
     if (is_numeric_fold(kind) && value.size() != 8) {
         return dstd::Unexpected<dstd::Error>(
-            dstd::Error(dstd::Condition::InvalidArgument));
+            dstd::Error::from_format<"store: a folded number needs 8 bytes">(
+                dstd::Condition::InvalidArgument));
     }
     return {};
 }

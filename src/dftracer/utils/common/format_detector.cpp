@@ -3,12 +3,15 @@
 #include <dftracer/utils/common/format_detector.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 
+#include <cerrno>
+
 namespace dftracer::utils::common {
 
-ArchiveFormat FormatDetector::detect(dstd::PathView file_path) {
+dstd::Result<ArchiveFormat> FormatDetector::detect(dstd::PathView file_path) {
     const dstd::StringView bytes = file_path.str();
     if (bytes.size() >= 3 && bytes.ends_with(".gz")) {
         return ArchiveFormat::Gzip;
@@ -19,6 +22,8 @@ ArchiveFormat FormatDetector::detect(dstd::PathView file_path) {
     const dstd::internal::PathCString path(bytes);
     dstd::ScopedFile file(std::fopen(path.c_str(), "rb"));
     if (!file) {
+        const auto error = dstd::internal::errno_error(errno, bytes);
+        if (dstd::is_out_of_resources(error)) return error;
         DFTRACER_UTILS_LOG_ERROR("Failed to open file for format detection: {}",
                                  bytes);
         return ArchiveFormat::Unknown;

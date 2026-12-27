@@ -114,7 +114,8 @@ class OwnSchema {
 
 // The error behind plan_record_schema falling back, or success when the files
 // have one record_schema: an InvalidArgument error when the record_schemas of
-// files with records differ.
+// files with records differ. A lack of descriptors or memory is not kept: the
+// next call reads the files again.
 dstd::Result<void> resolve_record_schema(const ViewPlan& plan);
 
 // Whether the plan's records are decoded by exact JSON path (a record_schema

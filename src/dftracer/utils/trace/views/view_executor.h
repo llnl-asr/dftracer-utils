@@ -89,8 +89,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export_trace(
 /// Resolve a min-aligned bucket origin (plan.bucket_origin_min) to the trace's
 /// minimum timestamp, read from the index zone maps (no event scan). A no-op
 /// (returns `plan` unchanged) when min alignment or bucketing is not
-/// requested, so callers can apply it defensively.
-ViewPlan resolve_bucket_origin(const ViewPlan& plan);
+/// requested, so callers can apply it defensively. An error only when the
+/// process has no descriptor or memory left.
+dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan);
 
 /// The no-scan fast paths, in order: the first-touch raw-gzip bootstrap, then
 /// the aggregation tier. On a hit fills `out` (a mergeable engine AggState,

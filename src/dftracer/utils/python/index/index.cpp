@@ -56,6 +56,8 @@ StaleCheck stale_check(
         if (!dftracer::utils::common::stat_input(path, st)) st = {};
         const trace::index::SourceStat now{static_cast<std::uint64_t>(st.mtime),
                                            st.size};
+        // Freshness alone gives a failed lookup as a file that is not indexed.
+        (void)dftracer::utils::python::core::py_unwrap(snapshot.file(logical));
         switch (snapshot.freshness(logical, now)) {
             case trace::index::Freshness::Current:
                 break;
@@ -283,8 +285,10 @@ PyObject *Index_summaries(IndexObject *self, PyObject *args, PyObject *kwds) {
                           dftracer::utils::dataframe::DataFrame> {
                     const auto snapshot = self->index->snapshot();
                     if (!snapshot) return snapshot.error();
-                    const auto file =
+                    const auto found =
                         snapshot->file(fileio::get_logical_path(file_path));
+                    if (!found) return found.error();
+                    const auto &file = *found;
                     if (!file)
                         return dftracer::utils::common::make_error<
                             "the index holds no entry for {}">(

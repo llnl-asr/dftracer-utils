@@ -84,7 +84,8 @@ TEST_CASE("a tool reads a file with the format DFTRACER_UTILS_PLUGINS loads") {
 
     auto snapshot = dftu_utils_test::ok(trace::index::plan::open_snapshot(
         trace::internal::determine_index_path(folder.file, folder.index)));
-    const auto file = snapshot.file(fileio::get_logical_path(folder.file));
+    const auto file = dftu_utils_test::ok(
+        snapshot.file(fileio::get_logical_path(folder.file)));
     REQUIRE(file.has_value());
     auto record =
         dftu_utils_test::ok(trace::index::format_record(snapshot, *file));

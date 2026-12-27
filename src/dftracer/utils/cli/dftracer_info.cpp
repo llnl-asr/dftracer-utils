@@ -55,7 +55,9 @@ static dstd::Result<MetadataCollectorUtilityOutput> read_file_info(
     const trace::index::Snapshot& snapshot, dstd::PathView index_path,
     dstd::PathView path, bool summary_mode) {
     MetadataCollectorUtilityOutput meta;
-    const auto file = snapshot.file(fileio::get_logical_path(path));
+    const auto found = snapshot.file(fileio::get_logical_path(path));
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file)
         return common::make_error<"No index entry for {}">(
             common::ErrorCode::NotFound, path.str());
@@ -78,7 +80,9 @@ static dstd::Result<MetadataCollectorUtilityOutput> read_file_info(
         meta.index_path = dstd::Path(index_path);
         meta.has_index = true;
         meta.index_valid = true;
-        meta.format = CheckpointIndexerFactory::detect_format(path);
+        const auto format = CheckpointIndexerFactory::detect_format(path);
+        if (!format) return format.error();
+        meta.format = *format;
         meta.compressed_size = 0;
         meta.checkpoint_size = metadata->checkpoint_size;
         meta.size_mb =
@@ -116,7 +120,12 @@ static void print_extensions(const MetadataCollectorUtilityOutput& info,
                              const trace::index::Snapshot& snapshot) {
     using dftracer::utils::trace::index::store::ALL_EXTENSIONS;
     using dftracer::utils::trace::index::store::extension_name;
-    const auto file = snapshot.file(fileio::get_logical_path(info.file_path));
+    const auto found = snapshot.file(fileio::get_logical_path(info.file_path));
+    if (!found) {
+        std::printf("  Extensions: unreadable (%s)\n", found.error().c_str());
+        return;
+    }
+    const auto& file = *found;
     if (!file) return;
     auto schema = trace::index::schema(snapshot, *file);
     if (!schema) {
@@ -129,10 +138,22 @@ static void print_extensions(const MetadataCollectorUtilityOutput& info,
         return;
     }
     if (*schema) std::printf("  Schema: %s\n", (*schema)->c_str());
-    std::printf("  Extensions:");
+    dstd::Vector<bool> is_current;
     for (auto ext : ALL_EXTENSIONS) {
+        const auto current =
+            trace::index::read_extension_current(snapshot, *file, ext);
+        if (!current.has_value()) {
+            std::printf("  Extensions: unreadable (%s)\n",
+                        current.error().c_str());
+            return;
+        }
+        is_current.push_back(*current);
+    }
+    std::printf("  Extensions:");
+    for (std::size_t i = 0; i < is_current.size(); ++i) {
+        const auto ext = ALL_EXTENSIONS[i];
         const auto name = extension_name(ext);
-        if (trace::index::extension_current(snapshot, *file, ext)) {
+        if (is_current[i]) {
             std::printf(" %.*s", static_cast<int>(name.size()), name.data());
             continue;
         }

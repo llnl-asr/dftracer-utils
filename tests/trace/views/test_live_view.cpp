@@ -13,6 +13,7 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/views/live_view.h>
+#include <few_files.h>
 #include <task_result.h>
 #include <trace/views/test_view_common.h>
 #include <zlib.h>
@@ -369,6 +370,43 @@ TEST_SUITE("LiveView") {
         REQUIRE(later.has_value());
         CHECK(count(*later) == 1);
         CHECK_FALSE(rows(live).has_value());
+    }
+
+    TEST_CASE("a call for new rows that fails returns none of them") {
+        int refused = 0;
+        for (std::int64_t left = 0; left < 8; ++left) {
+            CAPTURE(left);
+            ScopedTestDir dir("live_view_new_rows_failed");
+            const dstd::Path joins = dir.path() / "a.pfw.gz";
+            const dstd::Path grows = dir.path() / "b.pfw.gz";
+            const dstd::String first = member(0);
+            put(joins, dstd::StringView(first).substr(0, first.size() / 2));
+            put(grows, first);
+            LiveView live({joins, grows});
+            CHECK(count(*rows(live)) == ROWS);
+
+            put(joins, first);
+            put(grows, first + member(ROWS));
+            (void)snap(live);
+
+            dstd::Result<dstd::Optional<View>> fresh = dstd::Optional<View>{};
+            {
+                FewFiles few;
+                few.leave(left);
+                fresh = live.new_rows();
+            }
+            std::int64_t got = 0;
+            if (fresh.has_value()) {
+                if (*fresh) got = count(**fresh);
+            } else {
+                ++refused;
+                CHECK(fresh.error().format().find("Too many open files") !=
+                      dstd::String::npos);
+            }
+            if (const auto rest = rows(live)) got += count(*rest);
+            CHECK(got == 2 * ROWS);
+        }
+        CHECK(refused > 0);
     }
 
     TEST_CASE("new rows start over when a new file replaces the old one") {

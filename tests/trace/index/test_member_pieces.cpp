@@ -70,7 +70,8 @@ TEST_SUITE("member pieces") {
         persist(dstd::String((root / ".dftindex").str()), arts);
         const auto snapshot = dftu_utils_test::index_snapshot(
             dstd::String((root / ".dftindex").str()));
-        const auto file = snapshot.file("trace.pfw.gz");
+        const auto file =
+            dftu_utils_test::index_take(snapshot.file("trace.pfw.gz"));
         REQUIRE(file.has_value());
         const auto restart = [&](std::uint64_t member) {
             return dftu_utils_test::index_take(
@@ -121,7 +122,8 @@ TEST_SUITE("member pieces") {
             persist(dstd::String((root / ".dftindex").str()), *arts);
         const auto snapshot = dftu_utils_test::index_snapshot(
             dstd::String((root / ".dftindex").str()));
-        const auto file = snapshot.file("trace.pfw.gz");
+        const auto file =
+            dftu_utils_test::index_take(snapshot.file("trace.pfw.gz"));
         REQUIRE(file.has_value());
         const auto got =
             dftu_utils_test::index_take(trace::index::members(snapshot, *file));

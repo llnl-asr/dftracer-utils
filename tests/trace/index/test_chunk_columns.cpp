@@ -532,7 +532,8 @@ trace::index::Snapshot build_and_open(dstd::PathView dir, dstd::PathView gz) {
 
 trace::index::FileRef file_of(const trace::index::Snapshot& snapshot,
                               dstd::PathView path) {
-    auto file = snapshot.file(fileio::get_logical_path(path));
+    auto file = dftu_utils_test::index_take(
+        snapshot.file(fileio::get_logical_path(path)));
     REQUIRE_MESSAGE(file.has_value(), "the file is in the index");
     return std::move(*file);
 }

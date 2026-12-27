@@ -92,7 +92,9 @@ dstd::Result<bool> roles_complete(const ViewPlan& plan) {
         auto held = held_snapshot(plan, snapshots, f.index_path);
         if (!held) return held.error();
         const trace::index::Snapshot& snapshot = **held;
-        const auto file = snapshot.file(get_logical_path(f.file_path));
+        const auto found = snapshot.file(get_logical_path(f.file_path));
+        if (!found) return found.error();
+        const auto& file = *found;
         if (!file ||
             !trace::index::extension_current(
                 snapshot, *file, trace::index::store::IndexExtension::Zonemap))
@@ -527,7 +529,9 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
                 indexed = true;
                 const trace::index::Snapshot& snapshot =
                     snapshots.at(f.index_path);
-                const auto file = snapshot.file(get_logical_path(f.file_path));
+                const auto found = snapshot.file(get_logical_path(f.file_path));
+                if (!found) return found.error();
+                const auto& file = *found;
                 if (!file) {
                     if (!trace) return "a file missing from its index";
                 } else if (!trace) {
@@ -1000,11 +1004,11 @@ CallTotals call_totals(
         it = snapshots.emplace(f.index_path, std::move(*snapshot)).first;
     }
     const auto file = it->second.file(get_logical_path(f.file_path));
-    if (!file ||
+    if (!file || !*file ||
         !trace::index::extension_current(
-            it->second, *file, trace::index::store::IndexExtension::Catalog))
+            it->second, **file, trace::index::store::IndexExtension::Catalog))
         return CallTotals::Unknown;
-    const auto listed = trace::index::catalog(it->second, *file);
+    const auto listed = trace::index::catalog(it->second, **file);
     if (!listed) return CallTotals::Unknown;
     for (const dstd::StringView path : TOTAL_PATHS) {
         const auto at =

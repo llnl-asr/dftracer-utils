@@ -1015,8 +1015,10 @@ static coro::CoroTask<dstd::Result<void>> index_group_body(
         if (!opened) co_return opened.error();
         const auto& snapshot = *opened;
         for (const auto& rf : *group_ptr) {
-            const auto file =
+            const auto found =
                 snapshot.file(fileio::get_logical_path(rf.file_path));
+            if (!found) co_return found.error();
+            const auto& file = *found;
             if (!file) {
                 slow_files.push_back(&rf);
                 continue;

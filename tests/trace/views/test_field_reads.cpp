@@ -7,6 +7,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/plain_cell_text.h>
 #include <dftracer/utils/trace/views/view_source.h>
+#include <index_test_helpers.h>
 #include <trace/index/prune_candidates.h>
 #include <trace/views/test_view_common.h>
 
@@ -1718,7 +1719,8 @@ TEST_SUITE("trace fields held at the root and in the args") {
             const dstd::Path index = trace::internal::determine_index_path(gz);
             first(gz, index);
             const auto snapshot = ok(trace::index::plan::open_snapshot(index));
-            const auto file = snapshot.file(fileio::get_logical_path(gz));
+            const auto file = dftu_utils_test::index_take(
+                snapshot.file(fileio::get_logical_path(gz)));
             REQUIRE(file.has_value());
             using trace::index::store::IndexExtension;
             for (const auto ext :

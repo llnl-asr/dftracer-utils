@@ -31,6 +31,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -302,7 +303,7 @@ dstd::Vector<dstd::String> rows_of(dstd::Span<const dstd::Path> files,
 
 std::size_t member_count(dstd::PathView root, dstd::PathView file) {
     const auto snapshot = index_snapshot(root);
-    const auto held = snapshot.file(file.str());
+    const auto held = dftu_utils_test::index_take(snapshot.file(file.str()));
     REQUIRE(held.has_value());
     return dftu_utils_test::ok(trace::index::members(snapshot, *held)).size();
 }
@@ -319,7 +320,7 @@ void put_plugin_copy(dstd::PathView root, dstd::PathView file) {
 
 bool holds_plugin_copy(dstd::PathView root, dstd::PathView file) {
     const auto snapshot = index_snapshot(root);
-    const auto held = snapshot.file(file.str());
+    const auto held = dftu_utils_test::index_take(snapshot.file(file.str()));
     REQUIRE(held.has_value());
     return dftu_utils_test::ok(trace::index::plugin(snapshot, *held, "sm"))
         .has_value();
@@ -342,7 +343,7 @@ bool shards_are_gone(dstd::PathView root) {
 dstd::HashMap<std::uint32_t, dstd::String> texts_in(dstd::PathView root,
                                                     dstd::PathView file) {
     const auto snapshot = index_snapshot(root);
-    const auto held = snapshot.file(file.str());
+    const auto held = dftu_utils_test::index_take(snapshot.file(file.str()));
     REQUIRE(held.has_value());
     dstd::HashMap<std::uint32_t, dstd::String> texts;
     dftu_utils_test::ok(trace::index::agg_file_texts(snapshot, *held, texts));
@@ -1536,7 +1537,9 @@ TEST_SUITE("ShardedView") {
         if (own) {
             build_shard_index(a, *own, root);
         } else {
-            const auto stat = index_snapshot(single).file(a.str())->stat();
+            const auto stat = dftu_utils_test::index_take(
+                                  index_snapshot(single).file(a.str()))
+                                  ->stat();
             auto index = dftu_utils_test::ok(trace::index::Index::open(root));
             auto build = dftu_utils_test::ok(index.build(a.str(), stat));
             build.finish(trace::index::store::IndexExtension::Members, 0);
@@ -1602,7 +1605,9 @@ TEST_SUITE("ShardedView") {
             takes = true;
             const dstd::Path single = env.dir() / "single" / ".dftindex";
             build_shard_index(a, {}, single);
-            const auto stat = index_snapshot(single).file(a.str())->stat();
+            const auto stat = dftu_utils_test::index_take(
+                                  index_snapshot(single).file(a.str()))
+                                  ->stat();
             auto index = dftu_utils_test::ok(trace::index::Index::open(root));
             auto build = dftu_utils_test::ok(index.build(a.str(), stat));
             build.finish(trace::index::store::IndexExtension::Members, 0);
@@ -1649,7 +1654,9 @@ TEST_SUITE("ShardedView") {
         SUBCASE("that the shard never wrote") {
             const dstd::Path single = env.dir() / "single" / ".dftindex";
             build_shard_index(b, {}, single);
-            const auto stat = index_snapshot(single).file(b.str())->stat();
+            const auto stat = dftu_utils_test::index_take(
+                                  index_snapshot(single).file(b.str()))
+                                  ->stat();
             auto index = dftu_utils_test::ok(trace::index::Index::open(shard));
             auto build = dftu_utils_test::ok(index.build(b.str(), stat));
             build.finish(trace::index::store::IndexExtension::Members, 0);
@@ -1910,7 +1917,7 @@ TEST_SUITE("ShardedView") {
         CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
         CHECK(shards_are_gone(root));
         const auto snapshot = index_snapshot(root);
-        const auto file = snapshot.file(a.str());
+        const auto file = dftu_utils_test::index_take(snapshot.file(a.str()));
         REQUIRE(file.has_value());
         CHECK(snapshot.extension(
                   *file, trace::index::store::IndexExtension::Agg,
@@ -2114,8 +2121,9 @@ TEST_SUITE("ShardedView") {
         CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root)) == 1);
         CHECK(shards_are_gone(root));
         const auto snapshot = index_snapshot(root);
-        CHECK_FALSE(snapshot.file(a.str()).has_value());
-        CHECK(snapshot.file(b.str()).has_value());
+        CHECK_FALSE(
+            dftu_utils_test::index_take(snapshot.file(a.str())).has_value());
+        CHECK(dftu_utils_test::index_take(snapshot.file(b.str())).has_value());
         const auto held = dftu_utils_test::ok(snapshot.files());
         CHECK(held.size() == 1);
     }

@@ -172,7 +172,8 @@ void unreadable_config_clears_nothing(const Record& record) {
 
     auto right_ready = [&] {
         auto snapshot = dftu_utils_test::ok(index.snapshot());
-        const auto file = snapshot.file(fileio::get_logical_path(gz[1]));
+        const auto file = dftu_utils_test::index_take(
+            snapshot.file(fileio::get_logical_path(gz[1])));
         REQUIRE(file);
         const auto state = trace::index::extension_state(
             snapshot, *file, trace::index::store::IndexExtension::Agg);
@@ -257,7 +258,7 @@ void write_earlier_tier(dstd::PathView root, dstd::PathView gz) {
     const auto index = dftu_utils_test::ok(trace::index::Index::open(root));
     const auto snapshot = dftu_utils_test::ok(index.snapshot());
     const dstd::String logical = fileio::get_logical_path(gz);
-    const auto file = snapshot.file(logical);
+    const auto file = dftu_utils_test::index_take(snapshot.file(logical));
     REQUIRE(file);
     auto build = dftu_utils_test::ok(trace::index::rebuild(index, logical));
     std::size_t partial_count = 0;

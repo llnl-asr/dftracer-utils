@@ -94,7 +94,9 @@ dstd::Expected<dstd::String, dstd::Error> KeyReader::str() {
 }
 
 dstd::Unexpected<dstd::Error> KeyReader::parse_error() {
-    return dstd::Unexpected<dstd::Error>(dstd::Error(dstd::Condition::Parse));
+    return dstd::Unexpected<dstd::Error>(
+        dstd::Error::from_format<"cut or damaged index key">(
+            dstd::Condition::Parse));
 }
 
 }  // namespace dftracer::utils::trace::index

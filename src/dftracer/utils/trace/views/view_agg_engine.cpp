@@ -554,7 +554,9 @@ dstd::Optional<dataframe::Schema> aggregated_output_schema(
     const ViewPlan& plan_in) {
     if (plan_in.auto_numeric_metrics) return dstd::nullopt;
     if (!resolve_record_schema(plan_in)) return dstd::nullopt;
-    const ViewPlan plan = resolve_bucket_origin(plan_in);
+    const auto origin = resolve_bucket_origin(plan_in);
+    if (!origin) return dstd::nullopt;
+    const ViewPlan& plan = *origin;
     ensure_schema(plan);
     auto made = make_agg_input_spec(plan);
     if (!made) return dstd::nullopt;
@@ -1340,7 +1342,9 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    ViewPlan plan = resolve_bucket_origin(plan_in);
+    auto origin = resolve_bucket_origin(plan_in);
+    if (!origin) co_return origin.error();
+    ViewPlan plan = std::move(*origin);
     ensure_schema(plan);
 
     // The rollup carries occupancy delta-maps (bootstrap/tier do not), so it is
@@ -1377,7 +1381,9 @@ coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    ViewPlan plan = resolve_bucket_origin(plan_in);
+    auto origin = resolve_bucket_origin(plan_in);
+    if (!origin) co_return origin.error();
+    ViewPlan plan = std::move(*origin);
     ensure_schema(plan);
     dataframe::AggStatePtr scanned;
     // Named, not awaited in the condition: GCC 12.1 miscompiles a co_await in

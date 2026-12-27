@@ -38,7 +38,9 @@ class CheckpointIndexer {
 
     dstd::Result<void> try_build() const { return try_build_async().get(); }
 
-    virtual bool need_rebuild() const = 0;
+    /// An error when the process had no descriptor or memory left to look: the
+    /// index may be good, so it is not one to build again.
+    virtual dstd::Result<bool> need_rebuild() const = 0;
     virtual bool exists() const = 0;
 
     using VisitorList =

@@ -4,8 +4,12 @@
 trace folder that shares its index_dir."""
 
 import gzip
+import json
 import os
 import pathlib
+import resource
+import subprocess
+import sys
 import time
 
 import pytest
@@ -484,3 +488,125 @@ class TestForcedBuildKeepsOtherFolders:
             assert ib.status().needs_work == []
             assert ib.build().needs_work == []
             assert counts() == before
+
+
+# Counts the rows of a folder tree as rows, as filtered rows and as groups, with
+# few open files. The limit stays in this process.
+_COUNT_WITH_FEW_FILES = """
+import json
+import resource
+import sys
+
+from dftracer.utils import col
+from dftracer.utils.trace import TraceViewer
+
+root, limit = sys.argv[1], int(sys.argv[2])
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if hard != resource.RLIM_INFINITY:
+    limit = min(limit, hard)
+resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+counts = [
+    lambda view: view.collect().num_rows,
+    lambda view: view.lazy().filter(col("dur") > 1).collect().num_rows,
+    lambda view: sum(view.group_by("name").agg("count").collect()["count"].to_list()),
+]
+answers = []
+for count in counts:
+    try:
+        answers.append(int(count(TraceViewer(root))))
+    except Exception as error:
+        answers.append(f"{type(error).__name__}: {error}")
+resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+print("ANSWERS " + json.dumps(answers))
+"""
+
+# Asks one question while no file can be opened, and again after that.
+_ASK_WITH_NO_FILES = """
+import json
+import os
+import resource
+import sys
+
+from dftracer.utils.dftracer_utils_ext import CheckpointIndexer
+
+name, path, index = sys.argv[1:4]
+indexer = CheckpointIndexer(path, index)
+ask = {"need_rebuild": indexer.need_rebuild, "has_bloom": lambda: indexer.has_bloom}[name]
+
+
+def answer():
+    try:
+        return ask()
+    except Exception as error:
+        return f"{type(error).__name__}: {error}"
+
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+held = []
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 256), hard))
+try:
+    while True:
+        held.append(os.open(os.devnull, os.O_RDONLY))
+except OSError:
+    pass
+refused = answer()
+for fd in held:
+    os.close(fd)
+resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+print("ANSWERS " + json.dumps([refused, answer()]))
+"""
+
+
+class TestFewOpenFiles:
+    def _answers(self, root, limit):
+        return self._run(_COUNT_WITH_FEW_FILES, root, str(limit))
+
+    def _run(self, script, *args):
+        done = subprocess.run(
+            [sys.executable, "-c", script, *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        lines = [line for line in done.stdout.splitlines() if line.startswith("ANSWERS ")]
+        assert lines, done.stdout + done.stderr
+        return json.loads(lines[-1][len("ANSWERS ") :])
+
+    def test_a_count_over_folders_is_right_or_names_the_lack_of_open_files(self):
+        folders, events, enough = 60, 5, 2048
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        # A machine with a lower hard limit cannot have enough open files.
+        has_enough = hard == resource.RLIM_INFINITY or hard >= enough
+        with Environment() as env:
+            for state in ("new", "ready"):
+                for limit in (48, 64, 100, 160, 256, enough):
+                    root = os.path.join(env.temp_dir, f"{state}{limit}")
+                    for i in range(folders):
+                        env.create_dft_trace_file_with_pid(
+                            os.path.join(root, f"f{i}", "t.pfw.gz"), 1, num_events=events
+                        )
+                    if state == "ready":
+                        ready = self._answers(root, enough)
+                        assert not has_enough or ready == [folders * events] * 3
+                    answers = self._answers(root, limit)
+                    for answer in answers:
+                        if isinstance(answer, int):
+                            assert answer == folders * events, (state, limit, answers)
+                        else:
+                            assert "Too many open files" in answer, (state, limit, answers)
+                            # The error can name the folder by its real path.
+                            assert os.path.basename(root) in answer, (state, limit, answers)
+                    if limit == enough and has_enough:
+                        assert answers == [folders * events] * 3
+
+    @pytest.mark.parametrize("name", ["need_rebuild", "has_bloom"])
+    def test_an_answer_with_no_open_files_left_is_the_cause(self, name):
+        with Environment() as env:
+            path = env.create_dft_trace_file_with_pid("t.pfw.gz", 1, num_events=5)
+            index_dir = os.path.join(env.temp_dir, "index")
+            with dftu.index.Indexer([path], index_dir=index_dir) as indexer:
+                indexer.ensure()
+                index = indexer.get_checkpoint_indexer(path).index_dir
+            refused, answer = self._run(_ASK_WITH_NO_FILES, name, path, index)
+            assert "Too many open files" in str(refused)
+            assert answer is (name == "has_bloom")

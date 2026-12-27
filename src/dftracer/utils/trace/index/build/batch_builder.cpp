@@ -252,6 +252,7 @@ static coro::CoroTask<void> parse_and_write_worker(
             FileAdmission::Ticket ticket;
             bool admitted = false;
             dstd::String admit_error;
+            dstd::String open_error;
             if (!costs_ptr->empty()) {
                 auto got = co_await admission->files.admit(
                     FileAdmission::plaintext_estimate(0, (*costs_ptr)[idx]));
@@ -269,6 +270,8 @@ static coro::CoroTask<void> parse_and_write_worker(
                 if (opened)
                     input_fd =
                         dstd::make_shared<dstd::File>(std::move(*opened));
+                else
+                    open_error = dstd::String(opened.error().message());
             }
             const int fd = input_fd ? input_fd->native_handle() : -1;
             ssize_t stat_result = -1;
@@ -312,8 +315,8 @@ static coro::CoroTask<void> parse_and_write_worker(
                     break;
                 }
                 if (fd < 0) {
-                    result.error_message =
-                        dstd::fmt<"cannot open {}">(pf.file_path);
+                    result.error_message = dstd::fmt<"cannot open {}: {}">(
+                        pf.file_path, open_error);
                     break;
                 }
                 const trace::index::RecordSchema* schema_found = nullptr;
@@ -356,7 +359,14 @@ static coro::CoroTask<void> parse_and_write_worker(
                         job.agg_fold = (*agg_fold_factory_ptr)(*job.intern);
                 }
                 // A file that grew by whole members adds only those members.
-                const auto known = writer->snapshot->file(pf.logical_path);
+                const auto found_known =
+                    writer->snapshot->file(pf.logical_path);
+                if (!found_known) {
+                    result.error_message =
+                        dstd::String(found_known.error().message());
+                    break;
+                }
+                const auto& known = *found_known;
                 dstd::Optional<trace::index::store::FileMetadataResult> stored;
                 // The build that changed it meanwhile may have read it all.
                 const bool may_be_current =
@@ -820,6 +830,18 @@ static coro::CoroTask<void> parse_and_write_worker(
     co_return;
 }
 
+// Gives each file of the build the same `error`, for an index that no file can
+// use.
+static void fail_all(BatchWriteState& state, const dstd::Error& error) {
+    for (std::size_t i = 0; i < state.file_count; ++i) {
+        auto& result = (*state.results)[i];
+        result.success = false;
+        result.file_path = (*state.prepared)[i].file_path;
+        result.index_path = (*state.prepared)[i].index_path;
+        result.error_message = dstd::String(error.message());
+    }
+}
+
 dstd::Vector<std::size_t> cut_blocks(std::size_t files,
                                      dstd::Span<const std::uint64_t> costs,
                                      std::size_t workers) {
@@ -857,19 +879,13 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
     // A lookup per file stalled a build on Lustre for minutes.
     if (auto loaded = trace::index::load_index_schemas(state->index_path);
         !loaded) {
-        for (auto& result : *state->results) {
-            result.success = false;
-            result.error_message = dstd::String(loaded.error().message());
-        }
+        fail_all(*state, loaded.error());
         co_return;
     }
     auto writer_index = trace::index::Index::open(
         trace::index::normalize_index_root(state->index_path));
     if (!writer_index) {
-        for (auto& result : *state->results) {
-            result.success = false;
-            result.error_message = dstd::String(writer_index.error().message());
-        }
+        fail_all(*state, writer_index.error());
         co_return;
     }
     const auto refreshed = state->look != Look::First
@@ -880,10 +896,7 @@ static coro::CoroTask<void> run_streaming_pipeline(BatchWriteState* state) {
                      : dstd::Expected<trace::index::Snapshot, dstd::Error>(
                            dstd::Unexpected<dstd::Error>(refreshed.error()));
     if (!taken) {
-        for (auto& result : *state->results) {
-            result.success = false;
-            result.error_message = dstd::String(taken.error().message());
-        }
+        fail_all(*state, taken.error());
         co_return;
     }
     const trace::index::Snapshot writer_snapshot = std::move(*taken);
@@ -1146,7 +1159,9 @@ static void add_metrics(IndexBuildBatchMetrics& into,
 static dstd::Result<bool> covers_job(const BatchWriteState& state,
                                      const trace::index::Snapshot& live,
                                      const ParsedBloomJob& job) {
-    const auto file = live.file(job.identity.logical_path);
+    const auto found = live.file(job.identity.logical_path);
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return false;
     // A build of one tier keeps the members it finds.
     if (!state.tier_only && state.checkpoint_size != 0) {

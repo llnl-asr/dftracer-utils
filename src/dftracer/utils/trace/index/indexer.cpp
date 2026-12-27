@@ -412,7 +412,12 @@ coro::CoroTask<dstd::Result<void>> build_format_files(
                 common::errorcode_of(index.error()), path.str(),
                 index.error().message());
         SourceStat recorded = *stat;
-        recorded.hash = fileio::calculate_file_hash(path);
+        const auto hash = fileio::calculate_file_hash(path);
+        if (!hash)
+            co_return common::make_error<"failed to index {}: {}">(
+                common::errorcode_of(hash.error()), path.str(),
+                hash.error().message());
+        recorded.hash = *hash;
         auto building =
             build_format_index(*index, fileio::get_logical_path(path), recorded,
                                **opened, settings);
@@ -652,8 +657,10 @@ coro::CoroTask<dstd::Result<IndexStatus>> Indexer::status_of(
         if (!opened) co_return opened.error();
         const auto& snapshot = *opened;
         for (const auto* f : ready) {
-            const auto file =
+            const auto found =
                 snapshot.file(fileio::get_logical_path(f->file_path));
+            if (!found) co_return found.error();
+            const auto& file = *found;
             if (!file) continue;
             const auto meta = file_metadata(snapshot, *file);
             if (!meta) co_return meta.error();
@@ -717,7 +724,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<IndexedFile>>> Indexer::files(
         const auto& snapshot = **present;
         for (const auto* p : traces) {
             const auto logical = fileio::get_logical_path(*p);
-            const auto file = snapshot.file(logical);
+            const auto found = snapshot.file(logical);
+            if (!found) co_return found.error();
+            const auto& file = *found;
             if (!file) continue;
             IndexedFile f;
             f.path = *p;
@@ -752,7 +761,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileManifest>>> Indexer::manifest(
         if (!serving) co_return serving.error();
         const std::uint64_t agg_params = serving->params_hash();
         for (const auto* p : traces) {
-            const auto file = snapshot.file(fileio::get_logical_path(*p));
+            const auto found = snapshot.file(fileio::get_logical_path(*p));
+            if (!found) co_return found.error();
+            const auto& file = *found;
             if (!file) continue;
             FileManifest m{*p, index_path, {}};
             const auto recorded = schema(snapshot, *file);
@@ -763,15 +774,18 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileManifest>>> Indexer::manifest(
                     : dstd::String{};
             const RecordSchema* rec_schema = nullptr;
             if (*recorded) {
-                const auto found = get_schema(id);
-                if (!found) co_return found.error();
-                rec_schema = *found;
+                const auto registered = get_schema(id);
+                if (!registered) co_return registered.error();
+                rec_schema = *registered;
             }
             const auto format = format_record(snapshot, *file);
             if (!format) co_return format.error();
             const auto file_config =
                 rec_schema ? build::for_schema(config, *rec_schema) : config;
             for (auto ext : store::ALL_EXTENSIONS) {
+                const auto current =
+                    read_extension_current(snapshot, *file, ext);
+                if (!current.has_value()) co_return current.error();
                 const auto state = extension_state(snapshot, *file, ext);
                 if (!state) continue;
                 std::uint64_t want = file_config.params_hash(ext);
@@ -788,8 +802,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileManifest>>> Indexer::manifest(
                 m.extensions.push_back(
                     {dstd::String(store::extension_name(ext)), state->version,
                      state->params_hash, state->ready,
-                     extension_current(snapshot, *file, ext) &&
-                         state->params_hash == want});
+                     *current && state->params_hash == want});
             }
             const auto copies = plugins(snapshot, *file);
             if (!copies) co_return copies.error();
@@ -832,8 +845,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<FileExplain>>> Indexer::explain(
         const auto& snapshot = *opened;
         const duql::Query& q = *parsed;
         for (const auto* p : traces) {
-            const auto indexed_file =
-                snapshot.file(fileio::get_logical_path(*p));
+            const auto found = snapshot.file(fileio::get_logical_path(*p));
+            if (!found) co_return found.error();
+            const auto& indexed_file = *found;
             if (indexed_file) {
                 const auto format = format_record(snapshot, *indexed_file);
                 if (!format) co_return format.error();

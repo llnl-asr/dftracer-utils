@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/args_map.h>
@@ -23,8 +24,10 @@ struct TraceConfig {
 /// Decompress only the file's last gzip member (no index needed) and return the
 /// end event(s) there, one per process, in file order. Empty when the last
 /// member holds no end (reorganized trace, mid-file split chunk, crash);
-/// callers should then fall back to a full scan.
-dstd::Vector<TraceConfig> read_trace_config(dstd::CStringView trace_path);
+/// callers should then fall back to a full scan. No descriptor or memory left
+/// is an error.
+dstd::Result<dstd::Vector<TraceConfig>> read_trace_config(
+    dstd::CStringView trace_path);
 
 /// Parse one NDJSON line into a @ref TraceConfig if it is an end event; nullopt
 /// otherwise. Shared by the tail probe and the index-assisted scan fallback.

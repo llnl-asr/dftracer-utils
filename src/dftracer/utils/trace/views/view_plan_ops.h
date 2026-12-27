@@ -83,7 +83,7 @@ dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
 /// The columns `plan` gives as JSON (see detail::JsonColumns); null when none.
 dstd::Result<dstd::SharedPtr<const detail::JsonColumns>> json_columns(
     const detail::ViewPlan& plan);
-TimeMetric time_metric(const ScanPlan& plan);
+dstd::Result<TimeMetric> time_metric(const ScanPlan& plan);
 ScanPlan filter(const ScanPlan& plan, Query q);
 ScanPlan phase(const ScanPlan& plan, Phase p);
 ScanPlan time_range(const ScanPlan& plan, double begin, double end);

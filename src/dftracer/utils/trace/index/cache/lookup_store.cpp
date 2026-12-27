@@ -69,7 +69,9 @@ dstd::Optional<std::uint64_t> lookup_signature(
         if (snapshot.freshness(logical, now_stat) !=
             trace::index::Freshness::Current)
             return dstd::nullopt;
-        const auto file = snapshot.file(logical);
+        const auto found = snapshot.file(logical);
+        if (!found) return dstd::nullopt;
+        const auto& file = *found;
         if (!file) return dstd::nullopt;
         const auto hash = trace::index::file_hash(snapshot, *file);
         if (!hash) return dstd::nullopt;

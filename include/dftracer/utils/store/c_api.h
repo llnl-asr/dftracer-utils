@@ -305,7 +305,8 @@ DFTU_EXPORT void dftu_store_snapshot_free(dftu_store_snapshot_t* snapshot);
 
 /** The current copy of `scope`. Fills `*out`. When `sources` is not NULL, up to
  * `capacity` source signatures are copied to it; `out->source_count` is the
- * full count, so call with `sources` NULL and `capacity` 0 to size an array. */
+ * full count, so call with `sources` NULL and `capacity` 0 to size an array. A
+ * copy that a failed read left unknown is an error; `*err` names the file. */
 DFTU_EXPORT dftu_status dftu_store_snapshot_copy_info(
     const dftu_store_snapshot_t* snapshot, const dftu_store_ns_t* ns,
     const dftu_store_scope* scope, dftu_store_source_stat* sources,

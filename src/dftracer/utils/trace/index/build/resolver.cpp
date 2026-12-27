@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
@@ -73,15 +74,19 @@ struct ResolveGroupOutput {
 };
 
 // The file's copy of `ext` is current for it, and built with `params_hash`.
-bool ready_with_params(const Snapshot& snapshot, const FileRef& file,
-                       IndexExtension ext, std::uint64_t params_hash) {
+dstd::Result<bool> ready_with_params(const Snapshot& snapshot,
+                                     const FileRef& file, IndexExtension ext,
+                                     std::uint64_t params_hash) {
+    const auto current =
+        trace::index::read_extension_current(snapshot, file, ext);
+    if (!current.has_value() || !*current) return current;
     return snapshot.extension(file, ext, params_hash) ==
            trace::index::Freshness::Current;
 }
 
 // Whether the file's rows are in the tier, built with `params_hash`.
-bool agg_current(const Snapshot& snapshot, const FileRef& file,
-                 std::uint64_t params_hash) {
+dstd::Result<bool> agg_current(const Snapshot& snapshot, const FileRef& file,
+                               std::uint64_t params_hash) {
     return ready_with_params(snapshot, file, IndexExtension::Agg, params_hash);
 }
 
@@ -119,6 +124,9 @@ dstd::Result<bool> schema_current(const Snapshot& snapshot, const FileRef& file,
     if (!found) return found.error();
     const RecordSchema* schema = *found;
     if (!schema) return false;
+    const auto read = trace::index::read_extension_current(
+        snapshot, file, IndexExtension::Profile);
+    if (!read.has_value()) return read.error();
     const auto state =
         trace::index::extension_state(snapshot, file, IndexExtension::Profile);
     return state && state->params_hash == schema->params_hash();
@@ -132,9 +140,12 @@ dstd::Result<trace::index::store::ExtensionMask> stale_tier(
     const RecordSchema* schema) {
     trace::index::store::ExtensionMask stale;
     for (auto ext : {IndexExtension::Stats, IndexExtension::Catalog,
-                     IndexExtension::Metadata})
-        if (!trace::index::extension_current(snapshot, file, ext))
-            stale.add(ext);
+                     IndexExtension::Metadata}) {
+        const auto current =
+            trace::index::read_extension_current(snapshot, file, ext);
+        if (!current.has_value()) return current.error();
+        if (!*current) stale.add(ext);
+    }
     if (!base) {
         if (!stale.empty()) stale.add(trace::index::store::PRUNING_EXTENSIONS);
         return stale;
@@ -145,8 +156,10 @@ dstd::Result<trace::index::store::ExtensionMask> stale_tier(
         if (!trace::index::store::PRUNING_EXTENSIONS.has(ext) ||
             !config->extensions.has(ext))
             continue;
-        if (!ready_with_params(snapshot, file, ext, config->params_hash(ext)))
-            stale.add(ext);
+        const auto ready =
+            ready_with_params(snapshot, file, ext, config->params_hash(ext));
+        if (!ready.has_value()) return ready.error();
+        if (!*ready) stale.add(ext);
     }
     const bool paths = config->extensions.has(IndexExtension::Bloom) ||
                        config->extensions.has(IndexExtension::Zonemap) ||
@@ -217,7 +230,9 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
                                   const ResolveGroupInput& input,
                                   std::uint64_t params) {
     FileDecision d;
-    const auto file = snapshot.file(f.logical_path);
+    const auto found = snapshot.file(f.logical_path);
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return d;
 
     // Stat-only staleness using mtime/size captured during the scan
@@ -235,8 +250,10 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
             mtime = static_cast<std::uint64_t>(now.mtime);
         }
     }
-    const bool has_grown =
+    const auto is_append =
         trace::index::is_append_of(f.file_path, size, stored_stat);
+    if (!is_append.has_value()) return is_append.error();
+    const bool has_grown = *is_append;
     if (has_grown && !input.tail_is_current) {
         d.kind = FileDecision::Kind::Grown;
         return d;
@@ -250,8 +267,10 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
         return d;
     }
 
-    bool has_checkpoints = trace::index::extension_current(
+    const auto has_members = trace::index::read_extension_current(
         snapshot, *file, IndexExtension::Members);
+    if (!has_members.has_value()) return has_members.error();
+    bool has_checkpoints = *has_members;
     if (has_checkpoints) {
         const auto current = schema_current(snapshot, *file, input.schema);
         if (!current.has_value()) return current.error();
@@ -284,7 +303,9 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
     if (!schema_found) return schema_found.error();
     if (*schema_found) {
         d.agg_candidate = true;
-        d.agg_current = agg_current(snapshot, *file, params);
+        const auto rows = agg_current(snapshot, *file, params);
+        if (!rows.has_value()) return rows.error();
+        d.agg_current = *rows;
         needs_agg = !d.agg_current;
     }
     if (input.require_bloom) {
@@ -430,6 +451,7 @@ dstd::Result<ResolveGroupOutput> resolve_group_sync(ResolveGroupInput input) {
 
     const auto decided = decide_group(input, result);
     if (!decided) {
+        if (dstd::is_out_of_resources(decided.error())) return decided.error();
         DFTRACER_UTILS_LOG_WARN(
             "Index resolve failed ({}); falling back to full rebuild",
             decided.error().message());
@@ -447,13 +469,15 @@ dstd::Result<ResolveGroupOutput> resolve_group_sync(ResolveGroupInput input) {
 
 dstd::Result<bool> can_append(const Snapshot& snapshot, const FileRef& file,
                               const ChunkTiers& tiers) {
-    if (!trace::index::extension_current(snapshot, file,
-                                         IndexExtension::Members))
-        return false;
+    const auto has_members = trace::index::read_extension_current(
+        snapshot, file, IndexExtension::Members);
+    if (!has_members.has_value() || !*has_members) return has_members;
     const auto decoded = schema_current(snapshot, file, tiers.schema->id);
     if (!decoded.has_value() || !*decoded) return decoded;
-    if (tiers.aggregation && !agg_current(snapshot, file, *tiers.aggregation))
-        return false;
+    if (tiers.aggregation) {
+        const auto rows = agg_current(snapshot, file, *tiers.aggregation);
+        if (!rows.has_value() || !*rows) return rows;
+    }
     if (!tiers.bloom_config) return true;
     const auto stale =
         stale_tier(snapshot, file, tiers.bloom_config, tiers.schema);

@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
@@ -1168,8 +1169,10 @@ dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path) {
         return *hit;
     auto file = dstd::File::open(file_path, {});
     if (!file)
-        return common::make_error<"cannot read trace for schema detection: {}">(
-            common::ErrorCode::Io, file_path.str());
+        return dstd::reword_error<
+            "cannot read trace for schema detection: {}: {}">(
+            file.error(), common::ErrorCode::Io, file_path,
+            file.error().message());
     return explain_file_schema(file_path, *file, st.size, st.mtime_ns);
 }
 

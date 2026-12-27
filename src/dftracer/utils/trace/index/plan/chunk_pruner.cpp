@@ -183,7 +183,9 @@ dstd::Result<ChunkPrunerOutput> prune_file_chunks(
     const RecordSchema* schema = nullptr, bool reads_raw = false,
     bool reads_args = false) {
     ChunkPrunerOutput out;
-    const auto file = snapshot.file(get_logical_path(file_path));
+    const auto found = snapshot.file(get_logical_path(file_path));
+    if (!found) return found.error();
+    const auto& file = *found;
     out.success = true;
     out.file_may_match = true;
     if (!file) return out;
@@ -248,7 +250,9 @@ dstd::Result<ChunkExplanation> explain_file_chunks(const Snapshot& snapshot,
                                                    dstd::PathView file_path,
                                                    const Query& query_in) {
     ChunkExplanation out;
-    const auto file = snapshot.file(get_logical_path(file_path));
+    const auto found = snapshot.file(get_logical_path(file_path));
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return out;
     out.indexed = true;
     FileIndexData ctx;
@@ -275,9 +279,11 @@ dstd::Result<ChunkExplanation> explain_file_chunks(const Snapshot& snapshot,
     if (ctx.error) return std::move(*ctx.error);
 
     for (auto ext : trace::index::store::ALL_EXTENSIONS) {
-        if (!trace::index::store::PRUNING_EXTENSIONS.has(ext) ||
-            !trace::index::extension_current(snapshot, *file, ext))
-            continue;
+        if (!trace::index::store::PRUNING_EXTENSIONS.has(ext)) continue;
+        const auto current =
+            trace::index::read_extension_current(snapshot, *file, ext);
+        if (!current.has_value()) return current.error();
+        if (!*current) continue;
         Conditions own;
         for (auto& c : conds)
             if (c && c->extension() == ext) own.push_back(std::move(c));

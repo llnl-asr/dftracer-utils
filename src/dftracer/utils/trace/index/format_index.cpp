@@ -86,7 +86,9 @@ dstd::Result<bool> format_file_current(const Snapshot& snapshot,
                                        dstd::StringView format,
                                        dstd::StringView plugin_version,
                                        const FormatIndexSettings& settings) {
-    const auto file = snapshot.file(path);
+    const auto found = snapshot.file(path);
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file) return false;
     if (snapshot.freshness(path, now) != Freshness::Current) return false;
 
@@ -97,17 +99,17 @@ dstd::Result<bool> format_file_current(const Snapshot& snapshot,
         (*record)->plugin_version != plugin_version)
         return false;
     const std::uint64_t want = format_params_hash(format, FEEDER);
+    // Current, as format_record() found a record.
     const auto state = extension_state(snapshot, *file, IndexExtension::Format);
-    if (!state || !state->ready || state->params_hash != want ||
-        !extension_current(snapshot, *file, IndexExtension::Format))
-        return false;
+    if (!state || !state->ready || state->params_hash != want) return false;
 
     for (const auto& summary : make_summaries(settings)) {
+        const auto current =
+            read_extension_current(snapshot, *file, summary->extension());
+        if (!current.has_value() || !*current) return current;
         const auto built =
             extension_state(snapshot, *file, summary->extension());
-        if (!built || !built->ready ||
-            built->params_hash != summary->params_hash() ||
-            !extension_current(snapshot, *file, summary->extension()))
+        if (!built || built->params_hash != summary->params_hash())
             return false;
     }
     return plugin_extensions_current(snapshot, *file);
@@ -283,8 +285,9 @@ void collect_leaves(const dataframe::Expr& e, const FormatScan& scan,
 dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
     const Snapshot& snapshot, const FormatScan& scan) {
     const dstd::String logical = fileio::get_logical_path(scan.path);
-    const auto file = snapshot.file(logical);
-    if (!file) return dstd::nullopt;
+    const auto found = snapshot.file(logical);
+    if (!found || !*found) return dstd::nullopt;
+    const auto& file = *found;
     common::InputFileStat stat;
     if (!common::stat_input(scan.path, stat)) return dstd::nullopt;
     const SourceStat now{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};

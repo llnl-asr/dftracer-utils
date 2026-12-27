@@ -49,6 +49,7 @@
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <index_test_helpers.h>
 #include <simdjson.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -436,7 +437,8 @@ Result measure(const Options& opt, dstd::PathView input,
             dftracer::utils::trace::index::plan::open_snapshot(index_path));
         dstd::HashSet<dstd::String> paths;
         for (const auto& f : files) {
-            const auto file = snapshot.file(fileio::get_logical_path(f));
+            const auto file = dftu_utils_test::index_take(
+                snapshot.file(fileio::get_logical_path(f)));
             if (!file) continue;
             if (auto meta = dftu::bench::ok(
                     dftracer::utils::trace::index::file_metadata(snapshot,

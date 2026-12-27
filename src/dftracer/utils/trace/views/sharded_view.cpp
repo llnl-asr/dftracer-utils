@@ -903,7 +903,11 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
                     auto build = out.build(file.path(), file.stat());
                     if (!build) co_return build.error();
 
-                    if (config &&
+                    const auto has_agg = trace::index::read_extension_current(
+                        *snapshot, file,
+                        trace::index::store::IndexExtension::Agg);
+                    if (!has_agg.has_value()) co_return has_agg.error();
+                    if (config && *has_agg &&
                         snapshot->extension(
                             file, trace::index::store::IndexExtension::Agg,
                             config->params_hash) ==

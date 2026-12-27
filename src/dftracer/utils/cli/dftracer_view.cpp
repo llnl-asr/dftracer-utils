@@ -673,13 +673,17 @@ static bool collect_input_files(const cli::InputArgs& inputs,
     return true;
 }
 
-static bool has_current_entry(const trace::index::Snapshot& snapshot,
-                              dstd::PathView path) {
+static dstd::Result<bool> has_current_entry(
+    const trace::index::Snapshot& snapshot, dstd::PathView path) {
+    const dstd::String logical = fileio::get_logical_path(path);
+    // Freshness alone gives a failed lookup as a file that is not indexed.
+    const auto held = snapshot.file(logical);
+    if (!held) return held.error();
     common::InputFileStat now;
-    return common::stat_input(path, now) &&
-           snapshot.freshness(fileio::get_logical_path(path),
-                              {static_cast<std::uint64_t>(now.mtime),
-                               now.size}) == trace::index::Freshness::Current;
+    return *held && common::stat_input(path, now) &&
+           snapshot.freshness(
+               logical, {static_cast<std::uint64_t>(now.mtime), now.size}) ==
+               trace::index::Freshness::Current;
 }
 
 // False when a file lacks its index and --no-auto-index forbids building it.
@@ -703,9 +707,11 @@ static bool check_missing_indexes(dstd::Span<const dstd::Path> files,
         } else if (no_auto_index) {
             const auto snapshot = trace::index::plan::open_snapshot(root);
             if (!snapshot) return fatal(snapshot.error());
-            for (auto i : positions)
-                if (!has_current_entry(*snapshot, files[i]))
-                    without_entry.push_back(files[i]);
+            for (auto i : positions) {
+                const auto current = has_current_entry(*snapshot, files[i]);
+                if (!current.has_value()) return fatal(current.error());
+                if (!*current) without_entry.push_back(files[i]);
+            }
         }
     }
     // A view reads a table without an index entry.

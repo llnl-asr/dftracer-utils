@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -51,7 +52,6 @@
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <span>
 #include <string>
 #include <thread>
@@ -740,10 +740,10 @@ namespace {
 // that holds one never matches another, where a shared text could match a
 // different pattern.
 dstd::String pattern_identity() {
-    static const dstd::String seed = [] {
-        std::random_device rd;
-        return dstd::fmt<"{}.{}.{}">(rd(), rd(), rd());
-    }();
+    const auto draw = [] {
+        return dstd::random_bits().value_or(dstd::unique_bits());
+    };
+    static const dstd::String seed = dstd::fmt<"{}.{}">(draw(), draw());
     static std::atomic<std::uint64_t> next{0};
     return dstd::fmt<"pattern:{}:{}">(seed, next++);
 }

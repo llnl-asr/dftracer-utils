@@ -23,6 +23,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -117,7 +118,8 @@ TEST_SUITE("SpillPublish") {
             while (!stop.load()) {
                 auto snapshot = index->snapshot();
                 if (snapshot) {
-                    const auto found = snapshot->file(logical);
+                    const auto found =
+                        dftu_utils_test::index_take(snapshot->file(logical));
                     if (found) {
                         visible.fetch_add(1);
                         const auto stats =
@@ -137,7 +139,7 @@ TEST_SUITE("SpillPublish") {
         CHECK(without_tier.load() == 0);
         auto snapshot = index->snapshot();
         REQUIRE(snapshot);
-        const auto found = snapshot->file(logical);
+        const auto found = dftu_utils_test::index_take(snapshot->file(logical));
         REQUIRE(found);
         const auto stats = trace::index::chunk_stats(*snapshot, *found);
         REQUIRE(stats);
@@ -171,7 +173,8 @@ TEST_SUITE("SpillPublish") {
             while (!stop.load()) {
                 auto read = trace::index::plan::open_snapshot(path);
                 if (read) {
-                    const auto ref = read->file(logical);
+                    const auto ref =
+                        dftu_utils_test::index_take(read->file(logical));
                     if (ref) {
                         visible.fetch_add(1);
                         std::size_t rows = 0;
@@ -227,7 +230,8 @@ TEST_SUITE("SpillPublish") {
             auto plugin_count = [&] {
                 auto snapshot = index->snapshot();
                 REQUIRE(snapshot);
-                const auto found = snapshot->file(logical);
+                const auto found =
+                    dftu_utils_test::index_take(snapshot->file(logical));
                 REQUIRE(found);
                 const auto copies = trace::index::plugins(*snapshot, *found);
                 REQUIRE(copies);

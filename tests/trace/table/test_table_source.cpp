@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/table/table_decode.h>
 #include <dftracer/utils/trace/table/table_source.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/table/table_helpers.h>
 
@@ -702,13 +703,13 @@ TEST_SUITE("trace::table source") {
             arts->table_rows_complete = complete;
             auto opened = trace::index::Index::open(index_path);
             REQUIRE(opened.has_value());
-            auto build =
-                opened->build(fileio::get_logical_path(path.str()),
-                              trace::index::SourceStat{
-                                  static_cast<std::uint64_t>(
-                                      fileio::get_file_modification_time(path)),
-                                  fileio::file_size_bytes(path),
-                                  fileio::calculate_file_hash(path)});
+            auto build = opened->build(
+                fileio::get_logical_path(path.str()),
+                trace::index::SourceStat{
+                    static_cast<std::uint64_t>(
+                        fileio::get_file_modification_time(path)),
+                    fileio::file_size_bytes(path),
+                    dftu_utils_test::ok(fileio::calculate_file_hash(path))});
             REQUIRE(build.has_value());
             trace::index::gzip::persist_gzip_index_artifacts(*build, *arts);
             auto committed =

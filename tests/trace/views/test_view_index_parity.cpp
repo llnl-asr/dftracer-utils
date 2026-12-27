@@ -480,7 +480,8 @@ void check_field_case(const FieldCase& c) {
             const auto snapshot = dftu_utils_test::ok(
                 dftu_utils_test::ok(trace::index::Index::open(root))
                     .snapshot());
-            const auto file = snapshot.file(fileio::get_logical_path(gz));
+            const auto file = dftu_utils_test::index_take(
+                snapshot.file(fileio::get_logical_path(gz)));
             REQUIRE(file);
             CHECK(dftu_utils_test::ok(trace::index::members(snapshot, *file))
                       .size() == (member_bytes == 0 ? 1 : c.lines.size()));

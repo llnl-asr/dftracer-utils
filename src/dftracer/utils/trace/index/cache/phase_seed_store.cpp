@@ -53,7 +53,9 @@ dstd::Optional<InputStats> index_input_stats(
         if (snapshot.freshness(logical, now_stat) !=
             trace::index::Freshness::Current)
             return dstd::nullopt;
-        const auto file = snapshot.file(logical);
+        const auto found = snapshot.file(logical);
+        if (!found) return dstd::nullopt;
+        const auto& file = *found;
         if (!file || !trace::index::extension_current(
                          snapshot, *file, store::IndexExtension::Stats))
             return dstd::nullopt;
@@ -107,7 +109,9 @@ input_file_keys(const trace::views::detail::ViewPlan& plan) {
         sig.push_back('\0');
         sig.append(dstd::to_string(now.size));
         sig.push_back('\0');
-        sig.append(dstd::to_string(fileio::calculate_file_hash(f.file_path)));
+        const auto hash = fileio::calculate_file_hash(f.file_path);
+        if (!hash) return dstd::nullopt;
+        sig.append(dstd::to_string(*hash));
         keys.emplace_back(fileio::get_logical_path(f.file_path),
                           dftracer::utils::dstd::hash::xxh3_64(sig));
     }

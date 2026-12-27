@@ -975,8 +975,8 @@ class OracleAggFold : public dftracer::utils::trace::views::detail::Fold {
 // is a genuine reference for the engine collect.
 inline dftracer::utils::dataframe::DataFrame groupmap_oracle(
     const dftracer::utils::trace::views::detail::scan::ScanPlan& v) {
-    dftracer::utils::trace::views::detail::ViewPlan plan =
-        dftracer::utils::trace::views::detail::resolve_bucket_origin(*v);
+    dftracer::utils::trace::views::detail::ViewPlan plan = dftu_utils_test::ok(
+        dftracer::utils::trace::views::detail::resolve_bucket_origin(*v));
     // Scan through throwaway index paths so the oracle never builds or mutates
     // the engine's index (which would make the engine see non-fresh files and
     // skip its bootstrap). The oracle resolves names from harvested metadata,

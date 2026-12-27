@@ -27,6 +27,7 @@
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <sys/stat.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
@@ -139,8 +140,7 @@ inline dstd::UniquePtr<engine::Writer> make_writer(
     const engine::WriterOptions& options) {
     auto created = engine::Writer::create(dir.path(),
                                           *store_runtime().executor(), options);
-    REQUIRE(created.has_value());
-    return std::move(*created);
+    return dftu_utils_test::ok(std::move(created));
 }
 
 inline dstd::Expected<void, dstd::Error> flush_writer(engine::Writer& writer) {

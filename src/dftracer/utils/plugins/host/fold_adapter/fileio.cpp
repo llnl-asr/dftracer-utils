@@ -591,7 +591,9 @@ dftu_status host_sampled_hash(::dftu_ctx* ctx, void*, const char* path,
             stat_args(ctx, "sampled_hash", out, view_of(path));
         st < 0)
         return st;
-    *out = fileio::calculate_file_hash(view_of(path));
+    const auto hash = fileio::calculate_file_hash(view_of(path));
+    if (!hash) return fail_error(ctx, "sampled_hash", hash.error());
+    *out = *hash;
     return DFTU_OK;
 }
 

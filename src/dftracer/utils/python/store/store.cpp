@@ -749,8 +749,15 @@ PyObject *Snapshot_copy_info(SnapshotObject *self, PyObject *args,
     if (!parse_on<"OO">(on, self, snapshot_of, args, kwds, {"ns", "scope"}))
         return NULL;
     CopyInfo info;
-    if (!run_blocking_r([&] { return on.handle->copy_info(*on.ns, on.scope); },
-                        info)) {
+    if (!run_blocking_r(
+            [&] {
+                CopyInfo found = on.handle->copy_info(*on.ns, on.scope);
+                if (found.error)
+                    throw dftracer::utils::python::core::PyErrorException(
+                        *found.error);
+                return found;
+            },
+            info)) {
         return NULL;
     }
     PyObject *sources = list_from(info.sources, [](const SourceStat &source) {

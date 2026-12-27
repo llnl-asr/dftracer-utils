@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
@@ -1725,9 +1726,10 @@ build_gzip_index_artifacts(dstd::PathView gz_path, std::uint64_t ckpt_size,
     auto opening = runtime::io::open_file(gz_path, open_options);
     auto file = co_await std::move(opening);
     if (!file) {
-        co_return trace::index::store::indexer_error(
-            trace::index::store::IndexerErrorKind::BuildError,
-            dstd::fmt<"Failed to build index for {}">(gz_path.str()));
+        co_return dstd::reword_error<
+            "Build error: Failed to build index for {}: {}">(
+            file.error(), common::ErrorCode::Indexer, gz_path,
+            file.error().message());
     }
     co_return co_await build_gzip_index_artifacts(file->native_handle(),
                                                   gz_path, ckpt_size, visitors,
@@ -1971,12 +1973,15 @@ void GzipIndexer::close() {}
 
 dftracer::utils::coro::CoroTask<dstd::Result<void>>
 GzipIndexer::try_build_async() const {
-    if (!force_rebuild_ && !need_rebuild()) {
-        co_return dstd::Result<void>{};
+    if (!force_rebuild_) {
+        const auto stale = need_rebuild();
+        if (!stale.has_value()) co_return stale.error();
+        if (!*stale) co_return dstd::Result<void>{};
     }
 
     const std::time_t mtime = fileio::get_file_modification_time(gz_path_);
     const auto hash = fileio::calculate_file_hash(gz_path_);
+    if (!hash) co_return hash.error();
     const std::uint64_t bytes = fileio::file_size_bytes(gz_path_);
     const std::uint64_t final_ckpt_size =
         determine_checkpoint_size(ckpt_size_, gz_path_);
@@ -1997,7 +2002,7 @@ GzipIndexer::try_build_async() const {
             opened ? opened->build(
                          logical,
                          trace::index::SourceStat{
-                             static_cast<std::uint64_t>(mtime), bytes, hash})
+                             static_cast<std::uint64_t>(mtime), bytes, *hash})
                    : dstd::Expected<trace::index::FileBuild, dstd::Error>(
                          dstd::Unexpected<dstd::Error>(opened.error()));
         dstd::Expected<void, dstd::Error> committed = {};
@@ -2010,38 +2015,38 @@ GzipIndexer::try_build_async() const {
             committed = dstd::Unexpected<dstd::Error>(build.error());
         }
         if (!committed) {
-            co_return trace::index::store::indexer_error(
-                trace::index::store::IndexerErrorKind::BuildError,
-                dstd::fmt<"Failed to write the index of {}: {}">(
-                    gz_path_, committed.error().message()));
+            co_return dstd::reword_error<
+                "Build error: Failed to write the index of {}: {}">(
+                committed.error(), common::ErrorCode::Indexer, gz_path_,
+                committed.error().message());
         }
         auto taken = opened->snapshot();
         if (!taken) co_return taken.error();
         snapshot.emplace(std::move(*taken));
     }
 
+    const auto found = snapshot->file(logical);
+    if (!found) co_return found.error();
+    const auto& file = *found;
+    if (!file)
+        co_return common::make_error<
+            "the index {} does not hold {} after its build">(
+            common::ErrorCode::Indexer, index_path_, gz_path_);
+    store::FileMetadataResult metadata;
+    auto stored = trace::index::file_metadata(*snapshot, *file);
+    if (!stored) co_return stored.error();
+    if (*stored) metadata = **stored;
+    auto members = trace::index::members(*snapshot, *file);
+    if (!members) co_return members.error();
     cached_is_valid_ = true;
     cached_checkpoint_size_ = final_ckpt_size;
     cached_checkpoint_size_ready_ = true;
-    const auto file = snapshot->file(logical);
-    store::FileMetadataResult metadata;
-    if (file) {
-        auto stored = trace::index::file_metadata(*snapshot, *file);
-        if (!stored) co_return stored.error();
-        if (*stored) metadata = **stored;
-    }
     cached_line_count_ = metadata.line_count;
     cached_line_count_ready_ = true;
     cached_max_bytes_ = metadata.max_bytes;
     cached_max_bytes_ready_ = true;
     std::lock_guard<std::mutex> lock(cached_members_mutex_);
-    if (file) {
-        auto members = trace::index::members(*snapshot, *file);
-        if (!members) co_return members.error();
-        cached_members_.assign(members->begin(), members->end());
-    } else {
-        cached_members_.clear();
-    }
+    cached_members_.assign(members->begin(), members->end());
     cache_heads();
     file_ref_ = file;
     snapshot_ = std::move(snapshot);
@@ -2063,7 +2068,28 @@ bool GzipIndexer::exists() const {
     return found.has_value() && *found;
 }
 
-bool GzipIndexer::need_rebuild() const {
+namespace {
+
+struct IndexedFile {
+    trace::index::Snapshot snapshot;
+    // None when the index does not hold the file.
+    dstd::Optional<trace::index::FileRef> file;
+};
+
+dstd::Result<IndexedFile> open_indexed(dstd::PathView index_path,
+                                       dstd::StringView logical_path) {
+    const auto opened = trace::index::Index::open(index_path);
+    if (!opened) return opened.error();
+    auto snapshot = opened->snapshot();
+    if (!snapshot) return snapshot.error();
+    auto file = snapshot->file(logical_path);
+    if (!file) return file.error();
+    return IndexedFile{std::move(*snapshot), std::move(*file)};
+}
+
+}  // namespace
+
+dstd::Result<bool> GzipIndexer::need_rebuild() const {
     if (is_valid()) {
         return false;
     }
@@ -2072,11 +2098,9 @@ bool GzipIndexer::need_rebuild() const {
     }
 
     const auto stale = [&]() -> dstd::Result<bool> {
-        auto opened = trace::index::Index::open(index_path_);
-        if (!opened) return opened.error();
-        auto snapshot = opened->snapshot();
-        if (!snapshot) return snapshot.error();
-        const auto file = snapshot->file(gz_path_logical_path_);
+        const auto indexed = open_indexed(index_path_, gz_path_logical_path_);
+        if (!indexed) return indexed.error();
+        const auto& [snapshot, file] = *indexed;
         if (!file) {
             return true;
         }
@@ -2086,29 +2110,32 @@ bool GzipIndexer::need_rebuild() const {
             now.mtime = static_cast<std::uint64_t>(st.mtime);
             now.size = st.size;
         }
-        if (snapshot->freshness(gz_path_logical_path_, now) !=
+        if (snapshot.freshness(gz_path_logical_path_, now) !=
             trace::index::Freshness::Current) {
             return true;
         }
         // The stat check misses a same-size rewrite within one mtime second.
-        const auto stored_hash = trace::index::file_hash(*snapshot, *file);
+        const auto stored_hash = trace::index::file_hash(snapshot, *file);
         if (!stored_hash) {
             return true;
         }
-        const auto metadata = trace::index::file_metadata(*snapshot, *file);
+        const auto metadata = trace::index::file_metadata(snapshot, *file);
         if (!metadata) return metadata.error();
         if (!*metadata || (*metadata)->checkpoint_size == 0) {
             return true;
         }
-        return fileio::calculate_file_hash(gz_path_) != *stored_hash;
+        const auto hash = fileio::calculate_file_hash(gz_path_);
+        if (!hash) return hash.error();
+        return *hash != *stored_hash;
     }();
     if (!stale.has_value()) {
+        if (dstd::is_out_of_resources(stale.error())) return stale.error();
         // An unreadable index is stale because the rebuild rewrites it.
         DFTRACER_UTILS_LOG_WARN("Indexer: index {} is unreadable ({}); rebuild",
                                 index_path_, stale.error().format());
         return true;
     }
-    return *stale;
+    return stale;
 }
 
 dstd::PathView GzipIndexer::index_path() const { return index_path_; }
@@ -2125,17 +2152,15 @@ dstd::Result<void> GzipIndexer::load() const {
     if (cached_loaded_.load(std::memory_order_relaxed)) {
         return {};
     }
-    auto opened = trace::index::Index::open(index_path_);
-    if (!opened) return opened.error();
-    auto snapshot = opened->snapshot();
-    if (!snapshot) return snapshot.error();
-    const auto file = snapshot->file(gz_path_logical_path_);
+    auto indexed = open_indexed(index_path_, gz_path_logical_path_);
+    if (!indexed) return indexed.error();
+    auto& [snapshot, file] = *indexed;
     if (file) {
         store::FileMetadataResult metadata;
-        auto stored = trace::index::file_metadata(*snapshot, *file);
+        auto stored = trace::index::file_metadata(snapshot, *file);
         if (!stored) return stored.error();
         if (*stored) metadata = **stored;
-        auto members = trace::index::members(*snapshot, *file);
+        auto members = trace::index::members(snapshot, *file);
         if (!members) return members.error();
         cached_line_count_.store(metadata.line_count,
                                  std::memory_order_relaxed);
@@ -2148,8 +2173,8 @@ dstd::Result<void> GzipIndexer::load() const {
         cached_members_.assign(members->begin(), members->end());
         cache_heads();
     }
-    file_ref_ = file;
-    snapshot_ = std::move(*snapshot);
+    file_ref_ = std::move(file);
+    snapshot_ = std::move(snapshot);
     cached_loaded_.store(true, std::memory_order_release);
     return {};
 }

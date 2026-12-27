@@ -55,6 +55,9 @@ The ``dstd::ErrorEnum`` concept checks that ``error_info`` exists, so a code of 
 An error holds a pointer to its table entry, so making one costs no lookup.
 ``ErrorCode`` in ``common/error.h`` is the worked example: the core domain's table.
 
+A failed open or read with no file descriptor left is an error of the domain ``dftracer.utils.os`` with the name ``TOO_MANY_OPEN_FILES`` and the condition ``Io``.
+It says nothing about the file, so no reader takes that file as absent, empty or damaged: a query then gives this error and never a smaller result.
+
 .. mermaid::
 
    graph LR

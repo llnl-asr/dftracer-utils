@@ -2,9 +2,11 @@
 #ifndef DFTRACER_UTILS_TESTS_FEW_FILES_H
 #define DFTRACER_UTILS_TESTS_FEW_FILES_H
 
+#include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -22,7 +24,10 @@ class FewFiles {
         REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
         count_ = static_cast<std::int64_t>(low.rlim_cur);
     }
-    ~FewFiles() { ::setrlimit(RLIMIT_NOFILE, &old_); }
+    ~FewFiles() {
+        for (const int fd : held_) ::close(fd);
+        ::setrlimit(RLIMIT_NOFILE, &old_);
+    }
     FewFiles(const FewFiles&) = delete;
     FewFiles& operator=(const FewFiles&) = delete;
 
@@ -34,9 +39,18 @@ class FewFiles {
             if (::fcntl(static_cast<int>(fd), F_GETFD) == -1) ++free;
         return free;
     }
+    // Opens files until `left` more can be opened, and keeps them.
+    void leave(std::int64_t left) {
+        while (free_count() > left) {
+            const int fd = ::open("/dev/null", O_RDONLY);
+            REQUIRE(fd != -1);
+            held_.push_back(fd);
+        }
+    }
 
    private:
     rlimit old_{};
+    dftracer::utils::dstd::Vector<int> held_;
     std::int64_t count_ = 0;
 };
 

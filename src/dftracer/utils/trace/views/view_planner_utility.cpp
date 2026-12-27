@@ -139,7 +139,9 @@ coro::CoroTask<dstd::Result<ViewPlannerOutput>> ViewPlannerUtility::operator()(
                                              pruned->candidates.end());
             }
         }
-        const auto file = snapshot.file(get_logical_path(input.file_path));
+        const auto found = snapshot.file(get_logical_path(input.file_path));
+        if (!found) co_return read_failed(found.error());
+        const auto& file = *found;
         if (file && (!candidate_checkpoints.empty() || input.scan_all_chunks)) {
             auto listed = dftracer::utils::trace::index::spans(snapshot, *file);
             if (!listed) co_return read_failed(listed.error());

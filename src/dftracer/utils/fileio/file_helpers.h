@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace dftracer::utils::fileio {
 
 dstd::String get_logical_path(dstd::PathView path);
 time_t get_file_modification_time(dstd::PathView file_path);
-std::uint64_t calculate_file_hash(dstd::PathView file_path);
+dstd::Result<std::uint64_t> calculate_file_hash(dstd::PathView file_path);
 /// The same hash of an open file of `file_size` bytes.
 std::uint64_t calculate_file_hash(const dstd::File& file,
                                   std::uint64_t file_size);

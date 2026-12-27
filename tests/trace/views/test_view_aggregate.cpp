@@ -1913,7 +1913,7 @@ TEST_SUITE("View") {
         dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
         dstd::Path idx = determine_index_path(gz);
 
-        CHECK(View::from_file(dstd::Path(gz), idx).time_metric() ==
+        CHECK(ok(View::from_file(dstd::Path(gz), idx).time_metric()) ==
               trace::TimeMetric::Ns);
     }
 

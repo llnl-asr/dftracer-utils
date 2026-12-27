@@ -134,7 +134,12 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::Path> file_paths,
         source.mtime = static_cast<std::uint64_t>(
             fileio::get_file_modification_time(abs_path));
         source.size = fileio::file_size_bytes(abs_path);
-        source.hash = fileio::calculate_file_hash(abs_path);
+        const auto hash = fileio::calculate_file_hash(abs_path);
+        if (!hash) {
+            std::fprintf(stderr, "  WARN: %s\n", hash.error().c_str());
+            continue;
+        }
+        source.hash = *hash;
         auto build = opened->build(get_logical_path(abs_path), source);
         if (!build) {
             std::fprintf(stderr, "  WARN: index build failed for %s\n",

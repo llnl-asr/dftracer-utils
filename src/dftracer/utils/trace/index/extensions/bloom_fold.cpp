@@ -600,7 +600,9 @@ dstd::Result<void> BloomFold::end_write(trace::index::FileBuild& build,
     for (const auto& spilled : fs.spill.keys)
         write_absences(build, spilled, plan);
     fs.auto_chunks.clear();
-    const bool cataloged = writes_catalog();
+    const auto has_catalog = writes_catalog();
+    if (!has_catalog.has_value()) return has_catalog.error();
+    const bool cataloged = *has_catalog;
     if (cataloged) {
         auto joined = join_stored_catalog(fs);
         if (!joined) return joined;
@@ -633,7 +635,9 @@ coro::CoroTask<dstd::Result<void>> BloomFold::end_write(
         }
     }
     fs.auto_chunks.clear();
-    const bool cataloged = writes_catalog();
+    const auto has_catalog = writes_catalog();
+    if (!has_catalog.has_value()) co_return has_catalog.error();
+    const bool cataloged = *has_catalog;
     if (cataloged) {
         auto joined = join_stored_catalog(fs);
         if (!joined) co_return joined;
@@ -670,11 +674,11 @@ coro::CoroTask<dstd::Result<void>> BloomFold::end_write(
     co_return dstd::Result<void>{};
 }
 
-bool BloomFold::writes_catalog() const {
-    return continue_snapshot_ == nullptr ||
-           trace::index::extension_current(
-               *continue_snapshot_, *continue_file_,
-               trace::index::store::IndexExtension::Catalog);
+dstd::Result<bool> BloomFold::writes_catalog() const {
+    if (continue_snapshot_ == nullptr) return true;
+    return trace::index::read_extension_current(
+        *continue_snapshot_, *continue_file_,
+        trace::index::store::IndexExtension::Catalog);
 }
 
 dstd::Result<void> BloomFold::join_stored_catalog(FileState& fs) const {

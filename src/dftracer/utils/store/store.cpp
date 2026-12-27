@@ -22,6 +22,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
@@ -378,8 +379,9 @@ dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
         auto opened = open_lock();
         if (!opened) {
             return dstd::Unexpected<dstd::Error>(
-                dstd::Error::from_format<
+                dstd::reword_error<
                     "store: cannot open the publish lock {}: {}">(
+                    opened.error(),
                     detail::path_is_gone(opened.error())
                         ? dstd::Condition::NotFound
                         : dstd::Condition::Io,
@@ -923,8 +925,8 @@ class RootLocks {
     }
     static dstd::Error open_error(const dstd::Path& path,
                                   const dstd::Error& cause) {
-        return dstd::Error::from_format<
-            "store: cannot open the root lock {}: {}">(
+        return dstd::reword_error<"store: cannot open the root lock {}: {}">(
+            cause,
             detail::path_is_gone(cause) ? dstd::Condition::NotFound
                                         : dstd::Condition::Io,
             path.str(), cause.message());
@@ -1035,16 +1037,17 @@ dstd::Expected<bool, dstd::Error> create_root_locked(dstd::PathView dir) {
     const auto made = dstd::fs::create_directories(dir);
     if (!made.has_value()) {
         return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<
-                "store: cannot create the directory {}: {}">(
-                dstd::Condition::Io, dir.str(), made.error().message()));
+            dstd::reword_error<"store: cannot create the directory {}: {}">(
+                made.error(), dstd::Condition::Io, dir.str(),
+                made.error().message()));
     }
     // The id goes into the directory made here, by its descriptor.
     auto held = dstd::File::open(dir, dstd::OpenOptions{});
     if (!held) {
         return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<"store: cannot open the directory {}: {}">(
-                dstd::Condition::Io, dir.str(), held.error().message()));
+            dstd::reword_error<"store: cannot open the directory {}: {}">(
+                held.error(), dstd::Condition::Io, dir.str(),
+                held.error().message()));
     }
     detail::IdFile seen = detail::IdFile::Missing;
     detail::ensure_store_id(*held, &seen);
@@ -1870,9 +1873,9 @@ struct Store::State {
     open_snapshot_locked();
     dstd::Expected<dstd::SharedPtr<const engine::Snapshot>, dstd::Error>
     snapshot_locked();
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> foreign_files_locked()
-        const;
-    void refresh_if_changed_locked();
+    using ForeignFiles = dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>>;
+    dstd::Expected<ForeignFiles, dstd::Error> foreign_files_locked() const;
+    dstd::Expected<void, dstd::Error> refresh_if_changed_locked();
     dstd::Expected<dstd::SharedPtr<const engine::Snapshot>, dstd::Error>
     snapshot();
     void bump_version();
@@ -2161,8 +2164,8 @@ dstd::Expected<void, dstd::Error> Store::State::open_lock_file() {
          .creation = dstd::Creation::OpenExisting});
     if (!opened) {
         return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<
-                "store: cannot open the publish lock of {}: {}">(
+            dstd::reword_error<"store: cannot open the publish lock of {}: {}">(
+                opened.error(),
                 detail::path_is_gone(opened.error()) ? dstd::Condition::NotFound
                                                      : dstd::Condition::Io,
                 dir.str(), opened.error().message()));
@@ -2290,9 +2293,10 @@ dstd::Expected<void, dstd::Error> Store::State::recheck_root(
              .creation = dstd::Creation::IfNeeded});
         if (!made) {
             return dstd::Unexpected<dstd::Error>(
-                dstd::Error::from_format<
+                dstd::reword_error<
                     "store: cannot make the publish lock of {}: {}">(
-                    dstd::Condition::Io, dir.str(), made.error().message()));
+                    made.error(), dstd::Condition::Io, dir.str(),
+                    made.error().message()));
         }
         made->close().discard();
         return {};
@@ -2321,7 +2325,7 @@ Store::State::open_fenced() {
     // The view reads the root this store holds by descriptor, so a fence
     // never reads another store made at the path.
     auto base = dstd::Dir::open_fd(dir_hold.native_handle());
-    if (!base) return dstd::Unexpected<dstd::Error>(base.error());
+    if (!base) return engine::open_error(dir.view(), base.error());
     auto opened = engine::Snapshot::open(
         dir.str(), verified,
         dstd::make_shared<const dstd::Dir>(std::move(*base)));
@@ -2632,6 +2636,8 @@ Store::State::get_or_open(dstd::PathView dir) {
     if (!locks) {
         // A reader of a root in a directory it cannot write takes no lock;
         // it never writes, so no change of its is cut by a replace.
+        if (dstd::is_out_of_resources(locks.error()))
+            return dstd::Unexpected<dstd::Error>(locks.error());
         const auto there = dstd::fs::is_directory(key.view());
         if (!there.has_value() || !*there) {
             return dstd::Unexpected<dstd::Error>(locks.error());
@@ -2645,8 +2651,9 @@ Store::State::get_or_open(dstd::PathView dir) {
     auto held = dstd::File::open(key.view(), dstd::OpenOptions{});
     if (!held) {
         return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<"store: cannot open the directory {}: {}">(
-                dstd::Condition::Io, key.str(), held.error().message()));
+            dstd::reword_error<"store: cannot open the directory {}: {}">(
+                held.error(), dstd::Condition::Io, key.str(),
+                held.error().message()));
     }
     auto identity = held->stat();
     if (!identity) return dstd::Unexpected<dstd::Error>(identity.error());
@@ -2782,13 +2789,21 @@ Store::State::snapshot_locked() {
     return held;
 }
 
-dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>>
+dstd::Expected<Store::State::ForeignFiles, dstd::Error>
 Store::State::foreign_files_locked() const {
-    dstd::Vector<dstd::Pair<dstd::String, std::uint64_t>> files;
+    ForeignFiles files;
     const auto opened = dstd::Dir::open(dir.view());
-    if (!opened) return files;
+    if (!opened) {
+        if (dstd::is_out_of_resources(opened.error()))
+            return engine::open_error(dir.view(), opened.error());
+        return files;
+    }
     auto listing = opened->entries();
-    if (!listing) return files;
+    if (!listing) {
+        if (dstd::is_out_of_resources(listing.error()))
+            return engine::open_error(dir.view(), listing.error());
+        return files;
+    }
     const dstd::StringView own =
         writer ? writer->path().filename() : dstd::StringView();
     for (const dstd::DirEntry& entry : *listing) {
@@ -2804,7 +2819,7 @@ Store::State::foreign_files_locked() const {
     return files;
 }
 
-void Store::State::refresh_if_changed_locked() {
+dstd::Expected<void, dstd::Error> Store::State::refresh_if_changed_locked() {
     static const std::uint64_t interval_ms =
         common::Env::get<std::uint64_t>(
             common::constants::indexer::INDEX_STORE_REFRESH_MS_ENV)
@@ -2812,17 +2827,19 @@ void Store::State::refresh_if_changed_locked() {
     const auto now = dstd::steady_now();
     if (interval_ms > 0 && foreign_checked.time_since_epoch().count() != 0 &&
         now - foreign_checked < std::chrono::milliseconds(interval_ms)) {
-        return;
+        return {};
     }
+    auto files = foreign_files_locked();
+    if (!files) return dstd::Unexpected<dstd::Error>(files.error());
     foreign_checked = now;
     if (interval_ms > 0) {
         next_look.store(dstd::steady_now_ns() + interval_ms * 1000000ULL,
                         std::memory_order_release);
     }
-    auto files = foreign_files_locked();
-    if (files == foreign_seen) return;
-    foreign_seen = std::move(files);
+    if (*files == foreign_seen) return {};
+    foreign_seen = std::move(*files);
     ++version;
+    return {};
 }
 
 dstd::Expected<dstd::SharedPtr<const engine::Snapshot>, dstd::Error>
@@ -2842,7 +2859,8 @@ Store::State::snapshot() {
         adopt_marker(false);
     }
     std::lock_guard<std::mutex> lock(mutex);
-    refresh_if_changed_locked();
+    if (auto looked = refresh_if_changed_locked(); !looked)
+        return dstd::Unexpected<dstd::Error>(looked.error());
     auto opened = snapshot_locked();
     if (!opened) return opened;
     std::unique_lock<std::shared_mutex> publish(published_mutex);
@@ -2972,9 +2990,13 @@ struct Store::State::PlainChange final : Store::State::Change {
                 // A copy it starts holds none of the erased keys. In a
                 // namespace that is not shared, a current copy elsewhere
                 // keeps them.
-                if (!spec.shared && view.copy_info(spec, batch.scope_).state ==
-                                        ScopeState::Ready) {
-                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
+                if (!spec.shared) {
+                    const CopyInfo copied = view.copy_info(spec, batch.scope_);
+                    if (copied.error)
+                        return dstd::Unexpected<dstd::Error>(*copied.error);
+                    if (copied.state == ScopeState::Ready)
+                        return dstd::Unexpected<dstd::Error>(
+                            foreign_copy_error());
                 }
                 batch.erases_.clear();
             }
@@ -3143,9 +3165,12 @@ struct Store::State::LiveErase final : Store::State::Change {
         const dstd::Optional<std::uint32_t> live =
             writer->live_copy(id, scope, &unannounced);
         if (!live) {
-            if (!spec.shared &&
-                view->copy_info(spec, scope).state == ScopeState::Ready) {
-                return dstd::Unexpected<dstd::Error>(foreign_copy_error());
+            if (!spec.shared) {
+                const CopyInfo copied = view->copy_info(spec, scope);
+                if (copied.error)
+                    return dstd::Unexpected<dstd::Error>(*copied.error);
+                if (copied.state == ScopeState::Ready)
+                    return dstd::Unexpected<dstd::Error>(foreign_copy_error());
             }
             return Step::Skip;
         }
@@ -3950,6 +3975,7 @@ Store::State::copy_scopes_task(dstd::SharedPtr<State> self, Snapshot from,
         const engine::Snapshot& content = copy.keeps_own ? old : source;
         copies.push_back(content.copy_info(copy.spec, copy.scope));
         const CopyInfo& info = copies.back();
+        if (info.error) co_return Failure(*info.error);
         auto mark = old.scope_mark(copy.spec, copy.scope);
         if (!mark) co_return Failure(mark.error());
         auto newest = source.highest_generation(copy.spec, copy.scope);
@@ -4264,7 +4290,9 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::publish_owned(
     for (const OwnedPublish& owned : targets) {
         if (owned.target.ns == nullptr || owned.target.scope == nullptr) {
             return State::failed_task(
-                dstd::Error(dstd::Condition::InvalidArgument));
+                dstd::Error::from_format<
+                    "store: a publish needs a namespace and a scope">(
+                    dstd::Condition::InvalidArgument));
         }
     }
     dstd::Vector<State::GroupWork> work(1);
@@ -4379,8 +4407,7 @@ dstd::Expected<void, dstd::Error> Store::refresh() {
     memory::detail::Scope in_pool(*state_->pool);
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->foreign_checked = {};
-    state_->refresh_if_changed_locked();
-    return {};
+    return state_->refresh_if_changed_locked();
 }
 
 dstd::Expected<Snapshot, dstd::Error> Store::snapshot() {

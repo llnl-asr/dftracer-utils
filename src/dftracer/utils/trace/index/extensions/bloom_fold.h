@@ -467,7 +467,7 @@ class BloomFold : public trace::views::detail::Fold {
     // False for an append to a file with no current catalog: the new members
     // alone would miss the paths only the old ones hold, so the stored one is
     // dropped instead.
-    bool writes_catalog() const;
+    dstd::Result<bool> writes_catalog() const;
     void encode_job(ChunkJob& job) const;
     static coro::CoroTask<void> encode_task(const BloomFold* fold,
                                             ChunkJob* job);

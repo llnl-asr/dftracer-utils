@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -218,7 +219,9 @@ ReadWindow read_window(const ReadConfig& config) {
 dstd::Result<dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>>
 indexed_spans(const trace::index::Snapshot& snapshot,
               dstd::PathView file_path) {
-    const auto file = snapshot.file(fileio::get_logical_path(file_path));
+    const auto found = snapshot.file(fileio::get_logical_path(file_path));
+    if (!found) return found.error();
+    const auto& file = *found;
     if (!file)
         return dstd::Optional<dstd::Vector<trace::index::gzip::ChunkSpan>>{};
     auto spans = trace::index::spans(snapshot, *file);
@@ -525,7 +528,13 @@ TraceReader::TraceReader(TraceReaderConfig config)
 }
 
 void TraceReader::probe_index() {
-    format_ = CheckpointIndexerFactory::detect_format(config_.file_path);
+    const auto format =
+        CheckpointIndexerFactory::detect_format(config_.file_path);
+    if (!format) {
+        probe_error_ = format.error();
+        return;
+    }
+    format_ = *format;
     index_path_ = trace::internal::determine_index_path(config_.file_path,
                                                         config_.index_dir);
     if (format_ == common::ArchiveFormat::Gzip) {
@@ -544,15 +553,23 @@ void TraceReader::probe_index() {
     if (has_index_) {
         auto snapshot =
             dftracer::utils::trace::index::plan::open_snapshot(index_path_);
-        if (snapshot) {
+        if (!snapshot) {
+            if (dstd::is_out_of_resources(snapshot.error()))
+                probe_error_ = snapshot.error();
+        } else {
+            const auto logical = fileio::get_logical_path(config_.file_path);
+            // Read first: a lookup that fails is not a file with no index.
+            if (const auto held = snapshot->file(logical); !held) {
+                probe_error_ = held.error();
+                return;
+            }
             dftracer::utils::common::InputFileStat st;
             dftracer::utils::trace::index::SourceStat now;
             if (dftracer::utils::common::stat_input(config_.file_path, st)) {
                 now.mtime = static_cast<std::uint64_t>(st.mtime);
                 now.size = st.size;
             }
-            if (snapshot->freshness(fileio::get_logical_path(config_.file_path),
-                                    now) !=
+            if (snapshot->freshness(logical, now) !=
                 dftracer::utils::trace::index::Freshness::Current) {
                 has_index_ = false;
             }

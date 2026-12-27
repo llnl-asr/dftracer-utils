@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -1072,6 +1073,118 @@ TEST_CASE("io op: a sequential file write ends while the pool thread is busy") {
     CHECK(ends_while_pool_busy(IoOpKind::Write, 0, 2000, written));
     CHECK(written == 4);
 }
+
+TEST_CASE("io op: a sequential read that fails in part repeats no bytes") {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    // Not the temp directory, which can be tmpfs: it moves the position.
+    const dstd::Path& disk = common::local_spill_root();
+    if (disk.empty()) {
+        MESSAGE("skipped: needs a local disk");
+        return;
+    }
+    TempFile file(disk.c_str());
+    char pages[4][PAGE_BYTES];
+    for (int i = 0; i < 4; ++i) std::memset(pages[i], 'a' + i, PAGE_BYTES);
+    REQUIRE(::pwrite(file.fd(), pages, sizeof(pages), 0) ==
+            static_cast<ssize_t>(sizeof(pages)));
+    REQUIRE(::fsync(file.fd()) == 0);
+    // Has a size and no space on the disk.
+    TempFile sparse(disk.c_str());
+    REQUIRE(::ftruncate(sparse.fd(), sizeof(pages)) == 0);
+    // The kernel copies one page and then meets memory it may not write, as it
+    // meets a bad sector.
+    const auto step = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    REQUIRE(step >= PAGE_BYTES);
+    void* const memory = ::mmap(nullptr, 2 * step, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(memory != MAP_FAILED);
+    char* const closed = static_cast<char*>(memory) + step;
+    REQUIRE(::mprotect(closed, step, PROT_NONE) == 0);
+    char* const target = closed - PAGE_BYTES;
+    for (const bool is_vectored : {false, true}) {
+        CAPTURE(is_vectored);
+        REQUIRE(::lseek(file.fd(), 0, SEEK_SET) == 0);
+        ssize_t first = 0;
+        ssize_t second = 0;
+        char next = 0;
+        const auto read_twice = [&]() -> coro::CoroTask<void> {
+            struct iovec part{target, 2 * PAGE_BYTES};
+            struct iovec rest{&next, 1};
+            if (is_vectored) {
+                first = co_await runtime::io::readv(file.fd(), &part, 1);
+                second = co_await runtime::io::readv(file.fd(), &rest, 1);
+            } else {
+                first = co_await runtime::io::read(file.fd(), target,
+                                                   2 * PAGE_BYTES);
+                second = co_await runtime::io::read(file.fd(), &next, 1);
+            }
+        };
+        Runtime rt = make_runtime(runtime::io::IoBackendType::IoUring);
+        dftu_utils_test::ok(rt.block_on(read_twice()));
+        CHECK(first == static_cast<ssize_t>(PAGE_BYTES));
+        CHECK(second == 1);
+        CHECK(next == 'b');
+
+        const auto read_sparse = [&]() -> coro::CoroTask<void> {
+            struct iovec part{target, 2 * PAGE_BYTES};
+            if (is_vectored)
+                first = co_await runtime::io::readv(sparse.fd(), &part, 1);
+            else
+                first = co_await runtime::io::read(sparse.fd(), target,
+                                                   2 * PAGE_BYTES);
+        };
+        REQUIRE(::lseek(sparse.fd(), 0, SEEK_SET) == 0);
+        dftu_utils_test::ok(rt.block_on(read_sparse()));
+        CHECK(first == static_cast<ssize_t>(PAGE_BYTES));
+        CHECK(::lseek(sparse.fd(), 0, SEEK_CUR) ==
+              static_cast<off_t>(PAGE_BYTES));
+    }
+    ::munmap(memory, 2 * step);
+}
+
+#ifdef __linux__
+TEST_CASE("io op: sequential direct reads reach the end of the file") {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    const dstd::Path& disk = common::local_spill_root();
+    if (disk.empty()) {
+        MESSAGE("skipped: needs a local disk");
+        return;
+    }
+    TempDir dir(disk);
+    const dstd::Path path = dir.join("direct");
+    alignas(PAGE_BYTES) static char page[PAGE_BYTES];
+    const dstd::String text(3 * PAGE_BYTES, 'd');
+    write_text(path, text);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        MESSAGE("skipped: the file system has no direct reads");
+        return;
+    }
+    ssize_t total = 0;
+    ssize_t last = 0;
+    const auto read_all = [&]() -> coro::CoroTask<void> {
+        // Bounded, so a position that never moves cannot hang the test.
+        for (int i = 0; i < 10; ++i) {
+            last = co_await runtime::io::read(fd, page, sizeof(page));
+            if (last <= 0) break;
+            total += last;
+        }
+    };
+    {
+        Runtime rt = make_runtime(runtime::io::IoBackendType::IoUring);
+        dftu_utils_test::ok(rt.block_on(read_all()));
+    }
+    ::close(fd);
+    CHECK(last == 0);
+    CHECK(total == static_cast<ssize_t>(text.size()));
+}
+#endif
 
 TEST_CASE(
     "io op: a masked kind is not a ring opcode, and the others follow the "

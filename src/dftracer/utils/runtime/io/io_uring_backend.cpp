@@ -609,20 +609,44 @@ bool runs_on_worker_ring(IoOpKind kind) noexcept {
     }
 }
 
-// Every other descriptor that can be written fails with ENOTTY. The kernel
-// answers this one itself: no file system or driver runs, no lock is taken and
-// no event is raised, so unlike fstat, statx and lseek it cannot wait.
-bool is_regular_file(int fd) noexcept {
+// The disk space of a regular file, or -1. Every other descriptor that can be
+// read or written fails with ENOTTY. The kernel answers this one itself: no
+// file system or driver runs, no lock is taken and no event is raised, so
+// unlike fstat, statx and lseek it cannot wait.
+loff_t regular_file_space(int fd) noexcept {
     loff_t bytes = 0;
-    return ::ioctl(fd, FIOQSIZE, &bytes) == 0;
+    return ::ioctl(fd, FIOQSIZE, &bytes) == 0 ? bytes : -1;
 }
 
-// The ring leaves the file position where it was when a write moves some bytes
-// and then meets an error, such as a full disk, so the next write would land on
-// them. write(2) moves it.
-bool writes_at_file_position(const IoOp& op) noexcept {
-    return (op.kind == IoOpKind::Write || op.kind == IoOpKind::Writev) &&
-           is_regular_file(op.handle);
+// Whether a regular file holds bytes to read. A sparse file and one not yet on
+// the disk have no space. For these the kernel gives the size less the
+// position, cut to an int, also with no wait. That is below zero for a kernel
+// stream that moves its position and has no size, such as trace_pipe_raw.
+bool holds_bytes(int fd) noexcept {
+    const loff_t space = regular_file_space(fd);
+    if (space != 0) return space > 0;
+    int left = 0;
+    return ::ioctl(fd, FIONREAD, &left) == 0 && left > 0;
+}
+
+// The ring leaves the file position where it was after a direct read, and when
+// an operation moves some bytes and then meets an error, such as a full disk or
+// a bad sector. The next one would then repeat them. read(2) and write(2) move
+// it.
+bool moves_file_position(const IoOp& op) noexcept {
+    switch (op.kind) {
+        case IoOpKind::Write:
+        case IoOpKind::Writev:
+            return regular_file_space(op.handle) >= 0;
+        case IoOpKind::Read:
+        case IoOpKind::Readv:
+            // A kernel stream such as /proc/kmsg or trace_pipe is a regular
+            // file of no size, and only the ring can cancel a read that waits
+            // on it.
+            return holds_bytes(op.handle);
+        default:
+            return false;
+    }
 }
 
 void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
@@ -891,8 +915,8 @@ IoUringBackend::IoUringBackend(std::size_t pool_size,
                                std::uint64_t masked_kinds,
                                unsigned sq_poll_idle_ms)
     : ThreadPoolFileOps(pool_size, 0, pool_options),
-      file_writes_(pool_size, 0,
-                   {.eager = false, .keepalive = pool_options.keepalive}),
+      position_ops_(pool_size, 0,
+                    {.eager = false, .keepalive = pool_options.keepalive}),
       masked_features_(masked_features),
       masked_kinds_(masked_kinds),
       sq_poll_idle_ms_(sq_poll_idle_ms) {}
@@ -1025,7 +1049,7 @@ void IoUringBackend::stop() {
     wake();
     if (thread_.joinable()) thread_.join();
     pool_.stop();
-    file_writes_.stop();
+    position_ops_.stop();
     ring_.destroy();
     wake_fd_.reset();
     // Every worker has detached. Iterative, as the chain can be long.
@@ -1044,11 +1068,11 @@ std::size_t IoUringBackend::in_flight() const {
         total += worker->in_flight.load(std::memory_order_acquire);
     }
     return total + in_flight_.load(std::memory_order_acquire) +
-           ThreadPoolFileOps::in_flight() + file_writes_.tracked();
+           ThreadPoolFileOps::in_flight() + position_ops_.tracked();
 }
 
 bool IoUringBackend::grow_threads(std::size_t threads, bool eager) {
-    file_writes_.grow(threads, false);
+    position_ops_.grow(threads, false);
     return ThreadPoolFileOps::grow_threads(threads, eager);
 }
 
@@ -1313,9 +1337,9 @@ void IoUringBackend::submit(IoOp& op) {
         ThreadPoolFileOps::submit(op);
         return;
     }
-    if (writes_at_file_position(op)) {
+    if (moves_file_position(op)) {
         // A process at its thread limit still has the shared pool.
-        IoThreadPool& pool = file_writes_.start() ? file_writes_ : pool_;
+        IoThreadPool& pool = position_ops_.start() ? position_ops_ : pool_;
         pool.begin_tracked();
         pool.submit([&pool, &op] {
             op.result = run_blocking(op);

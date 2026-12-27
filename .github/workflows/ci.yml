@@ -1,7 +1,12 @@
 name: CI
 
-# `full` adds the heavy jobs: each night, with the `ci:full` label, or for a `risky` path.
+# A pull request runs what finds most bugs per minute, plus two jobs for a `risky` path.
+# A push to develop tests the merged result on one platform. `full` runs everything:
+# each night, or with the `ci:full` label.
 on:
+  push:
+    branches: [develop]
+    paths-ignore: ['**.md', 'docs/**/*.rst']
   pull_request:
     branches: [main, develop]
     types: [opened, reopened, synchronize, ready_for_review]
@@ -29,17 +34,18 @@ jobs:
     timeout-minutes: 10
     outputs:
       full: ${{ steps.tier.outputs.full }}
-      code: ${{ steps.tier.outputs.full == 'true' || steps.filter.outputs.code == 'true' }}
-      web: ${{ steps.tier.outputs.full == 'true' || steps.filter.outputs.web == 'true' }}
-      # Only Python files changed: one x86 and one macOS shard, the wheels and no C++-only jobs.
-      python_only: ${{ steps.tier.outputs.full != 'true' && steps.filter.outputs.code == 'true' && steps.native.outputs.native != 'true' }}
+      code: ${{ steps.tier.outputs.code }}
+      web: ${{ steps.tier.outputs.web }}
+      wheels: ${{ steps.tier.outputs.wheels }}
+      native: ${{ steps.tier.outputs.native }}
+      risky: ${{ steps.tier.outputs.risky }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - uses: dorny/paths-filter@v4.0.3
         id: filter
-        if: ${{ !inputs.full }}
+        if: ${{ !inputs.full && github.event_name != 'push' }}
         with:
           filters: |
             code:
@@ -55,9 +61,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/wheel.yml'
               - '.github/workflows/test.yml'
-              - '.github/workflows/deps.yml'
-              - '.github/workflows/valgrind.yml'
-              - '.github/workflows/ubsan.yml'
+              - '.github/workflows/sanitizers.yml'
               - '.github/workflows/full.yml'
               - '.github/actions/**'
               - 'scripts/**'
@@ -70,21 +74,17 @@ jobs:
               - 'web/**'
               - '.github/workflows/ci.yml'
             risky:
-              - '{include/dftracer/utils,src/dftracer/utils,tests}/{memory,coro,runtime,store}/**'
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/{memory,coro,runtime,store,fileio}/**'
               - '{include/dftracer/utils,src/dftracer/utils,tests}/{common,dataframe}/**/*{spill,memory}*'
-              - '{include/dftracer/utils,src/dftracer/utils,tests}/dataframe/**/*{group,agg}*'
-              - 'src/dftracer/utils/dataframe/agg/**'
-              - 'src/dftracer/utils/dataframe/{grace_join,parallel}*'
-              - 'tests/dataframe/*parallel*'
               - 'tests/dataframe/test_cap_gaps.cpp'
-              - 'cmake/modules/{Dependencies,Sanitizer}.cmake'
-              - 'tests/valgrind/**'
-              - '.github/workflows/{package,valgrind}.yml'
+              - 'tests/trace/**/*memory*'
+              - 'cmake/**'
+              - '.github/workflows/{test,sanitizers}.yml'
       # A file matches only when it matches every pattern, so `native` is any
       # change outside the Python package, its tests and the docs.
       - uses: dorny/paths-filter@v4.0.3
         id: native
-        if: ${{ !inputs.full }}
+        if: ${{ !inputs.full && github.event_name != 'push' }}
         with:
           predicate-quantifier: every
           filters: |
@@ -97,15 +97,36 @@ jobs:
       - name: Pick the tier
         id: tier
         env:
-          FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'ci:full') || steps.filter.outputs.risky == 'true' }}
-        run: echo "full=$FULL" >> "$GITHUB_OUTPUT"
+          FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          CODE: ${{ steps.filter.outputs.code }}
+          WEB: ${{ steps.filter.outputs.web }}
+          NATIVE: ${{ steps.native.outputs.native }}
+          RISKY: ${{ steps.filter.outputs.risky }}
+        run: |
+          if [ "$FULL" = true ]; then
+            CODE=true WEB=true NATIVE=true RISKY=true
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            CODE=true WEB=false NATIVE=false RISKY=false
+          elif [ "$CODE" != true ]; then
+            NATIVE=false RISKY=false
+          fi
+          wheels=$CODE
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$FULL" != true ]; then wheels=false; fi
+          {
+            echo "full=$FULL"
+            echo "code=$CODE"
+            echo "web=$WEB"
+            echo "wheels=$wheels"
+            echo "native=$NATIVE"
+            echo "risky=$RISKY"
+          } | tee -a "$GITHUB_OUTPUT"
 
   # The plugin ABI must not lose a line that a released tag published unless
   # the abi major in VERSION moved. fetch-depth 0 brings the tags it compares
   # against; ctest `plugin_abi_manifest` guards the rest of the work.
   abi-manifest:
     needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -116,50 +137,9 @@ jobs:
       - name: Diff the plugin ABI manifest against the newest tag
         run: python3 scripts/check_plugin_abi_manifest_diff.py
 
-  # Tier 1, per platform: the dependency installs. Each platform's tests start
-  # when its own installs are done, not when every platform's are.
-  deps-ubuntu-22-04:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/deps.yml
-    secrets: inherit
-    with:
-      os: ubuntu-22.04
-
-  deps-ubuntu-22-04-arm:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/deps.yml
-    secrets: inherit
-    with:
-      os: ubuntu-22.04-arm
-
-  deps-ubuntu-24-04:
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/deps.yml
-    secrets: inherit
-    with:
-      os: ubuntu-24.04
-
-  deps-macos:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/deps.yml
-    secrets: inherit
-    with:
-      os: macos-latest
-
+  # The C++ tests are left out when only Python files changed.
   test-ubuntu-22-04:
-    needs: [changes, deps-ubuntu-22-04, web]
+    needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     permissions:
       contents: read
@@ -168,11 +148,23 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04
-      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3,4]' }}
-      shards: 4
+      suites: ${{ (needs.changes.outputs.native == 'true' || github.event_name == 'push') && '["cpp","python"]' || '["python"]' }}
+
+  coverage-ubuntu-22-04:
+    needs: [changes, web]
+    if: needs.changes.outputs.full == 'true'
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+    with:
+      os: ubuntu-22.04
+      suites: '["cpp","python"]'
+      coverage: true
 
   test-single-ubuntu-22-04:
-    needs: [changes, deps-ubuntu-22-04, web]
+    needs: [changes, web]
     if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
@@ -241,9 +233,10 @@ jobs:
           ulimit -c unlimited || true
           make test-single
 
+  # The wheels run the Python tests on ARM and macOS.
   test-ubuntu-22-04-arm:
-    needs: [changes, deps-ubuntu-22-04-arm, web]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
+    needs: [changes, web]
+    if: needs.changes.outputs.native == 'true'
     permissions:
       contents: read
       actions: write
@@ -251,11 +244,9 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04-arm
-      shard_list: ${{ needs.changes.outputs.full == 'true' && '[1,2,3]' || '[1]' }}
-      shards: ${{ needs.changes.outputs.full == 'true' && 3 || 1 }}
 
   test-ubuntu-24-04:
-    needs: [changes, deps-ubuntu-24-04, web]
+    needs: [changes, web]
     if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
@@ -264,12 +255,11 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-24.04
-      shard_list: '[1,2,3]'
-      shards: 3
+      suites: '["cpp","python"]'
 
   test-macos:
-    needs: [changes, deps-macos, web]
-    if: needs.changes.outputs.code == 'true'
+    needs: [changes, web]
+    if: needs.changes.outputs.risky == 'true'
     permissions:
       contents: read
       actions: write
@@ -277,32 +267,30 @@ jobs:
     secrets: inherit
     with:
       os: macos-latest
-      shard_list: ${{ needs.changes.outputs.python_only == 'true' && '[1]' || '[1,2,3,4]' }}
-      shards: 4
 
-  valgrind:
-    needs: [changes, deps-ubuntu-24-04, web]
-    if: needs.changes.outputs.full == 'true'
+  sanitizers:
+    needs: [changes, web]
+    if: needs.changes.outputs.risky == 'true'
     permissions:
       contents: read
-      actions: write
-    uses: ./.github/workflows/valgrind.yml
+      actions: read
+    uses: ./.github/workflows/sanitizers.yml
     secrets: inherit
 
   ubsan:
-    needs: [changes, deps-ubuntu-24-04, web]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.python_only != 'true'
+    needs: [changes, web]
+    if: needs.changes.outputs.full == 'true'
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/ubsan.yml
     secrets: inherit
     with:
-      long: ${{ needs.changes.outputs.full == 'true' }}
+      long: true
 
   coverage-finish:
-    needs: [test-ubuntu-22-04, test-ubuntu-22-04-arm, test-ubuntu-24-04, test-macos]
-    if: ${{ !cancelled() && needs.test-ubuntu-22-04.result != 'skipped' }}
+    needs: coverage-ubuntu-22-04
+    if: ${{ !cancelled() && needs.coverage-ubuntu-22-04.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -369,23 +357,26 @@ jobs:
     permissions:
       contents: read
     needs: [changes, web]
-    if: needs.changes.outputs.code == 'true'
-    # The oldest Python brings the oldest pandas and numpy, the newest brings the newest.
+    if: needs.changes.outputs.wheels == 'true'
+    # A pull request takes the oldest Python here and the newest on ARM: they bring the
+    # oldest and the newest pandas and numpy.
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
-      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310","315"]' }}
+      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310"]' }}
     secrets: inherit
 
   wheel-linux-arm:
     permissions:
       contents: read
     needs: [changes, web]
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.wheels == 'true'
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04-arm
+      warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
+      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["315"]' }}
     secrets: inherit
 
   package-linux:
@@ -403,9 +394,26 @@ jobs:
     permissions:
       contents: read
     needs: [changes, web]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.wheels == 'true'
     uses: ./.github/workflows/wheel.yml
     with:
       os: macos-15
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
     secrets: inherit
+
+  # The one check that a pull request needs. A job that this change does not need is
+  # skipped; a job that got no machine is "abandoned", which GitHub does not show as red.
+  # Only for pull requests: restart.yml takes a red job in the night for a real failure.
+  summary:
+    name: Summary
+    needs: [changes, abi-manifest, test-ubuntu-22-04, coverage-ubuntu-22-04, test-single-ubuntu-22-04, test-ubuntu-22-04-arm, test-ubuntu-24-04, test-macos, sanitizers, ubsan, coverage-finish, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
+    if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Every job passed or was not needed
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS" >/dev/null

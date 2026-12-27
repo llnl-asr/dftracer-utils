@@ -145,7 +145,8 @@ before-test = [
 test-command = "pytest -n auto --maxprocesses 4 --dist loadfile {project}/tests"
 test-requires = "pytest numpy pandas pyarrow pytz>=2024.1,<2026"
 # The tests download tools with uvx, and a Linux container has no runner environment.
-test-environment = { UV_HTTP_RETRIES = "6" }
+# The pylint count reads only source text, so one normal test job is enough.
+test-environment = { UV_HTTP_RETRIES = "6", DFTRACER_UTILS_SKIP_PYLINT = "1" }
 
 # @note: enable this if you are using nix, see issue https://github.com/matthew-brett/delocate/issues/247
 # [tool.cibuildwheel.macos]

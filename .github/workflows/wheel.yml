@@ -67,7 +67,7 @@ jobs:
 
   rest:
     needs: warm
-    if: ${{ !cancelled() && inputs.rest != '[]' }}
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.warm.result) && inputs.rest != '[]' }}
     name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ matrix.python }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90
@@ -128,6 +128,8 @@ jobs:
           command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
           printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
       - name: Run the Python tests
+        env:
+          DFTRACER_UTILS_SKIP_PYLINT: "1"
         run: |
           scripts/ci/check_wheel_pair.sh "${{ matrix.python }}" shipped/*.whl
           uv pip install --python .pair/bin/python -r pyproject.toml --extra dev

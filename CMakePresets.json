@@ -277,7 +277,7 @@
         "DFTRACER_UTILS_MEMORY_EXIT_CHECK": "1"
       },
       "execution": {
-        "jobs": 0
+        "jobs": 4
       },
       "output": {
         "outputOnFailure": true
@@ -292,7 +292,7 @@
         "DFTRACER_UTILS_MEMORY_EXIT_CHECK": "1"
       },
       "execution": {
-        "jobs": 0
+        "jobs": 4
       },
       "output": {
         "outputOnFailure": true
@@ -306,7 +306,7 @@
         "DFTRACER_UTILS_ELASTIC": "0"
       },
       "execution": {
-        "jobs": 0
+        "jobs": 4
       },
       "output": {
         "outputOnFailure": true

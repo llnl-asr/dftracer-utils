@@ -12,6 +12,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 TYPING_DIR = Path(__file__).parent / "typing"
 
+# Pinned, so a new release of a checker cannot turn CI red.
+TY = "ty@1.5.0"
+MYPY = "mypy@2.5.0"
+
 requires_uvx = pytest.mark.skipif(
     shutil.which("uvx") is None, reason="uvx not available to run the type checkers"
 )
@@ -28,9 +32,7 @@ def wrong_lines(wrong: Path, marker: str = "#") -> int:
 
 
 def run_ty(path: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["uvx", "ty", "check", str(path)], capture_output=True, text=True, cwd=ROOT
-    )
+    return subprocess.run(["uvx", TY, "check", str(path)], capture_output=True, text=True, cwd=ROOT)
 
 
 def run_mypy(tmp_path: Path, *paths: Path, extra=()) -> subprocess.CompletedProcess:
@@ -39,7 +41,7 @@ def run_mypy(tmp_path: Path, *paths: Path, extra=()) -> subprocess.CompletedProc
         [
             "uvx",
             *(extra or ("--python", sys.executable)),
-            "mypy",
+            MYPY,
             "--strict",
             "--cache-dir",
             str(tmp_path / "mypy_cache"),

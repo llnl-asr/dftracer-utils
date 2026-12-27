@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from . import typing_common as tc
+
 _ROOT = Path(__file__).resolve().parents[2]
 _TYPING_DIR = Path(__file__).parent / "typing"
 _SAMPLE = _TYPING_DIR / "udf_typed_sample.py"
@@ -31,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 def _ty(path: Path) -> subprocess.CompletedProcess:
     # The fixtures import numpy, so ty reads the interpreter that runs the tests.
     return subprocess.run(
-        ["uvx", "ty", "check", "--python", sys.prefix, str(path)], capture_output=True, text=True
+        ["uvx", tc.TY, "check", "--python", sys.prefix, str(path)], capture_output=True, text=True
     )
 
 
@@ -41,7 +43,7 @@ def _mypy(tmp_path: Path, *paths: Path) -> subprocess.CompletedProcess:
             "uvx",
             "--python",
             sys.executable,
-            "mypy",
+            tc.MYPY,
             "--strict",
             "--cache-dir",
             str(tmp_path / "mypy_cache"),

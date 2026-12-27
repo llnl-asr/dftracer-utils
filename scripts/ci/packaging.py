@@ -30,6 +30,7 @@ NATIVE_DIR = "dftracer_utils_native"
 SUMMARY = "Libraries, tools and headers of dftracer-utils"
 README = "Install `dftracer-utils`. It needs one exact version of this package."
 PLATFORMS = ("manylinux.*_x86_64", "manylinux.*_aarch64", "macosx_.*_arm64")
+PYTHONS = ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
 
 
 def pin(version: str) -> str:
@@ -172,20 +173,20 @@ def _native_layout(text: str) -> str:
 
 
 def is_complete(filenames: list[str], linux_only: bool = False) -> bool:
-    """True when ``filenames`` has the sdist and a wheel for each platform.
+    """True when ``filenames`` is the sdist and one wheel per platform and Python version.
 
-    A Linux-only version has no sdist, or pip would build it on macOS in place of
-    taking the last version with a macOS wheel.
+    The native wheels have no Python version. A Linux-only version has no sdist, or pip
+    would build it on macOS in place of taking the last version with a macOS wheel.
     """
-    sdist = any(name.endswith(".tar.gz") for name in filenames)
-    found = [
-        platform
-        for platform in PLATFORMS
-        if any(re.search(rf"-{platform}\.whl$", name) for name in filenames)
-    ]
-    if linux_only:
-        return not sdist and found == [p for p in PLATFORMS if p.startswith("manylinux")]
-    return sdist and found == list(PLATFORMS)
+    native = any(name.startswith(f"{NATIVE_DIR}-") for name in filenames)
+    tags = ["py3-none"] if native else [f"{python}-{python}" for python in PYTHONS]
+    platforms = [p for p in PLATFORMS if p.startswith("manylinux") or not linux_only]
+    wanted = [rf"-{tag}-{platform}\.whl" for tag in tags for platform in platforms]
+    if not linux_only:
+        wanted.append(r"\.tar\.gz")
+    return len(filenames) == len(wanted) and all(
+        any(re.search(rf"{end}$", name) for name in filenames) for end in wanted
+    )
 
 
 def state(files: list[dict], linux_only: bool = False) -> str:

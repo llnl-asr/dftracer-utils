@@ -37,6 +37,7 @@ jobs:
             - 'python/**'
             - '**/*.py'
             - 'pyproject.toml'
+            - 'Makefile'
 
   cpp-format-check:
     needs: changes
@@ -77,13 +78,10 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@v10.4.2
 
-    - name: Ruff check
-      run: uvx ruff check python/ tests/python/
-
-    - name: Ruff format check
-      run: uvx ruff format --check benchmarks docs examples python scripts tests setup.py
+    - name: Ruff
+      run: make lint
 
     - name: Type check
       run: |
         echo '__version__ = "0"' > python/dftracer/utils/_version.py
-        uvx ty check python/
+        make typecheck

@@ -138,13 +138,8 @@ build_with_coverage() {
 run_tests() {
 	log_info "Running tests..."
 
-	# CTEST_ARGS selects a shard of the tests, such as "-I 2,,4".
-	local extra=()
-	if [ -n "${CTEST_ARGS:-}" ]; then read -r -a extra <<<"$CTEST_ARGS"; fi
-
 	if ! ctest --test-dir "$BUILD_DIR" --output-on-failure --timeout 900 \
-		-j "$(get_num_jobs)" \
-		${extra[@]+"${extra[@]}"}; then
+		-j "$(get_num_jobs)"; then
 		log_error "Tests failed"
 		exit 1
 	fi
@@ -157,10 +152,6 @@ run_tests() {
 # ============================================================================
 
 run_python_tests() {
-	if [ "${COVERAGE_PYTHON:-1}" = "0" ]; then
-		log_info "Skipping the Python tests (COVERAGE_PYTHON=0)"
-		return
-	fi
 	log_info "Running Python tests against coverage-instrumented build..."
 
 	# The coverage build places the gcov-instrumented .so under
@@ -405,9 +396,9 @@ Generate code coverage report for dftracer-utils.
 OPTIONS:
     --open              Open coverage report in browser after generation
     --no-clean          Skip cleaning previous coverage data
-    --build-only        Build with coverage, run nothing (CI build job)
+    --build-only        Build with coverage, run nothing
     --test-only         Run the tests and the report on an existing build
-                        (CI test shards; CTEST_ARGS picks the shard)
+                        (COVERAGE_SUITE=cpp or python runs only that suite)
     --min-coverage NUM  Set minimum coverage threshold (default: $MIN_COVERAGE)
     -h, --help          Show this help message
 
@@ -477,8 +468,8 @@ main() {
 		log_success "Coverage build completed"
 		return
 	fi
-	run_tests
-	run_python_tests
+	if [ "${COVERAGE_SUITE:-cpp}" = cpp ]; then run_tests; fi
+	if [ "${COVERAGE_SUITE:-python}" = python ]; then run_python_tests; fi
 	generate_coverage_report
 	show_coverage_summary
 

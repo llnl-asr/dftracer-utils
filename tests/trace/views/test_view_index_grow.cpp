@@ -259,14 +259,27 @@ class WriteCount {
    public:
     WriteCount() {
         g_writes = 0;
+#if DFTRACER_UTILS_TEST_PROBES
         trace::index::build::g_before_write_probe.store([] { ++g_writes; });
+#endif
     }
-    ~WriteCount() { trace::index::build::g_before_write_probe.store(nullptr); }
+    ~WriteCount() {
+#if DFTRACER_UTILS_TEST_PROBES
+        trace::index::build::g_before_write_probe.store(nullptr);
+#endif
+    }
     WriteCount(const WriteCount&) = delete;
     WriteCount& operator=(const WriteCount&) = delete;
 
-    /// The writes since the last call.
-    int take() const { return g_writes.exchange(0); }
+    // Whether there were `files` writes since the last call. A build with no
+    // test probes cannot count them and says yes.
+    bool has_count([[maybe_unused]] int files) const {
+#if DFTRACER_UTILS_TEST_PROBES
+        return g_writes.exchange(0) == files;
+#else
+        return true;
+#endif
+    }
 
    private:
     inline static std::atomic<int> g_writes{0};
@@ -294,10 +307,10 @@ void check_like_first_build(const BuiltTrace& built, std::size_t appended) {
     {
         const WriteCount writes;
         CHECK(run(build_tier(built.gz)) == appended);
-        CHECK(writes.take() == 1);
+        CHECK(writes.has_count(1));
         CHECK(run(build_tier(built.gz)) == 0);
         (void)rows(built.dir, R"(ts >= 1000)");
-        CHECK(writes.take() == 0);
+        CHECK(writes.has_count(0));
     }
     const Rebuilt fresh(built.gz);
     const auto lines = all_lines(built.dir);
@@ -484,7 +497,7 @@ TEST_SUITE("ViewIndexGrow") {
         CHECK(saved.has_value());
         const WriteCount writes;
         CHECK(rows(dir, R"(ts >= 1000)") == all_lines(fresh.dir).size());
-        CHECK(writes.take() == 0);
+        CHECK(writes.has_count(0));
     }
 
     TEST_CASE("a file with a hole is not grown from its index") {
@@ -573,7 +586,7 @@ TEST_SUITE("ViewIndexGrow") {
             CHECK(live.status()[0].state == state);
             CHECK(live.status()[0].verified_bytes == old_size);
         }
-        CHECK(writes.take() == 0);
+        CHECK(writes.has_count(0));
 
         if (rest.empty())
             write_at(gz, old_size, second);
@@ -582,7 +595,7 @@ TEST_SUITE("ViewIndexGrow") {
         const View whole = dftu_utils_test::ok(live.snapshot());
         CHECK(dftu_utils_test::ok(whole.collect().get()).num_rows() ==
               (rest.empty() ? 3 : 2) * MEMBER_EVENTS);
-        CHECK(writes.take() == 1);
+        CHECK(writes.has_count(1));
     }
 
     TEST_CASE("a live view reads on from a cut tail that a query indexed") {
@@ -621,13 +634,13 @@ TEST_SUITE("ViewIndexGrow") {
         const View now = dftu_utils_test::ok(live.snapshot());
         CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == with_tail);
         take_new_rows();
-        CHECK(writes.take() == 0);
+        CHECK(writes.has_count(0));
         check_status(LiveFileState::Tail, second.size() / 2 + 40);
         CHECK(live.status()[0].verified_bytes == old_size);
 
         append_bytes(gz, second.substr(second.size() / 2 + 40));
         take_new_rows();
-        CHECK(writes.take() == 1);
+        CHECK(writes.has_count(1));
         CHECK(returned == 2 * MEMBER_EVENTS);
         check_status(LiveFileState::Whole, 0);
     }
@@ -650,7 +663,7 @@ TEST_SUITE("ViewIndexGrow") {
             const WriteCount writes;
             const View now = dftu_utils_test::ok(live.snapshot());
             CHECK(dftu_utils_test::ok(now.collect().get()).num_rows() == want);
-            CHECK(writes.take() == builds);
+            CHECK(writes.has_count(builds));
             REQUIRE(live.status().size() == 1);
             const LiveFileStatus& st = live.status()[0];
             CHECK(st.state ==

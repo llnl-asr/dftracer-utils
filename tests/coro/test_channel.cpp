@@ -14,6 +14,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 
 #include <atomic>
 #include <chrono>
@@ -983,7 +984,9 @@ TEST_CASE("Channel - receive_async() stress test") {
     CHECK(items_received.load() == NUM_ITEMS);
 }
 
-TEST_CASE("Channel - Multiple producers, multiple consumers (blocking)") {
+// Each of the four consumers holds its worker while it waits.
+TEST_CASE("Channel - Multiple producers, multiple consumers (blocking)" *
+          doctest::skip(dftu_utils_test::pool_width(7) < 7)) {
     check_many_producers_many_consumers(consume_blocking);
 }
 

@@ -21,7 +21,9 @@
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <dftracer/utils/trace/views/view_aggregate.h>
 #include <dftracer/utils/trace/views/view_executor.h>
+#include <dftracer/utils/trace/views/view_plan.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
 #include <sys/stat.h>
@@ -107,8 +109,7 @@ dstd::Path view_index_root(dstd::PathView file, dstd::PathView index_dir) {
     return trace::internal::determine_index_path(file, index_dir);
 }
 
-// The events of `files` by name, over an index in `index_dir`.
-dstd::Result<dataframe::DataFrame> count_by_name(
+dstd::Vector<trace::views::ViewFile> files_to_view(
     dstd::Span<const dstd::Path> files, dstd::PathView index_dir) {
     dstd::Vector<trace::views::ViewFile> view_files;
     for (const auto& f : files) {
@@ -117,9 +118,33 @@ dstd::Result<dataframe::DataFrame> count_by_name(
         vf.index_path = view_index_root(f, index_dir);
         view_files.push_back(std::move(vf));
     }
-    const auto view = trace::views::View::from_files(std::move(view_files))
-                          .group_by({trace::views::GroupKey::name()})
-                          .agg({{trace::views::AggOp::Count, "", "n"}});
+    return view_files;
+}
+
+// Whether the first pass over `files` counts their events by name. It alone
+// runs here: after it fails, a query can index files on another path.
+bool is_counted_by_first_pass(dstd::Span<const dstd::Path> files,
+                              dstd::PathView index_dir) {
+    trace::views::detail::ViewPlan plan;
+    plan.files = files_to_view(files, index_dir);
+    plan.group_by = {trace::views::GroupKey::name()};
+    plan.agg = {{trace::views::AggOp::Count, "", "n"}};
+    REQUIRE(trace::views::detail::collect_bootstrap_eligible(plan));
+    trace::views::detail::ensure_schema(plan);
+    dataframe::AggStatePtr state;
+    const auto served = default_runtime().block_on(coro::named(
+        "serial-stages-first-pass",
+        trace::views::detail::try_serve_aggregate_no_scan(plan, state)));
+    return served.has_value() && *served;
+}
+
+// The events of `files` by name, over an index in `index_dir`.
+dstd::Result<dataframe::DataFrame> count_by_name(
+    dstd::Span<const dstd::Path> files, dstd::PathView index_dir) {
+    const auto view =
+        trace::views::View::from_files(files_to_view(files, index_dir))
+            .group_by({trace::views::GroupKey::name()})
+            .agg({{trace::views::AggOp::Count, "", "n"}});
     return default_runtime().block_on(
         coro::named("serial-stages-view", view.collect()));
 }
@@ -248,12 +273,7 @@ TEST_SUITE("SerialStages") {
         files.push_back(write_corrupt_trace(run.env.dir(), VIEW_FILES));
         const auto index_dir = run.env.dir() / "failed";
         configure_default_runtime({.threads = 2, .eager = true});
-        const auto stopped = count_by_name(files, index_dir);
-        REQUIRE_FALSE(stopped.has_value());
-        const dstd::String error(stopped.error().message());
-        CHECK(error == dstd::fmt<"failed to index {}: Indexer: {} is not gzip; "
-                                 "an index reads gzip traces only. Gzip it "
-                                 "first">(files.back(), files.back()));
+        REQUIRE_FALSE(is_counted_by_first_pass(files, index_dir));
 
         const auto root = view_index_root(files.front(), index_dir);
         const auto snapshot = dftu_utils_test::index_snapshot(root);
@@ -262,7 +282,7 @@ TEST_SUITE("SerialStages") {
             const auto file = dftu_utils_test::find_indexed_file(snapshot, f);
             if (!file) continue;
             ++marked;
-            INFO("file " << f);
+            INFO("file " << f.str());
             CHECK(dftracer::utils::trace::index::extension_current(
                 snapshot, *file, trace::index::store::IndexExtension::Members));
             const auto meta = dftu_utils_test::index_take(
@@ -285,9 +305,15 @@ TEST_SUITE("SerialStages") {
         CHECK_FALSE(dftu_utils_test::find_indexed_file(snapshot, files.back())
                         .has_value());
 
-        const auto again = count_by_name(files, index_dir);
-        REQUIRE_FALSE(again.has_value());
-        CHECK(again.error().message() == error);
+        const dstd::String error = dstd::fmt<
+            "failed to index {}: Indexer: {} is not gzip; an index "
+            "reads gzip traces only. Gzip it first">(files.back(),
+                                                     files.back());
+        for (const auto& dir : {index_dir, run.env.dir() / "fresh"}) {
+            const auto stopped = count_by_name(files, dir);
+            REQUIRE_FALSE(stopped.has_value());
+            CHECK(stopped.error().message() == error);
+        }
         const auto counted =
             dftu_utils_test::ok(count_by_name(run.files, index_dir));
         REQUIRE(counted.num_rows() == 1);

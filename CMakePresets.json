@@ -124,6 +124,8 @@
       "description": "Debug build with Address Sanitizer enabled",
       "inherits": "debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
         "DFTRACER_UTILS_TESTS": "ON",
         "DFTRACER_UTILS_TEST_PROBES": "ON",
         "DFTRACER_UTILS_MEMORY_BACKEND": "system",
@@ -136,6 +138,8 @@
       "description": "Debug build with Thread Sanitizer enabled",
       "inherits": "debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
         "DFTRACER_UTILS_TESTS": "ON",
         "DFTRACER_UTILS_TEST_PROBES": "ON",
         "DFTRACER_UTILS_MEMORY_BACKEND": "system",
@@ -149,6 +153,8 @@
       "description": "Debug build with UndefinedBehavior Sanitizer enabled",
       "inherits": "debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
         "DFTRACER_UTILS_TESTS": "ON",
         "DFTRACER_UTILS_TEST_PROBES": "ON",
         "DFTRACER_UTILS_MEMORY_BACKEND": "system",
@@ -162,6 +168,8 @@
       "description": "Debug build with Address and UndefinedBehavior Sanitizers",
       "inherits": "debug",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g",
         "DFTRACER_UTILS_TESTS": "ON",
         "DFTRACER_UTILS_TEST_PROBES": "ON",
         "DFTRACER_UTILS_MEMORY_BACKEND": "system",

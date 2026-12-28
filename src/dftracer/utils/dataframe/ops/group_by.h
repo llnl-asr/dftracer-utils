@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -64,11 +65,12 @@ inline constexpr std::size_t FINALIZE_COPIES = 2;
 
 /// The group-by of a morsel stream. With nothing on disk the groups come in the
 /// order the rows first show them. Past the budget the states are cut by a hash
-/// of the group key into part files, so every write of a key lands in the same
-/// part. Each part is then merged in memory on its own, split again by a salted
-/// hash when its merged state still exceeds the budget, and given as one piece.
-/// A part that no split makes small enough, such as one group with more values
-/// of an exact quantile than the budget, sorts those values on disk.
+/// of the group key into parts, so every write of a key lands in the same part,
+/// and all parts of one split share one file. Each part is then merged in
+/// memory on its own, split again by a salted hash when its merged state still
+/// exceeds the budget, and given as one piece. A part that no split makes small
+/// enough, such as one group with more values of an exact quantile than the
+/// budget, sorts those values on disk.
 class GroupByOp final : public exec::SinkOp {
     struct Bound {};
 
@@ -164,12 +166,40 @@ class GroupByOp final : public exec::SinkOp {
         std::int64_t first = std::numeric_limits<std::int64_t>::max();
         std::int64_t last = std::numeric_limits<std::int64_t>::min();
     };
-    struct Part {
+    // The run file that holds all parts of one split. It is removed with the
+    // last of them.
+    struct SplitFile {
+        dstd::SharedPtr<spill::Dir> dir;
         dstd::Path path;
-        std::uint64_t bytes;
-        int depth;
-        // With a KeyRange, of the groups in the file.
+        std::uint64_t bytes = 0;
+
+        explicit SplitFile(dstd::SharedPtr<spill::Dir> in);
+        ~SplitFile();
+        SplitFile(const SplitFile&) = delete;
+        SplitFile& operator=(const SplitFile&) = delete;
+    };
+    // Some groups of a part, in one piece of its file.
+    struct Blob {
+        std::uint64_t at;
+        std::uint32_t bytes;
+        std::uint32_t groups;
+    };
+    struct Part {
+        dstd::SharedPtr<SplitFile> file;
+        // Where the file holds the lists of its first blobs, and the last ones.
+        dstd::Vector<std::uint64_t> lists;
+        dstd::Vector<Blob> blobs;
+        // Of the blobs.
+        std::uint64_t bytes = 0;
+        int depth = 0;
+        // With a KeyRange, of the groups in the part.
         KeySpan span;
+    };
+    // A split while it is written.
+    struct Split {
+        dstd::SharedPtr<SplitFile> file;
+        dstd::Vector<Part> parts;
+        dstd::File out;
     };
 
     // The last step of bind(), once the specs are known.
@@ -204,18 +234,20 @@ class GroupByOp final : public exec::SinkOp {
                         std::size_t copies = FINALIZE_COPIES);
 
     dstd::Result<void> spill_state(const AggState& state);
-    dstd::Result<void> close_parts();
     dstd::Vector<dstd::Vector<std::int64_t>> split_groups(
         const AggState& state, std::size_t parts, int salt,
         const KeySpan& span) const;
-    dstd::Result<void> write_split(const AggState& state,
-                                   dstd::Vector<dstd::File>& out,
-                                   dstd::Vector<std::uint64_t>& bytes,
-                                   dstd::Vector<KeySpan>& spans, int salt,
+    dstd::Result<Split> open_split(int depth) const;
+    dstd::Result<std::uint64_t> append(Split& to, dstd::ByteView bytes) const;
+    dstd::Result<void> append_blob(Split& to, std::size_t part,
+                                   dstd::StringView blob,
+                                   std::size_t groups) const;
+    dstd::Result<void> close_split(Split split);
+    dstd::Result<void> write_split(const AggState& state, Split& to,
                                    const KeySpan& span) const;
     dstd::Result<void> write_slices(const AggState& state, std::int64_t g,
-                                    std::size_t others, dstd::File& out,
-                                    std::uint64_t& bytes) const;
+                                    std::size_t others, Split& to,
+                                    std::size_t part) const;
     template <class F>
     dstd::Result<void> read_batches(const Part& part, std::uint64_t limit,
                                     F&& fn) const;
@@ -223,11 +255,8 @@ class GroupByOp final : public exec::SinkOp {
                             dstd::Vector<AggStatePtr>& batch) const;
     std::uint64_t batch_bytes() const;
     dstd::Result<void> split_part(const Part& part);
-    dstd::Result<void> split_part_into(const Part& part,
-                                       dstd::Vector<dstd::Path>& paths,
-                                       dstd::Vector<dstd::File>& out);
     dstd::Result<DataFrame> finalize_part(AggState& merged) const;
-    dstd::Result<DataFrame> merge_sorted(const Part& part);
+    dstd::Result<DataFrame> merge_sorted(Part& part);
     dstd::Result<dstd::Optional<DataFrame>> merge_next();
     dstd::Result<dstd::Optional<DataFrame>> next_piece(std::int64_t rows);
     void queue_pieces(std::int64_t rows);
@@ -277,10 +306,8 @@ class GroupByOp final : public exec::SinkOp {
     // Of the states on disk.
     PartForms forms_{PartForms::Meet::Hash};
     dstd::SharedPtr<spill::Dir> dir_;
-    dstd::Vector<dstd::Path> part_paths_;
-    dstd::Vector<dstd::File> part_out_;
-    dstd::Vector<std::uint64_t> part_bytes_;
-    dstd::Vector<KeySpan> part_spans_;
+    // The first split, which each flush writes to.
+    Split split_;
     dstd::Vector<Part> todo_;
     // What queue_pieces() read, in the order it leaves.
     dstd::Deque<dstd::Result<DataFrame>> ready_;

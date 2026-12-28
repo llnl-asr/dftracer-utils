@@ -1933,7 +1933,6 @@ TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
         held.release();
         REQUIRE(writer->write(columns, ROWS));
         CHECK(writer->max_compressed_bytes() > 0);
-        writer->drop_scratch(0);
     }
     REQUIRE(writer->close());
     auto reader = spill::Reader::open({path, writer->bytes()});
@@ -2067,8 +2066,11 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
     auto dir = spill::Dir::create();
     REQUIRE(dir);
     const dstd::Path path = (*dir)->run_path(0);
-    const auto run = spill::write_agg_run(*state, path);
+    const auto run = spill::write_agg_run(*state, path, 0);
     REQUIRE(run);
+    auto opened = spill::open_whole_run(path, run->end);
+    REQUIRE(opened);
+    const auto file = dstd::make_shared<const dstd::File>(std::move(*opened));
     const std::size_t fixed = agg_empty_bytes(specs) + agg_group_bytes(specs);
     // Whether the run opens under a pool of `room`.
     const auto open_under = [&](std::size_t room) {
@@ -2077,7 +2079,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         REQUIRE(pool);
         const CapGuard cap(heap_base() + (std::size_t{64} << 20));
         memory::detail::Scope scope{*pool};
-        auto reader = spill::AggRunReader::open(*run, fixed);
+        auto reader = spill::AggRunReader::open(file, path, *run, fixed);
         if (!reader) {
             CHECK(reader.error().condition() == dstd::Condition::OutOfMemory);
             return false;
@@ -2086,7 +2088,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         return true;
     };
     // The run holds one group, so its one blob is the file less its length.
-    const std::size_t len = run->bytes - sizeof(std::uint32_t);
+    const std::size_t len = run->end - sizeof(std::uint32_t);
     REQUIRE(len > 0);
     const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
     CHECK_FALSE(open_under(need - 1));

@@ -775,7 +775,8 @@ dstd::Result<void> PluginFold::agg_join(AggAccum& to, AggAccum& from) {
         to.types.reset();
     // The worker's spilled runs are part of its aggregate, so the master takes
     // them over with the in-memory half.
-    to.spiller.adopt(from.spiller);
+    if (auto adopted = to.spiller.adopt(from.spiller); !adopted)
+        return agg_error(to, "merge", adopted.error());
     return agg_make_room(to, 0);
 }
 

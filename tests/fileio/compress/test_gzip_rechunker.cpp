@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/gzip_rechunker.h>
+#include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -76,6 +77,19 @@ dstd::Pair<dstd::String, int> decode_all(dstd::PathView path) {
     return {bytes, static_cast<int>(lasts.size())};
 }
 
+// How many bytes the whole lines in `cut`, the start of one gzip member, have.
+std::size_t whole_lines_size(dstd::StringView cut, std::size_t payload_size) {
+    dstd::String all(payload_size, '\0');
+    fileio::compress::GzipStreamInflater gz;
+    REQUIRE(gz.init(15 + 16));
+    gz.set_input(reinterpret_cast<const unsigned char*>(cut.data()),
+                 cut.size());
+    gz.set_output(reinterpret_cast<unsigned char*>(all.data()), all.size());
+    static_cast<void>(gz.inflate());
+    all.resize(all.size() - gz.avail_out());
+    return all.rfind('\n') + 1;
+}
+
 bool needs_rechunk(dstd::PathView path, std::size_t cap) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
@@ -106,6 +120,10 @@ TEST_SUITE("gzip_rechunker") {
         const fileio_test::ScratchDir dir("rechunk_sample");
         const dstd::Path gz = dir.file("wrapped.pfw.gz");
         const auto payload = make_lines(5000);
+        std::size_t padding = 0;
+        SUBCASE("no padding") {}
+        SUBCASE("zero bytes between the members") { padding = 100; }
+        SUBCASE("zero bytes over two reads") { padding = (1 << 20) + 100; }
         {
             fileio::compress::GzipMemberCompressor comp;
             auto head = comp.compress_member("[\n", 2);
@@ -115,6 +133,7 @@ TEST_SUITE("gzip_rechunker") {
             dstd::String ofs;
             ofs.append(reinterpret_cast<const char*>(head->data()),
                        head->size());
+            ofs.append(padding, '\0');
             ofs.append(reinterpret_cast<const char*>(body->data()),
                        body->size());
             dstd::fs::write_file(dstd::PathView(gz), ofs).discard();
@@ -139,7 +158,7 @@ TEST_SUITE("gzip_rechunker") {
         auto sampled = dftu_utils_test::ok(
             fileio::compress::gzip_first_member(fd, size, 16, 1 << 20).get());
         CHECK(sampled.uncompressed == 2 + payload.size());
-        CHECK(sampled.compressed == size);
+        CHECK(sampled.compressed == size - padding);
         CHECK_FALSE(sampled.exceeds_cap);
     }
 
@@ -190,5 +209,136 @@ TEST_SUITE("gzip_rechunker") {
                                 dstd::Path(in), out, 4 * 1024, 6)
                                 .get());
         CHECK(decode_all(out).first == payload);
+    }
+
+    TEST_CASE("rechunk keeps the whole lines of a cut trace") {
+        const fileio_test::ScratchDir dir("rechunk_cut");
+        const dstd::Path in = dir.file("in.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
+        dstd::String payload;
+        SUBCASE("many lines") { payload = make_lines(200000); }
+        SUBCASE("one line again and again") {
+            for (int i = 0; i < 400000; ++i) payload += "{\"id\":1}\n";
+        }
+        write_single_member_gz(in, payload);
+        const dstd::String whole = dftu_utils_test::ok(dstd::fs::read_file(in));
+        dstd::Vector<std::size_t> cuts{whole.size() - 1, whole.size() - 8,
+                                       whole.size() / 2, 5};
+        // Cuts around the byte that fills the first output buffer.
+        std::size_t low = 0;
+        std::size_t high = whole.size();
+        while (low + 1 < high) {
+            const std::size_t middle = (low + high) / 2;
+            const dstd::StringView cut =
+                dstd::StringView(whole).substr(0, middle);
+            (whole_lines_size(cut, payload.size()) < (std::size_t{1} << 20)
+                 ? low
+                 : high) = middle;
+        }
+        for (std::size_t size = low - 3; size < high + 3; ++size)
+            cuts.push_back(size);
+        for (const std::size_t size : cuts) {
+            CAPTURE(size);
+            dftu_utils_test::ok(dstd::fs::write_file(
+                in, dstd::StringView(whole).substr(0, size)));
+            dftu_utils_test::ok(
+                fileio::compress::gzip_rechunk_to_members(in, out, 1 << 20, 6)
+                    .get());
+            const dstd::String got = decode_all(out).first;
+            CHECK(payload.starts_with(got));
+            CHECK(got.size() ==
+                  whole_lines_size(dstd::StringView(whole).substr(0, size),
+                                   payload.size()));
+        }
+    }
+
+    TEST_CASE("rechunk reads a member that ends or starts at a read border") {
+        const fileio_test::ScratchDir dir("rechunk_border");
+        const dstd::Path in = dir.file("in.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
+        const dstd::String payload = make_lines(1000);
+        write_single_member_gz(in, payload);
+        const dstd::String member =
+            dftu_utils_test::ok(dstd::fs::read_file(in));
+        constexpr std::size_t READ_BYTES = std::size_t{1} << 20;
+        constexpr std::size_t HEADER_BYTES = 10;
+        const auto rechunked = [&](std::size_t second_at, std::size_t cut) {
+            dstd::String bytes = member;
+            bytes.resize(second_at, '\0');
+            bytes += member;
+            bytes.resize(bytes.size() - cut);
+            dftu_utils_test::ok(dstd::fs::write_file(in, bytes));
+            dftu_utils_test::ok(
+                fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
+                    .get());
+            return decode_all(out).first;
+        };
+        for (std::size_t header = 0; header <= HEADER_BYTES; ++header) {
+            CAPTURE(header);
+            CHECK(rechunked(READ_BYTES - header, 0) == payload + payload);
+        }
+        // The first read ends inside the trailer and the file ends in it too.
+        CHECK(rechunked(READ_BYTES - member.size() + 6, 3) ==
+              payload + payload);
+    }
+
+    TEST_CASE("rechunk joins a line that two members share") {
+        const fileio_test::ScratchDir dir("rechunk_shared_line");
+        const dstd::Path in = dir.file("in.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
+        const dstd::String payload = make_lines(100);
+        dstd::String bytes;
+        const dstd::StringView parts[] = {
+            dstd::StringView(payload).substr(0, 150), "",
+            dstd::StringView(payload).substr(150)};
+        for (const dstd::StringView part : parts) {
+            write_single_member_gz(in, part);
+            bytes += dftu_utils_test::ok(dstd::fs::read_file(in));
+            bytes.append(9, '\0');
+        }
+        dftu_utils_test::ok(dstd::fs::write_file(in, bytes));
+        dftu_utils_test::ok(
+            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
+                .get());
+        CHECK(decode_all(out).first == payload);
+    }
+
+    TEST_CASE("rechunk skips zero bytes after a member, not other bytes") {
+        const fileio_test::ScratchDir dir("rechunk_padding");
+        const dstd::Path in = dir.file("in.pfw.gz");
+        const dstd::Path out = dir.file("out.pfw.gz");
+        const dstd::String payload = make_lines(1000);
+        write_single_member_gz(in, payload);
+        const dstd::String member =
+            dftu_utils_test::ok(dstd::fs::read_file(in));
+        // Longer than one read of the input.
+        const dstd::String zeros((std::size_t{1} << 20) + 7, '\0');
+
+        dftu_utils_test::ok(
+            dstd::fs::write_file(in, member + zeros + member + zeros));
+        dftu_utils_test::ok(
+            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
+                .get());
+        CHECK(decode_all(out).first == payload + payload);
+
+        dftu_utils_test::ok(dstd::fs::write_file(in, member + "junk"));
+        dftu_utils_test::expect_error(
+            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
+                .get(),
+            common::ErrorCode::Compression);
+    }
+
+    TEST_CASE("rechunk of an input that does not read is an Io error") {
+        const fileio_test::ScratchDir dir("rechunk_unreadable");
+        const dstd::Path in = dir.file("folder");
+        dftu_utils_test::ok(dstd::fs::create_directories(in.view()));
+        for (int i = 0; i < 64; ++i)
+            dftu_utils_test::ok(
+                dstd::fs::write_file(in / dstd::fmt<"{}">(i), "x"));
+        dftu_utils_test::expect_error(
+            fileio::compress::gzip_rechunk_to_members(
+                in, dir.file("out.pfw.gz"), 4 * 1024, 6)
+                .get(),
+            common::ErrorCode::Io);
     }
 }

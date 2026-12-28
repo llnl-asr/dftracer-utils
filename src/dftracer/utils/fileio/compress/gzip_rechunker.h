@@ -34,6 +34,21 @@ struct FirstMember {
     std::uint64_t uncompressed = 0;
 };
 
+/// Whether the inflater only waits for more bytes. It says so as an error when
+/// a read ends exactly behind a header or inside a trailer.
+inline bool needs_input(InflateStatus rc, const GzipStreamInflater& gz) {
+    return rc == InflateStatus::BufError && gz.avail_in() == 0;
+}
+
+/// Skips the zero bytes before the next member in the input, which ends at
+/// `in_end`. False when no other byte is left.
+inline bool skip_padding(GzipStreamInflater& gz, const unsigned char* in_end) {
+    const unsigned char* const next = std::find_if(
+        in_end - gz.avail_in(), in_end, [](unsigned char c) { return c != 0; });
+    gz.set_input(next, static_cast<std::size_t>(in_end - next));
+    return next != in_end;
+}
+
 /// Decodes the first gzip member, discarding the output, and stops once the
 /// output passes `cap`, so memory stays bounded. With `sample_bytes` it goes on
 /// through the next members until it has read that many compressed bytes.
@@ -57,6 +72,8 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
     std::uint64_t member_produced = 0;
     std::uint64_t finished = 0;  // compressed bytes of the members that ended
     bool in_first = true;
+    bool in_member = true;
+    const unsigned char* in_end = in.get();
     bool counted = false;
 
     while (true) {
@@ -69,6 +86,11 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
             if (n <= 0) break;
             off += static_cast<std::uint64_t>(n);
             gz.set_input(in.get(), static_cast<std::size_t>(n));
+            in_end = in.get() + n;
+        }
+        if (!in_member) {
+            if (!skip_padding(gz, in_end)) continue;
+            in_member = true;
         }
 
         gz.set_output(out.get(), BUFFER_BYTES);
@@ -84,6 +106,7 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
         if (rc == InflateStatus::StreamEnd) {
             finished += gz.total_in();
             in_first = false;
+            in_member = false;
             const bool more = gz.avail_in() > 0 || off < file_size;
             if (finished >= sample_bytes || !more || !gz.reset()) {
                 counted = true;
@@ -93,7 +116,7 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
             continue;
         }
         // Corrupt or truncated data is left for the normal path to report.
-        if (rc != InflateStatus::Ok) break;
+        if (rc != InflateStatus::Ok && !needs_input(rc, gz)) break;
     }
 
     member.compressed = counted ? finished : finished + gz.total_in();
@@ -105,11 +128,12 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
 /// is) with zlib in bounded memory and writes an equivalent multi-member gzip
 /// to `out_path`: identical uncompressed bytes, re-framed by @ref
 /// GzipLineWriter into members of about `member_size` uncompressed bytes that
-/// end at newlines.
+/// end at newlines. As in every reader, zero bytes after a member are skipped
+/// and a last member that was cut short keeps its whole lines.
 ///
-/// Fails with @ref common::ErrorCode::Io when the input cannot be opened or
-/// statted, @ref common::ErrorCode::Compression when it cannot be decoded, and
-/// with the writer's error when the output cannot be written.
+/// Fails with @ref common::ErrorCode::Io when the input cannot be opened,
+/// statted or read, @ref common::ErrorCode::Compression when it cannot be
+/// decoded, and with the writer's error when the output cannot be written.
 inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     dstd::Path in_path, dstd::Path out_path, std::size_t member_size,
     int level) {
@@ -135,8 +159,14 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     }
     const auto file_size = static_cast<std::uint64_t>(st.st_size);
     unsigned char magic[2] = {0, 0};
-    const bool plain = co_await runtime::io::pread(in_fd, magic, 2, 0) != 2 ||
-                       magic[0] != 0x1f || magic[1] != 0x8b;
+    const auto read_error = [&] {
+        return common::make_error<"Cannot read file: {}">(common::ErrorCode::Io,
+                                                          in_path.str())
+            .error();
+    };
+    const ssize_t head = co_await runtime::io::pread(in_fd, magic, 2, 0);
+    if (head < 0) co_return read_error();
+    const bool plain = head != 2 || magic[0] != 0x1f || magic[1] != 0x8b;
 
     GzipStreamInflater gz;
     if (!plain && !gz.init(15 + 16)) {
@@ -156,6 +186,9 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     dstd::Vector<unsigned char> in(1u << 20);
     dstd::Vector<unsigned char> out(1u << 20);
     dstd::String carry;
+    const unsigned char* in_end = in.data();
+    bool in_member = false;
+    bool out_full = false;  // the inflater may hold more output
     std::uint64_t off = 0;
 
     // Appends the whole lines of `text` and keeps the rest in `carry`.
@@ -175,13 +208,14 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
 
     bool ok = true;
     while (ok) {
-        if (plain || gz.avail_in() == 0) {
+        if (plain || (gz.avail_in() == 0 && !out_full)) {
             if (off >= file_size) break;
             const std::size_t want = static_cast<std::size_t>(
                 std::min<std::uint64_t>(in.size(), file_size - off));
             const ssize_t n =
                 co_await runtime::io::pread(in_fd, in.data(), want, off);
-            if (n <= 0) break;
+            if (n < 0) co_return read_error();
+            if (n == 0) break;
             off += static_cast<std::uint64_t>(n);
             if (plain) {
                 auto fed = co_await feed(
@@ -191,6 +225,11 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
                 continue;
             }
             gz.set_input(in.data(), static_cast<std::size_t>(n));
+            in_end = in.data() + n;
+        }
+        if (!in_member) {
+            if (!skip_padding(gz, in_end)) continue;
+            in_member = true;
         }
 
         gz.set_output(out.data(), out.size());
@@ -199,14 +238,12 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
             dstd::StringView(reinterpret_cast<const char*>(out.data()),
                              out.size() - gz.avail_out()));
         if (!fed) co_return fed.error();
+        out_full = rc == InflateStatus::Ok && gz.avail_out() == 0;
 
         if (rc == InflateStatus::StreamEnd) {
-            if (gz.total_in() >= file_size && gz.avail_in() == 0) break;
-            if (!gz.reset()) {
-                ok = false;
-                break;
-            }
-        } else if (rc != InflateStatus::Ok) {
+            in_member = false;
+            ok = gz.reset();
+        } else if (rc != InflateStatus::Ok && !needs_input(rc, gz)) {
             ok = false;
         }
     }
@@ -216,6 +253,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
             common::ErrorCode::Compression, in_path.str())
             .error();
     }
+    if (in_member) carry.clear();
     auto closed = co_await writer.close(carry);
     if (!closed) co_return closed.error();
     co_return dstd::Result<void>();

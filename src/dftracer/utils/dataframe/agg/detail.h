@@ -69,11 +69,17 @@ enum class RawForm : std::uint8_t {
     Other,   ///< a type no other form meets
     IntNeg,  ///< integers, one of them negative
     IntBig,  ///< integers, one of them past INT64_MAX
+    Float32,
 };
 
 /// Whether `f` is one of the integer forms.
 inline bool raw_int(RawForm f) {
     return f == RawForm::Int || f == RawForm::IntNeg || f == RawForm::IntBig;
+}
+
+/// Whether `f` is the form of a number.
+inline bool raw_number(RawForm f) {
+    return raw_int(f) || f == RawForm::Float || f == RawForm::Float32;
 }
 
 /// The sign flags of a bitwise slot's integer parts (@ref AggState::bw_sign).
@@ -819,6 +825,9 @@ class AggState : public dstd::HeapObject {
     // deserialize, has none: the vector is then shorter than the groups
     // and the order is not restored).
     dstd::Vector<std::int64_t> group_first_row;
+    // How often groups whose keys became one were joined, which gives the
+    // groups after them new numbers.
+    std::size_t joins = 0;
     // Row index of row 0 of the batch being accumulated (agg_set_row_base).
     std::int64_t row_base = 0;
     // Set once a batch starts before the one folded before it.

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -206,6 +207,7 @@ dataframe::Series key_column_to_string(const dataframe::Series& col) {
     dstd::Vector<dstd::String> vals(static_cast<std::size_t>(n));
     switch (col.type()) {
         case TypeId::String:
+        case TypeId::LargeString:
             return col.share();
         case TypeId::Int64: {
             const std::int64_t* d = col.data<std::int64_t>();
@@ -229,17 +231,15 @@ dataframe::Series key_column_to_string(const dataframe::Series& col) {
         default:
             dstd::fatal("agg engine: unexpected group-key column type");
     }
-    dstd::Vector<dstd::StringView> views(vals.begin(), vals.end());
     if (col.null_count() == 0)
-        return dataframe::Series::strings(
-            dstd::Span<const dstd::StringView>(views));
+        return dataframe::text_column<dstd::String>(TypeId::String, vals);
     dstd::Vector<std::uint8_t> vbits((static_cast<std::size_t>(n) + 7) / 8, 0);
     for (std::int64_t i = 0; i < n; ++i)
         if (!col.is_null(i))
             vbits[static_cast<std::size_t>(i) >> 3] |=
                 static_cast<std::uint8_t>(1u << (i & 7));
-    return dataframe::Series::strings(dstd::Span<const dstd::StringView>(views),
-                                      vbits.data());
+    return dataframe::text_column<dstd::String>(TypeId::String, vals,
+                                                vbits.data());
 }
 
 // Keys whose group column is an opaque identifier the post-aggregation re-key
@@ -324,9 +324,8 @@ dataframe::Series group_key_column(const dataframe::Series& src,
         }
         vals[static_cast<std::size_t>(r)] = cell(r);
     }
-    dstd::Vector<dstd::StringView> views(vals.begin(), vals.end());
-    return dataframe::Series::strings(dstd::Span<const dstd::StringView>(views),
-                                      nullable ? vbits.data() : nullptr);
+    return dataframe::text_column<dstd::String>(
+        dataframe::TypeId::String, vals, nullable ? vbits.data() : nullptr);
 }
 
 // Resolve one already-stringified hash group-key column to its resolved name,
@@ -350,6 +349,7 @@ dstd::String cell_to_key_string(const dataframe::Series& col, std::int64_t r) {
     if (col.is_null(r)) return dstd::String();
     switch (col.type()) {
         case TypeId::String:
+        case TypeId::LargeString:
             return dstd::String(col.string_at(r));
         case TypeId::Int64:
             return dstd::to_string(col.data<std::int64_t>()[r]);
@@ -471,8 +471,14 @@ dstd::Result<dataframe::DataFrame> finalize_engine_frame(
     for (std::size_t i = 0; i < off + ng; ++i)
         if (i < off || plan.group_by[i - off].kind != GroupKey::Kind::Expr) {
             r.columns[i] = key_column_to_string(r.columns[i]);
-            if (i >= off && json[i - off])
-                r.columns[i] = r.columns[i].as_json();
+            if (i < off || !json[i - off]) continue;
+            // JSON has no Large form.
+            if (r.columns[i].type() == dataframe::TypeId::LargeString)
+                return common::make_error<
+                    "group_by: the distinct values of JSON key '{}' hold more "
+                    "text than one column does">(
+                    common::ErrorCode::InvalidArgument, r.names[i].view());
+            r.columns[i] = r.columns[i].as_json();
         }
 
     const bool occ_cell_col =
@@ -605,10 +611,14 @@ dstd::Result<dataframe::DataFrame> finalize_engine_result(
             st, win.first, win.second,
             static_cast<std::int64_t>(plan.time_bucket_us), plan.time_scale,
             static_cast<std::int64_t>(plan.bucket_origin_us));
-        return finalize_engine_frame(dataframe::agg_finalize(*clipped, names),
-                                     plan, build_dyn_specs(plan));
+        dataframe::DataFrame r = dataframe::agg_finalize(*clipped, names);
+        if (auto checked = dataframe::agg_check(*clipped); !checked)
+            return checked.error();
+        return finalize_engine_frame(std::move(r), plan, build_dyn_specs(plan));
     }
     dataframe::DataFrame r = dataframe::agg_finalize(st, names);
+    if (auto checked = dataframe::agg_check(st); !checked)
+        return checked.error();
     return finalize_engine_frame(std::move(r), plan, build_dyn_specs(plan));
 }
 
@@ -1064,14 +1074,17 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
     dstd::Span<const FoldEvent> events,
     const dftracer::utils::dstd::StringIntern& intern, const AggInputSpec& spec,
     const dftracer::utils::trace::index::plan::GroupResolver* resolver) {
-    dataframe::DataFrame f = events_to_frame(events, intern,
-                                             ColumnSpec{spec.select,
-                                                        spec.base_time_scale,
-                                                        spec.emit_dyn,
-                                                        spec.by_path,
-                                                        nullptr,
-                                                        {},
-                                                        {}});
+    dstd::Result<dataframe::DataFrame> base =
+        events_to_frame(events, intern,
+                        ColumnSpec{spec.select,
+                                   spec.base_time_scale,
+                                   spec.emit_dyn,
+                                   spec.by_path,
+                                   nullptr,
+                                   {},
+                                   {}});
+    if (!base) return base;
+    dataframe::DataFrame& f = *base;
     const std::int64_t n = f.num_rows();
 
     append_transform_columns(f, spec.transforms, resolver);
@@ -1171,7 +1184,7 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
     scale_into(spec.scale_dur_src, SCALED_DUR_COL);
     scale_into(spec.scale_te_src, SCALED_TE_COL);
 
-    return f;
+    return base;
 }
 
 coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(

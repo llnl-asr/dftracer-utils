@@ -203,6 +203,7 @@ dstd::Result<void> persist_rollup(
     // tell a null key apart from an empty one.
     const dataframe::DataFrame finalized =
         dataframe::agg_finalize(state, dstd::Vector<dstd::String>{});
+    if (auto checked = dataframe::agg_check(state); !checked) return checked;
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> entries;
     entries.reserve(static_cast<std::size_t>(ng) + 1);
     std::uint64_t bytes = 0;

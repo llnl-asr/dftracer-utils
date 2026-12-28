@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>                 // dftu_series_data
 #include <dftracer/utils/dataframe/field_stat.h>            // FieldStat
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_f64
+#include <dftracer/utils/dataframe/internal/exact_cells.h>
+#include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>  // is_string_column
 #include <dftracer/utils/dataframe/internal/value_ids.h>
@@ -21,6 +24,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
 
@@ -32,6 +36,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -211,13 +216,8 @@ bool equal_at(const Series& v, bool whole, std::int64_t a, std::int64_t b) {
     return false;
 }
 
-// Decimal128/256 are ValueDomain::Bytes (exact compare needs the scaled
-// integer) but read_f64 decodes them to a real number, so they window like
-// Float16; every other Bytes/None type has no numeric magnitude to widen.
 bool refuse_non_numeric(dstd::StringView op, TypeId t) {
-    if (value_domain(t) == ValueDomain::Numeric || t == TypeId::Decimal128 ||
-        t == TypeId::Decimal256)
-        return false;
+    if (has_numbers(t)) return false;
     DFTRACER_UTILS_LOG_ERROR("{}: no numeric value for type '{}'", op,
                              type_name(t));
     return true;
@@ -231,40 +231,52 @@ bool too_few_for_spread(const Series& v, const FieldStat& fs, bool sample) {
     return n == 0 || (sample && n < 2);
 }
 
-}  // namespace
-
-double variance(const Series& v, bool sample) {
-    if (refuse_non_numeric("variance", v.type())) return 0.0;
+double spread(const Series& v, dstd::StringView op, bool sample,
+              double (FieldStat::*read)(bool) const) {
+    if (refuse_non_numeric(op, v.type())) return std::nan("");
     const FieldStat fs = field_stat_reduce(v, 0, v.length());
     if (too_few_for_spread(v, fs, sample)) return std::nan("");
-    return fs.variance(sample);
+    return (fs.*read)(sample);
+}
+
+double shape(const Series& v, dstd::StringView op,
+             double (FieldStat::*read)() const) {
+    if (refuse_non_numeric(op, v.type())) return std::nan("");
+    return (field_stat_reduce(v, 0, v.length()).*read)();
+}
+
+}  // namespace
+
+// Decimal128/256 are ValueDomain::Bytes (exact compare needs the scaled
+// integer) but read_f64 decodes them to a real number, so they window like
+// Float16; every other Bytes/None type has no numeric magnitude to widen.
+bool has_numbers(TypeId t) noexcept {
+    return value_domain(t) == ValueDomain::Numeric || t == TypeId::Decimal128 ||
+           t == TypeId::Decimal256;
+}
+
+double variance(const Series& v, bool sample) {
+    return spread(v, "variance", sample, &FieldStat::variance);
 }
 
 double stddev(const Series& v, bool sample) {
-    if (refuse_non_numeric("stddev", v.type())) return 0.0;
-    const FieldStat fs = field_stat_reduce(v, 0, v.length());
-    if (too_few_for_spread(v, fs, sample)) return std::nan("");
-    return fs.stddev(sample);
+    return spread(v, "stddev", sample, &FieldStat::stddev);
 }
 
 double skewness(const Series& v) {
-    if (refuse_non_numeric("skewness", v.type())) return 0.0;
-    return field_stat_reduce(v, 0, v.length()).skewness();
+    return shape(v, "skewness", &FieldStat::skewness);
 }
 
 double kurtosis(const Series& v) {
-    if (refuse_non_numeric("kurtosis", v.type())) return 0.0;
-    return field_stat_reduce(v, 0, v.length()).kurtosis();
+    return shape(v, "kurtosis", &FieldStat::kurtosis);
 }
 
 double skewness_unbiased(const Series& v) {
-    if (refuse_non_numeric("skewness", v.type())) return 0.0;
-    return field_stat_reduce(v, 0, v.length()).skewness_unbiased();
+    return shape(v, "skewness", &FieldStat::skewness_unbiased);
 }
 
 double kurtosis_unbiased(const Series& v) {
-    if (refuse_non_numeric("kurtosis", v.type())) return 0.0;
-    return field_stat_reduce(v, 0, v.length()).kurtosis_unbiased();
+    return shape(v, "kurtosis", &FieldStat::kurtosis_unbiased);
 }
 
 namespace {
@@ -1381,28 +1393,24 @@ Series ewm_std(const Series& v, double alpha) {
 
 namespace {
 
-// True when the column reads exactly as int64 (signed integers, Bool and the
-// Int64-backed temporal types), so a cut can compare without a double.
-bool exact_int_column(const Series& c) {
-    switch (physical_type(c.type())) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-            return true;
-        default:
-            return false;
+// Whether `a` is less than `b`, exact between an integer and a double; false
+// when either is NaN.
+template <class A, class B>
+bool below(A a, B b) {
+    if constexpr (std::is_same_v<A, B>) {
+        return a < b;
+    } else {
+        const auto order = duql::compare_numbers(a, b);
+        return order && *order < 0;
     }
 }
 
 // The bin of each value: the count of breaks below it (right-closed) or at or
 // below it. Values that arrive in ascending order walk one pointer along the
 // sorted edges; a value below its predecessor falls back to a binary search.
-template <class T, class Read>
-Series cut_with(const Series& v, dstd::Span<const T> edges, bool right,
+template <class T, class Edge, class Read>
+Series cut_with(std::int64_t n, dstd::Span<const Edge> edges, bool right,
                 bool inner, Read read) {
-    const std::int64_t n = v.length();
     const std::int64_t nb = static_cast<std::int64_t>(edges.size());
     dstd::Vector<std::int32_t> out(static_cast<std::size_t>(n), -1);
     dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
@@ -1415,15 +1423,23 @@ Series cut_with(const Series& v, dstd::Span<const T> edges, bool right,
         if (read(i, x)) {
             if (have_prev && x >= prev) {
                 if (right)
-                    while (at < nb && edges[static_cast<std::size_t>(at)] < x)
+                    while (at < nb &&
+                           below(edges[static_cast<std::size_t>(at)], x))
                         ++at;
                 else
-                    while (at < nb && edges[static_cast<std::size_t>(at)] <= x)
+                    while (at < nb &&
+                           !below(x, edges[static_cast<std::size_t>(at)]))
                         ++at;
             } else {
                 auto it = right
-                              ? std::lower_bound(edges.begin(), edges.end(), x)
-                              : std::upper_bound(edges.begin(), edges.end(), x);
+                              ? std::lower_bound(edges.begin(), edges.end(), x,
+                                                 [](Edge edge, T value) {
+                                                     return below(edge, value);
+                                                 })
+                              : std::upper_bound(edges.begin(), edges.end(), x,
+                                                 [](T value, Edge edge) {
+                                                     return below(value, edge);
+                                                 });
                 at = it - edges.begin();
             }
             prev = x;
@@ -1463,38 +1479,17 @@ Series cut(const Series& v, const Series& breaks, std::int32_t flags) {
         DFTRACER_UTILS_LOG_ERROR("cut: a break is null");
         return Series{};
     }
-    if (exact_int_column(v) && exact_int_column(breaks)) {
+    const std::int64_t n = v.length();
+    return with_exact_cells(*bh, [&]<class Edge>(Edge, auto read_break) {
         // A copy of the breaks: the binary search needs them sorted.
-        dstd::Vector<std::int64_t> edges(static_cast<std::size_t>(nb));
+        dstd::Vector<Edge> edges(static_cast<std::size_t>(nb));
         for (std::int64_t k = 0; k < nb; ++k)
-            edges[static_cast<std::size_t>(k)] = cell_i64(bh, k);
+            read_break(k, edges[static_cast<std::size_t>(k)]);
         std::sort(edges.begin(), edges.end());
-        const dstd::Span<const std::int64_t> span(edges.data(), edges.size());
-        if (physical_type(v.type()) == TypeId::Int64 &&
-            v.encoding() == Encoding::Flat) {
-            const std::int64_t* raw = v.data<std::int64_t>();
-            const std::uint8_t* valid =
-                h->validity.block() ? h->validity.data() : nullptr;
-            return cut_with(v, span, right, inner,
-                            [raw, valid](std::int64_t i, std::int64_t& x) {
-                                x = raw[i];
-                                return !valid ||
-                                       ((valid[i >> 3] >> (i & 7)) & 1);
-                            });
-        }
-        return cut_with(v, span, right, inner,
-                        [h](std::int64_t i, std::int64_t& x) {
-                            return try_cell_i64(h, i, x);
-                        });
-    }
-    // A copy of the breaks: the binary search needs them sorted.
-    dstd::Vector<double> edges(static_cast<std::size_t>(nb));
-    for (std::int64_t k = 0; k < nb; ++k)
-        edges[static_cast<std::size_t>(k)] = cell_f64(bh, k);
-    std::sort(edges.begin(), edges.end());
-    const dstd::Span<const double> span(edges.data(), edges.size());
-    return cut_with(v, span, right, inner, [h](std::int64_t i, double& x) {
-        return try_cell_f64(h, i, x);
+        const dstd::Span<const Edge> span(edges.data(), edges.size());
+        return with_exact_cells(*h, [&]<class T>(T, auto read) {
+            return cut_with<T>(n, span, right, inner, read);
+        });
     });
 }
 
@@ -1526,32 +1521,60 @@ Series qcut(const Series& v, std::int32_t q) {
     return Series::flat(TypeId::Int32, out.data(), n, valid.data());
 }
 
+namespace {
+
+// A cell in sort order: the numbers (rank 0), then NaN, then the nulls, whose
+// value is never read.
+template <class T>
+struct SortKey {
+    T value{};
+    std::int32_t rank = 0;
+};
+
+template <class A, class B>
+bool sorts_before(const SortKey<A>& a, const SortKey<B>& b) {
+    if (a.rank != b.rank) return a.rank < b.rank;
+    return a.rank == 0 && below(a.value, b.value);
+}
+
+template <class T, class Read>
+SortKey<T> sort_key(Read read, std::int64_t i) {
+    SortKey<T> key;
+    if (!read(i, key.value))
+        key.rank = 2;
+    else if (key.value != key.value)
+        key.rank = 1;
+    return key;
+}
+
+}  // namespace
+
 Series search_sorted(const Series& v, const Series& values, bool right) {
     if (refuse_non_numeric("search_sorted", v.type())) return Series{};
     if (refuse_non_numeric("search_sorted", values.type())) return Series{};
-    // A null sorts after every value, as NumPy sorts NaN; the value under it
-    // is never read.
-    using Key = dstd::Pair<bool, double>;
-    const auto key = [](const Series& s, std::int64_t i) {
-        double x = 0.0;
-        const bool present = try_cell_f64(s.handle(), i, x);
-        return Key{!present, x};
-    };
     const std::int64_t n = v.length();
-    // A copy of `v` as keys: the binary searches index one plain array.
-    dstd::Vector<Key> self(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        self[static_cast<std::size_t>(i)] = key(v, i);
     const std::int64_t m = values.length();
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(m), 0);
-    for (std::int64_t k = 0; k < m; ++k) {
-        const Key qv = key(values, k);
-        auto it = right ? std::upper_bound(self.begin(), self.end(), qv)
-                        : std::lower_bound(self.begin(), self.end(), qv);
-        out[static_cast<std::size_t>(k)] =
-            static_cast<std::int64_t>(it - self.begin());
-    }
-    return Series::flat(TypeId::Int64, out.data(), m);
+    return with_exact_cells(*v.handle(), [&]<class T>(T, auto read) {
+        // A copy of `v` as keys: the binary searches index one plain array.
+        dstd::Vector<SortKey<T>> self(static_cast<std::size_t>(n));
+        for (std::int64_t i = 0; i < n; ++i)
+            self[static_cast<std::size_t>(i)] = sort_key<T>(read, i);
+        return with_exact_cells(
+            *values.handle(), [&]<class Q>(Q, auto read_needle) {
+                dstd::Vector<std::int64_t> out(static_cast<std::size_t>(m), 0);
+                for (std::int64_t k = 0; k < m; ++k) {
+                    const SortKey<Q> needle = sort_key<Q>(read_needle, k);
+                    const auto it =
+                        right ? std::upper_bound(self.begin(), self.end(),
+                                                 needle, sorts_before<Q, T>)
+                              : std::lower_bound(self.begin(), self.end(),
+                                                 needle, sorts_before<T, Q>);
+                    out[static_cast<std::size_t>(k)] =
+                        static_cast<std::int64_t>(it - self.begin());
+                }
+                return Series::flat(TypeId::Int64, out.data(), m);
+            });
+    });
 }
 
 Series interpolate(const Series& v) {
@@ -1622,6 +1645,31 @@ Series interpolate(const Series& v) {
 }
 
 }  // namespace dftracer::utils::dataframe
+
+using dftracer::utils::dataframe::Series;
+using dftracer::utils::dataframe::with_borrowed;
+
+namespace {
+
+// `kernel` on two columns, in one tick first when their units differ. `entry`
+// is the C function that called.
+template <class Arg>
+dftu_series* on_two(const dftu_series* v, const dftu_series* other,
+                    std::int32_t arg,
+                    dftu_series* (*entry)(const dftu_series*,
+                                          const dftu_series*, std::int32_t),
+                    Series (*kernel)(const Series&, const Series&, Arg)) {
+    if (!v || !other) return nullptr;
+    if (dftracer::utils::dataframe::ticks_differ(*v, *other))
+        return dftracer::utils::dataframe::in_one_tick(*v, *other, entry, arg);
+    return with_borrowed(v, [&](const Series& c) {
+        return with_borrowed(other, [&](const Series& o) {
+            return kernel(c, o, static_cast<Arg>(arg)).release();
+        });
+    });
+}
+
+}  // namespace
 
 double dftu_series_variance(const dftu_series* v, std::int32_t sample) {
     if (!v) return 0.0;
@@ -1781,14 +1829,8 @@ dftu_series* dftu_series_ewm_std(const dftu_series* v, double alpha) {
 }
 dftu_series* dftu_series_cut(const dftu_series* v, const dftu_series* breaks,
                              std::int32_t flags) {
-    if (!v || !breaks) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series b{const_cast<dftu_series*>(breaks)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::cut(c, b, flags);
-    c.release();
-    b.release();
-    return r.release();
+    return on_two(v, breaks, flags, dftu_series_cut,
+                  dftracer::utils::dataframe::cut);
 }
 dftu_series* dftu_series_qcut(const dftu_series* v, std::int32_t q) {
     if (!v) return nullptr;
@@ -1805,14 +1847,8 @@ dftu_series* dftu_series_search_sorted(const dftu_series* v,
 dftu_series* dftu_series_search_sorted_side(const dftu_series* v,
                                             const dftu_series* values,
                                             std::int32_t right) {
-    if (!v || !values) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series q{const_cast<dftu_series*>(values)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::search_sorted(c, q, right != 0);
-    c.release();
-    q.release();
-    return r.release();
+    return on_two(v, values, right, dftu_series_search_sorted_side,
+                  dftracer::utils::dataframe::search_sorted);
 }
 dftu_series* dftu_series_interpolate(const dftu_series* v) {
     if (!v) return nullptr;

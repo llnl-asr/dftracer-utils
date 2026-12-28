@@ -11,8 +11,10 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/compare_simd.h>  // pack_flags
+#include <dftracer/utils/dataframe/internal/exact_cells.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
-#include <dftracer/utils/dataframe/internal/radix_dedup.h>   // parallel dedup
+#include <dftracer/utils/dataframe/internal/one_tick.h>
+#include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
@@ -82,12 +84,16 @@ dstd::Vector<std::int64_t> count_values(const Series& v) {
         is_bytes ? key_counts<dstd::StringView>(
                        m, view,
                        [&](std::int64_t j) { return cell_bytes(h, idx_at(j)); })
-                 : key_counts<std::uint64_t>(m, view, [&](std::int64_t j) {
-                       // Every NaN is one value and -0.0 is +0.0 (Polars).
-                       const double d = cell_f64(h, idx_at(j));
-                       if (d != d) return std::uint64_t{0x7ff8000000000000ULL};
-                       return std::bit_cast<std::uint64_t>(d == 0.0 ? 0.0 : d);
-                   });
+        : int_kind(physical_type(v.type())) != IntKind::None
+            ? key_counts<std::uint64_t>(
+                  m, view,
+                  [&](std::int64_t j) { return cell_u64(h, idx_at(j)); })
+            : key_counts<std::uint64_t>(m, view, [&](std::int64_t j) {
+                  // Every NaN is one value and -0.0 is +0.0 (Polars).
+                  const double d = cell_f64(h, idx_at(j));
+                  if (d != d) return std::uint64_t{0x7ff8000000000000ULL};
+                  return std::bit_cast<std::uint64_t>(d == 0.0 ? 0.0 : d);
+              });
 
     dstd::Vector<std::int64_t> counts(static_cast<std::size_t>(n), 0);
     for (std::int64_t j = 0; j < m; ++j)
@@ -241,26 +247,6 @@ Series leaf_flags(const dftu_series* vh, std::int64_t n, Hit hit) {
 // A number as an is_in key: -0.0 is 0.0 and every NaN is one value.
 std::uint64_t number_key(double x) {
     return canonical_f64_bits(std::bit_cast<std::uint64_t>(x));
-}
-
-enum class IntKind { None, Signed, Unsigned };
-
-IntKind int_kind(TypeId t) {
-    switch (t) {
-        case TypeId::Bool:
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-            return IntKind::Signed;
-        case TypeId::Uint8:
-        case TypeId::Uint16:
-        case TypeId::Uint32:
-        case TypeId::Uint64:
-            return IntKind::Unsigned;
-        default:
-            return IntKind::None;
-    }
 }
 
 bool is_float_type(TypeId t) {
@@ -531,6 +517,9 @@ dftu_series* dftu_series_drop_nulls(const dftu_series* v) {
 dftu_series* dftu_series_is_in(const dftu_series* v,
                                const dftu_series* values) {
     if (!v || !values) return nullptr;
+    if (dftracer::utils::dataframe::ticks_differ(*v, *values))
+        return dftracer::utils::dataframe::in_one_tick(*v, *values,
+                                                       dftu_series_is_in);
     DFTU_PER_CHUNK(v, dftu_series_is_in, values);
     return with_borrowed(v, [&](Series& c) {
         return with_borrowed(values, [&](Series& cv) {

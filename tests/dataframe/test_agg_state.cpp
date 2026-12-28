@@ -3,10 +3,12 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
 #include <dataframe/selection_over.h>
+#include <dataframe/series_reprs.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
@@ -25,7 +27,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 using namespace dftracer::utils;
@@ -1674,6 +1678,768 @@ TEST_CASE("a key column of integers then floats keys by value") {
             CHECK(r.column("s").data<std::int64_t>()[half] == 2);
         }
     }
+}
+
+TEST_CASE("a key column of times that meets JSON is an error, not a null key") {
+    const dstd::Vector<std::int64_t> at{1, 2};
+    const Series times = test_types::make_temporal<std::int64_t>(
+        TypeId::Timestamp, at, TimeUnit::Second);
+    const dstd::Vector<dstd::String> text{"[1]", "[2]"};
+    const Series json = Series::strings(text).as_json();
+    const Series v = Series::flat_i64(at.data(), 2);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    for (const bool times_first : {true, false}) {
+        CAPTURE(times_first);
+        const auto st = agg_new(specs, {});
+        const Series* values[] = {&v};
+        const Series* first[] = {times_first ? &times : &json};
+        const Series* second[] = {times_first ? &json : &times};
+        REQUIRE(agg_accumulate(*st, first, values));
+        const dstd::Result<void> met = agg_accumulate(*st, second, values);
+        REQUIRE_FALSE(met);
+        const dstd::String message = met.error().c_str();
+        CAPTURE(message);
+        CHECK(message.find("timestamp") != dstd::String::npos);
+
+        const auto one = agg_new(specs, {});
+        const auto two = agg_new(specs, {});
+        REQUIRE(agg_accumulate(*one, first, values));
+        REQUIRE(agg_accumulate(*two, second, values));
+        agg_merge(*one, *two);
+        CHECK_FALSE(agg_check(*one));
+    }
+}
+
+TEST_CASE("the first and last of times that meet JSON are an error") {
+    const dstd::Vector<std::int64_t> at{1, 2};
+    const Series times = test_types::make_temporal<std::int64_t>(
+        TypeId::Timestamp, at, TimeUnit::Second);
+    const dstd::Vector<dstd::String> text{"[1]", "[2]"};
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<std::int64_t> same{7, 7};
+    const Series key = Series::flat_i64(same.data(), 2);
+    for (const AggOp op : {AggOp::First, AggOp::Last})
+        for (const bool times_first : {true, false}) {
+            CAPTURE(times_first);
+            const dstd::Vector<AggSpec> specs{AggSpec{op, 0, "f"}};
+            const Series* keys[] = {&key};
+            const Series* first[] = {times_first ? &times : &json};
+            const Series* second[] = {times_first ? &json : &times};
+            const auto st = agg_new(specs, {});
+            REQUIRE(agg_accumulate(*st, keys, first));
+            CHECK_FALSE(agg_accumulate(*st, keys, second));
+
+            const auto one = agg_new(specs, {});
+            const auto two = agg_new(specs, {});
+            REQUIRE(agg_accumulate(*one, keys, first));
+            REQUIRE(agg_accumulate(*two, keys, second));
+            agg_merge(*one, *two);
+            CHECK_FALSE(agg_check(*one));
+        }
+}
+
+TEST_CASE(
+    "the first and last of wide text or halves that meet JSON are JSON text") {
+    const dstd::Vector<std::int64_t> same{7, 7};
+    const Series key = Series::flat_i64(same.data(), 2);
+    const dstd::Vector<dstd::String> text{"[1]", "[2]"};
+    const Series json = Series::strings(text).as_json();
+    const dstd::StringView words[] = {"a", "b"};
+    const float halves[] = {1.5f, 2.5f};
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::First, 0, "f"},
+                                      AggSpec{AggOp::Last, 0, "l"}};
+    struct Case {
+        Series cells;
+        dstd::String first;
+        dstd::String last;
+    };
+    const Case cases[] = {{dataframe::large_strings(words), "\"a\"", "\"b\""},
+                          {test_types::make_float16(halves),
+                           dstd::double_text(1.5), dstd::double_text(2.5)}};
+    for (const Case& c : cases)
+        for (const bool json_first : {true, false}) {
+            CAPTURE(json_first);
+            CAPTURE(c.first);
+            const dstd::Pair<const Series*, const Series*> a{
+                &key, json_first ? &json : &c.cells};
+            const dstd::Pair<const Series*, const Series*> b{
+                &key, json_first ? &c.cells : &json};
+            for (const DataFrame& r : both_ways(specs, a, b)) {
+                REQUIRE(r.num_rows() == 1);
+                CHECK(r.column("f").string_at(0) ==
+                      (json_first ? "[1]" : c.first));
+                CHECK(r.column("l").string_at(0) ==
+                      (json_first ? c.last : "[2]"));
+            }
+        }
+}
+
+TEST_CASE("a key column of wide text or halves then JSON keys by its JSON") {
+    const dstd::Vector<std::int64_t> ones{1, 1};
+    const Series v = Series::flat_i64(ones.data(), 2);
+    const dstd::StringView words[] = {"a", "b"};
+    const float halves[] = {1.5f, 2.5f};
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    struct Case {
+        Series cells;
+        dstd::String shared;
+    };
+    const Case cases[] = {
+        {dataframe::large_strings(words), "\"b\""},
+        {test_types::make_float16(halves), dstd::double_text(2.5)}};
+    for (const Case& c : cases) {
+        const dstd::Vector<dstd::String> text{c.shared, "[2]"};
+        const Series json = Series::strings(text).as_json();
+        for (const bool json_first : {true, false}) {
+            CAPTURE(json_first);
+            CAPTURE(c.shared);
+            const dstd::Pair<const Series*, const Series*> a{
+                json_first ? &json : &c.cells, &v};
+            const dstd::Pair<const Series*, const Series*> b{
+                json_first ? &c.cells : &json, &v};
+            for (const DataFrame& r : both_ways(specs, a, b)) {
+                REQUIRE(r.column("k").is_json());
+                CHECK(r.num_rows() == 3);
+                const std::int64_t row = row_of_text(r, c.shared);
+                REQUIRE(row >= 0);
+                CHECK(r.column("s").data<std::int64_t>()[row] == 2);
+            }
+        }
+    }
+}
+
+namespace {
+
+// Two parts of a group-by with their keys and one value column, rows of `b`
+// after those of `a`.
+struct KeyedPart {
+    dstd::Vector<const Series*> keys;
+    const Series* value;
+};
+
+dataframe::AggStatePtr fed_part(dstd::Span<const AggSpec> specs,
+                                const KeyedPart& p, std::int64_t base) {
+    auto st = dataframe::agg_new({specs.begin(), specs.end()},
+                                 {{AggOp::Sum, 0.0, "d_"}});
+    dataframe::agg_set_row_base(*st, base);
+    const dstd::Vector<const Series*> values{p.value};
+    const dataframe::AggDynInput dyn[] = {{"v", p.value}};
+    dftu_utils_test::ok(dataframe::agg_accumulate(*st, p.keys, values, dyn));
+    return st;
+}
+
+// `a` and `b` folded by one state, by a merge into the first, by a merge of a
+// state read back in the order of `perm`, and by a merge of all at once.
+dstd::Vector<dataframe::AggStatePtr> part_ways(dstd::Span<const AggSpec> specs,
+                                               const KeyedPart& a,
+                                               const KeyedPart& b) {
+    const std::int64_t base = a.value->length();
+    dstd::Vector<dataframe::AggStatePtr> out;
+    auto one = fed_part(specs, a, 0);
+    dataframe::agg_set_row_base(*one, base);
+    const dstd::Vector<const Series*> values{b.value};
+    const dataframe::AggDynInput dyn[] = {{"v", b.value}};
+    dftu_utils_test::ok(dataframe::agg_accumulate(*one, b.keys, values, dyn));
+    out.push_back(std::move(one));
+
+    auto first = fed_part(specs, a, 0);
+    const auto second = fed_part(specs, b, base);
+    dataframe::agg_merge(*first, *second);
+    out.push_back(std::move(first));
+
+    auto into = fed_part(specs, a, 0);
+    auto back = dataframe::agg_deserialize(dataframe::agg_serialize(*second));
+    REQUIRE(back.has_value());
+    dstd::Vector<std::int64_t> perm(
+        static_cast<std::size_t>(dataframe::agg_group_count(**back)));
+    std::iota(perm.rbegin(), perm.rend(), std::int64_t{0});
+    dataframe::agg_merge(*into, **back, perm);
+    out.push_back(std::move(into));
+
+    dstd::Vector<dataframe::AggStatePtr> parts;
+    parts.push_back(fed_part(specs, a, 0));
+    parts.push_back(fed_part(specs, b, base));
+    out.push_back(dataframe::agg_merge_many(parts));
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("float keys with no JSON form join the null group when JSON comes") {
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    constexpr double NOT = std::numeric_limits<double>::quiet_NaN();
+    const float reals[] = {1.5f,
+                           static_cast<float>(INF),
+                           0.0f,
+                           static_cast<float>(NOT),
+                           static_cast<float>(-INF),
+                           1.5f,
+                           static_cast<float>(NOT)};
+    const dstd::Vector<double> wide(std::begin(reals), std::end(reals));
+    const std::uint8_t valid = 0b1111011;
+    const Series f64 = Series::flat_f64(wide.data(), 7, &valid);
+    const Series half = [&] {
+        const Series all = test_types::make_float16(reals);
+        return Series::flat(TypeId::Float16, all.data<std::uint16_t>(), 7,
+                            &valid);
+    }();
+    const dstd::StringView text[] = {"\"x\"", "", "1.5"};
+    const std::uint8_t some = 0b101;
+    const Series json = Series::strings(text, &some).as_json();
+    const dstd::Vector<std::int64_t> ones(7, 1);
+    const dstd::Vector<std::int64_t> split{1, 1, 1, 2, 1, 1, 1};
+    const dstd::Vector<double> v1{1, 2, 4, 8, 16, 32, 64};
+    const dstd::Vector<double> v2{128, 256, 512};
+    const Series a_value = Series::flat_f64(v1.data(), 7);
+    const Series b_value = Series::flat_f64(v2.data(), 3);
+
+    dstd::Vector<AggSpec> light{AggSpec{AggOp::Sum, 0, "s"}};
+    dstd::Vector<AggSpec> full{AggSpec{AggOp::Count, -1, "n"}};
+    for (const AggOp op :
+         {AggOp::Sum, AggOp::First, AggOp::Last, AggOp::Min, AggOp::Max,
+          AggOp::Mean, AggOp::Prod, AggOp::Quantile, AggOp::Pct,
+          AggOp::Distinct, AggOp::SetUnion})
+        full.push_back({op, 0, dstd::fmt<"o{}">(full.size()), 0.5});
+    for (const AggOp op : {AggOp::ArgMax, AggOp::ListSorted, AggOp::TopK})
+        full.push_back({op, 0, dstd::fmt<"o{}">(full.size()), 3.0, 0});
+    full.push_back({AggOp::Var, 0, "var"});
+    full.push_back({AggOp::Corr, 0, "corr", 0.0, 0});
+
+    for (const Series* reads : {&f64, &half})
+        for (const dstd::Vector<std::int64_t>* other : {&ones, &split})
+            for (const bool json_first : {false, true})
+                for (const auto* specs : {&light, &full}) {
+                    CAPTURE(reads == &half);
+                    CAPTURE(other == &split);
+                    CAPTURE(json_first);
+                    CAPTURE(specs == &full);
+                    const Series a_other = Series::flat_i64(other->data(), 7);
+                    const Series b_other = Series::flat_i64(ones.data(), 3);
+                    const KeyedPart real{{reads, &a_other}, &a_value};
+                    const KeyedPart texts{{&json, &b_other}, &b_value};
+                    const KeyedPart& a = json_first ? texts : real;
+                    const KeyedPart& b = json_first ? real : texts;
+                    // What a concat first would give: both parts as JSON.
+                    const Series as_json =
+                        dftu_utils_test::ok(dataframe::to_json_series(*reads));
+                    const KeyedPart real_json{{&as_json, &a_other}, &a_value};
+                    auto want =
+                        part_ways(*specs, json_first ? texts : real_json,
+                                  json_first ? real_json : texts);
+                    auto got = part_ways(*specs, a, b);
+                    dataframe::agg_sort_groups(*want[0]);
+                    const DataFrame w = dataframe::agg_finalize(
+                        *want[0], dstd::Vector<dstd::String>{"k", "k2"});
+                    REQUIRE(w.num_rows() == (other == &split ? 4 : 3));
+                    for (std::size_t way = 0; way < got.size(); ++way) {
+                        CAPTURE(way);
+                        dftu_utils_test::ok(dataframe::agg_check(*got[way]));
+                        dataframe::agg_sort_groups(*got[way]);
+                        const DataFrame g = dataframe::agg_finalize(
+                            *got[way], dstd::Vector<dstd::String>{"k", "k2"});
+                        CHECK(g.num_rows() == w.num_rows());
+                        if (g.num_rows() != w.num_rows()) continue;
+                        REQUIRE(g.names == w.names);
+                        REQUIRE(g.column("k").is_json());
+                        for (std::size_t c = 0; c < w.num_columns(); ++c) {
+                            CAPTURE(w.names[c]);
+                            REQUIRE(g.columns[c].type() == w.columns[c].type());
+                            // A joined moment rounds its last bits another way.
+                            if (w.names[c] == "var" || w.names[c] == "corr") {
+                                for (std::int64_t i = 0; i < w.num_rows(); ++i)
+                                    if (!w.columns[c].is_null(i))
+                                        test_types::check_cell(
+                                            {w.names[c], Cmp::Near},
+                                            g.columns[c], i, w.columns[c], i);
+                                continue;
+                            }
+                            CHECK(cell_texts(g.columns[c]) ==
+                                  cell_texts(w.columns[c]));
+                        }
+                    }
+                }
+}
+
+TEST_CASE("groups joined by JSON keep first-seen order and take more rows") {
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    const double keys[] = {3.5, INF, 2.5, -INF, INF, 2.5};
+    const std::int64_t v[] = {1, 2, 4, 8};
+    const Series reals = Series::flat_f64(keys, 4);
+    const Series later = Series::flat_f64(keys + 4, 2);
+    const dstd::StringView text[] = {"[0]"};
+    const Series json = Series::strings(text).as_json();
+    const Series four = Series::flat_i64(v, 4);
+    const Series one = Series::flat_i64(v, 1);
+    const Series two = Series::flat_i64(v, 2);
+    const dstd::Vector<AggSpec> specs{{AggOp::Sum, 0, "s"},
+                                      {AggOp::Last, 0, "l"}};
+    const dstd::Pair<const Series*, const Series*> parts[] = {
+        {&reals, &four}, {&json, &one}, {&later, &two}};
+    const auto st = fed(specs, parts);
+    dftu_utils_test::ok(dataframe::agg_check(*st));
+    REQUIRE(dataframe::agg_first_rows_known(*st));
+    CHECK(st->group_first_row == dstd::Vector<std::int64_t>{0, 1, 2, 4});
+    const DataFrame r = dataframe::agg_finalize(*st, "k");
+    REQUIRE(r.num_rows() == 4);
+    CHECK(r.column("k").string_at(0) == "3.5");
+    CHECK(r.column("k").is_null(1));
+    CHECK(r.column("k").string_at(2) == "2.5");
+    CHECK(r.column("k").string_at(3) == "[0]");
+    const std::int64_t sums[] = {1, 11, 6, 1};
+    const std::int64_t lasts[] = {1, 1, 2, 1};
+    for (std::int64_t i = 0; i < 4; ++i) {
+        CHECK(r.column("s").data<std::int64_t>()[i] == sums[i]);
+        CHECK(r.column("l").data<std::int64_t>()[i] == lasts[i]);
+    }
+}
+
+TEST_CASE("a position in a group is refused when JSON joins two groups") {
+    constexpr double INF = std::numeric_limits<double>::infinity();
+    const dstd::Vector<double> two_null{INF, 2.5, -INF};
+    const dstd::Vector<double> one_null{INF, 2.5, 3.5};
+    const dstd::Vector<dstd::String> text{"[0]"};
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<std::int64_t> v{1, 2, 4};
+    const Series three = Series::flat_i64(v.data(), 3);
+    const Series one = Series::flat_i64(v.data(), 1);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::ArgMaxPos, 0, "p"}};
+    for (const bool joins : {true, false}) {
+        CAPTURE(joins);
+        const Series reals =
+            Series::flat_f64((joins ? two_null : one_null).data(), 3);
+        const dstd::Pair<const Series*, const Series*> floats[] = {
+            {&reals, &three}};
+        const auto st = fed(specs, floats);
+        dataframe::agg_set_row_base(*st, 3);
+        const auto folded =
+            dataframe::agg_accumulate(*st, dstd::Vector<const Series*>{&json},
+                                      dstd::Vector<const Series*>{&one});
+        const auto into = fed(specs, floats);
+        const dstd::Pair<const Series*, const Series*> texts[] = {
+            {&json, &one}};
+        dataframe::agg_merge(*into, *fed(specs, texts, 3));
+        const auto merged = dataframe::agg_check(*into);
+        CHECK(folded.has_value() == !joins);
+        CHECK(merged.has_value() == !joins);
+        if (!joins) continue;
+        for (const auto* r : {&folded, &merged})
+            CHECK(dstd::String(r->error().message()).find("key column 0") !=
+                  dstd::String::npos);
+        // The refusal leaves the state as it was.
+        const DataFrame same = dataframe::agg_finalize(*st, "k");
+        CHECK(same.num_rows() == 3);
+        CHECK(same.column("k").type() == TypeId::Float64);
+        CHECK(same.column("k").data<double>()[2] == -INF);
+    }
+}
+
+TEST_CASE("a null key and an empty text stay two groups when JSON comes") {
+    const dstd::StringView words[] = {"", "", "a"};
+    const std::uint8_t valid = 0b101;
+    const Series text = Series::strings(words, &valid);
+    const Series wide = text.cast(TypeId::LargeString);
+    const dstd::StringView cells[] = {"", "\"\"", "[1]"};
+    const std::uint8_t some = 0b110;
+    const Series json = Series::strings(cells, &some).as_json();
+    const dstd::Vector<std::int64_t> v{1, 2, 4};
+    const Series value = Series::flat_i64(v.data(), 3);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Sum, 0, "s"}};
+    for (const Series* keys : {&text, &wide}) {
+        CAPTURE(keys == &wide);
+        for (const DataFrame& r :
+             both_ways(specs, {keys, &value}, {&json, &value})) {
+            REQUIRE(r.num_rows() == 4);
+            std::int64_t null = -1;
+            for (std::int64_t i = 0; i < 4; ++i)
+                if (r.column("k").is_null(i)) null = i;
+            REQUIRE(null >= 0);
+            CHECK(r.column("s").data<std::int64_t>()[null] == 3);
+            const std::int64_t empty = row_of_text(r, "\"\"");
+            REQUIRE(empty >= 0);
+            CHECK(r.column("s").data<std::int64_t>()[empty] == 3);
+        }
+    }
+}
+
+TEST_CASE("a Float32 keys and reads as the JSON text its batch writes") {
+    const float reals[] = {0.1f, 2.5f};
+    const Series f32 = Series::flat(TypeId::Float32, reals, 2);
+    const dstd::String tenth = dstd::double_text(static_cast<double>(0.1f));
+    const dstd::Vector<dstd::String> text{tenth, "[2]"};
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<std::int64_t> ones{1, 1};
+    const Series one = Series::flat_i64(ones.data(), 2);
+    for (const bool json_first : {true, false}) {
+        CAPTURE(json_first);
+        const Series* const x = json_first ? &json : &f32;
+        const Series* const y = json_first ? &f32 : &json;
+        const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+        for (const DataFrame& r : both_ways(sum, {x, &one}, {y, &one})) {
+            CHECK(r.num_rows() == 3);
+            const std::int64_t row = row_of_text(r, tenth);
+            REQUIRE(row >= 0);
+            CHECK(r.column("s").data<std::int64_t>()[row] == 2);
+        }
+        const dstd::Vector<AggSpec> ends{AggSpec{AggOp::First, 0, "f"},
+                                         AggSpec{AggOp::Last, 0, "l"}};
+        for (const DataFrame& r : both_ways(ends, {&one, x}, {&one, y})) {
+            REQUIRE(r.num_rows() == 1);
+            CHECK(r.column("f").string_at(0) == tenth);
+            CHECK(r.column("l").string_at(0) == (json_first ? "2.5" : "[2]"));
+        }
+    }
+}
+
+namespace {
+
+// `parts` folded by one state, by one merge after another and by a merge of
+// all at once, each as written and read back.
+dstd::Vector<dataframe::AggStatePtr> fold_ways(
+    dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::Pair<const Series*, const Series*>> parts) {
+    const dstd::Vector<AggSpec> own(specs.begin(), specs.end());
+    dstd::Vector<dataframe::AggStatePtr> out;
+    out.push_back(fed(own, parts));
+    const auto states = [&](bool wire) {
+        dstd::Vector<dataframe::AggStatePtr> each;
+        std::int64_t base = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            each.push_back(fed(own, parts.subspan(i, 1), base));
+            base += parts[i].first->length();
+            if (wire)
+                each.back() = dftu_utils_test::ok(dataframe::agg_deserialize(
+                    dataframe::agg_serialize(*each.back())));
+        }
+        return each;
+    };
+    for (const bool wire : {false, true}) {
+        auto each = states(wire);
+        for (std::size_t i = 1; i < each.size(); ++i)
+            dataframe::agg_merge(*each[0], *each[i]);
+        out.push_back(std::move(each[0]));
+        auto many = states(wire);
+        out.push_back(dataframe::agg_merge_many(many));
+    }
+    for (const auto& st : out) dftu_utils_test::ok(dataframe::agg_check(*st));
+    return out;
+}
+
+// Calls `check(order, state)` for every way to fold `parts`, in every order
+// of them.
+template <class Check>
+void in_every_order(
+    dstd::Span<const AggSpec> specs,
+    dstd::Span<const dstd::Pair<const Series*, const Series*>> parts,
+    const Check& check) {
+    dstd::Vector<std::size_t> order(parts.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    do {
+        dstd::Vector<dstd::Pair<const Series*, const Series*>> in;
+        dstd::String name;
+        for (const std::size_t i : order) {
+            in.push_back(parts[i]);
+            name += dstd::to_string(i);
+        }
+        CAPTURE(name);
+        auto ways = fold_ways(specs, in);
+        for (std::size_t way = 0; way < ways.size(); ++way) {
+            CAPTURE(way);
+            check(dstd::Span<const std::size_t>(order), *ways[way]);
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
+}  // namespace
+
+TEST_CASE("keys and values of two float widths meet as Float64") {
+    const double close = 1.0 + std::ldexp(1.0, -40);
+    const float narrow[] = {1.0f, 2.5f};
+    const double wide[] = {1.0, close};
+    const std::int64_t whole[] = {1, 16777217};
+    const Series f16 = test_types::make_float16(narrow);
+    const Series f32 = Series::flat(TypeId::Float32, narrow, 2);
+    const Series f64 = Series::flat_f64(wide, 2);
+    const Series i64 = Series::flat_i64(whole, 2);
+    const std::int64_t ones[] = {1, 1};
+    const Series one = Series::flat_i64(ones, 2);
+    const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+    const dstd::Vector<AggSpec> ends{AggSpec{AggOp::First, 0, "f"},
+                                     AggSpec{AggOp::Last, 0, "l"},
+                                     AggSpec{AggOp::Max, 0, "hi"}};
+    const Series* const narrows[] = {&f16, &f32};
+    const Series* const wides[] = {&f64, &i64};
+    for (const Series* a : narrows)
+        for (const Series* b : wides) {
+            CAPTURE(a == &f16);
+            CAPTURE(b == &i64);
+            const double top = b == &i64 ? 16777217.0 : close;
+            const dstd::Pair<const Series*, const Series*> keyed[] = {
+                {a, &one}, {b, &one}};
+            in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
+                const DataFrame r = dataframe::agg_finalize(st, "k");
+                REQUIRE(r.column("k").type() == TypeId::Float64);
+                CHECK(r.num_rows() == 3);
+                REQUIRE(row_of_f64(r, 1.0) >= 0);
+                CHECK(r.column("s").data<std::int64_t>()[row_of_f64(r, 1.0)] ==
+                      2);
+                CHECK(row_of_f64(r, top) >= 0);
+            });
+            const dstd::Pair<const Series*, const Series*> valued[] = {
+                {&one, a}, {&one, b}};
+            in_every_order(
+                ends, valued, [&](auto order, dataframe::AggState& st) {
+                    const DataFrame r = dataframe::agg_finalize(st, "k");
+                    REQUIRE(r.num_rows() == 1);
+                    for (std::size_t c = 1; c < 4; ++c)
+                        REQUIRE(r.columns[c].type() == TypeId::Float64);
+                    CHECK(r.column("f").data<double>()[0] == 1.0);
+                    CHECK(r.column("l").data<double>()[0] ==
+                          (order.back() == 0 ? 2.5 : top));
+                    CHECK(r.column("hi").data<double>()[0] ==
+                          std::max(2.5, top));
+                });
+        }
+}
+
+TEST_CASE("a Float32, a Float64 and a JSON part keep each value") {
+    const double close = 1.0 + std::ldexp(1.0, -40);
+    const float narrow[] = {1.0f, 2.5f};
+    const double wide[] = {1.0, close};
+    const dstd::Vector<dstd::String> text{dstd::double_text(2.5), "[1]"};
+    const Series f16 = test_types::make_float16(narrow);
+    const Series f32 = Series::flat(TypeId::Float32, narrow, 2);
+    const Series f64 = Series::flat_f64(wide, 2);
+    const Series json = Series::strings(text).as_json();
+    const std::int64_t ones[] = {1, 1};
+    const Series one = Series::flat_i64(ones, 2);
+    const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+    const dstd::Vector<AggSpec> ends{AggSpec{AggOp::First, 0, "f"},
+                                     AggSpec{AggOp::Last, 0, "l"}};
+    for (const Series* a : {&f16, &f32}) {
+        CAPTURE(a == &f16);
+        const dstd::Pair<const Series*, const Series*> keyed[] = {
+            {a, &one}, {&f64, &one}, {&json, &one}};
+        in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
+            const DataFrame r = dataframe::agg_finalize(st, "k");
+            REQUIRE(r.column("k").is_json());
+            CHECK(r.num_rows() == 4);
+            const auto sum_at = [&](dstd::StringView key) {
+                const std::int64_t at = row_of_text(r, key);
+                return at < 0 ? 0 : r.column("s").data<std::int64_t>()[at];
+            };
+            CHECK(sum_at(dstd::double_text(1.0)) == 2);
+            CHECK(sum_at(dstd::double_text(close)) == 1);
+            CHECK(sum_at(dstd::double_text(2.5)) == 2);
+            CHECK(sum_at("[1]") == 1);
+        });
+        const dstd::Pair<const Series*, const Series*> valued[] = {
+            {&one, a}, {&one, &f64}, {&one, &json}};
+        const dstd::String firsts[] = {dstd::double_text(1.0),
+                                       dstd::double_text(1.0), text[0]};
+        const dstd::String lasts[] = {dstd::double_text(2.5),
+                                      dstd::double_text(close), text[1]};
+        in_every_order(ends, valued, [&](auto order, dataframe::AggState& st) {
+            const DataFrame r = dataframe::agg_finalize(st, "k");
+            REQUIRE(r.num_rows() == 1);
+            CHECK(r.column("f").string_at(0) == firsts[order.front()]);
+            CHECK(r.column("l").string_at(0) == lasts[order.back()]);
+        });
+    }
+}
+
+TEST_CASE("a value set of two float widths holds each value as a double") {
+    const float narrow[] = {0.1f, 2.5f};
+    const double wide[] = {0.1, 2.5};
+    const Series f32 = Series::flat(TypeId::Float32, narrow, 2);
+    const Series f64 = Series::flat_f64(wide, 2);
+    const std::int64_t ones[] = {1, 1};
+    const Series one = Series::flat_i64(ones, 2);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::SetUnion, 0, "u"},
+                                      AggSpec{AggOp::SetUnion, 0, "t", 1.0}};
+    const dstd::Pair<const Series*, const Series*> parts[] = {{&one, &f32},
+                                                              {&one, &f64}};
+    in_every_order(specs, parts, [&](auto, dataframe::AggState& st) {
+        const DataFrame r = dataframe::agg_finalize(st, "k");
+        REQUIRE(r.num_rows() == 1);
+        CHECK(r.column("u").string_at(0) ==
+              dstd::fmt<"{}\x1e{}\x1e{}">(
+                  dstd::double_text(0.1),
+                  dstd::double_text(static_cast<double>(0.1f)),
+                  dstd::double_text(2.5)));
+        const Series items = r.column("t").child(0);
+        REQUIRE(items.length() == 3);
+        CHECK(items.data<double>()[0] == 0.1);
+        CHECK(items.data<double>()[1] == static_cast<double>(0.1f));
+        CHECK(items.data<double>()[2] == 2.5);
+    });
+}
+
+TEST_CASE("a Float32 has one text beside Float64 and JSON") {
+    const float narrow[] = {0.1f};
+    const double wide[] = {2.5};
+    const dstd::Vector<dstd::String> text{"[1]"};
+    const Series f32 = Series::flat(TypeId::Float32, narrow, 1);
+    const Series f64 = Series::flat_f64(wide, 1);
+    const Series json = Series::strings(text).as_json();
+    const std::int64_t ones[] = {1};
+    const Series one = Series::flat_i64(ones, 1);
+    const dstd::String tenth = dstd::double_text(static_cast<double>(0.1f));
+    const dstd::Pair<const Series*, const Series*> keyed[] = {
+        {&f32, &one}, {&f64, &one}, {&json, &one}, {&f32, &one}};
+    const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+    in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
+        const DataFrame r = dataframe::agg_finalize(st, "k");
+        CHECK(r.num_rows() == 3);
+        const std::int64_t at = row_of_text(r, tenth);
+        REQUIRE(at >= 0);
+        CHECK(r.column("s").data<std::int64_t>()[at] == 2);
+    });
+    const dstd::Pair<const Series*, const Series*> valued[] = {
+        {&one, &f32}, {&one, &f64}, {&one, &json}, {&one, &f32}};
+    const dstd::String texts[] = {tenth, dstd::double_text(2.5), text[0],
+                                  tenth};
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::First, 0, "f"},
+                                      AggSpec{AggOp::Last, 0, "l"},
+                                      AggSpec{AggOp::SetUnion, 0, "u"},
+                                      AggSpec{AggOp::SetUnion, 0, "t", 1.0}};
+    in_every_order(specs, valued, [&](auto order, dataframe::AggState& st) {
+        const DataFrame r = dataframe::agg_finalize(st, "k");
+        REQUIRE(r.num_rows() == 1);
+        CHECK(r.column("f").string_at(0) == texts[order.front()]);
+        CHECK(r.column("l").string_at(0) == texts[order.back()]);
+        CHECK(r.column("u").string_at(0) ==
+              dstd::fmt<"{}\x1e{}\x1e{}">(tenth, texts[1], texts[2]));
+        const Series items = r.column("t").child(0);
+        REQUIRE(items.length() == 3);
+        for (std::int64_t i = 0; i < 3; ++i)
+            CHECK(items.string_at(i) == texts[static_cast<std::size_t>(i)]);
+    });
+    // A concat of the same parts keys as the parts do.
+    const Series* const parts[] = {&json, &f32};
+    const Series whole = dftu_utils_test::ok(dataframe::concat_columns(parts));
+    CHECK(whole.string_at(1) == tenth);
+}
+
+TEST_CASE("a merge of many keeps one group a key when JSON comes") {
+    const float reals[] = {0.1f};
+    // Past 2^53, so its double is another number.
+    const std::int64_t whole[] = {9007199254740993};
+    const double other[] = {2.5};
+    const dstd::Vector<dstd::String> text{"[1]"};
+    const Series f32 = Series::flat(TypeId::Float32, reals, 1);
+    const Series i64 = Series::flat_i64(whole, 1);
+    const std::int64_t ones[] = {1};
+    const Series one = Series::flat_i64(ones, 1);
+    const Series f64 = Series::flat_f64(other, 1);
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+    const dstd::Vector<AggSpec> count{AggSpec{AggOp::Distinct, 0, "n"}};
+    for (const Series* twice : {&f32, &i64}) {
+        CAPTURE(twice == &i64);
+        const Series* const cells[] = {twice, twice, &f64, &json};
+        const dstd::String same =
+            twice == &i64 ? "9007199254740993"
+                          : dstd::double_text(static_cast<double>(reals[0]));
+        dstd::Vector<std::size_t> order{0, 1, 2, 3};
+        do {
+            CAPTURE(order[0]);
+            CAPTURE(order[1]);
+            CAPTURE(order[2]);
+            dstd::Vector<dataframe::AggStatePtr> keyed;
+            dstd::Vector<dataframe::AggStatePtr> valued;
+            std::int64_t base = 0;
+            for (const std::size_t i : order) {
+                const dstd::Pair<const Series*, const Series*> k[] = {
+                    {cells[i], &one}};
+                const dstd::Pair<const Series*, const Series*> v[] = {
+                    {&one, cells[i]}};
+                keyed.push_back(fed(sum, k, base));
+                valued.push_back(fed(count, v, base));
+                ++base;
+            }
+            auto by_key = dataframe::agg_merge_many(keyed);
+            dftu_utils_test::ok(dataframe::agg_check(*by_key));
+            const DataFrame r = dataframe::agg_finalize(*by_key, "k");
+            CHECK(r.num_rows() == 3);
+            const std::int64_t at = row_of_text(r, same);
+            REQUIRE(at >= 0);
+            CHECK(r.column("s").data<std::int64_t>()[at] == 2);
+            auto distinct = dataframe::agg_merge_many(valued);
+            dftu_utils_test::ok(dataframe::agg_check(*distinct));
+            CHECK(dataframe::agg_finalize(*distinct, "k")
+                      .column("n")
+                      .data<std::int64_t>()[0] == 3);
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+}
+
+TEST_CASE("a merge of many refuses a key type with no JSON text") {
+    const std::int64_t whole[] = {1000};
+    const dstd::Vector<dstd::String> text{"[1]"};
+    const dstd::Vector<dstd::String> word{"a"};
+    const Series i64 = Series::flat_i64(whole, 1);
+    const Series json = Series::strings(text).as_json();
+    const Series plain = Series::strings(word);
+    const Series when = test_types::make_temporal<std::int64_t>(
+        TypeId::Timestamp, whole, TimeUnit::Micro);
+    const Series bytes = plain.cast(TypeId::Binary);
+    REQUIRE(bytes.type() == TypeId::Binary);
+    const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
+    const Series* const mixes[][3] = {{&i64, &json, &when},
+                                      {&plain, &i64, &bytes}};
+    for (const auto& cells : mixes) {
+        CAPTURE(cells[0] == &plain);
+        dstd::Vector<std::size_t> order{0, 1, 2};
+        do {
+            CAPTURE(order[0]);
+            CAPTURE(order[1]);
+            dstd::Vector<dataframe::AggStatePtr> parts;
+            std::int64_t base = 0;
+            for (const std::size_t i : order) {
+                const dstd::Pair<const Series*, const Series*> k[] = {
+                    {cells[i], &i64}};
+                parts.push_back(fed(sum, k, base++));
+            }
+            const auto merged = dataframe::agg_merge_many(parts);
+            CHECK(!dataframe::agg_check(*merged).has_value());
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+}
+
+TEST_CASE("a merge of many counts a value once beside a part of nulls") {
+    // Past 2^53, so its double is another number.
+    const std::int64_t whole[] = {9007199254740993};
+    const std::int64_t ones[] = {1};
+    const double real[] = {2.5};
+    const std::uint8_t none[] = {0};
+    const dstd::Vector<dstd::String> text{"[1]"};
+    const Series i64 = Series::flat_i64(whole, 1);
+    const Series one = Series::flat_i64(ones, 1);
+    const Series f64 = Series::flat_f64(real, 1);
+    const Series null = Series::flat(TypeId::Int64, ones, 1, none);
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Distinct, 0, "n"},
+                                      AggSpec{AggOp::CountValid, 0, "c"}};
+    const Series* const cells[] = {&i64, &i64, &f64, &null, &json};
+    dstd::Vector<std::size_t> order{0, 1, 2, 3, 4};
+    do {
+        CAPTURE(order[0]);
+        CAPTURE(order[1]);
+        CAPTURE(order[2]);
+        CAPTURE(order[3]);
+        dstd::Vector<dataframe::AggStatePtr> parts;
+        std::int64_t base = 0;
+        for (const std::size_t i : order) {
+            const dstd::Pair<const Series*, const Series*> v[] = {
+                {&one, cells[i]}};
+            parts.push_back(fed(specs, v, base++));
+        }
+        auto merged = dataframe::agg_merge_many(parts);
+        dftu_utils_test::ok(dataframe::agg_check(*merged));
+        const DataFrame r = dataframe::agg_finalize(*merged, "k");
+        CHECK(r.column("n").data<std::int64_t>()[0] == 3);
+        CHECK(r.column("c").data<std::int64_t>()[0] == 4);
+    } while (std::next_permutation(order.begin(), order.end()));
 }
 
 TEST_CASE("a key column of numbers then text keys by its JSON text") {

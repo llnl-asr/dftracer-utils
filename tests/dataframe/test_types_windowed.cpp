@@ -80,10 +80,10 @@ TEST_SUITE("dataframe_types_windowed") {
             Series s = row.build();
             REQUIRE(s.valid());
             if (row.support == Support::Refuses) {
-                CHECK(s.variance() == 0.0);
-                CHECK(s.stddev() == 0.0);
-                CHECK(s.skewness() == 0.0);
-                CHECK(s.kurtosis() == 0.0);
+                CHECK(std::isnan(s.variance()));
+                CHECK(std::isnan(s.stddev()));
+                CHECK(std::isnan(s.skewness()));
+                CHECK(std::isnan(s.kurtosis()));
                 continue;
             }
             const double k = scale(row.id);

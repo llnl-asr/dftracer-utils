@@ -381,7 +381,9 @@ AggStatePtr agg_clip_occupancy(const AggState& src, std::uint64_t lo,
                                std::int64_t bucket_origin = 0);
 
 /// Materialize the result: one key column per `key_names` (in order, each
-/// keeping its original type) plus one column per spec, in spec order.
+/// keeping its original type) plus one column per spec, in spec order. Text of
+/// more than INT32_MAX bytes takes the Large form of its type. JSON has none,
+/// so a JSON key of that size is an error held for @ref agg_check.
 DataFrame agg_finalize(const AggState& state,
                        dstd::Span<const dstd::String> key_names);
 /// Single-key convenience: forwards to the vector form with `{key_name}`.

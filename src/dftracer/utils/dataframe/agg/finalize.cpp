@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -134,58 +136,6 @@ DataType field_data_type(const AggState& st, int fi) {
     return dt;
 }
 
-// A String/Binary (32-bit offset) group key column: skey_cols already holds
-// each group's raw bytes. Series::strings hardcodes TypeId::String, so a
-// Binary key is built directly, mirroring wide_bytes_key below.
-Series bytes_key(TypeId type, dstd::Span<const dstd::String> values) {
-    auto* col = new dftu_series();
-    col->type = type;
-    col->encoding = Encoding::Flat;
-    col->length = static_cast<std::int64_t>(values.size());
-    std::size_t total = 0;
-    for (const dstd::String& v : values) total += v.size();
-    Series::check_string_bytes(total);
-    col->offsets = new_buffer((values.size() + 1) * sizeof(std::int32_t));
-    auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
-    col->data = new_buffer(total);
-    std::uint8_t* at = writable(col->data);
-    off[0] = 0;
-    std::size_t end = 0;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].empty())
-            std::memcpy(at + end, values[i].data(), values[i].size());
-        end += values[i].size();
-        off[i + 1] = static_cast<std::int32_t>(end);
-    }
-    return Series{col};
-}
-
-// A LargeString/LargeBinary group key column: skey_cols already holds each
-// group's raw bytes (its distinct value). dftu_series_new_string only builds
-// the 32-bit offset String/Binary pair, so this is built directly, mirroring
-// flat_temporal above.
-Series wide_bytes_key(TypeId type, dstd::Span<const dstd::String> values) {
-    auto* col = new dftu_series();
-    col->type = type;
-    col->encoding = Encoding::Flat;
-    col->length = static_cast<std::int64_t>(values.size());
-    std::size_t total = 0;
-    for (const dstd::String& v : values) total += v.size();
-    col->offsets = new_buffer((values.size() + 1) * sizeof(std::int64_t));
-    auto* off = reinterpret_cast<std::int64_t*>(writable(col->offsets));
-    col->data = new_buffer(total);
-    std::uint8_t* at = writable(col->data);
-    off[0] = 0;
-    std::size_t end = 0;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].empty())
-            std::memcpy(at + end, values[i].data(), values[i].size());
-        end += values[i].size();
-        off[i + 1] = static_cast<std::int64_t>(end);
-    }
-    return Series{col};
-}
-
 // A FixedSizeBinary/Decimal128/Decimal256 group key column: each group's
 // value is already `key_byte_width` raw bytes in skey_cols. dftu_series_
 // new_flat validates via byte_width(type), which is 0 for FixedSizeBinary
@@ -217,59 +167,7 @@ Series bytes_flat_key(TypeId type, std::int32_t fixed_size,
     return Series{col};
 }
 
-// A FLAT text column of `type` (String, Binary or their Large forms) from
-// `values`, the text written once in place; a null row (bit 0 of `validity`)
-// holds no bytes.
-Series text_column(TypeId type, dstd::Span<const dstd::StringView> values,
-                   const std::uint8_t* validity) {
-    const bool wide =
-        type == TypeId::LargeString || type == TypeId::LargeBinary;
-    const std::size_t n = values.size();
-    auto valid = [&](std::size_t i) {
-        return !validity || ((validity[i >> 3] >> (i & 7)) & 1u) != 0;
-    };
-    std::size_t total = 0;
-    for (std::size_t i = 0; i < n; ++i)
-        if (valid(i)) total += values[i].size();
-    if (!wide) Series::check_string_bytes(total);
-    auto* col = new dftu_series();
-    col->type = type;
-    col->encoding = Encoding::Flat;
-    col->length = static_cast<std::int64_t>(n);
-    col->offsets = new_buffer(
-        (n + 1) * (wide ? sizeof(std::int64_t) : sizeof(std::int32_t)));
-    std::uint8_t* off = writable(col->offsets);
-    col->data = new_buffer(total);
-    std::uint8_t* at = writable(col->data);
-    auto set_off = [&](std::size_t i, std::size_t end) {
-        if (wide)
-            reinterpret_cast<std::int64_t*>(off)[i] =
-                static_cast<std::int64_t>(end);
-        else
-            reinterpret_cast<std::int32_t*>(off)[i] =
-                static_cast<std::int32_t>(end);
-    };
-    set_off(0, 0);
-    std::size_t end = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        if (valid(i) && !values[i].empty()) {
-            std::memcpy(at + end, values[i].data(), values[i].size());
-            end += values[i].size();
-        }
-        set_off(i + 1, end);
-    }
-    if (validity) {
-        const std::size_t bytes = (n + 7) / 8;
-        col->validity = new_buffer(bytes);
-        std::memcpy(writable(col->validity), validity, bytes);
-        std::int64_t set = 0;
-        for (std::size_t i = 0; i < n; ++i) set += valid(i) ? 1 : 0;
-        col->null_count = static_cast<std::int64_t>(n) - set;
-    }
-    return Series{col};
-}
-
-// The sets of spec `s` as one String column, each group's members sorted
+// The sets of spec `s` as one text column, each group's members sorted
 // and joined by AGG_SET_SEP, the text written once in place.
 Series set_text_column(const AggState& st, std::size_t s, std::int64_t ng) {
     const int slot = st.spec_set[s];
@@ -285,17 +183,8 @@ Series set_text_column(const AggState& st, std::size_t s, std::int64_t ng) {
         for (const dstd::StringView x : gset) total += x.size();
         if (!gset.empty()) total += gset.size() - 1;
     }
-    Series::check_string_bytes(total);
-    auto* col = new dftu_series();
-    col->type = TypeId::String;
-    col->encoding = Encoding::Flat;
-    col->length = ng;
-    col->offsets = new_buffer((groups + 1) * sizeof(std::int32_t));
-    auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
-    col->data = new_buffer(total);
-    std::uint8_t* at = writable(col->data);
-    std::size_t end = 0;
-    off[0] = 0;
+    TextWriter out(TypeId::String, groups, total);
+    constexpr char SEPARATOR[] = {static_cast<char>(AGG_SET_SEP)};
     dstd::Vector<dstd::StringView> sorted;
     for (std::size_t g = 0; g < groups; ++g) {
         if (slot >= 0) {
@@ -304,15 +193,13 @@ Series set_text_column(const AggState& st, std::size_t s, std::int64_t ng) {
             std::sort(sorted.begin(), sorted.end());
             // An empty string is a member, so the separator goes by position.
             for (std::size_t i = 0; i < sorted.size(); ++i) {
-                if (i > 0) at[end++] = static_cast<std::uint8_t>(AGG_SET_SEP);
-                if (!sorted[i].empty())
-                    std::memcpy(at + end, sorted[i].data(), sorted[i].size());
-                end += sorted[i].size();
+                if (i > 0) out.append({SEPARATOR, 1});
+                out.append(sorted[i]);
             }
         }
-        off[g + 1] = static_cast<std::int32_t>(end);
+        out.end_row();
     }
-    return Series{col};
+    return std::move(out).finish();
 }
 
 // One list<string> column from a per-group vector of already-ordered reprs,
@@ -328,25 +215,13 @@ Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
         for (const dstd::String& v : row) total += v.size();
         off.push_back(static_cast<std::int32_t>(items));
     }
-    Series::check_string_bytes(total);
-    auto* col = new dftu_series();
-    col->type = TypeId::String;
-    col->encoding = Encoding::Flat;
-    col->length = static_cast<std::int64_t>(items);
-    col->offsets = new_buffer((items + 1) * sizeof(std::int32_t));
-    auto* text_off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
-    col->data = new_buffer(total);
-    std::uint8_t* at = writable(col->data);
-    text_off[0] = 0;
-    std::size_t item = 0;
-    std::size_t end = 0;
+    TextWriter text(TypeId::String, items, total);
     for (const dstd::Vector<dstd::String>& row : rows)
         for (const dstd::String& v : row) {
-            if (!v.empty()) std::memcpy(at + end, v.data(), v.size());
-            end += v.size();
-            text_off[++item] = static_cast<std::int32_t>(end);
+            text.append(v);
+            text.end_row();
         }
-    return Series::list(off, Series{col});
+    return Series::list(off, std::move(text).finish());
 }
 
 }  // namespace
@@ -498,7 +373,7 @@ Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
         child = bytes_flat_key(TypeId::Decimal128, 16, elem.decimal_precision(),
                                elem.decimal_scale(), strs);
     else if (et == TypeId::String)
-        child = Series::strings(strs);
+        child = text_column<dstd::String>(TypeId::String, strs);
     else if (et == TypeId::Date32 || et == TypeId::Date64 ||
              et == TypeId::Timestamp)
         child =
@@ -528,6 +403,18 @@ Series filled_column(TypeId type, std::int64_t n, const std::uint8_t* validity,
 
 }  // namespace
 
+// The error for a JSON key column past one column's text: JSON has no Large
+// form.
+static dstd::Error json_key_too_long(const dstd::SharedString& name,
+                                     const Series& key) {
+    return common::make_error<
+               "group_by: the distinct values of JSON key column '{}' hold {} "
+               "bytes, more than one column of JSON does">(
+               common::ErrorCode::InvalidArgument, name.view(),
+               key.handle()->data.size())
+        .error();
+}
+
 // The finalized columns of one state. `with_keys` false leaves the key columns
 // out, for a caller that writes them itself (the in-place group-by).
 static DataFrame finalize_columns(const AggState& st_in,
@@ -556,10 +443,8 @@ static DataFrame finalize_columns(const AggState& st_in,
         if (st.key_is_bytes[k]) {
             const TypeId kt =
                 k < st.key_type.size() ? st.key_type[k] : TypeId::String;
-            if (kt == TypeId::LargeString || kt == TypeId::LargeBinary) {
-                out.columns.push_back(wide_bytes_key(kt, st.skey_cols[k]));
-            } else if (kt == TypeId::FixedSizeBinary ||
-                       kt == TypeId::Decimal128 || kt == TypeId::Decimal256) {
+            if (kt == TypeId::FixedSizeBinary || kt == TypeId::Decimal128 ||
+                kt == TypeId::Decimal256) {
                 out.columns.push_back(bytes_flat_key(
                     kt, st.key_byte_width[k], st.key_decimal_precision[k],
                     st.key_decimal_scale[k], st.skey_cols[k]));
@@ -567,14 +452,17 @@ static DataFrame finalize_columns(const AggState& st_in,
                 // The seed path (agg_seed_begin) marks every key bytes-domain
                 // with a placeholder key_type of Int64, since it never sees
                 // the source column's real type; String is the only safe
-                // default for that case, so only a genuine Binary key (from
-                // accumulate on a real Binary column) retags as Binary.
+                // default for that case.
+                const bool json = k < st.key_json.size() && st.key_json[k];
                 const TypeId bt =
-                    kt == TypeId::Binary ? TypeId::Binary : TypeId::String;
-                Series key = bytes_key(bt, st.skey_cols[k]);
-                out.columns.push_back(k < st.key_json.size() && st.key_json[k]
-                                          ? key.as_json()
-                                          : std::move(key));
+                    !json && is_bytes_key_type(kt) ? kt : TypeId::String;
+                Series key = text_column<dstd::String>(bt, st.skey_cols[k]);
+                if (json && is_wide_offset_type(key.type())) {
+                    st.udaf_note(json_key_too_long(out.names.back(), key));
+                    key = Series::nulls(TypeId::String, ng);
+                }
+                if (json) key = key.as_json();
+                out.columns.push_back(std::move(key));
             }
             continue;
         }
@@ -761,7 +649,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 dstd::Vector<dstd::StringView> v(static_cast<std::size_t>(ng));
                 for (std::int64_t g = 0; g < ng; ++g)
                     v[static_cast<std::size_t>(g)] = strs[slot(g)];
-                out.columns.push_back(text_column(
+                out.columns.push_back(text_column<dstd::StringView>(
                     st.field_type[static_cast<std::size_t>(fi)],
                     dstd::Span<const dstd::StringView>(v.data(), v.size()),
                     validity));
@@ -838,7 +726,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                                         st.n_arg_repr +
                                     static_cast<std::size_t>(ri)];
             }
-            out.columns.push_back(Series::strings(v));
+            out.columns.push_back(text_column<dstd::String>(TypeId::String, v));
         } else if (agg_is_bitwise(sp.op)) {
             const int slot = st.spec_bw[s];
             TypeId t =
@@ -994,7 +882,7 @@ static DataFrame finalize_columns(const AggState& st_in,
             }
             const std::int64_t nv = static_cast<std::int64_t>(vals.size());
             dstd::Vector<Series> fields;
-            fields.push_back(Series::strings(vals));
+            fields.push_back(text_column<dstd::String>(TypeId::String, vals));
             fields.push_back(Series::flat(TypeId::Uint64, cnts.data(), nv));
             out.columns.push_back(Series::list(
                 off, Series::structs({"value", "count"}, std::move(fields))));

@@ -619,9 +619,7 @@ dftu_scalar refuse(dftracer::utils::dstd::StringView message) {
 }
 
 dftu_scalar refuse_type(std::int32_t op, dftracer::utils::dataframe::TypeId t) {
-    return refuse(
-        dftracer::utils::dstd::fmt<"reduce: {} is not defined for type '{}'">(
-            reduce_op_name(op), dftracer::utils::dataframe::type_name(t)));
+    return dftracer::utils::dataframe::refused_reduction(reduce_op_name(op), t);
 }
 
 // Smallest (MIN) or largest (MAX) valid value of a String or LargeString
@@ -1041,6 +1039,11 @@ double float32_wide_sum(const Series& v) {
         [&](auto at) { return float_sum<double>(rows, at, h.length); });
 }
 
+dftu_scalar refused_reduction(dstd::StringView name, TypeId t) {
+    return refuse(dstd::fmt<"reduce: {} is not defined for type '{}'">(
+        name, type_name(t)));
+}
+
 }  // namespace dftracer::utils::dataframe
 
 dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
@@ -1193,24 +1196,16 @@ dftu_scalar dftu_series_product(const dftu_series* v) {
     using dftracer::utils::dataframe::is_arithmetic_type;
     using dftracer::utils::dataframe::is_temporal_type;
     using dftracer::utils::dataframe::promote_for_arithmetic;
-    using dftracer::utils::dataframe::type_name;
     dftu_scalar out{};
     out.kind = DFTU_SCALAR_TAG_I64;
-    if (is_temporal_type(v->type)) {
-        DFTRACER_UTILS_LOG_ERROR("product: not defined for temporal type '{}'",
-                                 type_name(v->type));
-        return out;
-    }
     // True counts as 1, as in sum: the product is 1 unless a cell is false.
     if (v->type == dftracer::utils::dataframe::TypeId::Bool) {
         out.value.i = dftu_series_all(v);
         return out;
     }
-    if (!is_arithmetic_type(v->type)) {
-        DFTRACER_UTILS_LOG_ERROR("product: no meaning for type '{}'",
-                                 type_name(v->type));
-        return out;
-    }
+    if (is_temporal_type(v->type) || !is_arithmetic_type(v->type))
+        return dftracer::utils::dataframe::refused_reduction("product",
+                                                             v->type);
     dftu_series* promoted = nullptr;
     v = promote_for_arithmetic(v, promoted);
     if (v->encoding == dftracer::utils::dataframe::Encoding::Flat &&

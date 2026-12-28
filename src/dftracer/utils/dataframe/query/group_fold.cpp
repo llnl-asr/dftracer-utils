@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -544,6 +545,12 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                                 dstd::fmt<"plugin function '{}' failed on a "
                                           "group; it takes {}">(
                                     f.plugin, dftu_op_signature(op->sig)));
+                        if (r.kind == DFTU_SCALAR_TAG_ERR)
+                            return common::make_error(
+                                common::ErrorCode::InvalidArgument,
+                                r.value.err && r.value.err->message
+                                    ? r.value.err->message
+                                    : "the function failed on a group");
                         valid[g] = true;
                         const bool from_f = r.kind == DFTU_SCALAR_TAG_F64;
                         const bool from_u = r.kind == DFTU_SCALAR_TAG_U64;
@@ -617,8 +624,8 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 const dstd::Vector<dstd::StringView> views(text.begin(),
                                                            text.end());
                 const auto bits = bitmap_of(valid);
-                out.columns.push_back(
-                    dataframe::Series::strings(views, bits.data()));
+                out.columns.push_back(dataframe::text_column<dstd::StringView>(
+                    TypeId::String, views, bits.data()));
                 break;
             }
         }

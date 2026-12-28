@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -34,46 +37,38 @@ bool is_integer_time(TypeId t) {
     }
 }
 
-// floor(t / width) as a grid index; the grid point is index * width.
-std::int64_t floor_index(std::int64_t t, std::int64_t width) {
-    std::int64_t q = t / width;
-    if (t % width != 0 && t < 0) --q;
-    return q;
-}
-
-// `values` narrowed to the integer type `type`.
-Series integer_column(TypeId type, dstd::Span<const std::int64_t> values) {
-    const auto n = static_cast<std::int64_t>(values.size());
-    auto narrow = [&]<class T>() {
-        dstd::Vector<T> out(values.size());
-        for (std::size_t i = 0; i < values.size(); ++i)
-            out[i] = static_cast<T>(values[i]);
-        return Series::flat(type, out.data(), n);
-    };
+// `f(T{})` with the C++ type T of the time type `type`.
+template <class F>
+auto with_time_type(TypeId type, F f) {
     switch (type) {
         case TypeId::Int8:
-            return narrow.operator()<std::int8_t>();
+            return f(std::int8_t{});
         case TypeId::Int16:
-            return narrow.operator()<std::int16_t>();
+            return f(std::int16_t{});
         case TypeId::Int32:
-            return narrow.operator()<std::int32_t>();
+            return f(std::int32_t{});
         case TypeId::Int64:
-            return narrow.operator()<std::int64_t>();
+            return f(std::int64_t{});
         case TypeId::Uint8:
-            return narrow.operator()<std::uint8_t>();
+            return f(std::uint8_t{});
         case TypeId::Uint16:
-            return narrow.operator()<std::uint16_t>();
+            return f(std::uint16_t{});
         case TypeId::Uint32:
-            return narrow.operator()<std::uint32_t>();
+            return f(std::uint32_t{});
         default:
-            return narrow.operator()<std::uint64_t>();
+            return f(std::uint64_t{});
     }
 }
 
+// A grid index or a time of either signedness, also the grid point below or
+// above the range of the column.
+using Wide = dstd::int128_t;
+
+// `time` and `bucket` are the low 64 bits; the time type says how to read them.
 struct Real {
     std::int64_t row;
-    std::int64_t time;
-    std::int64_t bucket;
+    std::uint64_t time;
+    std::uint64_t bucket;
 };
 
 }  // namespace
@@ -124,20 +119,35 @@ static dstd::Result<DataFrame> gap_fill_raw(
         for (const std::size_t at : value_at)
             linear.emplace_back(df.columns[at]);
     const bool unsigned_time = times.kind() == ColumnReader::Kind::Unsigned;
-    const auto read_time = [&](std::int64_t row) {
-        return unsigned_time ? static_cast<std::int64_t>(times.get_uint(row))
-                             : times.get_int(row);
+    const auto width = static_cast<std::uint64_t>(bucket);
+    // The bucket is floor(time / width); its grid point is bucket * width.
+    const auto read_real = [&](std::int64_t row) -> Real {
+        if (unsigned_time) {
+            const std::uint64_t t = times.get_uint(row);
+            return {row, t, t / width};
+        }
+        const std::int64_t t = times.get_int(row);
+        return {row, static_cast<std::uint64_t>(t),
+                static_cast<std::uint64_t>(common::floor_div(t, bucket))};
     };
+    const auto widen = [&](std::uint64_t bits) -> Wide {
+        return unsigned_time ? Wide{bits}
+                             : Wide{static_cast<std::int64_t>(bits)};
+    };
+    const auto [time_min, time_max] = with_time_type(time_type, []<class T>(T) {
+        return dstd::Pair<Wide, Wide>{std::numeric_limits<T>::min(),
+                                      std::numeric_limits<T>::max()};
+    });
 
     const std::int64_t n = df.num_rows();
     const dstd::Vector<std::int64_t> order = order_rows(keys, n);
 
     // Per output row: its own row (-1 generated), its partition's row, the
-    // last real row before it (Locf) and its time.
+    // last real row before it (Locf) and the low 64 bits of its time.
     dstd::Vector<std::int64_t> src;
     dstd::Vector<std::int64_t> part_src;
     dstd::Vector<std::int64_t> carried;
-    dstd::Vector<std::int64_t> time_out;
+    dstd::Vector<std::uint64_t> time_out;
     dstd::Vector<dstd::Vector<double>> lin_value(linear.size());
     dstd::Vector<dstd::Vector<std::uint8_t>> lin_valid(linear.size());
 
@@ -148,33 +158,50 @@ static dstd::Result<DataFrame> gap_fill_raw(
         for (std::int64_t r = p; r < q; ++r) {
             const std::int64_t g = order[static_cast<std::size_t>(r)];
             if (times.is_null(g)) continue;
-            const std::int64_t t = read_time(g);
-            const std::int64_t b = floor_index(t, bucket);
-            if (!reals.empty() && reals.back().bucket == b) continue;
-            reals.push_back({g, t, b});
+            const Real real = read_real(g);
+            if (!reals.empty() && reals.back().bucket == real.bucket) continue;
+            reals.push_back(real);
         }
         if (!reals.empty()) {
-            const std::int64_t start = range ? floor_index(range->first, bucket)
-                                             : reals.front().bucket;
-            const std::int64_t end = range ? floor_index(range->second, bucket)
-                                           : reals.back().bucket;
+            const Wide start =
+                range ? Wide{common::floor_div(range->first, bucket)}
+                      : widen(reals.front().bucket);
+            const Wide end =
+                range ? Wide{common::floor_div(range->second, bucket)}
+                      : widen(reals.back().bucket);
             if (end >= start) {
-                const std::uint64_t span = static_cast<std::uint64_t>(end) -
-                                           static_cast<std::uint64_t>(start);
-                if (span >= static_cast<std::uint64_t>(GRID_MAX_POINTS))
+                if (end - start >= GRID_MAX_POINTS)
                     return invalid_argument<
                         "gap_fill: grid exceeds 10,000,000 points; narrow the "
                         "range or widen the bucket">();
                 const std::int64_t rep = reals.front().row;
                 std::int64_t j = 0;
                 const auto count = static_cast<std::int64_t>(reals.size());
-                for (std::int64_t k = start; k <= end; ++k) {
-                    while (j < count &&
-                           reals[static_cast<std::size_t>(j)].bucket < k)
-                        ++j;
+                while (j < count &&
+                       widen(reals[static_cast<std::size_t>(j)].bucket) < start)
+                    ++j;
+                const bool starts_real =
+                    j < count &&
+                    widen(reals[static_cast<std::size_t>(j)].bucket) == start;
+                // Grid times rise, so the ends stand for all of them, and the
+                // low bits below are exact.
+                if ((!starts_real && start * bucket < time_min) ||
+                    end * bucket > time_max)
+                    return invalid_argument<
+                        "gap_fill: a grid time does not fit the time column "
+                        "'{}' of type '{}'; narrow the range">(
+                        time, type_name(time_type));
+                const auto points = static_cast<std::uint64_t>(end - start) + 1;
+                for (std::uint64_t step = 0; step < points; ++step) {
+                    const std::uint64_t k =
+                        static_cast<std::uint64_t>(start) + step;
                     const bool has_real =
                         j < count &&
                         reals[static_cast<std::size_t>(j)].bucket == k;
+                    const std::uint64_t grid =
+                        has_real ? reals[static_cast<std::size_t>(j)].time
+                                 : k * width;
+                    time_out.push_back(grid);
                     const std::int64_t prev = j - 1;
                     const std::int64_t next = j < count ? j : -1;
                     part_src.push_back(rep);
@@ -182,14 +209,12 @@ static dstd::Result<DataFrame> gap_fill_raw(
                         const Real& r = reals[static_cast<std::size_t>(j)];
                         src.push_back(r.row);
                         carried.push_back(r.row);
-                        time_out.push_back(r.time);
                     } else {
                         src.push_back(-1);
                         carried.push_back(
                             prev >= 0
                                 ? reals[static_cast<std::size_t>(prev)].row
                                 : -1);
-                        time_out.push_back(k * bucket);
                     }
                     for (std::size_t v = 0; v < linear.size(); ++v) {
                         const ColumnReader& col = linear[v];
@@ -210,17 +235,18 @@ static dstd::Result<DataFrame> gap_fill_raw(
                             if (!col.is_null(lo.row) && !col.is_null(hi.row)) {
                                 const double v0 = col.get_double(lo.row);
                                 const double v1 = col.get_double(hi.row);
-                                const double t0 = static_cast<double>(lo.time);
-                                const double t1 = static_cast<double>(hi.time);
-                                const double g =
-                                    static_cast<double>(k * bucket);
-                                out = v0 + (v1 - v0) * (g - t0) / (t1 - t0);
+                                const auto done =
+                                    static_cast<double>(grid - lo.time);
+                                const auto whole =
+                                    static_cast<double>(hi.time - lo.time);
+                                out = v0 + (v1 - v0) * done / whole;
                                 valid = true;
                             }
                         }
                         lin_value[v].push_back(out);
                         lin_valid[v].push_back(valid ? 1 : 0);
                     }
+                    if (has_real) ++j;
                 }
             }
         }
@@ -232,7 +258,13 @@ static dstd::Result<DataFrame> gap_fill_raw(
     for (std::size_t c = 0; c < df.columns.size(); ++c) {
         const Series& col = df.columns[c];
         if (c == time_at) {
-            out.columns.push_back(integer_column(time_type, time_out));
+            out.columns.push_back(with_time_type(time_type, [&]<class T>(T) {
+                dstd::Vector<T> narrow(time_out.size());
+                for (std::size_t i = 0; i < time_out.size(); ++i)
+                    narrow[i] = static_cast<T>(time_out[i]);
+                return Series::flat(time_type, narrow.data(),
+                                    static_cast<std::int64_t>(narrow.size()));
+            }));
             continue;
         }
         if (std::find(part_at.begin(), part_at.end(), c) != part_at.end()) {

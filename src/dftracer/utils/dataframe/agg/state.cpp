@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/sketch.h>  // DDSketch, sketch_bucket_keys
 #include <dftracer/utils/dstd/base64.h>
@@ -23,6 +24,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1829,11 +1831,6 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
 // integer in one batch and a float or text in the next.
 enum class Widen : std::uint8_t { None, Float, Json, Clash };
 
-// A type to_json_series writes as JSON text.
-bool json_text_type(TypeId t) {
-    return t == TypeId::String || t == TypeId::Bool || is_numeric(t);
-}
-
 // Key k of `st` against a column of type `t`: an integer and a float meet as
 // floats, as a concat promotes them; text with a number or a bool meets as
 // JSON text, so each key keeps its JSON type, as an indexed scan gives it.
@@ -1850,6 +1847,16 @@ bool key_typed(const AggState& st, std::size_t k) {
            (st.key_is_bytes[k] != 0) == is_bytes_key_type(t);
 }
 
+// Whether numbers kept as type `s` in domain `d` meet a column of type `t` as
+// Float64. Two float widths share a domain but not their values.
+bool meets_as_f64(TypeId s, FieldStatDomain d, TypeId t) {
+    const auto number = [](TypeId x) {
+        return is_numeric(x) || is_float_id(x);
+    };
+    return s != t && number(s) && number(t) &&
+           (d == FieldStatDomain::F64 || col_domain(t) != d);
+}
+
 Widen key_widen(const AggState& st, std::size_t k, TypeId t, bool json) {
     const TypeId s = st.key_type[k];
     const bool sj = json_key(st, k);
@@ -1858,12 +1865,10 @@ Widen key_widen(const AggState& st, std::size_t k, TypeId t, bool json) {
     const bool sb = st.key_is_bytes[k] != 0;
     const bool tb = is_bytes_key_type(t);
     if (!sb && !tb)
-        return is_numeric(s) && is_numeric(t) &&
-                       col_domain(t) != st.key_domain[k]
-                   ? Widen::Float
-                   : Widen::None;
+        return meets_as_f64(s, st.key_domain[k], t) ? Widen::Float
+                                                    : Widen::None;
     if (sb && tb && sj == json) return Widen::None;
-    return (sj || json_text_type(s)) && (json || json_text_type(t))
+    return (sj || has_json_text(s)) && (json || has_json_text(t))
                ? Widen::Json
                : Widen::Clash;
 }
@@ -1877,10 +1882,7 @@ Widen field_widen(const AggState& st, std::size_t fj, TypeId t) {
     const TypeId n = narrow_varwidth_type(t);
     const bool text = n == TypeId::String || n == TypeId::Binary;
     if (text != (st.field_is_str[fj] != 0)) return Widen::Clash;
-    return is_numeric(s) && is_numeric(t) &&
-                   col_domain(t) != st.field_domain[fj]
-               ? Widen::Float
-               : Widen::None;
+    return meets_as_f64(s, st.field_domain[fj], t) ? Widen::Float : Widen::None;
 }
 
 dstd::Result<void> key_clash(const AggState& st, std::size_t k, TypeId t) {
@@ -1900,6 +1902,25 @@ dstd::Result<void> text_reduced(const AggSpec& s) {
         "group_by: aggregate '{}' reduces a String column numerically; only "
         "count_valid, first and last apply to strings">(
         common::ErrorCode::InvalidArgument, s.out);
+}
+
+// The error for a co-moment aggregate of `st` over a column with values that
+// are no numbers, if one is.
+dstd::Result<void> co_moment_ops(const AggState& st,
+                                 dstd::Span<const Series* const> values) {
+    const auto unread = [&](std::int32_t vc) {
+        const Series& c = *values[static_cast<std::size_t>(vc)];
+        return !has_numbers(c.type()) && c.null_count() < c.length();
+    };
+    for (std::size_t slot = 0; slot < st.n_co; ++slot) {
+        const std::int32_t value = st.co_val_col[slot];
+        const std::int32_t by = st.co_by_col[slot];
+        if (!unread(value) && !unread(by)) continue;
+        for (const AggSpec& s : st.specs)
+            if (agg_uses_by_col(s.op) && s.value_col == value && s.by_col == by)
+                return text_reduced(s);
+    }
+    return {};
 }
 
 dstd::Result<void> field_clash(const AggState& st, std::size_t fj) {
@@ -1933,7 +1954,10 @@ void rekey(AggState& st) {
 // a merge of their cells, so that is refused before anything changes.
 dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
     const FieldStatDomain d = st.key_domain[k];
-    if (d == FieldStatDomain::F64) return {};
+    if (d == FieldStatDomain::F64) {
+        st.key_type[k] = TypeId::Float64;
+        return {};
+    }
     const auto as_double = [d](std::int64_t v) {
         return d == FieldStatDomain::U64
                    ? static_cast<double>(std::bit_cast<std::uint64_t>(v))
@@ -1980,12 +2004,59 @@ dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
     return {};
 }
 
+// Of the groups `null` of `st`, whose key k is null, those that share their
+// whole key with one before them, each paired with the first of them.
+dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> same_keys(
+    const AggState& st, dstd::Vector<std::int64_t> null) {
+    std::sort(null.begin(), null.end(), [&](std::int64_t a, std::int64_t b) {
+        const int c = agg_key_cmp(st, a, st, b);
+        return c != 0 ? c < 0 : a < b;
+    });
+    dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> out;
+    std::size_t first = 0;
+    for (std::size_t i = 1; i < null.size(); ++i) {
+        if (agg_key_cmp(st, null[first], st, null[i]) == 0)
+            out.emplace_back(null[i], null[first]);
+        else
+            first = i;
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Merges the first group of each pair into the second, a lower one, and drops
+// it. The groups left keep their order and take new numbers.
+void join_groups(
+    AggState& st,
+    dstd::Span<const dstd::Pair<std::int64_t, std::int64_t>> pairs) {
+    // The light forms can settle in a merge, while it reads the same state.
+    st.settle_light();
+    if (st.has_dyn) st.dyn_settle();
+    if (!agg_first_rows_known(st)) st.group_first_row.clear();
+    dstd::Vector<std::int64_t> order;
+    order.reserve(static_cast<std::size_t>(st.ngroups()));
+    for (const auto& [from, into] : pairs) {
+        st.merge_group(into, st, from);
+        order.push_back(from);
+    }
+    std::size_t next = 0;
+    for (std::int64_t g = 0; g < st.ngroups(); ++g) {
+        if (next < pairs.size() && pairs[next].first == g)
+            ++next;
+        else
+            order.push_back(g);
+    }
+    agg_permute_groups(st, order);
+    agg_take_front(st, pairs.size());
+    ++st.joins;
+}
+
 // Key k of `st` as JSON text, written as to_json_series writes a batch's.
-void key_to_json(AggState& st, std::size_t k) {
-    if (st.key_is_bytes[k] != 0 && json_key(st, k)) return;
-    if (st.key_json.size() < st.nkeys) st.key_json.resize(st.nkeys, 0);
-    if (st.key_byte_width.size() < st.nkeys)
-        st.key_byte_width.resize(st.nkeys, 0);
+// Groups that then share one key are joined. The rows of two groups lie
+// between each other, so a position in the group and a UDAF state, which need
+// the rows in order, cannot join: that is refused before anything changes.
+dstd::Result<void> key_to_json(AggState& st, std::size_t k) {
+    if (st.key_is_bytes[k] != 0 && json_key(st, k)) return {};
     const std::size_t ng = static_cast<std::size_t>(st.ngroups());
     dstd::Vector<std::uint8_t> valid((ng + 7) / 8, 0);
     for (std::size_t g = 0; g < ng; ++g)
@@ -1993,16 +2064,17 @@ void key_to_json(AggState& st, std::size_t k) {
             valid[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
     Series cells;
     if (st.key_is_bytes[k] != 0) {
+        // Wide text, so to_json_series reports texts too long for one column.
         const dstd::Vector<dstd::StringView> views(st.skey_cols[k].begin(),
                                                    st.skey_cols[k].end());
-        cells = Series::strings(views, valid.data());
+        cells = large_strings(views);
     } else if (st.key_type[k] == TypeId::Bool) {
-        const dstd::Vector<dstd::StringView> words(ng,
-                                                   dstd::StringView("false"));
-        dstd::Vector<dstd::StringView> views(words);
+        dstd::Vector<std::uint8_t> bits((ng + 7) / 8, 0);
         for (std::size_t g = 0; g < ng; ++g)
-            if (st.ikey_cols[k][g] != 0) views[g] = "true";
-        cells = Series::strings(views, valid.data()).as_json();
+            if (st.ikey_cols[k][g] != 0)
+                bits[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
+        cells = Series::flat(TypeId::Bool, bits.data(),
+                             static_cast<std::int64_t>(ng), valid.data());
     } else {
         const TypeId t =
             st.key_domain[k] == FieldStatDomain::F64   ? TypeId::Float64
@@ -2011,17 +2083,42 @@ void key_to_json(AggState& st, std::size_t k) {
         cells = Series::flat(t, st.ikey_cols[k].data(),
                              static_cast<std::int64_t>(ng), valid.data());
     }
-    const Series text = to_json_series(cells);
+    const dstd::Result<Series> text = to_json_series(cells);
+    if (!text) return text.error();
     dstd::Vector<dstd::String> out(ng);
+    dstd::Vector<std::int64_t> null;
+    dstd::Vector<std::int64_t> fresh;
     for (std::size_t g = 0; g < ng; ++g) {
         const auto i = static_cast<std::int64_t>(g);
-        // NaN and infinities have no JSON form, so they key as null, as
-        // to_json_series makes them in a batch.
-        if (text.is_null(i))
-            st.nkey_cols[k][g] = 1;
-        else
-            out[g] = dstd::String(text.string_at(i));
+        if (st.nkey_cols[k][g] != 0) {
+            null.push_back(i);
+        } else if (text->is_null(i)) {
+            // NaN and infinities have no JSON form, so they key as null, as
+            // to_json_series makes them in a batch.
+            null.push_back(i);
+            fresh.push_back(i);
+        } else {
+            out[g] = dstd::String(text->string_at(i));
+        }
     }
+    dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> joined;
+    if (!fresh.empty()) {
+        for (const std::int64_t g : fresh)
+            st.nkey_cols[k][static_cast<std::size_t>(g)] = 1;
+        joined = same_keys(st, std::move(null));
+        if (!joined.empty() && (st.has_apos || st.has_udaf)) {
+            for (const std::int64_t g : fresh)
+                st.nkey_cols[k][static_cast<std::size_t>(g)] = 0;
+            return common::make_error<
+                "group_by: key column {} meets JSON, where NaN and infinities "
+                "are null, and an arg_max or arg_min position or a UDAF "
+                "cannot join their groups">(common::ErrorCode::InvalidArgument,
+                                            k);
+        }
+    }
+    if (st.key_json.size() < st.nkeys) st.key_json.resize(st.nkeys, 0);
+    if (st.key_byte_width.size() < st.nkeys)
+        st.key_byte_width.resize(st.nkeys, 0);
     st.skey_cols[k] = std::move(out);
     st.ikey_cols[k].clear();
     st.key_is_bytes[k] = 1;
@@ -2029,6 +2126,8 @@ void key_to_json(AggState& st, std::size_t k) {
     st.key_type[k] = TypeId::String;
     st.key_byte_width[k] = 0;
     rekey(st);
+    if (!joined.empty()) join_groups(st, joined);
+    return {};
 }
 
 // Whether key k is text of a seeded state on one side and numbers on the
@@ -2071,7 +2170,10 @@ void key_to_text(AggState& st, std::size_t k) {
 // and a first or last value turns into its double.
 void field_to_f64(AggState& st, std::size_t fj) {
     const FieldStatDomain d = st.field_domain[fj];
-    if (d == FieldStatDomain::F64) return;
+    if (d == FieldStatDomain::F64) {
+        st.field_type[fj] = TypeId::Float64;
+        return;
+    }
     st.settle_light();
     const auto as_double = [d](std::uint64_t b) {
         return std::bit_cast<std::uint64_t>(
@@ -2109,8 +2211,7 @@ dstd::Result<void> widen_key(AggState& st, std::size_t k, Widen w, TypeId t) {
         case Widen::Float:
             return key_to_f64(st, k);
         case Widen::Json:
-            key_to_json(st, k);
-            return {};
+            return key_to_json(st, k);
         case Widen::Clash:
             return key_clash(st, k, t);
     }
@@ -2371,22 +2472,18 @@ bool text_field_ops(const AggState& st, std::size_t fj) {
 // as `text`.
 dstd::String json_field_text(const AggState& st, std::size_t fj,
                              std::uint64_t bits, dstd::StringView text) {
-    Series one;
-    if (st.field_is_str[fj] != 0) {
-        const dstd::StringView v[1] = {text};
-        one = Series::strings(dstd::Span<const dstd::StringView>(v));
-    } else if (st.field_type[fj] == TypeId::Bool) {
-        return bits != 0 ? "true" : "false";
-    } else {
-        const FieldStatDomain d = st.field_domain[fj];
-        one = Series::flat(d == FieldStatDomain::F64   ? TypeId::Float64
-                           : d == FieldStatDomain::U64 ? TypeId::Uint64
-                                                       : TypeId::Int64,
-                           &bits, 1, nullptr);
+    if (st.field_is_str[fj] != 0) return json::fmt<"\"{}\"">(text);
+    if (st.field_type[fj] == TypeId::Bool) return bits != 0 ? "true" : "false";
+    switch (st.field_domain[fj]) {
+        case FieldStatDomain::U64:
+            return dstd::int_text(bits);
+        case FieldStatDomain::F64:
+            // NaN and infinities have no JSON form.
+            if (!std::isfinite(std::bit_cast<double>(bits))) return "null";
+            return dstd::double_text(std::bit_cast<double>(bits));
+        default:
+            return dstd::int_text(static_cast<std::int64_t>(bits));
     }
-    const Series json = to_json_series(one);
-    return json.is_null(0) ? dstd::String("null")
-                           : dstd::String(json.string_at(0));
 }
 
 // Field fj of `st` as JSON text: each first and last value turns into its
@@ -2441,8 +2538,8 @@ RawForm raw_form_of(const Series& c) {
     const TypeId t = narrow_varwidth_type(c.type());
     if (t == TypeId::String) return RawForm::Text;
     if (t == TypeId::Bool) return RawForm::Bool;
-    if (t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64)
-        return RawForm::Float;
+    if (t == TypeId::Float32) return RawForm::Float32;
+    if (is_float_id(t)) return RawForm::Float;
     if (!int_type(t)) return RawForm::Other;
     if (!int_top_bit(c)) return RawForm::Int;
     return col_domain(t) == FieldStatDomain::U64 ? RawForm::IntBig
@@ -2460,9 +2557,7 @@ RawForm raw_meet(RawForm a, RawForm b) {
         if (b == RawForm::Int) return a;
         return RawForm::Float;
     }
-    if ((raw_int(a) && b == RawForm::Float) ||
-        (a == RawForm::Float && raw_int(b)))
-        return RawForm::Float;
+    if (raw_number(a) && raw_number(b)) return RawForm::Float;
     if (a == RawForm::Text || a == RawForm::Json || b == RawForm::Text ||
         b == RawForm::Json)
         return RawForm::Json;
@@ -2500,6 +2595,17 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
                                       bool set) {
     dstd::Vector<dstd::String> out;
     out.reserve(vs.size());
+    if (from == RawForm::Float32 && to == RawForm::Float) {
+        for (const dstd::StringView v : vs) {
+            double d = 0.0;
+            dstd::from_chars_double(v, d);
+            // Only a set writes a Float32 as its own shortest text.
+            out.push_back(set ? dstd::double_text(
+                                    static_cast<double>(static_cast<float>(d)))
+                              : dstd::String(v));
+        }
+        return out;
+    }
     if (to == RawForm::Float) {
         for (const dstd::StringView v : vs) {
             double d = 0.0;
@@ -2525,21 +2631,18 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
             out.emplace_back(v == "0" ? "false" : "true");
         return out;
     }
-    Series typed;
-    if (from == RawForm::Text) {
-        typed = Series::strings(vs);
-    } else {
-        dstd::Vector<double> ds(vs.size(), 0.0);
-        for (std::size_t i = 0; i < vs.size(); ++i)
-            dstd::from_chars_double(vs[i], ds[i]);
-        typed =
-            Series::flat_f64(ds.data(), static_cast<std::int64_t>(ds.size()));
-    }
-    const Series json = to_json_series(typed);
-    // A NaN or an infinity has no JSON text and keeps its own.
-    for (std::size_t i = 0; i < vs.size(); ++i) {
-        const auto row = static_cast<std::int64_t>(i);
-        out.emplace_back(json.is_null(row) ? vs[i] : json.string_at(row));
+    for (const dstd::StringView v : vs) {
+        if (from == RawForm::Text) {
+            out.push_back(json::fmt<"\"{}\"">(v));
+            continue;
+        }
+        double d = 0.0;
+        dstd::from_chars_double(v, d);
+        if (from == RawForm::Float32)
+            d = static_cast<double>(static_cast<float>(d));
+        // A NaN or an infinity has no JSON text and keeps its own.
+        out.push_back(std::isfinite(d) ? dstd::double_text(d)
+                                       : dstd::String(v));
     }
     return out;
 }
@@ -2652,21 +2755,21 @@ bool field_reads(const AggState& st, std::size_t vc) {
 }
 
 // `st` and the batch column `c` of value column `vc` in the form they meet
-// in: the state's texts change in place, and the column, when it changes, is
-// returned.
-dstd::Optional<Series> raw_to_batch(AggState& st, std::size_t vc,
-                                    const Series& c) {
+// in: the state's texts change in place, and the column is returned, invalid
+// when it does not change.
+dstd::Result<Series> raw_to_batch(AggState& st, std::size_t vc,
+                                  const Series& c) {
     const RawForm bf = raw_form_of(c);
     const RawForm w = raw_meet(st.raw_form[vc], bf);
-    if (w == st.raw_form[vc] && w == bf) return dstd::nullopt;
+    if (w == st.raw_form[vc] && w == bf) return Series{};
     if (raw_int(w) && raw_int(bf)) {
         st.raw_form[vc] = w;
-        return dstd::nullopt;
+        return Series{};
     }
     if (w == RawForm::Other || (w == RawForm::Json && field_reads(st, vc)))
-        return dstd::nullopt;
+        return Series{};
     raw_to(st, vc, w);
-    if (w == bf) return dstd::nullopt;
+    if (w == bf) return Series{};
     return w == RawForm::Float ? c.cast(TypeId::Float64) : to_json_series(c);
 }
 
@@ -2825,9 +2928,11 @@ dstd::Result<void> widen_to_batch(AggState& st,
         }
         if (w == Widen::None) continue;
         if (dstd::Result<void> r = widen_key(st, k, w, t); !r) return r;
-        if (json_key(st, k))
-            put(wide_keys, keys, k, to_json_series(c));
-        else if (col_domain(t) != FieldStatDomain::F64)
+        if (json_key(st, k)) {
+            dstd::Result<Series> text = to_json_series(c);
+            if (!text) return text.error();
+            put(wide_keys, keys, k, std::move(*text));
+        } else if (col_domain(t) != FieldStatDomain::F64)
             put(wide_keys, keys, k, c.cast(TypeId::Float64));
     }
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
@@ -2849,10 +2954,16 @@ dstd::Result<void> widen_to_batch(AggState& st,
             json_field(st, fj) ? Widen::Clash : field_widen(st, fj, t);
         if (w == Widen::Clash ||
             (w == Widen::None && c.is_json() != json_field(st, fj))) {
-            if (!text_field_ops(st, fj) || !json_text_type(t))
+            // A seeded state keeps no type, only the domain its values took.
+            const TypeId held = st.field_type[fj];
+            if (!text_field_ops(st, fj) || !has_json_text(t) ||
+                (held != TypeId::Unknown && !has_json_text(held)))
                 return field_clash(st, fj);
             field_to_json(st, fj);
-            if (!c.is_json()) put(wide_values, values, vc, to_json_series(c));
+            if (c.is_json()) continue;
+            dstd::Result<Series> text = to_json_series(c);
+            if (!text) return text.error();
+            put(wide_values, values, vc, std::move(*text));
             continue;
         }
         if (w == Widen::None) continue;
@@ -2873,8 +2984,9 @@ dstd::Result<void> widen_to_batch(AggState& st,
         if (st.raw_form[vc] == RawForm::None || values[vc] == nullptr) continue;
         const Series& c = wide_values.empty() ? *values[vc] : *wide_values[vc];
         if (c.type() == TypeId::Unknown || blank(c)) continue;
-        if (dstd::Optional<Series> wide = raw_to_batch(st, vc, c))
-            put(wide_values, values, vc, std::move(*wide));
+        dstd::Result<Series> wide = raw_to_batch(st, vc, c);
+        if (!wide) return wide.error();
+        if (wide->valid()) put(wide_values, values, vc, std::move(*wide));
     }
     return {};
 }
@@ -2905,8 +3017,8 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
         if (wa == Widen::Clash || wb == Widen::Clash)
             return key_clash(a, k, b.key_type[k]);
         if (wa == Widen::Json || wb == Widen::Json) {
-            key_to_json(a, k);
-            key_to_json(b, k);
+            if (dstd::Result<void> r = key_to_json(a, k); !r) return r;
+            if (dstd::Result<void> r = key_to_json(b, k); !r) return r;
             continue;
         }
         if (wa != Widen::Float && wb != Widen::Float) continue;
@@ -2936,8 +3048,8 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
             const Widen wb = field_widen(b, fj, at);
             if (wa == Widen::Clash || wb == Widen::Clash ||
                 json_field(a, fj) != json_field(b, fj)) {
-                if (!text_field_ops(a, fj) || !json_text_type(at) ||
-                    !json_text_type(bt))
+                if (!text_field_ops(a, fj) || !has_json_text(at) ||
+                    !has_json_text(bt))
                     return field_clash(wa == Widen::Clash ? a : b, fj);
                 field_to_json(a, fj);
                 field_to_json(b, fj);
@@ -2962,6 +3074,69 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
             continue;
         raw_to(a, vc, w);
         raw_to(b, vc, w);
+    }
+    return {};
+}
+
+// Each key, field and value text of `parts` that only JSON text can hold, as
+// JSON text, each part from its own type. A pair at a time turns some parts
+// into floats first, and one value then has two texts.
+dstd::Result<void> meet_json(dstd::Span<AggState* const> parts) {
+    const AggState& front = *parts[0];
+    for (std::size_t k = 0; k < front.nkeys; ++k) {
+        if (std::all_of(parts.begin(), parts.end(), [&](const AggState* p) {
+                return same_key_form(front, k, p->key_type[k], json_key(*p, k));
+            }))
+            continue;
+        const AggState* first = nullptr;
+        bool json = false, apart = false;
+        for (const AggState* p : parts) {
+            if (!key_typed(*p, k)) apart = true;
+            if (apart || key_blank(*p, k)) continue;
+            if (first == nullptr) first = p;
+            const Widen w =
+                key_widen(*first, k, p->key_type[k], json_key(*p, k));
+            json = json || w == Widen::Json;
+            apart = w == Widen::Clash ||
+                    !(json_key(*p, k) || has_json_text(p->key_type[k]));
+        }
+        if (!json || apart) continue;
+        for (AggState* p : parts)
+            if (!key_blank(*p, k))
+                if (dstd::Result<void> r = key_to_json(*p, k); !r) return r;
+    }
+    for (std::size_t fj = 0; fj < front.field_type.size(); ++fj) {
+        if (std::all_of(parts.begin(), parts.end(), [&](const AggState* p) {
+                return same_field_form(front, *p, fj);
+            }))
+            continue;
+        const AggState* first = nullptr;
+        bool json = false, apart = !text_field_ops(front, fj);
+        for (const AggState* p : parts) {
+            if (apart || field_blank(*p, fj)) continue;
+            if (first == nullptr) first = p;
+            const TypeId t = p->field_type[fj];
+            apart = !has_json_text(t);
+            json = json || json_field(*first, fj) != json_field(*p, fj) ||
+                   field_widen(*first, fj, t) == Widen::Clash;
+        }
+        if (!json || apart) continue;
+        for (AggState* p : parts)
+            if (!field_blank(*p, fj)) field_to_json(*p, fj);
+        for (AggState* p : parts)
+            if (field_blank(*p, fj))
+                if (dstd::Result<void> r = take_field_form(*p, *first, fj); !r)
+                    return r;
+    }
+    for (std::size_t vc = 0; vc < front.raw_form.size(); ++vc) {
+        RawForm form = RawForm::Unknown;
+        bool numbers = false;
+        for (const AggState* p : parts) {
+            form = raw_meet(form, p->raw_form[vc]);
+            numbers = numbers || field_reads(*p, vc);
+        }
+        if (form != RawForm::Json || numbers) continue;
+        for (AggState* p : parts) raw_to(*p, vc, form);
     }
     return {};
 }
@@ -3011,6 +3186,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
             cast_values[i] = &as_f64.back();
         }
     if (!cast_values.empty()) values = cast_values;
+    if (dstd::Result<void> r = co_moment_ops(st, values); !r) return r;
     // The columns before a sibling's widen: the ops that compare or combine
     // a value's bits (arg_max, arg_min, bitwise) read them exact.
     const dstd::Span<const Series* const> exact = values;
@@ -3732,11 +3908,25 @@ void merge_from(AggState& into, const AggState& other,
                 return;
             }
             (*copy)->group_first_row = other.group_first_row;
+            // A change of form can join groups and so renumber them, so the
+            // copy takes the order first.
+            dstd::Vector<std::int64_t> all(order.begin(), order.end());
+            if (!std::is_sorted(all.begin(), all.end()) ||
+                static_cast<std::int64_t>(all.size()) != other.ngroups()) {
+                AggStatePtr taken = agg_extract_groups(**copy, order);
+                if (agg_first_rows_known(other))
+                    for (const std::int64_t g : order)
+                        taken->group_first_row.push_back(
+                            other.group_first_row[static_cast<std::size_t>(g)]);
+                *copy = std::move(taken);
+            }
             if (dstd::Result<void> wide = widen_pair(into, **copy); !wide) {
                 into.udaf_note(std::move(wide.error()));
                 return;
             }
-            merge_from(into, **copy, order, true);
+            all.resize(static_cast<std::size_t>((*copy)->ngroups()));
+            std::iota(all.begin(), all.end(), std::int64_t{0});
+            merge_from(into, **copy, all, true);
             return;
         }
         for (std::size_t j = 0;
@@ -4017,7 +4207,9 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
         dstd::Vector<AggState*> parts{base.get()};
         for (AggStatePtr& p : partials)
             if (p && p->inited) parts.push_back(p.get());
-        if (dstd::Result<void> met = meet_int_domains(parts); !met) {
+        dstd::Result<void> met = meet_json(parts);
+        if (met) met = meet_int_domains(parts);
+        if (!met) {
             base->udaf_note(std::move(met.error()));
             return base;
         }

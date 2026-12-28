@@ -375,3 +375,29 @@ TEST_CASE("a quantile of large integers stays between the extremes") {
         }
     }
 }
+
+TEST_CASE("a statistic of text is no number") {
+    const Series text = strs({"a", "b", "c"});
+    CHECK(std::isnan(text.variance()));
+    CHECK(std::isnan(text.stddev()));
+    CHECK(std::isnan(text.skewness()));
+    CHECK(std::isnan(text.kurtosis()));
+    CHECK(std::isnan(text.median()));
+
+    // Through the registry the error names the statistic and the type.
+    for (const char* op :
+         {"dftu.series.variance", "dftu.series.stddev", "dftu.series.skewness",
+          "dftu.series.kurtosis", "dftu.series.product"}) {
+        CAPTURE(op);
+        dftu_op_arg arg{};
+        arg.args[1].i32 = 1;  // the sample form
+        int ok = 0;
+        const dftu_scalar r =
+            dftu_op_run_aggregate(dftu_op_find(op), text.handle(), &arg, &ok);
+        CHECK(ok == 1);
+        REQUIRE(r.kind == DFTU_SCALAR_TAG_ERR);
+        REQUIRE(r.value.err != nullptr);
+        CHECK(dstd::StringView(r.value.err->message).find("'string'") !=
+              dstd::StringView::npos);
+    }
+}

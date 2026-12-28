@@ -153,6 +153,8 @@ ColumnTypes types_in(const dataframe::AggState& st, ColumnTypes batch) {
             batch[st.nkeys + c] = typed(TypeId::String, true, {}, {});
         else if (st.raw_form[c] == dataframe::RawForm::Float)
             batch[st.nkeys + c] = typed(TypeId::Float64, false, {}, {});
+        else if (st.raw_form[c] == dataframe::RawForm::Float32)
+            batch[st.nkeys + c] = typed(TypeId::Float32, false, {}, {});
     }
     for (std::size_t f = 0; f < st.nf; ++f) {
         const std::int32_t c = st.field_vc[f];

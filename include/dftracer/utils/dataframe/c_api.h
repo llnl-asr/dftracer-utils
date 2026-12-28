@@ -521,10 +521,12 @@ DFTU_EXPORT dftu_series* dftu_series_compare(const dftu_series* v,
 
 /** Compare `a[i]` against `b[i]` row by row (op is a dftu_cmp_op code);
  * returns a Bool column (bit-packed), null where either side is null. Two
- * columns of one numeric type compare in that type, exact for 64-bit
- * integers; mixed numeric types compare as double; String / Binary columns
- * compare their bytes (every op, in byte order). NULL for unequal lengths
- * or a type with no order. */
+ * columns of numbers compare exactly, a 64-bit integer against a float too; a
+ * NaN is unequal to every value. Two times of one kind (dates and timestamps,
+ * durations, times of day) compare as times when their units differ. String /
+ * Binary columns compare their bytes (every op, in byte order). NULL for
+ * unequal lengths, a type with no order, or a time that does not fit 64 bits in
+ * the finer unit of the two. */
 DFTU_EXPORT dftu_series* dftu_series_compare_series(const dftu_series* a,
                                                     const dftu_series* b,
                                                     dftu_cmp_op op);
@@ -1073,7 +1075,8 @@ DFTU_EXPORT dftu_scalar dftu_series_reduce(const dftu_series* v,
 DFTU_EXPORT int64_t dftu_series_count(const dftu_series* v);
 
 /** Product of the non-null values (accumulated in the column's wide domain,
- * like SUM). Read with scalar_value<T>(). */
+ * like SUM). Read with scalar_value<T>(). An error scalar, as from
+ * dftu_series_reduce, for a type with no product (text, times, nested). */
 DFTU_EXPORT dftu_scalar dftu_series_product(const dftu_series* v);
 
 /** Boolean reductions over a bit-packed Bool column, skipping nulls: `all` is
@@ -1135,15 +1138,16 @@ DFTU_EXPORT dftu_series* dftu_series_argsort_nulls(const dftu_series* v,
 /** Summary statistics over the non-null values of a FLAT column. Moment stats
  * are numeric-only; quantile sorts (SIMD); nunique/unique work for any type.
  * `sample` nonzero divides by n - 1. variance and stddev give NaN for no valid
- * value and, for the sample form, for one; 0.0 for a NULL `v` or a type with no
- * numeric value. */
+ * value and, for the sample form, for one. A type with no numeric value gives
+ * NaN (dftu_op_run_aggregate gives an error scalar that names it), and a NULL
+ * `v` gives 0.0. */
 DFTU_EXPORT double dftu_series_variance(const dftu_series* v, int32_t sample);
 DFTU_EXPORT double dftu_series_stddev(const dftu_series* v, int32_t sample);
 DFTU_EXPORT double dftu_series_skewness(const dftu_series* v);
 DFTU_EXPORT double dftu_series_kurtosis(const dftu_series* v);
 /** The pandas sample skewness G1 (NaN below three values) and sample excess
- * kurtosis G2 (NaN below four values); NaN for a column with no spread. 0.0 if
- * `v` is NULL or not numeric. Nothing is allocated for the caller. */
+ * kurtosis G2 (NaN below four values); NaN for a column with no spread or not
+ * numeric, 0.0 if `v` is NULL. Nothing is allocated for the caller. */
 DFTU_EXPORT double dftu_series_skewness_unbiased(const dftu_series* v);
 DFTU_EXPORT double dftu_series_kurtosis_unbiased(const dftu_series* v);
 /** How dftu_series_quantile_interp picks a quantile between two ranked values.
@@ -1519,7 +1523,8 @@ enum {
  * null for a value outside the interior intervals and numbers the interior
  * intervals from 0 (with both flags this is pandas cut(labels=False)). A bit
  * outside the two flags returns NULL. Returns Int32; a null input row gives a
- * null bin, and a null break makes the call return NULL. */
+ * null bin, and a null break makes the call return NULL. Values and breaks
+ * compare exactly, as in dftu_series_compare_series. */
 DFTU_EXPORT dftu_series* dftu_series_cut(const dftu_series* v,
                                          const dftu_series* breaks,
                                          int32_t flags);
@@ -1528,13 +1533,15 @@ DFTU_EXPORT dftu_series* dftu_series_cut(const dftu_series* v,
 DFTU_EXPORT dftu_series* dftu_series_qcut(const dftu_series* v, int32_t q);
 
 /** For each element of `values`, the lower-bound insertion index into `v`
- * (assumed sorted ascending) that keeps it sorted. Returns an Int64 column of
- * length values length. */
+ * (assumed sorted ascending, NaN after the numbers, nulls last) that keeps it
+ * sorted. Values compare exactly, as in dftu_series_compare_series. Returns an
+ * Int64 column of length values length. */
 DFTU_EXPORT dftu_series* dftu_series_search_sorted(const dftu_series* v,
                                                    const dftu_series* values);
 /** The same, inserting after the equal values when `right` is nonzero. The
  * caller frees the Int64 result with dftu_series_free. NULL if `v` or `values`
- * is NULL or either is not numeric. */
+ * is NULL, either is not numeric or a time does not fit 64 bits in the finer
+ * unit of the two. */
 DFTU_EXPORT dftu_series* dftu_series_search_sorted_side(
     const dftu_series* v, const dftu_series* values, int32_t right);
 

@@ -181,6 +181,11 @@ PyObject* run_value_noargs(std::size_t id, PyObject* self) {
                 without_gil(a->length(), [&] { return fn(a->handle()); }));
         }
         case Result::F64: {
+            if (!dataframe::has_numbers(a->type())) {
+                const dstd::StringView name = ROWS[id].name;
+                return scalar_to_py(dataframe::refused_reduction(
+                    name.substr(0, name.find('_')), a->type()));
+            }
             auto fn = reinterpret_cast<double (*)(const dftu_series*)>(op);
             return PyFloat_FromDouble(
                 without_gil(a->length(), [&] { return fn(a->handle()); }));

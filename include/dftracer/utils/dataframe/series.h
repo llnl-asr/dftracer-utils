@@ -547,7 +547,8 @@ class Series {
     /// with no valid row.
     dstd::Result<double> mean() const;
     /// The variance and standard deviation: NaN for a column with no valid row
-    /// and, for the sample form, for one valid row.
+    /// and, for the sample form, for one valid row. These and the statistics
+    /// below give NaN for a type with no numbers, such as text.
     double variance(bool sample = true) const;
     double stddev(bool sample = true) const;
     double skewness() const;
@@ -596,13 +597,15 @@ class Series {
     /// column at all (an invalid Series). `flags` is
     /// DFTU_CUT_RIGHT (count the breaks < x: right-closed intervals) and/or
     /// DFTU_CUT_INNER (null outside the interior intervals, bins numbered from
-    /// 0). Integer, Bool and temporal values with integer breaks compare
-    /// exactly as int64; any float on either side compares as doubles.
+    /// 0). Values and breaks compare exactly, as in
+    /// dftu_series_compare_series.
     Series cut(const Series& breaks, std::int32_t flags = 0) const;
     /// Bin values by the column's `q`-quantile edges -> Int32 (bins 0..q-1).
     Series qcut(std::int32_t q) const;
-    /// Lower-bound insertion index of each `values` element into this (assumed
-    /// sorted) column -> Int64.
+    /// Insertion index of each `values` element into this (assumed sorted)
+    /// column -> Int64: before the equal values, or after them with `right`.
+    /// Values compare exactly, as in dftu_series_compare_series; a NaN goes
+    /// after the numbers.
     Series search_sorted(const Series& values, bool right = false) const;
     /// Linearly interpolate null interior values; leading/trailing nulls stay
     /// null -> Float64.

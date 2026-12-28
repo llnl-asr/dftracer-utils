@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -110,7 +111,7 @@ void add_named_columns(dataframe::DataFrame& f, EventRows events,
     add_object_members(f, events, intern, spec.named, spec.time_scale);
 }
 
-dataframe::DataFrame base_frame(
+dstd::Result<dataframe::DataFrame> base_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     const ColumnSpec& spec) {
     dataframe::DataFrame f = build_row_frame(events, intern, spec.select,
@@ -122,33 +123,45 @@ dataframe::DataFrame base_frame(
             const auto it = spec.json->find(f.names[i]);
             dataframe::Series& c = f.columns[i];
             if (it == spec.json->end() || c.is_json()) continue;
-            c = it->second && c.type() == dataframe::TypeId::String
-                    ? c.as_json()
-                    : dataframe::to_json_series(c);
+            if (it->second && c.type() == dataframe::TypeId::String) {
+                c = c.as_json();
+                continue;
+            }
+            dstd::Result<dataframe::Series> text = dataframe::to_json_series(c);
+            if (!text)
+                return common::make_error<"column '{}': {}">(
+                    common::ErrorCode::InvalidArgument, f.names[i],
+                    text.error().message());
+            c = std::move(*text);
         }
     return f;
 }
 
 }  // namespace
 
-dataframe::DataFrame events_to_frame(
+dstd::Result<dataframe::DataFrame> events_to_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     const ColumnSpec& spec) {
-    dataframe::DataFrame f = base_frame(events, intern, spec);
+    dstd::Result<dataframe::DataFrame> base = base_frame(events, intern, spec);
+    if (!base) return base;
+    dataframe::DataFrame& f = *base;
     if (spec.emit_dyn)
         for (auto& [name, col] :
              build_dyn_numeric_columns(events, intern, spec.select)) {
             f.names.push_back(dstd::SharedString{std::move(name)});
             f.columns.push_back(std::move(col));
         }
-    return f;
+    return base;
 }
 
-dataframe::Morsel events_to_morsel(
+dstd::Result<dataframe::Morsel> events_to_morsel(
     EventRows events,
     dstd::SharedPtr<dftracer::utils::dstd::StringIntern> intern,
     const ColumnSpec& spec) {
-    dataframe::DataFrame f = events_to_frame(events, *intern, spec);
+    dstd::Result<dataframe::DataFrame> frame =
+        events_to_frame(events, *intern, spec);
+    if (!frame) return frame.error();
+    dataframe::DataFrame& f = *frame;
 
     dataframe::Morsel m;
     m.rows = f.num_rows();

@@ -530,8 +530,6 @@ TEST_SUITE("viz_schema") {
         }
     }
 
-    // Needs the containment fold to read a path schema's role and label
-    // fields in microseconds; the endpoint passes it the schema's names.
     TEST_CASE("a schema field at another path groups by its own name") {
         register_schemas();
         auto s = serve("viz_schema_renamed", otel());
@@ -586,8 +584,7 @@ TEST_SUITE("viz_schema") {
                                                           {"C", {10, 50.0}}});
     }
 
-    TEST_CASE("nested nanosecond spans nest into a call tree" *
-              doctest::may_fail()) {
+    TEST_CASE("nested nanosecond spans nest into a call tree") {
         register_schemas();
         auto s = serve("viz_schema_otel_tree", otel(), true);
         simdjson::dom::parser p;
@@ -610,6 +607,25 @@ TEST_SUITE("viz_schema") {
               doctest::Approx(OTEL_REQUESTS * 2000.0));
         CHECK(under_handle["render"] ==
               doctest::Approx(OTEL_REQUESTS * 5000.0));
+        const auto histogram =
+            p.parse(simdjson::padded_string(
+                        get(*s, "/api/viz/histogram?begin=0&end=10000000")))
+                .value();
+        CHECK(histogram["max"].get_double().value() ==
+              doctest::Approx(10000.0));
+    }
+
+    TEST_CASE("durations in seconds show as microseconds in the call tree") {
+        register_schemas();
+        auto s = serve("viz_schema_web_tree", weblog());
+        simdjson::dom::parser p;
+        const auto tree =
+            p.parse(simdjson::padded_string(
+                        get(*s, "/api/viz/calltree?begin=0&end=10000000")))
+                .value();
+        // 60 records of each of 2, 3, 4, 5 and 6 ms.
+        CHECK(tree["tree"]["total"].get_double().value() ==
+              doctest::Approx(60 * 20000.0));
     }
 
     TEST_CASE("the columns endpoint refuses files of two record schemas") {

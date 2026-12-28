@@ -127,8 +127,11 @@ coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
     dstd::String blob = std::move(*collected);
     if (cancel.cancelled()) co_return HttpResponse::ok(CANCELLED_TREE);
 
+    // A path schema's durations come in the unit of its duration field.
     const double dur_us =
-        dftracer::utils::trace::time_metric_us_scale(index.time_metric());
+        fields.by_path
+            ? fields.duration_us
+            : dftracer::utils::trace::time_metric_us_scale(index.time_metric());
     dstd::String body =
         calltree_json_from_arena(std::move(blob), dur_us, limit, cap);
     index.viz_cache().put(cache_key, body);

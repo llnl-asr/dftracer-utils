@@ -87,6 +87,11 @@ TEST_CASE("yaml flow: quoted and plain scalars in flow collections") {
           "['a\tb','it's','plain text','two lines','a:b',{x:'y',},]");
 }
 
+TEST_CASE("yaml flow: a document marker inside a quoted scalar is refused") {
+    CHECK(has(error_of("[\"a\n---\nb\"]\n"),
+              "a document marker inside a quoted scalar"));
+}
+
 TEST_CASE("yaml flow: anchors, aliases and tags are refused") {
     CHECK(has(error_of("a: &x 1\nb: *x\n"), "anchors are not supported"));
     CHECK(has(error_of("a: [1, *x]\n"), "aliases are not supported"));
@@ -205,6 +210,8 @@ TEST_CASE("yaml flow: CRLF line ends read like LF") {
     CHECK(dump(crlf.root()) == dump(lf.root()));
     const Document flow = must_parse("a: [1,\r\n  2]\r\nb: 3\r\n");
     CHECK(dump(flow.root()) == "{a:['1','2',],b:'3',}");
+    CHECK(dump(must_parse("[null\r\n]").root()) == "[~,]");
+    CHECK(dump(must_parse("{a:\r\n  b}").root()) == "{a:'b',}");
 }
 
 TEST_CASE("yaml flow: empty and null-like keys") {

@@ -161,6 +161,15 @@ def test_read_joins_the_members_of_a_gzip_file(tmp_path):
     assert fjson.load(path) == {"a": [1, 2]}
 
 
+def test_a_corrupt_gzip_file_raises(tmp_path):
+    data = bytearray(gzip.compress(b'{"a":1}'))
+    data[10] = 0xFF
+    path = tmp_path / "bad.json.gz"
+    path.write_bytes(data)
+    with pytest.raises(Exception, match="gzip data is not valid"):
+        fjson.read(path)
+
+
 def test_a_missing_file_raises_file_not_found(tmp_path):
     with pytest.raises(FileNotFoundError):
         fjson.read(tmp_path / "missing.json")
@@ -535,6 +544,10 @@ def test_mutable_value_errors():
     assert m["a"].as_str() == "text"
     with pytest.raises(TypeError):
         m["a"].as_int()
+    m["a"] = 5
+    with pytest.raises(TypeError):
+        m["a"].as_str()
+    m["a"] = "text"
     assert [k for k, _ in m.items()] == ["a", "l"]
     assert [v.as_int() for v in m["l"]] == [1, 2]
 

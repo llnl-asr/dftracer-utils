@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/batch.h>
 #include <dftracer/utils/arrow/internal.h>
@@ -346,6 +347,33 @@ TEST_CASE("ipc: a footer block outside the file is a parse error") {
     auto reader = Reader::open(path);
     REQUIRE(!reader);
     CHECK(reader.error().is(dstd::Condition::Parse));
+}
+
+TEST_CASE("ipc: a footer longer than the file is a parse error") {
+    dstd::Vector<std::uint8_t> bytes;
+    const std::uint8_t magic[8] = {'A', 'R', 'R', 'O', 'W', '1', 0, 0};
+    const std::int32_t footer_size = 0x7fffffff;
+    append(bytes, magic, sizeof(magic));
+    append(bytes, &footer_size, sizeof(footer_size));
+    append(bytes, magic, 6);
+    auto reader = Reader::from_bytes(
+        dstd::Span<const std::uint8_t>(bytes.data(), bytes.size()));
+    REQUIRE(!reader);
+    CHECK(reader.error().is(dstd::Condition::Parse));
+    CHECK(reader.error().message().find("bad Arrow IPC footer size") !=
+          dstd::StringView::npos);
+}
+
+TEST_CASE("ipc: a scan knows the width of a fixed size binary column") {
+    const dstd::Vector<dstd::String> values{"abcd", "efgh"};
+    dstd::Vector<dstd::Path> paths;
+    paths.push_back(write_ipc_file(
+        "ipc_fixed.arrow",
+        {frame_of("a", test_types::make_fixed_size_binary(values, 4), "b",
+                  test_types::make_fixed_size_binary(values, 4))}));
+    const auto schema = scan_files(paths).output_schema();
+    REQUIRE(schema.fields.size() >= 1);
+    CHECK(schema.fields[0].type == fixed_size_binary(4));
 }
 
 TEST_CASE("ipc: a bad batch in a later file fails the scan") {

@@ -58,6 +58,16 @@ TEST_CASE("DomDocument refuses what it must, with line and column") {
         CHECK(doc.error().message().substr(0, dstd::StringView(c.at).size()) ==
               dstd::StringView(c.at));
     }
+
+    // The byte after each view would complete the member.
+    const Case cut[] = {{"{\"", "1:2:"}, {"{\"x\":", "1:5:"}};
+    const std::size_t sizes[] = {1, 4};
+    for (std::size_t i = 0; i < 2; ++i) {
+        const dstd::StringView text(cut[i].text, sizes[i]);
+        auto doc = json::DomDocument::parse(text);
+        REQUIRE_MESSAGE(!doc.has_value(), cut[i].text);
+        CHECK(doc.error().message().starts_with(cut[i].at));
+    }
 }
 
 TEST_CASE("DomValue::find reads a member by name") {

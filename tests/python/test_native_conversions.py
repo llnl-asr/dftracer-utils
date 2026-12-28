@@ -75,6 +75,13 @@ def test_to_list_equals_pyarrow_for_every_type():
         assert s[0] == arr.to_pylist()[0], name
 
 
+def test_to_list_keeps_the_last_day_of_the_year_9999():
+    day = dt.date(9999, 12, 31)
+    moment = dt.datetime(9999, 12, 31, 23, 59, 59, 999999)
+    for value, kind in ((day, _pa().date32()), (moment, _pa().timestamp("us"))):
+        assert dftu.Series.from_arrow(_pa().array([value], kind)).to_list() == [value]
+
+
 def test_physical_shares_the_integers():
     s = dftu.Series.from_arrow(_pa().array([1, None, 3], _pa().timestamp("ms")))
     phys = s._physical()

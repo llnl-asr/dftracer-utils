@@ -546,6 +546,17 @@ def test_an_unchanged_mutable_record_writes_the_source_bytes(tmp_path):
     assert records_of(out)[1]["list"][0] == "changed"
 
 
+def test_a_last_record_with_no_newline_is_written_whole(tmp_path):
+    src = tmp_path / "in.yaml"
+    src.write_text("- a: 1\n- b: 23", encoding="utf-8")
+    out = tmp_path / "out.yaml"
+    with fyaml.Writer(out) as w:
+        for batch in fyaml.read_records(src):
+            for record in batch:
+                w.write(record)
+    assert records_of(out)[1]["b"] == "23"
+
+
 def test_every_element_of_a_large_array_is_indexed():
     count = 100_000
     parse_large_array(fyaml, count)

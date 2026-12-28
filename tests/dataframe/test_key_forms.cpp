@@ -170,7 +170,7 @@ dstd::Result<DataFrame> drained(dstd::Span<const Series> keys, bool adopt) {
         AggStatePtr state = counted(key);
         AggSpiller own(1);
         CHECK(ok((adopt ? own : spiller).maybe_spill(state)));
-        if (adopt) spiller.adopt(own);
+        if (adopt) ok(spiller.adopt(own));
     }
     const AggStatePtr live = counted(keys.back());
     return spiller.drain(*live, by_k());

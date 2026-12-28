@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/memory/pressure.h>
 
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,8 @@ enum class Version : std::uint8_t { None, V1, V2 };
 
 struct Cgroup {
     Version version = Version::None;
+    // An open failed as no file was left, so `version` can be wrong.
+    bool out_of_files = false;
     char base[PATH_BYTES];
     char dir[PATH_BYTES];
 };
@@ -37,19 +40,29 @@ FILE* open_in(std::string_view dir, std::string_view file) noexcept {
     return std::fopen(path, "r");
 }
 
-bool readable(std::string_view dir, std::string_view file) noexcept {
+bool out_of_files() noexcept { return errno == EMFILE || errno == ENFILE; }
+
+bool readable(Cgroup& cg, std::string_view dir,
+              std::string_view file) noexcept {
     FILE* f = open_in(dir, file);
-    if (f == nullptr) return false;
+    if (f == nullptr) {
+        cg.out_of_files |= out_of_files();
+        return false;
+    }
     std::fclose(f);
     return true;
 }
 
 // "/" in a container that mounts only its own cgroup.
-void read_cgroup_paths(char* v2, char* v1, std::size_t capacity) noexcept {
+void read_cgroup_paths(Cgroup& cg, char* v2, char* v1,
+                       std::size_t capacity) noexcept {
     v2[0] = '\0';
     v1[0] = '\0';
     FILE* f = std::fopen("/proc/self/cgroup", "r");
-    if (f == nullptr) return;
+    if (f == nullptr) {
+        cg.out_of_files = out_of_files();
+        return;
+    }
     char line[PATH_BYTES];
     while (std::fgets(line, sizeof(line), f) != nullptr) {
         std::size_t n = std::strlen(line);
@@ -85,7 +98,7 @@ void join(Cgroup& cg, std::string_view base, std::string_view path,
     std::snprintf(cg.dir, sizeof(cg.dir), "%.*s%.*s",
                   static_cast<int>(base.size()), base.data(),
                   static_cast<int>(suffix.size()), suffix.data());
-    if (!readable(cg.dir, stat_file)) {
+    if (!readable(cg, cg.dir, stat_file)) {
         std::snprintf(cg.dir, sizeof(cg.dir), "%.*s",
                       static_cast<int>(base.size()), base.data());
     }
@@ -95,10 +108,10 @@ Cgroup find_cgroup() noexcept {
     Cgroup cg;
     char v2[PATH_BYTES / 2];
     char v1[PATH_BYTES / 2];
-    read_cgroup_paths(v2, v1, sizeof(v2));
+    read_cgroup_paths(cg, v2, v1, sizeof(v2));
     if (v2[0] != '\0') {
         join(cg, CGROUP_ROOT, v2, "memory.stat");
-        if (readable(cg.dir, "memory.stat")) {
+        if (readable(cg, cg.dir, "memory.stat")) {
             cg.version = Version::V2;
             return cg;
         }
@@ -106,7 +119,7 @@ Cgroup find_cgroup() noexcept {
     char v1_base[PATH_BYTES / 2];
     std::snprintf(v1_base, sizeof(v1_base), "%s/memory", CGROUP_ROOT);
     join(cg, v1_base, v1[0] != '\0' ? v1 : "/", "memory.stat");
-    if (readable(cg.dir, "memory.stat")) cg.version = Version::V1;
+    if (readable(cg, cg.dir, "memory.stat")) cg.version = Version::V1;
     return cg;
 }
 
@@ -173,6 +186,7 @@ std::size_t read_process_memory() noexcept { return memory_from_status(); }
 
 std::size_t read_limit_memory() noexcept {
     Cgroup cg = find_cgroup();
+    if (cg.out_of_files) return 0;
     if (cg.version != Version::None) return memory_from_stat(cg);
     return memory_from_status();
 }

@@ -25,13 +25,13 @@ using namespace lazy_internal;
 namespace {
 
 // Writes the pending ids as one morsel and empties `ids`.
-dstd::Result<void> write_ids(spill::Writer& out,
+dstd::Result<void> write_ids(spill::Spool& out,
                              dstd::Vector<std::int64_t>& ids) {
     if (ids.empty()) return {};
     const auto n = static_cast<std::int64_t>(ids.size());
     dstd::Vector<Series> cols;
     cols.push_back(Series::flat_i64(ids.data(), n));
-    auto wrote = out.write(cols, n);
+    auto wrote = out.add(std::move(cols), n);
     ids.clear();
     return wrote;
 }
@@ -60,10 +60,10 @@ constexpr std::int64_t UNIQUE_SPILL_MIN_LEAF_ROWS = 64;
 
 constexpr std::size_t SURVIVOR_CHUNK = 512;
 
-// Survivor files read at once while the spool is replayed; more files are
-// merged into longer ones first, so the open files do not grow with the
-// number of hash leaves.
-constexpr std::size_t MAX_OPEN_SURVIVORS = 64;
+// Survivor lists read at once while the spool is replayed, each a chunk at a
+// time; more lists are merged into longer ones first, so the memory does not
+// grow with the number of hash leaves.
+constexpr std::size_t MAX_READ_SURVIVORS = 64;
 
 // The part of "keep the first `keep` rows of each key" that runs past the
 // memory budget. The rows still to come are spooled in order; only their
@@ -71,7 +71,7 @@ constexpr std::size_t MAX_OPEN_SURVIVORS = 64;
 // ascending order and the first `keep` it sees per key are the survivors, which
 // come out already sorted. An oversized partition is split again with a
 // salted hash. The spool is then replayed and only the surviving rows are
-// emitted, so no row data is merged and every file is read in sequence.
+// emitted, so no row data is merged and every list is read in sequence.
 class FirstRowsSpill {
    public:
     using Already = dstd::Function<std::int64_t(const dstd::String&)>;
@@ -83,17 +83,14 @@ class FirstRowsSpill {
         Already already, Governor& gov, std::uint64_t held) {
         auto dir = spill::Dir::create();
         if (!dir) return dir.error();
-        auto parts = spill::HashPartitions::make(**dir, UNIQUE_SPILL_FANOUT);
-        if (!parts) return parts.error();
-        return dstd::make_unique<FirstRowsSpill>(
-            budget, keep, first_id, std::move(already), gov, held,
-            std::move(*dir), std::move(*parts));
+        return dstd::make_unique<FirstRowsSpill>(budget, keep, first_id,
+                                                 std::move(already), gov, held,
+                                                 std::move(*dir));
     }
 
     FirstRowsSpill(std::uint64_t budget, std::int64_t keep,
                    std::int64_t first_id, Already already, Governor& gov,
-                   std::uint64_t held, dstd::SharedPtr<spill::Dir> dir,
-                   spill::HashPartitions parts)
+                   std::uint64_t held, dstd::SharedPtr<spill::Dir> dir)
         : gov_(gov),
           held_(held),
           budget_(budget),
@@ -103,7 +100,7 @@ class FirstRowsSpill {
           already_(std::move(already)),
           spool_(budget / share::SPOOL),
           dir_(std::move(dir)),
-          parts_(std::move(parts)) {}
+          parts_(spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT)) {}
 
     dstd::Result<void> add(Morsel&& m, dstd::Vector<dstd::String> keys) {
         const std::int64_t n = m.rows;
@@ -123,7 +120,7 @@ class FirstRowsSpill {
             dstd::Vector<Series> cols;
             cols.push_back(Series::flat_i64(ids[p].data(), count));
             cols.push_back(Series::strings(ks[p]));
-            auto wrote = parts_.write(p, cols, count);
+            auto wrote = parts_[p]->add(std::move(cols), count);
             if (!wrote) return wrote;
         }
         next_id_ += n;
@@ -146,39 +143,41 @@ class FirstRowsSpill {
     // Asks `already` for the last time.
     coro::CoroTask<dstd::Result<void>> finish() {
         gov_.settle();
-        auto closed = parts_.close();
-        if (!closed) co_return closed;
-        for (std::size_t p = 0; p < parts_.size(); ++p) {
-            auto settling =
-                settle(parts_.file(p), parts_.bytes(p), parts_.rows(p), 0);
+        survivors_out_ = make_lists();
+        for (dstd::UniquePtr<spill::Spool>& part : parts_) {
+            auto settling = settle(std::move(part), 0);
             auto settled = co_await std::move(settling);
             if (!settled) co_return settled;
         }
-        while (survivors_.size() > MAX_OPEN_SURVIVORS) {
-            dstd::Vector<common::RunFile> merged;
+        while (survivors_.size() > MAX_READ_SURVIVORS) {
+            // The lists of this round are read, so the next ones need a file of
+            // their own.
+            survivors_out_ = make_lists();
+            Lists merged;
             for (std::size_t at = 0; at < survivors_.size();
-                 at += MAX_OPEN_SURVIVORS) {
+                 at += MAX_READ_SURVIVORS) {
                 const std::size_t end =
-                    std::min(survivors_.size(), at + MAX_OPEN_SURVIVORS);
+                    std::min(survivors_.size(), at + MAX_READ_SURVIVORS);
                 if (end - at == 1) {
-                    merged.push_back(survivors_[at]);
-                } else {
-                    dstd::Vector<common::RunFile> group(
-                        survivors_.begin() + static_cast<std::ptrdiff_t>(at),
-                        survivors_.begin() + static_cast<std::ptrdiff_t>(end));
-                    auto merging = merge_survivors(std::move(group));
-                    auto run = co_await std::move(merging);
-                    if (!run) co_return run.error();
-                    merged.push_back(std::move(*run));
+                    merged.push_back(std::move(survivors_[at]));
+                    continue;
                 }
+                Lists group;
+                for (std::size_t i = at; i < end; ++i)
+                    group.push_back(std::move(survivors_[i]));
+                auto merging = merge_survivors(std::move(group));
+                auto list = co_await std::move(merging);
+                if (!list) co_return list.error();
+                merged.push_back(std::move(*list));
             }
             survivors_ = std::move(merged);
         }
-        for (const common::RunFile& run : survivors_) {
-            auto reader = spill::Reader::open(run);
-            if (!reader) co_return reader.error();
-            runs_.emplace_back(std::move(*reader));
+        for (dstd::UniquePtr<spill::Spool>& list : survivors_) {
+            auto run = open_list(std::move(list));
+            if (!run) co_return run.error();
+            runs_.push_back(std::move(*run));
         }
+        survivors_.clear();
         auto replay = spool_.reader();
         if (!replay) co_return replay.error();
         replay_ = std::move(*replay);
@@ -222,23 +221,41 @@ class FirstRowsSpill {
     }
 
    private:
+    using Lists = dstd::Vector<dstd::UniquePtr<spill::Spool>>;
+
     struct Run {
-        explicit Run(dstd::UniquePtr<spill::Reader> r) : reader(std::move(r)) {}
-        dstd::UniquePtr<spill::Reader> reader;
+        dstd::UniquePtr<spill::Spool> list;
+        // Reads `list`, so it goes first.
+        dstd::UniquePtr<Cursor> reader;
         dstd::Optional<Morsel> cur;
         std::int64_t pos = 0;
         bool done = false;
     };
 
-    // The sorted row ids of several survivor files as one sorted file.
-    coro::CoroTask<dstd::Result<common::RunFile>> merge_survivors(
-        dstd::Vector<common::RunFile> runs) {
+    static dstd::Result<Run> open_list(dstd::UniquePtr<spill::Spool> list) {
+        auto reader = list->reader();
+        if (!reader) return reader.error();
+        Run run;
+        run.list = std::move(list);
+        run.reader = std::move(*reader);
+        return run;
+    }
+
+    // The file of the lists that are written now.
+    dstd::SharedPtr<spill::RunFiles> make_lists() const {
+        return dstd::make_shared<spill::RunFiles>(dir_, std::size_t{1},
+                                                  std::uint64_t{0});
+    }
+
+    // The sorted row ids of several survivor lists as one sorted list.
+    coro::CoroTask<dstd::Result<dstd::UniquePtr<spill::Spool>>> merge_survivors(
+        Lists lists) {
         dstd::Vector<Run> heads;
-        heads.reserve(runs.size());
-        for (const common::RunFile& run : runs) {
-            auto reader = spill::Reader::open(run);
-            if (!reader) co_return reader.error();
-            heads.emplace_back(std::move(*reader));
+        heads.reserve(lists.size());
+        for (dstd::UniquePtr<spill::Spool>& list : lists) {
+            auto run = open_list(std::move(list));
+            if (!run) co_return run.error();
+            heads.push_back(std::move(*run));
         }
         using Entry = dstd::Pair<std::int64_t, std::size_t>;
         dstd::PriorityQueue<Entry, std::greater<Entry>> heap;
@@ -257,13 +274,11 @@ class FirstRowsSpill {
             auto loaded = co_await std::move(loading);
             if (!loaded) co_return loaded.error();
         }
-        const dstd::Path out_path = dir_->run_path(dir_->next_run());
-        auto opened = spill::Writer::open(out_path);
-        if (!opened) co_return opened.error();
-        spill::Writer out = std::move(*opened);
+        auto out =
+            dstd::make_unique<spill::Spool>(std::uint64_t{0}, survivors_out_);
         dstd::Vector<std::int64_t> ids;
         ids.reserve(SURVIVOR_CHUNK);
-        const auto flush = [&]() { return write_ids(out, ids); };
+        const auto flush = [&]() { return write_ids(*out, ids); };
         while (!heap.empty()) {
             const std::size_t k = heap.top().second;
             heap.pop();
@@ -283,27 +298,20 @@ class FirstRowsSpill {
         }
         auto flushed = flush();
         if (!flushed) co_return flushed.error();
-        auto closed = out.close();
-        if (!closed) co_return closed.error();
-        heads.clear();
-        for (const common::RunFile& run : runs) dir_->remove_run(run.path);
-        co_return common::RunFile{out_path, out.bytes()};
+        co_return std::move(out);
     }
 
     // A partition that fits a fraction of the budget is counted in memory; a
     // larger one is split again (until the depth limit or too few rows).
-    coro::CoroTask<dstd::Result<void>> settle(common::RunFile run,
-                                              std::uint64_t bytes,
-                                              std::int64_t rows, int depth) {
-        if (depth < UNIQUE_SPILL_MAX_DEPTH && bytes > budget_ / share::SMALL &&
-            rows > UNIQUE_SPILL_MIN_LEAF_ROWS) {
-            auto sub_made =
-                spill::HashPartitions::make(*dir_, UNIQUE_SPILL_FANOUT);
-            if (!sub_made) co_return sub_made.error();
-            spill::HashPartitions sub = std::move(*sub_made);
-            auto opened = spill::Reader::open(run);
-            if (!opened) co_return opened.error();
-            auto reader = std::move(*opened);
+    coro::CoroTask<dstd::Result<void>> settle(
+        dstd::UniquePtr<spill::Spool> rows, int depth) {
+        auto opened = rows->reader();
+        if (!opened) co_return opened.error();
+        auto reader = std::move(*opened);
+        if (depth < UNIQUE_SPILL_MAX_DEPTH &&
+            rows->total_bytes() > budget_ / share::SMALL &&
+            rows->rows() > UNIQUE_SPILL_MIN_LEAF_ROWS) {
+            auto sub = spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT);
             for (;;) {
                 auto task = reader->next(DEFAULT_BATCH_SIZE);
                 auto m = co_await std::move(task).or_fail();
@@ -319,36 +327,26 @@ class FirstRowsSpill {
                 for (std::size_t p = 0; p < UNIQUE_SPILL_FANOUT; ++p) {
                     if (pick[p].empty()) continue;
                     DataFrame part = take(mf, pick[p]);
-                    auto wrote = sub.write(p, part.columns, part.num_rows());
+                    const std::int64_t count = part.num_rows();
+                    auto wrote = sub[p]->add(std::move(part.columns), count);
                     if (!wrote) co_return wrote;
                 }
             }
-            auto closed = sub.close();
-            if (!closed) co_return closed;
-            for (std::size_t p = 0; p < sub.size(); ++p) {
-                auto settling =
-                    settle(sub.file(p), sub.bytes(p), sub.rows(p), depth + 1);
+            reader.reset();
+            rows.reset();
+            for (dstd::UniquePtr<spill::Spool>& part : sub) {
+                auto settling = settle(std::move(part), depth + 1);
                 auto settled = co_await std::move(settling);
                 if (!settled) co_return settled;
             }
             co_return dstd::Result<void>{};
         }
         dstd::StringViewMap<std::int64_t> emitted;
-        const dstd::Path out_path = dir_->run_path(dir_->next_run());
-        auto out_opened = spill::Writer::open(out_path);
-        if (!out_opened) co_return out_opened.error();
-        spill::Writer out = std::move(*out_opened);
+        auto out =
+            dstd::make_unique<spill::Spool>(std::uint64_t{0}, survivors_out_);
         dstd::Vector<std::int64_t> ids;
         ids.reserve(SURVIVOR_CHUNK);
-        bool any = false;
-        auto flush = [&]() -> dstd::Result<void> {
-            if (ids.empty()) return {};
-            any = true;
-            return write_ids(out, ids);
-        };
-        auto in_opened = spill::Reader::open(run);
-        if (!in_opened) co_return in_opened.error();
-        auto reader = std::move(*in_opened);
+        const auto flush = [&]() { return write_ids(*out, ids); };
         for (;;) {
             auto task = reader->next(DEFAULT_BATCH_SIZE);
             auto m = co_await std::move(task).or_fail();
@@ -373,9 +371,7 @@ class FirstRowsSpill {
         }
         auto flushed = flush();
         if (!flushed) co_return flushed;
-        auto closed = out.close();
-        if (!closed) co_return closed;
-        if (any) survivors_.push_back({out_path, out.bytes()});
+        if (out->rows() > 0) survivors_.push_back(std::move(out));
         co_return dstd::Result<void>{};
     }
 
@@ -388,8 +384,10 @@ class FirstRowsSpill {
     Already already_;
     spill::Spool spool_;
     dstd::SharedPtr<spill::Dir> dir_;
-    spill::HashPartitions parts_;
-    dstd::Vector<common::RunFile> survivors_;
+    Lists parts_;
+    // Takes the lists that are written now.
+    dstd::SharedPtr<spill::RunFiles> survivors_out_;
+    Lists survivors_;
     dstd::Vector<Run> runs_;
     dstd::UniquePtr<Cursor> replay_;
 };

@@ -119,8 +119,8 @@ class GraceJoin {
 
    private:
     struct Part {
-        Part(std::uint64_t budget, const dstd::SharedPtr<spill::Dir>& dir)
-            : right(budget, dir), left(budget, dir) {}
+        explicit Part(const dstd::SharedPtr<spill::RunFiles>& files)
+            : right(0, files), left(0, files) {}
         spill::Spool right;
         spill::Spool left;
         std::int64_t right_rows = 0;
@@ -131,10 +131,11 @@ class GraceJoin {
         int level = 0;
         bool blocks = false;  // a split cannot cut it: join it block by block
     };
-    /// Right rows of a nest: the right side of the partition, or a file of
-    /// some of its key groups.
+    /// Right rows of a nest: the right side of the partition, or some of its
+    /// key groups.
     struct NestRun {
-        common::RunFile file;   // no path for the right side of the partition
+        // Null for the right side of the partition.
+        dstd::UniquePtr<spill::Spool> rows;
         int level = 0;          // the seed that splits its keys
         bool is_group = false;  // one group: all its rows are joined at once
     };
@@ -212,7 +213,6 @@ class GraceJoin {
     coro::CoroTask<dstd::Result<DataFrame>> lookup_heads(
         dstd::Vector<std::int64_t>& conflicts, std::int64_t max_rows);
     dstd::Result<dstd::UniquePtr<Cursor>> open_run() const;
-    void drop_run();
     coro::CoroTask<dstd::Result<void>> assign_groups(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<void>> write_groups(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<DataFrame>> read_group(std::uint32_t group,

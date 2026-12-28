@@ -1310,8 +1310,12 @@ void ManagerAccess::refresh(Manager& m, bool read_process) noexcept {
     std::uint64_t now = now_ms();
     if (read_process ||
         now >= m.next_sample_ms_.load(std::memory_order_relaxed)) {
-        m.measured_.store(read_process_memory(), std::memory_order_relaxed);
-        m.limit_used_.store(read_limit_memory(), std::memory_order_relaxed);
+        // A process with no file left to open cannot read them, and 0 would
+        // look like an empty process, so the last readings stay.
+        if (const std::size_t bytes = read_process_memory(); bytes != 0)
+            m.measured_.store(bytes, std::memory_order_relaxed);
+        if (const std::size_t bytes = read_limit_memory(); bytes != 0)
+            m.limit_used_.store(bytes, std::memory_order_relaxed);
         m.next_sample_ms_.store(now + constants::PRESSURE_SAMPLE_MS,
                                 std::memory_order_relaxed);
     }

@@ -14,6 +14,8 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
@@ -28,6 +30,15 @@ namespace {
 using dftu_comm_test::run_here;
 using dftu_comm_test::run_in_world;
 using dftu_comm_test::start_mpi;
+
+constexpr auto HANG_LIMIT = std::chrono::seconds(60);
+
+/// Returns once every rank of @p communicator called it.
+void meet(comm::Communicator& communicator) {
+    run_in_world(communicator, [](comm::Group group) {
+        return dftu_comm_test::barrier_once(group, group.rank());
+    });
+}
 
 /// Rank 0 sends @p bytes bytes, byte `at` holding at * factor + offset, over
 /// the channel @p name, and rank 1 receives them into its own buffer.
@@ -205,6 +216,7 @@ TEST_SUITE("CommMpiMessaging") {
             for (auto& byte : out) byte = value;
             return comm::backend::Payload(std::move(out));
         };
+        std::atomic<int> third{0};
         if (me == 0) {
             std::atomic<int> first{0};
             std::atomic<int> second{0};
@@ -218,12 +230,18 @@ TEST_SUITE("CommMpiMessaging") {
             CHECK(first.load() == 1);
             // The stream holds its one message, so the second parks at the
             // receiver, which still holds it when the cancel arrives.
-            const auto parked =
-                messaging->send(key(0, 1), bytes(std::byte{2}), one,
-                                [&](const dstd::Error* why) {
-                                    second_failed.store(why != nullptr);
-                                    second.store(1);
-                                });
+            const auto parked = messaging->send(
+                key(0, 1), bytes(std::byte{2}), one,
+                [&](const dstd::Error* why) {
+                    second_failed.store(
+                        why != nullptr &&
+                        dftu_comm_test::has_text(*why, "test cancel"));
+                    second.store(1);
+                });
+            messaging->send(key(0, 1), bytes(std::byte{3}), one,
+                            [&](const dstd::Error* why) {
+                                third.store(why == nullptr ? 1 : 2);
+                            });
             messaging->cancel(
                 key(0, 1), parked,
                 dstd::Error(dstd::Condition::Cancelled, "test cancel"));
@@ -233,23 +251,148 @@ TEST_SUITE("CommMpiMessaging") {
         }
         // Rank 1 does not take the first message until the cancel is over.
         std::atomic<int> got{0};
-        comm::Group world = communicator.world(me);
-        Runtime rt(2);
-        auto error = run_here(rt, [&]() -> coro::CoroTask<dstd::Result<void>> {
-            co_return co_await world.barrier();
-        });
-        CHECK_FALSE(error.has_value());
+        meet(communicator);
         if (me == 1) {
-            messaging->recv(key(0, 1), [&](dstd::Span<const std::byte> taken,
-                                           const dstd::Error* why) {
-                CHECK(why == nullptr);
-                CHECK(taken.size() == 8);
-                CHECK(taken[0] == std::byte{1});
-                got.store(1);
-            });
-            REQUIRE(
-                dftu_comm_test::spin_until([&] { return got.load() != 0; }));
+            for (const std::byte wanted : {std::byte{1}, std::byte{3}}) {
+                got.store(0);
+                messaging->recv(key(0, 1),
+                                [&, wanted](dstd::Span<const std::byte> taken,
+                                            const dstd::Error* why) {
+                                    CHECK(why == nullptr);
+                                    CHECK(taken.size() == 8);
+                                    CHECK(taken[0] == wanted);
+                                    got.store(1);
+                                });
+                REQUIRE(dftu_comm_test::spin_until(
+                    [&] { return got.load() != 0; }, HANG_LIMIT));
+            }
+        } else {
+            REQUIRE(dftu_comm_test::spin_until(
+                [&] { return third.load() != 0; }, HANG_LIMIT));
+            CHECK(third.load() == 1);
         }
+    }
+
+    TEST_CASE("a cancel of one rank leaves the parked send of its peer") {
+        comm::Communicator communicator = start_mpi();
+        if (communicator.size() != 2) return;
+        auto messaging = comm::detail::Hooks::messaging(communicator);
+        const std::uint32_t me = communicator.rank();
+        const comm::backend::MessageKey key{902, me, 1 - me, 3};
+        comm::backend::StreamOpts one;
+        one.depth = 1;
+        one.overflow = comm::Overflow::Block;
+        std::atomic<int> stored{0};
+        std::atomic<int> parked{0};
+        auto send = [&](std::atomic<int>& end) {
+            return messaging->send(
+                key, comm::backend::Payload(dstd::Vector<std::byte>(8)), one,
+                [&end](const dstd::Error* why) {
+                    end.store(why == nullptr ? 1 : 2);
+                });
+        };
+        auto cancel_parked = [&](comm::backend::OpId id) {
+            messaging->cancel(
+                key, id, dstd::Error(dstd::Condition::Cancelled, "cancel"));
+            REQUIRE(dftu_comm_test::spin_until(
+                [&] { return parked.load() != 0; }, HANG_LIMIT));
+            CHECK(parked.load() == 2);
+        };
+        send(stored);
+        REQUIRE(dftu_comm_test::spin_until([&] { return stored.load() != 0; },
+                                           HANG_LIMIT));
+        const auto id = send(parked);
+        meet(communicator);
+        if (me == 1) cancel_parked(id);
+        meet(communicator);
+        if (me == 0) {
+            CHECK(parked.load() == 0);
+            cancel_parked(id);
+        }
+        meet(communicator);
+    }
+
+    TEST_CASE("a released group fails the receive it left waiting") {
+        comm::Communicator communicator = start_mpi();
+        auto messaging = comm::detail::Hooks::messaging(communicator);
+        const std::uint32_t me = communicator.rank();
+        std::atomic<bool> cancelled{false};
+        messaging->recv(
+            comm::backend::MessageKey{903, me, me, 1},
+            [&](dstd::Span<const std::byte>, const dstd::Error* why) {
+                cancelled.store(why != nullptr &&
+                                why->is(dstd::Condition::Cancelled));
+            });
+        messaging->release(903);
+        CHECK(cancelled.load());
+    }
+
+    TEST_CASE("a receive into a buffer takes the older of two messages") {
+        comm::Communicator communicator = start_mpi();
+        if (communicator.size() != 2) return;
+        auto messaging = comm::detail::Hooks::messaging(communicator);
+        enum Tag : std::uint64_t { Values, Marks, Gate, FirstGo, SecondGo };
+        auto send = [&](Tag tag, std::byte value) {
+            const std::uint32_t me = communicator.rank();
+            messaging->send(comm::backend::MessageKey{904, me, 1 - me, tag},
+                            comm::backend::Payload(
+                                dstd::Vector<std::byte>(std::size_t{1}, value)),
+                            comm::backend::HOLD_EVERYTHING, {});
+        };
+        if (communicator.rank() == 0) {
+            for (const Tag go : {FirstGo, SecondGo}) {
+                std::atomic<bool> told{false};
+                messaging->recv(comm::backend::MessageKey{904, 1, 0, go},
+                                [&](dstd::Span<const std::byte>,
+                                    const dstd::Error*) { told.store(true); });
+                REQUIRE(dftu_comm_test::spin_until([&] { return told.load(); },
+                                                   HANG_LIMIT));
+                if (go == FirstGo) send(Gate, std::byte{0});
+                send(Values, go == FirstGo ? std::byte{1} : std::byte{2});
+                send(Marks, std::byte{0});
+            }
+            meet(communicator);
+            return;
+        }
+        std::atomic<bool> open{false};
+        std::atomic<int> taken{0};
+        std::byte marks[2] = {};
+        std::byte values[2] = {};
+        auto receive_into = [&](Tag tag, std::byte& into) {
+            messaging->recv_into(
+                comm::backend::MessageKey{904, 0, 1, tag}, 1,
+                dstd::Span<std::byte>(&into, 1),
+                [&](std::uint32_t, std::size_t, const dstd::Error*) {
+                    taken.fetch_add(1);
+                });
+        };
+        // Holds back every completion, so the first value waits unpaired. A
+        // mark that landed says that the value before it arrived.
+        messaging->recv(comm::backend::MessageKey{904, 0, 1, Gate},
+                        [&](dstd::Span<const std::byte>, const dstd::Error*) {
+                            dftu_comm_test::spin_until(
+                                [&] { return open.load(); }, HANG_LIMIT);
+                        });
+        receive_into(Marks, marks[0]);
+        receive_into(Marks, marks[1]);
+        const std::uint64_t before = messaging->landed_bytes();
+        send(FirstGo, std::byte{0});
+        REQUIRE(dftu_comm_test::spin_until(
+            [&] { return messaging->landed_bytes() > before; }, HANG_LIMIT));
+        receive_into(Values, values[0]);
+        send(SecondGo, std::byte{0});
+        REQUIRE(dftu_comm_test::spin_until(
+            [&] { return messaging->landed_bytes() > before + 1; },
+            HANG_LIMIT));
+        open.store(true);
+        REQUIRE(dftu_comm_test::spin_until([&] { return taken.load() == 3; },
+                                           HANG_LIMIT));
+        receive_into(Values, values[1]);
+        REQUIRE(dftu_comm_test::spin_until([&] { return taken.load() == 4; },
+                                           HANG_LIMIT));
+        CHECK(values[0] == std::byte{1});
+        CHECK(values[1] == std::byte{2});
+        meet(communicator);
     }
 
     TEST_CASE("a cancel that loses to the delivery leaves the send done") {

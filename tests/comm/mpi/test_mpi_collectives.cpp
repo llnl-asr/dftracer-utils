@@ -19,6 +19,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,8 @@ using Task = coro::CoroTask<dstd::Result<void>>;
 using comm::detail::CallKind;
 using dftu_comm_test::pass_around_ring;
 using dftu_comm_test::PickyCodec;
+
+constexpr auto HANG_LIMIT = std::chrono::seconds(60);
 
 comm::Communicator start_mpi() {
     auto started = comm::Communicator::start(comm::BackendKind::Mpi);
@@ -67,6 +70,21 @@ void run_one(Body body) {
         rt, 1, [&body](std::uint32_t) { return body(); });
     CHECK_FALSE(errors[0].has_value());
     if (errors[0]) MESSAGE(text_of(*errors[0]));
+}
+
+/// Returns once every rank of @p communicator called it.
+void meet(comm::Communicator& communicator) {
+    run_one([&]() -> Task {
+        comm::Group world = communicator.world(communicator.rank());
+        co_return co_await world.barrier();
+    });
+}
+
+dstd::Vector<std::uint32_t> every_rank(const comm::Communicator& communicator) {
+    dstd::Vector<std::uint32_t> ranks;
+    for (std::uint32_t rank = 0; rank < communicator.size(); ++rank)
+        ranks.push_back(rank);
+    return ranks;
 }
 
 std::uint64_t native_calls(const comm::Communicator& communicator,
@@ -1020,5 +1038,106 @@ TEST_SUITE("CommMpiCollectives") {
             if (failure) CHECK(dftu_comm_test::has_text(*failure, "layout"));
             co_return {};
         });
+    }
+
+    TEST_CASE("a dropped call leaves the next call of its group to finish") {
+        comm::Communicator communicator = start_mpi();
+        const std::uint32_t n = communicator.size();
+        const std::uint32_t me = communicator.rank();
+        if (n < 2) return;
+        auto collectives = comm::detail::Hooks::collectives(communicator);
+        constexpr std::uint64_t GROUP = 905;
+        const dstd::Vector<std::uint32_t> ranks = every_rank(communicator);
+        collectives->bind_group(
+            GROUP, dstd::Span<const std::uint32_t>(ranks.data(), ranks.size()));
+        std::atomic<int> ended[3] = {};
+        auto arrive = [&](std::uint64_t seq) {
+            comm::backend::Record record;
+            record.kind = static_cast<std::uint32_t>(CallKind::Barrier);
+            collectives->arrive(GROUP, seq, n, me, record, {},
+                                [&ended, seq](const comm::backend::SlotEnd&) {
+                                    ended[seq].fetch_add(1);
+                                });
+        };
+        auto wait_for = [&](std::uint64_t seq) {
+            REQUIRE(dftu_comm_test::spin_until(
+                [&] { return ended[seq].load() != 0; }, HANG_LIMIT));
+        };
+        arrive(0);
+        wait_for(0);
+        if (me != 0) {
+            arrive(1);
+            arrive(2);
+        }
+        meet(communicator);
+        if (me == 0) {
+            // A slow answer counts as not arrived, so ask again.
+            comm::backend::Arrival arrived;
+            CHECK(dftu_comm_test::spin_until(
+                [&] {
+                    collectives->drop(GROUP, 1, &arrived);
+                    return arrived.size() == n && arrived[n - 1] == 1;
+                },
+                HANG_LIMIT));
+            CHECK(arrived[0] == 0);
+        } else {
+            collectives->drop(GROUP, 1, nullptr);
+        }
+        meet(communicator);
+        if (me == 0) {
+            arrive(1);
+            arrive(2);
+            wait_for(1);
+        }
+        wait_for(2);
+        CHECK(ended[1].load() == (me == 0 ? 1 : 0));
+        collectives->release(GROUP);
+    }
+
+    TEST_CASE("split children far apart in id never share a communicator") {
+        comm::Communicator communicator = start_mpi();
+        const std::uint32_t n = communicator.size();
+        const std::uint32_t me = communicator.rank();
+        if (n < 2) return;
+        auto collectives = comm::detail::Hooks::collectives(communicator);
+        const dstd::Vector<std::uint32_t> ranks = every_rank(communicator);
+        const dstd::Span<const std::uint32_t> members(ranks.data(),
+                                                      ranks.size());
+        constexpr std::uint64_t PARENT = 906;
+        // MPI tags hold only the low bits of an id, which these two share.
+        constexpr std::uint64_t CHILDREN[2] = {1 << 20, (1 << 20) + (1 << 14)};
+        meet(communicator);
+        collectives->bind_group(PARENT, members);
+        std::atomic<int> bound{0};
+        std::atomic<int> ended{0};
+        std::atomic<int> mixed{0};
+        comm::backend::Record record;
+        record.kind = static_cast<std::uint32_t>(CallKind::Split);
+        for (std::uint64_t seq = 0; seq < 2; ++seq)
+            collectives->arrive(PARENT, seq, n, me, record, {},
+                                [&, seq](const comm::backend::SlotEnd&) {
+                                    collectives->bind_group(CHILDREN[seq],
+                                                            members);
+                                    bound.fetch_add(1);
+                                });
+        REQUIRE(dftu_comm_test::spin_until([&] { return bound.load() == 2; },
+                                           HANG_LIMIT));
+        record.kind = static_cast<std::uint32_t>(CallKind::Barrier);
+        for (const std::uint32_t child : {me % 2, 1 - me % 2}) {
+            record.count = child;
+            collectives->arrive(
+                CHILDREN[child], 0, n, me, record, {},
+                [&, child](const comm::backend::SlotEnd& end) {
+                    for (const comm::backend::Record& other : end.records)
+                        if (other.count != child) mixed.fetch_add(1);
+                    ended.fetch_add(1);
+                });
+            meet(communicator);
+        }
+        REQUIRE(dftu_comm_test::spin_until([&] { return ended.load() == 2; },
+                                           HANG_LIMIT));
+        CHECK(mixed.load() == 0);
+        for (const std::uint64_t group : {CHILDREN[0], CHILDREN[1], PARENT})
+            collectives->release(group);
     }
 }

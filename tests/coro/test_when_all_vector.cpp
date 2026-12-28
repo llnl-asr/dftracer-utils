@@ -61,6 +61,30 @@ CoroTask<int> stopped_at_once() {
     co_return 0;
 }
 
+std::atomic<int> g_moved_from_nothing{0};
+
+/// Knows its own address, so a move from memory that holds no value shows.
+class Whole {
+   public:
+    Whole() = default;
+    Whole(Whole&& other) noexcept { check(other); }
+    Whole& operator=(Whole&& other) noexcept {
+        check(other);
+        return *this;
+    }
+
+   private:
+    static void check(const Whole& other) {
+        if (other.self_ != &other) g_moved_from_nothing.fetch_add(1);
+    }
+    const Whole* self_ = this;
+};
+
+CoroTask<Whole> stopped_whole() {
+    co_await stop_here();
+    co_return Whole{};
+}
+
 template <typename Body>
 void run_on_pool(Body& body) {
     Runtime rt(4);
@@ -214,9 +238,17 @@ TEST_CASE("when_any delivers the error of a winner that failed") {
         if (settled.error &&
             dstd::String(settled.error->message()) == "child failed")
             caught.fetch_add(1);
+        dstd::Vector<CoroTask<Whole>> wholes;
+        wholes.push_back(coro_test::failing_task<Whole>("whole failed"));
+        auto any_whole = when_any(std::move(wholes));
+        auto settled_whole = co_await settle_in_place(any_whole);
+        if (settled_whole.error &&
+            dstd::String(settled_whole.error->message()) == "whole failed")
+            caught.fetch_add(1);
     };
     run_on_pool(body);
-    CHECK(caught.load() == 1);
+    CHECK(caught.load() == 2);
+    CHECK(g_moved_from_nothing.load() == 0);
 }
 
 TEST_CASE("when_any stops its task when the winner stopped") {
@@ -230,5 +262,11 @@ TEST_CASE("when_any stops its task when the winner stopped") {
         resumed.fetch_add(1);
     };
     CHECK(dftu_utils_test::ok(rt.block_on(coro_test::ended_stopped(body()))));
+    auto pair = [&resumed]() -> CoroTask<void> {
+        co_await when_any(stopped_whole(), stopped_at_once());
+        resumed.fetch_add(1);
+    };
+    CHECK(dftu_utils_test::ok(rt.block_on(coro_test::ended_stopped(pair()))));
     CHECK(resumed.load() == 0);
+    CHECK(g_moved_from_nothing.load() == 0);
 }

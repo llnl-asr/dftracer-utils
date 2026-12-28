@@ -1230,6 +1230,23 @@ TEST_CASE("io op: a timed park ends with nothing done, with no timed enter") {
                 CHECK(elapsed < std::chrono::seconds(5));
                 CHECK(done.load(std::memory_order_acquire) == 0);
             }
+            // The expired timeouts leave the ring free for the next operation.
+            TempFile file;
+            Completion synced;
+            IoOp op;
+            op.kind = IoOpKind::Fsync;
+            op.handle = file.fd();
+            op.complete = &note_done;
+            op.context = &synced;
+            backend.submit(op);
+            backend.flush();
+            const auto limit = dstd::steady_now() + std::chrono::seconds(60);
+            while (!synced.done.load(std::memory_order_acquire)) {
+                REQUIRE(dstd::steady_now() < limit);
+                backend.poll(0);
+                ::usleep(100);
+            }
+            CHECK(op.result == 0);
         });
 }
 
@@ -1680,6 +1697,18 @@ TEST_CASE("io op: fallocate grows a file") {
         struct stat info;
         REQUIRE(::fstat(file.fd(), &info) == 0);
         CHECK(info.st_size == 8192);
+#ifdef __linux__
+        ssize_t reserved = 1;
+        auto reserve = [&]() -> coro::CoroTask<void> {
+            reserved = co_await runtime::io::fallocate(
+                file.fd(), FALLOC_FL_KEEP_SIZE, 0, 16384);
+        };
+        dftu_utils_test::ok(rt.block_on(reserve()));
+        // Some file systems grow a file but cannot reserve past its end.
+        if (reserved != -EOPNOTSUPP) CHECK(reserved == 0);
+        REQUIRE(::fstat(file.fd(), &info) == 0);
+        CHECK(info.st_size == 8192);
+#endif
     });
 }
 
@@ -2117,6 +2146,66 @@ TEST_CASE("io op: epoll_ctl adds a pipe and epoll_wait sees it ready") {
     });
 }
 #endif
+
+TEST_CASE(
+    "io op: a thread that leaves ends the writes its ring had no room for") {
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Auto);
+    runtime::io::IoBackend& backend = rt.executor()->io_backend();
+    TempFile file;
+    constexpr int WRITES = 1000;
+    dstd::Vector<Write> writes(WRITES);
+    std::atomic<int> done{0};
+    std::atomic<int> bad{0};
+    dstd::Thread worker([&] {
+        backend.attach_thread();
+        for (Write& write : writes) {
+            write.done = &done;
+            write.bad = &bad;
+            write.op.kind = IoOpKind::Pwrite;
+            write.op.handle = file.fd();
+            write.op.buffer = &write.value;
+            write.op.length = sizeof(write.value);
+            write.op.complete = &write_done;
+            write.op.context = &write;
+            backend.submit(write.op);
+        }
+        backend.flush();
+        backend.detach_thread();
+    });
+    worker.join();
+    wait_for(done, WRITES);
+    CHECK(bad.load() == 0);
+}
+
+TEST_CASE("io op: each read submitted after a cancel ends as cancelled") {
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Auto);
+    runtime::io::IoBackend& backend = rt.executor()->io_backend();
+    if (backend.name() != "io_uring") {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    backend.cancel_pending();
+    std::atomic<int> done{0};
+    PeerRead reads[3];
+    int submitted = 0;
+    for (PeerRead& read : reads) {
+        read.done = &done;
+        read.op.kind = IoOpKind::Read;
+        read.op.handle = fds[0];
+        read.op.buffer = &read.byte;
+        read.op.length = 1;
+        read.op.complete = &peer_read_done;
+        read.op.context = &read;
+        backend.submit(read.op);
+        backend.flush();
+        wait_for(done, ++submitted);
+        CHECK(read.op.result == -ECANCELED);
+    }
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
 
 TEST_CASE("io op: a file write passes reads that wait on a peer") {
     // Before the runtime, whose shutdown completes any read a failure leaves.

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 
 using namespace dftracer::utils;
@@ -248,6 +249,14 @@ TEST_CASE("spec - type mismatch fails a comparison and its negation") {
     m["cat"] = dstd::String("POSIX");
     CHECK(truth("cat > 100", m) == Truth::Unknown);
     CHECK(truth("not (cat > 100)", m) == Truth::Unknown);
+}
+
+TEST_CASE("a NaN field equals no number") {
+    ValueMap m;
+    m["x"] = std::numeric_limits<double>::quiet_NaN();
+    CHECK_FALSE(eval("x == 2.5", m));
+    CHECK_FALSE(eval("x in [2.5, 3]", m));
+    CHECK_FALSE(eval("x >= 2.5", m));
 }
 
 TEST_CASE("spec - any() over a missing, non-array or non-matching array") {

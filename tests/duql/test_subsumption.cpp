@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/parser.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/duql/subsumption.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
 
+#include <cstdint>
+
+using namespace dftracer::utils;
 using namespace dftracer::utils::duql;
 
 namespace {
@@ -68,6 +72,58 @@ TEST_CASE("subsumption - cross bucket numeric point and range") {
     CHECK(subsumes("dur >= 50 and dur <= 200", "dur in [100, 150]"));
     CHECK_FALSE(subsumes("dur >= 50", "dur == 10"));  // point below range
     CHECK_FALSE(subsumes("dur >= 50 and dur <= 200", "dur in [100, 500]"));
+}
+
+TEST_CASE("subsumption - large integers one apart are different values") {
+    CHECK_FALSE(subsumes("x == 9007199254740992", "x == 9007199254740993"));
+    CHECK_FALSE(subsumes("x in [9007199254740992]", "x == 9007199254740993"));
+    CHECK_FALSE(subsumes("x in [9007199254740992]",
+                         "x in [9007199254740993, 9007199254740992]"));
+    CHECK_FALSE(subsumes("x >= 9007199254740993", "x >= 9007199254740992"));
+    CHECK_FALSE(subsumes("x <= 9007199254740992", "x <= 9007199254740993"));
+    CHECK(subsumes("x > 9007199254740992", "x == 9007199254740993"));
+    CHECK(subsumes("x >= 9007199254740992", "x > 9007199254740992"));
+}
+
+TEST_CASE("subsumption - equal numbers of two types are one value") {
+    CHECK(subsumes("x in [5, 6]", "x in [5.0]"));
+    CHECK(subsumes("x in [5.0]", "x == 5"));
+    CHECK(subsumes("x in [0]", "x in [-0.0]"));
+    CHECK(subsumes("x > 4.5", "x == 5"));
+    CHECK_FALSE(subsumes("x in [5]", "x in [5.0000001]"));
+    CHECK_FALSE(subsumes("x in [0.0000001]", "x in [0.0000002]"));
+}
+
+TEST_CASE("subsumption - unsigned parameters above int64 stay exact") {
+    constexpr std::uint64_t BIG = std::uint64_t{1} << 63;
+    const auto covers = [](dstd::StringView mv, std::uint64_t mv_value,
+                           dstd::StringView q, std::uint64_t q_value) {
+        Params p;
+        p.emplace("a", LiteralValue{mv_value});
+        p.emplace("b", LiteralValue{q_value});
+        const auto saved = dftu_utils_test::ok(parse(mv, p));
+        const auto asked = dftu_utils_test::ok(parse(q, p));
+        return query_subsumes(*saved, *asked);
+    };
+    CHECK(covers("x == $a", BIG + 1, "x == $b", BIG + 1));
+    CHECK_FALSE(covers("x == $a", BIG, "x == $b", BIG + 1));
+    CHECK_FALSE(covers("x in [$a]", BIG, "x in [$b]", BIG + 1));
+    CHECK_FALSE(covers("x >= $a", BIG + 1, "x >= $b", BIG));
+    CHECK(covers("x > $a", BIG, "x > $b", BIG + 1));
+    CHECK(covers("x > 9223372036854775807", 0, "x == $b", BIG));
+    CHECK(covers("x in [$a]", BIG, "x in [9223372036854775808.0]", 0));
+}
+
+TEST_CASE("subsumption - sets joined by and keep the values in both") {
+    CHECK_FALSE(subsumes("x in [1, 2] and x in [2, 3]", "x == 1"));
+    CHECK_FALSE(subsumes("x in [1, 2] and (x == 2 or x == 3)", "x in [3]"));
+    CHECK_FALSE(subsumes("name == \"a\" and name == \"b\"", "name == \"a\""));
+    CHECK(subsumes("x in [1, 2] and x in [2, 3]", "x == 2"));
+    CHECK(subsumes("x in [2]", "x in [1, 2] and x in [2, 3]"));
+    CHECK(subsumes("x >= 2", "x in [1, 2] and x in [2, 3]"));
+    CHECK(subsumes("x in [1, 2] and x in [2, 3]", "x in [1, 2] and x >= 2"));
+    CHECK_FALSE(
+        subsumes("x in [1, 2] and x in [2, 3]", "x in [1, 2] and y > 2"));
 }
 
 TEST_CASE("subsumption - top-level OR decomposes on both sides") {

@@ -12,10 +12,13 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <domains/analysis/statistics/mixed_trace_fixture.h>
+#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <fstream>
 
 using namespace dftracer::utils;
@@ -47,6 +50,14 @@ static domains::analysis::statistics::ViewStats stats_of(dstd::PathView gz,
                                                          dstd::PathView idx) {
     return run_stats(domains::analysis::statistics::StatsView::from_file(
         dstd::Path(gz), dstd::Path(idx)));
+}
+
+// Leaves @p gz with its size and time but no trace in it: a scan of it fails.
+static void blank_in_place(const dstd::Path& gz) {
+    const auto stamp = dstd::fs::mtime_ns(gz).value();
+    const auto size = dstd::fs::file_size(gz).value();
+    REQUIRE(dstd::fs::write_file(gz, dstd::String(size, 'x')).has_value());
+    REQUIRE(dstd::fs::set_mtime_ns(gz, stamp).has_value());
 }
 
 // One scan that materializes the category and the name rollups.
@@ -163,33 +174,59 @@ TEST_SUITE("stats via View") {
         CHECK(sum == 50);
     }
 
-    TEST_CASE("materialize then collect matches a cold collect") {
+    TEST_CASE("collect after materialize reads the saved totals") {
+        using domains::analysis::statistics::StatNeeds;
+        using domains::analysis::statistics::StatsView;
+        using domains::analysis::statistics::ViewStats;
+        const StatNeeds categories{false, false};
+        StatNeeds needs;
+        bool categories_first = false;
+        SUBCASE("all counts") {}
+        SUBCASE("categories only") { needs = categories; }
+        SUBCASE("names saved after the categories") {
+            needs = {true, false};
+            categories_first = true;
+        }
         dftu_utils_test::MixedTraceFixture f;
+        const auto stats = StatsView::from_file(f.gz, f.idx);
+        const auto save = [&](StatNeeds what) {
+            dftracer::utils::Runtime rt;
+            dftu_utils_test::ok(rt.block_on(stats.materialize(what)));
+        };
 
-        domains::analysis::statistics::ViewStats cold = stats_of(f.gz, f.idx);
+        const ViewStats cold = run_stats(stats, needs);
+        if (categories_first) save(categories);
+        save(needs);
 
-        // Persist the rollups, then read them back.
-        dftracer::utils::Runtime rt;
-        dftu_utils_test::ok(rt.block_on(coro::named(
-            "materialize",
-            coro::with_scope(
-                [&](coro::Scope&) -> dftracer::utils::coro::CoroTask<void> {
-                    auto stats =
-                        domains::analysis::statistics::StatsView::from_file(
-                            dstd::Path(f.gz), dstd::Path(f.idx));
-                    auto materializing = stats.materialize();
-                    auto done = co_await materializing;
-                    REQUIRE(done.has_value());
-                }))));
-        domains::analysis::statistics::ViewStats warm = stats_of(f.gz, f.idx);
-
-        CHECK(warm.total_events == cold.total_events);
-        CHECK(warm.category_counts.size() == cold.category_counts.size());
-        CHECK(warm.name_counts.size() == cold.name_counts.size());
-        CHECK(warm.pid_tid_counts.size() == cold.pid_tid_counts.size());
+        blank_in_place(f.gz);
+        const ViewStats warm = run_stats(stats, needs);
+        const auto sorted = [](auto counts) {
+            std::sort(counts.begin(), counts.end());
+            return counts;
+        };
+        CHECK(warm.total_events == 50);
+        CHECK(sorted(warm.category_counts) == sorted(cold.category_counts));
+        CHECK(sorted(warm.name_counts) == sorted(cold.name_counts));
+        CHECK(sorted(warm.pid_tid_counts) == sorted(cold.pid_tid_counts));
         CHECK(warm.min_timestamp_us == cold.min_timestamp_us);
         CHECK(warm.max_timestamp_us == cold.max_timestamp_us);
         CHECK(warm.duration_sum_us == cold.duration_sum_us);
+        CHECK(warm.duration_min_us == cold.duration_min_us);
+        CHECK(warm.duration_max_us == cold.duration_max_us);
+        CHECK(warm.duration_m2 == doctest::Approx(cold.duration_m2));
+    }
+
+    TEST_CASE("materialize does not scan when the totals cannot be kept") {
+        if (::geteuid() == 0) return;  // root writes to every folder
+        dftu_utils_test::MixedTraceFixture f;
+        const auto stats =
+            domains::analysis::statistics::StatsView::from_file(f.gz, f.idx);
+        run_stats(stats);
+        blank_in_place(f.gz);
+        REQUIRE(::chmod(f.idx.c_str(), 0555) == 0);
+        dftracer::utils::Runtime rt;
+        CHECK(rt.block_on(stats.materialize()).has_value());
+        ::chmod(f.idx.c_str(), 0755);
     }
 
     TEST_CASE("one partition scan materializes several rollups") {

@@ -121,6 +121,13 @@ void persist_rollup_state(const ViewPlan& plan, dstd::PathView rdir,
                                 persisted.error().message());
 }
 
+bool can_keep_rollup(const ViewPlan& plan, dstd::PathView rdir) {
+    return !dftracer::utils::trace::index::cache::has_unsettled_file(plan) &&
+           dftracer::utils::trace::index::cache::open_rollup_db(
+               rdir, dftracer::utils::trace::index::cache::CacheStore::Mode::
+                         ReadWrite) != nullptr;
+}
+
 }  // namespace
 
 // Every file is a clean first touch: it has an index path with no store yet,
@@ -1322,6 +1329,10 @@ coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
                 co_return ExportStats{};
         }
     }
+    // A first scan also builds the index. A later one only fills the rollup, so
+    // it is left out when the rollup cannot be kept.
+    if (!rdir.empty() && !all_files_fresh(plan) && !can_keep_rollup(plan, rdir))
+        co_return ExportStats{};
 
     dataframe::AggStatePtr state;
     const auto from_partials = co_await partials_collect(plan, state);

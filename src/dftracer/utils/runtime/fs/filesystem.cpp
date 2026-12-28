@@ -130,11 +130,10 @@ class LocalFile final : public FileSystemFile {
     }
 
     coro::CoroTask<dstd::Expected<void, dstd::Error>> close() override {
-        const dstd::NativeHandle handle = file_.release();
-        const ssize_t closed = co_await runtime::io::close(handle);
+        const int closed = co_await runtime::io::close_file(file_);
         if (closed < 0) {
-            co_return dstd::Unexpected(dstd::internal::errno_error(
-                static_cast<int>(-closed), path_.str()));
+            co_return dstd::Unexpected(
+                dstd::internal::errno_error(-closed, path_.str()));
         }
         co_return dstd::Expected<void, dstd::Error>{};
     }

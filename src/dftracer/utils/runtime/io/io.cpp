@@ -46,13 +46,10 @@ int iov_max_entries() noexcept {
     return value;
 }
 
-// With a backend the op runs when awaited. Without one it runs here.
 IoAwaitable dispatch(IoAwaitable op) noexcept {
     if (IoBackend* backend = current_backend()) {
         op.backend = backend;
         op.resume_on = coro::Executor::current();
-    } else {
-        op.result = run_blocking(op);
     }
     return op;
 }
@@ -151,6 +148,13 @@ coro::CoroTask<dstd::Expected<dstd::File, dstd::Error>> open_file(
 
 IoAwaitable close(dstd::NativeHandle fd) noexcept {
     return dispatch(make_op(IoOpKind::Close, fd));
+}
+
+coro::CoroTask<int> close_file(dstd::File& file) {
+    if (!file.is_open()) co_return 0;
+    const ssize_t closed = co_await close(file.native_handle());
+    (void)file.release();
+    co_return static_cast<int>(closed);
 }
 
 IoAwaitable fsync(dstd::NativeHandle fd) noexcept {
@@ -446,16 +450,7 @@ IoAwaitable accept(dstd::NativeHandle listen_fd, struct sockaddr* addr,
     IoAwaitable op = make_op(IoOpKind::Accept, listen_fd);
     op.addr = addr;
     op.addrlen = addrlen;
-    if (IoBackend* backend = current_backend()) {
-        op.backend = backend;
-        op.resume_on = coro::Executor::current();
-    } else {
-        // A socket left blocking, unlike one a backend accepts: the blocking
-        // recv and send that follow here must wait.
-        op.result = ::accept(listen_fd, addr, addrlen);
-        if (op.result < 0) op.result = -errno;
-    }
-    return op;
+    return dispatch(op);
 }
 
 IoAwaitable recv(dstd::NativeHandle fd, void* buf, std::size_t len,

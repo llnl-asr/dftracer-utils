@@ -199,6 +199,7 @@ def _resolve_release() -> str:
             root=str(_docs_dir.parent),
             relative_to=__file__,
             version_scheme="post-release",
+            scm={"git": {"describe_command": "git describe --dirty --tags --long --match v[0-9]*"}},
         )
     except Exception:
         pass

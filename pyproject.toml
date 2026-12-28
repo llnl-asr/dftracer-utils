@@ -49,7 +49,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["scikit-build-core >=0.10"]
+requires = ["scikit-build-core >=0.10", "setuptools-scm >=9"]
 build-backend = "scikit_build_core.build"
 
 [tool.uv]
@@ -320,3 +320,7 @@ version_scheme = "no-guess-dev"
 local_scheme = "no-local-version"
 version_file = "python/dftracer/utils/_version.py"
 fallback_version = "0.0.0"
+
+[tool.setuptools_scm.scm.git]
+# Only release tags. A nightly tag is a dev version, which setuptools_scm refuses to count from.
+describe_command = "git describe --dirty --tags --long --match v[0-9]*"

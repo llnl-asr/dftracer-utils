@@ -7,6 +7,122 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+After the upgrade, rebuild each C or C++ program that links the libraries (a plugin can stay as it is), and build the index of old traces once with `dftracer_index <trace folder> --force`, with the same `--index-dir` if you use one.
+An index from an earlier version stays readable, but it can keep a short event count of a damaged gzip file, an old bloom filter of a trace that grew, or a field with integers past the int64 range as floats.
+
+### Changed
+
+- Make a plugin batch all or nothing: the store commits, accumulator folds and port publishes of one `on_batch` or `transform` call happen after the call returns, or not at all.
+  A channel send, a latest value and a phase value still happen in the call.
+  When the store refuses a commit, the run fails after the call and not in it.
+- Commit a group of store batches as one: `Store::commit` also takes a span of batches, and `dftu_store_batch_commit` takes an array and its count.
+  Call `dftu_store_batch_commit(&batch, 1, &err)` to commit one batch from C.
+  A plugin commits a group with `commit_group` of its store service.
+- Refuse a store commit of more than 1 GiB before it changes anything.
+- Stop with an error that names the file when a trace is not gzip or is damaged, in each tool and Python reader that indexes it, where the file was left out.
+  The server goes on with the other files, so its totals leave out a file that it could not read, and it names each such file, also on its page.
+- Exit `dftracer_run` with 1 when a run fails.
+- Raise an error for a statistic that a column type does not have, such as `std` of text, where it gave 0, and for an Arrow dictionary code outside its dictionary.
+- Raise an error in `materialize_dir` and `register_materialized` after a `select`, because a saved view holds whole records, and pass `register_materialized` the list of written parts.
+- Return `dstd::Result` from `View::time_metric()`, `View::aggregates()` and `read_trace_config()`, so a failed read is no longer hidden.
+  Check `has_value()` of the result before you read its value.
+- Return the status of the error from `dftu_lazyframe_sink`, such as `DFTU_E_NO_SPACE`, when the query fails, where it was 1.
+- Raise an error for a join on times of different units or decimals of different scales.
+  Cast one side first.
+- Stop `dftracer_view --no-auto-index` on a missing or stale index, and `dftracer_view` and `dftracer_genesis_gen_dist` when MPI ranks find different files.
+- Keep a window, an interval join, a join with many matches, a sort, `group_by_dynamic`, `is_duplicated`, a `median` or `quantile` of a large group and an index build within the memory budget, and share one budget across all parts of a lazy query.
+  A window frame that collects more than 1024 values and a user-defined aggregate still hold their partition whole.
+- Let an eager group-by and an eager sort go on through disk when memory is short.
+  The order of the groups may then differ.
+  An eager `reduce` with no keys, `group_by_dynamic` and `pivot` stay in memory.
+- Free the memory of a finished step while the later steps of a lazy query still run.
+- Make a sort, rank, group-by, `is_in` and text test of few rows over a large dictionary take time and memory by the number of rows, not by the size of the dictionary.
+- Collect a long chain of lazy concats in time that grows with its length, and build the plan of a long chain of lazy joins faster and with less memory.
+- Raise the open-file limit in every command-line tool, so many trace folders work without `ulimit -n`.
+- Give the reason of a failed write or spill, such as a full disk, with the file or directory.
+
+### Added
+
+- Add aggregates (`a / a.sum()`), order methods (`a.cumsum()`, `a.rank()`), `math` constants, `math` calls on constants and `a ** b` to `DataFrame.eval` and `query`.
+  An `eval` expression that is one value returns a Python value.
+- Add `split_producer_aggregates=True` to `collect_index_records` and its variants, which gives producer totals in a frame of their own.
+- Add `View::saved_records` and `TraceViewer.saved_records`, which give the records that a save by several ranks writes.
+- Group the lanes of the trace viewer by the name of a field of a record schema.
+
+### Removed
+
+- Remove `CoroTask::resume()`.
+  Start a task with `co_await`, `get()`, a `Scope` or `Runtime::submit`.
+
+### Fixed
+
+Traces and indexes:
+
+- Give the same rows, groups, sizes and offsets with an index and without one.
+  A filter could drop rows that hold a built-in field in their args or as another type, records with an empty `name` or `cat`, metadata records, and events read by `ph`, `io_cat` or `acc_pat` after a `select`.
+- Read a root field `b` and an arg `args.b` of one event apart in every filter, `select`, `derive`, sort, group key, join and plugin.
+- Read the index that a live view holds also in a scan that several queries share.
+- Find a schema that was registered while another thread looked for one, from the next look on.
+- Read all rows of a trace that grew, also when bytes inside the last gzip member look like a new member.
+- Build, read and report one index for each trace folder when the input has several folders, subfolders or a folder with a dot in its name.
+- Count each file once when a tool or a reader gets folders and files together.
+- Fix saved views that gave rows twice, cut records or no rows after an earlier save died, after a `select`, or for metadata records.
+  Views and rollups that this changes are saved again at the next `materialize`, and the new rows of a live view are not saved.
+- Read the trace and not a saved view that lacks rows of the query, for large integers or very small floats that lie close together, and for two `in` lists on one field.
+- Stop a NaN from matching every float in a filter.
+- Give an error for a query macro that reads inside an argument that is not a field, such as `def f(x) = x[pid]; f(len(name)) == 1`, where the server and `dftracer_view` crashed.
+- Use the argument of a query macro in `x[0]`, `x.a`, `"text" in x` and the `session` stage, where it was left out.
+- Fix reads of many folders with too few open files, which could leave folders out of a total.
+- Fix the merge of distributed index shards after a crash, a lost Dask worker or a second merge.
+  It could wait for ever, hide rows, count files twice or delete the trace files next to a shard.
+- Fix an ordered trace scan that kept late rows past its budget and read on after its reader was gone.
+- Report a failed read in `dftracer_split` of a trace with one very large gzip member, which dropped the rest of the trace with no error.
+  It also keeps only the whole lines of a cut file and skips zero bytes after a member.
+
+Tables:
+
+- Find equal keys when a column changes its type inside one trace, in group-by, distinct, joins, a pivot, `over` with several keys, `to_dummies` and `is_duplicated`.
+- Compare large integers and times of different units exactly, and sum a field with int64 and uint64 values as integers when no value is negative.
+- Stop rounding floats to six decimals in `n_unique`, `approx_topk`, `argmax`, `sample` and `list_sorted`.
+- Take `first`, `last`, `head`, `tail`, `slice`, `unique`, `take`, `reverse`, `pivot` and other steps by place in source order after a join or a scan on several threads.
+- Give the values of the eager window in a lazy window where a batch ends inside a partition or the result has the name of an input column.
+- Find the matches of a spilled `lookup` or `nest` join on time, binary, JSON, `large_string` and Float16 keys.
+- Keep `large_string` and `large_binary` columns through joins, concats, sorts and Arrow streams, and compare and fill them right.
+- Keep the values when a concat mixes time units or decimal scales, and the categories and order of an ordered pandas category.
+- Stream plain text after a dictionary column with int64 codes.
+- Give an error when a sort key changes to a type that compares in another way, such as int64 to float64, in a sort that spills.
+- Keep the rows of `group_by_dynamic` whose time is near the limits of a 64-bit integer.
+- Fix a crash of `head_by` on a filtered number key, of a `lookup` join over several batches, of `group_by_dynamic` on a filtered time column and of a plugin accumulator on a dictionary column.
+- Fix `-` of a Bool in `DataFrame.eval`, which is now the logical not.
+- Refuse a temporary file that was cut while a query ran, where rows went missing with no error.
+
+Dask and MPI:
+
+- Give each row once in Dask viewers and in `dftracer_view` over MPI, and count `head` and `offset` over all files.
+- Give the integer types, sums, `first` and `last` of one process in `DaskFrame`, and send equal keys of two number types to one partition.
+- Move only the columns that `agg(exact=True)` uses.
+- End `dftracer_view` over MPI with an error on every rank when one rank fails, where the others waited for ever.
+
+Processes, memory and files:
+
+- Fix aborts of the process under a hard memory limit in joins, group-by, `collect`, columns made of Python values and while other threads give memory back.
+  They now go on, spill or raise `MemoryError`.
+- Fix a rare crash and wrong pool totals when the memory statistics are read while other threads close and open pools, such as in a query with a hard memory limit.
+- Fix hangs and crashes of a forked child that waits for memory, builds an index, reads a schema or was forked inside a callback or a timer.
+- Fix crashes and hangs when a process exits while an index build, a write or a query still runs.
+- Stop the plan of a dropped or cancelled `LazyFrame.stream()` at once.
+- Fix writes through io_uring on a full disk, which could report success on a broken file, and copies that could repeat bytes after a read error.
+- Keep an older output when a new write cannot start, and remove the partial file of a gzip write that fails or is stopped.
+- Raise the exception of its own callback for each plan that fails, and no longer the error of an earlier call.
+- Fix a store reader that skipped the data file of a writer that had just begun, and a store close that could hang.
+
+Trace viewer and server:
+
+- Keep each large id in its own lane, and give the right durations in the call tree of traces in seconds, milliseconds or nanoseconds.
+- Group by the field that the request names, also an arg with a dot in its name, and leave events with no file out of `/api/viz/stats?group=fhash`.
+
 ## [0.1.1] - 2026-12-25
 
 ### Changed
@@ -1908,7 +2024,8 @@ Initial release.
 - Add gzip block-boundary-aware reading with prefix-based hashes and checkpointing.
 - Add Python packaging and Sphinx documentation with a C++ API reference.
 
-[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/llnl-asr/dftracer-utils/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.14...v0.1.0
 [0.0.14]: https://github.com/llnl-asr/dftracer-utils/compare/v0.0.13...v0.0.14

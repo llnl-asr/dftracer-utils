@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -46,11 +49,35 @@ TEST_SUITE("FieldStat") {
         fs.add(2.5);  // a real value: field is no longer integral
         CHECK(fs.domain == dataframe::FieldStatDomain::F64);
         CHECK(fs.sum == doctest::Approx(7.5));
-        // Mixed signedness also demotes.
+        // So does a negative value beside a uint64 one.
         dataframe::FieldStat mixed;
-        mixed.add(std::int64_t{1});
         mixed.add(std::uint64_t{2});
+        mixed.add(std::int64_t{-1});
         CHECK(mixed.domain == dataframe::FieldStatDomain::F64);
+    }
+
+    TEST_CASE("int64 values meet uint64 ones as uint64 in any order") {
+        constexpr std::int64_t BIG = std::numeric_limits<std::int64_t>::max();
+        constexpr std::uint64_t WIDE = (std::uint64_t{1} << 63) + 1;
+        const dataframe::FieldNum values[] = {
+            dataframe::FieldNum::of(BIG), dataframe::FieldNum::of(WIDE),
+            dataframe::FieldNum::of(std::int64_t{3}),
+            dataframe::FieldNum::of(BIG)};
+        std::array<std::size_t, 4> order = {0, 1, 2, 3};
+        do {
+            for (std::size_t cut = 0; cut <= order.size(); ++cut) {
+                dataframe::FieldStat left, right;
+                for (std::size_t i = 0; i < order.size(); ++i)
+                    (i < cut ? left : right).add(values[order[i]]);
+                left.merge(right);
+                CHECK(left.domain == dataframe::FieldStatDomain::U64);
+                CHECK(left.exact_sum128() ==
+                      dstd::int128_t{BIG} * 2 +
+                          static_cast<dstd::int128_t>(WIDE) + 3);
+                CHECK(left.emin == 3);
+                CHECK(std::bit_cast<std::uint64_t>(left.emax) == WIDE);
+            }
+        } while (std::next_permutation(order.begin(), order.end()));
     }
 
     TEST_CASE("merge preserves the exact integer domain") {

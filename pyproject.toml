@@ -131,6 +131,14 @@ cmake.args = [
 # Print every thread's stack when one test hangs.
 faulthandler_timeout = 600
 
+[tool.coverage.run]
+source_pkgs = ["dftracer.utils"]
+omit = ["*/_version.py"]
+branch = true
+parallel = true
+# The tests run in pytest workers and in child processes.
+patch = ["subprocess"]
+
 [tool.cibuildwheel]
 build-verbosity = 1
 # The build tree is not needed once the wheel exists, and the tests need the

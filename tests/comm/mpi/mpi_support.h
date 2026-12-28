@@ -22,7 +22,8 @@ namespace dftu_comm_test {
 inline dftracer::utils::comm::Communicator start_mpi() {
     auto started = dftracer::utils::comm::Communicator::start(
         dftracer::utils::comm::BackendKind::Mpi);
-    REQUIRE_MESSAGE(started.has_value(), started.error().c_str());
+    REQUIRE_MESSAGE(started.has_value(),
+                    doctest::String(started.error().c_str()));
     return std::move(*started);
 }
 
@@ -42,7 +43,7 @@ void run_in_world(dftracer::utils::comm::Communicator& communicator,
     auto error = run_here(rt, [&communicator, &body]() {
         return body(communicator.world(communicator.rank()));
     });
-    CHECK_FALSE(error.has_value());
+    if (error) FAIL_CHECK(doctest::String(error->c_str()));
 }
 
 }  // namespace dftu_comm_test

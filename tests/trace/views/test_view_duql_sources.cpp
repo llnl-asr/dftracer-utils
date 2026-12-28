@@ -375,7 +375,7 @@ source: |
             test_view_common::StringSink b;
             (void)test_view_common::run(dataframe::collect_all(
                 bare.sink_json(a, LAZY), path.sink_json(b, LAZY)));
-            return dstd::Pair{a.lines().size(), b.lines().size()};
+            return dstd::make_pair(a.lines().size(), b.lines().size());
         };
         CHECK(lines_of(g.duql("where y == 2"), g.duql("where args.y == 2")) ==
               dstd::Pair<std::size_t, std::size_t>{0, 1});

@@ -15,6 +15,10 @@ on:
       coverage:
         type: boolean
         default: false
+      clang-mpi:
+        description: Build the C++ suite with Clang, and with the MPI backend and its tests.
+        type: boolean
+        default: false
       mixed:
         description: Run the serial Python tests between the others, in place of after them.
         type: boolean
@@ -33,7 +37,7 @@ jobs:
     permissions:
       contents: read
       actions: write
-    name: ${{ matrix.suite }} (${{ inputs.os }}${{ inputs.coverage && ', coverage' || '' }})
+    name: ${{ matrix.suite }} (${{ inputs.os }}${{ inputs.coverage && ', coverage' || '' }}${{ inputs.clang-mpi && matrix.suite == 'cpp' && ', Clang and MPI' || '' }})
     runs-on: ${{ inputs.os }}
     # The run of a fork has no compiler cache: the build alone takes 90 minutes.
     timeout-minutes: 240
@@ -47,6 +51,7 @@ jobs:
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
       CMAKE_ASM_COMPILER_LAUNCHER: sccache
       DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      DEPS_KIND: ci-RelWithDebInfo${{ inputs.clang-mpi && matrix.suite == 'cpp' && '-clang' || '' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
       SCCACHE_REGION: auto
@@ -76,7 +81,7 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Restore dependency installs
-        run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+        run: scripts/ci/deps_cache.sh restore "$DEPS_KIND" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: Cache CPM dependency sources
         uses: actions/cache@v6.1.0
@@ -97,6 +102,17 @@ jobs:
             echo "CC=gcc-12" >> "$GITHUB_ENV"
             echo "CXX=g++-12" >> "$GITHUB_ENV"
           fi
+
+      - name: Install Clang and MPI
+        if: ${{ inputs.clang-mpi && matrix.suite == 'cpp' }}
+        run: |
+          sudo apt-get install -y clang-18 libopenmpi-dev openmpi-bin
+          # Open MPI refuses more ranks than cores without the last one.
+          {
+            echo "CC=clang-18"
+            echo "CXX=clang++-18"
+            echo "OMPI_MCA_rmaps_base_oversubscribe=1"
+          } >> "$GITHUB_ENV"
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
@@ -130,7 +146,7 @@ jobs:
       - name: Build
         if: ${{ !inputs.coverage && matrix.suite == 'cpp' }}
         run: |
-          cmake --preset tests
+          cmake --preset tests ${{ inputs.clang-mpi && '-DDFTRACER_UTILS_ENABLE_MPI=ON' || '' }}
           cmake --build --preset tests
 
       # Without them the Python tests that load a plugin skip.
@@ -245,7 +261,7 @@ jobs:
 
       - name: Save dependency installs
         if: success()
-        run: scripts/ci/deps_cache.sh save "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
+        run: scripts/ci/deps_cache.sh save "$DEPS_KIND" "$DFTRACER_UTILS_DEPS_PREFIX"
 
       - name: sccache stats
         if: always()

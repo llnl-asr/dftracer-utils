@@ -4,7 +4,6 @@
 
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -51,6 +50,7 @@ class ConfigTree {
     const dftu_value* root() const;
 
    private:
+    struct Member;
     struct Node {
         dftu_value_kind kind = DFTU_VAL_OBJECT;
         bool b = false;
@@ -58,7 +58,11 @@ class ConfigTree {
         double f64 = 0.0;
         dstd::String str;
         dstd::Vector<Node> items;
-        dstd::Vector<dstd::Pair<dstd::String, Node>> members;
+        dstd::Vector<Member> members;
+    };
+    struct Member {
+        dstd::String key;
+        Node value;
     };
 
     static dstd::Result<Node> build_node(const simdjson::dom::element& el);

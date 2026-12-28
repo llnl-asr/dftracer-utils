@@ -956,8 +956,8 @@ TEST_SUITE("ViewPartials") {
                                .agg({{AggOp::Sum, "offset", "total"}});
         int seen = 0;
         for (const auto& [begin, end] :
-             {dstd::Pair{0, 4096}, dstd::Pair{0, 2048},
-              dstd::Pair{2048, 4096}}) {
+             {dstd::make_pair(0, 4096), dstd::make_pair(0, 2048),
+              dstd::make_pair(2048, 4096)}) {
             const auto records = dftu_utils_test::ok(
                 query.collect_index_records(begin, end).get());
             const auto& sums = records.regular.column("total");

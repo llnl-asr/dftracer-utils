@@ -324,8 +324,11 @@ TEST_SUITE("CommMpiBulk") {
                 Bytes got(SIZE);
                 auto pull = group.pull((*refs)[1], view(got));
                 CHECK_FALSE(pull.test());
+                // The abort can come before the answer to the send.
                 auto told = co_await parked.send(1, 1u);
-                if (!told) co_return told;
+                if (!told)
+                    CHECK(dftu_comm_test::has_text(told.error(),
+                                                   "the owner gave up"));
                 auto pulled = co_await pull;
                 CHECK_FALSE(pulled.has_value());
                 if (!pulled) {

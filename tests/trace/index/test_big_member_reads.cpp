@@ -292,15 +292,13 @@ void for_each_seeded_trace(std::uint32_t seed_base, dstd::StringView tag,
                            Body&& body) {
     for (std::uint32_t seed = 1; seed <= 80 && !(done_a && done_b); ++seed) {
         const Trace t = short_lines(std::size_t{6} << 20, seed_base + seed);
-        const dstd::Path dir = dstd::PathView("/tmp") /
-                               dstd::fmt<"dftu_bigmember_{}_{}">(tag, seed);
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const auto dir = dftu_utils_test::make_temp_dir(
+            dstd::fmt<"dftu_bigmember_{}_{}_">(tag, seed));
         dstd::Vector<std::uint8_t> bytes;
         append(bytes, t.text);
-        write_file(dir / "t.gz", bytes);
-        Indexed ix(dir / "t.gz", dir / "idx");
+        write_file(dir.path() / "t.gz", bytes);
+        Indexed ix(dir.path() / "t.gz", dir.path() / "idx");
         body(t, ix, seed);
-        dstd::fs::remove_all(dir).discard();
     }
 }
 
@@ -604,12 +602,11 @@ TEST_SUITE("BigMemberReads") {
         Trace t = short_lines(std::size_t{6} << 20, 77);
         t.text.pop_back();
         --t.lines;  // the last line has no newline, and the index counts none
-        const dstd::Path dir("/tmp/dftu_bigmember_nonl");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const auto dir = dftu_utils_test::make_temp_dir("dftu_bigmember_nonl_");
         dstd::Vector<std::uint8_t> bytes;
         append(bytes, t.text);
-        write_file(dstd::PathView(dir) / "t.gz", bytes);
-        Indexed ix(dstd::PathView(dir) / "t.gz", dstd::PathView(dir) / "idx");
+        write_file(dir.path() / "t.gz", bytes);
+        Indexed ix(dir.path() / "t.gz", dir.path() / "idx");
         const auto pieces = ix.indexer->members();
         REQUIRE(pieces.size() >= 3);
         const auto& last = pieces.back();
@@ -628,6 +625,5 @@ TEST_SUITE("BigMemberReads") {
         const std::size_t numbered = ix.indexer->line_count();
         CHECK(ix.read_lines(numbered - 2, numbered) ==
               lines_of(t.text, numbered - 2, numbered));
-        dstd::fs::remove_all(dir).discard();
     }
 }

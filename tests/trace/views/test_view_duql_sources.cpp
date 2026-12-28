@@ -416,6 +416,21 @@ source: |
                   "ts") == dstd::Vector<dstd::String>{"20"});
     }
 
+    TEST_CASE("a bare name of text in the root and in args is a string") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "texts",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"x":"r","args":{"x":"g"}})"}));
+        const auto got = v.duql(
+                              "let s = select k = pid, t = ts; lookup s on "
+                              "pid == k asof x == t")
+                             .collect()
+                             .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(dstd::String(got.error().message()).find("string in the rows") !=
+              dstd::String::npos);
+    }
+
     TEST_CASE("a let cannot take a row set's name") {
         TestEnvironment env(10);
         const View v = view_of(write_records(env, "t", dftracer_lines()));

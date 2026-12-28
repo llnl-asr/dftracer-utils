@@ -551,6 +551,28 @@ TEST_SUITE("trace::table source") {
         CHECK(got[3] == (env.dir() / "y" / "part-1.pfw").str());
     }
 
+    TEST_CASE("a cursor counts the rows of each morsel it cuts") {
+        TestEnvironment env(0);
+        const dstd::Path path = env.dir() / "two.pfw";
+        put(path,
+            table_text(row(1, "0.5", "\"a\"") + row(2, "0.5", "\"b\""), 2));
+        auto source = open_one(path);
+        auto scan = source->scan({});
+        REQUIRE(scan.has_value());
+        for (int i = 0; i < 2; ++i) {
+            auto next = default_runtime().block_on(
+                coro::named("morsel", [&]() -> coro::CoroTask<std::int64_t> {
+                    auto pending = scan->cursor->next(1);
+                    auto morsel = co_await pending;
+                    REQUIRE(morsel.has_value());
+                    REQUIRE(morsel->has_value());
+                    co_return (*morsel)->rows;
+                }()));
+            REQUIRE(next.has_value());
+            CHECK(*next == 1);
+        }
+    }
+
     TEST_CASE("a filter reads in batches and keeps the full predicate") {
         TestEnvironment env(0);
         const dstd::String text = table_text(edge_rows(), 6);

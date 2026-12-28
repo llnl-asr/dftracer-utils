@@ -487,6 +487,8 @@ TEST_SUITE("View - collect_all and sessions") {
         test_view_common::run(s.execute());
         CHECK(by_cat.get().num_rows() == 2);
         CHECK(rows.get().num_rows() == 20);
+        test_view_common::run(s.execute());
+        CHECK(rows.get().num_rows() == 20);
     }
 }
 
@@ -858,6 +860,14 @@ TEST_SUITE("View - trace terminals") {
                 .collect());
         CHECK(rows_of(got, FLAME_COLS) ==
               rows_of(scan_flamegraph(nested_plan(), {"tid"}), FLAME_COLS));
+    }
+
+    TEST_CASE("a rescanned call tree keeps its columns") {
+        const View v = nested_viewer();
+        const dataframe::DataFrame tree = test_view_common::run(
+            v.with_lazy(v.call_tree()).rescanned().collect());
+        CHECK(rows_of(tree, TREE_COLS) ==
+              rows_of(scan_call_tree(nested_plan()), TREE_COLS));
     }
 
     TEST_CASE("a terminal's frame chains as a LazyFrame") {

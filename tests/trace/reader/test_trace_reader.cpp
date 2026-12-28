@@ -15,6 +15,7 @@
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/reader/internal/trace_reader_shared.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
@@ -1150,6 +1151,11 @@ TEST_SUITE("TraceReader") {
 }
 
 TEST_SUITE("TraceReader::read_json") {
+    TEST_CASE("trimming a chunk reads no byte past its end") {
+        using dftracer::utils::trace::reader::internal::strip_ndjson_bookends;
+        CHECK(strip_ndjson_bookends(dstd::StringView(" [", 1)).empty());
+    }
+
     TEST_CASE("read_json returns parsed events") {
         DftTrace dft(100);
         auto reader = dft.plain_reader();

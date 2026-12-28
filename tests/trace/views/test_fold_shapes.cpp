@@ -67,6 +67,13 @@ TEST_SUITE("FoldShapes") {
              "\"u\"=u18446744073709551615 \"f\"=d2.5 \"t\"=i1} top{} "
              "sp{\"t\":2} "
              "lv{b:0 u:3 f:4 t:1} unc=0 bp=1"},
+            {R"j({"":[],"k":1})j",
+             "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
+             "args{\"k\"=i1} top{} sp{} lv{k:2} unc=0 bp=1"},
+            {R"j({"a.x":1,"b":true,"a":{"x":2}})j",
+             "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
+             "args{\"b\"=i1 \"a.x\"=i2} top{} sp{\"b\":2} lv{b:1 a.x:2} unc=0 "
+             "bp=1"},
         };
         const PathOptions plain("plain");
         for (const Pinned& pinned : lines) {

@@ -373,6 +373,11 @@ TEST_CASE("another owner or other settings index the file again") {
     const auto stale = dftu_utils_test::ok(ix.status());
     CHECK(stale.needs_work.size() == 1);
     reset_counters(CHUNKED_ALT_PLUGIN_PATH);
+    CHECK(run(LazyFrame::scan_file(path.str(), s.index)
+                  .filter(cmp_i64(CmpOp::Gt, 0, 12)))
+              .num_rows() == 4);
+    CHECK(show(scanned_chunks(CHUNKED_ALT_PLUGIN_PATH)) == "[0,1,2,3]");
+    reset_counters(CHUNKED_ALT_PLUGIN_PATH);
     const auto built = dftu_utils_test::ok(ix.build());
     CHECK(built.ready.size() == 1);
     CHECK(opened_files(CHUNKED_ALT_PLUGIN_PATH) == 1);

@@ -920,7 +920,6 @@ TEST_CASE("an interval join under a hard cap spills or refuses") {
     // memory needs more than any room here.
     constexpr std::size_t ROOMY = std::size_t{8} << 20;
     int passed = 0;
-    int refused = 0;
     const SpillWork work;
     for (std::size_t room = std::size_t{64} << 10; room <= ROOMY; room *= 2) {
         settle_heap();
@@ -934,12 +933,37 @@ TEST_CASE("an interval join under a hard cap spills or refuses") {
         } else {
             CHECK(got.error().is(dstd::Condition::OutOfMemory));
             CHECK(room < ROOMY);
-            ++refused;
         }
     }
     CHECK(passed > 0);
-    CHECK(refused > 0);
     work.expect(false);
+}
+
+TEST_CASE("an interval join refuses a row that a hard cap has no room for") {
+    // Far more than the idle pages of other threads, which the join can use
+    // beside the room.
+    constexpr std::size_t WIDE = std::size_t{96} << 20;
+    const DataFrame right =
+        frame({"lo", "hi", "id", "text"}, i64s({I{0}, I{0}, I{0}}),
+              i64s({I{1000}, I{1001}, I{1002}}), i64s({I{0}, I{1}, I{2}}),
+              strs({S{dstd::String("s")}, S{dstd::String(WIDE, 'a')},
+                    S{dstd::String("s")}}));
+    const LazyFrame plan =
+        budgeted(cover_left(), 2 << 20)
+            .interval(right.lazy(), "point", "lo", "hi", {}, false);
+    const SpareGuard spare;
+    const auto run = [&](std::size_t room) {
+        settle_heap();
+        const CapGuard guard(cap_for(heap_base() + room));
+        return stream_all_away(plan, 1);
+    };
+    const auto roomy = run(8 * WIDE);
+    REQUIRE_MESSAGE(roomy.has_value(), roomy.error().message());
+    CHECK(roomy->rows == 9);
+    CHECK(roomy->order == cover_order(right));
+    const auto tight = run(std::size_t{64} << 10);
+    REQUIRE_FALSE(tight.has_value());
+    CHECK(tight.error().is(dstd::Condition::OutOfMemory));
 }
 
 TEST_CASE("an interval join dropped half way leaves no spill file") {

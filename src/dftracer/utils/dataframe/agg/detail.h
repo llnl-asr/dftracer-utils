@@ -395,6 +395,8 @@ class PartForms {
 
     static void put_kind(dstd::Vector<dstd::Vector<Kind>>& kinds,
                          std::size_t at, Kind kind);
+    static void put_unit(dstd::Vector<dstd::Vector<DataType>>& units,
+                         std::size_t at, const DataType& type);
     template <class Slot>
     static Held ints_held(const AggState& st, Slot slot);
     template <class Slot>
@@ -408,6 +410,10 @@ class PartForms {
     // The types that each key and each field had.
     dstd::Vector<dstd::Vector<Kind>> key_kinds_;
     dstd::Vector<dstd::Vector<Kind>> field_kinds_;
+    // The type of the first part with a value of each key and value column,
+    // and that of a part whose raw values mean something else.
+    dstd::Vector<dstd::Vector<DataType>> key_units_;
+    dstd::Vector<dstd::Vector<DataType>> value_units_;
     // For each value column the form its texts meet in, and whether a field
     // reads its numbers.
     dstd::Vector<dstd::Pair<RawForm, bool>> raw_;
@@ -1126,6 +1132,9 @@ class AggState : public dstd::HeapObject {
     using StringSet = dstd::HashSet<dstd::String>;
     dstd::Vector<StringSet> sets;    // groups * n_set
     dstd::Vector<RawForm> raw_form;  // value column -> form of its texts
+    // Value column -> the type its first value came in, Unknown before one. Not
+    // in a serialized state, whose raw texts then meet without a unit check.
+    dstd::Vector<DataType> value_type;
 
     // Occupancy: one slot per distinct (ts col, dur col, occ_cell) triple (all
     // occupancy ops on the same inputs share one delta-map, mirroring the
@@ -1217,6 +1226,8 @@ class AggState : public dstd::HeapObject {
                   dstd::TransparentStringEqual>
         dyn_ids;
     dstd::Vector<FieldStatDomain> dyn_domain;
+    // Name id -> as `value_type`; shorter than the table for names not seen.
+    dstd::Vector<DataType> dyn_type;
     dstd::Vector<dstd::Vector<DynCell>> dyn_fs;            // ngroups
     dstd::Vector<dstd::Vector<DynSketchCell>> dyn_sketch;  // ngroups
     // The cells the light form holds instead, when `dyn_light_on`, never both.
@@ -2700,6 +2711,7 @@ class AggState : public dstd::HeapObject {
         field_is_str = other.field_is_str;
         field_json = other.field_json;
         raw_form = other.raw_form;
+        value_type = other.value_type;
         bw_type = other.bw_type;
         bw_sign = other.bw_sign;
         set_elem_type = other.set_elem_type;
@@ -2811,6 +2823,7 @@ class AggState : public dstd::HeapObject {
         dyn_names = other.dyn_names;
         dyn_ids = other.dyn_ids;
         dyn_domain = other.dyn_domain;
+        dyn_type = other.dyn_type;
         dyn_light_layout();
         udaf_adopt(other);
     }

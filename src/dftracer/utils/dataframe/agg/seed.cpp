@@ -194,6 +194,7 @@ AggStatePtr empty_like(const AggState& st) {
     out->dyn_names = st.dyn_names;
     out->dyn_ids = st.dyn_ids;
     out->dyn_domain = st.dyn_domain;
+    out->dyn_type = st.dyn_type;
     out->init_layout();
     out->dyn_light_on = st.dyn_light_on;
     out->adopt_keys(st);

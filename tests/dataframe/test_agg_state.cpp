@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
+#include <dataframe/nested_cells.h>
 #include <dataframe/selection_over.h>
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/common/error.h>
@@ -4341,4 +4342,348 @@ TEST_CASE("Count reads no value column, whatever its spec names") {
     AggStatePtr st = agg_new({AggSpec{AggOp::Count, 0, "n"}});
     dftu_utils_test::ok(agg_accumulate(*st, keys, {}));
     CHECK(agg_finalize(*st, "k").columns[1].data<std::int64_t>()[0] == 2);
+}
+
+namespace {
+
+// Two parts of one column, folded into one state and merged from two.
+struct Parts {
+    const Series &held, &later;
+
+    bool one_state(const AggSpec& spec) const {
+        const std::int64_t k[] = {1};
+        const Series key = Series::flat_i64(k, 1);
+        const Series* const keys[] = {&key};
+        AggStatePtr st = agg_new({spec});
+        const Series* const first[] = {&held, &key};
+        dftu_utils_test::ok(agg_accumulate(*st, keys, first));
+        const Series* const second[] = {&later, &key};
+        return agg_accumulate(*st, keys, second).has_value();
+    }
+    bool merged(const AggSpec& spec) const {
+        const std::int64_t k[] = {1};
+        const Series key = Series::flat_i64(k, 1);
+        const Series* const keys[] = {&key};
+        AggStatePtr a = agg_new({spec}), b = agg_new({spec});
+        const Series* const first[] = {&held, &key};
+        const Series* const second[] = {&later, &key};
+        dftu_utils_test::ok(agg_accumulate(*a, keys, first));
+        dftu_utils_test::ok(agg_accumulate(*b, keys, second));
+        agg_merge(*a, *b);
+        return agg_check(*a).has_value();
+    }
+};
+
+}  // namespace
+
+TEST_CASE("parts of a column in two units are refused, not read as one") {
+    const dstd::Vector<std::int64_t> tick{1000};
+    const Series milli = make_timestamp(tick, TimeUnit::Milli);
+    const Series micro = make_timestamp(tick, TimeUnit::Micro);
+    const Series tokyo = make_timestamp(tick, TimeUnit::Milli, "Asia/Tokyo");
+    const Series number = Series::flat_i64(tick.data(), 1);
+    const Series span_ms = make_duration(tick, TimeUnit::Milli);
+    const Series span_us = make_duration(tick, TimeUnit::Micro);
+    const Parts apart[] = {{milli, micro},
+                           {milli, tokyo},
+                           {number, milli},
+                           {milli, number},
+                           {span_ms, span_us}};
+    const AggSpec reads[] = {AggSpec{AggOp::Last, 0, "last"},
+                             AggSpec{AggOp::Max, 0, "max"},
+                             AggSpec{AggOp::Distinct, 0, "distinct"},
+                             AggSpec{AggOp::TopK, 1, "top", 2.0, 0},
+                             AggSpec{AggOp::ArgMax, 1, "arg", 0.0, 0}};
+    for (const Parts& parts : apart)
+        for (const AggSpec& spec : reads) {
+            CAPTURE(spec.out);
+            CAPTURE(static_cast<int>(&parts - apart));
+            CHECK_FALSE(parts.one_state(spec));
+            CHECK_FALSE(parts.merged(spec));
+        }
+    const Parts same{milli, milli};
+    for (const AggSpec& spec : reads) {
+        CAPTURE(spec.out);
+        CHECK(same.one_state(spec));
+        CHECK(same.merged(spec));
+    }
+    const AggSpec valid{AggOp::CountValid, 0, "n"};
+    CHECK(apart[0].one_state(valid));
+}
+
+TEST_CASE("key parts in two units are refused, not grouped as one") {
+    const dstd::Vector<std::int64_t> tick{1000};
+    const Series milli = make_timestamp(tick, TimeUnit::Milli);
+    const Series micro = make_timestamp(tick, TimeUnit::Micro);
+    const Series cents = make_decimal128(tick, 10, 2);
+    const Series mills = make_decimal128(tick, 10, 3);
+    const Series wide = make_decimal128(tick, 12, 2);
+    const auto meets = [](const Series& held, const Series& later) {
+        const Series* const first[] = {&held};
+        const Series* const second[] = {&later};
+        const AggSpec count{AggOp::Count, -1, "n"};
+        AggStatePtr one = agg_new({count});
+        dftu_utils_test::ok(agg_accumulate(*one, first, {}));
+        const bool fed = agg_accumulate(*one, second, {}).has_value();
+        AggStatePtr a = agg_new({count}), b = agg_new({count});
+        dftu_utils_test::ok(agg_accumulate(*a, first, {}));
+        dftu_utils_test::ok(agg_accumulate(*b, second, {}));
+        agg_merge(*a, *b);
+        CHECK(agg_check(*a).has_value() == fed);
+        return fed;
+    };
+    CHECK_FALSE(meets(milli, micro));
+    CHECK_FALSE(meets(cents, mills));
+    CHECK(meets(milli, milli));
+    CHECK(meets(cents, wide));
+}
+
+TEST_CASE("a typed SetUnion reads each part under one element type") {
+    const std::int64_t v[] = {5}, minus[] = {-1};
+    const double half[] = {2.5};
+    const std::uint64_t past[] = {std::uint64_t{1} << 63};
+    const dstd::Vector<std::int32_t> ends{0, 1};
+    const dstd::Vector<std::int64_t> tick{7};
+    const auto list = [&](Series items) {
+        return Series::list(ends, std::move(items));
+    };
+    const Series ints = list(Series::flat_i64(v, 1));
+    const Series floats = list(Series::flat_f64(half, 1));
+    const Series texts = list(make_string({"abc"}));
+    const Series below = list(Series::flat_i64(minus, 1));
+    const Series big = list(Series::flat(TypeId::Uint64, past, 1));
+    const Series stamps = list(make_timestamp(tick, TimeUnit::Milli));
+    const Series micros = list(make_timestamp(tick, TimeUnit::Micro));
+    const Series halves = list(Series::flat_f64(half, 1).cast(TypeId::Float32));
+    const Series number = Series::flat_i64(v, 1);
+    const Series real = Series::flat_f64(half, 1);
+    const std::uint8_t yes[] = {1};
+    const Series flag = Series::flat(TypeId::Bool, yes, 1);
+    const AggSpec typed{AggOp::SetUnion, 0, "u", 1.0};
+    const Parts apart[] = {{ints, floats},   {ints, texts},  {below, big},
+                           {stamps, micros}, {ints, stamps}, {ints, real},
+                           {halves, floats}, {flag, number}};
+    for (const Parts& parts : apart) {
+        CAPTURE(static_cast<int>(&parts - apart));
+        CHECK_FALSE(parts.one_state(typed));
+        CHECK_FALSE(parts.merged(typed));
+    }
+    const Series stamp = make_timestamp(tick, TimeUnit::Milli);
+    const Series unread = with_nulls(list(Series::flat_f64(half, 1)), 0);
+    for (const Parts& parts :
+         {Parts{stamps, stamp}, Parts{stamp, stamps}, Parts{ints, unread}})
+        CHECK(parts.one_state(typed));
+    CHECK(Parts{ints, ints}.one_state(typed));
+    CHECK(Parts{ints, number}.one_state(typed));
+    CHECK(Parts{number, real}.one_state(typed));
+    CHECK(Parts{number, real}.merged(typed));
+    const Series word = make_string({"abc"});
+    CHECK(Parts{word, word.cast(TypeId::LargeString)}.one_state(typed));
+    CHECK(Parts{word, word.cast(TypeId::LargeString)}.merged(typed));
+    CHECK(Parts{ints, floats}.one_state(AggSpec{AggOp::SetUnion, 0, "u"}));
+}
+
+TEST_CASE("a typed SetUnion takes its type from the first part with a value") {
+    const std::int64_t k[] = {1}, v[] = {5};
+    const std::uint8_t none[] = {0};
+    const Series key = Series::flat_i64(k, 1);
+    const Series* const keys[] = {&key};
+    const Series blank = Series::flat(TypeId::Int64, v, 1, none);
+    const dstd::Vector<std::int64_t> tick{7};
+    const Series stamp = make_timestamp(tick, TimeUnit::Nano, "Asia/Tokyo");
+    AggStatePtr st = agg_new({AggSpec{AggOp::SetUnion, 0, "u", 1.0}});
+    for (const Series* part : {&blank, &stamp, &blank}) {
+        const Series* const values[] = {part};
+        dftu_utils_test::ok(agg_accumulate(*st, keys, values));
+    }
+    const auto out = agg_finalize(*st, "k");
+    const DataType item = out.columns[1].data_type().fields[0].type;
+    CHECK(item.id == TypeId::Timestamp);
+    CHECK(item.time_unit() == TimeUnit::Nano);
+    CHECK(item.timezone() == "Asia/Tokyo");
+    CHECK(out.columns[1].child(0).data<std::int64_t>()[0] == 7);
+}
+
+TEST_CASE("a part of nulls only leaves the unit to the first value") {
+    const dstd::Vector<std::int64_t> tick{2000000};
+    const std::int64_t one[] = {1};
+    const Series number = Series::flat_i64(one, 1);
+    const Series blank = with_nulls(make_timestamp(tick, TimeUnit::Milli), 0);
+    const Series micro = make_timestamp(tick, TimeUnit::Micro);
+    const auto check = [&](const AggState& st) {
+        const auto out = agg_finalize(st, "k");
+        CHECK(out.columns[0].data_type().time_unit() == TimeUnit::Micro);
+        CHECK(out.columns[1].data_type().time_unit() == TimeUnit::Micro);
+    };
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::Last, 0, "last"}};
+    const Series* const none[] = {&blank};
+    const Series* const some[] = {&micro};
+    AggStatePtr one_state = agg_new(specs);
+    dftu_utils_test::ok(agg_accumulate(*one_state, none, none));
+    dftu_utils_test::ok(agg_accumulate(*one_state, some, some));
+    check(*one_state);
+    AggStatePtr a = agg_new(specs), b = agg_new(specs);
+    dftu_utils_test::ok(agg_accumulate(*a, none, none));
+    dftu_utils_test::ok(agg_accumulate(*b, some, some));
+    agg_merge(*a, *b);
+    dftu_utils_test::ok(agg_check(*a));
+    check(*a);
+}
+
+TEST_CASE("an argument in two units is refused, not added up") {
+    const std::int64_t one[] = {1};
+    const dstd::Vector<std::int64_t> tick{1000};
+    const Series key = Series::flat_i64(one, 1);
+    const Series* const keys[] = {&key};
+    const Series milli = make_duration(tick, TimeUnit::Milli);
+    const Series micro = make_duration(tick, TimeUnit::Micro);
+    const auto fold = [&](AggState& st, const Series& c) {
+        const AggDynInput in[] = {{"wait", &c}};
+        return agg_accumulate(st, keys, {}, in).has_value();
+    };
+    const auto fresh = [] {
+        return agg_new({}, {AggDynSpec{AggOp::Sum, 0.0, "sum_"}});
+    };
+    AggStatePtr st = fresh();
+    CHECK(fold(*st, milli));
+    CHECK(fold(*st, milli));
+    CHECK_FALSE(fold(*st, micro));
+    AggStatePtr a = fresh(), b = fresh(), c = fresh();
+    CHECK(fold(*a, milli));
+    CHECK(fold(*b, milli));
+    CHECK(fold(*c, micro));
+    agg_merge(*a, *b);
+    CHECK(agg_check(*a).has_value());
+    agg_merge(*a, *c);
+    CHECK_FALSE(agg_check(*a).has_value());
+}
+
+TEST_CASE("a typed SetUnion takes the integer type that holds both parts") {
+    const std::int64_t five[] = {5}, minus[] = {-1};
+    const std::uint64_t past[] = {std::uint64_t{1} << 63}, six[] = {6};
+    const dstd::Vector<std::int32_t> ends{0, 1};
+    const auto list = [&](const Series& items) {
+        return Series::list(ends, items.share());
+    };
+    const Series small = Series::flat_i64(five, 1);
+    const Series below = Series::flat_i64(minus, 1);
+    const Series big = Series::flat(TypeId::Uint64, past, 1);
+    const Series count = Series::flat(TypeId::Uint64, six, 1);
+    const AggSpec typed{AggOp::SetUnion, 0, "u", 1.0};
+    const std::int64_t k[] = {1};
+    const Series key = Series::flat_i64(k, 1);
+    const Series* const keys[] = {&key};
+    // The items of the set of `held` and `later`, in one state and merged.
+    const auto items = [&](const Series& held, const Series& later) {
+        const Series* const first[] = {&held};
+        const Series* const second[] = {&later};
+        AggStatePtr one = agg_new({typed}), a = agg_new({typed}),
+                    b = agg_new({typed});
+        dftu_utils_test::ok(agg_accumulate(*one, keys, first));
+        dftu_utils_test::ok(agg_accumulate(*one, keys, second));
+        dftu_utils_test::ok(agg_accumulate(*a, keys, first));
+        dftu_utils_test::ok(agg_accumulate(*b, keys, second));
+        agg_merge(*a, *b);
+        dftu_utils_test::ok(agg_check(*a));
+        Series fed = agg_finalize(*one, "k").columns[1].child(0);
+        const Series merged = agg_finalize(*a, "k").columns[1].child(0);
+        CHECK(fed.type() == merged.type());
+        REQUIRE(fed.length() == merged.length());
+        for (std::int64_t i = 0; i < fed.length(); ++i)
+            CHECK(fed.data<std::uint64_t>()[i] ==
+                  merged.data<std::uint64_t>()[i]);
+        return fed;
+    };
+    for (const bool first_list : {false, true})
+        for (const bool second_list : {false, true}) {
+            CAPTURE(first_list);
+            CAPTURE(second_list);
+            const auto one = [&](const Series& c) {
+                return first_list ? list(c) : c.share();
+            };
+            const auto two = [&](const Series& c) {
+                return second_list ? list(c) : c.share();
+            };
+            const Series wide = items(one(small), two(big));
+            CHECK(wide.type() == TypeId::Uint64);
+            REQUIRE(wide.length() == 2);
+            CHECK(wide.data<std::uint64_t>()[0] == 5);
+            CHECK(wide.data<std::uint64_t>()[1] == past[0]);
+            const Series sign = items(one(count), two(below));
+            CHECK(sign.type() == TypeId::Int64);
+            REQUIRE(sign.length() == 2);
+            CHECK(sign.data<std::int64_t>()[0] == -1);
+            CHECK(sign.data<std::int64_t>()[1] == 6);
+            if (!first_list && !second_list) continue;
+            CHECK_FALSE(Parts{one(below), two(big)}.one_state(typed));
+            CHECK_FALSE(Parts{one(below), two(big)}.merged(typed));
+        }
+}
+
+TEST_CASE("a typed SetUnion with no value takes the type of the merged one") {
+    const std::int64_t five[] = {5};
+    const double none[] = {0.0};
+    const dstd::Vector<std::int64_t> tick{7};
+    const dstd::Vector<std::int32_t> ends{0, 1}, empty{0, 0};
+    const Series number = Series::flat_i64(five, 1);
+    const Series ints = Series::list(ends, Series::flat_i64(five, 1));
+    const Series floats = Series::list(empty, Series::flat_f64(none, 0));
+    const Series unread = with_nulls(Series::flat_f64(none, 1), 0);
+    const Series milli = with_nulls(make_timestamp(tick, TimeUnit::Milli), 0);
+    const Series micro = make_timestamp(tick, TimeUnit::Micro);
+    const AggSpec typed{AggOp::SetUnion, 0, "u", 1.0};
+    const std::int64_t k[] = {1};
+    const Series key = Series::flat_i64(k, 1);
+    const Series* const keys[] = {&key};
+    const Parts pairs[] = {{floats, ints},
+                           {ints, floats},
+                           {unread, number},
+                           {number, unread},
+                           {milli, micro}};
+    for (const Parts& parts : pairs) {
+        CAPTURE(static_cast<int>(&parts - pairs));
+        const Series* const first[] = {&parts.held};
+        const Series* const second[] = {&parts.later};
+        AggStatePtr a = agg_new({typed}), b = agg_new({typed});
+        dftu_utils_test::ok(agg_accumulate(*a, keys, first));
+        dftu_utils_test::ok(agg_accumulate(*b, keys, second));
+        agg_merge(*a, *b);
+        dftu_utils_test::ok(agg_check(*a));
+        const Series got = agg_finalize(*a, "k").columns[1].child(0);
+        const bool timed = &parts == &pairs[4];
+        CHECK(got.type() == (timed ? TypeId::Timestamp : TypeId::Int64));
+        if (timed) CHECK(got.data_type().time_unit() == TimeUnit::Micro);
+        REQUIRE(got.length() == 1);
+        CHECK(got.data<std::int64_t>()[0] == (timed ? 7 : 5));
+    }
+}
+
+TEST_CASE("agg_merge_many reads each typed set under one element type") {
+    const std::int64_t k[] = {1}, five[] = {5}, minus[] = {-1};
+    const std::uint64_t past[] = {std::uint64_t{1} << 63};
+    const dstd::Vector<std::int32_t> ends{0, 1};
+    const Series key = Series::flat_i64(k, 1);
+    const Series* const keys[] = {&key};
+    const Series small = Series::list(ends, Series::flat_i64(five, 1));
+    const Series below = Series::list(ends, Series::flat_i64(minus, 1));
+    const Series big =
+        Series::list(ends, Series::flat(TypeId::Uint64, past, 1));
+    const auto merged = [&](dstd::Span<const Series* const> parts) {
+        dstd::Vector<AggStatePtr> states;
+        for (const Series* part : parts) {
+            const Series* const values[] = {part};
+            states.push_back(agg_new({AggSpec{AggOp::SetUnion, 0, "u", 1.0}}));
+            dftu_utils_test::ok(agg_accumulate(*states.back(), keys, values));
+        }
+        return agg_merge_many(states);
+    };
+    const Series* const apart[] = {&small, &big, &below};
+    CHECK_FALSE(agg_check(*merged(apart)).has_value());
+    const Series* const meet[] = {&small, &big, &small};
+    const AggStatePtr st = merged(meet);
+    dftu_utils_test::ok(agg_check(*st));
+    const Series got = agg_finalize(*st, "k").columns[1].child(0);
+    CHECK(got.type() == TypeId::Uint64);
+    REQUIRE(got.length() == 2);
+    CHECK(got.data<std::uint64_t>()[1] == past[0]);
 }

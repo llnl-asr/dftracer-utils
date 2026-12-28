@@ -492,17 +492,6 @@ inline int apos_cmp_int(std::uint8_t dom, std::uint64_t v, double d) {
     return t < d ? -1 : (t > d ? 1 : 0);
 }
 
-/// Whether ArgMax/ArgMin candidate `by` at row `row` beats the winner `cur`
-/// at row `cur_row`. A NaN loses to a number and a tie goes to the smaller
-/// row, so the winner does not depend on the order rows or partials arrive.
-inline bool arg_beats(ArgDir dir, double by, std::int64_t row, double cur,
-                      std::int64_t cur_row) {
-    if (by == cur || (std::isnan(by) && std::isnan(cur))) return row < cur_row;
-    if (std::isnan(by)) return false;
-    if (std::isnan(cur)) return true;
-    return dir == ArgDir::Max ? by > cur : by < cur;
-}
-
 /// @ref apos_better for a candidate of domain `cdom` against a winner of
 /// domain `dom`: two domains compare by value, and a tie keeps the winner.
 inline bool apos_beats(ArgDir dir, std::uint8_t cdom, std::uint64_t cand,
@@ -527,29 +516,80 @@ inline bool apos_beats(ArgDir dir, std::uint8_t cdom, std::uint64_t cand,
     return dir == ArgDir::Max ? c > 0 : c < 0;
 }
 
+/// A `by` value of an ArgMax/ArgMin winner or a list item. `kind` is a stored
+/// byte: 0 no value, 1 the bits of a double, 2 and 3 a signed and an unsigned
+/// integer that no double equals.
+struct OrderKey {
+    std::uint64_t bits = 0;
+    std::uint8_t kind = 0;
+
+    std::uint8_t domain() const {
+        return kind == 1 ? 3 : static_cast<std::uint8_t>(kind - 1);
+    }
+    bool operator==(const OrderKey&) const = default;
+};
+
+inline OrderKey order_key(FieldStatDomain d, std::uint64_t bits) {
+    if (d == FieldStatDomain::F64) return {bits, 1};
+    const auto dom = static_cast<std::uint8_t>(static_cast<int>(d) + 1);
+    const double as_double =
+        dom == 1 ? static_cast<double>(std::bit_cast<std::int64_t>(bits))
+                 : static_cast<double>(bits);
+    constexpr std::uint64_t EXACT = std::uint64_t{1} << 53;
+    const bool is_small = dom == 1 ? bits + EXACT <= 2 * EXACT : bits <= EXACT;
+    if (is_small || apos_cmp_int(dom, bits, as_double) == 0)
+        return {std::bit_cast<std::uint64_t>(as_double), 1};
+    return {bits, static_cast<std::uint8_t>(dom + 1)};
+}
+
+/// The order of two keys, the winner first: negative when `a` beats `b`, 0 on a
+/// tie. A NaN loses to a number and ties with a NaN.
+inline int key_order(ArgDir dir, OrderKey a, OrderKey b) {
+    if (a.kind == 1 && b.kind == 1) {
+        const auto x = std::bit_cast<double>(a.bits);
+        const auto y = std::bit_cast<double>(b.bits);
+        if (x == y) return 0;
+        if (x < y) return dir == ArgDir::Min ? -1 : 1;
+        if (x > y) return dir == ArgDir::Min ? 1 : -1;
+    }
+    if (apos_beats(dir, a.domain(), a.bits, b.domain(), b.bits)) return -1;
+    return apos_beats(dir, b.domain(), b.bits, a.domain(), a.bits) ? 1 : 0;
+}
+
+/// Whether ArgMax/ArgMin candidate `by` at row `row` beats the winner `cur`
+/// at row `cur_row`. A tie goes to the smaller row, so the winner does not
+/// depend on the order rows or partials arrive.
+inline bool arg_beats(ArgDir dir, OrderKey by, std::int64_t row, OrderKey cur,
+                      std::int64_t cur_row) {
+    const int c = key_order(dir, by, cur);
+    return c != 0 ? c < 0 : row < cur_row;
+}
+
 /// A bounded ordered-list slot's readout order: ascending `by` (Sorted,
-/// Bottom) or descending `by` (Top), the repr breaking ties either way.
+/// Bottom) or descending `by` (Top), a NaN last and the repr breaking ties
+/// either way.
 enum class ListKind { Sorted = 0, Top = 1, Bottom = 2 };
 
-using ListItems = dstd::Vector<dstd::Pair<double, dstd::String>>;
+using ListItem = dstd::Pair<OrderKey, dstd::String>;
+using ListItems = dstd::Vector<ListItem>;
 
-inline bool list_item_less(ListKind kind,
-                           const dstd::Pair<double, dstd::String>& a,
-                           const dstd::Pair<double, dstd::String>& b) {
-    if (a.first != b.first)
-        return kind == ListKind::Top ? a.first > b.first : a.first < b.first;
-    return a.second < b.second;
+inline ArgDir list_dir(ListKind kind) {
+    return kind == ListKind::Top ? ArgDir::Max : ArgDir::Min;
+}
+
+inline bool list_item_less(ListKind kind, const ListItem& a,
+                           const ListItem& b) {
+    const int c = key_order(list_dir(kind), a.first, b.first);
+    return c != 0 ? c < 0 : a.second < b.second;
 }
 
 /// Sort into readout order and, when `k > 0`, drop everything past k. Which
 /// element is dropped is a pure function of the contents, so a bounded slot
 /// merges order-independently.
 inline void list_bound(ListItems& v, ListKind kind, std::size_t k) {
-    std::sort(v.begin(), v.end(),
-              [kind](const dstd::Pair<double, dstd::String>& a,
-                     const dstd::Pair<double, dstd::String>& b) {
-                  return list_item_less(kind, a, b);
-              });
+    std::sort(v.begin(), v.end(), [kind](const ListItem& a, const ListItem& b) {
+        return list_item_less(kind, a, b);
+    });
     if (k > 0 && v.size() > k) v.resize(k);
 }
 
@@ -957,8 +997,8 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<ArgDir> arg_dir;           // slot -> direction
     dstd::Vector<dstd::Vector<int>> arg_slot_reprs;  // slot -> reprs, ascending
     dstd::Vector<std::int32_t> arg_val_col;          // repr -> value_col
-    dstd::Vector<double> arg_by;                     // groups * n_arg
-    dstd::Vector<char> arg_has;                      // groups * n_arg
+    dstd::Vector<std::uint64_t> arg_by;              // groups * n_arg
+    dstd::Vector<std::uint8_t> arg_has;              // an OrderKey's kind
     dstd::Vector<std::int64_t> arg_row;              // groups * n_arg
     dstd::Vector<dstd::String> arg_repr;             // groups * n_arg_repr
 
@@ -1954,7 +1994,7 @@ class AggState : public dstd::HeapObject {
         }
         if (has_sketch) sketches.resize(sketches.size() + n_sketch);
         if (has_arg) {
-            arg_by.resize(arg_by.size() + n_arg, 0.0);
+            arg_by.resize(arg_by.size() + n_arg, 0);
             arg_has.resize(arg_has.size() + n_arg, 0);
             arg_row.resize(arg_row.size() + n_arg, 0);
             arg_repr.resize(arg_repr.size() + n_arg_repr);
@@ -2508,12 +2548,15 @@ class AggState : public dstd::HeapObject {
                 if (!other.arg_has[sa + slot]) continue;
                 const dstd::Vector<int>& reprs = arg_slot_reprs[slot];
                 if (arg_has[da + slot] &&
-                    !arg_beats(arg_dir[slot], other.arg_by[sa + slot],
-                               other.arg_row[sa + slot], arg_by[da + slot],
-                               arg_row[da + slot]))
+                    !arg_beats(
+                        arg_dir[slot],
+                        {other.arg_by[sa + slot], other.arg_has[sa + slot]},
+                        other.arg_row[sa + slot],
+                        {arg_by[da + slot], arg_has[da + slot]},
+                        arg_row[da + slot]))
                     continue;
                 arg_by[da + slot] = other.arg_by[sa + slot];
-                arg_has[da + slot] = 1;
+                arg_has[da + slot] = other.arg_has[sa + slot];
                 arg_row[da + slot] = other.arg_row[sa + slot];
                 for (int ri : reprs)
                     arg_repr[dr + static_cast<std::size_t>(ri)] =

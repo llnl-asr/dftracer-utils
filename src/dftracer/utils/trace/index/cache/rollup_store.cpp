@@ -107,6 +107,8 @@ void add_rest_fields(dstd::String& sig,
     add(ROLLUP_FORMAT);
     // A bare name reads the event root before the arg.
     add("reads=root");
+    // Argmax orders large integers exactly, and declared fields read them.
+    add("integers=exact");
     // Dictionaries of the record schema resolve `resolved.*` fields, so a
     // rollup made under one schema must not serve another.
     if (!plan.record_schema)

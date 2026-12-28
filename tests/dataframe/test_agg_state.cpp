@@ -3587,6 +3587,123 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
     }
 }
 
+TEST_CASE("arg_max and arg_min order integers that no double equals") {
+    const std::int64_t zero = 0;
+    const Series k = Series::flat_i64(&zero, 1);
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::ArgMax, 1, "hi", 0.0, 0},
+                                      AggSpec{AggOp::ArgMin, 1, "lo", 0.0, 0}};
+    constexpr std::int64_t I = std::int64_t{1} << 53;
+    constexpr std::uint64_t U = std::uint64_t{1} << 63;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double real = 9007199254740994.0;
+    const std::int64_t up[]{I, I + 1, -I - 1, -I};
+    const std::uint64_t past[]{U, U + 1, ~std::uint64_t{0}};
+    // Each value is above the one before it; the NaN loses to all of them.
+    dstd::Vector<Series> by;
+    by.push_back(Series::flat_f64(&nan, 1));
+    for (const std::size_t at : {2, 3, 0, 1})
+        by.push_back(Series::flat_i64(&up[at], 1));
+    by.push_back(Series::flat_f64(&real, 1));
+    for (const std::uint64_t& v : past)
+        by.push_back(Series::flat(TypeId::Uint64, &v, 1));
+
+    auto part = [&](std::size_t rank, std::int64_t row,
+                    dataframe::AggState* into = nullptr) {
+        auto st = into ? nullptr : dataframe::agg_new(specs, {});
+        dataframe::AggState& s = into ? *into : *st;
+        dataframe::agg_set_row_base(s, row);
+        const auto id = static_cast<std::int64_t>(rank);
+        const Series value = Series::flat_i64(&id, 1);
+        const dstd::Vector<const Series*> keys{&k};
+        const dstd::Vector<const Series*> values{&by[rank], &value};
+        dftu_utils_test::ok(dataframe::agg_accumulate(s, keys, values));
+        return st;
+    };
+    auto expect = [](const dataframe::AggState& st, std::size_t hi,
+                     std::size_t lo) {
+        const DataFrame r = dataframe::agg_finalize(st, "k");
+        CHECK(r.column("hi").string_at(0) == dstd::fmt<"{}">(hi));
+        CHECK(r.column("lo").string_at(0) == dstd::fmt<"{}">(lo));
+    };
+    for (std::size_t x = 0; x < by.size(); ++x)
+        for (std::size_t y = 0; y < by.size(); ++y) {
+            if (x == y) continue;
+            CAPTURE(x);
+            CAPTURE(y);
+            const std::size_t hi = std::max(x, y);
+            const std::size_t lo = std::min(x, y) == 0 ? hi : std::min(x, y);
+            auto rows = part(x, 0);
+            part(y, 1, rows.get());
+            expect(*rows, hi, lo);
+            auto merged = part(x, 0);
+            const auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
+                dataframe::agg_serialize(*part(y, 1))));
+            dataframe::agg_merge(*merged, *wire);
+            expect(*merged, hi, lo);
+        }
+}
+
+TEST_CASE("ordered lists keep large integers through a blob and a merge") {
+    constexpr std::int64_t I = std::int64_t{1} << 53;
+    const dstd::Vector<AggSpec> specs{
+        AggSpec{AggOp::ListSorted, 1, "all", 0.0, 0},
+        AggSpec{AggOp::TopK, 1, "top", 2.0, 0},
+        AggSpec{AggOp::BottomK, 1, "low", 2.0, 0}};
+    const std::int64_t keys_of[]{0, 0};
+    const Series k = Series::flat_i64(keys_of, 2);
+    auto part = [&](std::array<std::int64_t, 2> by) {
+        auto st = dataframe::agg_new(specs, {});
+        const Series b = Series::flat_i64(by.data(), 2);
+        // The text of a value falls as its key grows.
+        const std::int64_t names[]{I + 9 - by[0], I + 9 - by[1]};
+        const Series v = Series::flat_i64(names, 2);
+        const dstd::Vector<const Series*> keys{&k};
+        const dstd::Vector<const Series*> values{&b, &v};
+        dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
+        return st;
+    };
+    const auto plain = dataframe::agg_serialize(*part({I, I + 2}));
+    const auto wide = dataframe::agg_serialize(*part({I + 1, I + 3}));
+    // Only a list with a key that no double holds stores the kinds.
+    CHECK(wide.size() == plain.size() + 6);
+    auto st = dftu_utils_test::ok(dataframe::agg_deserialize(wide));
+    const auto other = dftu_utils_test::ok(dataframe::agg_deserialize(plain));
+    dataframe::agg_merge(*st, *other);
+    const DataFrame r = dataframe::agg_finalize(*st, "k");
+    const auto texts = [&](dstd::StringView name) {
+        const Series items = r.column(name).child(0);
+        dstd::String out;
+        for (std::int64_t i = 0; i < items.length(); ++i)
+            out += items.string_at(i);
+        return out;
+    };
+    CHECK(texts("all") == "9876");
+    CHECK(texts("top") == "67");
+    CHECK(texts("low") == "98");
+}
+
+TEST_CASE("an order key that a double holds is stored as that double") {
+    using dataframe::FieldStatDomain;
+    const auto same = [](dataframe::OrderKey key, double v) {
+        return key.kind == 1 && key.bits == std::bit_cast<std::uint64_t>(v);
+    };
+    CHECK(same(dataframe::order_key(FieldStatDomain::F64,
+                                    std::bit_cast<std::uint64_t>(2.5)),
+               2.5));
+    CHECK(same(dataframe::order_key(FieldStatDomain::I64,
+                                    std::bit_cast<std::uint64_t>(
+                                        std::int64_t{-1766930000000000000})),
+               -1766930000000000000.0));
+    CHECK(
+        same(dataframe::order_key(FieldStatDomain::U64, std::uint64_t{1} << 63),
+             9223372036854775808.0));
+    CHECK(
+        dataframe::order_key(FieldStatDomain::I64, (std::uint64_t{1} << 53) + 1)
+            .kind == 2);
+    CHECK(dataframe::order_key(FieldStatDomain::U64, ~std::uint64_t{0}).kind ==
+          3);
+}
+
 namespace {
 
 // A state of one group holding one Float64 cell, as the partial of a morsel

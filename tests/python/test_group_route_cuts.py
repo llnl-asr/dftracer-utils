@@ -55,6 +55,8 @@ ALL = (*INTS, *TEXT, *OTHER)
 UNDER_VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
 # The plain builds run every case.
 FEW_CASES = UNDER_VALGRIND or bool(os.environ.get("DFTRACER_UTILS_COVERAGE"))
+# Set on pull requests only, so a run that does not know it holds every case.
+QUICK = os.environ.get("DFTRACER_UTILS_QUICK_TESTS") == "1"
 if FEW_CASES:
     MODES, ALL = ("eager", "collect(4096)"), ("int64", "nullable", "long")
 
@@ -234,7 +236,13 @@ def _block_ids(kind: str) -> np.ndarray:
     return ids * 100_003
 
 
+def _short_ids(kind: str) -> np.ndarray:
+    return np.random.default_rng(13).integers(0, _cap(kind, 500), 4000)
+
+
 IDS = {
+    "short": _short_ids,
+    "short filter": _short_ids,
     "lanes": _lane_cut_ids,
     "prefix": _hot_prefix_ids,
     "filter": _filter_ids,
@@ -248,7 +256,7 @@ IDS = {
 def _case(route: str, kind: str) -> tuple[DataFrame, pa.Table, dict, dict, dict]:
     ids = IDS[route](kind)
     frame, table = _frame(_keys(kind, ids), len(ids), len(route))
-    keep = table.column("x").to_numpy() > 0.5 if route == "filter" else None
+    keep = table.column("x").to_numpy() > 0.5 if route.endswith("filter") else None
     return frame, table, _want(table, keep), _want_zeros(table, keep), _want_nans(table, keep)
 
 
@@ -275,7 +283,7 @@ if FEW_CASES:
 
 def _check_route(route: str, kind: str, mode: str) -> None:
     """One route over one key type and mode: its values, zeros and NaNs."""
-    where = col("x") > 0.5 if route == "filter" else None
+    where = col("x") > 0.5 if route.endswith("filter") else None
     if route == "text":
         layout, width = kind.split(":")
         frame, want, zeros, nans = _text_case(layout, int(width))
@@ -364,6 +372,10 @@ def test_a_float_sum_over_many_dense_groups_matches_a_plain_fold(kind, mode):
     _check_blocked(kind, mode)
 
 
+# Blocks of one row take most of the time of the repeat on each pool size, so a
+# quick run repeats them on the short frame only.
+POOL_MODES = tuple(m for m in MODES if not (QUICK and m == "collect(1)"))
+
 _ALL_ROUTES = """
 import sys
 sys.path.insert(0, {here!r})
@@ -371,8 +383,11 @@ import test_group_route_cuts as t
 cases = [(r, k) for r in ("lanes", "prefix", "filter", "blocks") for k in t.ALL]
 cases += [("text", f"{{a}}:{{w}}") for a in t.LAYOUTS for w in t.WIDTHS]
 for route, kind in cases:
-    for mode in t.MODES:
+    for mode in t.POOL_MODES:
         t._check_route(route, kind, mode)
+for route in ("short", "short filter"):
+    for kind in t.ALL:
+        t._check_route(route, kind, "collect(1)")
 for kind in t.BLOCKED:
     for mode in t.BLOCKED_MODES:
         t._check_blocked(kind, mode)

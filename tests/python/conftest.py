@@ -32,6 +32,17 @@ def pytest_configure(config):
     )
 
 
+def pytest_terminal_summary(terminalreporter):
+    env = os.environ
+    if env.get("DFTRACER_UTILS_VALGRIND") or env.get("DFTRACER_UTILS_COVERAGE"):
+        cases = "fewer, for Valgrind or coverage"
+    elif env.get("DFTRACER_UTILS_QUICK_TESTS") == "1":
+        cases = "the quick set"
+    else:
+        cases = "all"
+    terminalreporter.write_line("cases: " + cases)
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item):
     run_id = getattr(item.config, "workerinput", {}).get("testrunuid")

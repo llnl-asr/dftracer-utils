@@ -214,7 +214,7 @@ TEST_SUITE("RowSetFold") {
         dstd::StringIntern intern;
         const dstd::Vector<dstd::String> lines{
             R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":1,"args":{"a[0]":11,"a":[7]}})",
-            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":2,"args":{"a[0]":12,"a":[7]}})",
+            R"({"ph":1,"name":"s","pid":1,"tid":1,"ts":2,"args":{"a[0]":12,"a":[7]}})",
         };
         auto events = events_of(lines, intern);
         trace::index::IndexedRowSet rs;

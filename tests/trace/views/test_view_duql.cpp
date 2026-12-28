@@ -1640,7 +1640,35 @@ TEST_SUITE("View duql aggregation") {
         CHECK(bhas(f, "parent"));
         CHECK(nums(f, "depth") == nums(want, "level"));
         CHECK(nums(f, "parent") == nums(want, "parent_id"));
+        const View v = base();
+        const auto named =
+            run(v.with_lazy(v.call_tree()).duql("from data").collect());
+        CHECK(nums(named, "level") == nums(want, "level"));
         CHECK(fails_with("derive z = 1 | call_tree", {"call_tree"}));
+    }
+
+    TEST_CASE("lag keeps a list value") {
+        TestEnvironment env(10);
+        const View v = view_of_lines(
+            env, {event(1, R"("l":[1,2])"), event(2, R"("l":[3])")});
+        const auto got =
+            frame(v.duql("window pid sort ts { p = lag(args.l) } | select p"));
+        REQUIRE(got.num_rows() == 2);
+        CHECK(got.columns[0].type() == dataframe::TypeId::List);
+    }
+
+    TEST_CASE("unpivot keeps a column that only the data names") {
+        TestEnvironment env(10);
+        const dstd::Path pfw = env.dir() / "late.pfw";
+        {
+            dftu_utils_test::FileOut out(pfw);
+            out << event(1, R"("a":1)") << "\n"
+                << event(2, R"("a":2,"b":3)") << "\n";
+        }
+        const dataframe::DataFrame got =
+            frame(view_of(test_view_common::gzip_pfw(pfw.str()))
+                      .duql("unpivot args.a as k, v"));
+        CHECK(bhas(got, "args.b"));
     }
 
     TEST_CASE("explain names each new step") {

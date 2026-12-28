@@ -467,6 +467,30 @@ TEST_SUITE("View duql joins") {
               dstd::Vector<dstd::String>{"laghos", "amg"});
     }
 
+    TEST_CASE("a bare name reads the value a lookup joins into args") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "b",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"x":7,"args":{"k":1}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"k":2}})",
+             R"({"ph":1,"name":"s","cat":"c","pid":1,"tid":1,"ts":3,"dur":1,"args":{"k":2,"x":9}})"}));
+        const auto f = flat_frame(v.duql(
+            "let s = where name == \"s\" | select k, args.x; where name == "
+            "\"a\" | lookup s on k | select x"));
+        CHECK(column_texts(f, "x") == dstd::Vector<dstd::String>{"7", "9"});
+    }
+
+    TEST_CASE("an as-of key of no type takes the type of the side key") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "u",
+            {R"({"type":"s","k":1,"t":1,"v":5})", R"({"type":"ev","k":1})"}));
+        const auto f = flat_frame(v.duql(
+            "let s = where type == \"s\" | select k, t, v; where type == "
+            "\"ev\" | lookup s on k asof u == t | select v"));
+        CHECK(column_texts(f, "v") == dstd::Vector<dstd::String>{"null"});
+    }
+
     TEST_CASE("a lookup column is the needle of a string predicate") {
         TestEnvironment env(10);
         dstd::Vector<dstd::String> lines = {
@@ -1074,6 +1098,18 @@ TEST_SUITE("View duql joins") {
             "let runs = where type == \"run\" | select run, app; lookup runs "
             "on run | union (from data)"));
         CHECK(has(stages, {"lookup runs on run", "union from data"}));
+    }
+
+    TEST_CASE("a lookup side over the row cap is joined and not cached") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(env, "o", runs_and_events());
+        const dstd::String q =
+            "let runs = where type == \"run\" | select run, app; where type == "
+            "\"ev\" | lookup runs on run | select app";
+        const dftu_utils_test::ScopedEnv cap("DUQL_LOOKUP_MAX_ROWS", "1");
+        CHECK(flat_frame(view_of(gz).duql(q)).num_rows() == 9);
+        CHECK(dftu_utils_test::ok(view_of(gz).explain_duql(q))
+                  .find("cached, 2 rows") == dstd::String::npos);
     }
 
     TEST_CASE("lookup sides are cached and invalidated by a re-index") {

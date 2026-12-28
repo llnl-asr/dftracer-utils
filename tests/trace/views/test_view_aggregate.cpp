@@ -1422,6 +1422,8 @@ TEST_SUITE("View") {
         auto lines = big.lines();
         CHECK(lines.size() == 30);
         CHECK(big_stats->events_matched == 30);
+        REQUIRE_FALSE(lines.empty());
+        CHECK(lines[0].find("\"dur\"") != dstd::String::npos);
         // POSIX branch: 30 events, dur 10..39. cat | n (count) | sum_dur.
         REQUIRE(posix->num_rows() == 1);
         const dataframe::Series& nc = posix->columns[1];

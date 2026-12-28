@@ -1108,8 +1108,13 @@ TEST_SUITE("trace.writer.output_writer") {
         TestEnvironment env(0);
         OutputOptions o = events_to((env.dir() / "ev.pfw.gz").str());
         o.build_index = true;
+        o.index_dir = env.dir() / "elsewhere";
+        const OutputOptions later = o;
         auto summary = ok(run_texts(std::move(o), one_text(event_text(0, 10))));
         CHECK(summary.unindexed == summary.files);
+        CHECK_FALSE(has_name(env.dir().str(), ".dftindex"));
+        REQUIRE(trace::writer::index_output(summary, later).has_value());
+        CHECK(dstd::fs::exists(later.index_dir).value());
         CHECK_FALSE(has_name(env.dir().str(), ".dftindex"));
     }
 

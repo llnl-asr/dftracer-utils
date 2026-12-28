@@ -1040,6 +1040,21 @@ source: |
         check_export(wide, t.over(100, false), true);
     }
 
+    TEST_CASE("MV - a view of another manifest version serves nothing") {
+        const SizedTrace t(IndexMode::Full);
+        const View wide = t.view().duql("size > 100");
+        dftu_utils_test::ok(wide.materialize().get());
+        REQUIRE(t.view_dirs().size() == 1);
+        const dstd::Path manifest = t.view_dirs().front() / "manifest";
+        dstd::String text = dstd::fs::read_file(manifest).value();
+        const std::size_t key = text.find("\"version\":");
+        REQUIRE(key != dstd::String::npos);
+        text.insert(text.find_first_of("0123456789", key), "9");
+        REQUIRE(dstd::fs::write_file(manifest, text).has_value());
+
+        check_export(t.view().duql("size > 120"), t.over(120, false), false);
+    }
+
     TEST_CASE("MV - a view that lost a part serves nothing") {
         const RankedSave save;
         const auto& [t, wide, dir, parts, first, last] = save;

@@ -224,6 +224,25 @@ TEST_SUITE("SchemaView") {
         CHECK(busy.column("busy").values<double>()[0] == 0.0);
     }
 
+    TEST_CASE("buckets from the first time start at the only time of a file") {
+        register_log_schema();
+        TestEnvironment env(10);
+        const dstd::Path plain = env.dir() / "one.ndjson";
+        {
+            dftu_utils_test::FileOut out(plain);
+            out << R"({"op":"read","ts_ms":17,"took":1,"worker":"w0"})"
+                << "\n";
+        }
+        const auto df =
+            dftu_utils_test::ok(view_of(gzip_and_index(plain, 16 * 1024))
+                                    .time_bucket_min(10000)
+                                    .agg({{AggOp::Count, "", "n"}})
+                                    .collect()
+                                    .get());
+        CHECK(bucket_counts_of(df) ==
+              dstd::Map<std::int64_t, std::int64_t>{{17000, 1}});
+    }
+
     TEST_CASE("a saved view holds the records with no time too") {
         register_log_schema();
         TestEnvironment env(10);

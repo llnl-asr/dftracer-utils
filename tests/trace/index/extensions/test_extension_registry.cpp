@@ -592,6 +592,21 @@ TEST_CASE("a column extension gets one typed column per path and chunk") {
     CHECK(data.file.value_or("") == "file");
 }
 
+TEST_CASE("a column of values above the int64 range is unsigned") {
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    dftracer::utils::dstd::StringIntern intern;
+    ColumnLog log;
+    log.wanted = {"args.v"};
+    FoldEvent big = make_event(intern, "read", 1, dstd::nullopt);
+    big.args.clear();
+    big.args.push_back(
+        {intern.get_or_insert("v"), FoldEvent::ArgValue(UINT64_MAX)});
+    build_columns_in(env, log, one_event_chunks(std::move(big)), intern);
+    REQUIRE(log.seen.size() == 1);
+    CHECK(log.seen[0].type == TypeId::Uint64);
+}
+
 TEST_CASE("an extension with columns and lines gets both") {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());

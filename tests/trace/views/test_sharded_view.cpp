@@ -996,8 +996,16 @@ TEST_SUITE("ShardedView") {
         REQUIRE(env.is_valid());
         const dstd::Path root = env.dir() / "root" / ".dftindex";
         auto run = dftu_utils_test::ok(views::start_shard_run(root));
+        {
+            auto other = dftu_utils_test::ok(dstd::File::open(
+                run.dir / ".lock", {.access = dstd::Access::ReadWrite}));
+            REQUIRE(run.lock.close().has_value());
+            REQUIRE(dftu_utils_test::ok(other.try_lock()));
+            dftu_utils_test::expect_error(
+                views::hold_shard_run(run.dir),
+                dftracer::utils::common::ErrorCode::Io);
+        }
         auto task = dftu_utils_test::ok(views::hold_shard_run(run.dir));
-        REQUIRE(run.lock.close().has_value());
         dftu_utils_test::ok(views::discard_shard_run(root, run.dir, true));
         CHECK(dstd::fs::exists(run.dir / ".lock").value());
         REQUIRE(task.close().has_value());
@@ -1466,7 +1474,8 @@ TEST_SUITE("ShardedView") {
         REQUIRE(env.is_valid());
         const dstd::Path a = make_named_trace(env, "lm", "read", 300, 1000);
         const dstd::Path tail = make_named_trace(env, "lt", "write", 200, 9000);
-        const dstd::Path b = make_named_trace(env, "lb", "open", 100, 1000);
+        const dstd::Path b =
+            make_named_trace(env, "lb", "open", 100, 900000000);
         const dstd::Path root = env.dir() / "root" / ".dftindex";
         const dstd::Path shard = trace::index::shard_root(root, 0);
         build_shard_index(a, {}, shard);
@@ -1488,6 +1497,8 @@ TEST_SUITE("ShardedView") {
         CHECK_FALSE(holds_plugin_copy(root, a));
         const dstd::Path single = env.dir() / "single" / ".dftindex";
         for (const auto& file : files) build_shard_index(file, {}, single);
+        CHECK(time_bounds_of(root).max_bucket ==
+              time_bounds_of(single).max_bucket);
         CHECK(rows_of(files, root, by_name_count_sum) ==
               rows_of(files, single, by_name_count_sum));
     }

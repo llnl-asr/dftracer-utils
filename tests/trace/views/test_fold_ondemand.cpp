@@ -1064,6 +1064,11 @@ TEST_SUITE("FoldOnDemand") {
         }
     }
 
+    TEST_CASE("an index of an args array is captured by its bare number") {
+        json::Document doc;
+        check_captures(doc, R"j({"ph":1,"args":[7]})j", {"0"});
+    }
+
     TEST_CASE("more captures than one walk holds equal the DOM captures") {
         json::Document doc;
         const dstd::Vector<String> names = many_capture_names();

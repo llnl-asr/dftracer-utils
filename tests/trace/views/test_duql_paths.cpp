@@ -322,6 +322,17 @@ TEST_SUITE("duql paths") {
                   .num_rows() == 0);
     }
 
+    TEST_CASE("exists() of an object finds a record that lists its members") {
+        TestEnvironment env(10);
+        const dstd::Path plain = env.dir() / "nested.ndjson";
+        {
+            dftu_utils_test::FileOut out(plain);
+            out << R"({"obj":{"x":1}})" << "\n";
+        }
+        const auto gz = test_view_common::gzip_and_index(plain, 16 * 1024);
+        CHECK(run(view_of(gz).duql("exists(obj)").collect()).num_rows() == 1);
+    }
+
     TEST_CASE("a DataFrame without the column selects as if it were missing") {
         dataframe::DataFrame df;
         const dstd::Vector<dstd::StringView> name{"p", "s"};

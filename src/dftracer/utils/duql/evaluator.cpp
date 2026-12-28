@@ -1747,10 +1747,9 @@ OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v,
     }
     // A run of digits too large for uint64 is a value this engine does not
     // hold, as in the DOM; anything else is not a number.
-    const std::size_t digits = token.size() - (token.front() == '-' ? 1 : 0);
-    if (digits == 0 ||
-        token.find_first_not_of("0123456789", token.front() == '-' ? 1 : 0) !=
-            dstd::StringView::npos)
+    const std::size_t sign = token.starts_with('-') ? 1 : 0;
+    if (token.size() == sign ||
+        token.find_first_not_of("0123456789", sign) != dstd::StringView::npos)
         ev.broken = true;
     return out;
 }

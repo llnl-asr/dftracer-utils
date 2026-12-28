@@ -80,7 +80,9 @@ option(DFTRACER_UTILS_TESTS "Build tests" OFF)
 option(DFTRACER_UTILS_COVERAGE "Enable coverage reporting" OFF)
 option(DFTRACER_UTILS_DEBUG "Enable debug mode including verbose logging" OFF)
 if(DFTRACER_UTILS_DEBUG)
-  add_compile_definitions(DFTRACER_UTILS_EXPECTED_CHECKS=1)
+  # libstdc++ then stops on a bad index or front() of an empty container.
+  add_compile_definitions(DFTRACER_UTILS_EXPECTED_CHECKS=1
+                          $<$<COMPILE_LANGUAGE:CXX>:_GLIBCXX_ASSERTIONS>)
 endif()
 option(
   DFTRACER_UTILS_TEST_PROBES

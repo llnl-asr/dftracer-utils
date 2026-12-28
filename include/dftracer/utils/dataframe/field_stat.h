@@ -118,7 +118,7 @@ inline float float32_mean(double total, std::uint64_t n) noexcept {
 
 /// Numeric domain a field's values live in. Narrow integer/float types widen
 /// losslessly into these three families; a field carrying both integer and
-/// float values (or mixed signedness) demotes to F64.
+/// float values, or both negative and uint64 ones, demotes to F64.
 enum class FieldStatDomain : std::uint8_t { I64, U64, F64 };
 
 /// A field value carrying its source domain, so the accumulator keeps integers
@@ -183,9 +183,10 @@ struct FieldNum {
 /// are inherently double). In addition, when every value has been a same-domain
 /// integer, exact int64/uint64 sum/min/max are tracked so a Sum/Min/Max of an
 /// integer field (durations, timestamps) is reported exactly rather than
-/// rounded through a double (which loses precision past 2^53). A float value,
-/// or mixed signedness, demotes `domain` to F64 and the exact accumulators are
-/// ignored.
+/// rounded through a double (which loses precision past 2^53). An int64 field
+/// meets a uint64 one as uint64 (@ref to_unsigned). A float value, or a
+/// negative one beside a uint64, demotes `domain` to F64 and the exact
+/// accumulators are ignored.
 struct FieldStat {
     // The fields a count / sum / mean / min / max accumulation touches sit
     // in the first 64 bytes, one cache line per add; the higher moments
@@ -326,6 +327,8 @@ struct FieldStat {
             add_i64(x);
             if (x < emin) emin = x;
             if (x > emax) emax = x;
+        } else if (domain == FieldStatDomain::U64 && x >= 0) {
+            add_unsigned(static_cast<std::uint64_t>(x));
         } else {
             domain = FieldStatDomain::F64;
         }
@@ -342,11 +345,9 @@ struct FieldStat {
             domain = FieldStatDomain::U64;
             esum = emin = emax = std::bit_cast<std::int64_t>(x);
         } else if (domain == FieldStatDomain::U64) {
-            add_u64(x);
-            if (x < std::bit_cast<std::uint64_t>(emin))
-                emin = std::bit_cast<std::int64_t>(x);
-            if (x > std::bit_cast<std::uint64_t>(emax))
-                emax = std::bit_cast<std::int64_t>(x);
+            add_unsigned(x);
+        } else if (to_unsigned()) {
+            add_unsigned(x);
         } else {
             domain = FieldStatDomain::F64;
         }
@@ -365,12 +366,37 @@ struct FieldStat {
             ++ecarry;
         esum = std::bit_cast<std::int64_t>(s);
     }
+    void add_unsigned(std::uint64_t x) {
+        add_u64(x);
+        if (x < std::bit_cast<std::uint64_t>(emin))
+            emin = std::bit_cast<std::int64_t>(x);
+        if (x > std::bit_cast<std::uint64_t>(emax))
+            emax = std::bit_cast<std::int64_t>(x);
+    }
+
+    /// Makes an int64 field with no negative value the equal uint64 one.
+    /// Returns whether the field is uint64 now.
+    bool to_unsigned() {
+        if (domain == FieldStatDomain::I64 && emin >= 0) {
+            domain = FieldStatDomain::U64;
+            if (esum < 0) --ecarry;  // the sum passed INT64_MAX
+        }
+        return domain == FieldStatDomain::U64;
+    }
 
     void merge(const FieldStat& o) {
         if (o.n == 0) return;
         if (n == 0) {
             *this = o;
             return;
+        }
+        if (domain != o.domain) [[unlikely]] {
+            if (o.domain == FieldStatDomain::U64) {
+                to_unsigned();
+            } else if (domain == FieldStatDomain::U64) {
+                FieldStat same = o;
+                if (same.to_unsigned()) return merge(same);
+            }
         }
         // Double path (variance/skew/kurtosis atoms).
         fold_min(min, o.min);

@@ -831,9 +831,9 @@ TEST_SUITE("ViewPartials") {
         const auto scan = run(query({}).collect());
         REQUIRE(scan.num_rows() == 1);
         const auto& total = scan.column("total");
-        REQUIRE(total.type() == dataframe::TypeId::Float64);
+        REQUIRE(total.type() == dataframe::TypeId::Uint64);
         REQUIRE_FALSE(total.is_null(0));
-        CHECK(total.data<double>()[0] == 0x1p63);
+        CHECK(total.data<std::uint64_t>()[0] == 9223372036854775814U);
         trace::index::IndexerOptions options;
         options.index_dir = env.dir() / "idx";
         const dstd::Path files[] = {gz};
@@ -845,12 +845,17 @@ TEST_SUITE("ViewPartials") {
             REQUIRE(sums.type() == total.type());
             if (records.regular.num_rows()) {
                 CHECK_FALSE(sums.is_null(0));
-                CHECK(sums.data<double>()[0] == total.data<double>()[0]);
+                CHECK(sums.data<std::uint64_t>()[0] ==
+                      total.data<std::uint64_t>()[0]);
             }
             return records.regular.num_rows();
         };
         CHECK(check(0, 4096) == 1);
         CHECK(check(0, 2048) + check(2048, 4096) == 1);
+        const auto collected = run(indexed.collect());
+        REQUIRE(collected.column("total").type() == total.type());
+        CHECK(collected.column("total").data<std::uint64_t>()[0] ==
+              total.data<std::uint64_t>()[0]);
     }
 
     TEST_CASE("each index shard keeps the whole column's integer sums") {

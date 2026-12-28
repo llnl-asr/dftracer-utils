@@ -517,11 +517,7 @@ void agg_seed_finalize(dstd::Span<AggState* const> states,
                 if (st->ngroups() > 0) dom = st->field_domain[fj];
         }
         if (seen.has_i64 && dom == FieldStatDomain::U64)
-            each([](FieldStat& f) {
-                if (f.domain != FieldStatDomain::I64) return;
-                f.domain = FieldStatDomain::U64;
-                if (f.esum < 0) --f.ecarry;  // the sum passed INT64_MAX
-            });
+            each([](FieldStat& f) { f.to_unsigned(); });
         for (AggState* st : states) st->field_domain[fj] = dom;
     }
 }

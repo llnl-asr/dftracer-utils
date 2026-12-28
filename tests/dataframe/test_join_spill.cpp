@@ -912,6 +912,112 @@ TEST_SUITE("join spill") {
         }
     }
 
+    TEST_CASE("number keys of two types meet as the blocks of one side do") {
+        constexpr std::int64_t ROWS = 1024;
+        const auto from_parts = [](dstd::Vector<Series> keys) {
+            dstd::Vector<DataFrame> parts;
+            for (Series& k : keys)
+                parts.push_back(test_types::frame({"k"}, std::move(k)));
+            return LazyFrame::scan(
+                dstd::make_shared<UntypedParts>(std::move(parts)));
+        };
+        const auto mixed = [&](std::int64_t from) {
+            dstd::Vector<Series> keys;
+            keys.push_back(row_numbers(ROWS / 2, from));
+            keys.push_back(
+                row_numbers(ROWS / 2, from + ROWS / 2).cast(TypeId::Uint64));
+            return from_parts(std::move(keys));
+        };
+        const auto floats = [&](std::int64_t from) {
+            dstd::Vector<Series> keys;
+            keys.push_back(row_numbers(ROWS, from).cast(TypeId::Float64));
+            return from_parts(std::move(keys));
+        };
+        for (const JoinHow how : HOWS)
+            for (const std::uint64_t budget :
+                 {memory::NO_SPILL_BUDGET, std::uint64_t{32 << 10}}) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(budget);
+                const auto rows = [&](const LazyFrame& l, const LazyFrame& r) {
+                    return collected(
+                               l.join(r, {"k"}, how).memory_budget(budget))
+                        .num_rows();
+                };
+                const auto want = rows(floats(ROWS / 4), floats(0));
+                CHECK(rows(floats(ROWS / 4), mixed(0)) == want);
+                CHECK(rows(mixed(ROWS / 4), floats(0)) == want);
+                CHECK(rows(mixed(ROWS / 4), mixed(0)) == want);
+                // Two of these integers round to one double.
+                constexpr auto FAR = std::int64_t{1} << 53;
+                const auto want_far = rows(floats(FAR + ROWS / 4), floats(FAR));
+                CHECK(rows(floats(FAR + ROWS / 4), mixed(FAR)) == want_far);
+                CHECK(rows(mixed(FAR + ROWS / 4), floats(FAR)) == want_far);
+            }
+    }
+
+    TEST_CASE("integer keys of two types match by their exact value") {
+        constexpr std::int64_t MOST = std::numeric_limits<std::int64_t>::max();
+        constexpr std::uint64_t PAST = std::uint64_t{1} << 63;
+        const std::int64_t signed_keys[] = {-1, MOST, 5, 0};
+        const std::uint64_t unsigned_keys[] = {PAST, ~std::uint64_t{0}, 5, 9};
+        const std::uint8_t last_is_null[] = {0x07};
+        const auto ints = [&] {
+            return test_types::frame(
+                {"k"}, Series::flat_i64(signed_keys, 4, last_is_null));
+        };
+        const auto uints = [&] {
+            return test_types::frame(
+                {"k"},
+                Series::flat(TypeId::Uint64, unsigned_keys, 4, last_is_null));
+        };
+        // The matched rows and the null of each side.
+        for (const bool nulls_equal : {false, true})
+            for (const std::uint64_t budget :
+                 {memory::NO_SPILL_BUDGET, std::uint64_t{1}}) {
+                CAPTURE(nulls_equal);
+                CAPTURE(budget);
+                const auto rows = [&](DataFrame l, DataFrame r, JoinHow how) {
+                    return collected(l.lazy()
+                                         .join(r.lazy(), {"k"}, {"k"}, how,
+                                               "_r", nulls_equal)
+                                         .memory_budget(budget))
+                        .num_rows();
+                };
+                const std::int64_t same = nulls_equal ? 2 : 1;
+                CHECK(rows(ints(), uints(), JoinHow::Inner) == same);
+                CHECK(rows(uints(), ints(), JoinHow::Inner) == same);
+                CHECK(rows(ints(), uints(), JoinHow::Left) == 4);
+                CHECK(rows(uints(), ints(), JoinHow::Right) == 4);
+                CHECK(rows(ints(), uints(), JoinHow::Outer) == 8 - same);
+                CHECK(rows(uints(), ints(), JoinHow::Semi) == same);
+                CHECK(rows(uints(), ints(), JoinHow::Anti) == 4 - same);
+            }
+    }
+
+    TEST_CASE("what a left block matches does not depend on the one before") {
+        constexpr std::int64_t FAR = std::int64_t{1} << 53;
+        const std::int64_t whole[] = {FAR, FAR + 1};
+        const double rounded[] = {static_cast<double>(FAR)};
+        const auto right = test_types::frame({"k"}, Series::flat_i64(whole, 2));
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer})
+            for (const bool floats_first : {false, true}) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(floats_first);
+                dstd::Vector<DataFrame> parts;
+                parts.push_back(
+                    test_types::frame({"k"}, Series::flat_i64(whole, 1)));
+                parts.push_back(
+                    test_types::frame({"k"}, Series::flat_f64(rounded, 1)));
+                if (floats_first) std::swap(parts[0], parts[1]);
+                const auto left = LazyFrame::scan(
+                    dstd::make_shared<UntypedParts>(std::move(parts)));
+                // The integer matches one row and the float both.
+                CHECK(
+                    collected(left.join(right.lazy(), {"k"}, how)).num_rows() ==
+                    3);
+            }
+    }
+
     TEST_CASE("a join counts a dictionary that its right parts share once") {
         constexpr std::int64_t ROWS = 4096;
         dstd::Vector<dstd::String> values;
@@ -1067,6 +1173,21 @@ TEST_SUITE("join spill") {
                 test_types::frame({"k"}, json.columns[0].share()),
                 test_types::frame({"k", "v"}, plain.share(), row_numbers(N, 0))
                     .lazy());
+        }
+        SUBCASE("integers past 2^53 as text, JSON and numbers") {
+            constexpr std::int64_t FAR = (std::int64_t{1} << 53) + 1;
+            for (const std::int64_t from : {FAR, -FAR - N}) {
+                CAPTURE(from);
+                test_types::Cells ids;
+                for (std::int64_t i = 0; i < N; ++i)
+                    ids.push_back(dstd::to_string(from + i));
+                const DataFrame json =
+                    keyed(ids, [](std::int64_t i) { return i; });
+                check(test_types::frame({"k"}, row_numbers(N, from)),
+                      json.lazy());
+                check(test_types::frame({"k"}, test_types::make_string(ids)),
+                      json.lazy());
+            }
         }
         SUBCASE("one number in two texts") {
             test_types::Cells keys;

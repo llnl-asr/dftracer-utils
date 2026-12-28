@@ -553,6 +553,32 @@ dstd::Vector<dstd::String> renamed(dstd::Vector<dstd::String> lines,
     return lines;
 }
 
+// The build of `gz` after `fold` stepped `events` of it, on `charge`.
+trace::index::FileBuild built_from(
+    trace::index::extensions::CatalogFold& fold,
+    dstd::Span<const trace::views::detail::FoldEvent> events,
+    const dstd::Path& gz,
+    const dstd::SharedPtr<trace::index::FileCharge>& charge,
+    memory::Pool& pool) {
+    trace::views::detail::ScanUnit unit;
+    unit.file_path = gz;
+    ok(fold.step(trace::views::detail::FoldBatch{events, unit}));
+    auto build =
+        rebuild_test_file(open_test_index(determine_index_path(gz)), gz);
+    trace::index::charge_to(build, charge);
+    trace::index::stage_in(build, &pool);
+    return build;
+}
+
+dstd::Result<void> put_catalog(trace::index::extensions::CatalogFold& fold,
+                               trace::index::FileBuild& build,
+                               trace::index::FileCharge& charge) {
+    return run_here([&]() -> coro::CoroTask<dstd::Result<void>> {
+        auto held = co_await trace::index::claim(build);
+        co_return co_await fold.write_on_claim(*held, &charge);
+    }());
+}
+
 }  // namespace
 
 TEST_SUITE("CatalogFold") {
@@ -898,21 +924,10 @@ TEST_SUITE("CatalogFold") {
                 events[0].schema_leaves.push_back(
                     {intern.get_or_insert(dstd::fmt<"args.p{}">(i)), 1});
             events[0].phase = trace::RecordPhase::Complete;
-            trace::views::detail::ScanUnit unit;
-            unit.file_path = gz;
-            dftu_utils_test::ok(
-                fold.step(trace::views::detail::FoldBatch{events, unit}));
-            auto build = dftu_utils_test::rebuild_test_file(
-                dftu_utils_test::open_test_index(determine_index_path(gz)), gz);
-            trace::index::charge_to(build, charge);
-            trace::index::stage_in(build, pool.get());
+            auto build = built_from(fold, events, gz, charge, *pool);
             auto other = charge->open(CAP - charge->exact() - LEFT);
             REQUIRE(other);
-            dftu_utils_test::ok(
-                run_here([&]() -> coro::CoroTask<dstd::Result<void>> {
-                    auto held = co_await trace::index::claim(build);
-                    co_return co_await fold.write_on_claim(*held, charge.get());
-                }()));
+            dftu_utils_test::ok(put_catalog(fold, build, *charge));
             other->end();
             dftu_utils_test::commit_test_build(build);
         }
@@ -926,6 +941,32 @@ TEST_SUITE("CatalogFold") {
                 stored += path.starts_with("args.p");
             }));
         CHECK(stored == PATHS);
+    }
+
+    TEST_CASE("a catalog write that fails gives its error to each reader") {
+        constexpr std::uint64_t CAP = std::uint64_t{1} << 20;
+        TestEnvironment env(10);
+        const dstd::Path gz = legacy_gz(env, "full", ab_lines(0, false));
+        const memory::PoolHandle pool = memory::detail::current_pool().child(
+            "test catalog", memory::PoolKind::Results);
+        const auto charge = dstd::make_shared<trace::index::FileCharge>(CAP);
+        charge->measure(pool.get());
+        {
+            dstd::StringIntern intern;
+            trace::index::extensions::CatalogFold fold(intern, 0);
+            dstd::Vector<trace::views::detail::FoldEvent> events(1);
+            events[0].schema_leaves.push_back(
+                {intern.get_or_insert(dstd::String(4 * CAP, 'p')), 1});
+            events[0].phase = trace::RecordPhase::Complete;
+            auto build = built_from(fold, events, gz, charge, *pool);
+            const auto first = put_catalog(fold, build, *charge);
+            REQUIRE_FALSE(first.has_value());
+            const auto again = fold.write(build);
+            REQUIRE_FALSE(again.has_value());
+            CHECK(dstd::String(again.error().message()) ==
+                  dstd::String(first.error().message()));
+        }
+        charge->measure(nullptr);
     }
 
 #if DFTRACER_UTILS_TEST_PROBES

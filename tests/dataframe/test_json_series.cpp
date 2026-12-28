@@ -68,15 +68,16 @@ TEST_CASE("a column with no values is nulls beside JSON, whatever its type") {
     CHECK(both.is_null(1));
 }
 
-TEST_CASE("a Float16 column is JSON numbers, a value that is no number null") {
+TEST_CASE("a Float16 column is JSON numbers, NaN null") {
     // 2^-24 is the smallest value of a half.
     const float values[] = {1.5f, -2.0f, std::numeric_limits<float>::infinity(),
                             std::numeric_limits<float>::quiet_NaN(), 0x1p-24f};
     const Series half = test_types::make_float16(values);
     const Series got = dftu_utils_test::ok(to_json_series(half));
     REQUIRE(got.is_json());
-    CHECK(got.null_count() == 2);
-    CHECK(got.is_null(2));
+    CHECK(got.null_count() == 1);
+    // A number text that every JSON reader takes and reads as infinity.
+    CHECK(got.string_at(2) == "9e999");
     CHECK(got.is_null(3));
     CHECK(got.string_at(0) == dstd::double_text(1.5));
     CHECK(got.string_at(1) == dstd::double_text(-2.0));

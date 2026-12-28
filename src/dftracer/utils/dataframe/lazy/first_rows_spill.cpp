@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dstd/function.h>
@@ -32,49 +34,6 @@ dstd::Result<void> write_ids(spill::Writer& out,
     auto wrote = out.write(cols, n);
     ids.clear();
     return wrote;
-}
-
-// Appends cell `i` to a head_by key. Numbers encode by value, so equal numbers
-// of different numeric types (1, 1u, 1.0, and 0.0 / -0.0) share one key and
-// every NaN is one key; any other cell uses append_cell's exact bytes.
-void append_value_key(dstd::String& key, const Series& c, std::int64_t i,
-                      KeyRefusal& refusal) {
-    const TypeId t = c.type();
-    if (!is_numeric(t) || c.is_null(i)) {
-        append_cell(key, c, i, refusal);
-        return;
-    }
-    auto put = [&](char tag, auto v) {
-        key.push_back(tag);
-        key.append(reinterpret_cast<const char*>(&v), sizeof(v));
-    };
-    if (t == TypeId::Float32 || t == TypeId::Float64) {
-        const double d = read_f64(c, i);
-        constexpr double TWO_63 = 9223372036854775808.0;
-        if (std::isnan(d)) {
-            key.push_back('n');
-        } else if (d != std::trunc(d)) {
-            put('f', d);
-        } else if (d >= -TWO_63 && d < TWO_63) {
-            put('i', static_cast<std::int64_t>(d));
-        } else if (d >= 0 && d < 2 * TWO_63) {
-            put('u', static_cast<std::uint64_t>(d));
-        } else {
-            put('f', d);
-        }
-        return;
-    }
-    if (t == TypeId::Uint64) {
-        const std::uint64_t u = read_u64(c, i);
-        if (u > static_cast<std::uint64_t>(
-                    std::numeric_limits<std::int64_t>::max())) {
-            put('u', u);
-            return;
-        }
-        put('i', static_cast<std::int64_t>(u));
-        return;
-    }
-    put('i', static_cast<std::int64_t>(read_u64(c, i)));
 }
 
 // Rows whose unique() key bytes share one buffer, and the unit of parallel
@@ -449,8 +408,18 @@ class FirstRowsCursor : public EndingCursor {
 
    protected:
     FirstRowsCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
-                    dstd::StringView name)
-        : in_(std::move(in)), budget_(budget), gov_(name) {}
+                    dstd::StringView name, dstd::Vector<dstd::String> key_names)
+        : in_(std::move(in)),
+          budget_(budget),
+          gov_(name),
+          name_(name),
+          key_names_(std::move(key_names)) {}
+
+    // Refuses key columns whose values the rows so far key in another form.
+    dstd::Result<void> meet_keys(dstd::Span<const Series> keys) {
+        for (std::size_t k = 0; k < keys.size(); ++k) forms_.add(k, keys[k]);
+        return forms_.check_keys(name_, key_names_);
+    }
 
     virtual void drop_keys() = 0;
 
@@ -479,6 +448,11 @@ class FirstRowsCursor : public EndingCursor {
     // Its pool closes after the keys of the subclass free.
     Governor gov_;
     dstd::UniquePtr<FirstRowsSpill> external_;
+
+   private:
+    dstd::StringView name_;
+    dstd::Vector<dstd::String> key_names_;
+    PartForms forms_{PartForms::Meet::Value};
 };
 
 // Keeps the first n rows of each distinct key tuple, in input order. Streams:
@@ -486,8 +460,10 @@ class FirstRowsCursor : public EndingCursor {
 class HeadByCursor : public FirstRowsCursor {
    public:
     HeadByCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::int64_t> key_idx,
-                 std::int64_t n, std::uint64_t budget)
-        : FirstRowsCursor(std::move(in), budget, "head_by"),
+                 dstd::Vector<dstd::String> key_names, std::int64_t n,
+                 std::uint64_t budget)
+        : FirstRowsCursor(std::move(in), budget, "head_by",
+                          std::move(key_names)),
           key_idx_(std::move(key_idx)),
           n_(n) {}
 
@@ -566,7 +542,12 @@ class HeadByCursor : public FirstRowsCursor {
     void drop_keys() override { counts_ = decltype(counts_)(); }
 
    private:
-    dstd::Result<dstd::Vector<dstd::String>> keys_of(const Morsel& m) const {
+    dstd::Result<dstd::Vector<dstd::String>> keys_of(const Morsel& m) {
+        dstd::Vector<Series> cols;
+        cols.reserve(key_idx_.size());
+        for (std::int64_t c : key_idx_)
+            cols.push_back(m.columns[static_cast<std::size_t>(c)].share());
+        if (auto meet = meet_keys(cols); !meet) return meet.error();
         dstd::Vector<dstd::String> keys(static_cast<std::size_t>(m.rows));
         ConcurrentKeyRefusal refusals;
         parallel_for(
@@ -574,10 +555,8 @@ class HeadByCursor : public FirstRowsCursor {
                 KeyRefusal refusal;
                 for (std::int64_t i = b; i < e; ++i) {
                     dstd::String& k = keys[static_cast<std::size_t>(i)];
-                    for (std::int64_t c : key_idx_)
-                        append_value_key(k,
-                                         m.columns[static_cast<std::size_t>(c)],
-                                         i, refusal);
+                    for (const Series& c : cols)
+                        append_value_key(k, c, i, refusal);
                 }
                 refusals.merge(refusal);
             });
@@ -602,7 +581,8 @@ class UniqueCursor : public FirstRowsCursor {
    public:
     UniqueCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                  dstd::Vector<std::int64_t> key_idx, std::uint64_t budget)
-        : FirstRowsCursor(std::move(in), budget, "unique"),
+        : FirstRowsCursor(std::move(in), budget, "unique",
+                          names_at(sch, key_idx)),
           sch_(std::move(sch)),
           key_idx_(std::move(key_idx)) {
         seen_.emplace(arena_pool());
@@ -625,6 +605,7 @@ class UniqueCursor : public FirstRowsCursor {
                 // chunk of rows (not one allocation per row) plus the row's
                 // offset, length and hash. The dedup below only compares them.
                 const dstd::Vector<Series> kc = key_cols(m->columns);
+                if (auto meet = meet_keys(kc); !meet) co_return meet.error();
                 const auto nz = static_cast<std::size_t>(n);
                 const std::size_t nchunks =
                     (nz + KEY_CHUNK_ROWS - 1) / KEY_CHUNK_ROWS;
@@ -647,9 +628,9 @@ class UniqueCursor : public FirstRowsCursor {
                             for (std::size_t at = lo; at < hi; ++at) {
                                 const std::size_t start = buf.size();
                                 for (const Series& col : kc)
-                                    append_cell(buf, col,
-                                                static_cast<std::int64_t>(at),
-                                                refusal);
+                                    append_value_key(
+                                        buf, col, static_cast<std::int64_t>(at),
+                                        refusal);
                                 key_off[at] = start;
                                 key_size[at] = static_cast<std::uint32_t>(
                                     buf.size() - start);
@@ -753,13 +734,16 @@ class UniqueCursor : public FirstRowsCursor {
                 dstd::Vector<dstd::String> keys(
                     static_cast<std::size_t>(m->rows));
                 const dstd::Vector<Series> kc = key_cols(m->columns);
+                if (auto meet = meet_keys(kc); !meet) co_return meet.error();
                 ConcurrentKeyRefusal refusals;
                 parallel_for(m->rows, std::int64_t{1} << 13,
                              [&](std::int64_t b, std::int64_t e) {
                                  KeyRefusal refusal;
                                  for (std::int64_t i = b; i < e; ++i)
-                                     keys[static_cast<std::size_t>(i)] =
-                                         row_key(kc, i, refusal);
+                                     for (const Series& c : kc)
+                                         append_value_key(
+                                             keys[static_cast<std::size_t>(i)],
+                                             c, i, refusal);
                                  refusals.merge(refusal);
                              });
                 if (refusals.get().refused()) co_return refusals.get().error();
@@ -780,6 +764,16 @@ class UniqueCursor : public FirstRowsCursor {
     }
 
    private:
+    static dstd::Vector<dstd::String> names_at(
+        dstd::Span<const dstd::String> sch, dstd::Span<const std::int64_t> at) {
+        if (at.empty()) return {sch.begin(), sch.end()};
+        dstd::Vector<dstd::String> names;
+        names.reserve(at.size());
+        for (const std::int64_t k : at)
+            names.push_back(sch[static_cast<std::size_t>(k)]);
+        return names;
+    }
+
     // The columns the row key hashes: every data column, or the subset the
     // op names (positions against the plan schema).
     dstd::Vector<Series> key_cols(dstd::Span<const Series> data) const {
@@ -829,10 +823,11 @@ class UniqueCursor : public FirstRowsCursor {
 namespace lazy_internal {
 
 CursorResult make_head_by(dstd::UniquePtr<Cursor> in,
-                          dstd::Vector<std::int64_t> key_idx, std::int64_t n,
+                          dstd::Vector<std::int64_t> key_idx,
+                          dstd::Vector<dstd::String> key_names, std::int64_t n,
                           std::uint64_t budget) {
-    return dstd::make_unique<HeadByCursor>(std::move(in), std::move(key_idx), n,
-                                           budget);
+    return dstd::make_unique<HeadByCursor>(std::move(in), std::move(key_idx),
+                                           std::move(key_names), n, budget);
 }
 
 CursorResult make_unique_rows(dstd::UniquePtr<Cursor> in,

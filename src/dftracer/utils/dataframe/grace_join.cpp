@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/lookup.h>
 #include <dftracer/utils/memory/config.h>
 
 #include <algorithm>
@@ -134,7 +135,7 @@ void append_text_key(dstd::String& out, dstd::StringView cell) {
         if (!dataframe::query::append_json_key(key, cell)) break;
         const auto text = duql::string_key_text(key);
         if (!text) {
-            out += key;
+            duql::append_rounded_key(out, key);
             return;
         }
         held.assign(*text);
@@ -181,6 +182,18 @@ class RowKeys {
                 !columns_[c].is_null(r);
             if (is_text && !whole) {
                 append_text_key(text_, columns_[c].string_at(r));
+                continue;
+            }
+            // An integer meets a float as a double, so all integers of one
+            // double go to one part, also those in a text.
+            if (!whole && !columns_[c].is_null(r) &&
+                (t == TypeId::Int64 || t == TypeId::Uint64)) {
+                duql::append_double_key(
+                    text_, t == TypeId::Uint64
+                               ? static_cast<double>(
+                                     columns_[c].data<std::uint64_t>()[r])
+                               : static_cast<double>(
+                                     columns_[c].data<std::int64_t>()[r]));
                 continue;
             }
             // JSON values that are equal can have different texts.

@@ -52,7 +52,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_spill_external.cpp
                            test_sort_room.cpp
                            test_eval_inputs_in_place.cpp
-                           test_distinct_on_ids.cpp
+                           test_distinct_on_ids.cpp test_key_forms.cpp
                            test_hash_arena.cpp
                            test_governor.cpp
                            test_ddsketch.cpp test_distinct_sketch.cpp

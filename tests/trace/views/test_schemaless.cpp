@@ -391,8 +391,21 @@ fields:
             run(v.duql("where k < 3 | select id | sort id").lazy().collect());
         REQUIRE(ids.num_rows() == 2);
         REQUIRE(ids.columns[0].type() == dataframe::TypeId::Uint64);
-        const auto col = ids.columns[0].materialize();
-        CHECK(col.data<std::uint64_t>()[0] == 18446744073709551614ULL);
+        const auto kept = ids.columns[0].materialize();
+        CHECK(kept.data<std::uint64_t>()[0] == 18446744073709551614ULL);
+        CHECK(kept.data<std::uint64_t>()[1] == 18446744073709551615ULL);
+        const dstd::Path exact = write_indexed(
+            env, "uint",
+            {R"({"id":18446744073709551615,"k":1})", R"({"id":5,"k":2})"});
+        const dataframe::DataFrame both = run(view_of(exact)
+                                                  .record_schema("generic")
+                                                  .duql("select id | sort id")
+                                                  .lazy()
+                                                  .collect());
+        REQUIRE(both.num_rows() == 2);
+        REQUIRE(both.columns[0].type() == dataframe::TypeId::Uint64);
+        const auto col = both.columns[0].materialize();
+        CHECK(col.data<std::uint64_t>()[0] == 5);
         CHECK(col.data<std::uint64_t>()[1] == 18446744073709551615ULL);
         const dataframe::DataFrame wide =
             run(v.duql("where k == 3 | select id").lazy().collect());

@@ -1096,7 +1096,7 @@ def test_an_index_of_two_types_meets_as_in_one_process(order, row_dtype):
     ]
     f = DaskFrame.from_frames(parts)
     whole = f.to_frame()
-    assert whole["row"].dtype == DType.FLOAT64
+    assert whole["row"].dtype == (DType.INT64 if row_dtype == "uint64" else DType.FLOAT64)
     assert labelled_rows(f.shuffle("k").to_frame()) == labelled_rows(whole)
     plain = DaskFrame.from_frames([p.reset_index() for p in parts])
     indexed = plain.map_partitions(lambda p: p.set_index("row")).shuffle("k")

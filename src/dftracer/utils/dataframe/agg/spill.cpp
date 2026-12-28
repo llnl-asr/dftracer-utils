@@ -112,6 +112,7 @@ struct AggSpiller::Impl {
     dstd::Vector<dstd::SharedPtr<spill::Dir>> dirs;
     dstd::Vector<common::RunFile> runs;
     int next_id = 0;
+    PartForms forms{PartForms::Meet::Order};  // of the runs
 
     dstd::Result<dstd::Path> new_run_path() {
         if (dirs.empty()) {
@@ -145,6 +146,7 @@ dstd::Result<bool> AggSpiller::maybe_spill(AggStatePtr& state) {
         return written.error();
     }
     impl_->runs.push_back(std::move(*written));
+    impl_->forms.add(*state);
     DFTRACER_UTILS_LOG_DEBUG(
         "Aggregation spilled run {} ({} groups) past the {} byte budget",
         impl_->next_id - 1, static_cast<long long>(agg_group_count(*state)),
@@ -156,6 +158,8 @@ dstd::Result<bool> AggSpiller::maybe_spill(AggStatePtr& state) {
 void AggSpiller::adopt(AggSpiller& other) {
     for (auto& d : other.impl_->dirs) impl_->dirs.push_back(std::move(d));
     for (auto& r : other.impl_->runs) impl_->runs.push_back(std::move(r));
+    impl_->forms.add(other.impl_->forms);
+    other.impl_->forms = PartForms{PartForms::Meet::Order};
     other.impl_->dirs.clear();
     other.impl_->runs.clear();
     // A future run of ours must not reuse an adopted id in the shared dir.
@@ -170,6 +174,11 @@ dstd::Result<DataFrame> AggSpiller::drain(
             return checked.error();
         return whole;
     }
+    PartForms forms = impl_->forms;
+    forms.add(live);
+    if (auto met = forms.check_types(live); !met) return met.error();
+    if (auto meet = forms.check_keys("group_by", key_names); !meet)
+        return meet.error();
 
     const dstd::Vector<AggSpec> specs = agg_specs(live);
     const bool nested =
@@ -219,6 +228,18 @@ dstd::Result<DataFrame> AggSpiller::drain(
                 best = static_cast<int>(i);
         }
         if (best < 0) break;
+        if (in_chunk >= chunk) {
+            // Equal keys of two forms meet in one state, not in two chunks.
+            if (auto meet = forms.check_cut("group_by", key_names); !meet)
+                return meet.error();
+            if (dstd::Result<void> met = forms.meet(*merged); !met)
+                return met.error();
+            parts.push_back(agg_finalize(*merged, key_names));
+            if (dstd::Result<void> checked = agg_check(*merged); !checked)
+                return checked.error();
+            merged = agg_new(specs);
+            in_chunk = 0;
+        }
         // Snapshot the winning key: advancing its own source mid-loop would
         // otherwise mutate the state the remaining comparisons read.
         const AggStatePtr win = agg_extract_group(
@@ -230,15 +251,11 @@ dstd::Result<DataFrame> AggSpiller::drain(
             auto advanced = src->advance();
             if (!advanced) return advanced.error();
         }
-        if (++in_chunk >= chunk) {
-            parts.push_back(agg_finalize(*merged, key_names));
-            if (dstd::Result<void> checked = agg_check(*merged); !checked)
-                return checked.error();
-            merged = agg_new(specs);
-            in_chunk = 0;
-        }
+        ++in_chunk;
     }
     if (in_chunk > 0 || parts.empty()) {
+        if (dstd::Result<void> met = forms.meet(*merged); !met)
+            return met.error();
         parts.push_back(agg_finalize(*merged, key_names));
         if (dstd::Result<void> checked = agg_check(*merged); !checked)
             return checked.error();
@@ -248,7 +265,7 @@ dstd::Result<DataFrame> AggSpiller::drain(
     dstd::Vector<const DataFrame*> refs;
     refs.reserve(parts.size());
     for (const DataFrame& p : parts) refs.push_back(&p);
-    return concat(refs);
+    return concat(refs, concat_how_for(parts));
 }
 
 }  // namespace dftracer::utils::dataframe

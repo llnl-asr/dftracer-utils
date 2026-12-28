@@ -166,8 +166,8 @@ class HashJoin {
 
     /// Join one left chunk. A NotFound error if a left key is absent; an
     /// InvalidArgument one if a key pair's types differ (not for Lookup or
-    /// Nest), or for a Lookup key whose right rows differ or a filled left
-    /// cell that holds a value.
+    /// Nest, nor for two of Int64, UInt64 and Float64), or for a Lookup key
+    /// whose right rows differ or a filled left cell that holds a value.
     ///
     /// With `left_matched`, the probe of one block of a right side that is
     /// joined block by block: it sets `(*left_matched)[left_base + i]` for each
@@ -241,6 +241,15 @@ class HashJoin {
     dstd::Result<void> keep_keys(const DataFrame& left,
                                  dstd::Span<const std::int64_t> key_idx,
                                  ProbePlace& at) const;
+    /// Gives each left number key the type of its right key: two integers
+    /// match by their exact value, an integer and a float as doubles. The right
+    /// keys are indexed once more for a float beside an integer right key, and
+    /// both indexes stay, so no left chunk changes what a later one matches.
+    dstd::Result<void> meet_keys(dstd::Span<Series> left_keys);
+    /// Whether the index reads the right keys in the types they have.
+    bool has_own_keys() const;
+    /// Exchanges the index with the spare one.
+    void swap_form();
     /// What a gather of right rows `idx` makes before it starts: it joins the
     /// chunks of some columns that it reads out of order. One row is always in
     /// order, so a high count cuts an output and refuses no row.
@@ -300,6 +309,19 @@ class HashJoin {
     dstd::Vector<std::int64_t> direct_;
     std::uint64_t direct_base_ = 0;
     dstd::Vector<std::int64_t> next_;
+    // Per key: the index above reads an integer right key as doubles.
+    dstd::Vector<std::uint8_t> as_double_;
+    // The other index. One of the two has the right keys in their own types.
+    struct {
+        dstd::Vector<std::uint8_t> as_double;
+        dstd::Vector<Series> keys;
+        dstd::HashMap<std::uint64_t, std::int64_t> first;
+        dstd::Vector<std::int64_t> direct;
+        std::uint64_t direct_base = 0;
+        dstd::Vector<std::int64_t> next;
+    } spare_;
+    // Per key: a word that no right key holds, once a left key needed it.
+    dstd::Vector<dstd::Optional<std::uint64_t>> absent_;
     // Whether the index above is there: the one by value takes its place when
     // it holds every right row with a key.
     bool typed_index_ = true;

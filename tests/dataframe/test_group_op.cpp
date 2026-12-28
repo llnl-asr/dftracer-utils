@@ -2826,20 +2826,21 @@ TEST_CASE("large and small groups of one part give the answers in memory") {
         }
 }
 
-TEST_CASE("sorted values are refused when JSON joins the groups they name") {
+TEST_CASE("NaN and null keys that meet JSON are one group on disk too") {
     constexpr std::int64_t N = 4096;
-    constexpr double INF = std::numeric_limits<double>::infinity();
+    // NaN and null, which are both null in JSON.
     dstd::Vector<double> k, x;
+    const dstd::Vector<std::uint8_t> even(2 * N / 8, 0x55);
     dstd::Vector<std::int64_t> pairs, each;
     for (std::int64_t i = 0; i < 2 * N; ++i) {
-        k.push_back(i % 2 == 0 ? INF : -INF);
+        k.push_back(std::numeric_limits<double>::quiet_NaN());
         pairs.push_back(i / 2);
         each.push_back(i);
         x.push_back(static_cast<double>(i));
     }
     const dstd::Vector<dstd::String> names{"k", "k2", "x"};
     const DataFrame reals =
-        test_types::frame(names, Series::flat_f64(k.data(), 2 * N),
+        test_types::frame(names, Series::flat_f64(k.data(), 2 * N, even.data()),
                           Series::flat_i64(pairs.data(), 2 * N),
                           Series::flat_f64(x.data(), 2 * N));
     const dstd::Vector<dstd::StringView> cells(N, "[1]");
@@ -2851,22 +2852,32 @@ TEST_CASE("sorted values are refused when JSON joins the groups they name") {
     ops::group_by_probe().max_depth = 0;
     ops::group_by_probe().sort_bytes = 4096;
     const SpillDir dir;
-    ops::GroupBySpec spec;
-    spec.columns = names;
-    spec.keys = {"k", "k2"};
-    spec.aggs = {agg(Agg::Quantile, "x", "q", 0.5)};
-    auto op = ok(ops::GroupByOp::bind(std::move(spec), 1, 3 * N));
-    sink_rows(*op, reals, 0, 2 * N);
-    ok(op->spill());
-    sink_rows(*op, texts, 0, N);
-    ok(op->spill());
-    const Counts before;
-    const Merged got = merge_with(*op, 64 * MIB);
-    CHECK(before.since().sorted > 0);
-    REQUIRE(got.failed.has_value());
-    CAPTURE(got.failed->message().data());
-    CHECK(dstd::String(got.failed->message()).find("meet JSON") !=
-          dstd::String::npos);
+    const auto rows_of = [&](bool spills) {
+        ops::GroupBySpec spec;
+        spec.columns = names;
+        spec.keys = {"k", "k2"};
+        spec.aggs = {agg(Agg::Quantile, "x", "q", 0.5)};
+        auto op = ok(ops::GroupByOp::bind(std::move(spec), 1, 3 * N));
+        sink_rows(*op, reals, 0, 2 * N);
+        if (spills) CHECK(ok(op->spill()));
+        sink_rows(*op, texts, 0, N);
+        if (spills) CHECK(ok(op->spill()));
+        dstd::Vector<dstd::String> rows;
+        while (const auto part = ok(op->finish_next())) {
+            const Series& key = part->column("k");
+            for (std::int64_t i = 0; i < part->num_rows(); ++i)
+                rows.push_back(dstd::fmt<"{} {} {}">(
+                    key.is_null(i) ? dstd::StringView("null")
+                                   : key.string_at(i),
+                    part->column("k2").data<std::int64_t>()[i],
+                    part->column("q").data<double>()[i]));
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    const dstd::Vector<dstd::String> want = rows_of(false);
+    CHECK(want.size() == 2 * N);
+    CHECK(rows_of(true) == want);
 }
 
 TEST_CASE("groups that fit and groups with no exact quantile are not sorted") {

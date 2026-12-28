@@ -150,6 +150,9 @@ struct WriteCount {
 // one blob, so equal keys from every flush end up in the same part and a
 // part can later be merged in memory on its own.
 dstd::Result<void> GroupByOp::spill_state(const AggState& state) {
+    forms_.add(state);
+    if (auto met = forms_.check_types(state); !met) return met;
+    if (auto meet = forms_.check_keys("group_by", in_.keys); !meet) return meet;
     if (!spilled_) {
         auto dir = spill::Dir::create();
         if (!dir) return dir.error();
@@ -892,7 +895,8 @@ dstd::Result<void> GroupByOp::split_part_into(const Part& part,
 
 // The groups of a merged part. With dyn columns every part finalizes under the
 // union of the names the flushed states held, noted as they were written.
-dstd::Result<DataFrame> GroupByOp::finalize_part(const AggState& merged) const {
+dstd::Result<DataFrame> GroupByOp::finalize_part(AggState& merged) const {
+    if (dstd::Result<void> met = forms_.meet(merged); !met) return met.error();
     DataFrame r = in_.dyn.empty() ? agg_finalize(merged, in_.keys)
                                   : agg_finalize(merged, in_.keys, layout_);
     if (dstd::Result<void> checked = agg_check(merged); !checked)
@@ -921,7 +925,10 @@ dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
     const std::size_t slots = merged->n_qv;
     // How many values each group has in each slot.
     dstd::Vector<std::size_t> counts;
-    auto take = [&](const AggState& st) -> dstd::Result<void> {
+    auto take = [&](AggState& st) -> dstd::Result<void> {
+        // The sorted values name their group by number, so groups whose keys
+        // become one in the form of all parts must join before.
+        if (auto met = forms_.meet(st); !met) return met;
         memory::Reservation room;
         if (capped) {
             const std::size_t values = kept_bytes(st.qv);
@@ -937,14 +944,7 @@ dstd::Result<DataFrame> GroupByOp::merge_sorted(const Part& part) {
             room = memory::detail::current_pool().try_reserve(need);
             if (!room) return merge_out_of_memory(need);
         }
-        // The sorted values name their group by number, so it must stay.
-        const std::size_t joins = merged->joins;
         agg_merge(*merged, st);
-        if (merged->joins != joins)
-            return common::make_error<
-                "group_by spill: NaN or infinite keys meet JSON, where they "
-                "are null, after their values left memory; use a larger "
-                "memory budget">(common::ErrorCode::InvalidArgument);
         counts.resize(merged->qv.size());
         for (std::size_t i = 0; i < counts.size(); ++i) {
             dstd::Vector<double> values = std::move(merged->qv[i]);

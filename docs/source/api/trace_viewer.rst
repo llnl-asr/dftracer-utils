@@ -379,10 +379,23 @@ returns one value per root in order; plans over the same trace share one scan:
 Inspecting the schema
 ---------------------
 
-``column_info()`` maps every column discoverable from the index to its type (``"int64"`` / ``"float64"`` / ``"string"`` / ``"json"``).
+``column_info()`` maps every column discoverable from the index to its type (``"int64"`` / ``"uint64"`` / ``"float64"`` / ``"string"`` / ``"json"``).
 It reads the path catalog of the index when the catalog is current for the file, and else scans the file.
 It writes what the scan found to the index when the index takes it, and else the viewer keeps it while the file does not change.
 It does not need the whole trace materialized the way ``collect().columns`` does, which also only sees the columns present in the collected rows.
+
+A column whose values change type inside the trace has the type that ``collect()`` joins them to:
+
+- Integers past the largest ``int64`` make the column ``uint64``.
+  When the column also holds a negative integer, ``collect()`` gives ``float64`` and ``column_info()`` still says ``uint64``.
+- A float makes it ``float64``, also for the integers beside it.
+- Text beside numbers makes it ``json``.
+
+``stream()`` does not join the blocks, so a block there can have a narrower type, such as ``int64`` in a ``uint64`` column.
+A group-by and a distinct find equal keys by value, so 1 and 1.0 in two blocks are one group.
+An integer that no ``float64`` holds is rounded beside floats.
+Where that joins two keys of a group-by, or could join two of a distinct on disk, the query ends in an error.
+Cast the column to one type then.
 
 ``schema_tree()`` returns the same paths as a nested dict with each node's observed ``type``, ``count`` and declared field.
 

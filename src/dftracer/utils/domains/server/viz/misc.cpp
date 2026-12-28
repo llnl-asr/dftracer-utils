@@ -79,7 +79,7 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
         b.escape_and_append_with_quotes(c.name);
     });
     b.end_array();
-    // types: {column -> "int64"/"float64"/"string"}, additive to columns.
+    // types: {column -> ColumnInfo::type}, additive to columns.
     b.append_comma();
     append_key(b, "types");
     b.start_object();

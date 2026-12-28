@@ -129,31 +129,13 @@ def _s(frame: DataFrame, name: str) -> Series:
     return frame[name]
 
 
-def _meet_unsigned(frames: Sequence[DataFrame]) -> list[DataFrame]:
-    """The frames with an Int64 column as Uint64 where another frame has Uint64 values and no
-    value is negative, as the engine's own aggregates meet. A concat would give Float64."""
-    out = list(frames)
-    for name in frames[0].columns:
-        parts = [_s(f, name) for f in frames if name in f]
-        valued = [s for s in parts if s.null_count < len(s)]
-        if {s.dtype for s in valued} != {DType.INT64, DType.UINT64}:
-            continue
-        if any(s.dtype == DType.INT64 and (s < 0).any() for s in valued):
-            continue
-        out = [
-            f.cast({name: DType.UINT64}) if name in f and _s(f, name).dtype == DType.INT64 else f
-            for f in out
-        ]
-    return out
-
-
 def _concat(frames: Sequence[DataFrame]) -> DataFrame:
     """The frames one after another as chunked columns: each part keeps its buffers.
     Parts whose column types or row labels differ take the eager concat, which
     widens the types and keeps the labels."""
 
     def eager() -> DataFrame:
-        first, *rest = _meet_unsigned(rows)
+        first, *rest = rows
         try:
             return first.concat(*rest)
         except DFTUtilsValueError as e:

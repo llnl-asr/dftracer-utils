@@ -1308,6 +1308,9 @@ dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
             case CT::Int64:
                 type.id = dataframe::TypeId::Int64;
                 break;
+            case CT::Uint64:
+                type.id = dataframe::TypeId::Uint64;
+                break;
             case CT::Float64:
                 type.id = dataframe::TypeId::Float64;
                 break;

@@ -212,8 +212,11 @@ TEST_CASE("a UDAF is refused only when JSON joins two of its groups") {
     const dstd::Vector<const Series*> values{&v};
     for (const bool joins : {true, false}) {
         CAPTURE(joins);
-        const AggStatePtr st = folded(
-            {udaf}, test_types::f64s({INF, 2.5, joins ? -INF : 3.5}), values);
+        const AggStatePtr st =
+            folded({udaf},
+                   test_types::f64s({joins ? NANF : INF, 2.5, 0.0},
+                                    test_types::bits_of({true, true, !joins})),
+                   values);
         const auto done = agg_accumulate(*st, json, values);
         CHECK(done.has_value() == !joins);
         ok(agg_check(*st));

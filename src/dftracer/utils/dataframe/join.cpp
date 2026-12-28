@@ -992,7 +992,8 @@ HashJoin::HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
       right_on_(std::move(right_on)),
       how_(how),
       suffix_(suffix.empty() ? DEFAULT_SUFFIX : suffix),
-      nulls_equal_(nulls_equal) {}
+      nulls_equal_(nulls_equal),
+      as_double_(right_on_.size()) {}
 
 dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     const std::int64_t n = right_.num_rows();
@@ -1015,9 +1016,11 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         const std::int64_t ri = index_of<dstd::SharedString>(right_.names, k);
         right_keys_.push_back(
             flat(right_.columns[static_cast<std::size_t>(ri)]));
+        if (as_double_[right_keys_.size() - 1] != 0)
+            right_keys_.back() = right_keys_.back().cast(TypeId::Float64);
     }
 
-    if (keeps_unmatched_right(how_)) {
+    if (keeps_unmatched_right(how_) && !right_matched_) {
         right_matched_n_ = rows;
         right_matched_ =
             dstd::make_unique<std::atomic<std::uint8_t>[]>(right_matched_n_);
@@ -1326,8 +1329,11 @@ dstd::Result<DataFrame> HashJoin::probe_some(
     }
     std::uint8_t* matched =
         left_matched ? left_matched->data() + left_base : nullptr;
+    if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
+    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
+    if (auto met = meet_keys(left_keys); !met) return met.error();
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
-        const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
+        const Series& lc = left_keys[p];
         const Series& rc = right_keys_[p];
         // Rows read back from a spill have the narrow type of a wide text.
         if (narrow_varwidth_type(lc.type()) != narrow_varwidth_type(rc.type()))
@@ -1336,8 +1342,6 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                 "right">(left_on_[p], type_name(lc.type()), right_on_[p],
                          type_name(rc.type()));
     }
-    if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
-    const dstd::Vector<Series>& left_keys = at.kept.keys.columns;
 
     const std::int64_t n = left.num_rows();
     const std::int64_t nright = right_.num_rows();
@@ -1923,6 +1927,79 @@ dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
     return dstd::Result<void>{};
 }
 
+// A 64-bit word that no cell of `c` holds, with the top bit clear.
+static std::uint64_t absent_word(const Series& c) {
+    const auto n = static_cast<std::size_t>(c.length());
+    const auto* words = c.data<std::uint64_t>();
+    dstd::Vector<std::uint8_t> seen(n + 1);
+    for (std::size_t i = 0; i < n; ++i)
+        if (words[i] <= n) seen[words[i]] = 1;
+    return static_cast<std::uint64_t>(std::find(seen.begin(), seen.end(), 0) -
+                                      seen.begin());
+}
+
+// The cells of `c`, a column of one 64-bit integer type, as `type`, the other
+// one. A cell that `type` does not hold becomes `absent`.
+static Series as_other_int(const Series& c, TypeId type, std::uint64_t absent) {
+    const auto n = static_cast<std::size_t>(c.length());
+    const auto* words = c.data<std::uint64_t>();
+    dstd::Vector<std::uint64_t> out(n);
+    dstd::Vector<std::uint8_t> valid((n + 7) / 8);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = words[i] >> 63 != 0 ? absent : words[i];
+        if (!c.is_null(static_cast<std::int64_t>(i)))
+            valid[i / 8] |= static_cast<std::uint8_t>(1u << i % 8);
+    }
+    return Series::flat(type, out.data(), c.length(), valid.data());
+}
+
+bool HashJoin::has_own_keys() const {
+    return std::ranges::count(as_double_, 0) == std::ranges::ssize(as_double_);
+}
+
+void HashJoin::swap_form() {
+    std::swap(as_double_, spare_.as_double);
+    std::swap(right_keys_, spare_.keys);
+    std::swap(first_, spare_.first);
+    std::swap(direct_, spare_.direct);
+    std::swap(direct_base_, spare_.direct_base);
+    std::swap(next_, spare_.next);
+}
+
+dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
+    const auto is_int = [](TypeId t) {
+        return t == TypeId::Int64 || t == TypeId::Uint64;
+    };
+    dstd::Vector<std::uint8_t> as_double(left_keys.size());
+    for (std::size_t p = 0; p < left_keys.size(); ++p) {
+        Series& lc = left_keys[p];
+        const Series& rc = right_.columns[static_cast<std::size_t>(
+            index_of<dstd::SharedString>(right_.names, right_on_[p]))];
+        if (lc.type() == rc.type()) continue;
+        if (is_int(lc.type()) && is_int(rc.type())) {
+            if (absent_.empty()) absent_.resize(left_keys.size());
+            if (!absent_[p]) absent_[p] = absent_word(flat(rc));
+            lc = as_other_int(lc, rc.type(), *absent_[p]);
+        } else if (is_int(lc.type()) && rc.type() == TypeId::Float64) {
+            lc = lc.cast(TypeId::Float64);
+        } else if (lc.type() == TypeId::Float64 && is_int(rc.type())) {
+            as_double[p] = 1;
+        }
+    }
+    if (as_double == as_double_) return {};
+    if (as_double == spare_.as_double) {
+        swap_form();
+        return {};
+    }
+    // The keys in their own types stay, so no left chunk indexes them again.
+    if (has_own_keys()) swap_form();
+    as_double_ = std::move(as_double);
+    right_keys_.clear();
+    first_.clear();
+    direct_.clear();
+    return build_index({});
+}
+
 template <class Idx>
 std::size_t HashJoin::joined_bytes(dstd::Span<const std::size_t> columns,
                                    dstd::Span<const Idx> idx) {
@@ -2265,6 +2342,7 @@ dstd::Result<DataFrame> HashJoin::flush_some(
     std::uint64_t bytes) {
     DataFrame out;
     if (!keeps_unmatched_right(how_)) return out;
+    if (!has_own_keys()) swap_form();
     if (left_templates.size() != left_names.size())
         dstd::fatal("join: left templates do not match the left column count");
     bytes = capped_share(bytes);

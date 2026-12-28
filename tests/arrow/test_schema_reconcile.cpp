@@ -11,6 +11,7 @@
 #include <nanoarrow/nanoarrow.h>
 #include <task_result.h>
 
+#include <limits>
 #include <nanoarrow/nanoarrow.hpp>
 
 using namespace dftracer::utils;
@@ -78,6 +79,36 @@ TEST_CASE("a column whose type differs from the locked one goes to _extra") {
               "{\"x\":1.5}");
     }
     other.release(&other);
+}
+
+TEST_CASE("_extra keeps every digit of a double and stays JSON") {
+    const double inf = std::numeric_limits<double>::infinity();
+    const auto text_of = [](double value) {
+        const auto first = one_row("int64", 7, 0.0);
+        const auto second = one_row("float64", 0, value);
+        SchemaReconciler reconciler;
+        reconciler.merge(first.schema());
+        REQUIRE(reconciler.finalize() == 0);
+        ArrowArray out{};
+        REQUIRE(reconciler.reconcile(second.schema(),
+                                     const_cast<ArrowArray*>(second.array()),
+                                     &out) == 0);
+        dstd::String text;
+        {
+            View extra(NANOARROW_TYPE_STRING, out.children[1]);
+            const ArrowStringView v =
+                ArrowArrayViewGetStringUnsafe(&extra.view, 0);
+            text = dstd::String(dstd::StringView(
+                v.data, static_cast<std::size_t>(v.size_bytes)));
+        }
+        out.release(&out);
+        return text;
+    };
+    CHECK(text_of(0.1234567890123) == "{\"x\":0.1234567890123}");
+    CHECK(text_of(9007199254740991.0) == "{\"x\":9007199254740991}");
+    CHECK(text_of(inf) == "{\"x\":9e999}");
+    CHECK(text_of(-inf) == "{\"x\":-9e999}");
+    CHECK(text_of(std::numeric_limits<double>::quiet_NaN()) == "{\"x\":null}");
 }
 
 namespace {

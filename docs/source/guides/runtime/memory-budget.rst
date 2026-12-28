@@ -290,6 +290,11 @@ With other aggregates only, such a part stays in memory, and a group is never sp
 ``list_sorted`` and ``set_union`` keep every value of a group.
 Their result for the group is as large as the group, so the budget cannot bound them.
 ``distinct`` and ``pct`` keep a sketch of fixed size.
+A ``group_by`` that spills finds equal keys by value, also when a key column has two types in two parts of the input.
+It refuses two integers that round to one ``float64`` beside floats.
+A ``distinct`` refuses each integer that no ``float64`` holds beside floats, and NaN beside text or JSON.
+The error names the column. Cast it to one type, or raise the budget when the error says so.
+A sort that spills needs a column of one type.
 A ``group_by`` with dyn aggregates finalizes each spill part under the dyn column names of all of them.
 A plugin node gets the plan's budget, but the host can only ask it for bytes to give back.
 It cannot make the node stay under the budget.

@@ -34,6 +34,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -3756,10 +3757,12 @@ dftracer::utils::dstd::Optional<V> parse_number(
     dftracer::utils::dstd::StringView s) {
     V out{};
     std::from_chars_result res{};
-    if constexpr (std::is_same_v<V, double>)
+    if constexpr (std::is_same_v<V, double>) {
+        if (const auto far = json::infinity_of(s)) return *far;
         res = dftracer::utils::dstd::from_chars_double(s, out);
-    else
+    } else {
         res = dftracer::utils::dstd::from_chars(s, out);
+    }
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size())
         return dftracer::utils::dstd::nullopt;
     return out;

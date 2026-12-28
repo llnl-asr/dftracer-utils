@@ -1865,7 +1865,8 @@ dstd::Vector<dataframe::AggStatePtr> part_ways(dstd::Span<const AggSpec> specs,
 
 }  // namespace
 
-TEST_CASE("float keys with no JSON form join the null group when JSON comes") {
+TEST_CASE(
+    "NaN keys join the null group and infinities do not when JSON comes") {
     constexpr double INF = std::numeric_limits<double>::infinity();
     constexpr double NOT = std::numeric_limits<double>::quiet_NaN();
     const float reals[] = {1.5f,
@@ -1930,7 +1931,7 @@ TEST_CASE("float keys with no JSON form join the null group when JSON comes") {
                     dataframe::agg_sort_groups(*want[0]);
                     const DataFrame w = dataframe::agg_finalize(
                         *want[0], dstd::Vector<dstd::String>{"k", "k2"});
-                    REQUIRE(w.num_rows() == (other == &split ? 4 : 3));
+                    REQUIRE(w.num_rows() == (other == &split ? 6 : 5));
                     for (std::size_t way = 0; way < got.size(); ++way) {
                         CAPTURE(way);
                         dftu_utils_test::ok(dataframe::agg_check(*got[way]));
@@ -1961,10 +1962,11 @@ TEST_CASE("float keys with no JSON form join the null group when JSON comes") {
 }
 
 TEST_CASE("groups joined by JSON keep first-seen order and take more rows") {
-    constexpr double INF = std::numeric_limits<double>::infinity();
-    const double keys[] = {3.5, INF, 2.5, -INF, INF, 2.5};
+    constexpr double NOT = std::numeric_limits<double>::quiet_NaN();
+    const double keys[] = {3.5, NOT, 2.5, 0.0, NOT, 2.5};
+    const std::uint8_t fourth_null = 0b0111;
     const std::int64_t v[] = {1, 2, 4, 8};
-    const Series reals = Series::flat_f64(keys, 4);
+    const Series reals = Series::flat_f64(keys, 4, &fourth_null);
     const Series later = Series::flat_f64(keys + 4, 2);
     const dstd::StringView text[] = {"[0]"};
     const Series json = Series::strings(text).as_json();
@@ -1994,9 +1996,9 @@ TEST_CASE("groups joined by JSON keep first-seen order and take more rows") {
 }
 
 TEST_CASE("a position in a group is refused when JSON joins two groups") {
-    constexpr double INF = std::numeric_limits<double>::infinity();
-    const dstd::Vector<double> two_null{INF, 2.5, -INF};
-    const dstd::Vector<double> one_null{INF, 2.5, 3.5};
+    const dstd::Vector<double> cells{std::numeric_limits<double>::quiet_NaN(),
+                                     2.5, 3.5};
+    const std::uint8_t third_null = 0b011;
     const dstd::Vector<dstd::String> text{"[0]"};
     const Series json = Series::strings(text).as_json();
     const dstd::Vector<std::int64_t> v{1, 2, 4};
@@ -2006,7 +2008,7 @@ TEST_CASE("a position in a group is refused when JSON joins two groups") {
     for (const bool joins : {true, false}) {
         CAPTURE(joins);
         const Series reals =
-            Series::flat_f64((joins ? two_null : one_null).data(), 3);
+            Series::flat_f64(cells.data(), 3, joins ? &third_null : nullptr);
         const dstd::Pair<const Series*, const Series*> floats[] = {
             {&reals, &three}};
         const auto st = fed(specs, floats);
@@ -2029,7 +2031,8 @@ TEST_CASE("a position in a group is refused when JSON joins two groups") {
         const DataFrame same = dataframe::agg_finalize(*st, "k");
         CHECK(same.num_rows() == 3);
         CHECK(same.column("k").type() == TypeId::Float64);
-        CHECK(same.column("k").data<double>()[2] == -INF);
+        CHECK(std::isnan(same.column("k").data<double>()[0]));
+        CHECK(same.column("k").is_null(2));
     }
 }
 

@@ -212,6 +212,9 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     /// Whether write() writes a catalog: an appended file needs a current one
     /// to add to.
     dstd::Result<bool> writes() const;
+    /// Puts the catalog of the file on `held`, as write_on_claim() does.
+    coro::CoroTask<dstd::Result<void>> put_on_claim(
+        trace::index::Claim& held, trace::index::FileCharge* charge);
     /// The paths of the file write() puts, null when it stepped none. The
     /// first call adds the stored catalog of an appended file to them.
     dstd::Result<const CatalogPaths*> written_paths();
@@ -226,8 +229,9 @@ class CatalogFold : public trace::views::detail::UnitlessFold {
     dstd::SharedPtr<dstd::Function<bool()>> stop_;
     /// The paths hold what the stored catalog adds to them.
     bool joined_ = false;
-    /// Set once write_on_claim() ran.
-    dstd::Optional<dstd::Result<void>> written_;
+    /// Set once write_on_claim() ran, with its error.
+    bool written_ = false;
+    dstd::Optional<dstd::Error> write_error_;
     dstd::Map<dstd::String, FileState> files_;
 };
 

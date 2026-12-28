@@ -3,7 +3,12 @@
 #define DFTRACER_UTILS_JSON_FMT_H
 
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/json/json_escape.h>
+
+#include <cmath>
+#include <limits>
 
 namespace dftracer::utils::json {
 
@@ -33,6 +38,29 @@ dstd::String fmt(const A&... a) {
 template <dstd::FixedString S, class... A>
 dstd::FmtResult fmt_to(char* buf, std::size_t cap, const A&... a) {
     return dstd::fmt_to_with<JsonEscape, S>(buf, cap, a...);
+}
+
+/// The number that stands for infinity in a JSON cell. It is valid JSON, which
+/// has no name for infinity, a reader of doubles takes it as one, and as text
+/// it sorts after every other number.
+inline constexpr dstd::StringView INFINITY_TEXT = "9e999";
+
+/// `v` as JSON text in its shortest round-trip form: an infinity is @ref
+/// INFINITY_TEXT with its sign, and NaN is null.
+inline dstd::String double_text(double v) {
+    if (std::isnan(v)) return "null";
+    if (std::isinf(v))
+        return dstd::fmt<"{}{}">(v < 0 ? "-" : "", INFINITY_TEXT);
+    return dstd::double_text(v);
+}
+
+/// The infinity that @ref double_text writes as `text`, if it writes one.
+/// std::from_chars refuses that text on some platforms.
+inline dstd::Optional<double> infinity_of(dstd::StringView text) {
+    const bool is_negative = text.starts_with('-');
+    if (text.substr(is_negative ? 1 : 0) != INFINITY_TEXT) return dstd::nullopt;
+    const double v = std::numeric_limits<double>::infinity();
+    return is_negative ? -v : v;
 }
 
 }  // namespace dftracer::utils::json

@@ -145,6 +145,11 @@ enum class ConcatHow : std::int32_t {
 dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
                                ConcatHow how = ConcatHow::Vertical);
 
+/// The type that `parts`, number columns of two types, have as one column: the
+/// one of Int64 and UInt64 that holds each value of them, else Float64. A part
+/// with rows of nulls only has no say.
+TypeId meet_number_types(dstd::Span<const Series* const> parts);
+
 /// Vertical when every part has the names and column types of the first part,
 /// Diagonal when the parts need aligning. At least one part.
 ConcatHow concat_how_for(dstd::Span<const DataFrame> parts);
@@ -198,10 +203,10 @@ dstd::Result<Series> concat_flat_columns(dstd::Span<const Series* const> parts);
 bool has_json_text(TypeId t);
 
 /// `s` as a JSON column: text quoted and escaped, numbers and bools as their
-/// JSON text, a Float32 as the double it equals; a null, NaN or infinity is
-/// null. A JSON column is shared as is, and a column with no values of any type
-/// is nulls. An InvalidArgument error for values with no JSON form (times,
-/// decimals, binary, nested) and for more text than one column holds.
+/// JSON text, a float as json::double_text writes the double it equals; a null
+/// or NaN is null. A JSON column is shared as is, and a column with no values
+/// of any type is nulls. An InvalidArgument error for values with no JSON form
+/// (times, decimals, binary, nested) and for more text than one column holds.
 dstd::Result<Series> to_json_series(const Series& s);
 
 /// A flat LargeString column of `values`: the bytes are copied once, and the
@@ -246,14 +251,16 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
 /// refusal of a concat over the rows of each frame are those of a concat over
 /// the whole frames. They hold no value of `b`: each column and each child has
 /// a zero or empty value when some of its rows has a value, else nulls, or no
-/// items when it has none. An Int64 column with a negative value has -1. No
-/// rows when `b` has none. Each series has the name of its column, so frames
-/// of equal types give equal bytes.
+/// items when it has none. An Int64 column with a negative value has -1, and a
+/// UInt64 column with a value past INT64_MAX the greatest UInt64. No rows when
+/// `b` has none. Each series has the name of its column, so frames of equal
+/// types give equal bytes.
 DataFrame type_rows(const DataFrame& b);
 
-/// Rows of the types of `like` with a zero or empty value at each level. In
-/// front of a @ref concat they give the result these types and this order of
-/// struct fields when the other parts are cut from frames that met in them.
+/// Rows of the types of `like` with a zero or empty value at each level, but -1
+/// in an Int64 column and the greatest UInt64 in a UInt64 column. In front of a
+/// @ref concat they give the result these types and this order of struct fields
+/// when the other parts are cut from frames that met in them.
 DataFrame full_rows(const DataFrame& like);
 
 /// Hash join `left` with `right` on the key pairs `left_on[i]` = `right_on[i]`

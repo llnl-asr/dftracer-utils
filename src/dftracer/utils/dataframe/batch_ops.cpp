@@ -48,6 +48,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -1016,6 +1017,18 @@ static dstd::Result<DataFrame> topk_raw(const DataFrame& b,
     return take(b, ind);
 }
 
+TypeId meet_number_types(dstd::Span<const Series* const> parts) {
+    dstd::Vector<const Series*> ints;
+    for (const Series* c : parts) {
+        if (c->length() > 0 && c->null_count() == c->length()) continue;
+        if (c->type() != TypeId::Int64 && c->type() != TypeId::Uint64)
+            return TypeId::Float64;
+        ints.push_back(c);
+    }
+    return ints.empty() ? TypeId::Float64
+                        : meet_int_types(ints).value_or(TypeId::Float64);
+}
+
 dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats);
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child);
@@ -1823,8 +1836,8 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     auto all_null = [](const Series& m) {
         return m.length() > 0 && m.null_count() == m.length();
     };
-    // Parts of different number types widen to Float64, as the diagonal
-    // concat does; any other mix of types stays an error.
+    // Parts of different number types meet as in the diagonal concat; any
+    // other mix of types stays an error.
     {
         bool numbers = true;
         bool differ = false;
@@ -1836,11 +1849,14 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             if (!first) first = &m;
         }
         if (differ && numbers) {
+            dstd::Vector<const Series*> cells;
+            for (const Series& m : mats) cells.push_back(&m);
+            // type_rows() sees the values of a column, not of its children.
+            const TypeId wide =
+                child ? TypeId::Float64 : meet_number_types(cells);
             dstd::Vector<Series> widened;
             for (const Series& m : mats)
-                widened.push_back(m.type() == TypeId::Float64
-                                      ? m.share()
-                                      : m.cast(TypeId::Float64));
+                widened.push_back(m.type() == wide ? m.share() : m.cast(wide));
             dstd::Vector<const Series*> ptrs;
             for (const Series& w : widened) ptrs.push_back(&w);
             return concat_columns(ptrs);
@@ -2524,9 +2540,12 @@ dstd::Result<Series> to_json_series(const Series& s) {
     dstd::Result<Series> text =
         build_string_series(n, [&](std::int64_t i, dstd::String& cell) {
             if (flat.is_null(i)) return false;
-            // NaN and infinities have no JSON form.
-            if (is_float_id(t) && !std::isfinite(cell_f64(flat.handle(), i)))
-                return false;
+            if (is_float_id(t)) {
+                const double v = cell_f64(flat.handle(), i);
+                if (std::isnan(v)) return false;
+                cell = json::double_text(v);
+                return true;
+            }
             cell = scalar_cell_to_string(flat, i);
             return true;
         });
@@ -2593,6 +2612,15 @@ dstd::Result<DiagonalSchema> diagonal_schema(
             ColumnKind& k = kinds[idx.find(p->names[c])->second];
             k = wide_type_of(k, {col.type(), col.is_json()}).value_or(k);
         }
+    // type_rows() sees the values of a column, not of its fields.
+    for (const auto& [name, at] : idx) {
+        if (rows || kinds[at].type != TypeId::Float64) continue;
+        dstd::Vector<const Series*> cells;
+        for (const DataFrame* p : parts)
+            for (std::size_t c = 0; c < p->names.size(); ++c)
+                if (p->names[c] == name) cells.push_back(&p->columns[c]);
+        kinds[at].type = meet_number_types(cells);
+    }
     for (const ColumnKind& k : kinds) {
         out.types.push_back(k.type);
         out.json.push_back(k.json);
@@ -2726,7 +2754,8 @@ ConcatHow concat_how_for(dstd::Span<const DataFrame> parts) {
             parts[i].columns.size() != parts[0].columns.size())
             return ConcatHow::Diagonal;
         for (std::size_t c = 0; c < parts[0].columns.size(); ++c)
-            if (parts[i].columns[c].type() != parts[0].columns[c].type())
+            if (parts[i].columns[c].type() != parts[0].columns[c].type() ||
+                parts[i].columns[c].is_json() != parts[0].columns[c].is_json())
                 return ConcatHow::Diagonal;
     }
     return ConcatHow::Vertical;

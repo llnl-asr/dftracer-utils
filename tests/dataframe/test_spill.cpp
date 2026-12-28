@@ -38,6 +38,7 @@
 #include <testing_utilities.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -191,12 +192,21 @@ TEST_SUITE("spill") {
             std::size_t writer_bytes = 0;
             std::size_t reader_bytes = 0;
         };
+        // A read that is done can still hold its morsel for a moment.
+        const auto settled_live = [] {
+            std::size_t least = dftu_utils_test::live();
+            for (int i = 0; i < 20; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                least = std::min(least, dftu_utils_test::live());
+            }
+            return least;
+        };
         const auto held = [&](dstd::CStringView mode) {
             const dftu_utils_test::ScopedEnv env(
                 "DFTRACER_UTILS_SPILL_COMPRESS", mode);
             const auto dir = make_dir();
             Held held_now;
-            std::size_t before = dftu_utils_test::live();
+            std::size_t before = settled_live();
             dstd::Vector<spill::Writer> writers;
             for (int f = 0; f < FILES; ++f) {
                 writers.push_back(open_writer(dir->run_path(f)));
@@ -205,16 +215,16 @@ TEST_SUITE("spill") {
                     writers.back().max_compressed_bytes();
                 CHECK((stored > SLACK / FILES) == (mode == "on"));
             }
-            held_now.writer_bytes = dftu_utils_test::live() - before;
+            held_now.writer_bytes = settled_live() - before;
             for (spill::Writer& w : writers) dftu_utils_test::ok(w.close());
             writers = dstd::Vector<spill::Writer>();
-            before = dftu_utils_test::live();
+            before = settled_live();
             dstd::Vector<dstd::UniquePtr<spill::Reader>> readers;
             for (int f = 0; f < FILES; ++f) {
                 readers.push_back(open_reader(dir->run_path(f)));
                 REQUIRE(run(readers.back()->next(0)).has_value());
             }
-            held_now.reader_bytes = dftu_utils_test::live() - before;
+            held_now.reader_bytes = settled_live() - before;
             return held_now;
         };
         held("off");  // starts the runtime
@@ -1031,12 +1041,15 @@ TEST_SUITE("spill errors") {
     }
 
     TEST_CASE("a spool splits a write that cannot reserve a whole block") {
-        constexpr std::int64_t ROWS = (1 << 17) + 1;
+        // A write asks for 24 MiB, so the few MiB that other threads give back
+        // under the cap are not enough for a whole block.
+        constexpr std::int64_t ROWS = (1 << 20) + 1;
+        constexpr std::size_t ROOM = 8 << 20;
         dstd::Vector<double> values(2 * ROWS);
         for (std::int64_t i = 0; i < 2 * ROWS; ++i)
             values[i] = static_cast<double>(i);
         const auto both = Series::flat_f64(values.data(), 2 * ROWS);
-        for (const std::uint64_t budget : {1, 2 << 20}) {
+        for (const std::uint64_t budget : {1, 16 << 20}) {
             spill::Spool spool(budget);
             const auto add = [&](std::int64_t start) {
                 dstd::Vector<Series> cols;
@@ -1045,7 +1058,7 @@ TEST_SUITE("spill errors") {
             };
             add(0);
             {
-                const CapGuard cap(cap_with(5 << 19));
+                const CapGuard cap(cap_with(ROOM));
                 REQUIRE(dftu_utils_test::ok(spool.spill()) > 0);
                 add(ROWS);
             }

@@ -15,6 +15,8 @@ from dftracer.utils import DataFrame, Series  # noqa: E402
 from dftracer.utils.dask import DaskFrame, _frame  # noqa: E402
 from dftracer.utils.errors import DFTUtilsValueError  # noqa: E402
 
+from .common import PEAK_SOURCE  # noqa: E402
+
 LEAVES = [
     (pa.bool_(), True),
     (pa.int32(), 1),
@@ -252,13 +254,10 @@ def test_the_type_rows_do_not_carry_the_cells():
 )
 def test_a_dictionary_of_one_long_value_is_not_expanded(value, codes):
     """Half a million codes over one value, 0.5 GB or more when each code gets its own copy."""
-    code = (
-        "import resource, sys\n"
+    code = PEAK_SOURCE + (
         "import pyarrow as pa\n"
         "from dftracer.utils import DataFrame\n"
         "from dftracer.utils.dask import _frame\n"
-        "def peak(): return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "scale = 1 if sys.platform == 'darwin' else 1024\n"
         f"values = pa.array({value})\n"
         f"codes = pa.array([0] * 500_000, pa.{codes}())\n"
         "v = pa.DictionaryArray.from_arrays(codes, values)\n"
@@ -266,7 +265,7 @@ def test_a_dictionary_of_one_long_value_is_not_expanded(value, codes):
         "for read in (_frame._types, lambda f: f.partition_id('v', 4)):\n"
         "    base = peak()\n"
         "    read(f)\n"
-        "    print((peak() - base) * scale)\n"
+        "    print(peak() - base)\n"
     )
     done = subprocess.run(
         [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True

@@ -26,6 +26,8 @@ from dftracer.utils.index import Indexer  # noqa: E402
 from dftracer.utils.runtime import worker_share  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
+from .common import PEAK_SOURCE  # noqa: E402
+
 
 def frame(n=10):
     return DataFrame.from_dict(
@@ -517,22 +519,14 @@ def test_a_sink_over_a_table_with_raw_columns_reads_back_equal(tmp_path, kind):
 _SINK_BUDGET = 32 << 20
 _SINK_PEAK_FACTOR = 8
 
-_STREAM_SCRIPT = textwrap.dedent(
+_STREAM_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
-    import resource, sys
     from dftracer.utils import DataFrame, col
     from dftracer.utils.trace import TraceViewer
     kind, path, out, budget = sys.argv[1:5]
     plan = TraceViewer(path).lazy().memory_budget(int(budget))
     if kind == "records":
         plan = plan.filter(col("i") >= 0)
-    def peak():
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
     DataFrame.from_dict({"i": [1]}).write_table(out + ".warm.pfw.gz")
     before = peak()
     summary = plan.sink_table(out) if kind == "records" else plan.sink_trace(out)
@@ -616,19 +610,12 @@ def test_an_events_sink_holds_memory_bounded_by_the_budget(tmp_path):
     assert after - before < _EVENTS_PEAK_FACTOR * _SINK_BUDGET
 
 
-_SLOW_STREAM_SCRIPT = textwrap.dedent(
+_SLOW_STREAM_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
-    import resource, sys, time
+    import time
     from dftracer.utils.trace import TraceViewer
     path, budget = sys.argv[1:3]
     plan = TraceViewer(path).lazy().memory_budget(int(budget))
-    def peak():
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
     before = peak()
     rows = 0
     for frame in plan.stream():
@@ -1167,20 +1154,12 @@ def test_a_killed_partitioned_write_leaves_nothing_at_the_target(tmp_path):
     assert TraceViewer(str(target)).collect().num_rows == 1
 
 
-_PARTITION_SCRIPT = textwrap.dedent(
+_PARTITION_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
-    import resource, sys
     from dftracer.utils import DataFrame, col
     from dftracer.utils.trace import TraceViewer
     path, out, budget = sys.argv[1:4]
     plan = TraceViewer(path).lazy().memory_budget(int(budget)).filter(col("i") >= 0)
-    def peak():
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
     DataFrame.from_dict({"i": [1]}).write_table(out + ".warm.pfw.gz")
     before = peak()
     summary = plan.sink_table(out, partition_by=["k"])

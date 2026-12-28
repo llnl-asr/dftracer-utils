@@ -119,6 +119,8 @@ dstd::String text_of(const RowSetFold::Value& v) {
                 return x ? "true" : "false";
             else if constexpr (std::is_same_v<T, dstd::String>)
                 return dstd::String(x);
+            else if constexpr (std::is_same_v<T, double>)
+                return dstd::exact_fixed_text(x);
             else
                 return dstd::to_string(x);
         },

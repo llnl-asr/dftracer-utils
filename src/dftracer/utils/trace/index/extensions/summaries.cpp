@@ -214,8 +214,10 @@ bool CountsQuery::may_match_counts(const CountsBuilder::Map& counts) const {
             return false;
         case ExtensionOp::Ne:
             // A granule whose only value is the operand holds no event != it.
-            return !(counts.size() == 1 && counts.count(texts_.front()) > 0);
+            return shared_text_ ||
+                   !(counts.size() == 1 && counts.count(texts_.front()) > 0);
         case ExtensionOp::NotIn:
+            if (shared_text_) return true;
             for (const auto& entry : counts)
                 if (!listed(entry.first)) return true;
             return false;
@@ -227,11 +229,12 @@ bool CountsQuery::may_match_counts(const CountsBuilder::Map& counts) const {
 bool CountsQuery::all_match_counts(const CountsBuilder::Map& counts) const {
     switch (op_) {
         case ExtensionOp::Eq:
-            return counts.size() == 1 && counts.count(texts_.front()) > 0;
+            return !shared_text_ && counts.size() == 1 &&
+                   counts.count(texts_.front()) > 0;
         case ExtensionOp::Ne:
             return counts.count(texts_.front()) == 0;
         case ExtensionOp::In:
-            if (counts.empty()) return false;
+            if (shared_text_ || counts.empty()) return false;
             for (const auto& entry : counts)
                 if (!listed(entry.first)) return false;
             return true;
@@ -616,20 +619,27 @@ dstd::UniquePtr<BloomQuery> BloomSummary::compile_bloom(
 dstd::UniquePtr<CountsQuery> CountsSummary::compile_counts(
     const ExtensionLeaf& leaf) const {
     dstd::Vector<dstd::String> texts;
+    // The text of a fraction has six decimals, so near fractions share it.
+    bool shared_text = false;
+    const auto add = [&](const ExtensionValue& v) {
+        texts.push_back(value_text(v));
+        if (v.kind == ExtensionValue::Kind::Double && std::trunc(v.f) != v.f)
+            shared_text = true;
+    };
     switch (leaf.op) {
         case ExtensionOp::Eq:
         case ExtensionOp::Ne:
-            texts.push_back(value_text(leaf.value));
+            add(leaf.value);
             break;
         case ExtensionOp::In:
         case ExtensionOp::NotIn:
-            for (const auto& item : leaf.items)
-                texts.push_back(value_text(item));
+            for (const auto& item : leaf.items) add(item);
             break;
         default:
             return nullptr;
     }
-    return dstd::make_unique<CountsQuery>(leaf.op, std::move(texts));
+    return dstd::make_unique<CountsQuery>(leaf.op, std::move(texts),
+                                          shared_text);
 }
 
 dstd::UniquePtr<PostingsQuery> PostingsSummary::compile_postings(

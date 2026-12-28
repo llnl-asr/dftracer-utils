@@ -239,8 +239,10 @@ class BloomQuery final : public ExtensionQuery {
 /// An equality, not-equal, `in` or `not in` leaf against value counts.
 class CountsQuery final : public ExtensionQuery {
    public:
-    CountsQuery(ExtensionOp op, dstd::Vector<dstd::String> texts)
-        : op_(op), texts_(std::move(texts)) {}
+    /// `shared_text` when a text may stand for more than one value.
+    CountsQuery(ExtensionOp op, dstd::Vector<dstd::String> texts,
+                bool shared_text)
+        : op_(op), shared_text_(shared_text), texts_(std::move(texts)) {}
 
     bool may_match(dstd::StringView payload) const override;
     bool file_may_match(dstd::StringView) const override { return true; }
@@ -259,6 +261,7 @@ class CountsQuery final : public ExtensionQuery {
     bool listed(dstd::StringView value) const;
 
     ExtensionOp op_;
+    bool shared_text_;
     dstd::Vector<dstd::String> texts_;
 };
 

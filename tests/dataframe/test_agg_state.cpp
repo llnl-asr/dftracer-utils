@@ -3108,6 +3108,78 @@ TEST_CASE("a text count meets numbers as JSON text through serialize") {
     }
 }
 
+namespace {
+
+// The items of the one list in `lists`, one a line; approx_top_k gives each
+// value with its count.
+dstd::String item_lines(const Series& lists) {
+    const Series items = lists.child(0);
+    const bool counted = items.type() == TypeId::Struct;
+    const Series values = counted ? items.child(0) : lists.child(0);
+    dstd::String out;
+    for (std::int64_t i = 0; i < values.length(); ++i) {
+        out += values.string_at(i);
+        if (counted)
+            dstd::fmt_append<" {}">(out,
+                                    items.child(1).data<std::uint64_t>()[i]);
+        out += '\n';
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("floats that six decimals round to one stay apart") {
+    const dstd::Vector<double> reals{1e-7,      2e-7,  1e-7, 0.1234567,
+                                     0.1234568, 1e300, 0.5};
+    const auto n = static_cast<std::int64_t>(reals.size());
+    const dstd::Vector<std::int64_t> zero(reals.size(), 0);
+    const Series k = Series::flat_i64(zero.data(), n);
+    const Series x = Series::flat_f64(reals.data(), n);
+    const dstd::Vector<AggSpec> specs{
+        AggSpec{AggOp::Distinct, 0, "n"},
+        AggSpec{AggOp::ArgMin, 0, "low", 0.0, 0},
+        AggSpec{AggOp::ListSorted, 0, "sorted", 0.0, 0},
+        AggSpec{AggOp::Sample, 0, "sample", 100.0},
+        AggSpec{AggOp::ApproxTopK, 0, "top", 10.0}};
+    const dstd::Pair<const Series*, const Series*> part[] = {{&k, &x}};
+    for (const auto& st : fold_ways(specs, part)) {
+        const DataFrame r = dataframe::agg_finalize(*st, "k");
+        REQUIRE(r.num_rows() == 1);
+        CHECK(r.column("n").data<std::int64_t>()[0] == 6);
+        CHECK(r.column("low").string_at(0) == dstd::double_text(1e-7));
+        for (const dstd::StringView list : {"sorted", "sample", "top"}) {
+            CAPTURE(list);
+            const dstd::String text = item_lines(r.column(list));
+            CAPTURE(text);
+            for (const double v : reals)
+                CHECK(text.find(dstd::exact_fixed_text(v)) !=
+                      dstd::StringView::npos);
+        }
+    }
+}
+
+TEST_CASE("approx_top_k counts a float once in parts of every type") {
+    const float narrow[] = {0.1f};
+    const double wide[] = {static_cast<double>(0.1f), 1e-7};
+    const dstd::Vector<dstd::String> text{dstd::double_text(2e-7), "[1]"};
+    const std::int64_t ones[] = {1, 1};
+    const Series one = Series::flat_i64(ones, 1);
+    const Series two = Series::flat_i64(ones, 2);
+    const Series f32 = Series::flat(TypeId::Float32, narrow, 1);
+    const Series f64 = Series::flat_f64(wide, 2);
+    const Series json = Series::strings(text).as_json();
+    const dstd::Vector<AggSpec> specs{AggSpec{AggOp::ApproxTopK, 0, "top", 10}};
+    const dstd::Pair<const Series*, const Series*> parts[] = {
+        {&one, &f32}, {&one, &f32}, {&two, &f64}, {&two, &json}};
+    in_every_order(specs, parts, [&](auto, dataframe::AggState& st) {
+        const DataFrame r = dataframe::agg_finalize(st, "k");
+        REQUIRE(r.num_rows() == 1);
+        CHECK(item_lines(r.column("top")) ==
+              "0.10000000149011612 3\n1e-07 1\n2e-07 1\n[1] 1\n");
+    });
+}
+
 TEST_CASE("arg_max and arg_min compare integers and floats by value") {
     const dstd::Vector<std::int64_t> zero{0, 0};
     const dstd::Vector<std::int64_t> ints{1, 2};

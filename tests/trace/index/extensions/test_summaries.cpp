@@ -193,6 +193,50 @@ TEST_SUITE("summaries") {
         CHECK(PostingsBuilder::decode(pp).size() == 3);
     }
 
+    TEST_CASE("counts prove nothing of floats that share a text") {
+        // Their text in the counts has six decimals: one text for each pair.
+        const double pairs[][2] = {{1e-7, 2e-7}, {0.5000001, 0.5}};
+        const CountsSummary counts(4096, 0);
+        for (const auto& [held, other] : pairs) {
+            CAPTURE(other);
+            const auto series = Series::flat(TypeId::Float64, &held, 1);
+            auto b = counts.builder(TypeId::Float64);
+            b->set_observed(1);
+            REQUIRE(b->add(series));
+            const auto payload = payload_of(*b);
+            const auto stored = kinds::decode_counts(payload);
+            REQUIRE(stored.has_value());
+            REQUIRE(stored->compressed.has_value());
+            const auto map = CountsBuilder::decompress(
+                stored->compressed->data(), stored->compressed->size());
+
+            auto listed = leaf(ExtensionOp::NotIn, {});
+            const ExtensionValue items[] = {int_value(7), double_value(other)};
+            listed.items = items;
+            CHECK(may(counts, TypeId::Float64, listed, payload));
+            listed.op = ExtensionOp::In;
+            CHECK(!counts.compile_counts(listed)->all_match_counts(map));
+            const auto ne = leaf(ExtensionOp::Ne, double_value(other));
+            CHECK(may(counts, TypeId::Float64, ne, payload));
+            const auto eq = leaf(ExtensionOp::Eq, double_value(other));
+            CHECK(!counts.compile_counts(eq)->all_match_counts(map));
+
+            // A text that is not in the counts is still a proof.
+            const auto far = double_value(0.25);
+            CHECK(!may(counts, TypeId::Float64, leaf(ExtensionOp::Eq, far),
+                       payload));
+            CHECK(counts.compile_counts(leaf(ExtensionOp::Ne, far))
+                      ->all_match_counts(map));
+        }
+        // An integral number has a text of its own.
+        const double two = 2.0;
+        auto b = counts.builder(TypeId::Float64);
+        b->set_observed(1);
+        REQUIRE(b->add(Series::flat(TypeId::Float64, &two, 1)));
+        CHECK(!may(counts, TypeId::Float64,
+                   leaf(ExtensionOp::Ne, double_value(2.0)), payload_of(*b)));
+    }
+
     TEST_CASE("a number leaf probes the text of a string path") {
         const dstd::String values[] = {"7", "x"};
         const auto series = Series::strings(values);

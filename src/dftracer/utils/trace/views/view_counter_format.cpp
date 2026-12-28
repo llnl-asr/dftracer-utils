@@ -27,7 +27,7 @@ void append_number(double v, dstd::String& out) {
         v > -9.0e15) {
         out += dstd::to_string(static_cast<std::int64_t>(v));
     } else {
-        out += dstd::to_string(v);
+        out += dstd::exact_fixed_text(v);
     }
 }
 

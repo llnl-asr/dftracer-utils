@@ -4,6 +4,7 @@
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
 
 namespace dftracer::utils::domains::server {
@@ -228,7 +229,7 @@ void append_cell(simdjson::builder::string_builder& b,
             return;
         }
         case TypeId::Float64:
-            b.append_raw(dstd::to_string(col.data<double>()[r]));
+            b.append_raw(dstd::exact_fixed_text(col.data<double>()[r]));
             return;
         default:
             b.append_raw("null");

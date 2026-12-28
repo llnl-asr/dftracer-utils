@@ -236,6 +236,24 @@ inline String fixed_text(double v) {
     return end ? String(buf, end) : String();
 }
 
+/// `v` with six decimals (@ref fixed_text) when that text reads back as `v`,
+/// else in shortest round-trip form (@ref double_text), so two numbers never
+/// share a text.
+inline String exact_fixed_text(double v) {
+    const double millionths = std::nearbyint(v * 1e6);
+    const double size = std::fabs(millionths);
+    // From 2^53 millionths on, doubles are more than a millionth apart.
+    if (millionths / 1e6 == v || !(size < 0x1p53)) return fixed_text(v);
+    // From 2^51 on, the product can round to the millionth next to the text.
+    if (size >= 0x1p51) {
+        String text = fixed_text(v);
+        double read = 0;
+        from_chars_double(text, read);
+        if (read == v) return text;
+    }
+    return double_text(v);
+}
+
 /// `v` with `precision` significant digits, as printf("%.*g") gives it: the
 /// shorter of fixed and scientific notation, trailing zeros removed.
 inline char* to_chars_general(char* first, char* last, double v,

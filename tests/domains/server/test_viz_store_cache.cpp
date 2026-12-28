@@ -415,13 +415,19 @@ dstd::Map<dstd::String, std::uint64_t> stat_counts(dstd::StringView body,
     return out;
 }
 
-// The fingerprint of a folder whose summary grouped by the arg hash.
-dstd::String arg_hash_fingerprint(const TraceIndex& index) {
+// The fingerprint an older server gave the folder: `marker` names what its
+// stored values mean, and the oldest, which grouped by the arg hash, had none.
+dstd::String older_fingerprint(const TraceIndex& index,
+                               dstd::StringView marker) {
     dstd::String bytes;
     const auto put = [&bytes](auto v) {
         bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
     };
     put(VIZ_SUMMARY_FORMAT_VERSION);
+    if (!marker.empty()) {
+        put(std::uint64_t{marker.size()});
+        bytes.append(marker);
+    }
     put(static_cast<std::uint32_t>(index.time_metric()));
     put(std::uint64_t{index.record_schema().params_hash()});
     put(index.global_min_timestamp_us());
@@ -512,23 +518,26 @@ TEST_SUITE("viz_store_cache") {
         }
     }
 
-    TEST_CASE("a summary that grouped by the arg hash is built again") {
-        const Folder f = make_fhash_folder("viz_fhash_old_summary");
-        dstd::String fingerprint;
-        {
-            FolderServer server(f.directory, f.index_dir);
-            server.request(FHASH_STATS);
-            REQUIRE(server.summary_computes() == 1);
-            fingerprint = arg_hash_fingerprint(server.index());
-        }
-        store_arg_hash_summary(f, fingerprint);
-        trace::index::release_all_roots();
+    TEST_CASE("a summary of an older server is built again") {
+        for (const dstd::StringView marker : {"", "fhash=path"}) {
+            CAPTURE(marker);
+            const Folder f = make_fhash_folder("viz_fhash_old_summary");
+            dstd::String fingerprint;
+            {
+                FolderServer server(f.directory, f.index_dir);
+                server.request(FHASH_STATS);
+                REQUIRE(server.summary_computes() == 1);
+                fingerprint = older_fingerprint(server.index(), marker);
+            }
+            store_arg_hash_summary(f, fingerprint);
+            trace::index::release_all_roots();
 
-        FolderServer server(f.directory, f.index_dir);
-        const auto counts = stat_counts(server.request(FHASH_STATS), true);
-        CHECK(server.summary_computes() == 1);
-        CHECK(counts.count("R") == 1);
-        CHECK(counts.count("A") == 0);
+            FolderServer server(f.directory, f.index_dir);
+            const auto counts = stat_counts(server.request(FHASH_STATS), true);
+            CHECK(server.summary_computes() == 1);
+            CHECK(counts.count("R") == 1);
+            CHECK(counts.count("A") == 0);
+        }
     }
 
     TEST_CASE("summary is served from the store on restart without compute") {

@@ -64,6 +64,7 @@ jobs:
               - '.github/workflows/sanitizers.yml'
               - '.github/workflows/full.yml'
               - '.github/workflows/linux-tests.yml'
+              - '.github/workflows/naming.yml'
               - '.github/workflows/package.yml'
               - '.github/actions/**'
               - 'scripts/**'
@@ -138,6 +139,11 @@ jobs:
 
       - name: Diff the plugin ABI manifest against the newest tag
         run: python3 scripts/check_plugin_abi_manifest_diff.py
+
+  naming:
+    needs: changes
+    if: (needs.changes.outputs.native == 'true' || github.event_name == 'push') && needs.changes.outputs.full != 'true'
+    uses: ./.github/workflows/naming.yml
 
   linux-tests:
     needs: [changes, web]
@@ -298,7 +304,7 @@ jobs:
   # skipped; a job that got no machine is "abandoned", which GitHub does not show as red.
   summary:
     name: Summary
-    needs: [changes, abi-manifest, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
+    needs: [changes, abi-manifest, naming, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
     if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -1,0 +1,38 @@
+name: Naming
+
+# The Linux test jobs leave the ctest `naming` out; the macOS one runs it.
+on:
+  workflow_call:
+
+env:
+  UV_HTTP_RETRIES: 6
+
+jobs:
+  naming:
+    name: Names in the public headers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          # Not the key of the test jobs: this configure step fetches less.
+          key: cpmsource-naming-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+            cpmsource-naming-v1-
+            cpmsource-lite-v1-
+
+      - name: Configure, for the generated headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev libsqlite3-dev pkg-config
+          cmake --preset tests -DDFTRACER_UTILS_BUILD_PYTHON=OFF -DDFTRACER_UTILS_TESTS=OFF -DDFTRACER_UTILS_ENABLE_VECTORSCAN=OFF
+
+      - name: Check the names
+        run: scripts/check_naming.sh . build/build-tests --all

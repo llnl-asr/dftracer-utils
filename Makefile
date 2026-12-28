@@ -3,7 +3,7 @@
         docker-test-gcc12 docker-test-latest
 
 RUN_TY ?= 0
-PYTEST_PARALLEL ?= -n auto --maxprocesses 4 --dist loadfile
+PYTEST_ARGS ?=
 
 # Detect build system
 BUILD_GENERATOR := $(shell command -v ninja >/dev/null 2>&1 && echo "Ninja" || echo "Unix Makefiles")
@@ -81,7 +81,7 @@ test-py:
 	@python3 -m venv .venv_test_py
 	@.venv_test_py/bin/pip install --upgrade pip setuptools wheel
 	@.venv_test_py/bin/pip install -e .[dev]
-	@.venv_test_py/bin/pytest tests/python -v $(PYTEST_PARALLEL)
+	@.venv_test_py/bin/python scripts/run_python_tests.py tests/python -v $(PYTEST_ARGS)
 	@if [ "$(RUN_TY)" = "1" ]; then \
 		$(TY) check --python "$$(pwd)/.venv_test_py/bin/python" python/; \
 	fi
@@ -100,7 +100,7 @@ test-single:
 	@.venv_test_single/bin/pip install --upgrade pip setuptools wheel
 	@$(if $(BUILD_JOBS),CMAKE_BUILD_PARALLEL_LEVEL=$(BUILD_JOBS) ).venv_test_single/bin/pip install -e .[dev] --config-settings=cmake.define.DFTRACER_UTILS_SINGLE_LIBRARY=ON --config-settings=build-dir='build/{wheel_tag}-single'
 	@cmake -DEXTENSION="$$(.venv_test_single/bin/python -c 'import dftracer.utils.dftracer_utils_ext as m; print(m.__file__)')" -DTOOL=build/build-tests-single/bin/dftracer_info -P cmake/scripts/check_single_library.cmake
-	@.venv_test_single/bin/pytest tests/python -v $(PYTEST_PARALLEL)
+	@.venv_test_single/bin/python scripts/run_python_tests.py tests/python -v $(PYTEST_ARGS)
 	@rm -rf .venv_test_single
 	@echo "Single library tests completed successfully!"
 

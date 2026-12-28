@@ -1389,7 +1389,25 @@ foreach(test_file ${TEST_BINARY_SOURCES})
     target_link_libraries(${target_name} PRIVATE --coverage)
   endif()
 
-  add_test(NAME ${bin_exec} COMMAND ${target_name})
+  set(test_names ${bin_exec})
+  if(bin_exec STREQUAL "binaries/test_nested_inputs")
+    # Under Valgrind each run of a tool takes seconds, too long in all for one
+    # time limit, so the first case, over refused files, runs in a part for each
+    # tool.
+    add_test(NAME ${bin_exec} COMMAND ${target_name} --order-by=file --first=2
+                                      --last=100000)
+    set(part 1)
+    foreach(subcase "--subcase=dftracer_event_count" "--subcase=dftracer_view"
+                    "--subcase-exclude=dftracer_event_count,dftracer_view")
+      set(part_name ${bin_exec}_part${part})
+      add_test(NAME ${part_name} COMMAND ${target_name} --order-by=file
+               --first=1 --last=1 "${subcase}" --subcase-filter-levels=1)
+      list(APPEND test_names ${part_name})
+      math(EXPR part "${part} + 1")
+    endforeach()
+  else()
+    add_test(NAME ${bin_exec} COMMAND ${target_name})
+  endif()
 
   # Integration tests need more time (server startup + HTTP requests), and
   # each spawns the tool binaries under coverage instrumentation, so the whole
@@ -1405,7 +1423,7 @@ foreach(test_file ${TEST_BINARY_SOURCES})
      OR bin_exec STREQUAL "binaries/test_dftracer_genesis_gen_dist_mpi")
     set(integration_test_timeout 600)
   endif()
-  set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${integration_test_timeout})
+  set_tests_properties(${test_names} PROPERTIES TIMEOUT ${integration_test_timeout})
 
   # Pass binary paths so tests can find them
   if(bin_exec STREQUAL "binaries/test_dftracer_server")
@@ -1445,7 +1463,7 @@ foreach(test_file ${TEST_BINARY_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_VIEW_PATH=$<TARGET_FILE:dftracer_view>;DFTRACER_UTILS_CSV_SINK_PLUGIN=$<TARGET_FILE:csv_sink_plugin>")
   elseif(bin_exec STREQUAL "binaries/test_nested_inputs")
-    set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
+    set_tests_properties(${test_names} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_INDEX_PATH=$<TARGET_FILE:dftracer_index>;DFTRACER_UTILS_EVENT_COUNT_PATH=$<TARGET_FILE:dftracer_event_count>;DFTRACER_UTILS_INFO_PATH=$<TARGET_FILE:dftracer_info>;DFTRACER_UTILS_STATS_PATH=$<TARGET_FILE:dftracer_stats>;DFTRACER_UTILS_SPLIT_PATH=$<TARGET_FILE:dftracer_split>;DFTRACER_UTILS_COMPARATOR_PATH=$<TARGET_FILE:dftracer_comparator>;DFTRACER_UTILS_REPLAY_PATH=$<TARGET_FILE:dftracer_replay>;DFTRACER_UTILS_VALIDATE_PATH=$<TARGET_FILE:dftracer_validate>;DFTRACER_UTILS_VIEW_PATH=$<TARGET_FILE:dftracer_view>")
   elseif(bin_exec STREQUAL "binaries/test_dftracer_replay")
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT

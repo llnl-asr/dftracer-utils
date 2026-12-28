@@ -7,11 +7,15 @@ dataframe/test_group_kept_part6	1130.0
 dataframe/test_group_kept_part5	1070.0
 dataframe/test_group_kept_part1	1000.0
 dataframe/test_group_kept_part4	950.0
+binaries/test_nested_inputs_part3	800.0
 dataframe/test_group_kept_part7	740.0
 store/test_crash	711.0
+binaries/test_nested_inputs_part2	700.0
 trace/index/test_big_member_reads	572.3
 binaries/test_dftracer_view	571.5
+binaries/test_nested_inputs_part1	500.0
 dataframe/test_groupby_scale	418.7
+binaries/test_nested_inputs	400.0
 trace/reader/test_trace_reader	368.6
 yaml/test_line_index	318.0
 binaries/test_dftracer_comparator	294.4
@@ -52,7 +56,6 @@ trace/views/test_view_duql	71.4
 dstd/test_string_intern	65.7
 dataframe/test_lazy_asof_interval	63.3
 memory/test_debug_system	63.1
-binaries/test_nested_inputs	62.8
 fileio/test_gzip_line_writer	62.2
 yaml/test_records	59.1
 trace/views/test_view_index_grow	55.1

@@ -428,6 +428,43 @@ class RaggedSource : public Source {
     }
 };
 
+// Gives one morsel of no rows.
+class NoRowSource : public Source {
+   public:
+    dftracer::utils::dataframe::Schema schema() const override {
+        const std::int64_t zero = 0;
+        dftracer::utils::dataframe::Schema out;
+        out.fields = {dftracer::utils::dataframe::Field{
+            "a", Series::flat_i64(&zero, 1).data_type(), true}};
+        return out;
+    }
+    dstd::Result<dftracer::utils::dataframe::ScanResult> scan(
+        const dftracer::utils::dataframe::ScanRequest& req) const override {
+        dftracer::utils::dataframe::ScanResult r;
+        r.cursor = dstd::make_unique<None>();
+        r.filters.assign(req.filters.size(),
+                         dftracer::utils::dataframe::Pushed::No);
+        return r;
+    }
+
+   private:
+    class None : public Cursor {
+       public:
+        coro::CoroTask<MorselResult> next(std::int64_t) override {
+            if (done_) co_return MorselResult(dstd::nullopt);
+            done_ = true;
+            const std::int64_t none = 0;
+            Morsel m;
+            m.columns.push_back(Series::flat_i64(&none, 0));
+            m.rows = 0;
+            co_return MorselResult(std::move(m));
+        }
+
+       private:
+        bool done_ = false;
+    };
+};
+
 // Gives one morsel of 3 rows and records what the last scan was told.
 class WholeProbe : public Source {
    public:
@@ -3257,6 +3294,14 @@ TEST_SUITE("lazyframe") {
         DataFrame lz = run(lf.collect(2));
         REQUIRE(lz.num_rows() == eg.num_rows());
         check_columns_match(lz, eg, {{"a", Cmp::Int}});
+    }
+
+    TEST_CASE("is_duplicated of an empty morsel answers no rows") {
+        const DataFrame out =
+            run(LazyFrame::scan(dstd::make_shared<NoRowSource>())
+                    .is_duplicated()
+                    .collect());
+        CHECK(out.num_rows() == 0);
     }
 
     TEST_CASE("sample / is_duplicated / group_by_dynamic") {

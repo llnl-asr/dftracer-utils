@@ -26,6 +26,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -627,6 +628,10 @@ TEST_CASE("replace takes column from and to") {
                       {&s})) ==
           as_strs(run(dataframe::expr_str_replace(c0(), "a", "\xc3\xa9", true),
                       {&s})));
+    CHECK(dataframe::expr_canonical(
+              dataframe::expr_str_replace(c0(), "x", "a", true)) !=
+          dataframe::expr_canonical(
+              dataframe::expr_str_replace(c0(), "x", "b", true)));
 }
 
 TEST_CASE("substr takes column start and length") {
@@ -721,6 +726,7 @@ TEST_CASE("str_regex_replace substitutes groups and keeps nulls") {
     CHECK(as_strs(Series{dftu_series_str_regex_replace(
               s.handle(), pat.data(), static_cast<std::int32_t>(pat.size()),
               "${op}#$2$$", 10)}) == want);
+    CHECK(dftu_series_str_regex_replace(nullptr, "a", 1, "b", 1) == nullptr);
     CHECK(as_strs(s.str_regex_replace(pat, "${op}#$2$$")) == want);
 
     dftu_expr* col = dftu_expr_col(0);
@@ -853,6 +859,12 @@ TEST_CASE("list functions") {
           Opt<std::int64_t>{dstd::nullopt, 0});
     CHECK(as_bools(run(dataframe::expr_list_contains(c0(), ss("a")), {&sl})) ==
           Opt<bool>{true, false});
+    // The number these eight letters spell as a double.
+    double spelled = 0;
+    std::memcpy(&spelled, "AAAAAAAA", sizeof(spelled));
+    const Series el = make_list({0, 1}, strs({"AAAAAAAA"}), {true});
+    CHECK(as_bools(run(dataframe::expr_list_contains(c0(), sf(spelled)),
+                       {&el})) == Opt<bool>{false});
 
     const Series i = ints({1});
     CHECK(refused(dataframe::expr_list_size(c0()), {&i}));

@@ -293,6 +293,15 @@ TEST_SUITE("chunked columns") {
         }
     }
 
+    TEST_CASE("arithmetic refuses a struct beside a chunked number column") {
+        const Pair p = build(Kind::Int64, false);
+        dstd::Vector<Series> fields;
+        fields.push_back(p.joined.share());
+        const Series pairs = Series::structs({"a"}, std::move(fields));
+        const Series sum{dftu_series_add(pairs.handle(), p.chunked.handle())};
+        CHECK_FALSE(sum.valid());
+    }
+
     TEST_CASE("kernels given a chunked column match the joined column") {
         for (Kind kind : KINDS)
             for (bool nulls : {false, true}) {

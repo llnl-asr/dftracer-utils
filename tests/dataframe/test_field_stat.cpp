@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <doctest/doctest.h>
 
@@ -40,6 +43,17 @@ TEST_SUITE("FieldStat") {
         CHECK(std::bit_cast<std::uint64_t>(fs.emin) == big);
         CHECK(std::bit_cast<std::uint64_t>(fs.emax) == big + 10);
         CHECK(std::bit_cast<std::uint64_t>(fs.esum) == big + big + 10);
+    }
+
+    TEST_CASE("a selection's own nulls are left out of the reduction") {
+        const std::int64_t cells[] = {1, 100};
+        dataframe::Series view =
+            selection_over(dataframe::Series::flat_i64(cells, 2), {0, 1});
+        const std::uint8_t first_only = 0x01;
+        dataframe::test_types::set_validity(view.handle(), &first_only, 2);
+        const dataframe::FieldStat fs = dataframe::field_stat_reduce(view);
+        CHECK(fs.n == 1);
+        CHECK(fs.emax == 1);
     }
 
     TEST_CASE("a float value demotes the field to F64") {

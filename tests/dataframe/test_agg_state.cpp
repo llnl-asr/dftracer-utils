@@ -795,6 +795,47 @@ TEST_CASE("AggState dyn: the light cells round-trip a blob") {
         want);
 }
 
+TEST_CASE("a dyn blob with a contradicting header or cell order is refused") {
+    const auto refused = [](dstd::StringView blob) {
+        auto back = dataframe::agg_deserialize(blob);
+        REQUIRE_FALSE(back.has_value());
+        CHECK(common::errorcode_of(back.error()) ==
+              common::ErrorCode::InvalidArgument);
+    };
+    DynData d;
+    SUBCASE("a light stride that the mask does not give") {
+        auto st = dyn_light_state({{AggOp::Sum, 0.0, "sum_"}}, d.keys,
+                                  {{"a", &d.sa}, {"b", &d.sb}});
+        dstd::String blob = dataframe::agg_serialize(*st);
+        const std::size_t tag = blob.find("DFTE");
+        REQUIRE(tag != dstd::String::npos);
+        // Tag, name count, two names of one letter, mask, stride.
+        const std::size_t stride = tag + 4 + 4 + 2 * (8 + 1 + 1) + 1;
+        blob[stride] = static_cast<char>(blob[stride] + 1);
+        refused(blob);
+    }
+    SUBCASE("two sketch cells of one name") {
+        auto st = dyn_light_state({{AggOp::Pct, 0.5, "p_"}}, d.keys,
+                                  {{"a", &d.sa}, {"b", &d.sb}});
+        dstd::String blob = dataframe::agg_serialize(*st);
+        // A group's sketch cells: a count of 2, then (id, length, bytes).
+        const auto u32 = [&](std::size_t p) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, blob.data() + p, sizeof(v));
+            return v;
+        };
+        std::size_t second = 0;
+        for (std::size_t p = 0; second == 0 && p + 16 < blob.size(); ++p) {
+            if (u32(p) != 2 || u32(p + 4) != 0 || u32(p + 8) != 0) continue;
+            const std::size_t next = p + 16 + u32(p + 12);
+            if (next + 4 <= blob.size() && u32(next) == 1) second = next;
+        }
+        REQUIRE(second != 0);
+        blob[second] = 0;
+        refused(blob);
+    }
+}
+
 TEST_CASE("AggState dyn: an op the dyn path cannot compute is refused") {
     auto bad = dataframe::agg_new(
         {}, {dataframe::AggDynSpec{dataframe::AggOp::CountValid, 0.0, "cv_"}});
@@ -3585,6 +3626,30 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
         auto many = dataframe::agg_merge_many(parts);
         expect(*many);
     }
+    SUBCASE("NaN keys tie on the row, not on the merge order") {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const Series none = Series::flat_f64(&nan, 1);
+        for (const bool late_first : {true, false}) {
+            CAPTURE(late_first);
+            auto x = dataframe::agg_new(specs, {});
+            auto y = dataframe::agg_new(specs, {});
+            const auto feed = [&](dataframe::AggState& s, bool is_late) {
+                dataframe::agg_set_row_base(s, is_late ? later : 0);
+                const dstd::Vector<const Series*> keys{&k};
+                const dstd::Vector<const Series*> values{&none,
+                                                         is_late ? &b : &a};
+                dftu_utils_test::ok(dataframe::agg_accumulate(s, keys, values));
+            };
+            feed(*x, late_first);
+            feed(*y, !late_first);
+            dataframe::agg_merge(*x, *y);
+            expect(*x);
+            auto one = dataframe::agg_new(specs, {});
+            feed(*one, late_first);
+            feed(*one, !late_first);
+            expect(*one);
+        }
+    }
 }
 
 TEST_CASE("arg_max and arg_min order integers that no double equals") {
@@ -4208,6 +4273,20 @@ TEST_CASE("agg_accumulate reads its columns in each layout") {
                                               : c.share();
         });
     }
+}
+
+TEST_CASE("a sum over a selection that passes the max on the way is finite") {
+    const dstd::Vector<std::int64_t> k{0, 0, 0, 0};
+    const dstd::Vector<double> v{1e308, 1e308, -1e308, 1.0};
+    const Series key = Series::flat_i64(k.data(), 4);
+    const Series value =
+        selection_over(Series::flat_f64(v.data(), 4), {0, 1, 2, 3});
+    const Series* keys[] = {&key};
+    const Series* values[] = {&value};
+    const DataFrame r = dftu_utils_test::ok(
+        dataframe::group_agg(keys, values, {AggSpec{AggOp::Sum, 0, "s"}},
+                             dstd::Vector<dstd::String>{"k"}));
+    CHECK(r.column("s").data<double>()[0] == 1e308);
 }
 
 TEST_CASE("argmax reads a fixed-width value in a later chunk") {

@@ -2099,6 +2099,25 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
     CHECK(open_under(need));
 }
 
+TEST_CASE("an aggregate run is refused with no room for its write buffer") {
+    const std::int64_t key = 1;
+    const Series k = Series::flat_i64(&key, 1);
+    AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+    REQUIRE(agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                           dstd::Vector<const Series*>{&k})
+                .has_value());
+    auto dir = spill::Dir::create();
+    REQUIRE(dir);
+    auto pool = memory::detail::current_pool().child(
+        "writer", memory::PoolKind::Scratch, memory::Limits{4096});
+    REQUIRE(pool);
+    const CapGuard cap(heap_base() + (std::size_t{64} << 20));
+    memory::detail::Scope scope{*pool};
+    const auto run = spill::write_agg_run(*state, (*dir)->run_path(0), 0);
+    REQUIRE_FALSE(run);
+    CHECK(run.error().condition() == dstd::Condition::OutOfMemory);
+}
+
 TEST_CASE("a state's group bytes count each UDAF state table") {
     // A UDAF table is made at the first accumulate, so the bytes of its
     // states come from the UDAF's state layout.

@@ -400,3 +400,31 @@ TEST_CASE("argsort and topk_indices read a selection like the flat column") {
           I{1, 4, 0, 2, 3});
     CHECK(values_of(dataframe::topk_indices(selected, 2, true)) == I{0, 2});
 }
+
+TEST_CASE("a null text stays last beside a key of a type with no radix pass") {
+    // Few distinct texts in many rows, so the texts are ranked.
+    constexpr std::int64_t N = 32;
+    dstd::Vector<dstd::String> s;
+    dstd::Vector<std::int64_t> d, row, want;
+    for (std::int64_t i = 0; i < N; ++i) {
+        s.push_back(i % 2 == 0 ? "b" : "a");
+        d.push_back(i);
+        row.push_back(i);
+    }
+    const std::uint8_t valid[4] = {0xF7, 0xFF, 0xFF, 0xFF};  // row 3 null
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"s", "d", "row"});
+    dataframe::Series text = dataframe::Series::strings(s);
+    dataframe::test_types::set_validity(text.handle(), valid, N);
+    f.columns.push_back(std::move(text));
+    f.columns.push_back(dataframe::test_types::make_decimal128(d, 10, 0));
+    f.columns.push_back(ints(row));
+    for (std::int64_t i = 1; i < N; i += 2)
+        if (i != 3) want.push_back(i);
+    for (std::int64_t i = 0; i < N; i += 2) want.push_back(i);
+    want.push_back(3);
+    const auto out = dftu_utils_test::ok(f.sort_by_multi(
+        dftu_utils_test::span_of<dstd::String>({"s", "d"}),
+        dstd::Vector<std::uint8_t>{0, 0}, dstd::Vector<std::uint8_t>{1, 1}));
+    CHECK(values_of(out.column("row")) == want);
+}

@@ -105,6 +105,21 @@ TEST_CASE("count_distinct by an integer key takes the general path") {
     CHECK(counts(out) == dstd::Vector<std::int64_t>{2, 2, 1});
 }
 
+TEST_CASE("a null in the first key and one in the second stay two groups") {
+    const std::int64_t first[] = {0, 1};
+    const std::int64_t second[] = {1, 0};
+    const std::uint8_t at_1 = 0b10;
+    const std::uint8_t at_0 = 0b01;
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"a", "b"});
+    f.columns.push_back(dataframe::Series::flat_i64(first, 2, &at_1));
+    f.columns.push_back(dataframe::Series::flat_i64(second, 2, &at_0));
+    const dataframe::DataType i64 = dataframe::scalar(dataframe::TypeId::Int64);
+    dataframe::query::GroupFold g({i64, i64}, {});
+    dftu_utils_test::ok(g.add(std::move(f)));
+    CHECK(dftu_utils_test::ok(g.finish({"a", "b"})).num_rows() == 2);
+}
+
 TEST_CASE("a float key groups every NaN together and -0.0 with 0.0") {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double keys[] = {nan, -0.0, 0.0, -nan, 1.5, nan};

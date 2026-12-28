@@ -24,6 +24,7 @@ set(PLUGINS_TEST_SOURCES
     test_plugin_udaf_window.cpp
     test_plugin_lazyframe_facade.cpp
     test_plugin_planner.cpp
+    test_plugin_mixed_keys.cpp
     test_plugin_order.cpp
     test_plugin_transform.cpp
     test_plugin_abi_gate.cpp

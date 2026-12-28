@@ -48,6 +48,15 @@ void append_nan_key(dstd::String& out) {
     dstd::append_f64_be(out, std::numeric_limits<double>::quiet_NaN());
 }
 
+void append_rounded_key(dstd::String& out, dstd::StringView key) {
+    if (key.empty() || key[0] != INT_TAG) {
+        out += key;
+        return;
+    }
+    const auto v = static_cast<double>(dstd::read_u64_be(key.substr(2)));
+    append_double_key(out, key[1] == '-' ? -v : v);
+}
+
 void append_string_key(dstd::String& out, dstd::StringView v) {
     out += STRING_TAG;
     dstd::append_u64_be(out, v.size());

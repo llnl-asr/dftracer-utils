@@ -33,6 +33,8 @@ void append_int_key(dstd::String& out, bool negative, std::uint64_t magnitude);
 bool append_double_key(dstd::String& out, double v);
 /// The one key every NaN has, whatever its sign and payload.
 void append_nan_key(dstd::String& out);
+/// Appends the key `key`, that of an integer as the key of its double.
+void append_rounded_key(dstd::String& out, dstd::StringView key);
 void append_string_key(dstd::String& out, dstd::StringView v);
 void append_bool_key(dstd::String& out, bool v);
 /// The decoded text of a key that append_string_key built, else nullopt.

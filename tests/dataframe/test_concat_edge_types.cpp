@@ -331,6 +331,41 @@ TEST_CASE("concat widens a Float16 beside another number to Float64") {
     }
 }
 
+TEST_CASE("Int64 beside UInt64 joins in the integer type of its values") {
+    const std::int64_t negative[] = {-2, 5}, positive[] = {2, 5};
+    const std::uint64_t few[] = {3, 4}, big[] = {UINT64_MAX, 4};
+    const auto ints = [](const std::int64_t* v) {
+        return frame_of(Series::flat(TypeId::Int64, v, 2));
+    };
+    const auto uints = [](const std::uint64_t* v) {
+        return frame_of(Series::flat(TypeId::Uint64, v, 2));
+    };
+    // Has no value, so it has no say in the type.
+    const DataFrame nulls = frame_of(Series::nulls(TypeId::Float64, 1));
+    const auto type_of = [&](const DataFrame& a, const DataFrame& b,
+                             ConcatHow how) {
+        const DataFrame* parts[] = {&nulls, &a, &b};
+        const DataFrame out = dftu_utils_test::ok(concat(parts, how));
+        REQUIRE(out.num_rows() == 5);
+        return out.columns[0].type();
+    };
+    for (const auto how : {ConcatHow::Vertical, ConcatHow::Diagonal}) {
+        CAPTURE(static_cast<int>(how));
+        CHECK(type_of(ints(negative), uints(few), how) == TypeId::Int64);
+        CHECK(type_of(uints(few), ints(positive), how) == TypeId::Uint64);
+        CHECK(type_of(ints(positive), uints(big), how) == TypeId::Uint64);
+        CHECK(type_of(uints(big), ints(negative), how) == TypeId::Float64);
+    }
+    const auto row = [](Series field) {
+        return Series::structs(dstd::Vector<dstd::String>{"s"},
+                               one_list(std::move(field)));
+    };
+    const Series fields = dftu_utils_test::ok(
+        joined(row(Series::flat(TypeId::Int64, positive, 2)),
+               row(Series::flat(TypeId::Uint64, few, 2))));
+    CHECK(fields.child(0).type() == TypeId::Float64);
+}
+
 TEST_CASE("concat refuses overflow and a change of zone") {
     const std::int64_t a[] = {INT64_MAX}, b[] = {1};
     const Series fine = make_timestamp(b);

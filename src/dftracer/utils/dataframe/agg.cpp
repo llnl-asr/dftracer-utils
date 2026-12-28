@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
+#include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/partition.h>
@@ -343,6 +344,82 @@ std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {
            udaf_spec_bytes(*st, true);
 }
 
+namespace {
+
+double as_double(NumberKey v) {
+    using Kind = NumberKey::Kind;
+    return v.kind == Kind::Float ? std::bit_cast<double>(v.bits)
+           : v.kind == Kind::Uint
+               ? static_cast<double>(v.bits)
+               : static_cast<double>(static_cast<std::int64_t>(v.bits));
+}
+
+// The hash of a key cell that is a number or a bool, the same for equal values
+// of every type and for integers that round to one float. NaN hashes as a
+// null, which it is once the key meets JSON.
+std::size_t hash_number(NumberKey v) {
+    if (v.kind == NumberKey::Kind::NaN) return dstd::hash::GOLDEN_RATIO;
+    const std::uint64_t bits = number_key(as_double(v)).bits;
+    return dstd::Hash<std::int64_t>{}(static_cast<std::int64_t>(bits));
+}
+
+// The number of a cell kept as a word of domain `d`.
+NumberKey number_of(FieldStatDomain d, std::int64_t bits) {
+    if (d == FieldStatDomain::F64)
+        return number_key(std::bit_cast<double>(bits));
+    const auto word = static_cast<std::uint64_t>(bits);
+    return d == FieldStatDomain::U64 ? number_key(word)
+                                     : NumberKey{NumberKey::Kind::Int, word};
+}
+
+// The hash of cell g of key k, not null: equal values have one hash in every
+// type the key can have in another state.
+std::size_t hash_key_cell(const AggState& st, std::size_t k, std::size_t g) {
+    if (st.key_is_bytes[k] == 0) {
+        const std::int64_t word = st.ikey_cols[k][g];
+        constexpr std::int64_t EXACT = std::int64_t{1} << 53;
+        const std::int64_t least =
+            st.key_domain[k] == FieldStatDomain::U64 ? 0 : -EXACT;
+        if (st.key_domain[k] != FieldStatDomain::F64 && word >= least &&
+            word <= EXACT)
+            return dstd::Hash<std::int64_t>{}(word);
+        return hash_number(number_of(st.key_domain[k], word));
+    }
+    const dstd::StringView cell = st.skey_cols[k][g];
+    if (k >= st.key_json.size() || st.key_json[k] == 0)
+        return dstd::Hash<dstd::StringView>{}(cell);
+    dstd::String scratch;
+    const JsonCell v = read_json_cell(cell, scratch);
+    const bool is_number =
+        v.kind == JsonCell::Kind::Number || v.kind == JsonCell::Kind::Bool;
+    return is_number ? hash_number(v.number)
+                     : dstd::Hash<dstd::StringView>{}(v.text);
+}
+
+// The order of the numbers of two cells kept as words of domains `a` and `b`,
+// by value. NaN comes last.
+int cmp_words(FieldStatDomain a, std::int64_t x, FieldStatDomain b,
+              std::int64_t y) {
+    const auto three_way = [](auto p, auto q) {
+        return p == q ? 0 : p < q ? -1 : 1;
+    };
+    if (a == FieldStatDomain::I64 && b == FieldStatDomain::I64)
+        return three_way(x, y);
+    using Kind = NumberKey::Kind;
+    const NumberKey p = number_of(a, x);
+    const NumberKey q = number_of(b, y);
+    if (p.kind == Kind::NaN || q.kind == Kind::NaN)
+        return three_way(p.kind == Kind::NaN, q.kind == Kind::NaN);
+    if (const int c = three_way(as_double(p), as_double(q)); c != 0) return c;
+    // Rounded to one double. Only 2^64 is both a float here and the double of
+    // a smaller integer, and two integers of one double have one sign.
+    if (p.kind == Kind::Float || q.kind == Kind::Float)
+        return three_way(p.kind == Kind::Float, q.kind == Kind::Float);
+    return three_way(p.bits, q.bits);
+}
+
+}  // namespace
+
 dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,
                                                           std::size_t parts,
                                                           int salt) {
@@ -354,11 +431,7 @@ dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,
         for (std::size_t k = 0; k < st.nkeys; ++k) {
             std::size_t cell = dftracer::utils::dstd::hash::GOLDEN_RATIO;
             if (!st.nkey_cols[k][static_cast<std::size_t>(g)])
-                cell = st.key_is_bytes[k]
-                           ? dstd::Hash<dstd::StringView>{}(
-                                 st.skey_cols[k][static_cast<std::size_t>(g)])
-                           : dstd::Hash<std::int64_t>{}(
-                                 st.ikey_cols[k][static_cast<std::size_t>(g)]);
+                cell = hash_key_cell(st, k, static_cast<std::size_t>(g));
             dftracer::utils::dstd::hash_combine(h, cell);
         }
         out[dftracer::utils::dstd::hash::partition_of(
@@ -517,9 +590,10 @@ int agg_key_cmp(const AggState& a, std::int64_t ga, const AggState& b,
                 b.skey_cols[k][static_cast<std::size_t>(gb)];
             if (x != y) return x < y ? -1 : 1;
         } else {
-            const std::int64_t x = a.ikey_cols[k][static_cast<std::size_t>(ga)];
-            const std::int64_t y = b.ikey_cols[k][static_cast<std::size_t>(gb)];
-            if (x != y) return x < y ? -1 : 1;
+            const int c = cmp_words(
+                a.key_domain[k], a.ikey_cols[k][static_cast<std::size_t>(ga)],
+                b.key_domain[k], b.ikey_cols[k][static_cast<std::size_t>(gb)]);
+            if (c != 0) return c;
         }
     }
     return 0;

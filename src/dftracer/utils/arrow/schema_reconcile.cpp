@@ -5,8 +5,8 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 
 #include <cstdint>
 #include <cstring>
@@ -135,14 +135,10 @@ void append_json_scalar(const ArrowArrayView *view, ArrowType t,
             break;
         }
         case NANOARROW_TYPE_FLOAT:
-        case NANOARROW_TYPE_DOUBLE: {
-            char buf[32];
-            char *end = dstd::to_chars_general(
-                buf, buf + sizeof(buf),
-                ArrowArrayViewGetDoubleUnsafe(view, row), 6);
-            out.append(buf, static_cast<std::size_t>(end - buf));
+        case NANOARROW_TYPE_DOUBLE:
+            out.append(
+                json::double_text(ArrowArrayViewGetDoubleUnsafe(view, row)));
             break;
-        }
         case NANOARROW_TYPE_STRING:
         case NANOARROW_TYPE_LARGE_STRING: {
             auto sv = ArrowArrayViewGetStringUnsafe(view, row);

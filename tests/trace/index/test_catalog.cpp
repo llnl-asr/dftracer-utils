@@ -378,7 +378,7 @@ TEST_SUITE("PathCatalog") {
         using ColumnType = trace::index::store::ColumnType;
         const dstd::Pair<dstd::StringView, ColumnType> expected[] = {
             {"size", ColumnType::Int64},    {"flag", ColumnType::Int64},
-            {"ratio", ColumnType::Float64}, {"big", ColumnType::Float64},
+            {"ratio", ColumnType::Float64}, {"big", ColumnType::Uint64},
             {"io.off", ColumnType::Int64},  {"hosts.1", ColumnType::String},
             {"mix", ColumnType::Json},      {"retry", ColumnType::Int64},
             {"type", ColumnType::String},

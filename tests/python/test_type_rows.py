@@ -21,6 +21,7 @@ LEAVES = [
     (pa.int64(), 2),
     (pa.int64(), -2),
     (pa.uint64(), 3),
+    (pa.uint64(), 2**64 - 2),
     (pa.float32(), 1.5),
     (pa.string(), "a"),
     (pa.large_string(), "b"),
@@ -204,6 +205,24 @@ def struct(dtype):
 )
 def test_a_null_before_a_value_does_not_hide_its_type(one, other, want):
     parts = [DataFrame.from_arrow(pa.table({"v": c})) for c in (one, other)]
+    whole = _frame._concat(parts)
+    assert whole.to_arrow().schema.field("v").type.equals(want)
+    assert shuffled_types(parts) == {_frame._types(whole).schema}
+
+
+@pytest.mark.parametrize(
+    ("ints", "uints", "want"),
+    [
+        ([-1], [3] * 8, pa.int64()),
+        ([-1] * 8, [3], pa.int64()),
+        ([1] * 8, [3] * 8, pa.uint64()),
+        ([1] * 8, [2**64 - 1], pa.uint64()),
+        ([-1], [3] * 8 + [2**64 - 1], pa.float64()),
+    ],
+)
+def test_partitions_of_int64_and_uint64_take_the_type_of_the_whole(ints, uints, want):
+    columns = pa.array(ints, pa.int64()), pa.array(uints, pa.uint64())
+    parts = [DataFrame.from_arrow(pa.table({"v": c})) for c in columns]
     whole = _frame._concat(parts)
     assert whole.to_arrow().schema.field("v").type.equals(want)
     assert shuffled_types(parts) == {_frame._types(whole).schema}

@@ -526,8 +526,8 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
     @_trace_only
     def column_info(self) -> dict[str, str]:
         """Every column the index knows, mapped to its type name (``"int64"``
-        / ``"float64"`` / ``"string"``), with a ``resolved.*`` alias per hash
-        column. Reads the file's path catalog when the index holds a current
+        / ``"uint64"`` / ``"float64"`` / ``"string"`` / ``"json"``), with a
+        ``resolved.*`` alias per hash column. Reads the file's path catalog when the index holds a current
         one, and else scans the file: the index takes the result when it can,
         and else the viewer keeps it while the file does not change."""
         return dict(_ext.TraceViewer.column_info(self))

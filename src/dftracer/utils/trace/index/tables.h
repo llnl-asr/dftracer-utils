@@ -55,11 +55,13 @@ enum class ColumnType : std::uint8_t {
     String = 3,
     /// Text in some records and numbers or bools in others.
     Json = 4,
+    /// Integers, some of them past INT64_MAX.
+    Uint64 = 5,
 };
 
 /// Folds two observations of one column's type. Unknown yields to the other,
-/// Int64 and Float64 widen to Float64 and any other mix is Json. Commutative
-/// and associative, so it merges across files.
+/// Int64 and Uint64 widen to Uint64, either and Float64 to Float64, and any
+/// other mix is Json. Commutative and associative, so it merges across files.
 ColumnType merge_column_type(ColumnType a, ColumnType b);
 
 /// The type of a catalog path from the bitmask of PathType values seen for

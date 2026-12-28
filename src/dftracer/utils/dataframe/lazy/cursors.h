@@ -78,7 +78,8 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    std::uint64_t budget, TypedInput typed = {});
 
 CursorResult make_head_by(dstd::UniquePtr<Cursor> in,
-                          dstd::Vector<std::int64_t> key_idx, std::int64_t n,
+                          dstd::Vector<std::int64_t> key_idx,
+                          dstd::Vector<dstd::String> key_names, std::int64_t n,
                           std::uint64_t budget);
 
 CursorResult make_unique_rows(dstd::UniquePtr<Cursor> in,

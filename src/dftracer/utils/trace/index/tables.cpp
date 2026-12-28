@@ -34,16 +34,22 @@ ColumnType merge_column_type(ColumnType a, ColumnType b) {
     if (a == b) return a;
     if (a == ColumnType::Unknown) return b;
     if (b == ColumnType::Unknown) return a;
-    if ((a == ColumnType::Int64 && b == ColumnType::Float64) ||
-        (a == ColumnType::Float64 && b == ColumnType::Int64))
+    const auto number = [](ColumnType t) {
+        return t == ColumnType::Int64 || t == ColumnType::Uint64 ||
+               t == ColumnType::Float64;
+    };
+    if (!number(a) || !number(b)) return ColumnType::Json;
+    if (a == ColumnType::Float64 || b == ColumnType::Float64)
         return ColumnType::Float64;
-    return ColumnType::Json;
+    return ColumnType::Uint64;
 }
 
 const char* column_type_name(ColumnType t) {
     switch (t) {
         case ColumnType::Int64:
             return "int64";
+        case ColumnType::Uint64:
+            return "uint64";
         case ColumnType::Float64:
             return "float64";
         case ColumnType::String:
@@ -65,8 +71,8 @@ ColumnType seen_column_type(std::uint8_t seen) {
     if (has(PathType::Mixed) || (has(PathType::String) && other))
         return ColumnType::Json;
     if (has(PathType::String)) return ColumnType::String;
-    if (has(PathType::Uint) || has(PathType::Double))
-        return ColumnType::Float64;
+    if (has(PathType::Double)) return ColumnType::Float64;
+    if (has(PathType::Uint)) return ColumnType::Uint64;
     if (has(PathType::Bool) || has(PathType::Int)) return ColumnType::Int64;
     return ColumnType::Unknown;
 }

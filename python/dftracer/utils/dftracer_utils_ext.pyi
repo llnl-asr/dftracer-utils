@@ -2380,8 +2380,8 @@ class TraceViewer:
         ...
     def schema_tree(self) -> str: ...
     def column_info(self) -> dict[str, str]:
-        """Index columns mapped to their type ("int64"/"float64"/"string").
-        No trace scan."""
+        """Index columns mapped to their type ("int64"/"uint64"/"float64"/
+        "string"/"json"). No trace scan."""
         ...
     def time_metric(self) -> str:
         """The trace's own time unit ("us"/"ns"/"ms"/"sec")."""

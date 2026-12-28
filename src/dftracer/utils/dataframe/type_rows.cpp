@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -414,20 +415,33 @@ Shape full_shape(const dftu_series& like) {
     return out;
 }
 
+// Sets the top bit of the 64-bit integers of the flat column `c`, which a
+// concat of Int64 and UInt64 reads: -1, or the greatest UInt64.
+void set_top_bits(Series& c) {
+    if (c.length() > 0)
+        std::memset(
+            writable(c.handle()->data), 0xFF,
+            static_cast<std::size_t>(c.length()) * sizeof(std::int64_t));
+}
+
 }  // namespace
 
 DataFrame full_rows(const DataFrame& like) {
     dstd::Vector<Shape> shapes;
     for (const Series& c : like.columns)
         shapes.push_back(full_shape(*c.handle()));
-    return stand_ins(like, shapes);
+    DataFrame out = stand_ins(like, shapes);
+    for (Series& c : out.columns)
+        if (c.type() == TypeId::Int64 || c.type() == TypeId::Uint64)
+            set_top_bits(c);
+    return out;
 }
 
 DataFrame type_rows(const DataFrame& b) {
     constexpr std::int64_t GRAIN_ROWS = 1 << 17;
     const std::int64_t rows = b.num_rows();
     dstd::Vector<Shape> shapes(b.columns.size());
-    dstd::Vector<char> is_negative(b.columns.size());
+    dstd::Vector<char> has_top_bit(b.columns.size());
     parallel_for(static_cast<std::int64_t>(b.columns.size()),
                  GRAIN_ROWS / std::max<std::int64_t>(rows, 1) + 1,
                  [&](std::int64_t begin, std::int64_t end) {
@@ -435,17 +449,15 @@ DataFrame type_rows(const DataFrame& b) {
                           i < static_cast<std::size_t>(end); ++i) {
                          const Series& c = b.columns[i];
                          shapes[i] = shape_of(*c.handle());
-                         is_negative[i] =
-                             c.type() == TypeId::Int64 && int_top_bit(c);
+                         has_top_bit[i] = (c.type() == TypeId::Int64 ||
+                                           c.type() == TypeId::Uint64) &&
+                                          int_top_bit(c);
                      }
                  });
     DataFrame out = stand_ins(b, shapes);
     if (rows == 0) return out.head(0);
-    for (std::size_t i = 0; i < is_negative.size(); ++i)
-        if (is_negative[i])
-            for (std::int64_t r = 0; r < out.num_rows(); ++r)
-                reinterpret_cast<std::int64_t*>(
-                    writable(out.columns[i].handle()->data))[r] = -1;
+    for (std::size_t i = 0; i < has_top_bit.size(); ++i)
+        if (has_top_bit[i]) set_top_bits(out.columns[i]);
     return out;
 }
 

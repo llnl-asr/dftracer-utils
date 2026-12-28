@@ -252,7 +252,8 @@ dstd::Result<const CatalogPaths*> CatalogFold::written_paths() {
 
 dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) {
     using trace::index::store::IndexExtension;
-    if (written_) return *written_;
+    if (write_error_) return *write_error_;
+    if (written_) return {};
     const auto has_catalog = writes();
     if (!has_catalog.has_value()) return has_catalog.error();
     if (!*has_catalog) {
@@ -268,26 +269,33 @@ dstd::Result<void> CatalogFold::write(trace::index::FileBuild& build) {
     return {};
 }
 
-coro::CoroTask<dstd::Result<void>> CatalogFold::write_on_claim(
+coro::CoroTask<dstd::Result<void>> CatalogFold::put_on_claim(
     trace::index::Claim& held, trace::index::FileCharge* charge) {
     using trace::index::store::IndexExtension;
     const auto has_catalog = writes();
-    if (!has_catalog.has_value()) co_return *(written_ = has_catalog.error());
+    if (!has_catalog.has_value()) co_return has_catalog.error();
     if (!*has_catalog) {
         held.build().clear(IndexExtension::Catalog);
-        written_.emplace();
-        co_return *written_;
+        co_return dstd::Result<void>{};
     }
     const auto paths = written_paths();
-    if (!paths) co_return *(written_ = paths.error());
+    if (!paths) co_return paths.error();
     if (*paths != nullptr) {
         auto put = co_await put_catalog_paths(held.build(), **paths, *intern_,
                                               charge, &held);
-        if (!put) co_return *(written_ = put);
+        if (!put) co_return put;
     }
     held.build().finish(IndexExtension::Catalog, params_hash_);
-    written_.emplace();
-    co_return *written_;
+    co_return dstd::Result<void>{};
+}
+
+coro::CoroTask<dstd::Result<void>> CatalogFold::write_on_claim(
+    trace::index::Claim& held, trace::index::FileCharge* charge) {
+    auto putting = put_on_claim(held, charge);
+    auto put = co_await std::move(putting);
+    written_ = true;
+    if (!put) write_error_ = put.error();
+    co_return put;
 }
 
 coro::CoroTask<dstd::Result<bool>> CatalogFold::finalize(

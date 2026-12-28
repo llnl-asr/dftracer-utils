@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/exec/op.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -225,7 +226,7 @@ class GroupByOp final : public exec::SinkOp {
     dstd::Result<void> split_part_into(const Part& part,
                                        dstd::Vector<dstd::Path>& paths,
                                        dstd::Vector<dstd::File>& out);
-    dstd::Result<DataFrame> finalize_part(const AggState& merged) const;
+    dstd::Result<DataFrame> finalize_part(AggState& merged) const;
     dstd::Result<DataFrame> merge_sorted(const Part& part);
     dstd::Result<dstd::Optional<DataFrame>> merge_next();
     dstd::Result<dstd::Optional<DataFrame>> next_piece(std::int64_t rows);
@@ -273,6 +274,8 @@ class GroupByOp final : public exec::SinkOp {
     // With a KeyRange, what the first split divides.
     KeySpan range_;
     AggDynLayout layout_;
+    // Of the states on disk.
+    PartForms forms_{PartForms::Meet::Hash};
     dstd::SharedPtr<spill::Dir> dir_;
     dstd::Vector<dstd::Path> part_paths_;
     dstd::Vector<dstd::File> part_out_;

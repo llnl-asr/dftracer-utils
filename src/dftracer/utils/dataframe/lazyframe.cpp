@@ -6709,8 +6709,8 @@ CursorResult make_cursor(
                     if (!at) return at.error();
                     key_idx.push_back(*at);
                 }
-                return make_head_by(std::move(in), std::move(key_idx), o.n,
-                                    budget);
+                return make_head_by(std::move(in), std::move(key_idx), o.keys,
+                                    o.n, budget);
             },
             [&](const IsDupOp& o) -> CursorResult {
                 return dstd::make_unique<IsDupCursor>(std::move(in), budget,

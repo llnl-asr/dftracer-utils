@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/reserved_args.h>
@@ -639,14 +640,16 @@ std::uint64_t arg_uint(const FoldEvent::ArgValue& v) {
     return static_cast<std::uint64_t>(std::get<std::int64_t>(v));
 }
 
-// A number as JSON text: integers exactly, doubles in shortest round-trip
-// form.
+// A number as JSON text: integers exactly, doubles as json::double_text.
 dstd::String number_text(const FoldEvent::ArgValue& v) {
-    if (const auto* i = std::get_if<std::int64_t>(&v))
-        return dstd::to_string(*i);
-    if (const auto* u = std::get_if<std::uint64_t>(&v))
-        return dstd::to_string(*u);
-    return dftracer::utils::dstd::double_text(std::get<double>(v));
+    return std::visit(
+        [](auto x) {
+            if constexpr (std::is_same_v<decltype(x), double>)
+                return json::double_text(x);
+            else
+                return dstd::to_string(x);
+        },
+        v);
 }
 
 // A numeric column of the per-row args: a zero-filled buffer the Series

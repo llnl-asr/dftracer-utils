@@ -114,6 +114,9 @@ bool is_text_field_type(TypeId t);
 /// Whether an integer column has a value whose top bit is set: a negative one,
 /// or a UInt64 past INT64_MAX.
 bool int_top_bit(const Series& c);
+/// The type of 64-bit integers that holds the values of `parts`, Int64 and
+/// UInt64 columns; empty when only floats do.
+dstd::Optional<TypeId> meet_int_types(dstd::Span<const Series* const> parts);
 
 /// Reorder the groups of `st` so group i becomes old group perm[i].
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);
@@ -342,6 +345,69 @@ dstd::Result<DataFrame> group_agg_in_memory(
 /// Whether every key and field of `a` and `b` has one form, so a widen of the
 /// two changes nothing.
 bool same_forms(const AggState& a, const AggState& b);
+
+/// The forms that the columns of an aggregate or a distinct take in parts that
+/// one state does not fold. The parts find equal keys by value, whatever type
+/// each keeps them as; a key whose parts cannot do that is an error.
+class PartForms {
+   public:
+    /// How the parts find equal keys.
+    enum class Meet : std::uint8_t {
+        Hash,   ///< @ref agg_split_groups, then in one state
+        Order,  ///< @ref agg_key_cmp, then in one state
+        Value,  ///< @ref append_value_key
+    };
+
+    explicit PartForms(Meet meet) : meet_(meet) {}
+
+    void add(const AggState& st);
+    /// The cells of `c`, a part of key column `k`.
+    void add(std::size_t k, const Series& c);
+    void add(const PartForms& other);
+    /// The error for the first key column with equal keys that the parts could
+    /// miss, named from `names`; `op` is the operation in its text.
+    dstd::Result<void> check_keys(dstd::StringView op,
+                                  dstd::Span<const dstd::String> names) const;
+    /// The error that one state of all parts would end in, for a key or a field
+    /// with values of two types that do not meet. `st` is any state of the
+    /// aggregate.
+    dstd::Result<void> check_types(const AggState& st) const;
+    /// As @ref check_keys, for the output of parts in order that is cut
+    /// between two keys.
+    dstd::Result<void> check_cut(dstd::StringView op,
+                                 dstd::Span<const dstd::String> names) const;
+    /// Gives the keys, fields and value texts of `st`, some of the merged
+    /// groups, the form in which one state of all parts holds them.
+    [[nodiscard]] dstd::Result<void> meet(AggState& st) const;
+
+   private:
+    // A bit for each kind of value a key or a field held.
+    using Held = std::uint32_t;
+    struct Kind {
+        TypeId type;
+        bool is_json;
+        bool operator==(const Kind&) const = default;
+    };
+
+    static void put_kind(dstd::Vector<dstd::Vector<Kind>>& kinds,
+                         std::size_t at, Kind kind);
+    template <class Slot>
+    static Held ints_held(const AggState& st, Slot slot);
+    template <class Slot>
+    static void meet_ints(Held held, AggState& st, Slot slot);
+    void put_key(std::size_t k, Held held);
+    void put_raw(std::size_t vc, RawForm form, bool is_read);
+
+    Meet meet_;
+    dstd::Vector<Held> keys_;
+    dstd::Vector<Held> fields_;
+    // The types that each key and each field had.
+    dstd::Vector<dstd::Vector<Kind>> key_kinds_;
+    dstd::Vector<dstd::Vector<Kind>> field_kinds_;
+    // For each value column the form its texts meet in, and whether a field
+    // reads its numbers.
+    dstd::Vector<dstd::Pair<RawForm, bool>> raw_;
+};
 
 /// Default sketch width when AggSpec::param does not set one.
 inline constexpr std::size_t AGG_DISTINCT_DEFAULT_K = 1024;
@@ -828,9 +894,6 @@ class AggState : public dstd::HeapObject {
     // deserialize, has none: the vector is then shorter than the groups
     // and the order is not restored).
     dstd::Vector<std::int64_t> group_first_row;
-    // How often groups whose keys became one were joined, which gives the
-    // groups after them new numbers.
-    std::size_t joins = 0;
     // Row index of row 0 of the batch being accumulated (agg_set_row_base).
     std::int64_t row_base = 0;
     // Set once a batch starts before the one folded before it.

@@ -652,7 +652,10 @@ class ViewSession {
 /// A column of the trace schema and its type, as the index reports it.
 struct ColumnInfo {
     dstd::String name;  ///< Dotted leaf path (e.g. "hostname", "pos.x").
-    dstd::String type;  ///< "int64", "float64", "string" or "json".
+    /// "int64", "uint64", "float64", "string" or "json". "uint64" says that
+    /// some value is past INT64_MAX; beside a negative one a query gives
+    /// float64.
+    dstd::String type;
 };
 
 /// One path of a View's schema tree, from the index.

@@ -49,6 +49,10 @@ coro::CoroTask<dstd::Expected<dstd::File, dstd::Error>> open_file(
 /// Asynchronous close.
 IoAwaitable close(dstd::NativeHandle fd) noexcept;
 
+/// Closes @p file and gives 0 or a negative errno; a file that is not open
+/// gives 0. A stop before the close leaves @p file open for its owner.
+coro::CoroTask<int> close_file(dstd::File& file);
+
 /// Asynchronous fsync.
 IoAwaitable fsync(dstd::NativeHandle fd) noexcept;
 

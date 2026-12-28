@@ -189,6 +189,9 @@ struct GzipLineWriter::Impl {
     dstd::UniquePtr<coro::AsyncSemaphore> slots;
     coro::AsyncSemaphore compute;
     coro::AsyncMutex drain_mu;
+    coro::AsyncSemaphore fail_gate{1};
+    std::mutex spawn_mu;
+    bool is_joining = false;  ///< set under spawn_mu; ends the spawns
 
     std::mutex buf_mu;
     dstd::String buf;
@@ -545,8 +548,20 @@ struct GzipLineWriter::Impl {
                 sub_index = sub_uc = 0;
             }
         }
-        scope.spawn(
-            [this, job]() -> coro::CoroTask<void> { co_await run_job(job); });
+        {
+            // A producer can be here while another one joins the scope after an
+            // error, and nothing may spawn after the join.
+            std::lock_guard<std::mutex> lk(spawn_mu);
+            if (!is_joining) {
+                scope.spawn([this, job]() -> coro::CoroTask<void> {
+                    co_await run_job(job);
+                });
+                co_return;
+            }
+        }
+        in_flight.fetch_sub(1, std::memory_order_relaxed);
+        unreserve(*job_mem, units);
+        slots->release(1);
     }
 
     dstd::UniquePtr<char[]> scratch;  ///< ordered append_with, reused
@@ -554,15 +569,23 @@ struct GzipLineWriter::Impl {
 
     coro::CoroTask<dstd::Error> fail(
         dstd::Optional<dstd::Error> job_error = dstd::nullopt) {
+        // Producers can meet the error at once, and a scope has one joiner.
+        const auto turn = co_await fail_gate.permit();
+        {
+            std::lock_guard<std::mutex> lk(spawn_mu);
+            is_joining = true;
+        }
         // A job a shutdown cancelled ends the join, and the files of the
         // failed write are removed all the same.
         const bool first_pass = !cleaned;
         co_await scope.join_quietly();
         if (!cleaned) {
-            cleaned = true;
+            // A stop can end the close. The release of the writer then cleans
+            // up, because `cleaned` is still false.
             if (writer) co_await writer->close();
             writer.reset();
             for (const auto& f : created) parallel::remove_partial_output(f);
+            cleaned = true;
         }
         if (!job_error) job_error = scope.take_error();
         if (job_error) {

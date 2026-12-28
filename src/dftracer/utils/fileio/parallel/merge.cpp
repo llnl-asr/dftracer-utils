@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
@@ -31,14 +32,13 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
                                  shard);
         co_return input_error(in_fd);
     }
+    dstd::File in = dstd::File::from_native_handle(static_cast<int>(in_fd));
     dstd::Vector<char> buf(COPY_BUFFER_BYTES);
     while (true) {
         auto n = co_await ::dftracer::utils::runtime::io::read(
-            static_cast<int>(in_fd), buf.data(), buf.size());
+            in.native_handle(), buf.data(), buf.size());
         if (n == 0) break;
         if (n < 0) {
-            co_await ::dftracer::utils::runtime::io::close(
-                static_cast<int>(in_fd));
             DFTRACER_UTILS_LOG_ERROR("merge_shards: read failed on {}", shard);
             co_return input_error(n);
         }
@@ -48,8 +48,6 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
             auto w = co_await ::dftracer::utils::runtime::io::write(out_fd, ptr,
                                                                     remaining);
             if (w <= 0) {
-                co_await ::dftracer::utils::runtime::io::close(
-                    static_cast<int>(in_fd));
                 DFTRACER_UTILS_LOG_ERROR(
                     "merge_shards: write failed while draining {}", shard);
                 co_return w < 0 ? static_cast<int>(w) : -EIO;
@@ -58,8 +56,7 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
             ptr += w;
         }
     }
-    const auto closed =
-        co_await ::dftracer::utils::runtime::io::close(static_cast<int>(in_fd));
+    const int closed = co_await ::dftracer::utils::runtime::io::close_file(in);
     co_return closed < 0 ? input_error(closed) : 0;
 }
 
@@ -78,7 +75,8 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
         co_return static_cast<int>(out_fd);
     }
 
-    auto file = make_output_file(dstd::Path(target), static_cast<int>(out_fd));
+    dstd::File out = dstd::File::from_native_handle(static_cast<int>(out_fd));
+    auto file = make_output_file(dstd::Path(target), out.native_handle());
     bool is_whole = false;
     const auto drop_partial = dstd::defer([&] {
         if (!is_whole) remove_partial_output(file);
@@ -86,13 +84,12 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
     int rc = 0;
     for (const auto& shard : shards) {
         auto copying =
-            stream_shard_to_fd(static_cast<int>(out_fd), shard, failed_shard);
+            stream_shard_to_fd(out.native_handle(), shard, failed_shard);
         rc = co_await copying;
         if (rc != 0) break;
     }
-    const auto closed = co_await ::dftracer::utils::runtime::io::close(
-        static_cast<int>(out_fd));
-    if (rc == 0 && closed < 0) rc = static_cast<int>(closed);
+    const int closed = co_await ::dftracer::utils::runtime::io::close_file(out);
+    if (rc == 0 && closed < 0) rc = closed;
     if (rc != 0) co_return rc;
     is_whole = true;
 

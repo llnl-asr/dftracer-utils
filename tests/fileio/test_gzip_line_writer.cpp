@@ -1095,6 +1095,165 @@ TEST_CASE("GzipLineWriter - a fold error held across a stop still cleans up") {
     CHECK(!has_output(dstd::String(path.str())));
 }
 
+namespace {
+
+// Two members: the fold of one fails once `ready` is set and the other is held,
+// and the other ends when `release` is set.
+struct FailBesideHeld {
+    std::atomic<int> folds{0};
+    std::atomic<bool> ready{true}, held{false}, failed{false}, release{false};
+
+    dstd::Result<void> operator()() {
+        if (folds++ == 0) {
+            wait_until_held(held);
+            wait_until_held(ready);
+            failed = true;
+            return common::make_error(common::ErrorCode::Io, "fold fail");
+        }
+        held = true;
+        wait_until_held(release);
+        return {};
+    }
+
+    static coro::CoroTask<void> submit_both(GzipLineWriter& writer) {
+        for (std::size_t i = 0; i < 2; ++i) {
+            REQUIRE(co_await writer.append(line(i)));
+            REQUIRE(co_await writer.cut());
+        }
+    }
+};
+
+// Calls a writer again and again until it gives the error. An empty append
+// waits for nothing before the error, so a call that lasts is in the clean-up.
+struct ErrorCallers {
+    std::atomic<std::size_t> begun{0}, ended{0};
+
+    template <typename Writer>
+    coro::CoroTask<void> append_until_error(Writer& writer) {
+        for (;;) {
+            ++begun;
+            auto r = co_await writer.append("");
+            if (!r) {
+                CHECK(r.error().message() == "fold fail");
+                co_return;
+            }
+            ++ended;
+            co_await coro::sleep(std::chrono::milliseconds(1));
+        }
+    }
+
+    coro::CoroTask<void> until_inside(std::size_t callers) {
+        std::size_t seen = 0;
+        while (seen != begun || seen != ended + callers) {
+            seen = begun;
+            co_await coro::sleep(std::chrono::milliseconds(50));
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("GzipLineWriter - a stop while an error cleans up leaves no file") {
+    for (const bool ordered : {true, false}) {
+        CAPTURE(ordered);
+        auto path = dftu_utils_test::make_unique_test_path("glw_stop_err");
+        FailBesideHeld folds;
+        GzipWriterOptions o;
+        o.workers = 2;
+        o.ordered = ordered;
+        o.fold = [&](const MemberRef&, dstd::StringView) { return folds(); };
+        ErrorCallers callers;
+        std::atomic<bool> ended{false};
+        bool stopped = false;
+        Runtime rt(4);
+        coro::StopSource source;
+        dftu_utils_test::ok(rt.block_on([&]() -> coro::CoroTask<void> {
+            coro::Scope scope;
+            auto writing = [&]() -> coro::CoroTask<void> {
+                const auto note = dstd::defer([&] { ended = true; });
+                auto wr = co_await GzipLineWriter::open(path, std::move(o));
+                REQUIRE(wr.has_value());
+                co_await FailBesideHeld::submit_both(*wr);
+                co_await callers.append_until_error(*wr);
+            };
+            auto waiting = scope.spawn_future(
+                coro::with_stop_token(writing(), source.token()));
+            co_await callers.until_inside(1);
+            source.request_stop();
+            co_await coro::sleep(std::chrono::milliseconds(50));
+            // The clean-up began before the stop and waits for the held fold.
+            CHECK(!ended);
+            CHECK(has_output(path));
+            folds.release = true;
+            auto settled = co_await coro::settle_in_place(waiting);
+            stopped = settled.stopped;
+            CHECK(!settled.error);
+            co_await scope.join();
+        }()));
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(30);
+        while (has_output(path) && dstd::steady_now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        rt.shutdown();
+        CHECK(stopped);
+        CHECK(!has_output(path));
+    }
+}
+
+TEST_CASE("GzipLineWriter - producers that meet one error all end with it") {
+    constexpr std::size_t CALLERS = 2, MEMBER = 64 * 1024;
+    auto path = dftu_utils_test::make_unique_test_path("glw_prod_err");
+    FailBesideHeld folds;
+    folds.ready = false;
+    GzipWriterOptions o;
+    o.member_size = MEMBER;
+    o.workers = 2;
+    o.ordered = false;
+    // Room for three jobs, or for one long member alone.
+    o.memory_budget = 800 * 1024;
+    o.fold = [&](const MemberRef&, dstd::StringView) { return folds(); };
+    ErrorCallers callers;
+    Runtime rt(8);
+    // Both folds hold a worker while the long append runs on a third one.
+    if (rt.executor()->thread_count() < 3) {
+        MESSAGE("fewer than three workers; test not run");
+        return;
+    }
+    dftu_utils_test::ok(rt.block_on([&]() -> coro::CoroTask<void> {
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
+        REQUIRE(wr.has_value());
+        auto producers = make_producers(*wr, CALLERS + 1);
+        co_await FailBesideHeld::submit_both(*wr);
+        coro::Scope scope;
+        // Passes the check for an error, then waits until both jobs are gone.
+        scope.spawn([&]() -> coro::CoroTask<void> {
+            constexpr std::size_t LONG = 4 * MEMBER;
+            auto r = co_await producers[CALLERS].append_with(
+                LONG, [&](char* dst, std::size_t) {
+                    std::memset(dst, 'x', LONG);
+                    dst[LONG - 1] = '\n';
+                    folds.ready = true;
+                    return LONG;
+                });
+            CHECK(!r.has_value());
+        });
+        while (!folds.failed)
+            co_await coro::sleep(std::chrono::milliseconds(1));
+        CHECK(folds.ready);
+        for (std::size_t p = 0; p < CALLERS; ++p) {
+            scope.spawn([&, p]() -> coro::CoroTask<void> {
+                co_await callers.append_until_error(producers[p]);
+            });
+        }
+        co_await callers.until_inside(CALLERS);
+        folds.release = true;
+        co_await scope.join();
+        CHECK(!has_output(path));
+        const auto closed = co_await wr->close();
+        CHECK(!closed.has_value());
+    }()));
+    rt.shutdown();
+}
+
 TEST_CASE("GzipLineWriter - a stop during close ends the task stopped") {
     auto path = dftu_utils_test::make_unique_test_path("glw_close_stop.pfw.gz");
     GzipWriterOptions o;

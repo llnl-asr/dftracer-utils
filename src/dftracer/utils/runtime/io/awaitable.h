@@ -13,8 +13,9 @@ class Executor;
 namespace dftracer::utils::runtime::io {
 
 /// An @ref IoOp that a coroutine awaits. It lives in the coroutine frame.
-/// Awaiting it gives the value of the system call or a negative errno. With no
-/// backend the call has already run, on the calling thread.
+/// Awaiting it gives the value of the system call or a negative errno. The call
+/// starts when it is awaited, so a task that stops before the await never made
+/// it. With no backend it runs on the awaiting thread.
 struct IoAwaitable : IoOp {
     std::coroutine_handle<> waiter{};
 
@@ -23,11 +24,18 @@ struct IoAwaitable : IoOp {
 
     IoBackend* backend = nullptr;
 
-    bool await_ready() const noexcept { return backend == nullptr; }
+    bool await_ready() noexcept {
+        if (backend) return false;
+        run_here();
+        return true;
+    }
 
     void await_suspend(std::coroutine_handle<> h) noexcept;
 
     ssize_t await_resume() const noexcept { return result; }
+
+   private:
+    void run_here() noexcept;
 };
 
 }  // namespace dftracer::utils::runtime::io

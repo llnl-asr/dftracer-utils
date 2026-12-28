@@ -123,9 +123,7 @@ struct PaddedStripedImpl {
 
     coro::CoroTask<void> join_and_clean() {
         co_await drain_packer();
-        if (file.is_open()) {
-            co_await ::dftracer::utils::runtime::io::close(file.release());
-        }
+        co_await ::dftracer::utils::runtime::io::close_file(file);
     }
 
     // Drop all producer slots so the channel reports EOF to the packer, then
@@ -387,17 +385,9 @@ class PaddedStripedWriter : public ParallelWriter {
     coro::CoroTask<int> close() override {
         PaddedStripedImpl& s = *impl_;
         const auto drain_packer_rc = co_await s.drain_packer();
-        if (drain_packer_rc != 0) {
-            if (s.file.is_open()) {
-                co_await ::dftracer::utils::runtime::io::close(
-                    s.file.release());
-            }
-            co_return drain_packer_rc;
-        }
-        if (!s.file.is_open()) co_return 0;
-        auto rc =
-            co_await ::dftracer::utils::runtime::io::close(s.file.release());
-        co_return static_cast<int>(rc);
+        const int close_rc =
+            co_await ::dftracer::utils::runtime::io::close_file(s.file);
+        co_return drain_packer_rc != 0 ? drain_packer_rc : close_rc;
     }
 
     dstd::Vector<OutputFile> output_files() const override {

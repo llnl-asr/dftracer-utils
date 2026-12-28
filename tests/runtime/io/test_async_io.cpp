@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/string.h>
@@ -15,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -181,9 +183,39 @@ TEST_CASE("AsyncIO - sync fallback: open/close without executor") {
 
     int fd = static_cast<int>(open_result.result);
     auto close_result = runtime::io::close(fd);
+    // The call starts with the await, so a task stopped before it closed
+    // nothing.
+    CHECK(::fcntl(fd, F_GETFD) != -1);
     CHECK(close_result.await_ready());
+    CHECK(::fcntl(fd, F_GETFD) == -1);
     CHECK(close_result.result == 0);
 
+    ::unlink(path.c_str());
+}
+
+TEST_CASE("AsyncIO - a stop before close_file leaves the file to its owner") {
+    auto path = create_temp_file("x");
+    dstd::File file = open_for_read(path);
+    const int fd = file.native_handle();
+    bool stopped = false;
+    dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
+        coro::StopSource source;
+        auto closing = [&]() -> coro::CoroTask<void> {
+            source.request_stop();
+            co_await runtime::io::close_file(file);
+        };
+        auto waiting = scope.spawn_future(
+            coro::with_stop_token(closing(), source.token()));
+        auto settled = co_await coro::settle_in_place(waiting);
+        stopped = settled.stopped;
+        CHECK(file.native_handle() == fd);
+        CHECK(::fcntl(fd, F_GETFD) != -1);
+        const int closed = co_await runtime::io::close_file(file);
+        CHECK(closed == 0);
+    });
+    CHECK(stopped);
+    CHECK(!file.is_open());
+    CHECK(::fcntl(fd, F_GETFD) == -1);
     ::unlink(path.c_str());
 }
 
@@ -389,12 +421,14 @@ TEST_CASE("AsyncIO - pread does not change file position") {
     // pread at offset 5
     char buf1[5] = {};
     auto a1 = runtime::io::pread(fd, buf1, 5, 5);
+    CHECK(a1.await_ready());
     CHECK(a1.result == 5);
     CHECK(dstd::String(buf1, 5) == "FGHIJ");
 
     // File position should still be 0, sequential read should get "ABCDE"
     char buf2[5] = {};
     auto a2 = runtime::io::read(fd, buf2, 5);
+    CHECK(a2.await_ready());
     CHECK(a2.result == 5);
     CHECK(dstd::String(buf2, 5) == "ABCDE");
 
@@ -412,11 +446,13 @@ TEST_CASE("AsyncIO - pwrite does not change file position") {
     // pwrite at offset 5; should NOT change current position
     dstd::String patch = "BBB";
     auto a1 = runtime::io::pwrite(fd, patch.data(), patch.size(), 5);
+    CHECK(a1.await_ready());
     CHECK(a1.result == static_cast<ssize_t>(patch.size()));
 
     // Sequential write at current position (0) should overwrite start
     dstd::String seq = "CC";
     auto a2 = runtime::io::write(fd, seq.data(), seq.size());
+    CHECK(a2.await_ready());
     CHECK(a2.result == static_cast<ssize_t>(seq.size()));
 
     // Read back; expect "CCAAABBBAA"

@@ -361,6 +361,7 @@ TEST_CASE("only bytes with a reclaimer count as reclaimable") {
         return want;
     };
     CHECK(memory.held_by(&tag) == 4096);
+    CHECK(memory.reclaim(&tag, 8192) == 4096);
     memory.release(plain);
     memory.release(soft);
 }

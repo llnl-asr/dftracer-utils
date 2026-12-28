@@ -284,6 +284,12 @@ TEST_CASE("the engine path gives exact results") {
     CHECK(m("^(a|aa)+$", true, hard) == MatchResult::No);
 #endif
     CHECK(m("^(a|aa)+$", false, dstd::String(10000, 'a')) == MatchResult::Yes);
+    CHECK(m("^(a|aa)+$|!$", false, hard) == MatchResult::Yes);
+    // A bad byte ends a gap, even in a long value.
+    CHECK(m("a.*z", false,
+            dstd::fmt<"a{}\xff{}z">(dstd::String(5000, 'b'),
+                                    dstd::String(5000, 'b'))) ==
+          MatchResult::No);
     CHECK(m("^(a|aa)+$", true, "AAA") == MatchResult::Yes);
     CHECK(m("b+", true, "aBBc") == MatchResult::Yes);
     CHECK(m("b", false, "aBBc") == MatchResult::No);

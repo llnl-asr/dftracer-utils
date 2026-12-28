@@ -614,6 +614,7 @@ TEST_CASE("expressions - number functions") {
     CHECK(eval("round(2.345, 2) == 2.35", r));
     CHECK(
         eval("round(1e300, 10) == 1e300 and round(-1e300, 308) == -1e300", r));
+    CHECK(eval("round(0.5, 308) == 0.5", r));
     CHECK(eval("min(x, i) == -3 and max(x, i, 0) == 0", r));
     CHECK(eval("pow(2, 10) == 1024 and exp(0) == 1 and log(1) == 0", r));
     CHECK(truth("log(i) > 0", r) == Truth::Unknown);
@@ -658,6 +659,13 @@ TEST_CASE("expressions - compile errors") {
     CHECK(compile_error("now() > 1").find("time roles") != dstd::String::npos);
     CHECK(compile_error("date_part(ts, \"hour\") > 1").find("needs a time") !=
           dstd::String::npos);
+}
+
+TEST_CASE("expressions - an integer beyond uint64 reads as its double") {
+    const double d = 18446744073709551616.0;
+    const Number n = axis_number("18446744073709551616", d);
+    REQUIRE(std::holds_alternative<double>(n));
+    CHECK(std::get<double>(n) == d);
 }
 
 TEST_CASE("expressions - field maps agree with JSON records") {

@@ -119,6 +119,19 @@ TEST_SUITE("DuqlWildcards") {
         CHECK(names(f) == want);
     }
 
+    TEST_CASE("a numbered key expands before an empty one") {
+        TestEnvironment env(10);
+        const dstd::Path plain = env.dir() / "empty.ndjson";
+        {
+            dftu_utils_test::FileOut out(plain);
+            out << R"({"name":"a","args":{"":1,"1":2}})" << "\n";
+        }
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+        dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
+        const auto f = frame(view_of(gz).duql("select args.*"));
+        CHECK(names(f) == dstd::Vector<dstd::String>{"args.1", "args."});
+    }
+
     TEST_CASE("any and all over a pattern are the OR and AND of the matches") {
         TestEnvironment env(10);
         const auto v = view_of(write_counters(env));

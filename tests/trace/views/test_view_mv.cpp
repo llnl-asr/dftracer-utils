@@ -395,6 +395,46 @@ TEST_SUITE("ViewMV") {
         CHECK(st.events_scanned == 50);  // whole base, not the MV
     }
 
+    TEST_CASE("MV - a view does not answer for a value next to its own") {
+        const struct {
+            const char* saved;
+            const char* asked;
+            std::size_t rows;
+        } cases[] = {
+            {"size == 9007199254740992", "size == 9007199254740993", 1},
+            {"size in [9007199254740992]", "size == 9007199254740993", 1},
+            {"size >= 9007199254740993", "size >= 9007199254740992", 3},
+            {"size in [9007199254740992, 9007199254740993] and "
+             "size in [9007199254740993, 9007199254740994]",
+             "size == 9007199254740992", 1},
+        };
+        TestEnvironment env{10};
+        for (const auto& c : cases) {
+            CAPTURE(dstd::String(c.saved));
+            const dstd::Path plain =
+                env.dir() / dstd::fmt<"{}.pfw">(&c - cases);
+            {
+                dftu_utils_test::FileOut out(plain);
+                for (const char* size : {"9007199254740992", "9007199254740993",
+                                         "9007199254740994"})
+                    out << dstd::fmt<
+                               "{\"ph\":1,\"name\":\"r\",\"cat\":\"POSIX\","
+                               "\"pid\":1,\"tid\":1,\"ts\":1000,\"dur\":10,"
+                               "\"args\":{\"size\":{}}}">(size)
+                        << "\n";
+            }
+            const dstd::Path gz = gzip_and_index(plain, 32 * 1024);
+            const View all = View::from_file(gz, determine_index_path(gz));
+            dftu_utils_test::ok(all.duql(c.saved).materialize().get());
+
+            StringSink out;
+            const ExportStats st =
+                dftu_utils_test::ok(all.duql(c.asked).sink_json(out).get());
+            CHECK(out.lines().size() == c.rows);
+            CHECK_FALSE(st.served_from_mv);
+        }
+    }
+
     TEST_CASE("MV - true split rolls into multiple part files") {
         const MixedTrace mixed(300, 0);
         const dstd::Path& gz = mixed.gz;

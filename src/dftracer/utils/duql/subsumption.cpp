@@ -3,40 +3,53 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/subsumption.h>
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 
 namespace dftracer::utils::duql {
 
 namespace {
 
-dstd::Optional<double> as_number(const LiteralValue& v) {
-    if (auto p = std::get_if<std::int64_t>(&v)) return static_cast<double>(*p);
-    if (auto p = std::get_if<std::uint64_t>(&v)) return static_cast<double>(*p);
-    if (auto p = std::get_if<double>(&v)) return *p;
+// The literal as an exact number, never NaN; nullopt for any other literal.
+dstd::Optional<Number> as_number(const LiteralValue& v) {
+    if (auto p = std::get_if<std::int64_t>(&v)) return Number{*p};
+    if (auto p = std::get_if<std::uint64_t>(&v)) return Number{*p};
+    if (auto p = std::get_if<double>(&v); p && !std::isnan(*p))
+        return Number{*p};
     return dstd::nullopt;
 }
 
-// Canonical token for one literal, used as a set-membership key.
+int order(const Number& a, const Number& b) { return *compare_numbers(a, b); }
+
+// Canonical token for one literal, used as a set-membership key. Equal numbers
+// have one key, whatever type holds them.
 dstd::String literal_key(const LiteralValue& v) {
+    constexpr double TWO_POW_63 = 9223372036854775808.0;
     if (auto p = std::get_if<dstd::String>(&v)) return dstd::fmt<"s:{}">(*p);
     if (auto p = std::get_if<bool>(&v)) return *p ? "b:1" : "b:0";
-    if (auto p = std::get_if<std::int64_t>(&v))
-        return dstd::fmt<"n:{:f}">(static_cast<double>(*p));
-    if (auto p = std::get_if<std::uint64_t>(&v))
-        return dstd::fmt<"n:{:f}">(static_cast<double>(*p));
-    if (auto p = std::get_if<double>(&v)) return dstd::fmt<"n:{:f}">(*p);
-    return "?";
+    if (auto p = std::get_if<std::int64_t>(&v)) return dstd::fmt<"n:{}">(*p);
+    if (auto p = std::get_if<std::uint64_t>(&v)) return dstd::fmt<"n:{}">(*p);
+    const double d = std::get<double>(v);
+    if (d == std::floor(d)) {
+        if (d >= -TWO_POW_63 && d < TWO_POW_63)
+            return dstd::fmt<"n:{}">(static_cast<std::int64_t>(d));
+        if (d >= TWO_POW_63 && d < 2 * TWO_POW_63)
+            return dstd::fmt<"n:{}">(static_cast<std::uint64_t>(d));
+    }
+    return dstd::fmt<"d:{}">(std::bit_cast<std::uint64_t>(d));
 }
 
 // One side of a numeric range. `strict` distinguishes > / < from >= / <=.
 struct Bound {
-    double val;
+    Number val;
     bool strict;
 };
 
@@ -47,14 +60,12 @@ struct Interval {
 
 // Intersect a conjunction's per-field constraints: keep the tighter bound.
 void tighten_lo(dstd::Optional<Bound>& cur, const Bound& cand) {
-    if (!cur || cand.val > cur->val ||
-        (cand.val == cur->val && cand.strict && !cur->strict))
-        cur = cand;
+    const int c = cur ? order(cand.val, cur->val) : 1;
+    if (c > 0 || (c == 0 && cand.strict && !cur->strict)) cur = cand;
 }
 void tighten_hi(dstd::Optional<Bound>& cur, const Bound& cand) {
-    if (!cur || cand.val < cur->val ||
-        (cand.val == cur->val && cand.strict && !cur->strict))
-        cur = cand;
+    const int c = cur ? order(cand.val, cur->val) : -1;
+    if (c < 0 || (c == 0 && cand.strict && !cur->strict)) cur = cand;
 }
 
 // True if query's bound is at least as restrictive as mv's (so query's
@@ -63,50 +74,55 @@ bool lo_within(const dstd::Optional<Bound>& q,
                const dstd::Optional<Bound>& mv) {
     if (!mv) return true;
     if (!q) return false;
-    if (q->val != mv->val) return q->val > mv->val;
+    if (const int c = order(q->val, mv->val)) return c > 0;
     return (q->strict ? 1 : 0) >= (mv->strict ? 1 : 0);
 }
 bool hi_within(const dstd::Optional<Bound>& q,
                const dstd::Optional<Bound>& mv) {
     if (!mv) return true;
     if (!q) return false;
-    if (q->val != mv->val) return q->val < mv->val;
+    if (const int c = order(q->val, mv->val)) return c < 0;
     return (mv->strict ? 0 : 1) >= (q->strict ? 0 : 1);
 }
 
-bool point_in(double v, const Interval& iv) {
-    if (iv.lo && (v < iv.lo->val || (v == iv.lo->val && iv.lo->strict)))
-        return false;
-    if (iv.hi && (v > iv.hi->val || (v == iv.hi->val && iv.hi->strict)))
-        return false;
-    return true;
+bool point_in(const Number& v, const Interval& iv) {
+    const Bound at{v, false};
+    return lo_within(at, iv.lo) && hi_within(at, iv.hi);
 }
-dstd::Optional<double> as_point(const Interval& iv) {
+dstd::Optional<Number> as_point(const Interval& iv) {
     if (iv.lo && iv.hi && !iv.lo->strict && !iv.hi->strict &&
-        iv.lo->val == iv.hi->val)
+        order(iv.lo->val, iv.hi->val) == 0)
         return iv.lo->val;
     return dstd::nullopt;
 }
+
+// The literals a field may equal, by literal_key.
+using Values = dstd::HashMap<dstd::String, dstd::Optional<Number>>;
 
 // A conjunction split into numeric intervals, value sets, and opaque
 // residuals (or/not/like/!=/not in) keyed by canonical source.
 struct Buckets {
     dstd::HashMap<dstd::String, Interval> intervals;
-    dstd::HashMap<dstd::String,
-                  dstd::HashMap<dstd::String, dstd::Optional<double>>>
-        sets;
+    dstd::HashMap<dstd::String, Values> sets;
     dstd::HashSet<dstd::String> residual;
 };
 
-void add_set_value(Buckets& b, dstd::StringView field, const LiteralValue& v) {
-    b.sets[field].emplace(literal_key(v), as_number(v));
+// Two sets of one field in a conjunction leave the values that are in both.
+void narrow_set(Buckets& b, dstd::StringView field, Values vals) {
+    auto [it, is_new] = b.sets.try_emplace(dstd::String(field));
+    if (is_new) {
+        it->second = std::move(vals);
+        return;
+    }
+    std::erase_if(it->second,
+                  [&](const auto& e) { return !vals.contains(e.first); });
 }
 
 // An `or` made only of equality/IN tests on ONE field is a value set
 // (`name == a or name == b` is `name in [a,b]`). Collects the field + values,
 // or returns false if the disjunction mixes fields or carries any other op.
 bool or_to_set(const detail::QueryNode& node, dstd::String& field,
-               dstd::HashMap<dstd::String, dstd::Optional<double>>& vals) {
+               Values& vals) {
     return std::visit(
         [&](auto&& n) -> bool {
             using T = std::decay_t<decltype(n)>;
@@ -159,7 +175,8 @@ void flatten(const detail::QueryNode& node, Buckets& b) {
                         tighten_lo(iv.lo, Bound{*num, false});
                         tighten_hi(iv.hi, Bound{*num, false});
                     } else {
-                        add_set_value(b, n.field.path, n.value.value);
+                        narrow_set(b, n.field.path,
+                                   {{literal_key(n.value.value), num}});
                     }
                 } else if (num &&
                            (n.op == CompareOp::Gt || n.op == CompareOp::Ge)) {
@@ -177,15 +194,17 @@ void flatten(const detail::QueryNode& node, Buckets& b) {
                     b.residual.insert(to_string(node));
                     return;
                 }
+                Values vals;
                 for (const auto& e : n.values.elements)
-                    add_set_value(b, n.field.path, e.value);
+                    vals.emplace(literal_key(e.value), as_number(e.value));
+                narrow_set(b, n.field.path, std::move(vals));
             } else if constexpr (std::is_same_v<T, detail::OrNode>) {
                 // An all-equality/IN-on-one-field `or` is a value set; any
                 // other disjunction stays an opaque residual.
                 dstd::String field;
-                dstd::HashMap<dstd::String, dstd::Optional<double>> vals;
+                Values vals;
                 if (or_to_set(node, field, vals))
-                    for (const auto& [k, v] : vals) b.sets[field].emplace(k, v);
+                    narrow_set(b, field, std::move(vals));
                 else
                     b.residual.insert(to_string(node));
             } else {
@@ -197,9 +216,7 @@ void flatten(const detail::QueryNode& node, Buckets& b) {
 }
 
 // Every value listed for `field` in `q` sets is numeric and inside `iv`.
-bool set_within_interval(
-    const dstd::HashMap<dstd::String, dstd::Optional<double>>& vals,
-    const Interval& iv) {
+bool set_within_interval(const Values& vals, const Interval& iv) {
     for (const auto& entry : vals) {
         const auto& num = entry.second;
         if (!num || !point_in(*num, iv)) return false;
@@ -216,6 +233,13 @@ static bool conj_subsumes(const detail::QueryNode& mv,
     Buckets M, Q;
     flatten(mv, M);
     flatten(query, Q);
+    for (auto& [field, values] : Q.sets) {
+        const auto iv = Q.intervals.find(field);
+        if (iv == Q.intervals.end()) continue;
+        std::erase_if(values, [&](const auto& e) {
+            return !e.second || !point_in(*e.second, iv->second);
+        });
+    }
 
     // Every interval mv imposes, the query must impose at least as tightly
     // (directly, or via an all-numeric value set contained in the interval).
@@ -251,7 +275,7 @@ static bool conj_subsumes(const detail::QueryNode& mv,
                 bool member = false;
                 for (const auto& entry : m_set) {
                     const auto& num = entry.second;
-                    if (num && *num == *p) {
+                    if (num && order(*num, *p) == 0) {
                         member = true;
                         break;
                     }

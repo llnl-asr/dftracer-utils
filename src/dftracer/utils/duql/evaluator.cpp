@@ -99,13 +99,11 @@ dstd::Optional<int> compare(const LiteralValue& a, const LiteralNode& lit) {
         [](const auto& va, const auto& vb) -> dstd::Optional<int> {
             using A = std::decay_t<decltype(va)>;
             using B = std::decay_t<decltype(vb)>;
-            if constexpr (std::is_same_v<A, B>)
-                return order(va, vb);
-            else if constexpr (std::is_arithmetic_v<A> &&
-                               std::is_arithmetic_v<B> &&
-                               !std::is_same_v<A, bool> &&
-                               !std::is_same_v<B, bool>)
+            if constexpr (std::is_arithmetic_v<A> && std::is_arithmetic_v<B> &&
+                          !std::is_same_v<A, bool> && !std::is_same_v<B, bool>)
                 return compare_numbers(va, vb);
+            else if constexpr (std::is_same_v<A, B>)
+                return order(va, vb);
             else
                 return dstd::nullopt;
         },

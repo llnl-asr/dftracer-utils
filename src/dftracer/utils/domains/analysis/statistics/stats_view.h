@@ -201,9 +201,8 @@ class StatsView : public ViewSource<StatsView> {
     coro::CoroTask<dstd::Result<void>> materialize(StatNeeds needs = {}) const {
         const trace::views::View cat =
             needs.pid_tids ? cat_pid_agg() : cat_agg();
-        const bool want_cat = !cat.reconstruct_if_cached().has_value();
-        const bool want_name =
-            needs.names && !name_agg().reconstruct_if_cached().has_value();
+        const bool want_cat = !is_saved(cat);
+        const bool want_name = needs.names && !is_saved(name_agg());
         if (!want_cat && !want_name) co_return dstd::Result<void>();
 
         if (want_cat) {
@@ -219,6 +218,11 @@ class StatsView : public ViewSource<StatsView> {
     }
 
    private:
+    static bool is_saved(const trace::views::View& agg) {
+        const auto cached = agg.reconstruct_if_cached();
+        return cached && cached->has_value();
+    }
+
     // Adds `n` to the row of `key`, appending the row when it is new.
     static void add_count(dstd::Vector<StatCount>& counts,
                           dstd::HashMap<dstd::String, std::size_t>& at,

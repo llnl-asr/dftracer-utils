@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/files_with_extension.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -42,14 +41,14 @@ void set_span(ExprPtr& e, Span span) {
     children(*e, [&](ExprPtr& c) { set_span(c, span); });
 }
 
-// A copy of `e`: its canonical text parsed again.
+// A copy of `e`: its canonical text parsed again. Null when a macro built an
+// expression that has no text of its own, such as `.[0].a`.
 ExprPtr clone(const Expr& e) {
     auto tree = syntax::parse(dstd::fmt<"where {}">(syntax::to_text(e)));
-    if (!tree || !tree->pipeline || tree->pipeline->stages.empty())
-        dstd::fatal("duql: a macro body does not print back",
-                    syntax::to_text(e).c_str());
-    return std::move(
-        std::get<Where>(tree->pipeline->stages.front().node).condition);
+    if (!tree || !tree->pipeline || tree->pipeline->stages.size() != 1)
+        return nullptr;
+    auto* where = std::get_if<Where>(&tree->pipeline->stages.front().node);
+    return where ? std::move(where->condition) : nullptr;
 }
 
 class Expander {
@@ -80,7 +79,9 @@ class Expander {
                 span, dstd::fmt<"macro '{}' is a pipeline; call it as a stage">(
                           m->name));
         ExprPtr body = clone(**expr_body);
-        bind(body, *m, call->args);
+        if (!body) return not_valid(*m, **expr_body, span);
+        auto bound = bind(body, *m, call->args, span);
+        if (!bound) return bound;
         stack_.push_back(m->name);
         auto expanded = expand(body);
         stack_.pop_back();
@@ -124,12 +125,18 @@ class Expander {
             auto checked = check(use->call, *m, span);
             if (!checked) return checked;
             auto tree = syntax::parse(syntax::to_text(**body));
-            if (!tree || !tree->pipeline)
-                dstd::fatal("duql: a macro body does not print back",
-                            syntax::to_text(**body).c_str());
+            if (!tree || !tree->pipeline) return not_valid(*m, **body, span);
             PipelinePtr copy = std::move(tree->pipeline);
-            const dstd::Vector<Arg> args = std::move(use->call.args);
-            each_slot(*copy, [&](ExprPtr& e) { bind(e, *m, args); });
+            dstd::Vector<Arg> args = std::move(use->call.args);
+            for (auto& arg : args) {
+                auto expanded = expand(arg.value);
+                if (!expanded) return expanded;
+            }
+            Status bound;
+            each_slot(*copy, [&](ExprPtr& e) {
+                if (bound) bound = bind(e, *m, args, span);
+            });
+            if (!bound) return bound;
             stack_.push_back(m->name);
             auto spliced = splice(*copy, first);
             stack_.pop_back();
@@ -230,19 +237,77 @@ class Expander {
         return nullptr;
     }
 
-    // Replaces each bare parameter name in `e` with a copy of its argument.
-    static void bind(ExprPtr& e, const Macro& m, dstd::Span<const Arg> args) {
-        if (!e) return;
-        if (const auto* p = std::get_if<Path>(&e->node);
-            p && p->root == PathRoot::Record && p->steps.size() == 1 &&
-            !p->steps.front().index) {
-            for (std::size_t i = 0; i < m.params.size(); ++i)
-                if (m.params[i] == p->steps.front().key) {
-                    e = clone(*args[i].value);
-                    return;
-                }
+    // Replaces each parameter name in `e` with a copy of its argument. A
+    // parameter that the body reads inside (`x.a`, `x[0]`) takes only a field.
+    Status bind(ExprPtr& e, const Macro& m, dstd::Span<const Arg> args,
+                Span span) const {
+        if (!e) return {};
+        if (const auto* p = std::get_if<Path>(&e->node)) {
+            auto arg = argument(*p, m, args, span);
+            if (!arg) return Fail(arg.error());
+            if (*arg) e = std::move(*arg);
+            return {};
         }
-        children(*e, [&](ExprPtr& c) { bind(c, m, args); });
+        if (auto* contains = std::get_if<Contains>(&e->node)) {
+            auto arg = argument(contains->path, m, args, span);
+            if (!arg) return Fail(arg.error());
+            if (!*arg) return {};
+            auto* field = std::get_if<Path>(&(*arg)->node);
+            if (!field)
+                return not_a_field(m, contains->path.steps.front().key, span);
+            contains->path = std::move(*field);
+            return {};
+        }
+        Status status;
+        const auto* base = std::get_if<Index>(&e->node);
+        const dstd::String name =
+            base ? syntax::to_text(*base->base) : dstd::String();
+        children(*e, [&](ExprPtr& c) {
+            if (status) status = bind(c, m, args, span);
+        });
+        if (status && base && !std::holds_alternative<Path>(base->base->node))
+            return not_a_field(m, name, span);
+        return status;
+    }
+
+    // A copy of the argument whose parameter starts `p`, with the further steps
+    // of `p`. Null when `p` starts with no parameter.
+    dstd::Expected<ExprPtr, DuqlError> argument(const Path& p, const Macro& m,
+                                                dstd::Span<const Arg> args,
+                                                Span span) const {
+        if (p.root != PathRoot::Record || p.steps.empty() ||
+            p.steps.front().index)
+            return ExprPtr();
+        const auto param =
+            std::find(m.params.begin(), m.params.end(), p.steps.front().key);
+        if (param == m.params.end()) return ExprPtr();
+        const Expr& given =
+            *args[static_cast<std::size_t>(param - m.params.begin())].value;
+        ExprPtr arg = clone(given);
+        if (!arg) return Fail(not_valid(m, given, span).error());
+        if (p.steps.size() == 1) return arg;
+        auto* field = std::get_if<Path>(&arg->node);
+        if (!field) return Fail(not_a_field(m, *param, span).error());
+        field->steps.insert(field->steps.end(), p.steps.begin() + 1,
+                            p.steps.end());
+        // any() is the one place that takes every path, wildcards too.
+        if (!syntax::parse(dstd::fmt<"where any({})">(syntax::to_text(*arg))))
+            return Fail(not_valid(m, *arg, span).error());
+        return arg;
+    }
+
+    template <class Node>
+    Status not_valid(const Macro& m, const Node& node, Span span) const {
+        return fail(
+            span, dstd::fmt<"macro '{}' gives '{}', which is not a "
+                            "valid expression">(m.name, syntax::to_text(node)));
+    }
+
+    Status not_a_field(const Macro& m, dstd::StringView param,
+                       Span span) const {
+        return fail(span,
+                    dstd::fmt<"macro '{}' reads inside its parameter '{}', so "
+                              "the argument must be a field">(m.name, param));
     }
 };
 

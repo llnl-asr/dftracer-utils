@@ -81,6 +81,10 @@ inline void each_slot(Pipeline& p, F&& fn) {
                     fn(n.at);
                     fn(n.low);
                     fn(n.high);
+                } else if constexpr (std::is_same_v<T, Session>) {
+                    values(n.keys);
+                    fn(n.gap);
+                    fn(n.max);
                 }
             },
             s.node);

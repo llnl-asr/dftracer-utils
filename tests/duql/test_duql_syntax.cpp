@@ -109,6 +109,10 @@ dstd::String signature(const duql::Pipeline& p) {
                                                   (k.descending ? " d" : " a"));
                 } else if constexpr (std::is_same_v<T, duql::PipelineTake>) {
                     out += dstd::fmt<" {}">(n.count);
+                } else if constexpr (std::is_same_v<T, duql::PipelineSession>) {
+                    for (const auto& k : n.keys)
+                        out += dstd::fmt<" k:{}">(k.text);
+                    out += dstd::fmt<" {:f} {:f}">(n.gap, n.span);
                 }
             },
             stage);
@@ -1411,12 +1415,43 @@ TEST_CASE("macros expand before lowering") {
     CHECK(filter("def f(a, b) = a > b; def g(x) = f(x, 1); g(dur)") ==
           lowered("dur > 1"));
     CHECK(filter("def one() = 1; x == one()") == lowered("x == 1"));
+    CHECK(filter("def f(x) = x[0]; f(args.a) == 1") ==
+          lowered("args.a[0] == 1"));
+    CHECK(filter("def f(x) = x.b; f(args.a) == 1") == lowered("args.a.b == 1"));
+    CHECK(filter("def f(x) = x.b[n]; f(args.a) == 1") ==
+          lowered("args.a.b[n] == 1"));
+    CHECK(filter("def f(x) = x > 1; f(args.a[n])") == lowered("args.a[n] > 1"));
+    CHECK(filter("def f(x) = \"tmp\" in x; f(name)") ==
+          lowered("\"tmp\" in name"));
+    CHECK(filter("def f(x) = \"tmp\" in x.file; f(args)") ==
+          lowered("\"tmp\" in args.file"));
+    CHECK(filter("def f(x) = x.a == 1; any(items, f(.))") ==
+          lowered("any(items, .a == 1)"));
     const dstd::Vector<dstd::Pair<const char*, const char*>> errors = {
         {"def a(x) = b(x); def b(x) = a(x); a(1) > 0", "a -> b -> a"},
         {"def f(x) = x > 1; f(1, 2)", "takes 1 argument(s), got 2"},
         {"def len(x) = x; len(a) > 1", "built-in"},
         {"def f(x) = x; def f(y) = y; f(1) > 0", "defined twice"},
         {"def f(x) = x > 1; f(x = 2)", "named argument"},
+        {"def f(x) = x[$i]; f(len(name)) == 1", "must be a field"},
+        {"def f(x) = x[n]; f(1) == 1", "must be a field"},
+        {"def f(x) = x[0]; f(len(name)) == 1", "must be a field"},
+        {"def f(x) = x.a; f(1 + n) == 1", "must be a field"},
+        {"def f(x) = x[n]; def g(y) = y; g(f(len(name))) == 1",
+         "must be a field"},
+        {"def f(x) = x.a[n]; f(len(name)) == 1", "must be a field"},
+        {"def f(x) = x[n]; f(args.a[k]) == 1", "must be a field"},
+        {"def f(x) = \"tmp\" in x; f(len(name))", "must be a field"},
+        {"def f(x) = x[0].a; any(items, f(.) == 1)", "gives '.[0].a'"},
+        {"def f(x) = x[0].a; def g(y) = y; any(items, g(f(.)) == 1)",
+         "gives '.[0].a'"},
+        {"def f(x) = any(x.*) == 1; any(items, f(.))", "not a valid"},
+        {"def f(x) = any(x.*) > 1; f(args)",
+         "a wildcard path needs a source with a field catalog"},
+        {"def f(x) = x[n]; def g(y) = f(y); g(len(name)) == 1",
+         "must be a field"},
+        {"def f(x) = where x[n] > 1; from data | f(len(name))",
+         "must be a field"},
     };
     for (const auto& [text, want] : errors) {
         CAPTURE(dstd::String(text));
@@ -1466,6 +1501,12 @@ TEST_CASE("pipeline macros nest") {
     CHECK(compiled("def slow(t) = dur > t; def f(t) = where slow(t) | take 1; "
                    "where x == 1 | f(5)") ==
           compiled("where x == 1 | where dur > 5 | take 1"));
+    CHECK(compiled("def field() = args.a; def f(x) = where x[0] > 1 | sort "
+                   "x[n]; where y | f(field())") ==
+          compiled("where y | where args.a[0] > 1 | sort args.a[n]"));
+    CHECK(compiled("def s(k, g) = session k, n = k.b gap g max g; "
+                   "where y | s(args.a, 5)") ==
+          compiled("where y | session args.a, n = args.a.b gap 5 max 5"));
 }
 
 TEST_CASE("pipeline macros expand in every pipeline") {

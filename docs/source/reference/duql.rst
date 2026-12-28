@@ -1875,6 +1875,10 @@ position, before the query is planned; any other name in the body is a
 record path. A macro in a filter therefore pushes down as its expansion
 would. A macro body may call other macros.
 
+A body may read inside a parameter, as in ``def first(x) = x[0];``. The argument
+is then a field: ``first(args.sizes)`` reads ``args.sizes[0]``, and
+``first(len(name))`` is an error.
+
 A body that starts with a stage word (``where``, ``bucket``, ``group`` and
 the others) or with an expression followed by ``|`` is a pipeline macro; any
 other body is an expression macro. One name space holds both kinds.
@@ -1888,8 +1892,9 @@ A pipeline macro is called at a stage position: after a ``|``, or alone as
 the first stage (``io_rate(1ms) | sort b``). The call runs the stages of the
 body in its place, with each argument bound by position in the expressions
 of those stages, before the query is planned. The ``where`` of a leading
-call pushes into the scan as a hand-written ``where`` would. A body may call
-expression and pipeline macros:
+call pushes into the scan as a hand-written ``where`` would. A stage that
+takes only field names, such as ``drop`` or ``expand``, reads them as they
+stand and binds no parameter. A body may call expression and pipeline macros:
 
 .. code-block:: text
 

@@ -1,9 +1,8 @@
 name: Full CI
 
+# The label ci:full starts every job of ci.yml on a pull request. Apart from ci.yml,
+# because any other label would start and cancel a run there.
 on:
-  schedule:
-    - cron: "0 7 * * *"
-  workflow_dispatch:
   pull_request:
     types: [labeled]
 
@@ -13,35 +12,11 @@ permissions:
 # Must differ from the group of ci.yml, or the call cancels its caller.
 concurrency:
   group: full-${{ github.ref }}-${{ github.event.label.name }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  cancel-in-progress: true
 
 jobs:
-  gate:
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci:full'
-    name: Check for new commits
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      run: ${{ steps.gate.outputs.run }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Skip a night with only docs changes since a green run
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=true
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && scripts/ci/full_ci_green.sh; then run=false; fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
   ci:
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    if: github.event.label.name == 'ci:full'
     permissions:
       contents: read
       actions: write
@@ -49,54 +24,3 @@ jobs:
     secrets: inherit
     with:
       full: true
-
-  report:
-    needs: [gate, ci]
-    # A job past its time limit counts as cancelled, so report that too.
-    if: always() && github.ref == 'refs/heads/develop' && (needs.gate.result != 'success' || needs.ci.result != 'skipped')
-    name: Report on the develop issue
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      checks: read
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      RESULT: ${{ needs.gate.result == 'success' && needs.ci.result || needs.gate.result }}
-      TITLE: Full CI fails on develop
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Open, update or close the issue
-        run: |
-          state=$(python3 scripts/ci/run_state.py "$GITHUB_RUN_ID" || echo unknown)
-          if [ "$RESULT" != success ] && [ "$state" = restart ]; then
-            echo "Some jobs got no machine, and restart.yml restarts them."
-            exit 0
-          fi
-          issue=$(gh issue list --state open --limit 200 --json number,title \
-            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
-          if [ "$RESULT" = success ]; then
-            if [ -n "$issue" ]; then
-              gh issue close "$issue" --comment "Green at $GITHUB_SHA: $RUN_URL"
-            fi
-            exit 0
-          fi
-          green=$(gh api "repos/$GH_REPO/actions/workflows/full.yml/runs?branch=develop&status=success&per_page=100" \
-            --jq '[.workflow_runs[] | select(.event != "pull_request")][0].head_sha // "none"')
-          {
-            echo "Commit $GITHUB_SHA, result $RESULT: $RUN_URL"
-            echo "Last green commit: $green"
-            if [ "$state" = linux-only ]; then echo "Only macOS jobs got no machine, so nothing ran on them."; fi
-            echo
-            gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "- [\(.name)](\(.html_url)): \(.conclusion)"'
-          } > body.md
-          if [ -n "$issue" ]; then
-            gh issue comment "$issue" --body-file body.md
-          else
-            gh issue create --title "$TITLE" --body-file body.md
-          fi

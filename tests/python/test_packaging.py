@@ -164,15 +164,14 @@ def _main_files(platforms):
     ]
 
 
-def test_a_partial_or_yanked_native_version_is_an_error():
+def test_the_state_of_a_version_names_what_pypi_lacks():
     names = [*_native_files(LINUX + MACOS), "dftracer_utils_native-1.2.3.tar.gz"]
     files = [{"filename": name, "yanked": False} for name in names]
     assert packaging.state([]) == "absent"
     assert packaging.state(files) == "complete"
-    with pytest.raises(SystemExit, match="only a part"):
-        packaging.state(files[1:])
-    with pytest.raises(SystemExit, match="only a part"):
-        packaging.state([{**files[0], "yanked": True}, *files[1:]])
+    assert packaging.state(files[: len(LINUX)]) == "linux"
+    assert packaging.state(files[1:]) == "partial"
+    assert packaging.state([{**files[0], "yanked": True}, *files[1:]]) == "partial"
 
 
 @pytest.mark.parametrize(
@@ -189,16 +188,22 @@ def test_a_version_is_complete_only_with_each_wheel_and_the_sdist(wheels, sdist)
         assert not packaging.is_complete([name for name in files if name != missing]), missing
 
 
+@pytest.mark.parametrize(
+    ("lane", "platforms", "sdist"),
+    [("linux", LINUX, []), ("mac", MACOS, ["dftracer_utils-1.2.3.tar.gz"])],
+)
 @pytest.mark.parametrize("wheels", [_native_files, _main_files])
-def test_a_linux_only_version_has_each_linux_wheel_and_nothing_else(wheels):
-    files = wheels(LINUX)
-    assert packaging.is_complete(files, linux_only=True)
+def test_a_lane_has_its_own_files_and_nothing_else(wheels, lane, platforms, sdist):
+    if wheels is _native_files:
+        sdist = [name.replace("utils", "utils_native") for name in sdist]
+    files = [*wheels(platforms), *sdist]
+    assert packaging.is_complete(files, lane)
     assert not packaging.is_complete(files)
     for missing in files:
         rest = [name for name in files if name != missing]
-        assert not packaging.is_complete(rest, linux_only=True), missing
-    for extra in ("dftracer_utils-1.2.3.tar.gz", wheels(MACOS)[0]):
-        assert not packaging.is_complete([*files, extra], linux_only=True)
+        assert not packaging.is_complete(rest, lane), missing
+    other = MACOS if lane == "linux" else LINUX
+    assert not packaging.is_complete([*files, wheels(other)[0]], lane)
 
 
 def test_a_wheel_of_an_unknown_python_version_is_refused():

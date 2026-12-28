@@ -14,11 +14,11 @@ inputs:
   sccache-secret-access-key:
     required: true
   publish:
-    description: Upload the main wheel as an artifact.
+    description: Test the main wheel with the native package that ships, and upload it.
     default: "false"
-  publish-native:
-    description: Upload the native wheel as an artifact.
-    default: "false"
+  native:
+    description: Where the native package that ships comes from, `build` (this wheel), `artifact` or `pypi`.
+    default: build
 
 runs:
   using: composite
@@ -81,6 +81,8 @@ runs:
       uses: pypa/cibuildwheel@v4.4.0
       env:
         CIBW_BUILD: cp${{ inputs.python }}-*
+        # A wheel to publish is tested below, with the native package that ships.
+        CIBW_TEST_SKIP: ${{ inputs.publish == 'true' && '*' || '' }}
         CIBW_SKIP: "*-win32 *-manylinux_i686 *-musllinux_* *-manylinux_ppc64le *-manylinux_s390x"
         # build-dir is fixed, not build/{wheel_tag}: the path appears in the
         # compiler input, so one per Python version would never hit.
@@ -135,7 +137,48 @@ runs:
       run: |
         export DFTRACER_UTILS_WHEEL="$(echo dist/main/*.whl):$(echo dist/native/*.whl)"
         uv run --no-project --with pytest pytest --noconftest tests/python/test_wheel_contents.py -q
+
+    - name: Name the native package that ships
+      shell: bash
+      run: |
+        echo "NATIVE_ARTIFACT=cibw-native-$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
+        if [ "${{ inputs.native }}" != build ]; then rm dist/native/*.whl; fi
+
+    - name: Fetch the native wheel that ships
+      if: inputs.native == 'artifact'
+      uses: actions/download-artifact@v8.0.2
+      with:
+        name: ${{ env.NATIVE_ARTIFACT }}
+        path: dist/native
+
+    - name: Check the pair
+      shell: bash
+      run: |
+        shopt -s nullglob
         scripts/ci/check_wheel_pair.sh "${{ inputs.python }}" dist/main/*.whl dist/native/*.whl
+
+    - name: Run the Python tests with the pair
+      if: inputs.publish == 'true'
+      shell: bash
+      env:
+        DFTRACER_UTILS_SKIP_PYLINT: "1"
+        UV_HTTP_RETRIES: "6"
+      run: |
+        # The tests need the disk that the build tree holds.
+        rm -rf build/ci
+        uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
+        # The type tests check the source tree, which has no version file without a build.
+        cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
+        .pair/bin/python -m pytest -n auto --maxprocesses 4 --dist loadfile tests/python -q
+
+    - name: Upload the native wheel
+      if: inputs.publish == 'true' && inputs.native == 'build'
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: ${{ env.NATIVE_ARTIFACT }}
+        path: dist/native/*.whl
+        retention-days: 14
+        overwrite: true
 
     - name: Upload the main wheel
       if: inputs.publish == 'true'
@@ -143,15 +186,8 @@ runs:
       with:
         name: cibw-main-${{ runner.os }}-${{ runner.arch }}-cp${{ inputs.python }}
         path: dist/main/*.whl
-        retention-days: 7
-
-    - name: Upload the native wheel
-      if: inputs.publish-native == 'true'
-      uses: actions/upload-artifact@v7.0.2
-      with:
-        name: cibw-native-${{ runner.os }}-${{ runner.arch }}
-        path: dist/native/*.whl
-        retention-days: 7
+        retention-days: 14
+        overwrite: true
 
     - name: sccache stats (macOS host)
       if: always() && runner.os == 'macOS'

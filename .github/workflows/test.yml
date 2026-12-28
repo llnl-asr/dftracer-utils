@@ -214,6 +214,7 @@ jobs:
           name: backtraces-${{ inputs.os }}-${{ matrix.suite }}${{ inputs.coverage && '-coverage' || '' }}
           path: /tmp/backtraces
           retention-days: 1
+          overwrite: true
           if-no-files-found: ignore
 
       - name: Upload coverage reports to Coveralls

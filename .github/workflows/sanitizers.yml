@@ -2,20 +2,30 @@ name: Sanitizers
 
 on:
   workflow_call:
+    inputs:
+      preset:
+        description: The CMake preset, asan-ubsan or tsan.
+        type: string
+        default: asan-ubsan
+      shards:
+        description: JSON list of the shard numbers.
+        type: string
+        default: '[1, 2]'
 
 jobs:
-  asan-ubsan:
+  sanitizer:
     permissions:
       contents: read
       actions: read
-    name: ASan and UBSan (memory, coroutine, storage and spill tests ${{ matrix.shard }}/2)
+    name: ${{ inputs.preset == 'tsan' && 'TSan' || 'ASan and UBSan' }} (memory, coroutine, storage and spill tests ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: ${{ inputs.preset == 'tsan' && 240 || 150 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: ${{ fromJSON(inputs.shards) }}
     env:
+      PRESET: ${{ inputs.preset }}
       CMAKE_POLICY_VERSION_MINIMUM: 3.5
       CMAKE_C_COMPILER_LAUNCHER: sccache
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
@@ -72,18 +82,20 @@ jobs:
 
       - name: Build the tests
         run: |
-          cmake --preset asan-ubsan \
-            -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
-            -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
-          all=$(ninja -C build/build-asan-ubsan -t targets all)
+          flags=()
+          if [ "$PRESET" != tsan ]; then
+            flags=(-DCMAKE_C_FLAGS=-fno-sanitize-recover=all -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all)
+          fi
+          cmake --preset "$PRESET" "${flags[@]}"
+          all=$(ninja -C "build/build-$PRESET" -t targets all)
           names=$(sed -nE "s#^tests/($TESTS): .*#tests/\1#p" <<<"$all" | sort -u)
           [ -n "$names" ] || { echo "::error::no test target"; exit 1; }
           mapfile -t targets <<<"$names"
-          ninja -C build/build-asan-ubsan "${targets[@]}"
+          ninja -C "build/build-$PRESET" "${targets[@]}"
 
       # The peak-memory bounds hold for an optimized build, not this one.
       - name: Run the tests
-        run: ctest --preset asan-ubsan -R "^($TESTS|memory_asan_)" -E test_op_peak_memory -I ${{ matrix.shard }},,2 --timeout 3600
+        run: ctest --preset "$PRESET" -R "^($TESTS|memory_asan_)" -E test_op_peak_memory -I ${{ matrix.shard }},,${{ strategy.job-total }} --timeout 3600
 
       - name: sccache stats
         if: always()

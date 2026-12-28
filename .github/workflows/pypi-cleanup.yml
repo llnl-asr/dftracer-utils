@@ -59,4 +59,4 @@ jobs:
           # A login code works once, so the second login waits for the next one.
           if [ "$MODE" != query-only ]; then sleep 31; fi
           python scripts/ci/pypi_cleanup_prereleases.py \
-            --package dftracer-utils-native --pinned-by dftracer-utils --keep 1 $flag
+            --package dftracer-utils-native --pinned-by dftracer-utils --keep 3 $flag

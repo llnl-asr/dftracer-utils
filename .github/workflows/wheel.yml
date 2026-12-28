@@ -2,6 +2,7 @@ name: Wheel
 
 # Called once per platform. The `warm` wheel builds first and fills the
 # compiler cache, so the other Python versions of that platform start warm.
+# To publish, it also builds the native package that every other version is tested with.
 on:
   workflow_call:
     inputs:
@@ -20,7 +21,7 @@ on:
         default: '["310","311","313","314","315"]'
         type: string
       publish:
-        description: Build for PyPI, upload the wheels and test the shipped pairs.
+        description: Build for PyPI, test each wheel with the native package that ships and upload it.
         required: false
         default: false
         type: boolean
@@ -33,7 +34,7 @@ on:
         default: ""
         type: string
       native-published:
-        description: PyPI has this native version, so test against that file.
+        description: PyPI has this native version, so test with that file.
         required: false
         default: false
         type: boolean
@@ -48,7 +49,7 @@ jobs:
     if: inputs.warm != ''
     name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ inputs.warm }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -63,14 +64,14 @@ jobs:
           sccache-access-key-id: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
-          publish-native: ${{ inputs.publish && !inputs.native-published }}
+          native: ${{ inputs.publish && inputs.native-published && 'pypi' || 'build' }}
 
   rest:
     needs: warm
     if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.warm.result) && inputs.rest != '[]' }}
     name: Wheel build (deps from source) on ${{ inputs.os }} (cp${{ matrix.python }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -91,48 +92,4 @@ jobs:
           sccache-access-key-id: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
-
-  # Every Python version runs with the one native wheel that ships.
-  pair:
-    needs: [warm, rest]
-    if: inputs.publish
-    name: Test the shipped pair on ${{ inputs.os }} (cp${{ matrix.python }})
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: ${{ startsWith(inputs.os, 'macos') && 2 || 6 }}
-      matrix:
-        python: ${{ fromJSON(inputs.rest) }}
-        include:
-          - python: ${{ inputs.warm }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: astral-sh/setup-uv@v10.4.2
-      - name: Name the platform
-        run: echo "PLATFORM=$RUNNER_OS-$RUNNER_ARCH" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: cibw-main-${{ env.PLATFORM }}-cp${{ matrix.python }}
-          path: shipped
-      - uses: actions/download-artifact@v8.0.2
-        if: ${{ !inputs.native-published }}
-        with:
-          name: cibw-native-${{ env.PLATFORM }}
-          path: shipped
-      - name: Install GCC 12, the oldest compiler that plugins support (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
-          printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
-      - name: Run the Python tests
-        env:
-          DFTRACER_UTILS_SKIP_PYLINT: "1"
-        run: |
-          scripts/ci/check_wheel_pair.sh "${{ matrix.python }}" shipped/*.whl
-          uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
-          # The type tests check the source tree, which has no version file without a build.
-          cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
-          .pair/bin/python -m pytest -n auto --maxprocesses 4 --dist loadfile tests/python -q
+          native: ${{ !inputs.publish && 'build' || inputs.native-published && 'pypi' || 'artifact' }}

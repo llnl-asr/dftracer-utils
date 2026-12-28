@@ -18,8 +18,10 @@ from dftracer.utils import DataFrame, LazyFrame, col, collect_all
 from dftracer.utils.errors import DFTUtilsError
 from dftracer.utils.trace import LiveTraceViewer, TraceViewer
 
-# The scan gives each half of a trace in several blocks.
-HALF = 40000
+from .common import valgrind_scale
+
+# The scan gives each half of a trace in more than one block.
+HALF = valgrind_scale(40000, 4)
 SMALL = 1 << 20
 LARGE = 1 << 34
 

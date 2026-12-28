@@ -114,7 +114,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set(slow_cases "a nest block by block under*" "a nest of mostly null text*"
                    "a spilled join equals the nested loop*"
                    "one key that most rows of both sides*"
-                   "a spilled join in order under*")
+                   "a spilled join in order under*"
+                   "a nest splits the keys of a bucket*"
+                   "text chunks that a gather joins*")
   elseif(bin_exec STREQUAL "test_group_windows")
     set(slow_cases "views folded by window equal a flat copy*"
                    "a cap that refuses the flat copy still*")

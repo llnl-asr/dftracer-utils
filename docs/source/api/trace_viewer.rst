@@ -392,7 +392,7 @@ A column whose values change type inside the trace has the type that ``collect()
 - Text beside numbers makes it ``json``.
 
 ``stream()`` does not join the blocks, so a block there can have a narrower type, such as ``int64`` in a ``uint64`` column.
-A group-by and a distinct find equal keys by value, so 1 and 1.0 in two blocks are one group.
+A group-by, a distinct, a pivot and ``over()`` find equal keys by value, so 1 and 1.0 in two blocks are one group.
 An integer that no ``float64`` holds is rounded beside floats.
 Where that joins two keys of a group-by, or could join two of a distinct on disk, the query ends in an error.
 Cast the column to one type then.

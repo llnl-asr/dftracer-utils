@@ -150,9 +150,47 @@ dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
 /// with rows of nulls only has no say.
 TypeId meet_number_types(dstd::Span<const Series* const> parts);
 
+struct ColumnJoin;
+
 /// Vertical when every part has the names and column types of the first part,
 /// Diagonal when the parts need aligning. At least one part.
 ConcatHow concat_how_for(dstd::Span<const DataFrame> parts);
+
+/// The column that the parts of an input have together, as a Diagonal
+/// @ref concat of all of them gives it, found a part at a time. It keeps the
+/// types of the parts and none of their cells.
+class JoinedColumn {
+   public:
+    /// `name` is for the errors.
+    explicit JoinedColumn(dstd::StringView name = {}) : name_(name) {}
+
+    /// Takes the next part. Whether the joined column now has another type for
+    /// values of an earlier part.
+    bool add(const Series& part);
+    /// An error that names the column when no type holds all parts. Before the
+    /// last part, only when some had values: a later one with values decides
+    /// where nulls did not.
+    dstd::Result<void> check(bool is_last = true) const;
+    /// Whether a part has another type than the joined column.
+    bool varies() const { return varies_; }
+    /// Whether a part with values has another type than the joined column.
+    bool meets() const;
+    /// No rows of the joined column; invalid before a part.
+    const Series& like() const { return like_; }
+    /// The cells of `part`, one that @ref add took, in the joined column; it
+    /// shares those of a part that has its type.
+    dstd::Result<Series> cells(const Series& part) const;
+
+   private:
+    dstd::String name_;
+    dstd::SharedPtr<ColumnJoin> join_;
+    // The types of the first part and of the first one with values.
+    DataType first_, valued_;
+    TypeId clash_ = TypeId::Unknown;
+    bool varies_ = false;
+    bool valued_vary_ = false;
+    Series like_;
+};
 
 /// `concat` split by output column, so the columns of one concat can be built
 /// on different threads. @ref make does `concat`'s schema work and returns the

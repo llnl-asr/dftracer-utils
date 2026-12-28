@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
@@ -13,12 +15,14 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <memory>
 
@@ -593,25 +597,75 @@ std::atomic<std::uint64_t> g_single_numeric_key_rows{0};
 // every NaN is one value. A null is its own value.
 class GroupKeys {
    public:
-    explicit GroupKeys(bool sorted) : sorted_(sorted) {}
+    /// `names` are those of the key columns, for @ref meet.
+    GroupKeys(dstd::Vector<dstd::String> names, bool sorted)
+        : names_(std::move(names)), sorted_(sorted) {}
 
     std::size_t groups() const { return static_cast<std::size_t>(groups_); }
+
+    /// Gives `cols`, the key columns of the next `rows` rows, the types that
+    /// all batches so far join to, and the groups so far the keys of these
+    /// types. An error that names the column when a group cannot be told.
+    dstd::Result<void> meet(dstd::Vector<Series>& cols, std::int64_t rows) {
+        if (columns_.empty())
+            for (const dstd::String& name : names_)
+                columns_.push_back({JoinedColumn(name), null_keys(0)});
+        dstd::Vector<Series> before, now;
+        dstd::Vector<std::size_t> moved;
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            Column& column = columns_[c];
+            before.push_back(column.keyed.share());
+            const auto is_moved = column.take(cols[c]);
+            if (!is_moved.has_value()) return is_moved.error();
+            if (*is_moved) moved.push_back(c);
+            now.push_back(column.keyed.share());
+        }
+        cols = key_cells(cols, rows);
+        const Path last = path_;
+        path_ = path_of(now);
+        if (groups_ == 0) return {};
+        // The null of one column is its own group on each path but for Text.
+        const bool has_only_null = word_ids_.empty() && wide_ids_.empty() &&
+                                   byte_ids_.empty() && text_ids_.empty();
+        if (last != Path::Text && moved.empty() &&
+            (path_ == last || (has_only_null && path_ != Path::Text)))
+            return {};
+        if (last != Path::Text) keys_to_text(before);
+        path_ = Path::Text;
+        if (moved.empty()) return {};
+        return move_groups(before, moved);
+    }
+
+    /// The end of a stream, or the error of a key column whose parts of nulls
+    /// have no one type or no type with a key.
+    MorselResult finish() const {
+        for (const Column& c : columns_) {
+            if (auto one = c.joined.check(); !one) return one.error();
+            if (auto keyed = require_key(c.joined); !keyed)
+                return keyed.error();
+        }
+        return dstd::nullopt;
+    }
 
     // `gid` gets the id of each row (hash mode), `starts` a 1 for each row
     // that starts a run (sorted mode). Each has `rows` entries.
     dstd::Result<void> add(dstd::Span<const Series> cols, std::int64_t rows,
                            std::int32_t* gid, std::uint8_t* starts) {
         const auto n = static_cast<std::size_t>(rows);
-        if (cols.size() == 1 && numeric(cols))
-            add_numeric1(cols[0], n, gid, starts);
-        else if (cols.size() <= MAX_NUMERIC && numeric(cols))
-            add_numeric(cols, n, gid, starts);
-        else if (cols.size() == 1 &&
-                 value_domain(cols[0].type()) == ValueDomain::Bytes)
-            add_bytes(cols[0], n, gid, starts);
-        else
-            return add_text(cols, n, gid, starts);
-        return {};
+        switch (columns_.empty() ? path_of(cols) : path_) {
+            case Path::Word:
+                add_numeric1(cols[0], n, gid, starts);
+                return {};
+            case Path::Wide:
+                add_numeric(cols, n, gid, starts);
+                return {};
+            case Path::Bytes:
+                add_bytes(cols[0], n, gid, starts);
+                return {};
+            case Path::Text:
+                break;
+        }
+        return add_text(cols, n, gid, starts);
     }
 
    private:
@@ -630,11 +684,282 @@ class GroupKeys {
         }
     };
 
-    static bool numeric(dstd::Span<const Series> cols) {
+    // How the rows of a batch find their groups: by one 64-bit value, by up to
+    // four of them, by the bytes of one cell or by a key string.
+    enum class Path : std::uint8_t { Word, Wide, Bytes, Text };
+
+    static Path path_of(dstd::Span<const Series> cols) {
         NumClass cls = NumClass::Signed;
-        for (const Series& c : cols)
-            if (!num_class(c.type(), cls)) return false;
-        return !cols.empty();
+        const bool are_numbers = std::ranges::all_of(
+            cols, [&](const Series& c) { return num_class(c.type(), cls); });
+        if (are_numbers && !cols.empty() && cols.size() <= MAX_NUMERIC)
+            return cols.size() == 1 ? Path::Word : Path::Wide;
+        return cols.size() == 1 &&
+                       value_domain(cols[0].type()) == ValueDomain::Bytes
+                   ? Path::Bytes
+                   : Path::Text;
+    }
+
+    // A key column over all batches, and what its keys as floats lost of the
+    // cells. A JSON column tells apart what they do not.
+    struct Column {
+        JoinedColumn joined;
+        // No rows of the type that the keys of the values so far have.
+        Series keyed;
+        bool has_values = false;
+        // Whether each value so far was plain text. Nulls can make the joined
+        // column JSON, or no more, which does not tell its keys apart.
+        bool is_text = true;
+        bool has_moved_field = false;
+        bool has_minus_zero = false;
+        bool has_integers = false;
+        bool has_rounded = false;
+
+        // Takes the next part and gives it the type of the keys. Whether the
+        // keys of the values so far have another type now. Nulls change none.
+        dstd::Result<bool> take(Series& part) {
+            has_moved_field |= joined.add(part) && has_values;
+            if (auto one = joined.check(false); !one) return one.error();
+            if (part.null_count() == part.length()) return false;
+            const bool is_first = !std::exchange(has_values, true);
+            is_text = is_text && !part.is_json() &&
+                      narrow_varwidth_type(part.type()) == TypeId::String;
+            if (is_text) {
+                if (is_first) keyed = null_column_like(part, 0);
+                return false;
+            }
+            note(part);
+            auto cells = joined.cells(part);
+            if (!cells) return cells.error();
+            part = std::move(*cells);
+            const Series before = std::move(keyed);
+            keyed = joined.like().share();
+            // A struct may get a new field, which its keys do not have.
+            return !is_first && before.data_type() != keyed.data_type() &&
+                   (before.type() != TypeId::Struct || has_moved_field);
+        }
+
+        // Notes the cells of `part`, which get the joined type.
+        void note(const Series& part) {
+            const TypeId type = part.type();
+            if (!is_float_id(joined.like().type())) return;
+            if (is_float_id(type)) {
+                has_minus_zero = has_minus_zero || may_have_minus_zero(part);
+                return;
+            }
+            has_integers = true;
+            for (std::int64_t i = 0; !has_rounded && i < part.length(); ++i) {
+                if (part.is_null(i)) continue;
+                const std::uint64_t bits = cell_u64(part.handle(), i);
+                const NumberKey own =
+                    type == TypeId::Uint64
+                        ? number_key(bits)
+                        : NumberKey{NumberKey::Kind::Int, bits};
+                const NumberKey real = number_key(
+                    own.kind == NumberKey::Kind::Uint
+                        ? static_cast<double>(bits)
+                        : static_cast<double>(static_cast<std::int64_t>(bits)));
+                has_rounded = real.kind != own.kind || real.bits != own.bits;
+            }
+        }
+
+        // Whether two cells of one of `keys`, floats, can have two JSON texts.
+        bool is_ambiguous(const Series& keys) const {
+            if (has_rounded) return true;
+            for (std::int64_t i = 0; i < keys.length(); ++i) {
+                if (keys.is_null(i)) continue;
+                const double v = read_f64(keys, i);
+                if (v == 0 && has_minus_zero) return true;
+                const NumberKey key = number_key(v);
+                if (!has_integers || key.kind == NumberKey::Kind::Float ||
+                    key.kind == NumberKey::Kind::NaN)
+                    continue;
+                const dstd::String own =
+                    key.kind == NumberKey::Kind::Uint
+                        ? dstd::to_string(key.bits)
+                        : dstd::to_string(static_cast<std::int64_t>(key.bits));
+                if (own != json::double_text(v)) return true;
+            }
+            return false;
+        }
+    };
+
+    using KeyLength = std::uint32_t;
+
+    // Appends cell `i` of `c` to a key string: '\0' for a null of any type.
+    // Else '\1', the length of a struct as for bytes, and the cell.
+    static void append_key_cell(dstd::String& key, const Series& c,
+                                std::int64_t i, KeyRefusal& refusal) {
+        if (c.type() != TypeId::Struct || c.is_null(i))
+            return append_cell(key, c, i, refusal);
+        key.push_back('\1');
+        const std::size_t at = key.size();
+        key.append(sizeof(KeyLength), '\0');
+        append_cell(key, c, i, refusal);
+        const auto size =
+            static_cast<KeyLength>(key.size() - at - sizeof(KeyLength));
+        std::memcpy(key.data() + at, &size, sizeof(size));
+    }
+
+    // Splits the first cell, one of a column like `like`, off `key`. Empty when
+    // `key` ends before the cell does.
+    static dstd::StringView split_cell(dstd::StringView& key,
+                                       const Series& like) {
+        std::size_t size = 1;
+        if (!key.empty() && key.front() != '\0') {
+            const TypeId type = like.type();
+            const bool has_length = type == TypeId::Struct ||
+                                    value_domain(type) == ValueDomain::Bytes;
+            KeyLength length = 0;
+            if (has_length && key.size() > sizeof(length))
+                std::memcpy(&length, key.data() + 1, sizeof(length));
+            size += has_length ? sizeof(length) + length : cell_width(type);
+        }
+        if (size > key.size()) return {};
+        const dstd::StringView cell = key.substr(0, size);
+        key.remove_prefix(size);
+        return cell;
+    }
+
+    static std::size_t cell_width(TypeId type) {
+        return type == TypeId::Bool ? 1 : byte_width(type).value_or(0);
+    }
+
+    // Gives the groups so far their key strings. `like` has the key columns of
+    // the batches so far.
+    void keys_to_text(dstd::Span<const Series> like) {
+        const auto append_word = [](dstd::String& key, TypeId type,
+                                    std::uint64_t bits) {
+            const std::size_t width = cell_width(type);
+            if (type == TypeId::Float32)
+                bits = std::bit_cast<std::uint32_t>(
+                    static_cast<float>(dstd::bits_double(bits)));
+            key.push_back('\1');
+            key.append(reinterpret_cast<const char*>(&bits), width);
+        };
+        for (const auto& [bits, id] : word_ids_) {
+            dstd::String key;
+            append_word(key, like[0].type(), bits);
+            text_ids_.emplace(std::move(key), id);
+        }
+        for (const auto& [wide, id] : wide_ids_) {
+            dstd::String key;
+            for (std::size_t c = 0; c < like.size(); ++c)
+                if ((wide.w[MAX_NUMERIC] >> c & 1) != 0)
+                    key.push_back('\0');
+                else
+                    append_word(key, like[c].type(), wide.w[c]);
+            text_ids_.emplace(std::move(key), id);
+        }
+        for (const auto& [cell, id] : byte_ids_) {
+            const auto size = static_cast<KeyLength>(cell.size());
+            dstd::String key(1, '\1');
+            key.append(reinterpret_cast<const char*>(&size), sizeof(size));
+            key.append(cell);
+            text_ids_.emplace(std::move(key), id);
+        }
+        if (null_id_ >= 0) text_ids_.emplace(dstd::String(1, '\0'), null_id_);
+        word_ids_.clear();
+        wide_ids_.clear();
+        byte_ids_.clear();
+    }
+
+    // The column like `like`, with no nested values, that gave the `keys`.
+    static Series cells_of(dstd::Span<const dstd::StringView> keys,
+                           const Series& like) {
+        constexpr std::size_t HEAD = 1 + sizeof(KeyLength);
+        const TypeId type = like.type();
+        const bool is_bytes = value_domain(type) == ValueDomain::Bytes;
+        const TypeId family = narrow_varwidth_type(type);
+        const bool has_offsets =
+            family == TypeId::String || family == TypeId::Binary;
+        Series out =
+            null_column_like(like, static_cast<std::int64_t>(keys.size()));
+        dftu_series& h = *out.handle();
+        dstd::Vector<dstd::StringView> texts(has_offsets ? keys.size() : 0);
+        std::uint8_t* data = has_offsets ? nullptr : writable(h.data);
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i].front() == '\0') continue;
+            const auto bit = static_cast<std::uint8_t>(1U << (i & 7));
+            writable(h.validity)[i >> 3] |= bit;
+            --h.null_count;
+            const dstd::StringView cell = keys[i].substr(is_bytes ? HEAD : 1);
+            if (has_offsets)
+                texts[i] = cell;
+            else if (type != TypeId::Bool)
+                std::memcpy(data + i * cell.size(), cell.data(), cell.size());
+            else if (cell.front() != '\0')
+                data[i >> 3] |= bit;
+        }
+        if (!has_offsets) return out;
+        // The keys of all groups can be more than 32-bit offsets hold.
+        Series wide = large_strings(texts);
+        wide.handle()->type = family == TypeId::String ? TypeId::LargeString
+                                                       : TypeId::LargeBinary;
+        wide.handle()->validity = h.validity;
+        wide.handle()->null_count = h.null_count;
+        return wide;
+    }
+
+    // Gives the groups so far the keys of the joined columns. `before` has the
+    // columns as they were, and those at `moved` have another type now.
+    dstd::Result<void> move_groups(dstd::Span<const Series> before,
+                                   dstd::Span<const std::size_t> moved) {
+        const auto refuse =
+            [&](std::size_t c) -> dstd::Unexpected<dstd::Error> {
+            return invalid_argument<
+                "over: key column '{}' changes its type from {} to {}, and "
+                "rows that were counted have two keys or one where they had "
+                "the other, cast it to one type">(
+                names_[c], type_name(before[c].type()),
+                type_name(columns_[c].joined.like().type()));
+        };
+        const auto count = static_cast<std::size_t>(groups_);
+        dstd::Vector<dstd::Vector<dstd::StringView>> cells(
+            before.size(), dstd::Vector<dstd::StringView>(count));
+        for (const auto& [key, id] : text_ids_) {
+            // A longer cell has no length that a key holds.
+            if (key.size() > static_cast<std::size_t>(
+                                 std::numeric_limits<std::int32_t>::max()))
+                return refuse(moved.front());
+            dstd::StringView rest = key;
+            for (std::size_t c = 0; c < before.size(); ++c) {
+                const dstd::StringView cell = split_cell(rest, before[c]);
+                if (cell.empty()) return refuse(c);
+                cells[c][static_cast<std::size_t>(id)] = cell;
+            }
+            if (!rest.empty()) return refuse(moved.front());
+        }
+        dstd::Vector<Series> now(before.size());
+        for (const std::size_t c : moved) {
+            Column& column = columns_[c];
+            if (before[c].type() == TypeId::Struct) return refuse(c);
+            const Series keys = cells_of(cells[c], before[c]);
+            if (column.joined.like().is_json() && is_float_id(keys.type()) &&
+                column.is_ambiguous(keys))
+                return refuse(c);
+            column.note(keys);
+            auto joined = column.joined.cells(keys);
+            if (!joined) return joined.error();
+            now[c] = joined->materialize();
+        }
+        dstd::HashMap<dstd::String, std::int32_t> ids;
+        KeyRefusal refusal;
+        for (std::size_t g = 0; g < count; ++g) {
+            dstd::String key;
+            for (std::size_t c = 0; c < before.size(); ++c)
+                if (now[c].valid())
+                    append_key_cell(key, now[c], static_cast<std::int64_t>(g),
+                                    refusal);
+                else
+                    key.append(cells[c][g]);
+            if (!ids.emplace(std::move(key), static_cast<std::int32_t>(g))
+                     .second)
+                return refuse(moved.front());
+        }
+        if (refusal.refused()) return refusal.error();
+        text_ids_ = std::move(ids);
+        return {};
     }
 
     void start(bool is_start, std::size_t r, std::uint8_t* starts) {
@@ -767,9 +1092,16 @@ class GroupKeys {
     dstd::Result<void> add_text(dstd::Span<const Series> cols, std::size_t n,
                                 std::int32_t* gid, std::uint8_t* starts) {
         KeyRefusal refusal;
+        const bool has_struct = std::ranges::any_of(
+            cols, [](const Series& c) { return c.type() == TypeId::Struct; });
         for (std::size_t r = 0; r < n; ++r) {
-            dstd::String key =
-                row_key(cols, static_cast<std::int64_t>(r), refusal);
+            const auto row = static_cast<std::int64_t>(r);
+            dstd::String key;
+            for (const Series& c : cols)
+                if (has_struct)
+                    append_key_cell(key, c, row, refusal);
+                else
+                    append_cell(key, c, row, refusal);
             if (sorted_) {
                 start(!have_last_ || key != last_text_, r, starts);
                 last_text_ = std::move(key);
@@ -784,7 +1116,11 @@ class GroupKeys {
         return {};
     }
 
+    dstd::Vector<dstd::String> names_;
     bool sorted_;
+    dstd::Vector<Column> columns_;
+    // Where the groups so far are. Once Text, it stays.
+    Path path_ = Path::Word;
     std::int32_t groups_ = 0;
     std::int32_t null_id_ = -1;
     bool have_last_ = false;
@@ -807,14 +1143,15 @@ class GroupKeys {
 class TransformPassCursor : public Cursor {
    public:
     TransformPassCursor(dstd::UniquePtr<Cursor> in,
-                        dstd::Vector<std::size_t> keys, bool sorted,
+                        dstd::Vector<std::size_t> keys,
+                        dstd::Vector<dstd::String> key_names, bool sorted,
                         bool keep_row, GroupTransformCore core)
         : in_(std::move(in)),
           keys_(std::move(keys)),
           sorted_(sorted),
           keep_row_(keep_row),
           core_(std::move(core)),
-          keys_state_(sorted) {}
+          keys_state_(std::move(key_names), sorted) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (pending_.rows > pending_at_) co_return MorselResult(take(max_rows));
@@ -825,16 +1162,21 @@ class TransformPassCursor : public Cursor {
                 sorted_ ? max_rows : std::max(max_rows, PASS_ROWS);
             auto task = in_->next(want);
             auto m = co_await std::move(task).or_fail();
-            if (!m) co_return MorselResult(dstd::nullopt);
+            if (!m) co_return keys_state_.finish();
             if (m->rows == 0) continue;
             const auto n = static_cast<std::size_t>(m->rows);
             dstd::Vector<std::int32_t> gid(n, 0);
             dstd::Vector<std::uint8_t> starts;
             if (!keys_.empty()) {
                 starts.assign(n, 0);
+                dstd::Vector<Series> cols = key_columns(m->columns, keys_);
+                // Rows sorted by their keys have one type in each.
+                if (!sorted_) {
+                    auto met = keys_state_.meet(cols, m->rows);
+                    if (!met) co_return met.error();
+                }
                 auto grouped =
-                    keys_state_.add(key_columns(m->columns, keys_), m->rows,
-                                    gid.data(), starts.data());
+                    keys_state_.add(cols, m->rows, gid.data(), starts.data());
                 if (!grouped) co_return grouped.error();
                 if (!sorted_) starts.clear();
             }
@@ -940,11 +1282,17 @@ class NativeTransformCursor : public EndingCursor {
         return GroupTransformCore(kind_, shift_, value_, declared_);
     }
 
+    dstd::Vector<dstd::String> key_names() const {
+        dstd::Vector<dstd::String> names;
+        for (const std::size_t k : keys_) names.push_back(sch_[k]);
+        return names;
+    }
+
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         const bool bounded = budget_ != memory::NO_SPILL_BUDGET && budget_ > 0;
         if (!bounded || keys_.empty()) {
             tail_ = dstd::make_unique<TransformPassCursor>(
-                std::move(in_), keys_, false, false, core());
+                std::move(in_), keys_, key_names(), false, false, core());
             co_return dstd::Result<void>{};
         }
         // Per-group state: a cell per value column and a counter, and the
@@ -958,7 +1306,9 @@ class NativeTransformCursor : public EndingCursor {
             std::max<std::uint64_t>(1, (budget_ / share::CHUNK) / per_group);
         spool_ = dstd::make_shared<spill::Spool>(budget_ / share::SPOOL);
         spill::Spool& spool = *spool_;
-        GroupKeys groups(false);
+        GroupKeys groups({}, false);
+        dstd::Vector<JoinedColumn> joined(sch_.size());
+        for (const std::size_t k : keys_) joined[k] = JoinedColumn(sch_[k]);
         bool too_many = false;
         std::int64_t row = 0;
         for (;;) {
@@ -966,11 +1316,14 @@ class NativeTransformCursor : public EndingCursor {
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             if (m->rows == 0) continue;
+            for (const std::size_t k : keys_) joined[k].add(m->columns[k]);
             if (!too_many && !spool.spilled()) {
                 dstd::Vector<std::int32_t> scratch(
                     static_cast<std::size_t>(m->rows));
-                auto grouped = groups.add(key_columns(m->columns, keys_),
-                                          m->rows, scratch.data(), nullptr);
+                // Only a count, so values keep the types they have here.
+                auto grouped = groups.add(
+                    key_cells(key_columns(m->columns, keys_), m->rows), m->rows,
+                    scratch.data(), nullptr);
                 if (!grouped) co_return grouped;
                 too_many = groups.groups() > cap_groups;
             }
@@ -983,11 +1336,15 @@ class NativeTransformCursor : public EndingCursor {
             if (!added) co_return added;
         }
         in_.reset();
+        for (const JoinedColumn& c : joined)
+            if (auto one = c.check(); !one) co_return one.error();
         if (!spool.spilled() && !too_many) {
             auto reader = spool.reader();
             if (!reader) co_return reader.error();
             tail_ = dstd::make_unique<TransformPassCursor>(
-                std::move(*reader), keys_, false, false, core());
+                as_joined(std::move(*reader), std::move(joined),
+                          JoinedFor::Keys),
+                keys_, key_names(), false, false, core());
             co_return dstd::Result<void>{};
         }
         const dstd::String row_column = free_row_column(sch_, out_names_);
@@ -1000,13 +1357,13 @@ class NativeTransformCursor : public EndingCursor {
         if (!reader) co_return reader.error();
         memory::detail::Scope scope{run_};
         auto sorted = make_sort_merge(
-            std::move(*reader), names, sort_keys,
+            as_joined(std::move(*reader), std::move(joined)), names, sort_keys,
             dstd::Vector<bool>(sort_keys.size(), false), budget_);
         if (!sorted) co_return sorted.error();
         dstd::Vector<dstd::String> pass_names = out_names_;
         pass_names.push_back(row_column);
         auto pass = dstd::make_unique<TransformPassCursor>(
-            std::move(*sorted), keys_, true, true, core());
+            std::move(*sorted), keys_, key_names(), true, true, core());
         auto restored = make_sort_merge(std::move(pass), pass_names,
                                         dstd::Vector<dstd::String>{row_column},
                                         dstd::Vector<bool>{false}, budget_);

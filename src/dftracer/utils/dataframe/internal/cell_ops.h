@@ -176,6 +176,11 @@ inline dstd::String cell_to_string(const Series& c, std::int64_t i) {
 inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
                             TypeId& refused);
 
+/// Whether @ref try_append_cell has a key for a cell of the type `t`.
+inline bool has_cell_key(TypeId t) {
+    return t == TypeId::Struct || is_orderable_type(t);
+}
+
 /// A flat Struct cell keyed by field name, in name order, leaving out null
 /// fields: two cells are equal when every field present in either is equal,
 /// a field one of them lacks counting as null. False, with the field's type in
@@ -207,36 +212,31 @@ inline bool try_append_struct_cell(dstd::String& key, const Series& c,
 /// `refused`, for any other nested column; `key` is then unfinished.
 inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
                             TypeId& refused) {
-    if (c.handle()->is_chunked()) {
-        bool ok = true;
-        at_chunk(c, i, [&](const Series& k, std::int64_t j) {
-            ok = try_append_cell(key, k, j, refused);
-            return 0;
-        });
-        return ok;
-    }
-    if (c.type() == TypeId::Struct && c.is_flat()) {
-        if (c.is_null(i)) {
-            key.push_back('\0');
-            return true;
-        }
-        return try_append_struct_cell(key, c, i, refused);
-    }
-    if (!is_orderable_type(c.type())) {
-        refused = c.type();
+    const TypeId t = c.type();
+    if (!has_cell_key(t)) {
+        refused = t;
         return false;
     }
-    if (c.is_null(i)) {
+    const TypeId family = narrow_varwidth_type(t);
+    const bool is_text = family == TypeId::String || family == TypeId::Binary;
+    const dftu_series* leaf = c.handle();
+    dstd::StringView bytes;
+    if (is_text ? !str_at(leaf, i, bytes) : !find_leaf(leaf, i)) {
         key.push_back('\0');
         return true;
     }
+    if (!is_text &&
+        (leaf != c.handle() || leaf->encoding == Encoding::Constant))
+        return at_cell(leaf, i, [&](const Series& k, std::int64_t j) {
+            return try_append_cell(key, k, j, refused);
+        });
+    if (t == TypeId::Struct) return try_append_struct_cell(key, c, i, refused);
     key.push_back('\1');
-    const TypeId t = c.type();
     if (value_domain(t) == ValueDomain::Bytes) {
-        const dstd::StringView s = read_bytes(c, i);
-        const auto len = static_cast<std::int32_t>(s.size());
+        if (!is_text) bytes = read_bytes(c, i);
+        const auto len = static_cast<std::int32_t>(bytes.size());
         key.append(reinterpret_cast<const char*>(&len), sizeof(len));
-        key.append(s.data(), s.size());
+        key.append(bytes.data(), bytes.size());
         return true;
     }
     const auto* d =

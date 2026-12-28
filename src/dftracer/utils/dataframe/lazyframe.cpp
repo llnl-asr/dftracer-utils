@@ -2076,10 +2076,12 @@ class RunFlagCursor : public Cursor {
 // parallel task owns whole bytes (8 rows) to avoid a shared-byte write race.
 class IsDupCursor : public EndingCursor {
    public:
-    IsDupCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget, bool unique)
+    IsDupCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
+                dstd::Vector<dstd::String> sch, bool unique)
         : first_(std::move(in)),
           spool_(budget / share::SPOOL),
           budget_(budget),
+          sch_(std::move(sch)),
           unique_(unique) {}
 
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
@@ -2101,7 +2103,7 @@ class IsDupCursor : public EndingCursor {
             const std::int64_t nbytes = (n + 7) / 8;
             dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(nbytes),
                                             0);
-            const dstd::Vector<Series>& cols = m->columns;
+            const dstd::Vector<Series> cols = key_cells(m->columns, n);
             KeyRefusal refusal;
             std::mutex refusal_mutex;
             parallel_for(
@@ -2174,9 +2176,9 @@ class IsDupCursor : public EndingCursor {
         auto key_series = [](const Morsel& m) -> dstd::Result<Series> {
             dstd::Vector<dstd::String> keys(static_cast<std::size_t>(m.rows));
             KeyRefusal refusal;
+            const dstd::Vector<Series> cols = key_cells(m.columns, m.rows);
             for (std::int64_t i = 0; i < m.rows; ++i)
-                keys[static_cast<std::size_t>(i)] =
-                    row_key(m.columns, i, refusal);
+                keys[static_cast<std::size_t>(i)] = row_key(cols, i, refusal);
             if (refusal.refused()) return refusal.error();
             return Series::strings(keys);
         };
@@ -2199,6 +2201,7 @@ class IsDupCursor : public EndingCursor {
                 }
                 release_hold();
                 for (auto& m : batch) {
+                    note_types(m.columns);
                     auto added = spool_.add(std::move(m.columns), m.rows);
                     if (!added) return added;
                 }
@@ -2254,15 +2257,24 @@ class IsDupCursor : public EndingCursor {
         if (!accumulated) co_return accumulated.error();
         gov_.settle();
         first_.reset();
-        if (spilled_) {
+        for (const JoinedColumn& c : joined_) {
+            if (auto one = c.check(); !one) co_return one.error();
+            if (auto keyed = require_key(c); !keyed) co_return keyed.error();
+        }
+        // The counts have the keys of each part as they came. Where a column
+        // had values of two types, equal cells are found in the joined one.
+        if (spilled_ || std::ranges::any_of(joined_, &JoinedColumn::meets)) {
             // The sorts hold their own copies of the rows, so the counts go
             // and the rows the spool kept in memory move to disk first.
             state.reset();
-            auto freed = spill_spool();
-            if (!freed) co_return freed.error();
+            if (spilled_) {
+                auto freed = spill_spool();
+                if (!freed) co_return freed.error();
+            }
             auto spooled = spool_.reader();
             if (!spooled) co_return spooled.error();
-            auto keyed = dstd::make_unique<RowKeyCursor>(std::move(*spooled));
+            auto keyed = dstd::make_unique<RowKeyCursor>(as_joined(
+                std::move(*spooled), std::move(joined_), JoinedFor::Keys));
             auto numbered =
                 dstd::make_unique<WithRowIndexCursor>(std::move(keyed));
             memory::detail::Scope scope{gov_.run()};
@@ -2300,6 +2312,14 @@ class IsDupCursor : public EndingCursor {
         if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
     }
 
+    void note_types(dstd::Span<const Series> columns) {
+        for (std::size_t c = joined_.size(); c < columns.size(); ++c)
+            joined_.emplace_back(c < sch_.size() ? sch_[c]
+                                                 : dstd::to_string(c));
+        for (std::size_t c = 0; c < columns.size(); ++c)
+            joined_[c].add(columns[c]);
+    }
+
     // Moves the spooled rows to disk. The counts are gone by then.
     dstd::Result<void> spill_spool() {
         release_hold();
@@ -2313,8 +2333,10 @@ class IsDupCursor : public EndingCursor {
     dstd::UniquePtr<Cursor> first_, pass2_, external_;
     spill::Spool spool_;
     std::uint64_t budget_;
+    dstd::Vector<dstd::String> sch_;
     bool unique_;
     bool spilled_ = false;
+    dstd::Vector<JoinedColumn> joined_;
     AggStatePtr counts_;
 };
 
@@ -2408,43 +2430,31 @@ class ToDummiesCursor : public EndingCursor {
         auto at = require_col(sch_, column_, "to_dummies");
         if (!at) co_return at.error();
         ci_ = *at;
-        if (declared_ != TypeId::Unknown) {
-            auto keyed = require_keyed(declared_);
-            if (!keyed) co_return keyed.error();
-        }
-
-        dstd::HashSet<dstd::String> seen;
-        dstd::Vector<Series> chunks;
-        KeyRefusal refusal;
+        DistinctCells distinct(column_);
         for (;;) {
             auto task = first_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             const Series& col = m->columns[static_cast<std::size_t>(ci_)];
             auto keyed = require_keyed(col.type());
-            if (!keyed) co_return keyed.error();
-            dstd::Vector<Series> one;
-            one.push_back(col.share());
-            dstd::Vector<std::int64_t> keep;
-            for (std::int64_t i = 0; i < m->rows; ++i)
-                if (!col.is_null(i) &&
-                    seen.insert(row_key(one, i, refusal)).second)
-                    keep.push_back(i);
-            if (refusal.refused()) co_return refusal.error();
-            if (!keep.empty()) chunks.push_back(col.take(keep));
+            if (!keyed && col.null_count() < col.length())
+                co_return keyed.error();
+            auto found = distinct.add(col);
+            if (!found) co_return found.error();
             auto added = spool_.add(std::move(m->columns), m->rows);
             if (!added) co_return added.error();
         }
         first_.reset();
-        // Distinct values, ascending (Series::unique sorts), matching eager.
-        Series uniq;
-        if (!chunks.empty()) {
-            auto joined = concat_columns(column_ptrs(chunks));
-            if (!joined) co_return joined.error();
-            uniq = joined->drop_nulls().unique().materialize();
-        }
+        const Series& like = distinct.joined().like();
+        const TypeId type = like.valid() ? like.type() : declared_;
+        if (auto keyed = require_keyed(type); !keyed && type != TypeId::Unknown)
+            co_return keyed.error();
+        auto sorted = distinct.sorted();
+        if (!sorted) co_return sorted.error();
+        const Series uniq = std::move(*sorted);
         // No row gave a value: no column of dummies, as the eager frame.
-        const std::int64_t d = chunks.empty() ? 0 : uniq.length();
+        const std::int64_t d = uniq.valid() ? uniq.length() : 0;
+        KeyRefusal refusal;
         dstd::Vector<Series> one;
         if (d > 0) one.push_back(uniq.share());
         for (std::int64_t u = 0; u < d; ++u)
@@ -2461,7 +2471,10 @@ class ToDummiesCursor : public EndingCursor {
         }
         auto replay = spool_.reader();
         if (!replay) co_return replay.error();
-        pass2_ = std::move(*replay);
+        dstd::Vector<JoinedColumn> joined(static_cast<std::size_t>(ci_));
+        joined.push_back(distinct.take_joined());
+        pass2_ =
+            as_joined(std::move(*replay), std::move(joined), JoinedFor::Keys);
         co_return dstd::Result<void>{};
     }
 
@@ -6714,7 +6727,7 @@ CursorResult make_cursor(
             },
             [&](const IsDupOp& o) -> CursorResult {
                 return dstd::make_unique<IsDupCursor>(std::move(in), budget,
-                                                      o.unique);
+                                                      own_sch(), o.unique);
             },
             [&](const GroupByDynamicOp& o) -> CursorResult {
                 return make_group_by_dynamic(

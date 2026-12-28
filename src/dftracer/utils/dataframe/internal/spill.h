@@ -80,6 +80,11 @@ std::size_t max_key_bytes(const dftu_series& h);
 /// cast reads when the value is not FLAT.
 std::size_t cast_bytes(const AggState& state,
                        dstd::Span<const Series* const> values);
+/// What `rows` nulls in a FLAT column of the type of `like` take, at most.
+std::size_t null_rows_bytes(const Series& like, std::size_t rows);
+/// The most `c` made a column of the type of `like` allocates: a null and a
+/// field that `c` lacks have the width they get there.
+std::size_t cast_bytes(const Series& c, const Series& like);
 /// The most a fresh state of the shape of `state` grows to when it folds
 /// `rows` rows of `keys` and `values` with `dyn_names` dyn columns whose names
 /// take `dyn_name_bytes`: the state's empty arrays, the name table it interns,

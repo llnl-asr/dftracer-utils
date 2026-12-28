@@ -2239,53 +2239,36 @@ TypeId int_of(FieldStatDomain d) {
     return d == FieldStatDomain::U64 ? TypeId::Uint64 : TypeId::Int64;
 }
 
-// Whether a value of integer column `c` has its top bit set as a 64-bit
-// value of its domain: a negative Int64, or a UInt64 past INT64_MAX.
-bool col_top_bit(const Series& c) {
-    Series w = c.cast(int_of(col_domain(c.type())));
-    if (w.encoding() != Encoding::Flat) w = w.materialize();
-    const std::int64_t* d = w.data<std::int64_t>();
-    for (std::int64_t i = 0; i < w.length(); ++i)
-        if (d[i] < 0 && !w.is_null(i)) return true;
-    return false;
-}
-
 }  // namespace
 
 template <class T>
-static bool flat_top_bit(const Series& c) {
-    const T* d = c.data<T>();
-    const std::int64_t n = c.length();
-    if (c.null_count() == 0) {
-        T acc = 0;
-        for (std::int64_t i = 0; i < n; ++i) acc |= d[i];
-        return static_cast<std::make_signed_t<T>>(acc) < 0;
-    }
-    for (std::int64_t i = 0; i < n; ++i)
-        if (static_cast<std::make_signed_t<T>>(d[i]) < 0 && !c.is_null(i))
-            return true;
-    return false;
+static bool has_top_bit(const Series& c) {
+    const auto test = [](const T* cells, std::int64_t n,
+                         const std::uint8_t* valid) {
+        T all = 0;
+        for (std::int64_t i = 0; i < n; ++i)
+            if (valid == nullptr || bit_at(valid, i)) all |= cells[i];
+        return static_cast<std::make_signed_t<T>>(all) < 0;
+    };
+    return any_run<T>(*c.handle(), test);
 }
 
+// Whether a value of integer column `c` has its top bit set as a 64-bit
+// value of its domain: a negative Int64, or a UInt64 past INT64_MAX.
 bool int_top_bit(const Series& c) {
-    const TypeId t = c.type();
-    if (t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
-        t == TypeId::Bool)
-        return false;
-    if (c.encoding() != Encoding::Flat) return col_top_bit(c);
-    switch (t) {
+    switch (physical_type(c.type())) {
         case TypeId::Int8:
-            return flat_top_bit<std::int8_t>(c);
+            return has_top_bit<std::int8_t>(c);
         case TypeId::Int16:
-            return flat_top_bit<std::int16_t>(c);
+            return has_top_bit<std::int16_t>(c);
         case TypeId::Int32:
-            return flat_top_bit<std::int32_t>(c);
+            return has_top_bit<std::int32_t>(c);
         case TypeId::Int64:
-            return flat_top_bit<std::int64_t>(c);
+            return has_top_bit<std::int64_t>(c);
         case TypeId::Uint64:
-            return flat_top_bit<std::uint64_t>(c);
+            return has_top_bit<std::uint64_t>(c);
         default:
-            return col_top_bit(c);
+            return false;
     }
 }
 
@@ -2863,7 +2846,7 @@ using FieldSlot = IntSlot<&AggState::field_domain, int_only_field, field_blank,
 template <class Slot>
 FieldStatDomain meet_batch_ints(AggState& st, Slot slot, const Series& c) {
     const bool s_top = slot.top_bit(st);
-    const bool c_top = col_top_bit(c);
+    const bool c_top = int_top_bit(c);
     const FieldStatDomain own = slot.domain(st);
     const FieldStatDomain d = own == FieldStatDomain::I64
                                   ? int_meet(s_top, c_top)
@@ -3332,11 +3315,8 @@ dstd::StringView held_name(std::uint32_t held) {
 
 }  // namespace
 
-dstd::Optional<TypeId> meet_int_types(dstd::Span<const Series* const> parts) {
-    bool negative = false, past_i64 = false;
-    for (const Series* c : parts)
-        (c->type() == TypeId::Uint64 ? past_i64 : negative) |= int_top_bit(*c);
-    const FieldStatDomain d = int_meet(negative, past_i64);
+dstd::Optional<TypeId> meet_int_types(bool has_negative, bool is_past_i64) {
+    const FieldStatDomain d = int_meet(has_negative, is_past_i64);
     if (d == FieldStatDomain::F64) return dstd::nullopt;
     return int_of(d);
 }

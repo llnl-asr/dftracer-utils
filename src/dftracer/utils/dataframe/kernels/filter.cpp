@@ -1437,7 +1437,6 @@ dftu_series* dftu_series_materialize(const dftu_series* v) {
         const dftracer::utils::dstd::SharedPtr<dftu_series> rows =
             adopt_series(gather_column(base, idx, v->length));
         if (!rows) return nullptr;
-        rows->params = v->params;  // a JSON mark set on the selection
         return dftu_series_materialize(rows.get());
     }
     if (base.encoding != Encoding::Flat) {
@@ -1511,11 +1510,9 @@ Series view_rows(const Series& c) {
         h.child()->encoding != Encoding::View ||
         (h.length > 0 && !h.data.block()))
         return c.share();
-    Series out{gather_column(
+    return Series{gather_column(
         *h.child(), reinterpret_cast<const std::int64_t*>(h.data.data()),
         h.length)};
-    if (out.valid()) out.handle()->params = h.params;
-    return out;
 }
 
 dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,

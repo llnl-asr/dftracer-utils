@@ -114,9 +114,10 @@ bool is_text_field_type(TypeId t);
 /// Whether an integer column has a value whose top bit is set: a negative one,
 /// or a UInt64 past INT64_MAX.
 bool int_top_bit(const Series& c);
-/// The type of 64-bit integers that holds the values of `parts`, Int64 and
-/// UInt64 columns; empty when only floats do.
-dstd::Optional<TypeId> meet_int_types(dstd::Span<const Series* const> parts);
+/// The type of 64-bit integers that holds the values of Int64 and UInt64
+/// columns, which have a negative one or one past INT64_MAX; empty when only
+/// floats do.
+dstd::Optional<TypeId> meet_int_types(bool has_negative, bool is_past_i64);
 
 /// Reorder the groups of `st` so group i becomes old group perm[i].
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);

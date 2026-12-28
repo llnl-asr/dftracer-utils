@@ -5300,6 +5300,13 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
 namespace spill {
 std::size_t flat_bytes(const Series& c) { return gather_bytes(c, false); }
 
+std::size_t null_rows_bytes(const Series& like, std::size_t rows) {
+    const MissingRow row = missing_row(*like.handle());
+    return dstd::bits::add_sat(
+        dstd::bits::mul_sat(rows, row.bytes),
+        dstd::bits::mul_sat(rows, row.bits) / 8 + row.bits);
+}
+
 namespace {
 // The most one row of `h` takes once gathered FLAT: its value and validity
 // bit, a text row's offset, view and longest value, and for a list each child

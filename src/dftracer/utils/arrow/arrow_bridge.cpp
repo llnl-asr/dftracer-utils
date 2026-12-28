@@ -344,10 +344,7 @@ Series gathered(const dftu_series& col) {
             col.child().get(),
             reinterpret_cast<const std::int64_t*>(col.data.data()),
             col.length)};
-        if (rows.valid()) {
-            rows.handle()->params = col.params;  // a JSON mark on the outer
-            return rows;
-        }
+        if (rows.valid()) return rows;
     }
     Series out{dftu_series_materialize(&col)};
     if (!out.valid()) dstd::fatal("to_arrow: cannot gather a selection");

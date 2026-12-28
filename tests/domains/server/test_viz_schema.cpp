@@ -449,13 +449,16 @@ TEST_SUITE("viz_schema") {
         }
     }
 
-    TEST_CASE("a fraction and its text have a lane each") {
+    TEST_CASE("a fraction has its own lane beside its text and a near one") {
         register_schemas();
         dstd::String trace;
-        for (int i = 0; i < 100; ++i)
+        for (int i = 0; i < 100; ++i) {
+            const dstd::StringView zone[] = {"1.25", R"("1.25")", "0.1234567",
+                                             "0.1234568"};
             trace += dstd::fmt<
                 R"({"phase":"s","since":{},"took_us":5,"zone":{}}
-)">(1000 + i * 10, i % 2 ? R"("1.25")" : "1.25");
+)">(1000 + i * 10, zone[i % 4]);
+        }
         auto s = serve("viz_schema_lanes", trace);
         simdjson::dom::parser p;
         const auto doc =
@@ -467,7 +470,64 @@ TEST_SUITE("viz_schema") {
         dstd::Set<std::int64_t> lanes;
         for (auto e : doc["events"].get_array())
             lanes.insert(e["pid"].get_int64().value());
-        CHECK(lanes.size() == 2);
+        CHECK(lanes.size() == 4);
+    }
+
+    TEST_CASE("a duration bound under a microsecond stays apart from zero") {
+        register_schemas();
+        dstd::String trace;
+        for (int i = 0; i < 100; ++i)
+            trace += dstd::fmt<
+                R"({"t":{},"took":{},"client":"a","req":"{}","status":1,"host":"h"}
+)">(i, i % 2 ? "2e-7" : "5e-7", i % 2 ? "short" : "long");
+        auto s = serve("viz_schema_bound", trace);
+        CHECK(s->index->record_schema().id == "srv_weblog");
+        // filters=[{"field":"duration","op":">","value":"0.4"}]
+        const auto rows = stat_rows(
+            get(*s,
+                "/api/viz/stats?begin=0&end=200000000&ts_normalize=0&filters="
+                "%5B%7B%22field%22%3A%22duration%22%2C%22op%22%3A%22%3E%22%2C"
+                "%22value%22%3A%220.4%22%7D%5D"));
+        REQUIRE(rows.size() == 1);
+        CHECK(rows.at("long").first == 50);
+    }
+
+    TEST_CASE("a duration bound meets the event that has just that duration") {
+        register_schemas();
+        dstd::String seconds;
+        dstd::String nanos;
+        // 0.05 / 1e6 is above 5e-8, and 1.001 / 1e-3 is below 1001.
+        const dstd::StringView took[] = {"4e-8", "5e-8", "6e-8"};
+        const dstd::StringView names[] = {"below", "at", "above"};
+        for (int i = 0; i < 99; ++i) {
+            seconds += dstd::fmt<
+                R"({"t":{},"took":{},"client":"a","req":"{}","status":1,"host":"h"}
+)">(i, took[i % 3], names[i % 3]);
+            nanos += dstd::fmt<
+                R"({"name":"{}","span":{"start_ns":{},"dur_ns":{}},"resource":{"service":"a"}}
+)">(names[i % 3], OTEL_T0 + i, 1000 + i % 3);
+        }
+        auto web = serve("viz_schema_bound_s", seconds);
+        CHECK(web->index->record_schema().id == "srv_weblog");
+        auto spans = serve("viz_schema_bound_ns", nanos);
+        // filters=[{"field":"duration","op":"...","value":"..."}]
+        const auto rows_of = [](Served& s, dstd::StringView op,
+                                dstd::StringView value) {
+            return stat_rows(get(
+                s, dstd::fmt<"/api/viz/stats?begin=0&end=2000000000000000&"
+                             "ts_normalize=0&filters=%5B%7B%22field%22%3A%22"
+                             "duration%22%2C%22op%22%3A%22{}%22%2C%22value%22"
+                             "%3A%22{}%22%7D%5D">(op, value)));
+        };
+        for (const dstd::StringView op : {"%3E%3D", "%3C%3D", "%3D"}) {
+            CAPTURE(op);
+            const auto web_rows = rows_of(*web, op, "0.05");
+            CHECK(web_rows.count("at") == 1);
+            CHECK(web_rows.size() == (op == "%3D" ? 1 : 2));
+            const auto span_rows = rows_of(*spans, op, "1.001");
+            CHECK(span_rows.count("at") == 1);
+            CHECK(span_rows.size() == (op == "%3D" ? 1 : 2));
+        }
     }
 
     // Needs the containment fold to read a path schema's role and label

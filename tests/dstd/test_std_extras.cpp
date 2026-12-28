@@ -17,7 +17,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <random>
 #include <string>
@@ -261,6 +264,50 @@ TEST_CASE("to_chars_scientific writes the fewest digits that read back") {
     char tiny[5];
     CHECK(dstd::to_chars_scientific(tiny, tiny + 4, 2.0) == nullptr);
     CHECK(dstd::to_chars_scientific(tiny, tiny + 5, 2.0) == tiny + 5);
+}
+
+TEST_CASE("exact_fixed_text has six decimals only when they read back") {
+    const auto want = [](double v) {
+        const dstd::String fixed = dstd::fixed_text(v);
+        return !std::isfinite(v) || std::strtod(fixed.c_str(), nullptr) == v
+                   ? fixed
+                   : dstd::double_text(v);
+    };
+    CHECK(dstd::exact_fixed_text(0.5) == "0.500000");
+    CHECK(dstd::exact_fixed_text(0.1) == "0.100000");
+    CHECK(dstd::exact_fixed_text(-0.0) == "-0.000000");
+    CHECK(dstd::exact_fixed_text(0.1234567) == "0.1234567");
+    CHECK(dstd::exact_fixed_text(1e300) == dstd::fixed_text(1e300));
+    CHECK(dstd::exact_fixed_text(std::nan("")) == "nan");
+    CHECK(dstd::exact_fixed_text(-HUGE_VAL) == "-inf");
+    CHECK(dstd::exact_fixed_text(1e-7) == dstd::double_text(1e-7));
+
+    std::mt19937_64 random(7);
+    std::int64_t wrong = 0;
+    std::int64_t fixed = 0;
+    double first_wrong = 0;
+    const auto check = [&](double v) {
+        const dstd::String text = dstd::exact_fixed_text(v);
+        fixed += text == dstd::fixed_text(v);
+        if (text == want(v)) return;
+        if (wrong++ == 0) first_wrong = v;
+    };
+    constexpr int ROUNDS = 60000;
+    for (int i = 0; i < ROUNDS; ++i) {
+        // Six decimals of every size up to 2^54 millionths, and the doubles
+        // beside each.
+        const std::uint64_t millionths = random() >> (10 + i % 54);
+        const double v = static_cast<double>(millionths) / 1e6;
+        check(v);
+        check(-std::nextafter(v, HUGE_VAL));
+        check(std::nextafter(v, 0.0));
+        check(std::bit_cast<double>(random()));
+        check(std::ldexp(static_cast<double>(random() >> 11), i % 90 - 80));
+    }
+    CAPTURE(dstd::double_text(first_wrong));
+    CHECK(wrong == 0);
+    CHECK(fixed > ROUNDS);
+    CHECK(fixed < 5 * ROUNDS);
 }
 
 TEST_CASE("from_chars stops at the first byte that is not part of a number") {

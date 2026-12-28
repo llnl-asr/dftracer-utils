@@ -201,8 +201,8 @@ thread_local TypeId t_nested_text_type = TypeId::Unknown;
 thread_local bool t_has_nested_text = false;
 
 // Generic string form of a cell, for ArgMax's repr and SetUnion's values:
-// matches the View's to_str (std::to_string for numbers, the raw text for a
-// String column) so the two engines agree on ArgMax/SetUnion output.
+// exact_fixed_text for a float, the raw text for a String column. Two cells of
+// one text count as one value.
 dstd::String cell_repr(const Series& c, std::int64_t i) {
     switch (c.type()) {
         case TypeId::String:
@@ -232,7 +232,7 @@ dstd::String cell_repr(const Series& c, std::int64_t i) {
     }
     switch (col_domain(c.type())) {
         case FieldStatDomain::F64:
-            return dstd::to_string(read_f64(c, i));
+            return dstd::exact_fixed_text(read_f64(c, i));
         case FieldStatDomain::U64:
             return dstd::to_string(read_u64(c, i));
         default:
@@ -2621,7 +2621,8 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
                 dstd::from_chars(v, u);
                 d = static_cast<double>(u);
             }
-            out.push_back(set ? dstd::double_text(d) : dstd::to_string(d));
+            out.push_back(set ? dstd::double_text(d)
+                              : dstd::exact_fixed_text(d));
         }
         return out;
     }

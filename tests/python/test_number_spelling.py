@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """A number spelled with an exponent, a fraction or a sign: a filter compares
 its value, with no index, with an index and its blooms and through a lazy
-filter."""
+filter. An aggregate counts and lists a float by its value too."""
 
 import gzip
 import json
@@ -266,3 +266,58 @@ def test_a_key_before_its_twin_wins_on_every_route(tmp_path, first, field, escap
     for lazy in [dftu.scan_file(str(path), str(index)), dftu.scan_file(str(path))]:
         assert lazy.filter(dftu.col(field) == 42).collect().height == len(ODD)
         assert lazy.filter(dftu.col(field) == 8000).collect().height == 0
+
+
+NEAR = [1e-7, 2e-7, 0.1234567, 0.1234568, 1e300, -0.0, 0.10000000149011612, 0.5]
+
+
+@pytest.mark.parametrize("source", ["frame", "scan", "index"])
+def test_aggregates_keep_floats_that_six_decimals_round_to_one(tmp_path, source):
+    values = [v for v in NEAR for _ in range(400)]
+    if source == "frame":
+        lazy = dftu.DataFrame({"name": ["read"] * len(values), "args.x": values}).lazy()
+    else:
+        path = tmp_path / "near.pfw.gz"
+        with gzip.open(path, "wt") as f:
+            f.write("[\n")
+            for i, v in enumerate(values):
+                row = {"id": i, "name": "read", "cat": "POSIX", "pid": 1, "tid": 1, "ts": i}
+                f.write(json.dumps({**row, "dur": 1, "ph": "X", "args": {"x": v}}) + "\n")
+        index = {}
+        if source == "index":
+            _index(path, tmp_path / "idx")
+            index = {"index_dir": str(tmp_path / "idx")}
+        viewer = dftu.trace.TraceViewer(str(path), **index)
+        duql = viewer.duql("group name { n = count_distinct(args.x) }").collect()
+        assert duql["n"].to_list() == [len(NEAR)]
+        lazy = viewer.lazy()
+    x = dftu.col("args.x")
+    got = lazy.group_by("name").agg(
+        n=x.n_unique(),
+        high=x.argmax(x),
+        low=x.argmin(x),
+        top=x.approx_topk(20),
+        some=x.sample(20),
+        ordered=x.list_sorted(x),
+    )
+    (row,) = got.collect().to_dicts()
+    assert row["n"] == len(NEAR)
+    assert (float(row["high"]), float(row["low"])) == (1e300, -0.0)
+    want = sorted(map(repr, NEAR))
+    assert sorted(repr(float(v)) for v in row["some"]) == want
+    assert sorted(repr(float(v["value"])) for v in row["top"]) == want
+    assert {v["count"] for v in row["top"]} == {400}
+    assert [float(v) for v in row["ordered"]] == sorted(values)
+
+
+def test_a_float32_keeps_its_value_in_an_aggregate():
+    pa = pytest.importorskip("pyarrow")
+    narrow = pa.array([0.1, 0.1, 0.5], pa.float32())
+    frame = dftu.DataFrame.from_arrow(pa.table({"k": [1, 1, 1], "x": narrow}))
+    x = dftu.col("x")
+    (row,) = frame.group_by("k").agg(top=x.approx_topk(5), n=x.n_unique()).to_dicts()
+    assert row["n"] == 2
+    assert [(float(v["value"]), v["count"]) for v in row["top"]] == [
+        (narrow[0].as_py(), 2),
+        (0.5, 1),
+    ]

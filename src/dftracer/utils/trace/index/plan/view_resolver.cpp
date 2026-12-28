@@ -17,7 +17,7 @@ dstd::String cell_text(const dataframe::Series& s, std::int64_t r) {
         case dataframe::TypeId::Uint64:
             return dstd::to_string(s.data<std::uint64_t>()[r]);
         case dataframe::TypeId::Float64:
-            return dstd::to_string(s.data<double>()[r]);
+            return dstd::exact_fixed_text(s.data<double>()[r]);
         default:
             return {};
     }

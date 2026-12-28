@@ -356,6 +356,24 @@ inline void apply_lanes(dstd::String& dsl, dstd::StringView lanes_str) {
     }
 }
 
+// `us` microseconds as the text of a query bound on a field whose unit is
+// `unit_us` microseconds, a power of ten. The decimal point moves in the text:
+// 1.001 / 1e-3 is not the double 1001.
+inline dstd::String bound_text(double us, double unit_us) {
+    const dstd::String text = dstd::double_text(us);
+    const dstd::StringView digits(text);
+    const std::size_t e = digits.find('e');
+    int exponent = 0;
+    if (e != dstd::StringView::npos)
+        dstd::from_chars(digits.substr(e + (digits[e + 1] == '+' ? 2 : 1)),
+                         exponent);
+    exponent -= static_cast<int>(std::lround(std::log10(unit_us)));
+    double bound = us / unit_us;
+    dstd::from_chars_double(dstd::fmt<"{}e{}">(digits.substr(0, e), exponent),
+                            bound);
+    return dstd::exact_fixed_text(bound);
+}
+
 inline void apply_filters(dstd::String& dsl, dstd::StringView filters_str,
                           const TraceFields& fields) {
     if (filters_str.empty()) return;
@@ -404,7 +422,7 @@ inline void apply_filters(dstd::String& dsl, dstd::StringView filters_str,
         if (field_str.empty()) continue;
         if (us != 1 && !val.empty() &&
             (dstd::is_ascii_digit(val[0]) || val[0] == '-'))
-            val = dstd::to_string(std::strtod(val.c_str(), nullptr) / us);
+            val = bound_text(std::strtod(val.c_str(), nullptr), us);
 
         dstd::String query_op;
         if (op_str == "=")
@@ -470,7 +488,7 @@ inline ViewDefinition build_viz_view(const QueryParams& params, double begin,
     } else if (min_dur > 0 && !fields.duration.empty()) {
         dsl += fields.duration;
         dsl += " >= ";
-        dsl += dstd::to_string(min_dur / fields.duration_us);
+        dsl += bound_text(min_dur, fields.duration_us);
     }
 
     apply_lanes(dsl, params.get("lanes"));

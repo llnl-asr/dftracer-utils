@@ -233,6 +233,29 @@ TEST_SUITE("RowSetFold") {
         CHECK(fold.entry_count() == 2);
     }
 
+    TEST_CASE(
+        "a distinct row set keeps floats that six decimals round to one") {
+        dstd::StringIntern intern;
+        const dstd::Vector<dstd::String> lines{
+            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":1,"args":{"x":1e-7}})",
+            R"({"ph":1,"name":"r","pid":1,"tid":1,"ts":2,"args":{"x":2e-7}})",
+        };
+        auto events = events_of(lines, intern);
+        trace::index::IndexedRowSet rs;
+        rs.name = "keys";
+        rs.distinct = true;
+        rs.columns.emplace_back("k", "x");
+        dstd::Vector<trace::index::IndexedRowSet> sets;
+        sets.push_back(std::move(rs));
+        RowSetFold fold(intern, std::move(sets));
+        ScanUnit unit;
+        unit.file_path = dstd::Path("x");
+        dftu_utils_test::ok(
+            fold.step(FoldBatch{dstd::Span<const FoldEvent>(events), unit}));
+        fold.seal_unit(unit);
+        CHECK(fold.entry_count() == 2);
+    }
+
     TEST_CASE("a fold over budget keeps no rows") {
         dstd::StringIntern intern;
         auto events = events_of(trace_lines(), intern);

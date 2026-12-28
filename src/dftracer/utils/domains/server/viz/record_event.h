@@ -74,7 +74,8 @@ inline std::int64_t lane_id(simdjson::dom::element el) {
             return *whole;
         // Not the display text, so the number 1.25 and the text "1.25" have a
         // lane each.
-        return dftracer::utils::trace::index::entity_id(dstd::to_string(d));
+        return dftracer::utils::trace::index::entity_id(
+            dstd::exact_fixed_text(d));
     }
     return dftracer::utils::trace::index::entity_id(scalar_text(el));
 }

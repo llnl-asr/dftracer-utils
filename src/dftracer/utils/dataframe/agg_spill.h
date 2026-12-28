@@ -39,8 +39,9 @@ class AggSpiller {
     dstd::Result<bool> maybe_spill(AggStatePtr& state);
 
     /// Take over `other`'s runs, leaving it empty. For a driver that merges a
-    /// worker slice's accumulator into a master one.
-    void adopt(AggSpiller& other);
+    /// worker slice's accumulator into a master one. An Io error when the runs
+    /// cannot be copied to a file of this one.
+    dstd::Result<void> adopt(AggSpiller& other);
 
     /// The whole aggregate: every run merged with the still-live `live`,
     /// finalized with `key_names`. Repeatable - the runs are re-read, not

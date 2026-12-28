@@ -489,28 +489,29 @@ TEST_CASE("a pull of one window reads no more parts than it needs") {
     const DataFrame in = test_types::frame(
         {"ts", "x"}, test_types::i64s({0, WINDOWS}), test_types::i64s({3, 4}));
     const SpillDir dir;
-    // The files with data once two windows are read. The budget lets a part
-    // hold one window, so each part read is split into a file per window.
-    const auto files_made = [](LazyFrame plan,
-                               const SpillDir& files) -> coro::CoroTask<int> {
+    // The budget lets a part hold one window, so each part read is split and
+    // written again. The states written after two windows were read.
+    const auto written_late =
+        [](LazyFrame plan) -> coro::CoroTask<std::uint64_t> {
         auto stream = plan.stream(1);
         for (int i = 0; i < 2; ++i) {
             auto piece = co_await stream.next();
-            if (!piece || !piece->has_value()) co_return -1;
+            if (!piece || !piece->has_value()) co_return 0;
         }
-        int made = 0;
-        for (const auto& e : dftu_utils_test::walk_dir(files.dir.path()))
-            made += e.kind == dstd::fs::FileKind::File && e.size > 0 ? 1 : 0;
-        co_return made;
+        const std::uint64_t written = ops::group_by_probe().states_written;
+        while (true) {
+            auto piece = co_await stream.next();
+            if (!piece) break;
+            if (!piece->has_value()) co_return 0;
+        }
+        co_return ops::group_by_probe().states_written - written;
     };
-    auto counting = files_made(
+    auto counting = written_late(
         in.lazy()
             .group_by_dynamic("ts", 1, WINDOWS, {agg(Agg::Sum, "x", "v")})
-            .memory_budget(1),
-        dir);
-    const int made = ok(default_runtime().submit(std::move(counting)).get());
-    CHECK(made > 0);
-    CHECK(made < WINDOWS / 4);
+            .memory_budget(1));
+    CHECK(ok(default_runtime().submit(std::move(counting)).get()) >
+          WINDOWS / 16);
 }
 
 TEST_CASE("a write that fails gives its error and leaves no file") {

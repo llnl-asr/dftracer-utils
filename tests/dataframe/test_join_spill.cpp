@@ -42,6 +42,7 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <instrumentation.h>
 #include <mmix_lcg.h>
 #include <task_result.h>
@@ -858,6 +859,29 @@ static DataFrame collected_from_disk(const LazyFrame& plan) {
 }
 
 TEST_SUITE("join spill") {
+    TEST_CASE("a join on disk opens few files") {
+        Table l, r;
+        block_tables(l, r);
+        const DataFrame left = frame_of(l, "lk", "lv");
+        const DataFrame right = frame_of(r, "rk", "rv");
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Outer, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            const dstd::String suffix = how == JoinHow::Nest ? "m" : "";
+            const auto want = sorted_texts_of(streamed_join(
+                left, right, how, memory::NO_SPILL_BUDGET, suffix));
+            // The small budget splits the parts again.
+            for (const std::uint64_t budget :
+                 {std::uint64_t{LARGEST_BUDGET}, std::uint64_t{1}}) {
+                CAPTURE(budget);
+                dftu_utils_test::FewFiles few;
+                few.leave(12);
+                CHECK(sorted_texts_of(streamed_join(left, right, how, budget,
+                                                    suffix)) == want);
+            }
+        }
+    }
+
     TEST_CASE("a spill stores a repeated text view once per part") {
         dstd::Vector<DataFrame> parts;
         for (const char fill : {'a', 'b'}) {

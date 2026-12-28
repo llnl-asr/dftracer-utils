@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <few_files.h>
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -107,6 +108,18 @@ TEST_CASE("measured is this process while another process allocates") {
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
     for (int fd : {ready[0], ready[1], done[0], done[1]}) ::close(fd);
+}
+
+TEST_CASE("the last readings stay while no file can be opened") {
+    Manager& m = Manager::get();
+    const Stats before = m.stats();
+    REQUIRE(before.measured > 0);
+    REQUIRE(before.limit_used > 0);
+    dftu_utils_test::FewFiles few;
+    few.leave(0);
+    const Stats after = m.stats();
+    CHECK(after.measured >= before.measured / 2);
+    CHECK(after.limit_used >= before.limit_used / 2);
 }
 
 TEST_CASE("unattributed is measured minus ours") {

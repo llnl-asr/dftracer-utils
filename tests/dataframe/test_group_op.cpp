@@ -41,6 +41,8 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
+#include <few_files.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
@@ -453,24 +455,6 @@ void truncate_files(const SpillDir& dir, std::size_t sixteenths) {
             REQUIRE(::truncate(e.path.c_str(),
                                static_cast<off_t>(e.size / 16 * sixteenths)) ==
                     0);
-}
-
-// Cuts each file after its first blob, which starts with its length and its
-// group count. Returns the files that lost a blob.
-int keep_first_blobs(const SpillDir& dir) {
-    int cut_count = 0;
-    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path())) {
-        if (e.kind != dstd::fs::FileKind::File || e.size == 0) continue;
-        const dstd::String bytes = ok(dstd::fs::read_file(e.path));
-        std::uint32_t head[2];
-        REQUIRE(bytes.size() >= sizeof head);
-        std::memcpy(head, bytes.data(), sizeof head);
-        const std::uint64_t end = sizeof head + head[0];
-        if (end >= e.size) continue;
-        REQUIRE(dstd::fs::resize_file(e.path, end).has_value());
-        ++cut_count;
-    }
-    return cut_count;
 }
 
 // A sum that two threads must not feed at once; `g_most` counts who did.
@@ -1683,9 +1667,8 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
     const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
     const LazyFrame plan = scan(in, {1000}).group_by(by_k(), aggs);
     const SpillDir dir;
-    // 16 is no cut and 1 a cut after the first blob. That one and the cut to 0
-    // end where a blob could start.
-    for (const std::size_t kept : {16, 8, 1, 0}) {
+    // 16 is no cut.
+    for (const std::size_t kept : {16, 15, 1, 0}) {
         CAPTURE(kept);
         const Forced forced;
         exec::sink_run_probe().spill_at = 0;
@@ -1701,10 +1684,7 @@ TEST_CASE("a part file cut short and a stream left half read end cleanly") {
                 CHECK(dir.empty());
                 continue;
             }
-            if (kept == 1)
-                REQUIRE(keep_first_blobs(dir) > 0);
-            else
-                truncate_files(dir, kept);
+            truncate_files(dir, kept);
             dstd::Optional<dstd::Error> failed;
             for (bool more = true; more;) {
                 MorselResult next =
@@ -1783,17 +1763,22 @@ TEST_CASE("the groups read before a part that fails leave before its error") {
     constexpr std::int64_t GROUPS = 640;
     const SpillDir dir;
     const auto op = spilled_op(GROUPS);
-    // The parts are read from the last one to the first.
-    int cut = 0;
-    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
-        if (dstd::StringView(e.path.c_str()).ends_with("run_0.bin"))
-            cut += ::truncate(e.path.c_str(), 10) == 0 ? 1 : 0;
-    REQUIRE(cut == 1);
+    // The start of the file belongs to one part.
+    int spoiled = 0;
+    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path())) {
+        if (e.kind != dstd::fs::FileKind::File) continue;
+        const int fd = ::open(e.path.c_str(), O_WRONLY);
+        REQUIRE(fd != -1);
+        const dstd::String junk(16, '\xff');
+        spoiled += ::pwrite(fd, junk.data(), junk.size(), 0) == 16 ? 1 : 0;
+        ::close(fd);
+    }
+    REQUIRE(spoiled == 1);
     std::int64_t rows = 0;
     dstd::Result<dstd::Optional<DataFrame>> next = op->finish_next();
     for (; next && *next; next = op->finish_next()) rows += (*next)->num_rows();
-    dftu_utils_test::expect_error(next, common::ErrorCode::Io);
-    CHECK(rows > GROUPS / 2);
+    dftu_utils_test::expect_error(next, common::ErrorCode::Parse);
+    CHECK(rows > 0);
     CHECK(rows < GROUPS);
 }
 
@@ -2637,6 +2622,93 @@ TEST_CASE("a group past a hard cap is sorted on disk in a new process") {
             .ok());
 }
 
+TEST_CASE("a group-by on disk opens few files") {
+    constexpr std::int64_t GROUPS = 20'000;
+    const DataFrame in = make_frame(2 * GROUPS, GROUPS);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
+    const DataFrame want = by_key(eager(in, aggs));
+    const SpillDir dir;
+    auto op = group_op(in, aggs, 64 << 10);
+    const Counts before;
+    dstd::Vector<DataFrame> parts;
+    {
+        // A part is read from one file while it is split into another.
+        dftu_utils_test::FewFiles few;
+        few.leave(2);
+        for (const std::int64_t at : {std::int64_t{0}, GROUPS}) {
+            sink_rows(*op, in, at, GROUPS);
+            REQUIRE(ok(op->spill()));
+        }
+        while (auto part = ok(op->finish_next()))
+            parts.push_back(std::move(*part));
+    }
+    // Two writes are the spills, the others split a part.
+    CHECK(before.since().written > 2);
+    check_parts(parts, want);
+}
+
+TEST_CASE("a damaged list of the groups on disk is an error") {
+    // Enough spills that the parts keep a list of their pieces in the file.
+    constexpr std::int64_t ROWS = 1000;
+    constexpr std::int64_t SPILLS = 200;
+    const DataFrame in = make_frame(ROWS * SPILLS, 2 * ROWS);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
+    const SpillDir dir;
+    auto op = group_op(in, aggs, 0);
+    for (std::int64_t i = 0; i < SPILLS; ++i) {
+        sink_rows(*op, in, i * ROWS, ROWS);
+        REQUIRE(ok(op->spill()));
+    }
+    int spoiled = 0;
+    for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path())) {
+        if (e.kind != dstd::fs::FileKind::File) continue;
+        const dstd::String junk(ok(dstd::fs::file_size(e.path)), '\xff');
+        ok(dstd::fs::write_file(dstd::PathView(e.path), junk));
+        ++spoiled;
+    }
+    REQUIRE(spoiled == 1);
+    dftu_utils_test::expect_error(op->finish_next(), common::ErrorCode::Io,
+                                  "group_by spill: corrupt part file");
+}
+
+TEST_CASE("a group-by that goes to disk hundreds of times keeps all groups") {
+    constexpr std::int64_t ROWS = 1000;
+    constexpr std::int64_t SPILLS = 300;
+    const DataFrame in = make_frame(ROWS * SPILLS, 2 * ROWS);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s"),
+                                      agg(Agg::Count, "", "n"),
+                                      agg(Agg::First, "t", "f")};
+    const DataFrame want = by_key(eager(in, aggs));
+    const SpillDir dir;
+    // The second budget makes each part split again.
+    for (const std::uint64_t budget : {std::uint64_t{0}, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        auto op = group_op(in, aggs, budget);
+        for (std::int64_t i = 0; i < SPILLS; ++i) {
+            sink_rows(*op, in, i * ROWS, ROWS);
+            REQUIRE(ok(op->spill()));
+        }
+        dstd::Vector<DataFrame> parts;
+        while (auto part = ok(op->finish_next()))
+            parts.push_back(std::move(*part));
+        check_parts(parts, want);
+    }
+}
+
+TEST_CASE("the largest part of a group-by on disk is merged last") {
+    const DataFrame in = hot_frame(1, 50'000, 5'000);
+    const SpillDir dir;
+    auto op = group_op(in, median_aggs(), 0);
+    sink_rows(*op, in, 0, in.num_rows());
+    REQUIRE(ok(op->spill()));
+    dstd::Vector<DataFrame> parts;
+    while (auto part = ok(op->finish_next(1)))
+        parts.push_back(std::move(*part));
+    REQUIRE(parts.size() > 1);
+    const auto keys = cell_texts(parts.back().columns[0]);
+    CHECK(std::find(keys.begin(), keys.end(), "0") != keys.end());
+}
+
 TEST_CASE("a slice is cut to the room a hard cap leaves") {
     constexpr std::int64_t ROWS = 2 * MIB / sizeof(double);
     const DataFrame in = hot_frame(1, ROWS, 0);
@@ -2760,8 +2832,10 @@ TEST_CASE("a merge whose room goes to others sorts the values on disk") {
         bool fits;
     };
     for (const Shape& s : {
-             // The next blob cannot be read.
-             Shape{1, 80 * K, 32 * K, 32 * K, 1, 9 * MIB / 32, 2 * MIB, true},
+             // The next blob cannot be read. With 2 MiB both blobs are read
+             // before the first is merged, so the room goes too late.
+             Shape{1, 80 * K, 32 * K, 32 * K, 1, 9 * MIB / 32, 29 * MIB / 16,
+                   true},
              // The same in the split of a part. One key has a row more in the
              // first spill.
              Shape{4 * K, 768, 896 * K + 1, 225, 2, MIB, 64 * MIB, true},
@@ -2918,7 +2992,7 @@ TEST_CASE("too many sorted runs are an out-of-memory error") {
 
 TEST_CASE("a large group whose disk fails is an error and leaves no file") {
     constexpr std::int64_t ROWS = 200'000;
-    const DataFrame in = hot_frame(2, ROWS, 0);
+    const DataFrame in = hot_frame(1, ROWS, 0);
     const LazyFrame plan =
         scan(in, {4096}).group_by(by_k(), median_aggs()).memory_budget(MIB);
     const DataFrame want = by_key(eager(in, median_aggs()));
@@ -2926,8 +3000,8 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
     const Forced forced;
     ops::group_by_probe().max_depth = 0;
     ops::group_by_probe().sort_bytes = 64 << 10;
-    // A slice does not fit the first limit. The part file fits the second, and
-    // the sorted runs, of 16 bytes for each value, do not.
+    // A slice does not fit the first limit. The file of the parts fits the
+    // second, and the sorted runs, of 16 bytes for each value, do not.
     for (const std::int64_t bytes : {std::int64_t{4096}, 12 * ROWS}) {
         CAPTURE(bytes);
         const Counts before;

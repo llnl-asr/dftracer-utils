@@ -30,6 +30,10 @@ namespace {
 /// peak to one chunk of partial state plus the finalized rows so far.
 constexpr std::int64_t AGG_SPILL_CHUNK_GROUPS = 4096;
 
+// The most run files a spiller has, as a drain opens each of them. The runs it
+// takes over past this are copied to its last file.
+constexpr std::size_t MAX_RUN_FILES = 16;
+
 /// Ops whose finalized column is List/Struct. concat_columns cannot rejoin a
 /// nested column, so a state holding one of these finalizes in a single call
 /// instead of in chunks.
@@ -52,8 +56,10 @@ class GroupSource {
 class RunSource : public GroupSource {
    public:
     static dstd::Result<dstd::UniquePtr<GroupSource>> open(
-        const common::RunFile& run, std::size_t group_fixed) {
-        auto reader = spill::AggRunReader::open(run, group_fixed);
+        dstd::SharedPtr<const dstd::File> file, dstd::PathView path,
+        const spill::AggRun& run, std::size_t group_fixed) {
+        auto reader =
+            spill::AggRunReader::open(std::move(file), path, run, group_fixed);
         if (!reader) return reader.error();
         return dstd::UniquePtr<GroupSource>(
             dstd::make_unique<RunSource>(std::move(*reader)));
@@ -108,19 +114,29 @@ class LiveSource : public GroupSource {
 }  // namespace
 
 struct AggSpiller::Impl {
+    // Many runs one after the other in one file, so a drain opens few files.
+    struct RunFile {
+        dstd::SharedPtr<spill::Dir> dir;
+        dstd::Path path;
+        dstd::Vector<spill::AggRun> runs;
+    };
     std::uint64_t budget = 0;
-    dstd::Vector<dstd::SharedPtr<spill::Dir>> dirs;
-    dstd::Vector<common::RunFile> runs;
-    int next_id = 0;
+    dstd::Vector<RunFile> files;              // the last one takes the next run
     PartForms forms{PartForms::Meet::Order};  // of the runs
 
-    dstd::Result<dstd::Path> new_run_path() {
-        if (dirs.empty()) {
+    dstd::Result<void> write(AggState& state) {
+        if (files.empty()) {
             auto dir = spill::Dir::create();
             if (!dir) return dir.error();
-            dirs.push_back(std::move(*dir));
+            dstd::Path path = (*dir)->run_path((*dir)->next_run());
+            files.push_back({std::move(*dir), std::move(path), {}});
         }
-        return dirs.back()->run_path(next_id++);
+        RunFile& file = files.back();
+        auto run = spill::write_agg_run(
+            state, file.path, file.runs.empty() ? 0 : file.runs.back().end);
+        if (!run) return run.error();
+        file.runs.push_back(*run);
+        return {};
     }
 };
 
@@ -132,43 +148,54 @@ AggSpiller::~AggSpiller() = default;
 AggSpiller::AggSpiller(AggSpiller&&) noexcept = default;
 AggSpiller& AggSpiller::operator=(AggSpiller&&) noexcept = default;
 
-std::size_t AggSpiller::runs() const { return impl_->runs.size(); }
+std::size_t AggSpiller::runs() const {
+    std::size_t count = 0;
+    for (const Impl::RunFile& file : impl_->files) count += file.runs.size();
+    return count;
+}
 
 dstd::Result<bool> AggSpiller::maybe_spill(AggStatePtr& state) {
     if (!state || impl_->budget == memory::NO_SPILL_BUDGET) return false;
     if (agg_approx_bytes(*state) <= impl_->budget) return false;
     dstd::Vector<AggSpec> specs = agg_specs(*state);
-    auto path = impl_->new_run_path();
-    if (!path) return path.error();
-    auto written = spill::write_agg_run(*state, *path);
-    if (!written) {
-        impl_->dirs.back()->remove_run(*path);
-        return written.error();
-    }
-    impl_->runs.push_back(std::move(*written));
+    auto written = impl_->write(*state);
+    if (!written) return written.error();
     impl_->forms.add(*state);
     DFTRACER_UTILS_LOG_DEBUG(
         "Aggregation spilled run {} ({} groups) past the {} byte budget",
-        impl_->next_id - 1, static_cast<long long>(agg_group_count(*state)),
+        runs() - 1, static_cast<long long>(agg_group_count(*state)),
         static_cast<unsigned long long>(impl_->budget));
     state = agg_new(std::move(specs));
     return true;
 }
 
-void AggSpiller::adopt(AggSpiller& other) {
-    for (auto& d : other.impl_->dirs) impl_->dirs.push_back(std::move(d));
-    for (auto& r : other.impl_->runs) impl_->runs.push_back(std::move(r));
+dstd::Result<void> AggSpiller::adopt(AggSpiller& other) {
+    // First, as a copy that fails leaves some of the runs here.
     impl_->forms.add(other.impl_->forms);
+    for (Impl::RunFile& file : other.impl_->files) {
+        if (file.runs.empty()) continue;
+        if (impl_->files.size() < MAX_RUN_FILES) {
+            impl_->files.push_back(std::move(file));
+            continue;
+        }
+        Impl::RunFile& last = impl_->files.back();
+        const std::uint64_t at = last.runs.empty() ? 0 : last.runs.back().end;
+        auto copied = spill::append_agg_runs(file.path, file.runs.back().end,
+                                             last.path, at);
+        if (!copied) return copied;
+        for (const spill::AggRun& run : file.runs)
+            last.runs.push_back({at + run.first, at + run.end});
+        file = {};
+    }
     other.impl_->forms = PartForms{PartForms::Meet::Order};
-    other.impl_->dirs.clear();
-    other.impl_->runs.clear();
-    // A future run of ours must not reuse an adopted id in the shared dir.
-    impl_->next_id = static_cast<int>(impl_->runs.size());
+    other.impl_->files.clear();
+    return {};
 }
 
 dstd::Result<DataFrame> AggSpiller::drain(
     const AggState& live, dstd::Span<const dstd::String> key_names) const {
-    if (impl_->runs.empty()) {
+    const std::size_t run_count = runs();
+    if (run_count == 0) {
         DataFrame whole = agg_finalize(live, key_names);
         if (dstd::Result<void> checked = agg_check(live); !checked)
             return checked.error();
@@ -189,14 +216,14 @@ dstd::Result<DataFrame> AggSpiller::drain(
 
     const std::size_t group_fixed =
         dstd::bits::add_sat(agg_empty_bytes(specs), agg_group_bytes(specs));
-    // Every run is open at once, so under the hard cap the readers of all
+    // Every run is read at once, so under the hard cap the readers of all
     // runs, each with its read buffer, are asked first. Each reader asks for
     // the state it reads itself, and that state stays in the heap until the
     // next one replaces it.
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
-        const std::size_t need = dstd::bits::mul_sat(
-            impl_->runs.size(), sizeof(spill::AggRunReader));
+        const std::size_t need =
+            dstd::bits::mul_sat(run_count, sizeof(spill::AggRunReader));
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
             return dstd::Unexpected(
@@ -205,11 +232,18 @@ dstd::Result<DataFrame> AggSpiller::drain(
                     dstd::Condition::OutOfMemory, need));
     }
     dstd::Vector<dstd::UniquePtr<GroupSource>> sources;
-    sources.reserve(impl_->runs.size() + 1);
-    for (const common::RunFile& run : impl_->runs) {
-        auto source = RunSource::open(run, group_fixed);
-        if (!source) return source.error();
-        sources.push_back(std::move(*source));
+    sources.reserve(run_count + 1);
+    for (const Impl::RunFile& file : impl_->files) {
+        if (file.runs.empty()) continue;
+        auto opened = spill::open_whole_run(file.path, file.runs.back().end);
+        if (!opened) return opened.error();
+        const auto shared =
+            dstd::make_shared<const dstd::File>(std::move(*opened));
+        for (const spill::AggRun& run : file.runs) {
+            auto source = RunSource::open(shared, file.path, run, group_fixed);
+            if (!source) return source.error();
+            sources.push_back(std::move(*source));
+        }
     }
     room.release();
     sources.push_back(dstd::make_unique<LiveSource>(live));

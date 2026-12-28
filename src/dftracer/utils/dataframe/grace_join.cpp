@@ -398,10 +398,14 @@ dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
 }
 
 GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
+    // One file for all parts, so a join opens one however many it has. The
+    // first morsel of each side stays in memory.
+    const auto files = dstd::make_shared<spill::RunFiles>(
+        dir_, std::size_t{1}, std::numeric_limits<std::uint64_t>::max());
     Parts out;
     out.reserve(n);
     for (std::size_t i = 0; i < n; ++i)
-        out.push_back(dstd::make_unique<Part>(0, dir_));
+        out.push_back(dstd::make_unique<Part>(files));
     return out;
 }
 
@@ -732,15 +736,8 @@ std::uint32_t GraceJoin::NestGroups::of(std::uint64_t hash) const {
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> GraceJoin::open_run() const {
-    if (cur_->run.file.path.empty()) return cur_->part->right.reader();
-    auto opened = spill::Reader::open(cur_->run.file);
-    if (!opened) return opened.error();
-    return dstd::UniquePtr<Cursor>(std::move(*opened));
-}
-
-void GraceJoin::drop_run() {
-    if (!cur_->run.file.path.empty()) dir_->remove_run(cur_->run.file.path);
-    cur_->run = {};
+    return cur_->run.rows ? cur_->run.rows->reader()
+                          : cur_->part->right.reader();
 }
 
 // Reads the current run once and packs its keys into groups. A row with a
@@ -771,39 +768,37 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::assign_groups(
     co_return dstd::Result<void>{};
 }
 
-// Writes the rows of the current run to files that hold one group each, or
-// some groups that follow each other when there are more groups than files, and
-// makes the files the next runs.
+// Writes the rows of the current run to parts that hold one group each, or some
+// groups that follow each other when there are more groups than parts, and
+// makes the parts the next runs.
 coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
     std::int64_t max_rows) {
     Current& c = *cur_;
     const std::size_t groups = c.groups.count();
-    const std::size_t files = std::min(groups, MAX_PARTS);
-    auto made = spill::HashPartitions::make(*dir_, files);
-    if (!made) co_return made.error();
-    spill::HashPartitions& out = *made;
+    const std::size_t count = std::min(groups, MAX_PARTS);
+    auto out = spill::make_part_spools(dir_, count);
     auto write = [&](const DataFrame& f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
         auto room = join_room(static_cast<std::size_t>(n) * PICK_BYTES +
                               flat_key_bytes(f, right_key_));
         if (!room) return room.error();
         RowKeys keys(flat_keys(f, right_key_));
-        dstd::Vector<dstd::Vector<std::int64_t>> picks(files);
+        dstd::Vector<dstd::Vector<std::int64_t>> picks(count);
         for (std::int64_t r = 0; r < n; ++r)
             if (const auto hash = keys.hash(r))
-                picks[c.groups.of(*hash) * files / groups].push_back(r);
+                picks[c.groups.of(*hash) * count / groups].push_back(r);
         room->release();
-        for (std::size_t p = 0; p < files; ++p) {
+        for (std::size_t p = 0; p < count; ++p) {
             if (picks[p].empty()) continue;
             auto rows = take_rows(f.columns, picks[p]);
             if (!rows) return rows.error();
-            auto wrote =
-                out.write(p, *rows, static_cast<std::int64_t>(picks[p].size()));
+            auto wrote = out[p]->add(
+                std::move(*rows), static_cast<std::int64_t>(picks[p].size()));
             if (!wrote) return wrote;
         }
         return {};
     };
-    // Small morsels are joined first, so a file is not made of tiny pieces.
+    // Small morsels are joined first, so a part is not made of tiny pieces.
     const std::uint64_t limit = block_bytes(budget_);
     dstd::Vector<DataFrame> parts;
     std::uint64_t held = 0;
@@ -832,14 +827,12 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
     if (!read_ok) co_return read_ok.error();
     auto rest = write_held();
     if (!rest) co_return rest.error();
-    auto closed = out.close();
-    if (!closed) co_return closed.error();
     std::size_t end = groups;
-    for (std::size_t p = files; p-- > 0;) {
+    for (std::size_t p = count; p-- > 0;) {
         std::size_t first = end;
-        while (first > 0 && (first - 1) * files / groups == p) --first;
+        while (first > 0 && (first - 1) * count / groups == p) --first;
         const bool is_group = end - first == 1 && !c.groups.mixed[first];
-        c.runs.push_back(NestRun{out.file(p), c.run.level + 1, is_group});
+        c.runs.push_back(NestRun{std::move(out[p]), c.run.level + 1, is_group});
         end = first;
     }
     co_return dstd::Result<void>{};
@@ -892,7 +885,7 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
         if (c.group < c.groups.count()) {
             group = c.group++;
         } else {
-            drop_run();
+            c.run = {};
             if (c.runs.empty()) co_return dstd::nullopt;
             c.run = std::move(c.runs.back());
             c.runs.pop_back();

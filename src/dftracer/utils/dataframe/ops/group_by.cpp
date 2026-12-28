@@ -561,7 +561,7 @@ dstd::Result<dstd::Optional<DataFrame>> GroupByOp::finish() {
         (agg_group_count(*base_) > 0 && !admit_finalize(out_room, *base_))) {
         auto spilled = spill();
         if (!spilled.has_value()) return spilled.error();
-        auto closed = close_parts();
+        auto closed = close_split(std::move(split_));
         if (!closed) return closed.error();
         return dstd::Optional<DataFrame>{};
     }

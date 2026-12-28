@@ -45,6 +45,7 @@
 #include <dftracer/utils/trace/views/live_view.h>
 #include <dftracer/utils/trace/views/named_group_key.h>
 #include <dftracer/utils/trace/views/view.h>
+#include <dftracer/utils/trace/views/view_executor.h>
 #include <dftracer/utils/trace/views/view_source.h>
 
 #include <cstdint>
@@ -1113,6 +1114,18 @@ PyObject* tv_trace_files(PyObject* self, PyObject*) {
     });
 }
 
+PyObject* tv_bucket_origin(PyObject* self, PyObject*) {
+    std::uint64_t origin = 0;
+    if (!run_blocking([&] {
+            origin = dftracer::utils::python::core::py_unwrap(
+                         trace::views::detail::resolve_bucket_origin(
+                             *trace::views::detail::scan_plan_of(tv_of(self))))
+                         .bucket_origin_us;
+        }))
+        return nullptr;
+    return PyLong_FromUnsignedLongLong(origin);
+}
+
 PyObject* tv_register_materialized(PyObject* self, PyObject* args,
                                    PyObject* kwds) {
     PyObject* dir_arg = nullptr;
@@ -1296,6 +1309,8 @@ PyMethodDef tv_methods[] = {
      "'match'."},
     {"_trace_files", tv_trace_files, METH_NOARGS,
      "The paths of the files that this viewer reads."},
+    {"_bucket_origin", tv_bucket_origin, METH_NOARGS,
+     "Where the time buckets start, read from the index for 'min'."},
     {"register_materialized",
      DFTRACER_UTILS_PYCFUNCTION(tv_register_materialized),
      METH_VARARGS | METH_KEYWORDS,

@@ -1503,8 +1503,8 @@ coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
     dftracer::utils::dstd::StringIntern intern;
     IndexRecordsFold fold(intern);
     std::array<Fold*, 1> folds{&fold};
-    // Raw records have no group key. Give a split scan to just one shard.
-    if (producers == ProducerAggregates::Merge || shard_begin <= 0) {
+    // Raw records have no group key, so the first range has all of them.
+    if (shard_begin <= 0) {
         auto vdef = make_vdef(plan, /*for_aggregation=*/false);
         if (!vdef) co_return vdef.error();
         auto fused = co_await fuse(plan, *vdef, folds, intern);

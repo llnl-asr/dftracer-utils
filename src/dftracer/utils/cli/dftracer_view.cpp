@@ -1362,7 +1362,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
 bool ViewRun::distributes(const comm::Group& world) const {
     if (world.size() < 2) return false;
     return ((counters || aggregate || fg_mode) && shard_set_root.empty()) ||
-           write_trace;
+           (write_trace && !has_window);  // a window counts over all files
 }
 
 coro::CoroTask<dstd::Result<void>> ViewRun::run() {

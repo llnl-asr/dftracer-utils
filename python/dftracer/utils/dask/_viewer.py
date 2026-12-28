@@ -7,6 +7,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import re
 import sys
 import time
 from contextlib import contextmanager, suppress
@@ -40,8 +41,10 @@ if TYPE_CHECKING:
 from .._dataframe import DataFrame, PhaseArg, TimeUnitArg
 from .._discover import _without_tables
 from .._enums import coerce_bytes, coerce_duration
+from .._expr import col
 from .._sink import TraceWriteOptions
 from ..dftracer_utils_ext import NUM_SHARDS, expand_inputs
+from ..errors import DFTUtilsValueError
 from ..trace._index_records import IndexRecords
 from ..trace._viewer import TraceViewer
 from ._workers import _require_workers
@@ -139,8 +142,15 @@ def _make_viewer(files: list[str], index_dir: str, plan: _Plan) -> TraceViewer:
     return _apply_plan(TraceViewer(files, index_dir=index_dir or None), plan)
 
 
-def _dv_partial_task(files: list[str], index_dir: str, plan: _Plan) -> bytes:
+def _dv_bucket_origin_task(files: list[str], index_dir: str, plan: _Plan) -> int:
+    """Worker: where the time buckets of all the files start."""
+    return _make_viewer(files, index_dir, plan)._bucket_origin()
+
+
+def _dv_partial_task(files: list[str], index_dir: str, plan: _Plan, origin: int | None) -> bytes:
     """Worker: combinable aggregation partial for this shard (bytes)."""
+    if origin is not None:
+        plan = replace(plan, time_bucket_normalize=origin)
     return _make_viewer(files, index_dir, plan).aggregate_partial().collect()
 
 
@@ -171,12 +181,14 @@ def _dv_events_task(
 ) -> DataFrame | None:
     """Worker: this shard's matching events at ts >= cursor, up to page_size, as
     a native frame (it pickles its columns out of band, with no copy)."""
+    viewer = _make_viewer(files, index_dir, plan)
     if cursor is not None:
         # The page cursor is a lower bound on ts; chunk ts-stats still prune.
-        plan = replace(plan, filters=plan.filters + (f"ts >= {int(cursor)}",))
+        # After a window it filters the rows that the window gave.
+        viewer = viewer.filter(col("ts") >= int(cursor))
     # Order by ts before the limit so each shard yields its smallest-ts page;
     # the ts cursor would otherwise skip the events a shard dropped.
-    df = _make_viewer(files, index_dir, plan).sort_by("ts").head(page_size).collect()
+    df = viewer.sort_by("ts").head(page_size).collect()
     return df if df.height else None
 
 
@@ -447,7 +459,7 @@ class DaskTraceViewer:
         return self._clone(replace(self._plan, limit=int(n)))
 
     def offset(self, n: int) -> DaskTraceViewer:
-        return self._clone(replace(self._plan, offset=int(n)))
+        return self._clone(replace(self._plan, offset=int(n) or None))
 
     def rollup_root(self, path: str) -> DaskTraceViewer:
         """Override the aggregation-cache root (default: derive from index)."""
@@ -485,6 +497,14 @@ class DaskTraceViewer:
         ]
         return [shard for shard in shards if shard]
 
+    def _has_window(self) -> bool:
+        return self._plan.limit is not None or self._plan.offset is not None
+
+    def _event_shards(self) -> list[list[str]]:
+        """The shards of a read of events. A window counts over all the files, so one shard
+        reads them."""
+        return [self._files] if self._has_window() and self._files else self._shards()
+
     def _resolve_client(self) -> Client:
         if self._client is not None:
             client = self._client
@@ -521,7 +541,9 @@ class DaskTraceViewer:
         so a name folds across shards. Partition by pid so a lane lives on one
         shard. ``group`` roots the tree by an arbitrary key over the raw events,
         as in TraceViewer.flamegraph. Composes with the branch's filter/phase/
-        time like collect."""
+        time like collect. A window is refused, as in TraceViewer.flamegraph."""
+        if self._has_window():
+            raise DFTUtilsValueError("flamegraph cannot follow head or offset")
         client = self._resolve_client()
         futures = [
             client.submit(
@@ -671,8 +693,13 @@ class DaskTraceViewer:
     def _gather_partials(self, client: Client) -> list[bytes]:
         """Fan the aggregation across shards, gather combinable partials."""
         plan = replace(self._plan, offset=None, limit=None)
+        origin = None
+        if plan.time_bucket is not None and plan.time_bucket_normalize == "min":
+            origin = client.submit(
+                _dv_bucket_origin_task, self._files, self._index_dir, plan, pure=False
+            )
         futures = [
-            client.submit(_dv_partial_task, s, self._index_dir, plan, pure=False)
+            client.submit(_dv_partial_task, s, self._index_dir, plan, origin, pure=False)
             for s in self._shards()
         ]
         return [p for p in client.gather(futures) if p]
@@ -689,7 +716,7 @@ class DaskTraceViewer:
             client.submit(
                 _dv_events_task, s, self._index_dir, self._plan, cursor, page_size, pure=False
             )
-            for s in self._shards()
+            for s in self._event_shards()
         ]
         frames: List[DataFrame] = [f for f in client.gather(futures) if f is not None and f.height]
         if not frames:
@@ -718,20 +745,34 @@ class DaskTraceViewer:
             cursor = pg.next_cursor
 
     def sink(self, output_dir: str, *, build_index: bool = False) -> dict[str, list[str]]:
-        """Write per-shard ``<output_dir>/part-<n>.pfw.gz`` files, one per shard."""
+        """Write per-shard ``<output_dir>/part-<n>.pfw.gz`` files, one per shard. After
+        ``head`` or ``offset``, which count over all the files, there is one part.
+
+        A part of an earlier run is overwritten, but no file is deleted. A folder that holds a
+        part which this run does not write is an error, since a read of the folder would mix
+        the two runs."""
         client = self._resolve_client()
+        shards = self._event_shards()
         os.makedirs(output_dir, exist_ok=True)
+        parts = [f"part-{n}.pfw.gz" for n in range(len(shards))]
+        held = (f for f in os.listdir(output_dir) if re.fullmatch(r"part-\d+\.pfw\.gz", f))
+        old = sorted({*held} - {*parts})
+        if old:
+            raise DFTUtilsValueError(
+                f"sink: {output_dir} holds {old[0]} of an earlier run, which this run of "
+                f"{len(parts)} part(s) does not write; remove the old parts or use another folder"
+            )
         futures = [
             client.submit(
                 _dv_write_task,
                 s,
                 self._index_dir,
                 self._plan,
-                os.path.join(output_dir, f"part-{n}.pfw.gz"),
+                os.path.join(output_dir, part),
                 build_index,
                 pure=False,
             )
-            for n, s in enumerate(self._shards())
+            for part, s in zip(parts, shards)
         ]
         results = client.gather(futures)
         return {"files": [r["path"] for r in results if r["path"]]}

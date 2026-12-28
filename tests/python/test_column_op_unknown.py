@@ -36,6 +36,7 @@ import pytest
 import dftracer.utils.dftracer_utils_ext as _ext_module
 from dftracer.utils import DataFrame, col, collect_all
 
+from .common import PEAK_SOURCE
 from .test_column_op_types import (
     BINARY,
     COLUMN_OPS,
@@ -316,17 +317,15 @@ def test_a_type_check_of_a_time_zone_that_does_not_exist_keeps_no_memory():
     import subprocess
     import sys
 
-    code = (
-        "import datetime, resource, sys\n"
+    code = PEAK_SOURCE + (
+        "import datetime\n"
         "from dftracer.utils import DataFrame\n"
         "d = DataFrame({'t': [datetime.datetime(2024, 1, 1)]})\n"
-        "def peak(): return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "base = peak()\n"
         "for i in range(40):\n"
         "    p = d.lazy()._column_op('t', 'dftu.series.with_timezone', text=f'{i:02}' + 'X' * 1000000)\n"
         "    p.output_schema()\n"
-        "scale = 1 if sys.platform == 'darwin' else 1024\n"
-        "print((peak() - base) * scale)\n"
+        "print(peak() - base)\n"
     )
     done = subprocess.run(
         [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True

@@ -12,16 +12,12 @@ import pytest
 
 from dftracer.utils.errors import DFTUtilsReaderError
 
-_PEAK_SCRIPT = textwrap.dedent(
+from .common import PEAK_SOURCE
+
+_PEAK_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
-    import resource, sys
     from dftracer.utils.formats import FMT
     path, batch_bytes = sys.argv[1], int(sys.argv[2])
-    def peak():
-        if sys.platform == "darwin":
-            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        with open("/proc/self/status") as status:
-            return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
     for _ in FMT.read_records(path, batch_bytes=1 << 20):
         break
     before = peak()

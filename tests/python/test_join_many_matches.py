@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from .common import PEAK_SOURCE
+
 _JOIN = """
 import numpy as np
 from dftracer.utils import DataFrame
@@ -90,12 +92,9 @@ os._exit(0)
 _SOME_KEYS = "[0, rows - 1, rows]"
 
 _FLUSH_PEAK = """
-import os, resource, sys
+import os
 import numpy as np
 from dftracer.utils import DataFrame
-def peak():
-    kib = 1024 if sys.platform != "darwin" else 1
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * kib
 rows, budget = {rows}, {budget}
 ids = np.arange(rows)
 left = DataFrame({{"k": ids[:1], "l": ids[:1]}})
@@ -259,6 +258,8 @@ def test_right_rows_leave_when_none_has_a_match(how, keys):
 def test_the_right_rows_with_no_match_take_no_more_than_the_budget():
     # All of them at once take 160 MB, and the right side fits the budget.
     rows, budget = 4_000_000, 64 << 20
-    count, grown = map(int, _run(_FLUSH_PEAK.format(rows=rows, budget=budget)).split())
+    count, grown = map(
+        int, _run(PEAK_SOURCE + _FLUSH_PEAK.format(rows=rows, budget=budget)).split()
+    )
     assert count == rows
     assert grown < budget

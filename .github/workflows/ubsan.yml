@@ -99,6 +99,11 @@ jobs:
             -E "$EXCLUDE" -I ${{ matrix.shard }},,${{ inputs.long && 2 || 1 }} \
             -j 4 --output-on-failure --timeout 900
 
+      - name: List the tests near the time limit
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/ci/slow_tests.py build/build-ubsan 900
+
       - name: sccache stats
         if: always()
         run: sccache --show-stats || true

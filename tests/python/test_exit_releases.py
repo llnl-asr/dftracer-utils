@@ -2,6 +2,7 @@
 """A native task still running at interpreter exit lets go of Python objects."""
 
 import gzip
+import os
 import subprocess
 import sys
 
@@ -190,8 +191,11 @@ print("ok")
 
 def test_a_sub_interpreter_does_not_hide_that_a_worker_has_no_gil():
     # PyGILState_Check() always says yes once a sub-interpreter was made.
+    # coverage.py crashes a process that makes a sub-interpreter.
+    env = {k: v for k, v in os.environ.items() if k != "COVERAGE_PROCESS_CONFIG"}
     r = subprocess.run(
         [sys.executable, "-I", "-c", _SUB_INTERPRETER],
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,

@@ -189,7 +189,7 @@ run_python_tests() {
 
 	# Install test dependencies only (not the package itself): the dev extras
 	# of pyproject.toml, which tests/python reads (dask, scipy, hypothesis).
-	pip install pytest pytest-xdist pyarrow pandas numpy scipy hypothesis "pytz>=2024.1,<2026" \
+	pip install "coverage>=7.10" pytest pytest-xdist pyarrow pandas numpy scipy hypothesis "pytz>=2024.1,<2026" \
 		"dask[bag,dataframe,distributed]>=2024.1.0" "dask_jobqueue~=0.8.0"
 
 	# A test that starts `python -I` ignores PYTHONPATH, so the source tree is
@@ -205,9 +205,11 @@ run_python_tests() {
 		made_version=1
 	fi
 
+	mkdir -p "$COVERAGE_DIR"
+	export COVERAGE_FILE="${PWD}/${COVERAGE_DIR}/.coverage"
 	local pytest_status=0
 	DFTRACER_UTILS_COVERAGE=1 PYTHONPATH="${PWD}/python" \
-		python scripts/run_python_tests.py tests/python -v || pytest_status=$?
+		python -m coverage run scripts/run_python_tests.py tests/python -v || pytest_status=$?
 
 	# Clean up symlinks
 	rm -f "python/dftracer/utils/$(basename "$ext_so")" "$pth_file"
@@ -218,6 +220,9 @@ run_python_tests() {
 		log_error "Python tests failed"
 		exit "$pytest_status"
 	fi
+
+	python -m coverage combine -q
+	python -m coverage lcov -o "$COVERAGE_DIR/python.info"
 
 	log_success "Python coverage tests completed"
 }
@@ -247,6 +252,7 @@ generate_coverage_report() {
 		#   format         – LLVM gcov emits line-number 0 for coroutine thunks
 		#   unsupported    – function begin/end lines not supported by this gcov
 		#   deprecated     – old RC option name warnings
+		#   mismatch       - GCC 13 tags the exception branches of a line in two ways
 		#   negative       – threads race on the plain (non-atomic) counters
 		lcov_flags=(
 			--rc branch_coverage=1
@@ -257,6 +263,7 @@ generate_coverage_report() {
 			--ignore-errors unused,unused
 			--ignore-errors deprecated,deprecated
 			--ignore-errors negative,negative
+			--ignore-errors mismatch,mismatch
 		)
 		genhtml_flags=(
 			--ignore-errors inconsistent,inconsistent
@@ -295,6 +302,7 @@ generate_coverage_report() {
 	# Filter to include only source files
 	lcov --extract "$COVERAGE_DIR/coverage.info" \
 		"*/src/*" \
+		"$PWD/include/*" \
 		--output-file "$COVERAGE_DIR/coverage_src.info" \
 		"${lcov_flags[@]}"
 
@@ -304,8 +312,22 @@ generate_coverage_report() {
 		"*/.cpmsource/*" \
 		"*/external/*" \
 		"*/third_party/*" \
+		"*/dstd/vendor/*" \
 		--output-file "$COVERAGE_DIR/coverage_filtered.info" \
 		"${lcov_flags[@]}"
+
+	if [ -e "$COVERAGE_DIR/python.info" ]; then
+		# As lcov writes it: full paths, and a number for each branch, not words.
+		awk -v root="$PWD/" '/^SF:[^\/]/ {
+			sub(/^SF:/, "SF:" root)
+		} /^BRDA:/ {
+			split($0, field, ",")
+			n = field[1] == line ? n + 1 : 0
+			line = field[1]
+			sub(/.*,/, "")
+			$0 = line ",0," n "," $0
+		} { print }' "$COVERAGE_DIR/python.info" >>"$COVERAGE_DIR/coverage_filtered.info"
+	fi
 
 	# Generate HTML report
 	# No --sort: lcov 2.4 renamed it to --sort-tables, and sorting is on by default.
@@ -333,9 +355,10 @@ show_coverage_summary() {
 	local lcov_major
 	lcov_major=$(lcov --version | sed 's/[^0-9]*//' | cut -d. -f1)
 
-	local summary_flags=()
+	local summary_flags=(--rc lcov_branch_coverage=1)
 	if [ "$lcov_major" -ge 2 ]; then
 		summary_flags=(
+			--rc branch_coverage=1
 			--ignore-errors inconsistent,inconsistent
 			--ignore-errors format,format
 			--ignore-errors unsupported,unsupported
@@ -355,6 +378,9 @@ show_coverage_summary() {
 	printf "  %-20s %6s%%\n" "Function Coverage:" "$function_cov"
 	printf "  %-20s %6s%%\n" "Branch Coverage:" "$branch_cov"
 	echo ""
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		echo "${COVERAGE_SUITE:-all} tests: lines ${line_cov}%, branches ${branch_cov}%" >>"$GITHUB_STEP_SUMMARY"
+	fi
 
 	# Check minimum threshold
 	if (($(echo "$line_cov >= $MIN_COVERAGE" | bc -l 2>/dev/null || echo 0))); then
@@ -471,6 +497,7 @@ main() {
 		log_success "Coverage build completed"
 		return
 	fi
+	rm -f "$COVERAGE_DIR"/python.info "$COVERAGE_DIR"/.coverage*
 	if [ "${COVERAGE_SUITE:-cpp}" = cpp ]; then run_tests; fi
 	if [ "${COVERAGE_SUITE:-python}" = python ]; then run_python_tests; fi
 	generate_coverage_report

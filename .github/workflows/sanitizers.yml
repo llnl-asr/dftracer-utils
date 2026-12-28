@@ -97,6 +97,11 @@ jobs:
       - name: Run the tests
         run: ctest --preset "$PRESET" -R "^($TESTS|memory_asan_)" -E test_op_peak_memory -I ${{ matrix.shard }},,${{ strategy.job-total }} --timeout 3600
 
+      - name: List the tests near the time limit
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/ci/slow_tests.py "build/build-$PRESET" 3600
+
       - name: sccache stats
         if: always()
         run: sccache --show-stats || true

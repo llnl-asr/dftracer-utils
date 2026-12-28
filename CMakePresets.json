@@ -85,9 +85,11 @@
     {
       "name": "tests",
       "displayName": "Tests (RelWithDebInfo)",
-      "description": "Build with tests enabled",
+      "description": "Tests at -O3, the level of the published packages",
       "inherits": "dev",
       "cacheVariables": {
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
         "DFTRACER_UTILS_TESTS": "ON",
         "DFTRACER_UTILS_TEST_PROBES": "ON",
         "DFTRACER_UTILS_DEBUG": "ON",

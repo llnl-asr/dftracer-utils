@@ -20,6 +20,15 @@ using namespace dftracer::utils;
 using namespace dftu_utils_test;
 
 TEST_SUITE("testing utilities") {
+    TEST_CASE("a failed check prints the text of a character pointer") {
+        char text[] = "why";
+        const char* reason = text;
+        CHECK(doctest::toString(reason) == "why");
+        CHECK(doctest::toString(&text[0]) == "why");
+        reason = nullptr;
+        CHECK(doctest::toString(reason) == "nullptr");
+    }
+
     TEST_CASE("make_unique_test_path never repeats, and carries the pid") {
         const auto a = make_unique_test_path("probe");
         const auto b = make_unique_test_path("probe");

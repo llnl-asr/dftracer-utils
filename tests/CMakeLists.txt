@@ -7,6 +7,16 @@ need_test_deps()
 need_zlib()
 find_package(ZLIB 1.2 REQUIRED)
 
+get_target_property(doctest_target doctest::doctest ALIASED_TARGET)
+if(NOT doctest_target)
+  set(doctest_target doctest::doctest)
+endif()
+target_compile_options(
+  ${doctest_target}
+  INTERFACE
+    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/doctest_text.h\">"
+)
+
 # ##############################################################################
 # Testing Utilities
 # ##############################################################################

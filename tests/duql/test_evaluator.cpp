@@ -612,6 +612,8 @@ TEST_CASE("expressions - number functions") {
     if (!dftu_utils_test::VALGRIND_ROUNDS_TIES_TO_EVEN)
         CHECK(eval("round(x) == -3", r));
     CHECK(eval("round(2.345, 2) == 2.35", r));
+    CHECK(
+        eval("round(1e300, 10) == 1e300 and round(-1e300, 308) == -1e300", r));
     CHECK(eval("min(x, i) == -3 and max(x, i, 0) == 0", r));
     CHECK(eval("pow(2, 10) == 1024 and exp(0) == 1 and log(1) == 0", r));
     CHECK(truth("log(i) > 0", r) == Truth::Unknown);

@@ -152,6 +152,13 @@ bool unsigned_axis(dstd::StringView path);
 /// integer it rounds onto, so it equals no integer and orders as written.
 Number axis_number(dstd::StringView token, double d);
 
+/// `x` rounded half away from zero to a multiple of 1 / `scale`. An `x` too
+/// large to scale has no digits to round and comes back as it is.
+inline double round_scaled(double x, double scale) {
+    const double scaled = x * scale;
+    return std::isfinite(scaled) ? std::round(scaled) / scale : x;
+}
+
 }  // namespace dftracer::utils::duql
 
 #endif  // DFTRACER_UTILS_DUQL_NUMBERS_H

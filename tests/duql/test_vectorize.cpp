@@ -212,6 +212,7 @@ TEST_CASE("vectorized expressions agree with the row evaluator") {
         "round(i, j) == 9",
         "round(u, j) == 1",
         "round(1.23456, j) == 1.2",
+        "round(1e300 * i, j + 10) > 1e300",
         "extract(s, \"(b)\", j) == \"b\"",
         "extract(s, \"(a)(b)?\", i) == \"a\"",
         "json(s) == '\"a\"'",
@@ -241,6 +242,15 @@ TEST_CASE("vectorized expressions agree with the row evaluator") {
     check_forms(FORMS, f, N, [](std::int64_t r) {
         return row(static_cast<std::size_t>(r));
     });
+}
+
+TEST_CASE("round by a column of digits keeps a number too large to scale") {
+    auto q = parse("round(1e300 * i, j + 10) == 1e300");
+    REQUIRE(q.has_value());
+    CHECK(evaluate_truth(**q, row(0)) == Truth::Yes);
+    const dataframe::Series mask =
+        dftu_utils_test::ok(dataframe::evaluate_mask(**q, frame()));
+    CHECK(column_truth(mask, 0) == Truth::Yes);
 }
 
 TEST_CASE("calendar time agrees between the column and row evaluators") {

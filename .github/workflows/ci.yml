@@ -165,6 +165,7 @@ jobs:
     secrets: inherit
     with:
       os: ubuntu-22.04
+      quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       suites: ${{ (needs.changes.outputs.native == 'true' || github.event_name == 'push') && '["cpp","python"]' || '["python"]' }}
 
   # The wheels run the Python tests on ARM and macOS.
@@ -262,6 +263,7 @@ jobs:
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04
+      quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310"]' }}
     secrets: inherit
@@ -274,6 +276,7 @@ jobs:
     uses: ./.github/workflows/wheel.yml
     with:
       os: ubuntu-22.04-arm
+      quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["315"]' }}
     secrets: inherit
@@ -297,6 +300,7 @@ jobs:
     uses: ./.github/workflows/wheel.yml
     with:
       os: macos-15
+      quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
     secrets: inherit
 

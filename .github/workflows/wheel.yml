@@ -38,8 +38,14 @@ on:
         required: false
         default: false
         type: boolean
+      quick:
+        description: Leave out the test cases that only a full run repeats.
+        required: false
+        default: false
+        type: boolean
 
 env:
+  DFTRACER_UTILS_QUICK_TESTS: ${{ inputs.quick && '1' || '' }}
   RELEASE_VERSION: ${{ inputs.version }}
   RELEASE_NATIVE_VERSION: ${{ inputs.native-version }}
   UV_HTTP_RETRIES: 6

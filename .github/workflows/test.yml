@@ -19,9 +19,14 @@ on:
         description: Run the serial Python tests between the others, in place of after them.
         type: boolean
         default: false
+      quick:
+        description: Leave out the cases that only a full run repeats.
+        type: boolean
+        default: false
 
 env:
   UV_HTTP_RETRIES: 6
+  DFTRACER_UTILS_QUICK_TESTS: ${{ inputs.quick && '1' || '' }}
 
 jobs:
   test:

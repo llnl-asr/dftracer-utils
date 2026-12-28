@@ -22,8 +22,10 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     List,
     Literal,
+    NamedTuple,
     Sequence,
     Tuple,
     TypeVar,
@@ -32,9 +34,10 @@ from typing import (
 )
 
 from .. import dftracer_utils_ext as _ext
-from .._agg import UdafAgg
+from .._agg import UdafAgg, free_names
 from .._dataframe import DataFrame, JoinHow
-from .._expr import Agg, Expr, col
+from .._enums import DType
+from .._expr import Agg, col
 from .._lazyframe import concat
 from .._series import Series
 from ..errors import DFTUtilsValueError
@@ -57,17 +60,32 @@ _R = TypeVar("_R")
 _T = TypeVar("_T")
 
 # Aggregates that combine from per-partition partials, and the partial columns
-# each needs: n = non-null count, s = sum, ss = sum of squares, m = mean and
-# m2 = the sum of squared deviations from the mean (what var and std merge from).
+# each needs: n = non-null count, s = sum, ss = sum of squares, f and l = first and
+# last value, m = mean and m2 = the sum of squared deviations from the mean (what
+# var and std merge from).
 _NEEDS: dict[str, tuple[str, ...]] = {
     "count": ("n",),
     "sum": ("s",),
     "min": ("mn",),
     "max": ("mx",),
     "sumsq": ("ss",),
+    "first": ("f",),
+    "last": ("l",),
     "mean": ("n", "s"),
     "var": ("n", "m", "m2"),
     "std": ("n", "m", "m2"),
+}
+# The aggregate that fills each partial column in one partition. "var" becomes m2 after it.
+_PARTIAL_OP = {
+    "n": "count",
+    "s": "sum",
+    "ss": "sumsq",
+    "mn": "min",
+    "mx": "max",
+    "f": "first",
+    "l": "last",
+    "m": "mean",
+    "m2": "var",
 }
 # The engine's Agg op name for each aggregate a caller can write as an Agg.
 _AGG_OP = {
@@ -94,11 +112,12 @@ def _direct(name: str) -> Callable[[str], Agg]:
 
 
 # The combining aggregates computed straight on a whole group (the exact=True path).
-_DIRECT: dict[str, Callable[[str], Agg]] = {
-    name: _direct(name) for name in ("count", "sum", "min", "max", "sumsq", "mean", "var", "std")
-}
+_DIRECT: dict[str, Callable[[str], Agg]] = {name: _direct(name) for name in _NEEDS}
 # Shuffle by hash into pieces: above this many splits (inputs * outputs) use two stages.
 _TREE_THRESHOLD = 1024
+# A sum past its integer type travels as three limbs, (top * _HALF + mid) * _HALF + low.
+_HALF = 2**32
+_EXACT_FLOAT = 2**53  # every integer up to it is a Float64
 
 
 def _keys(keys: Keys) -> list[str]:
@@ -110,30 +129,111 @@ def _s(frame: DataFrame, name: str) -> Series:
     return frame[name]
 
 
+def _meet_unsigned(frames: Sequence[DataFrame]) -> list[DataFrame]:
+    """The frames with an Int64 column as Uint64 where another frame has Uint64 values and no
+    value is negative, as the engine's own aggregates meet. A concat would give Float64."""
+    out = list(frames)
+    for name in frames[0].columns:
+        parts = [_s(f, name) for f in frames if name in f]
+        valued = [s for s in parts if s.null_count < len(s)]
+        if {s.dtype for s in valued} != {DType.INT64, DType.UINT64}:
+            continue
+        if any(s.dtype == DType.INT64 and (s < 0).any() for s in valued):
+            continue
+        out = [
+            f.cast({name: DType.UINT64}) if name in f and _s(f, name).dtype == DType.INT64 else f
+            for f in out
+        ]
+    return out
+
+
 def _concat(frames: Sequence[DataFrame]) -> DataFrame:
     """The frames one after another as chunked columns: each part keeps its buffers.
     Parts whose column types or row labels differ take the eager concat, which
     widens the types and keeps the labels."""
+
+    def eager() -> DataFrame:
+        first, *rest = _meet_unsigned(rows)
+        return first.concat(*rest)
+
     # A plan of empty parts only collects to no columns when a column is nested.
     rows = [f for f in frames if len(f)] or [frames[0]]
     if len(rows) == 1:
         return rows[0]
     labels = _ext.DataFrame.index_names(rows[0])
     if any(_ext.DataFrame.index_names(f) != labels for f in rows[1:]):
-        return rows[0].concat(*rows[1:])
+        return eager()
     try:
         plan = concat(rows)
     except DFTUtilsValueError:
-        return rows[0].concat(*rows[1:])
+        return eager()
     return plan.collect()
 
 
-def _pick(parts: Sequence[DataFrame], i: int) -> DataFrame:
+class _Types(NamedTuple):
+    """A byte for each column of a part: its type, and its sign as ``_value_signs`` gives it."""
+
+    columns: Sequence[str] = ()
+    dtypes: bytes = b""
+    signs: bytes = b""
+
+
+class _Piece(NamedTuple):
+    frame: DataFrame
+    types: _Types  # of the whole partition
+
+
+def _family(dtype: DType) -> str | None:
+    if dtype.is_float:
+        return "float"
+    bounds = dtype.int_range
+    return None if bounds is None else "signed" if bounds[0] else "unsigned"
+
+
+def _types(frame: DataFrame) -> _Types:
+    """A part with no rows has no say in a type, so it gives none."""
+    return _Types(*_ext.DataFrame._value_signs(frame)) if len(frame) else _Types()
+
+
+def _common_types(parts: Sequence[_Types]) -> dict[str, DType]:
+    """The type that :func:`_concat` gives each column that the parts hold in more than one number
+    family."""
+    out: dict[str, DType] = {}
+    parts = [p for p in parts if p.columns]
+    if all(p[:2] == parts[0][:2] for p in parts):
+        return out
+    columns: dict[str, list[tuple[DType, int]]] = {}
+    for p in parts:
+        for c, dtype, sign in zip(p.columns, p.dtypes, p.signs):
+            columns.setdefault(c, []).append((DType(dtype), sign))
+    for c, held in columns.items():
+        families = {_family(dtype) for dtype, _ in held}
+        if len(families) > 1 and None not in families:
+            values = (None, 1, -1)
+            rows = [DataFrame({c: Series([values[sign]], dtype=t)}) for t, sign in held]
+            out[c] = _s(_concat(rows), c).dtype
+    return out
+
+
+def _cast_to(frame: DataFrame, types: dict[str, DType]) -> DataFrame:
+    return frame.cast({c: t for c, t in types.items() if c in frame})
+
+
+def _pick(parts: Sequence[_Piece], i: int) -> _Piece:
     return parts[i]
 
 
-def _split(frame: DataFrame, keys: list[str], n: int) -> list[DataFrame]:
-    return frame.hash_partition(keys, n)
+def _split(frame: DataFrame, keys: list[str], n: int, is_joined: bool = False) -> list[_Piece]:
+    """``is_joined`` says that :func:`_join_pieces` made the frame, so its types are settled."""
+    types = _Types() if is_joined else _types(frame)
+    return [_Piece(piece, types) for piece in frame.hash_partition(keys, n)]
+
+
+def _join_pieces(pieces: Sequence[_Piece]) -> DataFrame:
+    """One output of a shuffle. Each output sees the types of every partition, so all of them
+    pick the same ones."""
+    common = _common_types([p.types for p in pieces])
+    return _concat([_cast_to(p.frame, common) if common else p.frame for p in pieces])
 
 
 def _tail(frame: DataFrame, k: int) -> DataFrame:
@@ -169,8 +269,27 @@ def _join(left: DataFrame, right: DataFrame, on: Keys, how: str, kw: dict[str, b
     )
 
 
+def _select_as(frame: DataFrame, names: dict[str, str]) -> DataFrame:
+    """The columns that ``names`` lists, under their new names."""
+    return frame.select(*names).rename(columns=names)
+
+
 def _aggregate(frame: DataFrame, keys: list[str], aggs: dict[str, Agg]) -> DataFrame:
     return frame.group_by(keys).agg(**aggs)
+
+
+# The number families that the parts hold a column in.
+_Kinds = dict[str, frozenset[str]]
+
+
+class _Partials(NamedTuple):
+    frame: DataFrame
+    kinds: _Kinds
+
+
+def _kinds(frame: DataFrame, columns: Sequence[str]) -> _Kinds:
+    families = {c: _family(_s(frame, c).dtype) for c in columns if len(frame)}
+    return {c: frozenset({f}) for c, f in families.items() if f is not None}
 
 
 def _refs(frame: DataFrame, keys: list[str], columns: list[str]) -> DataFrame:
@@ -183,12 +302,113 @@ def _min_fold(parts: Sequence[DataFrame], keys: list[str]) -> DataFrame:
     return _aggregate(merged, keys, {n: col(n).min() for n in merged.columns if n not in keys})
 
 
+def _above(src: DataFrame, refs: DataFrame, c: str) -> Series:
+    """Column ``c`` less its group's minimum. An Int64 difference past the type wraps, and its
+    bits are the right Uint64 value, because no difference is negative."""
+    d = _s(src, c) - _s(src, f"__ref_{c}")
+    can_wrap = d.dtype == DType.INT64 and (_s(refs, f"__ref_{c}") < 0).any()
+    return d.cast(DType.UINT64) if can_wrap else d
+
+
+def _past_int(partial: DataFrame) -> list[str]:
+    """The columns with an integer sum that a group's type cannot hold, which the engine gives
+    as null. The sum of no value is 0."""
+    sums = [(n[4:], _s(partial, n)) for n in partial.columns if n.startswith("__s_")]
+    return [c for c, s in sums if s.null_count and s.dtype.is_integer]
+
+
+def _refuse_lost_sum(frames: Sequence[DataFrame]) -> None:
+    """A Duration sum past its type has no limbs to merge from."""
+    for f in frames:
+        for n in f.columns:
+            if n.startswith("__s_") and _s(f, n).null_count and not _s(f, n).dtype.is_integer:
+                dtype = _s(f, n).dtype.name.lower()
+                raise DFTUtilsValueError(
+                    f"group_by().agg: the {dtype} sum of column {n[4:]!r} passes its type before "
+                    "all partitions are merged; use exact=True"
+                )
+
+
+def _halves(c: str, x: Series) -> dict[str, Series]:
+    """The high and the low 32 bits of integers, with the sign in the high ones."""
+    if x.dtype.is_float:  # a first pass over parts of two types, whose sums are not used
+        x = x.is_null().cast(DType.INT64)
+    x = x.cast(DType.UINT64 if _family(x.dtype) == "unsigned" else DType.INT64)
+    return {
+        f"__mid_{c}": (x // _HALF).cast(DType.INT64),
+        f"__lo_{c}": (x % _HALF).cast(DType.INT64),
+    }
+
+
+def _carry(partial: DataFrame, columns: Iterable[str]) -> DataFrame:
+    """``partial`` with less than ``_HALF`` in the two lower limbs, so that limbs merge without
+    a wrap however many rows they stand for."""
+    limbs = {}
+    for c in columns:
+        mid, low = _s(partial, f"__mid_{c}"), _s(partial, f"__lo_{c}")
+        if mid.null_count or low.null_count:
+            raise DFTUtilsValueError(
+                f"group_by().agg: a group has too many rows in one partition for the sum of "
+                f"column {c!r}; use more partitions"
+            )
+        carried = mid % _HALF + low // _HALF
+        top = mid // _HALF + carried // _HALF
+        limbs[f"__top_{c}"] = top + _s(partial, f"__top_{c}") if f"__top_{c}" in partial else top
+        limbs[f"__mid_{c}"] = carried % _HALF
+        limbs[f"__lo_{c}"] = low % _HALF
+    return partial.with_columns(**limbs)
+
+
+def _with_limbs(partial: DataFrame, columns: set[str]) -> DataFrame:
+    """``partial`` with the limbs of the sum of each of ``columns`` that it still holds whole.
+    From then on the sum itself only carries the type, so it has no null: the engine does not
+    join columns of two types that hold only nulls."""
+    whole = [c for c in sorted(columns) if f"__top_{c}" not in partial]
+    halves = {n: s for c in whole for n, s in _halves(c, _s(partial, f"__s_{c}")).items()}
+    sums = {f"__s_{c}": _s(partial, f"__s_{c}").fill_null(0) for c in columns}
+    return _carry(partial.with_columns(**halves, **sums), whole)
+
+
+def _double_pair(big: Series, small: Series) -> tuple[Series, Series]:
+    """``big + small`` rounded, and what the rounding lost. ``big`` is 0 or not the smaller."""
+    total = big + small
+    return total, (big - total) + small
+
+
+def _mean(limbs: Sequence[Series], n: Series) -> Series:
+    """The sum in ``limbs`` (two or three, the highest first) over ``n``, rounded once as the
+    engine's mean of integers. The rounded quotient is corrected by its exact remainder. The
+    products are exact by T. J. Dekker, "A floating-point technique for extending the
+    available precision", Numerische Mathematik 18, 1971,
+    https://doi.org/10.1007/BF01397083"""
+
+    def split(x: Series) -> tuple[Series, Series]:
+        t = x * 134217729.0  # 2**27 + 1
+        top = t - (t - x)
+        return top, x - top
+
+    # ``total + lost`` is the exact sum.
+    *top, mid, low = (x.cast(DType.FLOAT64) for x in limbs)
+    total: Series = mid * float(_HALF)
+    rest: Series = low
+    if top:
+        total, over = _double_pair(top[0] * float(_HALF**2), total)
+        rest = over + low
+    total, lost = _double_pair(total, rest)
+    count = n.cast(DType.FLOAT64)
+    q = total / count
+    p = q * count
+    (qh, ql), (nh, nl) = split(q), split(count)
+    error = ((qh * nh - p) + qh * nl + ql * nh) + ql * nl
+    return q + (((total - p) - error) + lost) / count
+
+
 def _partial(
     frame: DataFrame,
     keys: list[str],
     plan: dict[str, tuple[str, ...]],
     refs: DataFrame | None = None,
-) -> DataFrame:
+) -> _Partials:
     """One partition's partial aggregates, one row per group.
 
     ``refs`` holds a reference value per group and column. The mean and the sum of squared
@@ -198,24 +418,20 @@ def _partial(
     moment_cols = [c for c, needs in plan.items() if "m2" in needs] if refs is not None else []
     src = frame
     if moment_cols:
-        src = frame.join(cast(DataFrame, refs), on=keys, how="inner")
-        src = src.with_columns(
-            **{f"__d_{c}": _s(src, c) - _s(src, f"__ref_{c}") for c in moment_cols}
-        )
+        least = cast(DataFrame, refs)
+        src = frame.select(*dict.fromkeys((*keys, *plan))).join(least, on=keys, how="inner")
+        src = src.with_columns(**{f"__d_{c}": _above(src, least, c) for c in moment_cols})
     aggs: dict[str, Agg] = {}
     for c, needs in plan.items():
-        x = f"__d_{c}" if c in moment_cols else c
         for kind in needs:
-            aggs[f"__{kind}_{c}"] = {
-                "n": col(c).count(),
-                "s": col(c).sum(),
-                "ss": col(c).sumsq(),
-                "mn": col(c).min(),
-                "mx": col(c).max(),
-                "m": col(x).mean(),
-                "m2": col(x).var(),  # the sample variance for now; M2 below
-            }[kind]
+            x = f"__d_{c}" if c in moment_cols and kind in ("m", "m2") else c
+            aggs[f"__{kind}_{c}"] = _DIRECT[_PARTIAL_OP[kind]](x)
     out = _aggregate(src, keys, aggs)
+    past = _past_int(out)
+    if past:
+        halves = {n: s for c in past for n, s in _halves(c, _s(src, c)).items()}
+        aggs.update({n: col(n).sum() for n in halves})
+        out = _carry(_aggregate(src.with_columns(**halves), keys, aggs), past)
     for c, needs in plan.items():
         if "m2" in needs:
             # M2 = var * (n - 1), 0 for a group of fewer than two values; the mean of
@@ -227,13 +443,33 @@ def _partial(
                     f"__m_{c}": _s(out, f"__m_{c}").fill_null(0.0),
                 }
             )
-    return out
+    return _Partials(out, _kinds(frame, list(plan)))
 
 
-def _combine(parts: Sequence[DataFrame], keys: list[str]) -> DataFrame:
-    """Merge partial frames: counts, sums and sums of squares add; min and max fold;
-    (n, mean, M2) merge as within-partition spread plus the spread of the means."""
-    merged = _concat(parts)
+def _combine(parts: Sequence[_Partials], keys: list[str]) -> _Partials:
+    """Merge partials. A sum that a part or the merge cannot hold is merged from its limbs."""
+    frames = [p.frame for p in parts]
+    _refuse_lost_sum(frames)
+    past = {n[6:] for f in frames for n in f.columns if n.startswith("__top_")}
+    out = _merge(frames, keys, past)
+    more = set(_past_int(out)) - past
+    if more:
+        past |= more
+        out = _merge(frames, keys, past)
+    out = _carry(out, past)
+    kinds = {
+        c: frozenset().union(*(p.kinds.get(c, ()) for p in parts)) for q in parts for c in q.kinds
+    }
+    return _Partials(out, kinds)
+
+
+def _merge(frames: Sequence[DataFrame], keys: list[str], past: set[str]) -> DataFrame:
+    """Merge partial frames: counts, sums and sums of squares add; min, max, first and last
+    fold; (n, mean, M2) merge as within-partition spread plus the spread of the means."""
+    if past:
+        frames = [_with_limbs(f, past) for f in frames]
+        frames = [f.select(*frames[0].columns) for f in frames]
+    merged = _concat(frames)
     names = [n for n in merged.columns if n not in keys]
     moments = [n[4:] for n in names if n.startswith("__m_")]  # the columns with a mean
     aggs: dict[str, Agg] = {}
@@ -241,7 +477,7 @@ def _combine(parts: Sequence[DataFrame], keys: list[str]) -> DataFrame:
         kind = n[2:].split("_", 1)[0]
         if kind == "m":
             continue  # rebuilt below from the deviations of the means
-        aggs[n] = col(n).min() if kind == "mn" else col(n).max() if kind == "mx" else col(n).sum()
+        aggs[n] = _DIRECT[_PARTIAL_OP[kind] if kind in ("mn", "mx", "f", "l") else "sum"](n)
     if not moments:
         return _aggregate(merged, keys, aggs)
     # Take every mean relative to its group's smallest mean, so the weighted mean and the
@@ -262,7 +498,7 @@ def _combine(parts: Sequence[DataFrame], keys: list[str]) -> DataFrame:
     mean_d = {}
     for c in moments:
         n_total = _s(first, f"__n_{c}")
-        mean_d[f"__md_{c}"] = (_s(first, f"__nd_{c}") / n_total).fill_null(0.0)
+        mean_d[f"__md_{c}"] = (_s(first, f"__nd_{c}") / n_total).where(n_total > 0, 0.0)
     first = first.with_columns(**mean_d)
     merged = merged.join(first.select(*keys, *mean_d), on=keys, how="inner")
     between = {}
@@ -282,23 +518,40 @@ def _combine(parts: Sequence[DataFrame], keys: list[str]) -> DataFrame:
     return out.select(*[n for n in out.columns if n not in drop])
 
 
+def _sum_and_mean(partial: DataFrame, c: str, n: Series | None) -> tuple[Series, Series | None]:
+    """The sum of column ``c``, null when it is past its type, and its mean over ``n`` values."""
+    s = _s(partial, f"__s_{c}")
+    is_past = f"__top_{c}" in partial
+    if not is_past and n is None:
+        return s, None
+    is_exact = s.dtype.is_integer and (
+        is_past or (s > _EXACT_FLOAT).any() or (s < -_EXACT_FLOAT).any()
+    )
+    if not is_exact:
+        return s, None if n is None else (s / n).where(n > 0, None)
+    if is_past:
+        limbs = [_s(partial, f"__{limb}_{c}") for limb in ("top", "mid", "lo")]
+        top, mid, low = limbs
+        lowest, highest = cast("tuple[int, int]", s.dtype.int_range)
+        high = top * _HALF + mid
+        fits = (top >= lowest // _HALF**2) & (top <= highest // _HALF**2)
+        fits = fits & (high >= lowest // _HALF) & (high <= highest // _HALF)
+        s = (high * _HALF + low).cast(s.dtype).where(fits, None)
+    else:
+        limbs = list(_halves(c, s).values())
+    return s, None if n is None else _mean(limbs, n).where(n > 0, None)
+
+
 def _finish(partial: DataFrame, keys: list[str], specs: list[tuple[str, str, str]]) -> DataFrame:
     """Turn the merged partials into the requested aggregates."""
-    out: dict[str, Expr | Series] = {}
+    out: dict[str, Series] = {}
     for name, c, op in specs:
-        n, s, ss = col(f"__n_{c}"), col(f"__s_{c}"), col(f"__ss_{c}")
-        if op == "count":
-            out[name] = n
-        elif op == "sum":
-            out[name] = s
-        elif op == "min":
-            out[name] = col(f"__mn_{c}")
-        elif op == "max":
-            out[name] = col(f"__mx_{c}")
-        elif op == "sumsq":
-            out[name] = ss
+        if op == "sum":
+            out[name] = _sum_and_mean(partial, c, None)[0]
+        elif len(_NEEDS[op]) == 1:
+            out[name] = _s(partial, f"__{_NEEDS[op][0]}_{c}")
         elif op == "mean":
-            out[name] = s / n
+            out[name] = cast(Series, _sum_and_mean(partial, c, _s(partial, f"__n_{c}"))[1])
         else:
             # var and std come from the merged (n, mean, M2): M2 / (n - 1), null below two values.
             nn, m2 = _s(partial, f"__n_{c}"), _s(partial, f"__m2_{c}")
@@ -376,8 +629,10 @@ class _GroupBy:
     def agg(self, *, exact: bool = False, **named: AggSpec) -> DaskFrame:
         """Aggregate per group. Each value is a ``col(c).sum()``-style ``Agg`` or a
         ``(column, name)`` pair with ``name`` one of ``count``, ``sum``, ``min``, ``max``,
-        ``sumsq``, ``mean``, ``var``, ``std`` (``var`` and ``std`` are the sample form); the
-        result is one partition, computed from per-partition partials.
+        ``sumsq``, ``mean``, ``var``, ``std``, ``first``, ``last`` (``var`` and ``std`` are the
+        sample form); the result is one partition, computed from per-partition partials.
+        However the rows are split, the types and the integer values are those of one process,
+        so an integer sum past its type is null.
 
         An aggregate that does not combine (``median``, ``quantile``, ``nunique``,
         ``set_union``) is refused unless ``exact=True``: then the frame is shuffled by the
@@ -411,14 +666,31 @@ class _GroupBy:
             return shuffled._like(
                 [shuffled._submit(_exact_part, p, keys, full) for p in shuffled._parts]
             )
+        # The partial columns are named "__...", so the columns they come from must not be.
+        own = [c for c in dict.fromkeys((*keys, *plan)) if c.startswith("__")]
+        if own:
+            free = free_names((c.strip("_") or "c" for c in own), {*keys, *plan, *named})
+            to = {**{c: c for c in (*keys, *plan)}, **dict(zip(own, free))}
+            f = f._like([f._submit(_select_as, p, to) for p in f._parts])
+            renamed: dict[str, AggSpec] = {name: (to[c], op) for name, c, op in specs}
+            done = f.group_by([to[k] for k in keys]).agg(exact=False, **renamed)
+            back = {**{to[k]: k for k in keys}, **{name: name for name in named}}
+            return done._like([done._submit(_select_as, p, back) for p in done._parts])
         moment_cols = [c for c, needs in plan.items() if "m2" in needs]
-        refs = (
-            f.reduce(lambda p: _refs(p, keys, moment_cols), lambda ps: _min_fold(ps, keys))
-            if moment_cols
-            else None
-        )
-        merged = f.reduce(lambda p: _partial(p, keys, plan, refs), lambda ps: _combine(ps, keys))
-        return DaskFrame.from_frames([_finish(merged, keys, specs)], f._client)
+
+        def merged(f: DaskFrame) -> _Partials:
+            refs = (
+                f.reduce(lambda p: _refs(p, keys, moment_cols), lambda ps: _min_fold(ps, keys))
+                if moment_cols
+                else None
+            )
+            return f.reduce(lambda p: _partial(p, keys, plan, refs), lambda ps: _combine(ps, keys))
+
+        out = merged(f)
+        same = f._same_types(out.kinds)
+        if same is not f:
+            out = merged(same)
+        return DaskFrame.from_frames([_finish(out.frame, keys, specs)], f._client)
 
 
 class DaskFrame:
@@ -471,6 +743,16 @@ class DaskFrame:
 
     def _like(self, parts: list[DataFrame]) -> DaskFrame:
         return DaskFrame(parts, self._client)
+
+    def _same_types(self, kinds: _Kinds) -> DaskFrame:
+        """The frame with each column that the parts hold in several number families in the one
+        type that :meth:`to_frame` gives it."""
+        mixed = [c for c, families in kinds.items() if len(families) > 1]
+        if not mixed:
+            return self
+        common = _common_types(self._gather([self._submit(_types, p) for p in self._parts]))
+        types = {c: t for c, t in common.items() if c in mixed}
+        return self._like([self._submit(_cast_to, p, types) for p in self._parts])
 
     def close(self) -> None:
         """Release the partitions' futures."""
@@ -587,18 +869,22 @@ class DaskFrame:
         if stages == 1:
             splits = [self._submit(_split, p, k, n) for p in self._parts]
             pieces = [[self._submit(_pick, sp, j) for sp in splits] for j in range(n)]
-            return self._like([self._submit(_concat, pc) for pc in pieces])
+            return self._like([self._submit(_join_pieces, pc) for pc in pieces])
         # Stage 1 only groups rows into a coarse partitions; stage 2 recomputes the final
         # assignment with the one-stage hash, so output j holds exactly the rows the one-stage
         # form puts there, whatever a is.
         a = max(2, math.isqrt(n))
         first = [self._submit(_split, p, k, a) for p in self._parts]
         coarse = [
-            self._submit(_concat, [self._submit(_pick, sp, i) for sp in first]) for i in range(a)
+            self._submit(_join_pieces, [self._submit(_pick, sp, i) for sp in first])
+            for i in range(a)
         ]
-        second = [self._submit(_split, c, k, n) for c in coarse]
+        second = [self._submit(_split, c, k, n, True) for c in coarse]
         return self._like(
-            [self._submit(_concat, [self._submit(_pick, sp, j) for sp in second]) for j in range(n)]
+            [
+                self._submit(_join_pieces, [self._submit(_pick, sp, j) for sp in second])
+                for j in range(n)
+            ]
         )
 
     def join(

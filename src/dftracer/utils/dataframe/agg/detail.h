@@ -111,6 +111,9 @@ std::uint64_t read_bits(const Series& c, std::int64_t i, FieldStatDomain d);
 bool is_bytes_key_type(TypeId t);
 /// Whether a value column of type `t` is text (the field's `field_is_str`).
 bool is_text_field_type(TypeId t);
+/// Whether an integer column has a value whose top bit is set: a negative one,
+/// or a UInt64 past INT64_MAX.
+bool int_top_bit(const Series& c);
 
 /// Reorder the groups of `st` so group i becomes old group perm[i].
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);

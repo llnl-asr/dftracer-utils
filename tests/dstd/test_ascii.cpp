@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <doctest/doctest.h>
 
 using namespace dftracer::utils;
@@ -66,4 +67,10 @@ TEST_CASE("ascii_iequals") {
     CHECK_FALSE(dstd::ascii_iequals("a-", "a_"));
     CHECK(dstd::ascii_iequals("\xc3\xa9", "\xc3\xa9"));
     CHECK_FALSE(dstd::ascii_iequals("\xc3\x89", "\xc3\xa9"));
+}
+
+TEST_CASE("a UTF-8 sequence cut by the end of the text has size 0") {
+    const unsigned char two[] = {0xC3, 0xA9};
+    CHECK(dstd::utf8_sequence_size(two, 2) == 2);
+    CHECK(dstd::utf8_sequence_size(two, 1) == 0);
 }

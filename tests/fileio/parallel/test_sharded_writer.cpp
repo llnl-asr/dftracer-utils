@@ -3,9 +3,12 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
+#include <dftracer/utils/fileio/parallel/output_file.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <fileio/parallel/writer_support.h>
 #include <small_files.h>
 
@@ -134,4 +137,16 @@ TEST_CASE("merge_shards - joins the shards in order") {
     }
     cleanup(paths);
     std::remove(base.c_str());
+}
+
+TEST_CASE("cleanup keeps a file with the same inode on another device") {
+    const dftu_utils_test::ScopedTestDir dir("output_file_device");
+    const dstd::Path path = dir.path() / "out";
+    REQUIRE(dstd::fs::write_file(path.view(), "keep").has_value());
+    const dstd::ScopedFd fd(::open(path.c_str(), O_RDONLY));
+    REQUIRE(fd.valid());
+    auto recorded = make_output_file(path, fd.get());
+    ++recorded.stat.dev;
+    remove_partial_output(recorded);
+    CHECK(dstd::fs::exists(path.view()).value());
 }

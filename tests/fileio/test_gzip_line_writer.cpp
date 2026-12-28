@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/chunk_writer.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
@@ -870,6 +871,11 @@ TEST_CASE("GzipLineWriter - producers fill their own members") {
                         }));
                 }
             }
+            auto over =
+                co_await producer.append_with(1, [](char*, std::size_t) {
+                    return std::numeric_limits<std::size_t>::max() / 2;
+                });
+            CHECK(!over.has_value());
             REQUIRE(co_await producer.flush());
         };
         auto closed = run_producers(scope, path, std::move(o), PRODUCERS, body);
@@ -977,6 +983,31 @@ TEST_CASE("GzipLineWriter - producers stay within the memory budget") {
     CHECK(static_cast<std::uint64_t>(
               std::count(text.begin(), text.end(), '\n')) == expect_lines);
     dstd::fs::remove(path).discard();
+}
+
+TEST_CASE("ChunkWriter holds no more than its memory budget") {
+    const dftu_utils_test::ScopedTestDir dir("chunk_writer_budget");
+    constexpr std::size_t MEMBER = 64 * 1024;
+    ChunkWriterConfig config;
+    config.output_dir = dir.path();
+    config.base_name = "c";
+    config.member_size_bytes = MEMBER;
+    config.io_flush_bytes = MEMBER;
+    config.chunk_size_bytes = std::size_t{1} << 30;
+    config.memory_budget = 2 * 2 * (MEMBER + MEMBER / 8);
+    const std::uint64_t budget = config.memory_budget;
+    ChunkWriter writer(std::move(config));
+    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+        REQUIRE(co_await writer.open());
+        for (std::size_t i = 0; i < 20000; ++i) {
+            const dstd::String text = line(i, 100);
+            const dstd::ByteView bytes(text.data(), text.size() - 1);
+            REQUIRE(co_await writer.write_line(bytes));
+        }
+        REQUIRE(co_await writer.close());
+    });
+    CHECK(writer.peak_reserved_bytes() > 0);
+    CHECK(writer.peak_reserved_bytes() <= budget);
 }
 
 namespace {
@@ -1313,6 +1344,19 @@ TEST_CASE("gzip reports the cause of open and write failures") {
               dstd::StringView::npos);
         CHECK(result.error().message().find(backing.str()) !=
               dstd::StringView::npos);
+    }
+    SUBCASE("footer") {
+        std::size_t parts = 0;
+        GzipWriterOptions options;
+        options.compress = false;
+        options.part_footer = dstd::String(8192, 'f');
+        options.on_part = [&](std::size_t, dstd::PathView, std::uint64_t,
+                              std::uint64_t) { ++parts; };
+        auto writer = GzipLineWriterBlocking::open(output, std::move(options));
+        REQUIRE(writer);
+        const dftu_utils_test::SmallFiles guard(4096);
+        CHECK_FALSE(writer->close("line\n"));
+        CHECK(parts == 0);
     }
     if (is_sharded) {
         SUBCASE("merge input") {

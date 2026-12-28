@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <fstream>
@@ -22,6 +23,20 @@ const int g_force_scratch = [] {
     setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
     return 0;
 }();
+
+class WorkingDirectory {
+   public:
+    explicit WorkingDirectory(const dstd::Path& path)
+        : before_(dstd::fs::current_path().value()) {
+        REQUIRE(::chdir(path.c_str()) == 0);
+    }
+    WorkingDirectory(const WorkingDirectory&) = delete;
+    WorkingDirectory& operator=(const WorkingDirectory&) = delete;
+    ~WorkingDirectory() { CHECK(::chdir(before_.c_str()) == 0); }
+
+   private:
+    dstd::Path before_;
+};
 }  // namespace
 
 TEST_CASE("filesystem_kind classifies the root filesystem") {
@@ -53,6 +68,7 @@ TEST_CASE("list_mounts reports the root mount") {
 
 TEST_CASE("only a mount that shares its locks proves a cluster flock") {
     constexpr dstd::StringView TABLE =
+        "srv:/z /early/nolock nfs rw,nolock 0 0\n"
         "rootfs / rootfs rw 0 0\n"
         "/dev/sda1 / ext4 rw,relatime 0 0\n"
         "tmpfs /tmp tmpfs rw 0 0\n"
@@ -79,7 +95,7 @@ TEST_CASE("only a mount that shares its locks proves a cluster flock") {
     for (const char* hidden :
          {"/p/local/run", "/p/none/run", "/p/bare/run", "/n/nolock/run",
           "/n/all/run", "/n/bare/run", "/n/flock", "/g/run", "/fuse/run",
-          "/n/a b/run"}) {
+          "/n/a b/run", "/early/nolock/run"}) {
         CAPTURE(hidden);
         CHECK_FALSE(common::has_cluster_flock(hidden, mounts));
     }
@@ -135,6 +151,19 @@ TEST_CASE("ScratchSession creates and cleans up its directory") {
         CHECK(dstd::fs::is_directory(dir).value());
     }
     CHECK_FALSE(dstd::fs::exists(dir).value());  // removed on destruction
+}
+
+TEST_CASE("an off word for the scratch root turns scratch off") {
+    const dftu_utils_test::ScopedTestDir dir("dftu_scratch_off");
+    const WorkingDirectory in_dir(dir.path());
+    for (const char* off : {"off", "none", "0", "false", "OFF"}) {
+        CAPTURE(off);
+        setenv("DFTRACER_UTILS_INDEX_SCRATCH", off, 1);
+        const common::ScratchSession session;
+        CHECK_FALSE(session.valid());
+        CHECK_FALSE(dstd::fs::exists(off).value());
+    }
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
 }
 
 TEST_CASE("ScratchSession release keeps the directory") {

@@ -878,6 +878,12 @@ TEST_CASE("copy_tree copies files, directories and symlinks") {
                 .has_value());
     CHECK(read_text(in(dir, "single")) == "changed");
 
+    const auto link_over_file =
+        copy_tree_in(dir, "src/ln", "single", dstd::fs::CopyMode::FailIfExists);
+    CHECK_FALSE(link_over_file.has_value());
+    CHECK(dstd::fs::lstat(in(dir, "single").view())->kind ==
+          dstd::fs::FileKind::File);
+
     const auto missing =
         copy_tree_in(dir, "nope", "out", dstd::fs::CopyMode::FailIfExists);
     dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
@@ -1163,6 +1169,8 @@ TEST_CASE("glob_match_name classes") {
     CHECK(glob_match_name("[abc", "[abc"));
     CHECK_FALSE(glob_match_name("[abc", "a"));
     CHECK(glob_match_name("a[", "a["));
+    // The pattern ends at the view, not at the text behind it.
+    CHECK_FALSE(glob_match_name(dstd::StringView("a?", 1), "ab"));
     CHECK(glob_match_name("[]", "[]"));
     // A class is one character, so it never matches '/'.
     CHECK_FALSE(glob_match_name("a[!x]b", "a/b"));

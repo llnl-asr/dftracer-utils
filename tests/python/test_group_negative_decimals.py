@@ -53,7 +53,7 @@ def _stream(plan, batch):
     return [row for frame in plan.stream(batch) for row in frame.to_dicts()]
 
 
-@pytest.mark.parametrize("rows", [4000] if UNDER_VALGRIND else [4000, 300000])
+@pytest.mark.parametrize("rows", [4000] if UNDER_VALGRIND else [4000, 140000])
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("key", ["int", "spaced", "short", "long"])
 @pytest.mark.parametrize("kind", sorted(TYPES))

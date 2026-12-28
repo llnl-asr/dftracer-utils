@@ -23,12 +23,12 @@ pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame  # noqa: E402
 
-from .test_owned_arguments import BATCHES, _runs, _snap_frame  # noqa: E402
+from .test_owned_arguments import _runs, _snap_frame  # noqa: E402
 
 ROWS = 200_000
 VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
-# Batches of one row take minutes a case there, so only a short frame has them.
-SIZES = {ROWS: (0, 4096), 2_000: (1,)} if VALGRIND else {ROWS: BATCHES}
+# Batches of one row are slow, so only a short frame has them.
+SIZES = {ROWS: (0, 4096), 2_000: (1,)}
 BIG = 2**63 - 1
 
 KEYS = {

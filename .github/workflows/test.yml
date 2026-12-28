@@ -164,6 +164,11 @@ jobs:
             make test-py RUN_TY=1 PYTEST_ARGS="${{ inputs.mixed && '--mixed' || '' }}"
           fi
 
+      - name: List the tests near the time limit
+        if: ${{ !cancelled() && inputs.coverage && matrix.suite == 'cpp' }}
+        continue-on-error: true
+        run: scripts/ci/slow_tests.py build/build-coverage 900
+
       - name: Backtraces from core dumps (Linux)
         if: failure() && runner.os == 'Linux'
         run: |

@@ -17,6 +17,7 @@
 #include <task_result.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -634,6 +635,29 @@ TEST_SUITE("CommBulk") {
         CHECK(pair.bulk->credit_in_flight() == 0);
 
         push_again(pair, pair.memory, source);
+    }
+
+    TEST_CASE("a pull goes on when its bytes land before their header") {
+        HeldPair pair(pattern(HeldPair::SIZE, 5), comm::Access::ReadOnly);
+        pair.delay->hold_next(comm::backend::TagPurpose::BulkReply);
+        Bytes got(HeldPair::SIZE);
+        auto pull = pair.peer.pull(pair.ref, view(got));
+        // The bytes came once the pull waits for the header alone.
+        REQUIRE(dftu_comm_test::spin_until(
+            [&] {
+                return pair.delay->held() == 1 &&
+                       comm::backend::local_counts(*pair.delay->inner())
+                               .parked == pair.standing + 1;
+            },
+            std::chrono::seconds(60)));
+        pair.delay->release_held();
+        REQUIRE(dftu_comm_test::spin_until([&] { return pull.test(); },
+                                           std::chrono::seconds(60)));
+        auto pulled = pull.wait();
+        REQUIRE(pulled.has_value());
+        CHECK(*pulled == HeldPair::SIZE);
+        CHECK(same(got, pair.memory));
+        CHECK(pair.owner.unexpose(pair.ref).wait().has_value());
     }
 
     TEST_CASE("a pull cancelled between ranges leaves nothing parked") {

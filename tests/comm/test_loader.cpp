@@ -83,6 +83,14 @@ TEST_SUITE("CommLoader") {
             CHECK_FALSE(comm::backend::launched_by_mpi());
             ::unsetenv(name);
         }
+        ::setenv("FLUX_TASK_RANK", "0", 1);
+        for (const char* name : {"FLUX_JOB_SIZE", "FLUX_TASK_COUNT"}) {
+            ::setenv(name, "2", 1);
+            CHECK(comm::backend::launched_by_mpi());
+            ::setenv(name, "1", 1);
+            CHECK_FALSE(comm::backend::launched_by_mpi());
+            ::unsetenv(name);
+        }
         ::setenv("SLURM_STEP_NUM_TASKS", "1", 1);
         ::setenv("SLURM_PROCID", "0", 1);
         CHECK_FALSE(comm::backend::launched_by_mpi());

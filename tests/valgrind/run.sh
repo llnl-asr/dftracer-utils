@@ -183,7 +183,7 @@ out = subprocess.check_output(
 data = json.loads(out)
 
 PART_FLAGS = ("--order-by=", "--first=", "--last=", "--subcase=",
-              "--subcase-exclude=")
+              "--subcase-exclude=", "--subcase-filter-levels=")
 selected = []
 known = set()                    # every test ctest knows about, before filtering
 for t in data.get("tests", []):

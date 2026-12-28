@@ -70,6 +70,26 @@ int run_indexed(dstd::CStringView var, dstd::String name, dstd::PathView in,
 }  // namespace
 
 TEST_SUITE("NestedInputs") {
+    // ctest runs this case, the first one, apart from the others.
+    TEST_CASE("a count stops at a file that an index refuses, in each run") {
+        SUBCASE("dftracer_event_count") {
+            dftu_utils_test::check_stops_at_refused_file(
+                tool("DFTRACER_UTILS_EVENT_COUNT_PATH", "dftracer_event_count"),
+                {}, "(?:^|\n)([0-9]+)\n");
+        }
+        const dstd::CStringView view_total = "\"count\":([0-9]+)";
+        SUBCASE("dftracer_view") {
+            dftu_utils_test::check_stops_at_refused_file(
+                tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
+                {"--group-by", "hhash"}, view_total);
+        }
+        SUBCASE("dftracer_view --index-records") {
+            dftu_utils_test::check_stops_at_refused_file(
+                tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
+                {"--group-by", "hhash", "--index-records"}, view_total);
+        }
+    }
+
     TEST_CASE(
         "every tool reads the traces in the subfolders of -d and "
         "writes nothing beside them") {
@@ -227,25 +247,6 @@ TEST_SUITE("NestedInputs") {
             CAPTURE(out);
             dftu_utils_test::check_all(
                 out, texts(shape.files, shape.files * EVENTS_PER_FILE));
-        }
-    }
-
-    TEST_CASE("a count stops at a file that an index refuses, in each run") {
-        SUBCASE("dftracer_event_count") {
-            dftu_utils_test::check_stops_at_refused_file(
-                tool("DFTRACER_UTILS_EVENT_COUNT_PATH", "dftracer_event_count"),
-                {}, "(?:^|\n)([0-9]+)\n");
-        }
-        const dstd::CStringView view_total = "\"count\":([0-9]+)";
-        SUBCASE("dftracer_view") {
-            dftu_utils_test::check_stops_at_refused_file(
-                tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
-                {"--group-by", "hhash"}, view_total);
-        }
-        SUBCASE("dftracer_view --index-records") {
-            dftu_utils_test::check_stops_at_refused_file(
-                tool("DFTRACER_UTILS_VIEW_PATH", "dftracer_view"),
-                {"--group-by", "hhash", "--index-records"}, view_total);
         }
     }
 }

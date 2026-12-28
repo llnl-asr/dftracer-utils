@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
@@ -410,9 +411,12 @@ TEST_CASE("an aggregate on disk past one state keeps the order of two forms") {
         }
         return spiller.drain(*state, by_k());
     };
-    for (const Series* then : {&ints, &floats}) {
+    const dstd::Pair<const Series*, const Series*> forms_of[] = {
+        {&ints, &ints}, {&ints, &floats}, {&floats, &ints}};
+    for (const auto& [first, then] : forms_of) {
+        CAPTURE(first == &floats);
         CAPTURE(then == &floats);
-        const DataFrame out = ok(drain(ints, *then));
+        const DataFrame out = ok(drain(*first, *then));
         REQUIRE(out.num_rows() == MANY);
         const Series n = out.column("n").materialize();
         for (std::int64_t i = 0; i < MANY; ++i)
@@ -453,6 +457,15 @@ TEST_CASE("a distinct keeps one row a key or names the column") {
                 return firsts(k, by_head, budget);
             });
         }
+}
+
+TEST_CASE("a JSON false and a bool false are one key") {
+    const std::uint8_t none = 0;
+    const Series parts[] = {
+        Series::strings(dstd::Vector<dstd::String>{"false"}).as_json(),
+        Series::flat(TypeId::Bool, &none, 1)};
+    CHECK(ok(firsts(parts, false, 0)).num_rows() == 1);
+    CHECK(ok(firsts(parts, true, 0)).num_rows() == 1);
 }
 
 TEST_CASE("the key of a cell never starts the key of another") {

@@ -2298,6 +2298,19 @@ TEST_CASE("a spec that names a missing value column is refused") {
     CHECK_FALSE(refused({AggOp::Count, MISSING, "n"}));
 }
 
+TEST_CASE("a percentile with no value column answers a row a group") {
+    const dstd::Vector<std::int64_t> k{1, 2, 2};
+    const DataFrame f = keys_only(k, 2.0);
+    const Series* key = &f.columns[0];
+    const Series* value = &f.columns[1];
+    const DataFrame got =
+        ok(group_agg(dstd::Span<const Series* const>(&key, 1),
+                     dstd::Span<const Series* const>(&value, 1),
+                     dstd::Vector<AggSpec>{AggSpec{AggOp::Pct, -1, "p", 0.5}},
+                     dstd::Vector<dstd::String>{"k"}));
+    CHECK(got.num_rows() == 2);
+}
+
 namespace {
 
 // `large` rows for each of the keys 0 to `hot` - 1 and 5 rows for each of the

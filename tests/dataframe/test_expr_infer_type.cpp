@@ -167,6 +167,12 @@ TEST_SUITE("expr infer_type") {
                 .id == TypeId::Unknown);
         CHECK(
             dftu_utils_test::infer_type_ok(
+                expr_str_replace_col(col(0), col(1), col(2)),
+                dftu_utils_test::span_of<dftracer::utils::dataframe::DataType>(
+                    {scalar(TypeId::String), scalar(TypeId::String), unk}))
+                .id == TypeId::Unknown);
+        CHECK(
+            dftu_utils_test::infer_type_ok(
                 col(0) > std::int64_t{1},
                 dftu_utils_test::span_of<dftracer::utils::dataframe::DataType>(
                     {unk}))
@@ -205,6 +211,14 @@ TEST_SUITE("expr infer_type") {
                 expr_lower(col(0)),
                 dftu_utils_test::span_of<dftracer::utils::dataframe::DataType>(
                     {scalar(TypeId::Int64)}))));
+    }
+
+    TEST_CASE("an int literal past the column's range is refused") {
+        CHECK(
+            dftu_utils_test::is_invalid(dftracer::utils::dataframe::infer_type(
+                col(0) + lit(std::int64_t{4294967296}),
+                dftu_utils_test::span_of<dftracer::utils::dataframe::DataType>(
+                    {scalar(TypeId::Uint32)}))));
     }
 
     TEST_CASE("arithmetic declares the type the kernel gives") {

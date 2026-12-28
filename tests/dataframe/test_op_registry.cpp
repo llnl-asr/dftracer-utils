@@ -135,6 +135,10 @@ TEST_SUITE("op_registry") {
                                     nullptr, &ok)
                   .value.i == 1);
 
+        ok = 1;
+        dftu_op_run_aggregate(nullptr, c, nullptr, &ok);
+        CHECK(ok == 0);
+
         std::int64_t p[3] = {2, 3, 4};
         dftu_series* cp = i64_col(p, 3);
         CHECK(dftu_op_run_aggregate(dftu_op_find("dftu.series.product"), cp,

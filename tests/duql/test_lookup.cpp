@@ -345,6 +345,25 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     nan_bound["dur"] = Cell{std::int64_t{9}};
     CHECK_FALSE(q.evaluate(nan_bound));
 
+    auto words = dstd::make_shared<dataframe::DataFrame>();
+    words->names = side->names;
+    words->columns.push_back(dataframe::Series::strings(
+        dstd::Vector<dstd::String>{"1", "2", "3", "4", "5", "6"}));
+    words->columns.push_back(side->columns[1].share());
+    words->columns.push_back(side->columns[2].share());
+    auto summed = compile_program(
+        "derive v = (from data | where pid == ^.pid and ts between ^.lo and "
+        "^.hi | agg { v = sum(dur) })",
+        {}, nullptr);
+    REQUIRE(summed.has_value());
+    for (const TLookup* t : lookups(summed->main)) {
+        const auto made =
+            dftracer::utils::dataframe::query::make_lookup_table(*t, words);
+        REQUIRE_FALSE(made.has_value());
+        CHECK(dstd::String(made.error().message()).find("cast it") !=
+              dstd::String::npos);
+    }
+
     const std::int64_t opid[] = {1, 1, 1, 2, 3, 1};
     const std::int64_t lo[] = {10, 11, 0, 0, 0, 0};
     const std::int64_t hi[] = {20, 30, 5, 100, 100, 100};

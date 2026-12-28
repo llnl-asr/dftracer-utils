@@ -507,6 +507,18 @@ TEST_SUITE("dataframe_types_compute") {
                          {500, 2, 15, 1, 10, 2, 350});  // 3.50
     }
 
+    TEST_CASE("Decimal128 subtract takes 38 decimals from one") {
+        const Series one = decimal128_cell(1, 1, 0);
+        const Series least = decimal128_cell(1, 38, 38);
+        const Series out{dftu_series_sub(one.handle(), least.handle())};
+        REQUIRE(out.valid());
+        I128 raw = 0;
+        std::memcpy(&raw, dftu_series_data(out.handle()), sizeof(raw));
+        dstd::String text;
+        append_decimal128(text, raw, 38);
+        CHECK(text == "0.99999999999999999999999999999999999999");
+    }
+
     TEST_CASE("Decimal128 multiply adds the scales exactly") {
         // 1.25 (scale 2) * 2.0 (scale 1) = 2.500 (scale 3).
         check_decimal_op(TypeId::Decimal128, Arith::Mul,

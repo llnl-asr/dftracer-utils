@@ -484,6 +484,11 @@ TEST_CASE("ExprView::as_is_in reads the candidate values") {
     CHECK(nums[0] == 4);
     CHECK(nums[1] == 8);
     CHECK(nums[2] == 15);
+
+    dftu_expr* const raw = make_is_in(3, values.get());
+    std::int32_t column = -1;
+    CHECK(dftu_expr_as_col_is_in(raw, &column, nullptr) == 0);
+    dftu_expr_free(raw);
 }
 
 TEST_CASE("ExprView::as_logical reads both children") {
@@ -525,6 +530,9 @@ TEST_CASE("ExprView::as_not reads the negated child") {
     const ExprView view = expr.view();
 
     check_only_shape(view, Shape::Not);
+
+    dftu_expr* child = nullptr;
+    CHECK(dftu_expr_as_not(nullptr, &child) == 0);
 
     const dstd::Optional<OwnedExpr> inner = view.as_not();
     REQUIRE(inner.has_value());

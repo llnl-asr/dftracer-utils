@@ -115,6 +115,9 @@ def _rows(plan: LazyFrame) -> list[str]:
 
 # Each chain reads `args.n` after an op that does not name it.
 LATE_READS: dict[str, Callable[[LazyFrame], LazyFrame]] = {
+    "replaced column, filter": lambda p: p.with_column("ts", col("ts") + 1).filter(
+        col("args.n") > 10
+    ),
     "with_column, filter": lambda p: p.with_column("m", col("ts") + 1).filter(col("args.n") > 10),
     "sort, filter": lambda p: p.sort("ts", descending=True).filter(col("args.n") > 10),
     "with_column, with_column": lambda p: (

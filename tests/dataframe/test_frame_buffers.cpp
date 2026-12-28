@@ -175,6 +175,14 @@ TEST_SUITE("frame buffers") {
         std::size_t bytes = 0;
         for (const BufferView& b : out.buffers) bytes += b.size();
         CHECK(bytes < 1024);
+
+        // A list that starts at 0 and ends before its child does.
+        DataFrame head;
+        head.names = dstd::make_shared_strings({"l"});
+        head.columns.push_back(
+            Series::list(dftu_utils_test::span_of<std::int32_t>({0, 1}),
+                         strings({"a", "b"})));
+        CHECK(round_trip(head).columns[0].child(0).length() == 1);
     }
 
     TEST_CASE("chunked, dictionary and selection columns are made flat") {

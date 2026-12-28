@@ -6,6 +6,8 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/selection_over.h>
+#include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -140,6 +142,25 @@ TEST_CASE(
     check(column(3'000'000), false);
     check(column(3'000'000), true);
     check(column(400'000), false);
+}
+
+TEST_CASE("the null rows of a long selection key form one group") {
+    install_runtime_parallel_backend();
+    const dstd::Vector<std::int64_t> base{3, 4, 5};
+    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(N));
+    for (std::size_t i = 0; i < idx.size(); ++i)
+        idx[i] = i % 4 == 3 ? -1 : static_cast<std::int64_t>(i % 4);
+    const Series key =
+        selection_over(Series::flat_i64(base.data(), 3),
+                       dstd::Span<const std::int64_t>(idx.data(), idx.size()));
+    const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(N), 1);
+    const Series value = Series::flat_i64(ones.data(), N);
+    const Series* keys[] = {&key};
+    const Series* values[] = {&value};
+    const DataFrame got = dftu_utils_test::ok(
+        group_agg(keys, values, {AggSpec{AggOp::Quantile, 0, "q", 0.5}},
+                  dstd::Vector<dstd::String>{"k"}));
+    REQUIRE(got.num_rows() == 4);
 }
 
 TEST_CASE("value_counts puts the largest counts first and ties as first seen") {

@@ -691,6 +691,20 @@ TEST_CASE("fill_null keeps carrying a text fill over a numeric column") {
     CHECK(r.columns[0].is_null(1));
 }
 
+TEST_CASE("fill_nan on a column refuses an error scalar") {
+    const Floats f;
+    dftu_scalar err{};
+    err.kind = DFTU_SCALAR_TAG_ERR;
+    const Series out{dftu_series_fill_nan(f.series().handle(), err)};
+    CHECK_FALSE(out.valid());
+}
+
+TEST_CASE("keep_non_nan of no column keeps nothing and counts no NaN") {
+    std::int64_t nans = -1;
+    CHECK_FALSE(keep_non_nan(Series{}, &nans).valid());
+    CHECK(nans == 0);
+}
+
 TEST_CASE("keep_non_nan reports a column it cannot read") {
     dftu_series broken;
     broken.type = TypeId::Float64;

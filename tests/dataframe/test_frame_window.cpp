@@ -2753,6 +2753,29 @@ TEST_CASE("window - split extreme blocks return in rising row order") {
 #endif
 }
 
+TEST_CASE("window - a streamed max to the end stops at its partition") {
+    constexpr std::int64_t ROWS = 6000;
+    dstd::Vector<std::int64_t> p(ROWS, 0), o(ROWS);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    std::fill(p.begin() + ROWS / 2, p.end(), std::int64_t{1});
+    const auto df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(o));
+    const auto spec = lazy_frame(DFTU_WINDOW_FRAME_MAX, "v", 0, ALL);
+    check_lazy(df, "o", {&spec, 1}, 4096, 0);
+}
+
+TEST_CASE("window - a streamed session reads its end from the first column") {
+    const auto df = test_types::frame({"e", "p", "o"},
+                                      plain(span_of<std::int64_t>({120, 155})),
+                                      plain(span_of<std::int64_t>({1, 1})),
+                                      plain(span_of<std::int64_t>({0, 150})));
+    dftu_window_spec spec = lazy_spec(DFTU_WINDOW_SESSIONIZE, "");
+    spec.param.session.time = "o";
+    spec.param.session.end = "e";
+    spec.param.session.gap = 50.0;
+    check_lazy(df, "o", {&spec, 1}, 4096, 0);
+}
+
 TEST_CASE("window - every frame of a large partition is right from disk") {
     struct Bounds {
         std::int64_t preceding, following;
@@ -3119,6 +3142,28 @@ TEST_CASE("window - one large partition stays within the budget") {
                         << " KiB of a budget of " << (budget >> 10) << " KiB");
         if (!slow) CHECK(peak < 2 * budget);
     }
+}
+
+TEST_CASE("window - a frame of wide rows stays within the budget") {
+    constexpr std::int64_t ROWS = 3000;
+    constexpr std::uint64_t BUDGET = 1 << 20;
+    dstd::Vector<std::int64_t> p(ROWS, 0), o(ROWS);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    dstd::Vector<dstd::String> s(ROWS, dstd::String(8192, 'x'));
+    const auto df = test_types::frame({"p", "o", "s"}, plain(p), plain(o),
+                                      Series::strings(s));
+    const auto spec =
+        lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", 1000, 0);
+    std::int64_t rows = 0;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        rows = dftu_utils_test::ok(
+            default_runtime()
+                .submit(read_rows(
+                    lazy_window(df, "o", {&spec, 1}).memory_budget(BUDGET), -1))
+                .get());
+    });
+    CHECK(rows == ROWS);
+    if (!instrumentation::active()) CHECK(peak < 16 * BUDGET);
 }
 
 TEST_CASE("window - a stream dropped inside a large partition frees it") {

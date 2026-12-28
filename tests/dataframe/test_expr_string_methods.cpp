@@ -158,6 +158,13 @@ TEST_SUITE("expression string methods") {
         CHECK(all.string_at(5) == "c");
     }
 
+    TEST_CASE("wrap breaks a long word after its hyphen") {
+        const Series s = Series::strings(
+            dftu_utils_test::span_of<dstd::StringView>({"a-bcdef"}));
+        const Series out = run(fn(StrFn::Wrap, {}, 4, {}, 31), s);
+        CHECK(out.string_at(0) == "a-\nbcde\nf");
+    }
+
     TEST_CASE("normalize, translate and wrap equal the eager kernels") {
         Series s = sample();
         same(run(fn(StrFn::Normalize, {}, DFTU_NORM_NFKD), s),
@@ -281,5 +288,11 @@ TEST_SUITE("expression string methods") {
             dftracer::utils::dataframe::eval(fn(StrFn::IsAlpha), in)));
         CHECK(dftu_expr_str_fn(99, nullptr, nullptr, "", 0, "", 0, 0, 0) ==
               nullptr);
+        dftu_expr* c0 = dftu_expr_col(0);
+        dftu_expr* wrapped = dftu_expr_str_fn(DFTU_STR_FN_WRAP, c0, nullptr,
+                                              nullptr, 0, nullptr, 0, 3, 31);
+        CHECK(wrapped != nullptr);
+        dftu_expr_free(wrapped);
+        dftu_expr_free(c0);
     }
 }

@@ -134,7 +134,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "a skewed anti join*")
   elseif(bin_exec STREQUAL "test_frame_window")
     set(peak_cases "window - one large partition*" "window - a stream dropped*"
-                   "window - a wide value that*" "window - hundreds of results*")
+                   "window - a wide value that*" "window - hundreds of results*"
+                   "window - a frame of wide rows*")
   elseif(bin_exec STREQUAL "test_governor")
     set(peak_cases "the rows a refused unique spools*" "one budget covers*")
   elseif(bin_exec STREQUAL "test_lazy_finished_steps")

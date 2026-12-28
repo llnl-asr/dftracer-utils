@@ -198,6 +198,24 @@ TEST_SUITE("collect spill") {
         CHECK(!dstd::fs::exists(var.dir / "missing").value());
     }
 
+    TEST_CASE("a small pivot with no budget needs no spill file") {
+        SpillDirVar var("dftu_cs_pivot");
+        const dstd::Path blocker = var.dir / "file";
+        REQUIRE(dstd::fs::write_file(blocker, "x").has_value());
+        const dstd::Path bad_path = blocker / "sub";
+        const dftu_utils_test::ScopedEnv bad(DIR_VAR, bad_path);
+        DataFrame df;
+        for (const char* n : {"i", "o", "v"}) df.names.emplace_back(n);
+        df.columns.push_back(::ints({0, 1}));
+        df.columns.push_back(::ints({5, 5}));
+        df.columns.push_back(::ints({7, 8}));
+        const DataFrame got =
+            run(lazy_of(df, dftracer::utils::memory::NO_SPILL_BUDGET)
+                    .pivot("i", "o", "v")
+                    .collect(MORSEL));
+        CHECK(got.num_rows() == 2);
+    }
+
     TEST_CASE("a spill file goes to the directory the variable names") {
         SpillDirVar var("dftu_cs_dir");
         const dstd::Path run_path = [] {

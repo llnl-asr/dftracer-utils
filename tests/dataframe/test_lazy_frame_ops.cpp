@@ -111,6 +111,29 @@ DataFrame row_numbered_eager(const DataFrame& df) {
             {w})));
 }
 
+// make_nested with the list first and its type left out of the schema.
+class UnknownListSource : public Source {
+   public:
+    dftracer::utils::dataframe::Schema schema() const override {
+        dftracer::utils::dataframe::Schema out;
+        out.fields = {
+            {"tk", dftracer::utils::dataframe::scalar(TypeId::Unknown), true},
+            {"pid", dftracer::utils::dataframe::scalar(TypeId::Int64), true}};
+        return out;
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        return rows_.scan(req);
+    }
+
+   private:
+    static DataFrame swapped() {
+        const DataFrame df = make_nested();
+        return test_types::frame({"tk", "pid"}, df.columns[1].share(),
+                                 df.columns[0].share());
+    }
+    InMemorySource rows_{swapped()};
+};
+
 int g_keep_alive_destroyed = 0;
 
 struct KeepAlive {
@@ -134,6 +157,19 @@ dftu_dataframe* first_row(const dftu_dataframe* df) {
 }  // namespace
 
 TEST_SUITE("lazy frame ops") {
+    TEST_CASE("a step after an unnest of unknown type cannot name columns") {
+        const auto got =
+            default_runtime()
+                .submit(LazyFrame::scan(dstd::make_shared<UnknownListSource>())
+                            .unnest("tk")
+                            .head(10)
+                            .collect(8))
+                .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().message().find("lists no column name") !=
+              dstd::String::npos);
+    }
+
     TEST_CASE("unnest: schema names the struct fields, streams per morsel") {
         LazyFrame plan = scan(make_nested()).unnest("tk");
         CHECK(plan.schema() ==
@@ -197,6 +233,17 @@ TEST_SUITE("lazy frame ops") {
                     1)
                 .status(),
             dftracer::utils::common::ErrorCode::InvalidArgument);
+    }
+
+    TEST_CASE("compare_agg: frames of only keys give the union of the keys") {
+        const DataFrame a = dftu_utils_test::ok(
+            make_base().select(dftu_utils_test::span_of<dstd::String>({"k"})));
+        const DataFrame b = dftu_utils_test::ok(make_variant().select(
+            dftu_utils_test::span_of<dstd::String>({"k"})));
+        const DataFrame out =
+            run(scan(a.share()).compare_agg(scan(b.share()), 1).collect());
+        CHECK(out.num_columns() == 1);
+        CHECK(i64_col(out, "k") == dstd::Vector<I>{1, 2, 3});
     }
 
     TEST_CASE("compare_agg: a plan with unknown columns is collected") {

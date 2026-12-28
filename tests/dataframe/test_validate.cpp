@@ -156,6 +156,10 @@ TEST_CASE("validate: a valid column of every encoding passes") {
         blobs.push_back(borrow_buffer(data, sizeof(data), {}));
         CHECK(passes(
             validate(Series{new_view_column(views, 2, std::move(blobs))})));
+        // 12 bytes sit in the view itself, so it needs no buffer.
+        std::uint8_t longest[16] = {};
+        write_view(longest, 12, 7, 0);
+        CHECK(passes(validate(Series{new_view_column(longest, 1, {})})));
     }
 
     SUBCASE("dictionary") {

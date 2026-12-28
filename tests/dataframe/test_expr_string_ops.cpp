@@ -391,6 +391,8 @@ TEST_SUITE("expr string ops") {
         CHECK(dftu_expr_str_pred_col(DFTU_STR_PRED_LIKE, c0, c1) == nullptr);
         CHECK(dftu_expr_str_pred_col(DFTU_STR_PRED_CONTAINS, c0, nullptr) ==
               nullptr);
+        CHECK(dftu_expr_str_pred_col(DFTU_STR_PRED_CONTAINS, nullptr, c1) ==
+              nullptr);
         dftu_expr* rep = dftu_expr_str_replace_col(c0, c1, c1);
         REQUIRE(rep);
         CHECK(strs(Series{dftu_expr_eval(rep, in2, 2)}) ==

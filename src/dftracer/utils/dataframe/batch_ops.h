@@ -31,6 +31,10 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts);
 /// and, for a nested type, its child types. An invalid Series for a type with
 /// no null column.
 Series null_column_like(const Series& like, std::int64_t n);
+
+/// The FLAT column that holds the type of `c`: `c` itself, or what lies behind
+/// its chunks, selections and dictionaries.
+const dftu_series& flat_base(const dftu_series& c);
 /// `c` with its chunks joined as `concat_columns` joins them (text stays a view
 /// or dictionary column); any other column is shared. The error of
 /// `concat_columns` when the chunks cannot be joined.
@@ -224,8 +228,9 @@ dstd::Result<DataFrame> group_by_in_memory(const DataFrame& b,
 
 /// Int32 column (length num_rows): the part in [0, n_parts) each row lands in
 /// under a stable hash of the `keys` columns (rows with equal keys share a
-/// part). A NotFound error on an unknown column; an InvalidArgument error if
-/// `keys` is empty or `n_parts < 1`.
+/// part, also in frames that hold a number or time key in two types). A
+/// NotFound error on an unknown column; an InvalidArgument error if `keys` is
+/// empty or `n_parts < 1`.
 dstd::Result<Series> partition_id(const DataFrame& b,
                                   dstd::Span<const dstd::String> keys,
                                   std::int64_t n_parts);
@@ -237,9 +242,19 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
     const DataFrame& b, dstd::Span<const dstd::String> keys,
     std::int64_t n_parts);
 
-/// For each column 0 when it has no value, 2 when it is an Int64 column with a
-/// negative value, else 1.
-dstd::Vector<std::uint8_t> value_signs(const DataFrame& b);
+/// A few rows that stand for `b` in a @ref concat of types: the types and the
+/// refusal of a concat over the rows of each frame are those of a concat over
+/// the whole frames. They hold no value of `b`: each column and each child has
+/// a zero or empty value when some of its rows has a value, else nulls, or no
+/// items when it has none. An Int64 column with a negative value has -1. No
+/// rows when `b` has none. Each series has the name of its column, so frames
+/// of equal types give equal bytes.
+DataFrame type_rows(const DataFrame& b);
+
+/// Rows of the types of `like` with a zero or empty value at each level. In
+/// front of a @ref concat they give the result these types and this order of
+/// struct fields when the other parts are cut from frames that met in them.
+DataFrame full_rows(const DataFrame& like);
 
 /// Hash join `left` with `right` on the key pairs `left_on[i]` = `right_on[i]`
 /// (exact match; a null key never matches; each pair must share a type).

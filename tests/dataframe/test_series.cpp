@@ -2743,6 +2743,226 @@ TEST_SUITE("vec") {
         CHECK(a.data<std::int32_t>()[1] == b.data<std::int32_t>()[1]);
     }
 
+    TEST_CASE("partition_id puts equal numbers of all types in one part") {
+        const auto ids_of = [](Series keys) {
+            const DataFrame b = test_types::frame({"k"}, std::move(keys));
+            const Series ids = dftu_utils_test::ok(dataframe::partition_id(
+                b, dftu_utils_test::span_of<dstd::String>({"k"}), 1 << 20));
+            const std::int32_t* id = ids.data<std::int32_t>();
+            return dstd::Vector<std::int32_t>(id, id + ids.length());
+        };
+        const double values[] = {0, 1, 2, 100, 127};
+        const Series wide = Series::flat(TypeId::Float64, values, 5);
+        const auto want = ids_of(wide.share());
+        CHECK(dstd::Set<std::int32_t>(want.begin(), want.end()).size() == 5);
+        for (const TypeId type :
+             {TypeId::Int8, TypeId::Int16, TypeId::Int32, TypeId::Int64,
+              TypeId::Uint8, TypeId::Uint16, TypeId::Uint32, TypeId::Uint64,
+              TypeId::Float16, TypeId::Float32}) {
+            CAPTURE(static_cast<int>(type));
+            CHECK(ids_of(wide.cast(type)) == want);
+        }
+        const std::int64_t negative[] = {-3, -(std::int64_t{1} << 62)};
+        const double same[] = {-3.0, -0x1p62};
+        CHECK(ids_of(Series::flat_i64(negative, 2)) ==
+              ids_of(Series::flat(TypeId::Float64, same, 2)));
+        const std::uint64_t big[] = {std::uint64_t{1} << 63};
+        const double big_same[] = {0x1p63};
+        CHECK(ids_of(Series::flat(TypeId::Uint64, big, 1)) ==
+              ids_of(Series::flat(TypeId::Float64, big_same, 1)));
+        const double odd[] = {0.0, -0.0, std::nan("1"), -std::nan("2")};
+        const auto id = ids_of(Series::flat(TypeId::Float64, odd, 4));
+        CHECK(id[0] == id[1]);
+        CHECK(id[2] == id[3]);
+    }
+
+    TEST_CASE("partition_id puts a dictionary key with its flat values") {
+        const auto ids_of = [](Series keys) {
+            const DataFrame b = test_types::frame({"k"}, std::move(keys));
+            const Series ids = dftu_utils_test::ok(dataframe::partition_id(
+                b, dftu_utils_test::span_of<dstd::String>({"k"}), 1 << 20));
+            const std::int32_t* id = ids.data<std::int32_t>();
+            return dstd::Vector<std::int32_t>(id, id + ids.length());
+        };
+        const double values[] = {0, 1, 2, 100, 127};
+        const std::int64_t last_first[] = {4, 3, 2, 1, 0};
+        const std::uint8_t row_valid = 0b01111;
+        const dstd::Vector<std::int32_t> codes{0, 1, 2, 3, 4};
+        const dstd::Vector<std::int32_t> codes_back{4, 3, 2, 1, 0};
+        const auto coded = [](dstd::Span<const std::int32_t> at,
+                              const Series& entries,
+                              const std::uint8_t* validity) {
+            Series out = dictionary_from_codes(at, entries.share(), validity);
+            out.handle()->type = entries.type();
+            out.handle()->params = entries.handle()->params;
+            return out;
+        };
+        const auto check = [&](const Series& flat) {
+            const auto want = ids_of(flat.share());
+            CHECK(ids_of(coded(codes, flat, nullptr)) == want);
+            const Series back = flat.take(last_first);
+            CHECK(ids_of(coded(codes_back, back, nullptr)) == want);
+            auto with_null = want;
+            with_null[4] = ids_of(Series::nulls(TypeId::Int64, 1))[0];
+            CHECK(ids_of(coded(codes_back, back, &row_valid)) == with_null);
+        };
+        const Series wide = Series::flat(TypeId::Float64, values, 5);
+        for (const TypeId type :
+             {TypeId::Bool, TypeId::Int8, TypeId::Int32, TypeId::Int64,
+              TypeId::Uint64, TypeId::Float16, TypeId::Float32,
+              TypeId::Float64}) {
+            CAPTURE(static_cast<int>(type));
+            check(wide.cast(type));
+        }
+        const std::int32_t days[] = {-2, 0, 7, 8, 9};
+        check(Series::flat(TypeId::Date32, days, 5));
+        check(wide.cast(TypeId::String));
+        const std::int64_t milli[] = {-2, 0, 7, 8, 9};
+        for (const TypeId type :
+             {TypeId::Timestamp, TypeId::Duration, TypeId::Time64}) {
+            CAPTURE(static_cast<int>(type));
+            check(test_types::make_temporal<std::int64_t>(type, milli,
+                                                          TimeUnit::Milli));
+        }
+        const dstd::Vector<dstd::String> cells{"aa", "bb", "cc", "dd", "ee"};
+        check(test_types::make_fixed_size_binary(cells, 2));
+        check(test_types::make_decimal128(milli));
+        check(test_types::make_decimal256(milli));
+        const dstd::Vector<dstd::Vector<std::int64_t>> pairs(5, {1, 2});
+        check(test_types::make_fixed_size_list_i64(pairs));
+        check(test_types::make_large_list_i64(pairs));
+        const dstd::Vector<dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>
+            maps(5, {{"a", 1}});
+        check(test_types::make_map_string_i64(maps));
+        const std::int32_t offsets[] = {0, 1, 2, 3, 4, 5};
+        check(Series::list(offsets, wide.share()));
+        dstd::Vector<Series> fields;
+        fields.push_back(wide.share());
+        check(Series::structs({"a"}, std::move(fields)));
+    }
+
+    TEST_CASE("partition_id puts equal times of two units in one part") {
+        const auto ids_of = [](Series keys) {
+            const DataFrame b = test_types::frame({"k"}, std::move(keys));
+            const Series ids = dftu_utils_test::ok(dataframe::partition_id(
+                b, dftu_utils_test::span_of<dstd::String>({"k"}), 1 << 20));
+            const std::int32_t* id = ids.data<std::int32_t>();
+            return dstd::Vector<std::int32_t>(id, id + ids.length());
+        };
+        const std::int64_t milli[] = {-2, 0, 7};
+        const std::int64_t nano[] = {-2'000'000, 0, 7'000'000};
+        for (const TypeId type :
+             {TypeId::Timestamp, TypeId::Duration, TypeId::Time64}) {
+            CAPTURE(static_cast<int>(type));
+            const auto want = ids_of(test_types::make_temporal<std::int64_t>(
+                type, nano, TimeUnit::Nano));
+            CHECK(dstd::Set<std::int32_t>(want.begin(), want.end()).size() ==
+                  3);
+            CHECK(ids_of(test_types::make_temporal<std::int64_t>(
+                      type, milli, TimeUnit::Milli)) == want);
+        }
+        const std::int32_t milli32[] = {-2, 0, 7};
+        CHECK(ids_of(test_types::make_time32(milli32)) ==
+              ids_of(test_types::make_time64(nano, TimeUnit::Nano)));
+    }
+
+    TEST_CASE("partition_id is the same for a row in any block or split") {
+        constexpr std::int64_t ROWS = 100'000;
+        dstd::Vector<std::int64_t> keys(ROWS);
+        for (std::int64_t i = 0; i < ROWS; ++i) keys[i] = i % 777 - 300;
+        const auto ids_of = [&](std::int64_t first, std::int64_t count) {
+            const DataFrame b = test_types::frame(
+                {"k"}, Series::flat_i64(keys.data() + first, count));
+            return dftu_utils_test::ok(dataframe::partition_id(
+                b, dftu_utils_test::span_of<dstd::String>({"k"}), 4096));
+        };
+        const Series all = ids_of(0, ROWS);
+        const std::int32_t* id = all.data<std::int32_t>();
+        bool is_same = true;
+        for (std::int64_t i = 777; i < ROWS; ++i)
+            is_same = is_same && id[i] == id[i - 777];
+        CHECK(is_same);
+        const Series part = ids_of(1023, 3);
+        CHECK(std::memcmp(part.data<std::int32_t>(), id + 1023,
+                          3 * sizeof(std::int32_t)) == 0);
+    }
+
+    TEST_CASE(
+        "type_rows has a value where a column has one, and none of its own") {
+        const std::int64_t late[] = {9, 8, -4};
+        const std::uint8_t second_on[] = {0b110};
+        const std::uint8_t first_only[] = {0b011};
+        const std::uint8_t none[] = {0};
+        const dstd::Vector<dstd::StringView> text{"", "b", "c"};
+        DataFrame b = test_types::frame(
+            {"neg", "hidden", "text", "empty"}, Series::flat_i64(late, 3),
+            Series::flat_i64(late, 3, first_only),
+            Series::strings(dstd::Span<const dstd::StringView>(text),
+                            second_on),
+            Series::flat(TypeId::Uint8, late, 3, none));
+        b = dftu_utils_test::ok(
+            b.with_index(dftu_utils_test::span_of<dstd::StringView>({"text"})));
+        const DataFrame row = dataframe::type_rows(b);
+        REQUIRE(row.num_rows() == 1);
+        CHECK(row.names == b.names);
+        REQUIRE(row.index_names().size() == 1);
+        CHECK(row.index_names()[0] == "text");
+        CHECK(row.columns[0].data<std::int64_t>()[0] < 0);
+        // The negative value of this column is under a null.
+        CHECK(row.columns[1].data<std::int64_t>()[0] == 0);
+        CHECK(!row.columns[2].is_null(0));
+        CHECK(row.columns[2].string_at(0) == "");
+        CHECK(row.columns[3].type() == TypeId::Uint8);
+        CHECK(row.columns[3].is_null(0));
+        const DataFrame no_rows = dataframe::type_rows(b.head(0));
+        CHECK(no_rows.num_rows() == 0);
+        CHECK(no_rows.names == b.names);
+        for (std::size_t i = 0; i < b.names.size(); ++i) {
+            CAPTURE(i);
+            CHECK(row.columns[i].name() == b.names[i]);
+            CHECK(no_rows.columns[i].name() == b.names[i]);
+        }
+    }
+
+    TEST_CASE("type_rows reads the list that a layer repeats") {
+        const std::int64_t values[] = {5, 6};
+        const std::uint8_t second_on[] = {0b10};
+        const dstd::Vector<std::int32_t> offsets{0, 2};
+        const Series list =
+            Series::list(offsets, Series::flat_i64(values, 2, second_on));
+        const auto row_of = [](Series layer) {
+            const DataFrame rows = dataframe::type_rows(
+                test_types::frame({"v"}, std::move(layer)));
+            REQUIRE(rows.num_rows() == 2);
+            CHECK(!rows.columns[0].is_null(0));
+            CHECK(rows.columns[0].is_null(1));
+            const Series items{
+                dftu_series_share(rows.columns[0].handle()->child().get())};
+            REQUIRE(items.length() == 1);
+            CHECK(!items.is_null(0));
+        };
+
+        Series repeated = list.share();
+        repeated.handle()->encoding = Encoding::Constant;
+        repeated.handle()->length = 2;
+        repeated.handle()->validity =
+            Series::flat_i64(values, 2, second_on).handle()->validity;
+        repeated.handle()->null_count = 1;
+        row_of(std::move(repeated));
+
+        // A code with no entry is a null.
+        for (const std::int32_t no_entry : {-1, 1}) {
+            CAPTURE(no_entry);
+            const std::int32_t codes[] = {0, no_entry};
+            Series coded = Series::flat(TypeId::Int32, codes, 2);
+            coded.handle()->type = TypeId::List;
+            coded.handle()->encoding = Encoding::Dictionary;
+            coded.handle()->set_child(
+                adopt_series(dftu_series_share(list.handle())));
+            row_of(std::move(coded));
+        }
+    }
+
     TEST_CASE("hash_partition co-locates equal keys and preserves rows") {
         DataFrame b = test_types::frame(
             {"cat", "dur"},

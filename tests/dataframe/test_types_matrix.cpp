@@ -15,8 +15,13 @@
 // have an entry for every TypeId is_audited() marks true, and is_audited() has
 // no default case, so a newly added TypeId cannot slip through unclassified.
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/selection_over.h>
 #include <dataframe/type_matrix_rows.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -155,6 +160,74 @@ DataFrame keyed_frame(const Series& keys) {
     df.columns.push_back(keys.share());
     df.columns.push_back(count_ones(keys.length()).share());
     return df;
+}
+
+// Four rows of `type`. No default case, so a new TypeId needs a column here.
+Series column_of(TypeId type) {
+    const double values[] = {3, 1, 2, 1};
+    const Series numbers = Series::flat_f64(values, 4);
+    const std::int64_t ticks[] = {3, 1, 2, 1};
+    const std::int32_t days[] = {3, 1, 2, 1};
+    const std::int32_t offsets[] = {0, 1, 2, 3, 4};
+    switch (type) {
+        case TypeId::Bool:
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
+        case TypeId::Float32:
+            return numbers.cast(type);
+        case TypeId::Float64:
+            return numbers.share();
+        case TypeId::String:
+            return make_string({"c", "a", "b", "a"});
+        case TypeId::Binary:
+            return make_binary({"c", "a", "b", "a"});
+        case TypeId::List:
+            return Series::list(offsets, numbers.share());
+        case TypeId::Struct: {
+            dstd::Vector<Series> fields;
+            fields.push_back(numbers.share());
+            return Series::structs({"a"}, std::move(fields));
+        }
+        case TypeId::Date32:
+            return make_date32(days);
+        case TypeId::Date64:
+            return make_date64(ticks);
+        case TypeId::Time32:
+            return make_time32(days);
+        case TypeId::Time64:
+            return make_time64(ticks);
+        case TypeId::Timestamp:
+            return make_timestamp(ticks);
+        case TypeId::Duration:
+            return make_duration(ticks);
+        case TypeId::Float16:
+            return build_float16();
+        case TypeId::Decimal128:
+            return build_decimal128();
+        case TypeId::Decimal256:
+            return build_decimal256();
+        case TypeId::FixedSizeBinary:
+            return build_fixed_size_binary();
+        case TypeId::LargeString:
+            return build_large_string();
+        case TypeId::LargeBinary:
+            return build_large_binary();
+        case TypeId::LargeList:
+            return build_large_list();
+        case TypeId::FixedSizeList:
+            return build_fixed_size_list();
+        case TypeId::Map:
+            return build_map();
+        case TypeId::Unknown:
+            break;
+    }
+    return {};
 }
 
 }  // namespace
@@ -528,6 +601,62 @@ TEST_SUITE("dataframe_types_matrix") {
             // No kernel has a lane type for any of these, so fill_null
             // refuses rather than returning the column untouched.
             CHECK_FALSE(filled.valid());
+        }
+    }
+
+    TEST_CASE("partition_id reads every type in every layout as flat") {
+        const auto ids_of = [](Series key) {
+            const DataFrame b = frame({"k"}, std::move(key));
+            const Series ids = dftu_utils_test::ok(partition_id(
+                b, dftu_utils_test::span_of<dstd::String>({"k"}), 1 << 20));
+            const std::int32_t* id = ids.data<std::int32_t>();
+            return dstd::Vector<std::int32_t>(id, id + ids.length());
+        };
+        const std::int32_t null_id = ids_of(Series::nulls(TypeId::Int64, 1))[0];
+        // Row 2 is null in every layout.
+        const std::uint8_t valid = 0b1011;
+        const auto set_null = [&](Series& s) {
+            dftu_series& h = *s.handle();
+            h.validity = new_buffer(1);
+            *writable(h.validity) = valid;
+            h.null_count = 1;
+        };
+        const dstd::Vector<std::int32_t> codes{0, 1, 2, 3};
+        const std::int64_t first[] = {0};
+        const std::int64_t low[] = {0, 1};
+        const std::int64_t high[] = {2, 3};
+        for (int code = 1; code <= static_cast<int>(TypeId::Map); ++code) {
+            const TypeId type = static_cast<TypeId>(code);
+            CAPTURE(type_name(type));
+            const Series flat = column_of(type);
+            REQUIRE(flat.valid());
+            REQUIRE(flat.type() == type);
+            auto want = ids_of(flat.share());
+            want[2] = null_id;
+
+            Series nulled{new dftu_series(*flat.handle())};
+            set_null(nulled);
+            CHECK(ids_of(nulled.share()) == want);
+
+            Series coded = dictionary_from_codes(codes, flat.share(), &valid);
+            adopt_type_from(*coded.handle(), *flat.handle());
+            REQUIRE(coded.encoding() == Encoding::Dictionary);
+            CHECK(ids_of(coded.share()) == want);
+            CHECK(ids_of(selection_over(flat, {0, 1, -1, 3})) == want);
+            CHECK(ids_of(selection_over(nulled, {0, 1, 2, 3})) == want);
+
+            dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+            chunks.push_back(adopt_series(nulled.take(low).release()));
+            chunks.push_back(adopt_series(nulled.take(high).release()));
+            CHECK(ids_of(Series{make_chunked(std::move(chunks))}) == want);
+
+            Series constant{new dftu_series(*flat.take(first).handle())};
+            constant.handle()->encoding = Encoding::Constant;
+            constant.handle()->length = 4;
+            set_null(constant);
+            CHECK(
+                ids_of(std::move(constant)) ==
+                dstd::Vector<std::int32_t>{want[0], want[0], null_id, want[0]});
         }
     }
 

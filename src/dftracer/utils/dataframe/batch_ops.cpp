@@ -13,7 +13,9 @@
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reshape.h>      // dictionary_of
 #include <dftracer/utils/dataframe/internal/rest_column.h>  // struct_of_length
@@ -53,6 +55,7 @@
 #include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cassert>
@@ -193,18 +196,17 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
     return Series{make_chunked(std::move(chunks))};
 }
 
+const dftu_series& flat_base(const dftu_series& c) {
+    const dftu_series* base = &c;
+    while (base->is_chunked() || ((base->encoding == Encoding::Selection ||
+                                   base->encoding == Encoding::Dictionary) &&
+                                  base->child()))
+        base = base->nested.front().series.get();
+    return *base;
+}
+
 Series null_column_like(const Series& like, std::int64_t n) {
-    // The nested type is that of the FLAT column behind `like`: a SELECTION or
-    // DICTIONARY holds that column, not the child of a list-like type, as its
-    // one child.
-    const dftu_series* base = like.handle()->is_chunked()
-                                  ? like.handle()->nested.front().series.get()
-                                  : like.handle();
-    while ((base->encoding == Encoding::Selection ||
-            base->encoding == Encoding::Dictionary) &&
-           base->child())
-        base = base->child().get();
-    const dftu_series& h = *base;
+    const dftu_series& h = flat_base(*like.handle());
     const TypeId t = h.type;
     auto with_null_rows = [n](dftu_series* out) {
         out->encoding = Encoding::Flat;
@@ -1234,9 +1236,13 @@ bool has_json_form(TypeId t) {
 // each value keeps its JSON type (a row frame's column type is inferred per
 // batch); a nested/scalar clash has no common type and is an error.
 struct ColumnKind {
-    TypeId type;
-    bool json;
+    TypeId type = TypeId::Unknown;
+    bool json = false;
 };
+
+bool widens_to_double(TypeId t) {
+    return is_numeric(t) || t == TypeId::Float16;
+}
 
 // The wide type of two that differ only in it: String and LargeString are one
 // family, Binary and LargeBinary another.
@@ -1259,7 +1265,8 @@ dstd::Result<ColumnKind> promote_type(ColumnKind a, ColumnKind b,
                                       dstd::StringView name) {
     if (a.type == b.type && a.json == b.json) return a;
     if (const auto wide = wide_type_of(a, b)) return *wide;
-    if (!a.json && !b.json && is_numeric(a.type) && is_numeric(b.type))
+    if (!a.json && !b.json && widens_to_double(a.type) &&
+        widens_to_double(b.type))
         return ColumnKind{TypeId::Float64, false};
     const bool a_json = a.json || has_json_form(a.type);
     const bool b_json = b.json || has_json_form(b.type);
@@ -1766,6 +1773,19 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             return invalid_argument<
                 "concat: a part has rows that the type of the column cannot "
                 "slice, gather or hold">();
+    // A part of a child column with no items has no say in the type beside a
+    // part with items. One of the same nested type may still hold a field.
+    const auto held =
+        std::find_if(parts.begin(), parts.end(),
+                     [](const Series* p) { return p->length() > 0; });
+    if (child && held != parts.end()) {
+        const TypeId type = (*held)->type();
+        dstd::Vector<const Series*> kept;
+        for (const Series* p : parts)
+            if (p->length() > 0 || (is_nested(type) && p->type() == type))
+                kept.push_back(p);
+        if (kept.size() < parts.size()) return concat_parts(kept, true);
+    }
     const bool child_views =
         child && std::all_of(parts.begin(), parts.end(), [](const Series* p) {
             return p->encoding() == Encoding::View;
@@ -1811,7 +1831,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         const Series* first = nullptr;
         for (const Series& m : mats) {
             if (all_null(m)) continue;
-            numbers = numbers && !m.is_json() && is_numeric(m.type());
+            numbers = numbers && !m.is_json() && widens_to_double(m.type());
             if (first && m.type() != first->type()) differ = true;
             if (!first) first = &m;
         }
@@ -2159,33 +2179,93 @@ namespace {
 
 using dftracer::utils::dstd::hash::splitmix64;
 
-std::uint64_t read_f64_bits(const Series& c, std::int64_t i) {
-    if (c.type() == TypeId::Float32)
-        return std::bit_cast<std::uint32_t>(c.data<float>()[i]);
-    return std::bit_cast<std::uint64_t>(c.data<double>()[i]);
+// Folds the hash of the cells from row `begin` into `rows`. A null folds as 0
+// whatever value sits under it.
+template <class Hash>
+void fold_cells(const Series& c, std::int64_t begin,
+                dstd::Span<std::uint64_t> rows, Hash hash) {
+    const bool is_flat = c.is_flat();
+    const std::uint8_t* valid = is_flat && c.handle()->validity.block()
+                                    ? c.handle()->validity.data()
+                                    : nullptr;
+    for (std::size_t j = 0; j < rows.size(); ++j) {
+        const std::int64_t i = begin + static_cast<std::int64_t>(j);
+        const bool is_null =
+            is_flat ? valid && !bit_at(valid, i) : c.is_null(i);
+        rows[j] = splitmix64(rows[j] ^ (is_null ? 0 : hash(i)));
+    }
 }
 
-// A stable hash of one cell, so the same value hashes identically on every
-// node.
-// A null hashes the same whatever value sits under it, so nulls go together.
-std::uint64_t hash_cell(const Series& c, std::int64_t i) {
-    if (c.is_null(i)) return 0;
+// A number hashes as its double, so equal numbers of two types go together.
+template <class T>
+void fold_numbers(const Series& c, std::int64_t begin,
+                  dstd::Span<std::uint64_t> rows) {
+    fold_cells(c, begin, rows, [d = c.data<T>()](std::int64_t i) {
+        const auto bits =
+            std::bit_cast<std::uint64_t>(static_cast<double>(d[i]));
+        if constexpr (std::is_integral_v<T>)
+            return splitmix64(bits);
+        else
+            return splitmix64(canonical_f64_bits(bits));
+    });
+}
+
+// The hash is stable, so the same value gets the same part on every node.
+void fold_column(const Series& c, std::int64_t begin,
+                 dstd::Span<std::uint64_t> rows) {
     switch (c.type()) {
         case TypeId::String:
         case TypeId::LargeString:
         case TypeId::Binary:
         case TypeId::LargeBinary:
-            return dstd::hash::xxh3_64(c.string_at(i));
-        case TypeId::Bool: {
-            const std::uint8_t* b = c.data<std::uint8_t>();
-            return splitmix64((b[i >> 3] >> (i & 7)) & 1);
+            fold_cells(c, begin, rows, [&](std::int64_t i) {
+                return dstd::hash::xxh3_64(c.string_at(i));
+            });
+            break;
+        case TypeId::Float16:
+            fold_cells(c, begin, rows, [&](std::int64_t i) {
+                return splitmix64(canonical_f64_bits(
+                    std::bit_cast<std::uint64_t>(read_f64(c, i))));
+            });
+            break;
+        // As nanoseconds, so equal times of two units go together. A product
+        // that wraps is the same in every unit.
+        case TypeId::Time32:
+        case TypeId::Time64:
+        case TypeId::Timestamp:
+        case TypeId::Duration: {
+            const auto tick = static_cast<std::uint64_t>(
+                tick_nanos(c.type(), c.data_type().time_unit()));
+            fold_cells(c, begin, rows, [&](std::int64_t i) {
+                return splitmix64(read_u64(c, i) * tick);
+            });
+            break;
         }
+        case TypeId::Int8:
+        case TypeId::Int16:
+        case TypeId::Int32:
+        case TypeId::Int64:
+        case TypeId::Uint8:
+        case TypeId::Uint16:
+        case TypeId::Uint32:
+        case TypeId::Uint64:
         case TypeId::Float32:
         case TypeId::Float64:
-            return splitmix64(static_cast<std::uint64_t>(read_f64_bits(c, i)));
+            DFTRACER_UTILS_NUMERIC_DISPATCH(c.type(), fold_numbers, c, begin,
+                                            rows)
+            break;
         default:
-            return splitmix64(read_u64(c, i));
+            fold_cells(c, begin, rows, [&](std::int64_t i) {
+                return splitmix64(read_u64(c, i));
+            });
     }
+}
+
+// Whether fold_column reads the values of a column of type `t` through its data
+// pointer. Of a type that is neither this nor text it reads only the nulls.
+bool folds_data(TypeId t) {
+    return t == TypeId::Bool || t == TypeId::Float16 ||
+           is_numeric_dispatchable(physical_type(t));
 }
 
 }  // namespace
@@ -2205,9 +2285,15 @@ dstd::Result<Series> partition_id(const DataFrame& b,
             require_index(b, k, "partition_id");
         if (!ki) return ki.error();
         const Series& c = b.columns[static_cast<std::size_t>(*ki)];
-        // The hash reads a number key through its data pointer.
-        if ((c.encoding() == Encoding::Chunked && c.type() != TypeId::String) ||
-            c.encoding() == Encoding::Selection) {
+        const Encoding layout = c.encoding();
+        const bool needs_flat = folds_data(c.type())
+                                    ? layout != Encoding::Flat
+                                    : is_text_field_type(c.type()) &&
+                                          (layout == Encoding::Selection ||
+                                           layout == Encoding::Constant ||
+                                           (layout == Encoding::Chunked &&
+                                            c.type() != TypeId::String));
+        if (needs_flat) {
             joined.push_back(c.materialize());
             key_cols.push_back(&joined.back());
         } else {
@@ -2222,13 +2308,19 @@ dstd::Result<Series> partition_id(const DataFrame& b,
     dstd::Vector<std::int32_t> bucket_of(static_cast<std::size_t>(n));
     constexpr std::int64_t GRAIN = 1 << 15;
     auto compute_bucket = [&](std::int64_t b0, std::int64_t e0) {
-        for (std::int64_t i = b0; i < e0; ++i) {
-            std::uint64_t h =
-                dftracer::utils::dstd::hash::FNV1A_OFFSET_BASIS_LEGACY;
-            for (const Series* c : key_cols)
-                h = splitmix64(h ^ hash_cell(*c, i));
-            bucket_of[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
-                h % static_cast<std::uint64_t>(n_parts));
+        std::array<std::uint64_t, 1024> hashes;
+        constexpr auto BLOCK = static_cast<std::int64_t>(hashes.size());
+        for (std::int64_t at = b0; at < e0; at += BLOCK) {
+            const dstd::Span<std::uint64_t> rows(
+                hashes.data(),
+                static_cast<std::size_t>(std::min(BLOCK, e0 - at)));
+            std::fill(rows.begin(), rows.end(),
+                      dstd::hash::FNV1A_OFFSET_BASIS_LEGACY);
+            for (const Series* c : key_cols) fold_column(*c, at, rows);
+            for (std::size_t j = 0; j < rows.size(); ++j)
+                bucket_of[static_cast<std::size_t>(at) + j] =
+                    static_cast<std::int32_t>(
+                        rows[j] % static_cast<std::uint64_t>(n_parts));
         }
     };
     if (parallel_backend_installed() && n > GRAIN) {
@@ -2256,25 +2348,6 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
     parts.reserve(static_cast<std::size_t>(n_parts));
     for (auto& idx : buckets) parts.push_back(take(b, idx));
     return parts;
-}
-
-dstd::Vector<std::uint8_t> value_signs(const DataFrame& b) {
-    constexpr std::int64_t GRAIN_ROWS = 1 << 17;
-    const std::int64_t rows = std::max<std::int64_t>(b.num_rows(), 1);
-    dstd::Vector<std::uint8_t> signs(b.columns.size());
-    parallel_for(static_cast<std::int64_t>(signs.size()),
-                 std::max<std::int64_t>(GRAIN_ROWS / rows, 1),
-                 [&](std::int64_t begin, std::int64_t end) {
-                     for (auto i = static_cast<std::size_t>(begin);
-                          i < static_cast<std::size_t>(end); ++i) {
-                         const Series& c = b.columns[i];
-                         signs[i] =
-                             c.null_count() == c.length()                  ? 0
-                             : c.type() == TypeId::Int64 && int_top_bit(c) ? 2
-                                                                           : 1;
-                     }
-                 });
-    return signs;
 }
 
 namespace {
@@ -2469,36 +2542,50 @@ struct DiagonalSchema {
     dstd::Vector<bool> json;
 };
 
+// How much a part says about the type of a column.
+enum class Say : std::uint8_t { NoRows, Nulls, Values };
+
 // A column with no values in a part does not decide its type, but a wide one
-// keeps text or binary wide.
+// keeps text or binary wide. `rows`, the row counts of the parts of a struct,
+// says that a part with no rows decides less than one of nulls.
 dstd::Result<DiagonalSchema> diagonal_schema(
-    dstd::Span<const DataFrame* const> parts) {
+    dstd::Span<const DataFrame* const> parts,
+    const dstd::Vector<std::int64_t>* rows = nullptr) {
     dstd::Vector<ColumnKind> kinds;
-    dstd::Vector<char> valued;
+    dstd::Vector<Say> loudest;
     DiagonalSchema out;
     dstd::HashMap<dstd::SharedString, std::size_t> idx;
+    const auto say_of = [&](const Series& col) {
+        if (col.length() == 0) return rows ? Say::NoRows : Say::Values;
+        return col.null_count() == col.length() ? Say::Nulls : Say::Values;
+    };
     for (const DataFrame* p : parts)
         for (std::size_t c = 0; c < p->names.size(); ++c) {
-            const dstd::SharedString& nm = p->names[c];
-            const Series& col = p->columns[c];
-            const ColumnKind t{col.type(), col.is_json()};
-            const bool has_values =
-                col.length() == 0 || col.null_count() < col.length();
-            auto it = idx.find(nm);
-            if (it == idx.end()) {
-                idx.emplace(nm, out.names.size());
-                out.names.push_back(nm);
-                kinds.push_back(t);
-                valued.push_back(has_values);
-            } else if (!valued[it->second]) {
-                kinds[it->second] = t;
-                valued[it->second] = has_values;
-            } else if (has_values) {
-                const dstd::Result<ColumnKind> promoted =
-                    promote_type(kinds[it->second], t, dstd::String{nm.view()});
-                if (!promoted) return promoted.error();
-                kinds[it->second] = *promoted;
+            const Say say = say_of(p->columns[c]);
+            const auto [it, is_new] =
+                idx.emplace(p->names[c], out.names.size());
+            if (is_new) {
+                out.names.push_back(p->names[c]);
+                loudest.push_back(say);
             }
+            loudest[it->second] = std::max(loudest[it->second], say);
+        }
+    kinds.resize(out.names.size());
+    for (const DataFrame* p : parts)
+        for (std::size_t c = 0; c < p->names.size(); ++c) {
+            const Series& col = p->columns[c];
+            const std::size_t at = idx.find(p->names[c])->second;
+            if (say_of(col) != loudest[at]) continue;
+            const ColumnKind t{col.type(), col.is_json()};
+            if (kinds[at].type == TypeId::Unknown ||
+                loudest[at] == Say::Nulls) {
+                kinds[at] = t;
+                continue;
+            }
+            const dstd::Result<ColumnKind> promoted =
+                promote_type(kinds[at], t, dstd::String{p->names[c].view()});
+            if (!promoted) return promoted.error();
+            kinds[at] = *promoted;
         }
     for (const DataFrame* p : parts)
         for (std::size_t c = 0; c < p->names.size(); ++c) {
@@ -2541,8 +2628,8 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
             owned.push_back(json ? nulls.as_json() : std::move(nulls));
         } else {
             const Series& src = p->columns[static_cast<std::size_t>(at)];
-            if (src.length() > 0 && src.null_count() == src.length() &&
-                src.type() != target) {
+            if ((src.length() > 0 || rows) &&
+                src.null_count() == src.length() && src.type() != target) {
                 Series nulls = like && !json
                                    ? null_column_like(*like, src.length())
                                    : Series::nulls(target, src.length());
@@ -2606,7 +2693,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
         for (DataFrame& frame : frames)
             for (std::size_t f = 0; f < names.size(); ++f)
                 frame.names[f] = dstd::SharedString{dstd::fmt<"{}">(f)};
-    dstd::Result<DiagonalSchema> found = diagonal_schema(parts);
+    dstd::Result<DiagonalSchema> found = diagonal_schema(parts, &rows);
     if (!found) return found.error();
     DiagonalSchema schema = std::move(*found);
     dstd::Vector<Series> fields;

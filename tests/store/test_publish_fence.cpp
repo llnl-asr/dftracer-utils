@@ -3034,6 +3034,8 @@ TEST_SUITE("store publish fence") {
         dftu_utils_test::ScopedTestDir root("fence_plain_durable");
         Store store = open_store(root.path());
         const Namespace durable = durable_ns(store);
+        // A record task that the interval starts would sync too.
+        internal::hold_record_tasks(true);
         put_one(store, durable, "/p", "a", "1");
         REQUIRE(run(store.flush()).has_value());
         Helper other(root.path());
@@ -3058,6 +3060,7 @@ TEST_SUITE("store publish fence") {
         CHECK(committed.load() == -1);
         release_pause();
         committer.join();
+        internal::hold_record_tasks(false);
         internal::set_fence_probe(nullptr);
         CHECK(committed.load() == 1);
         CHECK(engine::CommitterTestHook::syncs() == before + 1);

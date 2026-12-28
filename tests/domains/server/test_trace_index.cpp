@@ -188,16 +188,23 @@ TEST_CASE("TraceIndex - damaged files are named and the others served") {
 
 namespace {
 
-// Counts the files whose first chunk a build parses while it lives.
+// Counts the files whose first chunk a build parses while it lives. The count
+// stays 0 in a build with no test probes.
 class ParseCount {
    public:
     ParseCount() {
         g_files = 0;
+#if DFTRACER_UTILS_TEST_PROBES
         trace::index::build::g_parse_probe.store([](std::size_t chunk) {
             if (chunk == 0) ++g_files;
         });
+#endif
     }
-    ~ParseCount() { trace::index::build::g_parse_probe.store(nullptr); }
+    ~ParseCount() {
+#if DFTRACER_UTILS_TEST_PROBES
+        trace::index::build::g_parse_probe.store(nullptr);
+#endif
+    }
     ParseCount(const ParseCount&) = delete;
     ParseCount& operator=(const ParseCount&) = delete;
 

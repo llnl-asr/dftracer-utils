@@ -673,7 +673,8 @@ TEST_CASE("C++ API - Regression and stress tests") {
         REQUIRE(f.is_open());
 
         f << "[\n";  // JSON array start
-        for (std::size_t i = 1; i <= valgrind_scale(1000, 10); ++i) {
+        // More than the 10000 bytes that a subcase reads.
+        for (std::size_t i = 1; i <= valgrind_scale(1000, 3); ++i) {
             f << "{\"name\":\"name_" << i << "\",\"cat\":\"cat_" << i
               << "\",\"dur\":" << (i * 10 % 1000) << "}\n";
         }

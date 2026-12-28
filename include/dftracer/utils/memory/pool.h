@@ -164,7 +164,12 @@ class Pool {
      */
     Reservation try_reserve(std::size_t bytes) noexcept;
 
-    PoolKind kind() const noexcept { return kind_; }
+    PoolKind kind() const noexcept {
+        return kind_.load(std::memory_order_relaxed);
+    }
+    /// Read it only while the handle of the pool is open: a new pool can take
+    /// the place of a closed one, and its name. @ref Pool::path can be read at
+    /// any time, but for a closed pool it can have names of new ones.
     std::string_view name() const noexcept { return {name_, name_size_}; }
     /// Names from the root joined by '/', for example "root/query/scan".
     std::string path() const;
@@ -225,7 +230,7 @@ class Pool {
     std::atomic<std::uint16_t> next_free_{0};
     std::uint16_t id_ = 0;
     std::atomic<std::uint16_t> parent_{0};
-    PoolKind kind_ = PoolKind::Scratch;
+    std::atomic<PoolKind> kind_{PoolKind::Scratch};
     std::uint8_t name_size_ = 0;
     char name_[NAME_CAPACITY] = {};
 };

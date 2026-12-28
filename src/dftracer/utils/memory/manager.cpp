@@ -408,13 +408,26 @@ struct ManagerAccess {
 };
 
 struct PoolInternals {
+    // Which pool has a slot and the pool above it. The counts of a slot that a
+    // new pool took during the read are in the sums of the root only.
+    struct Link {
+        std::uint32_t generation = 0;
+        std::uint16_t parent = 0;
+        bool is_retaken = false;
+    };
     struct Snapshot {
+        std::vector<Link> links;
         std::vector<std::ptrdiff_t> own_bytes;
         std::vector<std::ptrdiff_t> own_blocks;
         std::vector<std::ptrdiff_t> sub_bytes;
         std::vector<std::ptrdiff_t> sub_blocks;
     };
 
+    static Link link_of(Manager& m, std::size_t id) noexcept;
+    static bool has_same_pool(Manager& m, std::size_t id,
+                              const Link& link) noexcept {
+        return link_of(m, id).generation == link.generation;
+    }
     static Snapshot snapshot(Manager& m);
     static void credit(Pool& p, std::ptrdiff_t bytes,
                        std::ptrdiff_t blocks) noexcept {
@@ -495,9 +508,27 @@ struct PoolInternals {
                             std::size_t capacity) noexcept;
 };
 
+PoolInternals::Link PoolInternals::link_of(Manager& m,
+                                           std::size_t id) noexcept {
+    // child() sets both under the lock. The root and the general pool keep
+    // theirs.
+    Pool& p = ManagerAccess::slot(m, id);
+    const bool is_fixed = id <= GENERAL_POOL_ID;
+    const std::size_t cur = is_fixed ? 0 : lock(p);
+    const Link link{p.generation_.load(std::memory_order_relaxed), p.parent_};
+    if (!is_fixed) unlock(p, cur);
+    return link;
+}
+
 PoolInternals::Snapshot PoolInternals::snapshot(Manager& m) {
-    std::size_t n = ManagerAccess::slot_count(m);
     Snapshot s;
+    std::size_t n = 0;
+    // A slot can be taken again under a pool that came after the count.
+    do {
+        n = ManagerAccess::slot_count(m);
+        s.links.resize(n);
+        for (std::size_t i = 0; i < n; ++i) s.links[i] = link_of(m, i);
+    } while (ManagerAccess::slot_count(m) != n);
     s.own_bytes.assign(n, 0);
     s.own_blocks.assign(n, 0);
     s.sub_bytes.assign(n, 0);
@@ -520,20 +551,34 @@ PoolInternals::Snapshot PoolInternals::snapshot(Manager& m) {
                        std::exchange(s.sub_blocks[i], 0)},
                       counters(ManagerAccess::slot(m, i))));
     }
+    for (std::size_t i = 0; i < n; ++i)
+        s.links[i].is_retaken = !has_same_pool(m, i, s.links[i]);
+    // The pools that kept their slots from the first link to the last one were
+    // one tree in between, so each walk ends.
     for (std::size_t i = 0; i < n; ++i) {
         if (s.own_bytes[i] == 0 && s.own_blocks[i] == 0) continue;
-        std::size_t a = i;
-        for (std::size_t depth = 0; depth <= n; ++depth) {
+        const auto add_to = [&](std::size_t a) {
             s.sub_bytes[a] += s.own_bytes[i];
             s.sub_blocks[a] += s.own_blocks[i];
-            if (a == ROOT_POOL_ID) break;
-            a = ManagerAccess::slot(m, a).parent_;
-        }
+        };
+        add_to(ROOT_POOL_ID);
+        for (std::size_t a = i; a != ROOT_POOL_ID && !s.links[a].is_retaken;
+             a = s.links[a].parent)
+            add_to(a);
     }
     for (std::size_t i = 0; i < n; ++i) {
-        if (s.sub_bytes[i] > 0) {
-            raise(ManagerAccess::slot(m, i).peak_, s.sub_bytes[i]);
+        Pool& p = ManagerAccess::slot(m, i);
+        if (s.sub_bytes[i] <= p.peak_.load(std::memory_order_relaxed)) continue;
+        if (i == ROOT_POOL_ID) {
+            raise(p.peak_, s.sub_bytes[i]);
+            continue;
         }
+        // child() starts the peak of the next pool of the slot under the lock.
+        const std::size_t cur = lock(p);
+        if (p.generation_.load(std::memory_order_relaxed) ==
+            s.links[i].generation)
+            raise(p.peak_, s.sub_bytes[i]);
+        unlock(p, cur);
     }
     return s;
 }
@@ -1481,8 +1526,8 @@ std::ptrdiff_t pool_charged(const Pool& pool) noexcept {
 /// parent changes only under it. The root takes no lock. Lock order: the grant
 /// protocol (granting_, again_), a pool, its parent. Under a pool lock nothing
 /// wakes or grants waiters, trims pages, meets the cap, posts reclaim requests,
-/// runs resume callbacks or reads the budget. Only reservations, releases and
-/// the reuse of a closed slot take it, never an allocation.
+/// runs resume callbacks or reads the budget. Only reservations, releases, the
+/// reuse of a closed slot and the statistics take it, never an allocation.
 std::size_t PoolInternals::lock(Pool& p) noexcept {
     std::size_t cur = p.reserved_.load(std::memory_order_relaxed);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
@@ -1736,11 +1781,17 @@ std::vector<std::size_t> PoolInternals::adopted_by(Manager& m,
                                                    const Snapshot& s) {
     std::vector<std::size_t> adopted(s.sub_bytes.size(), 0);
     for (std::size_t i = GENERAL_POOL_ID + 1; i < s.sub_bytes.size(); ++i) {
-        const Pool& c = ManagerAccess::slot(m, i);
-        if (c.state_.load(std::memory_order_acquire) == STATE_CLOSED &&
-            c.kind_ == PoolKind::Results) {
-            adopted[c.parent_] += clamp_size(s.sub_bytes[i]);
-        }
+        if (s.sub_bytes[i] <= 0) continue;
+        Pool& c = ManagerAccess::slot(m, i);
+        const std::size_t cur = lock(c);
+        const bool is_adopted =
+            c.generation_.load(std::memory_order_relaxed) ==
+                s.links[i].generation &&
+            c.state_.load(std::memory_order_acquire) == STATE_CLOSED &&
+            c.kind() == PoolKind::Results;
+        unlock(c, cur);
+        if (is_adopted)
+            adopted[s.links[i].parent] += clamp_size(s.sub_bytes[i]);
     }
     return adopted;
 }
@@ -1899,10 +1950,15 @@ std::size_t PoolInternals::path(Manager& m, std::uint16_t id, char* out,
     }
     std::size_t n = 0;
     for (std::size_t i = depth; i-- > 0;) {
-        const Pool& p = ManagerAccess::slot(m, chain[i]);
+        Pool& p = ManagerAccess::slot(m, chain[i]);
         if (n > 0 && n < capacity) out[n++] = '/';
-        std::size_t take = std::min<std::size_t>(p.name_size_, capacity - n);
+        // The slot can be taken again meanwhile, and child() names it under
+        // the lock. The root and the general pool keep their names.
+        const bool is_fixed = chain[i] <= GENERAL_POOL_ID;
+        const std::size_t cur = is_fixed ? 0 : lock(p);
+        const auto take = std::min<std::size_t>(p.name_size_, capacity - n);
         std::memcpy(out + n, p.name_, take);
+        if (!is_fixed) unlock(p, cur);
         n += take;
     }
     return n;
@@ -1941,8 +1997,10 @@ void PoolInternals::close(Pool& p, std::uint32_t generation) noexcept {
 void PoolInternals::report_leak(Manager& m, const Pool& p) noexcept {
     char text[REPORT_BYTES];
     char where[REPORT_BYTES / 2];
-    std::size_t where_size = path(m, p.id_, where, sizeof(where) - 1);
-    where[where_size] = '\0';
+    // Only for a leak, as path() locks each pool above this one.
+    const auto name_pool = [&] {
+        where[path(m, p.id_, where, sizeof(where) - 1)] = '\0';
+    };
     Counts held = own_totals(m, p.id_);
     // A thread stopped inside a flush or a scope switch shows a charge twice or
     // not at all for as long as it stays stopped, so equal reads prove nothing.
@@ -1950,13 +2008,14 @@ void PoolInternals::report_leak(Manager& m, const Pool& p) noexcept {
     // while a larger free moves.
     // Only a scratch pool reports a leak; other pools may close holding blocks.
     for (int read = 0;
-         p.kind_ == PoolKind::Scratch && read < CLOSE_READS && !held.is_zero();
+         p.kind() == PoolKind::Scratch && read < CLOSE_READS && !held.is_zero();
          ++read) {
         ::nanosleep(&CLOSE_READ_WAIT, nullptr);
         full_fence();
         held = own_totals(m, p.id_);
     }
-    if (p.kind_ == PoolKind::Scratch && held.blocks > 0) {
+    if (p.kind() == PoolKind::Scratch && held.blocks > 0) {
+        name_pool();
         int n = std::snprintf(
             text, sizeof(text),
             "dftracer-utils memory: leak: pool %s closed with %lld live "
@@ -1971,6 +2030,7 @@ void PoolInternals::report_leak(Manager& m, const Pool& p) noexcept {
     }
     std::uint32_t open = p.open_children_.load(std::memory_order_relaxed);
     if (open != 0) {
+        name_pool();
         int n = std::snprintf(text, sizeof(text),
                               "dftracer-utils memory: leak: pool %s closed "
                               "with %u open children\n",
@@ -2354,9 +2414,12 @@ std::vector<PoolStats> pool_stats() {
     for (std::size_t i = 0; i < s.sub_bytes.size(); ++i) {
         const Pool& p = ManagerAccess::slot(m, i);
         if (!PoolInternals::is_open(p)) continue;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::StatsRow);
+#endif
         PoolStats st{};
         st.id = PoolAccess::id(p);
-        st.parent = PoolAccess::parent(p);
+        st.parent = s.links[i].parent;
         st.kind = p.kind();
         st.path = p.path();
         st.live = clamp_size(s.sub_bytes[i]);
@@ -2365,6 +2428,12 @@ std::vector<PoolStats> pool_stats() {
         st.peak = PoolInternals::peak_of(p);
         st.adopted = adopted[i];
         st.exported = PoolAccess::exported(p);
+        // Only a pool that is still open keeps its slot and those above it, so
+        // the row of any other one can mix two pools. The state is read first,
+        // as a new pool has its generation before it is open.
+        if (!PoolInternals::is_open(p) ||
+            !PoolInternals::has_same_pool(m, i, s.links[i]))
+            continue;
         out.push_back(std::move(st));
     }
     return out;
@@ -2776,7 +2845,7 @@ PoolHandle Pool::child(std::string_view name, PoolKind kind, Limits limits) {
     std::memcpy(p->name_, name.data(), size);
     p->name_size_ = static_cast<std::uint8_t>(size);
     p->parent_ = id_;
-    p->kind_ = kind;
+    p->kind_.store(kind, std::memory_order_relaxed);
     p->limit_.store(limits.bytes, std::memory_order_relaxed);
     p->peak_.store(0, std::memory_order_relaxed);
     std::uint32_t generation =

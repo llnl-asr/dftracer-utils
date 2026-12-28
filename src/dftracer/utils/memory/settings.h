@@ -279,6 +279,9 @@ enum class CapProbe : std::uint8_t {
     CountMoving,
     /// A reader of the counts read one place and goes on to the next.
     CountRead,
+    /// A read of the pool statistics found a pool open and has not made its row
+    /// yet.
+    StatsRow,
 };
 using CapProbeHook = void (*)(CapProbe point) noexcept;
 /// Null removes the hook.

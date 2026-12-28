@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/function_ref.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -11,6 +13,7 @@
 #include <memory/fresh_process.h>
 #include <pthread.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -18,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -594,6 +598,123 @@ TEST_CASE("a pool that closes keeps its slot until its report is done") {
     CHECK_FALSE(Manager::get().leaked());
 }
 
+/// Reads the statistics and runs a change on the same thread at the last
+/// @p point of the read.
+struct ChangeDuringRead {
+    static inline const dstd::FunctionRef<void()>* change = nullptr;
+    static inline CapProbe change_point{};
+    static inline int passed = 0;
+    static inline int change_at = 0;
+
+    static std::vector<PoolStats> read(CapProbe point,
+                                       dstd::FunctionRef<void()> body) {
+        change_point = point;
+        passed = change_at = 0;
+        set_cap_probe(on_probe);
+        pool_stats();
+        change_at = std::exchange(passed, 0);
+        change = &body;
+        std::vector<PoolStats> out = pool_stats();
+        set_cap_probe(nullptr);
+        CHECK(change == nullptr);
+        return out;
+    }
+
+   private:
+    static void on_probe(CapProbe point) noexcept {
+        if (point == change_point && ++passed == change_at)
+            (*std::exchange(change, nullptr))();
+    }
+};
+
+// In a process of its own, so no slot is free before.
+TEST_CASE("slots taken again during a read" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t BYTES = 4096;
+    const auto fill = [](Pool& pool, std::size_t bytes) {
+        Scope scope{pool};
+        return allocate(bytes, 16);
+    };
+    const PoolHandle other = root().child("other");
+    PoolHandle old = root().child("old");
+    const std::uint16_t id = PoolAccess::id(*old);
+    void* before = fill(*old, 2 * BYTES);
+    const auto close_old = [&] {
+        deallocate(before, 2 * BYTES);
+        flush_all(attrib_fast());
+        old.close();
+    };
+    PoolHandle below;
+    const auto open_below = [&](Pool& parent) {
+        below = parent.child("below", PoolKind::Results);
+        REQUIRE(PoolAccess::id(*below) == id);
+    };
+
+    // The bytes of the old pool do not count for the parent of the new one.
+    std::vector<PoolStats> read =
+        ChangeDuringRead::read(CapProbe::CountRead, [&] {
+            close_old();
+            open_below(*other);
+        });
+    CHECK(read.front().live >= 2 * BYTES);
+    for (const PoolStats& s : read) {
+        if (s.id != PoolAccess::id(*other)) continue;
+        CHECK(s.live == 0);
+        CHECK(s.peak == 0);
+    }
+
+    // The counts of the old pool are not in a row of the new one.
+    below.close();
+    old = root().child("old");
+    REQUIRE(PoolAccess::id(*old) == id);
+    before = fill(*old, 2 * BYTES);
+    read = ChangeDuringRead::read(CapProbe::StatsRow, [&] {
+        close_old();
+        open_below(*other);
+    });
+    CHECK(std::ranges::count(read, id, &PoolStats::id) == 0);
+
+    // A row has no path of two pools: a new one takes the slot of the parent
+    // of a pool that closed.
+    below.close();
+    old = root().child("old");
+    REQUIRE(PoolAccess::id(*old) == id);
+    before = fill(*old, 2 * BYTES);
+    PoolHandle inner = old->child("inner");
+    const std::uint16_t inner_id = PoolAccess::id(*inner);
+    read = ChangeDuringRead::read(CapProbe::StatsRow, [&] {
+        inner.close();
+        close_old();
+        open_below(*other);
+    });
+    CHECK(std::ranges::count(read, inner_id, &PoolStats::id) == 0);
+
+    // The new pool is under pools that came after the read began.
+    below.close();
+    old = root().child("old");
+    REQUIRE(PoolAccess::id(*old) == id);
+    before = fill(*old, 2 * BYTES);
+    std::vector<PoolHandle> newer;
+    void* block = nullptr;
+    read = ChangeDuringRead::read(CapProbe::CountRead, [&] {
+        newer.push_back(root().child("newer"));
+        for (int depth = 0; depth < 8; ++depth)
+            newer.push_back(newer.back()->child("newer"));
+        close_old();
+        open_below(*newer.back());
+        block = fill(*below, BYTES);
+        below.close();
+    });
+    CHECK(read.front().live >= 2 * BYTES);
+    CHECK(PoolAccess::adopted(*newer.back()) == BYTES);
+    deallocate(block, BYTES);
+    while (!newer.empty()) newer.pop_back();
+}
+
+TEST_CASE("the statistics keep to the pools there were when they began") {
+    CHECK(fresh_process::run("slots taken again during a read", 60000).ok());
+}
+
 TEST_CASE("a forked child can use the slot of a close that the fork cut") {
     static PoolHandle outer;
     static PoolHandle inner;
@@ -806,4 +927,62 @@ TEST_CASE("closing a pool while threads flush their charges reports no leak") {
     for (auto& t : workers) t.join();
     evictors.clear();
     CHECK_FALSE(Manager::get().leaked());
+}
+
+// The last one, as it uses up the slots that were never taken.
+TEST_CASE("the statistics read whole pools while threads use the slots again") {
+    constexpr int WORKERS = 4;
+    constexpr int READS = 300;
+    constexpr std::size_t KEPT = 4096;
+    const PoolHandle kept = root().child("kkkk");
+    void* block = nullptr;
+    {
+        Scope scope{*kept};
+        block = allocate(KEPT, 16);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int> rounds{0};
+    std::vector<std::thread> workers;
+    for (int w = 0; w < WORKERS; ++w) {
+        workers.emplace_back([&, w] {
+            const auto at = static_cast<std::size_t>(w);
+            const dstd::String name(8 * (at + 1), static_cast<char>('a' + w));
+            const dstd::String below(40 - 8 * at, static_cast<char>('p' + w));
+            for (int round = 0; !stop.load(std::memory_order_relaxed);
+                 ++round) {
+                PoolHandle pool = root().child(name, PoolKind::Results);
+                PoolHandle last = pool->child(below, PoolKind::Results);
+                void* small = nullptr;
+                {
+                    Scope scope{*last};
+                    small = allocate(64, 16);
+                }
+                // Closed with a block, the pools stay until a later pool needs
+                // their slots. Closed empty, the slots are free at once.
+                if (round % 2 == 0) deallocate(small, 64);
+                last.close();
+                pool.close();
+                if (round % 2 != 0) deallocate(small, 64);
+                rounds.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    int torn = 0;
+    int whole = 0;
+    int reads = 0;
+    for (; reads < READS || rounds.load() < READS; ++reads) {
+        for (const PoolStats& s : pool_stats()) {
+            const dstd::StringView path(s.path);
+            const dstd::StringView name = path.substr(path.rfind('/') + 1);
+            if (s.id <= 1) continue;
+            whole += s.id == PoolAccess::id(*kept) && s.live == KEPT;
+            if (std::ranges::count(name, name.front()) != std::ssize(name))
+                ++torn;
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : workers) t.join();
+    CHECK(torn == 0);
+    CHECK(whole == reads);
+    deallocate(block, KEPT);
 }

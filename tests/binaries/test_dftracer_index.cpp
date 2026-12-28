@@ -182,6 +182,19 @@ TEST_SUITE("DFTracerIndex") {
         run(1, 2);
     }
 
+    TEST_CASE("a new dimension builds an indexed file again") {
+        const auto binary = find_index_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");
+        dftu_utils_test::OneTrace one(100);
+        const auto dir = dftu_utils_test::cli_arg(one.env.dir());
+        CHECK(dftu_utils_test::run_tool(binary, {dir}) == 0);
+        const auto result = dftu_utils_test::run_tool_result(
+            binary, {dir, "--dimensions", "level"});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        CHECK(dftu_utils_test::has(result.text, "Files processed: 1\n"));
+    }
+
     TEST_CASE("a read batch size without a unit is refused") {
         auto binary = find_index_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");

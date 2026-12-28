@@ -90,6 +90,13 @@ TEST_SUITE("StatisticsQueryUtility") {
         CHECK(output.min_timestamp_us == 1000);
         CHECK(output.max_timestamp_us == 5010);  // 5000 + 10
         CHECK(output.time_span_seconds > 0.0);
+        simdjson::dom::parser parser;
+        const simdjson::padded_string json(dstd::String(output.to_json()));
+        const auto range = parser.parse(json)["time_range"];
+        std::int64_t last = 0;
+        CHECK(range["max_timestamp_us"].get(last) == simdjson::SUCCESS);
+        CHECK(last == 5010);
+        CHECK(range["time_span_seconds"].error() == simdjson::SUCCESS);
     }
 
     TEST_CASE("Query - DURATION_STATS") {

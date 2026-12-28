@@ -11,8 +11,10 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
 #include <sys/wait.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -334,6 +336,46 @@ TEST_SUITE("DFTracerStats") {
         CHECK(snapshot(dstd::String(env.dir().str())) == before);
         for (const auto& [path, size] : before)
             CHECK(path.find("-cache") == dstd::String::npos);
+    }
+
+    TEST_CASE("the detailed report counts only the selected events") {
+        const auto binary = find_stats_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
+        dftu_utils_test::TestEnvironment env(100);
+        REQUIRE(env.is_valid());
+        const Fixture fx = write_fixture(dstd::String(env.dir().str()));
+        const dstd::String kept =
+            "Events Scanned: " + dstd::to_string(fx.names.at("read")) + "\n";
+        dstd::Vector<dstd::String> flags;
+        SUBCASE("by name") { flags = {"--filter-names", "read"}; }
+        SUBCASE("by query") { flags = {"--query", "name == \"read\""}; }
+        dstd::Vector<dstd::String> args{dftu_utils_test::cli_arg(env.dir()),
+                                        "--report", "detailed"};
+        args.insert(args.end(), flags.begin(), flags.end());
+        const auto result = dftu_utils_test::run_tool_result(binary, args);
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        const auto total = result.text.find("Consolidated Detailed");
+        REQUIRE(total != dstd::String::npos);
+        CHECK(dftu_utils_test::has(dstd::StringView(result.text).substr(total),
+                                   kept));
+    }
+
+    TEST_CASE("an index without statistics rows is scanned") {
+        const auto binary = find_stats_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
+        dftu_utils_test::OneTrace one(30);
+        trace::index::IndexerOptions options;
+        options.bloom = dstd::nullopt;
+        dftu_utils_test::ok(dftu_utils_test::ok(trace::index::Indexer::open(
+                                                    {one.trace}, options))
+                                .build());
+
+        const auto result = dftu_utils_test::run_tool_result(
+            binary, {one.trace, "--no-auto-index", "--report", "categories"});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        CHECK(dftu_utils_test::has(result.text, "Events Scanned: 30\n"));
     }
 
     TEST_CASE("per-file json counts match the fixture") {

@@ -335,4 +335,25 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         CHECK(rc == 0);
         CHECK(dstd::fs::exists(c.out).value());
     }
+
+    TEST_CASE("the optimizer stops as its targets and patience say") {
+        DlioCase c;
+        if (c.binary.empty()) return;
+        c.make_trace(1, 150);
+        const auto run = [&c](dstd::String similarity, dstd::String patience) {
+            const auto result = dftu_utils_test::run_tool_result(
+                c.binary,
+                {dftu_utils_test::cli_arg(c.env.dir()), "-o",
+                 dftu_utils_test::cli_arg(c.out), "--simulation-iterations",
+                 "4", "--target-e2e-error", "1000", "--target-cdf-similarity",
+                 std::move(similarity), "--patience", std::move(patience)});
+            CHECK(result.exit_code == 0);
+            return result.text;
+        };
+        CHECK(dftu_utils_test::has(run("0", "10"), "(converged)"));
+        const auto unreachable = run("1", "0");
+        CAPTURE(unreachable);
+        CHECK(dftu_utils_test::has(unreachable, "iters=1,"));
+        CHECK_FALSE(dftu_utils_test::has(unreachable, "(converged)"));
+    }
 }

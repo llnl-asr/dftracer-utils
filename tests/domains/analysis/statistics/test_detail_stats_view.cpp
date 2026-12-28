@@ -122,6 +122,27 @@ TEST_SUITE("detail stats via View") {
         CHECK(d.grouped_duration.at(":").count() == 1);
     }
 
+    TEST_CASE("only reads and writes count as I/O") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::String gz = dftu_utils_test::gzip_events(
+            env, "io.pfw", [](dftu_utils_test::FileOut& ofs) {
+                ofs << R"({"ph":1,"name":"open","cat":"POSIX","pid":1,)"
+                    << R"("tid":1,"ts":1000,"dur":5,"args":{"ret":3}})" << "\n";
+                ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,)"
+                    << R"("tid":1,"ts":2000,"dur":5,"args":{"ret":100}})"
+                    << "\n";
+            });
+
+        const domains::analysis::statistics::DetailNeeds needs;
+        const auto d = detail_of(gz, determine_index_path(gz), needs);
+
+        REQUIRE(d.grouped_io.size() == 1);
+        const auto& io = d.grouped_io.begin()->second;
+        CHECK(io.size.count() == 1);
+        CHECK(io.size.sum == 100);
+    }
+
     TEST_CASE("a line the DOM parser refuses is scanned") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());

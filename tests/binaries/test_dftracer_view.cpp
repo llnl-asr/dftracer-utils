@@ -452,6 +452,22 @@ TEST_SUITE("DFTracerView") {
         CHECK(count_lines(full) > count_lines(narrow));
     }
 
+    TEST_CASE("--max-duration alone keeps the short events of the phase") {
+        ViewCase v;
+        if (!v.ready()) return;
+        const dstd::String gz = v.gz_trace([](dftu_utils_test::FileOut& out) {
+            out << "{\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1,"
+                   "\"pid\":1,\"tid\":1,\"ts\":1,\"dur\":10}\n"
+                   "{\"name\":\"write\",\"cat\":\"POSIX\",\"ph\":1,"
+                   "\"pid\":1,\"tid\":1,\"ts\":20,\"dur\":100}\n";
+        });
+        dstd::String out;
+        CHECK(v.capture({gz, "--max-duration", "50", "--phase", "events"},
+                        out) == 0);
+        CHECK(dftu_utils_test::has(out, "\"read\""));
+        CHECK_FALSE(dftu_utils_test::has(out, "\"write\""));
+    }
+
     TEST_CASE("list and struct cells of several files print") {
         ViewCase v;
         if (!v.ready()) return;

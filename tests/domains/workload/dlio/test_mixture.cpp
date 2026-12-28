@@ -175,6 +175,15 @@ TEST_SUITE("select_best_model") {
         CHECK(std::holds_alternative<FittedDistribution>(best->model));
     }
 
+    TEST_CASE("picks the single fit of lowest BIC") {
+        const FittedDistribution singles[] = {
+            {DistributionKind::Gamma, {1.0, 1.0, 0.0}, 0.0, 0.0, 10.0, true},
+            {DistributionKind::Normal, {0.0, 1.0, 0.0}, 0.0, 0.0, 2.0, true}};
+        const auto best = select_best_model(singles, {});
+        REQUIRE(best.has_value());
+        CHECK(best->bic == 2.0);
+    }
+
     TEST_CASE("empty inputs return nullopt") {
         const auto best = select_best_model({}, {});
         CHECK_FALSE(best.has_value());

@@ -146,6 +146,100 @@ TEST_SUITE("viz_run") {
         }
     }
 
+    TEST_CASE("an app span shows the command its hash record names") {
+        const dstd::String t =
+            "[\n"
+            "{\"name\":\"SH\",\"cat\":\"dftracer\",\"ph\":4,\"pid\":3,"
+            "\"tid\":1,\"args\":{\"name\":\"/bin/train\",\"value\":\"h1\"}}\n"
+            "{\"name\":\"start\",\"cat\":\"dftracer\",\"ts\":1000,"
+            "\"dur\":0,\"ph\":1,\"pid\":3,\"tid\":1,"
+            "\"args\":{\"exec_hash\":\"h1\"}}\n" +
+            event(1100, 3) + end_record(2000, 3) + "]\n";
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_app");
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        const dstd::String body = get_body(
+            router,
+            "/api/viz/events?begin=0&end=10000&summary=1&ts_normalize=0");
+        CHECK(body.find(R"("app":"/bin/train")") != dstd::String::npos);
+    }
+
+    TEST_CASE("the process tree counts the bytes and calls of I/O") {
+        const auto call = [](dstd::StringView name, dstd::StringView cat,
+                             int ret) {
+            return dstd::fmt<
+                "{\"name\":\"{}\",\"cat\":\"{}\",\"ts\":1000,\"dur\":5,"
+                "\"ph\":1,\"pid\":5,\"tid\":1,\"args\":{\"ret\":{}}}\n">(
+                name, cat, ret);
+        };
+        const dstd::String t =
+            "[\n" + call("open", "POSIX", 3) + call("read", "POSIX", 100) +
+            call("fwrite", "STDIO", 20) + event(9000, 5) + "]\n";
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_tree");
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        const dstd::String body =
+            get_body(router, "/api/viz/proctree?ts_normalize=0");
+        const auto holds = [&](dstd::StringView member) {
+            const std::size_t at = body.find(member);
+            return at != dstd::String::npos &&
+                   dstd::StringView(",}").find(body[at + member.size()]) !=
+                       dstd::StringView::npos;
+        };
+        CHECK(holds(R"("bytes":120)"));
+        CHECK(holds(R"("io_ops":4)"));
+    }
+
+    TEST_CASE("the process tree takes a rank written in another file") {
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_rank");
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        gzip_member_helpers::write_single_member(
+            dir / "a.pfw.gz", "[\n" + event(1000, 5) + event(2000, 5) + "]\n");
+        gzip_member_helpers::write_single_member(
+            dir / "b.pfw.gz",
+            "[\n{\"name\":\"PR\",\"cat\":\"dftracer\",\"ph\":4,\"pid\":5,"
+            "\"tid\":1,\"args\":{\"name\":\"rank\",\"value\":\"7\"}}\n]\n");
+        auto index = index_over(dir);
+        Router router;
+        register_viz_api(router, *index);
+        const dstd::String body =
+            get_body(router, "/api/viz/proctree?ts_normalize=0");
+        CHECK(body.find(R"("rank":"7")") != dstd::String::npos);
+    }
+
+    TEST_CASE("a zoomed out window leaves out long events after its end") {
+        dstd::String t = closed_trace();
+        t.resize(t.size() - 2);
+        const auto wide = [](dstd::StringView name, long ts) {
+            return dstd::fmt<
+                "{\"name\":\"{}\",\"cat\":\"POSIX\",\"ts\":{},\"dur\":1000,"
+                "\"ph\":1,\"pid\":7,\"tid\":1}\n">(name, ts);
+        };
+        t += wide("inside", 1002000) + wide("after", 1090000) + "]\n";
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_after");
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        const dstd::String body = get_body(
+            router,
+            "/api/viz/events?begin=1000000&end=1080000&width=320&summary=1"
+            "&ts_normalize=0");
+        CHECK(body.find(R"("inside")") != dstd::String::npos);
+        CHECK(body.find(R"("after")") == dstd::String::npos);
+    }
+
+    TEST_CASE("the coarsest level with cells fine enough answers") {
+        VizSummary s;
+        s.levels.resize(2);
+        s.levels[0].bucket_us = 4;
+        s.levels[1].bucket_us = 1;
+        const VizSummary::Level* level = s.level_for(32);
+        REQUIRE(level != nullptr);
+        CHECK(level->bucket_us == 4);
+    }
+
     TEST_CASE("breaks give the run window and the events outside it") {
         auto dir = dftu_utils_test::make_unique_test_path("viz_run_breaks");
         auto index = build_index(open_trace(), dir);

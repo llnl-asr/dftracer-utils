@@ -130,6 +130,8 @@ TEST_SUITE("ComputeCohensd") {
         // n_var = 1 -> returns 0
         CHECK(compute_cohens_d(base, 10, var, 1) ==
               doctest::Approx(0.0).epsilon(1e-10));
+        // Two calls a side are enough.
+        CHECK(compute_cohens_d(base, 2, var, 2) != 0.0);
     }
 
     TEST_CASE("compute_cohens_d - zero variance") {

@@ -277,6 +277,15 @@ fields:
                  R"(","type":"structure","store":"file","uri":"/u)" + n +
                  R"(",)" + dftu_utils_test::refused_member(k) + "}}\n";
         }
+        // Lines that are not JSON are left out.
+        for (const char* bad :
+             {R"("args":{"id":"cut)", R"("args":{"id":tru}})",
+              R"("args":{"id":"x",}})", R"("args":{"id":01}})",
+              R"("args":{"id":"x"} "a"})", R"("args":{"id":"x"}}})"}) {
+            t += R"({"name":"EH","cat":"PROV","pid":1,"tid":1,"ts":9,)";
+            t += bad;
+            t += "\n";
+        }
         t += "]\n";
         auto s = serve("viz_refused_prov", t);
         Parsed p(get(*s, "/api/prov/graph"));

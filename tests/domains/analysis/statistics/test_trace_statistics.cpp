@@ -77,6 +77,10 @@ TEST_SUITE("TraceStatistics") {
         CHECK(root["num_chunks"].get_uint64().value() == 2);
         CHECK(root["num_categories"].get_uint64().value() == 2);
         CHECK(root["num_unique_names"].get_uint64().value() == 2);
+        CHECK(root["time_range"]["min_timestamp_us"].get_uint64().value() ==
+              1000);
+        CHECK(root["time_range"]["max_timestamp_us"].get_uint64().value() ==
+              2200);
 
         // Check time_range object exists
         auto time_range = root["time_range"];

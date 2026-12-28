@@ -3449,6 +3449,9 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
                                 f.role == trace::index::Role::Time ||
                                 f.role == trace::index::Role::Duration))
         text_num = duql::parse_number(v.text);
+    // An integer wider than 64 bits holds its digits and fits only a float.
+    if (v.kind == K::Big && f.type == trace::index::FieldType::Float)
+        text_num = duql::parse_number(v.text);
     auto keep = [&] { append_leaf_arg(d.ev.args, d.ev.specials, id, v, ids); };
     // A null in the record is null in every type.
     auto unconverted = [&] {
@@ -3536,18 +3539,19 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
         micros = trace::index::micros_per(
                      f.unit.value_or(trace::index::TimeUnit::Us)) *
                  *num;
+    const bool fits = micros && *micros >= 0 && *micros < 0x1p64;
     switch (f.role) {
         case trace::index::Role::None:
             break;
         case trace::index::Role::Time:
-            if (micros && *micros >= 0) {
-                d.ev.ts = static_cast<std::uint64_t>(std::llround(*micros));
+            if (fits) {
+                d.ev.ts = static_cast<std::uint64_t>(std::round(*micros));
                 d.note_effect(id, RoleEffect::Ts);
             }
             break;
         case trace::index::Role::Duration:
-            if (micros && *micros >= 0) {
-                d.ev.dur = static_cast<std::uint64_t>(std::llround(*micros));
+            if (fits) {
+                d.ev.dur = static_cast<std::uint64_t>(std::round(*micros));
                 d.ev.has_dur = true;
                 d.note_effect(id, RoleEffect::Dur);
             }

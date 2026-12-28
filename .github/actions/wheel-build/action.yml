@@ -169,7 +169,7 @@ runs:
         uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
         # The type tests check the source tree, which has no version file without a build.
         cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
-        .pair/bin/python -m pytest -n auto --maxprocesses 4 --dist loadfile tests/python -q
+        .pair/bin/python scripts/run_python_tests.py tests/python -q
 
     - name: Upload the native wheel
       if: inputs.publish == 'true' && inputs.native == 'build'

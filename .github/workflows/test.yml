@@ -15,6 +15,10 @@ on:
       coverage:
         type: boolean
         default: false
+      mixed:
+        description: Run the serial Python tests between the others, in place of after them.
+        type: boolean
+        default: false
 
 env:
   UV_HTTP_RETRIES: 6
@@ -150,9 +154,9 @@ jobs:
           if [ -n "$COVERAGE_SUITE" ]; then
             scripts/coverage.sh --test-only
           elif [ "${{ matrix.suite }}" = cpp ]; then
-            ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)"
+            ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" ${{ runner.os == 'Linux' && '-E "^naming$"' || '' }}
           else
-            make test-py RUN_TY=1
+            make test-py RUN_TY=1 PYTEST_ARGS="${{ inputs.mixed && '--mixed' || '' }}"
           fi
 
       - name: Backtraces from core dumps (Linux)

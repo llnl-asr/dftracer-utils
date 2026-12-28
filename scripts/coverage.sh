@@ -138,8 +138,11 @@ build_with_coverage() {
 run_tests() {
 	log_info "Running tests..."
 
+	# CI runs the name check in a job of its own.
+	local exclude=()
+	[ -z "${CI:-}" ] || exclude=(-E '^naming$')
 	if ! ctest --test-dir "$BUILD_DIR" --output-on-failure --timeout 900 \
-		-j "$(get_num_jobs)"; then
+		-j "$(get_num_jobs)" ${exclude[@]+"${exclude[@]}"}; then
 		log_error "Tests failed"
 		exit 1
 	fi
@@ -203,8 +206,8 @@ run_python_tests() {
 	fi
 
 	local pytest_status=0
-	DFTRACER_UTILS_COVERAGE=1 PYTHONPATH="${PWD}/python" pytest tests/python -v \
-		-n auto --maxprocesses 4 --dist loadfile || pytest_status=$?
+	DFTRACER_UTILS_COVERAGE=1 PYTHONPATH="${PWD}/python" \
+		python scripts/run_python_tests.py tests/python -v || pytest_status=$?
 
 	# Clean up symlinks
 	rm -f "python/dftracer/utils/$(basename "$ext_so")" "$pth_file"

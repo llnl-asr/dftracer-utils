@@ -1005,32 +1005,41 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
         dftracer::utils::python::trace::StreamingState<dataframe::DataFrame>>
         state,
     LazyFrame lf, std::int64_t batch_size) {
-    auto gen = lf.stream(batch_size);
-    for (;;) {
-        auto settled = co_await gen.settled_next();
-        // A dropped iterator is a normal end, not a cancelled task.
-        if (state->cancelled()) {
-            if (settled.value) dstd::discard_unread(*settled.value);
-            break;
+    dstd::Optional<dstd::Error> failed;
+    {
+        // Python goes on as soon as `state` ends, so the plan and the data it
+        // reads go before that.
+        const LazyFrame plan = std::move(lf);
+        auto gen = plan.stream(batch_size);
+        for (;;) {
+            auto settled = co_await gen.settled_next();
+            // A dropped iterator is a normal end, not a cancelled task.
+            if (state->cancelled()) {
+                if (settled.value) dstd::discard_unread(*settled.value);
+                break;
+            }
+            if (settled.stopped) co_await dftracer::utils::coro::stop_here();
+            if (settled.error) {
+                failed = std::move(*settled.error);
+                break;
+            }
+            if (!*settled.value) break;
+            auto& next_frame = **settled.value;
+            if (!next_frame) {
+                failed = next_frame.error();
+                break;
+            }
+            dataframe::DataFrame df = std::move(*next_frame);
+            const std::size_t bytes =
+                static_cast<std::size_t>(df.num_rows()) *
+                static_cast<std::size_t>(df.num_columns() + 1) * 16;
+            if (!state->push(std::move(df), bytes)) break;
         }
-        if (settled.stopped) co_await dftracer::utils::coro::stop_here();
-        if (settled.error) {
-            state->fail(std::move(*settled.error));
-            co_return;
-        }
-        if (!*settled.value) break;
-        auto& next_frame = **settled.value;
-        if (!next_frame) {
-            state->fail(next_frame.error());
-            co_return;
-        }
-        dataframe::DataFrame df = std::move(*next_frame);
-        const std::size_t bytes =
-            static_cast<std::size_t>(df.num_rows()) *
-            static_cast<std::size_t>(df.num_columns() + 1) * 16;
-        if (!state->push(std::move(df), bytes)) break;
     }
-    state->complete();
+    if (failed)
+        state->fail(std::move(*failed));
+    else
+        state->complete();
 }
 
 PyObject* LazyFrame_stream(PyObject* self, PyObject* args, PyObject* kwds) {

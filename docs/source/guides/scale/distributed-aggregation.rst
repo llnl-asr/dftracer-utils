@@ -186,7 +186,7 @@ The index assigns system counters to shards by their own keys.
 The range includes ``shard_begin`` and excludes ``shard_end``.
 The default end covers all 4096 shards.
 The ``progress`` callback takes ``(done, total)`` in shard units.
-When a split row query requires a raw scan, only the range that starts at zero returns rows.
+When a row query requires a raw scan, only the range that starts at zero returns rows.
 
 On a Dask cluster, ``DaskTraceViewer.index_record_futures()`` assigns the ranges.
 It gives one future per worker (``client.nthreads()``), each over a disjoint shard range, and does not gather them.

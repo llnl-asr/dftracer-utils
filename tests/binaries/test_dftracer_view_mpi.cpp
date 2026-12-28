@@ -453,6 +453,24 @@ TEST_SUITE("dftracer_view_mpi") {
         CHECK(s.find("80") != dstd::String::npos);
     }
 
+    TEST_CASE("the window of a distributed merge counts over all ranks") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in.str());
+
+        const auto count = [&](dstd::StringView out,
+                               dstd::Vector<dstd::String> window) {
+            window.emplace_back("--merge");
+            const dstd::String s = read_sorted_gz(
+                dstd::String(c.run(out, std::move(window)).str()) + ".gz");
+            return std::count(s.begin(), s.end(), '\n');
+        };
+        CHECK(count("limit.pfw", {"--limit", "1"}) == 1);
+        CHECK(count("offset.pfw", {"--offset", "1"}) == 3);
+        CHECK(count("both.pfw", {"--offset", "1", "--limit", "2"}) == 2);
+        CHECK(count("none.pfw", {"--offset", "0"}) == 4);
+    }
+
     TEST_CASE("each input folder keeps its index after a distributed query") {
         const ViewMpiCase c;
         if (!c.ready()) return;

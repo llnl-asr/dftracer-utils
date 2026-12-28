@@ -2486,6 +2486,9 @@ class TraceViewer:
     def _trace_files(self) -> list[str]:
         """The paths of the files that this viewer reads."""
         ...
+    def _bucket_origin(self) -> int:
+        """Where the time buckets start, read from the index for ``"min"``."""
+        ...
     def register_materialized(self, dir: str, written: Sequence[str]) -> None:
         """Write the materialized-view manifest at ``dir`` for the parts in
         ``written``, each named by its path or that of its folder. Any other

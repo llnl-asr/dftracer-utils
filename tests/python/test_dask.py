@@ -8,8 +8,10 @@ Tests combining indexer and reader functionality with Dask distributed computing
 import errno
 import fcntl
 import glob
+import gzip
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1324,6 +1326,147 @@ class TestIndexRecordFutures:
             finally:
                 client.close()
                 cluster.close()
+
+
+@pytest.fixture(scope="module", params=[1, 2, 3, 5])
+def terminal_client(request):
+    if not DASK_AVAILABLE:
+        pytest.skip("Dask not available")
+    from dask.distributed import Client, LocalCluster
+
+    with (
+        LocalCluster(
+            processes=False, n_workers=request.param, threads_per_worker=1, dashboard_address=None
+        ) as cluster,
+        Client(cluster) as client,
+    ):
+        yield client
+
+
+@pytest.fixture(params=[False, True], ids=["scan", "index"])
+def three_traces(tmp_path, request):
+    """The paths and the index folder of three files of events and counters, each file later than
+    the one before."""
+    files = []
+    for f in range(3):
+        start = 1_000_300 * (f + 1)
+        rows = [
+            {"ph": "X", "name": "read" if i % 2 else "write", "cat": "POSIX", "pid": f, "tid": 1}
+            | {"ts": start + 7_000 * i, "dur": 3 + i, "args": {"n": 10 * f + i}}
+            for i in range(7)
+        ]
+        rows += [
+            {"ph": "C", "name": "cpu", "cat": "sys", "pid": f, "tid": 1, "ts": start + 50_000 + i}
+            | {"args": {"load": i}}
+            for i in range(2)
+        ]
+        files.append(str(tmp_path / f"t{f}.pfw.gz"))
+        with gzip.open(files[-1], "wt") as out:
+            out.writelines(json.dumps(row) + "\n" for row in rows)
+    index = str(tmp_path / "index")
+    if request.param:
+        config = dftu_utils.index.AggregationConfig(time_interval_ms=1)
+        with dftu_utils.index.Indexer(
+            files=files, index_dir=index, aggregation_config=config
+        ) as indexer:
+            indexer.ensure()
+    return files, index
+
+
+def _sorted_rows(frame):
+    if not isinstance(frame, dftu_utils.DataFrame):
+        frame = dftu_utils.DataFrame.from_arrow(frame)
+    rows = [{k: v for k, v in row.items() if v is not None} for row in frame.to_dicts()]
+    return sorted(json.dumps(row, sort_keys=True) for row in rows)
+
+
+@pytest.mark.parametrize("query", ["", "dur > 4"])
+@pytest.mark.parametrize("is_split", [False, True])
+def test_index_records_of_any_worker_count_hold_each_row_once(
+    terminal_client, three_traces, query, is_split
+):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    one = dftu_utils.trace.TraceViewer(*three_traces)
+    many = DaskTraceViewer(*three_traces, client=terminal_client)
+    if query:
+        one, many = one.filter(query), many.filter(query)
+    want = one.collect_index_records(split_producer_aggregates=is_split)
+    got = many.collect_index_records(split_producer_aggregates=is_split)
+    assert len(want.regular)
+    for family in ("regular", "aggregated", "counters"):
+        assert _sorted_rows(getattr(got, family)) == _sorted_rows(getattr(want, family)), family
+
+
+@pytest.mark.parametrize(("offset", "head"), [(None, 5), (None, 100), (4, None), (6, 8), (0, 0)])
+def test_a_window_of_events_counts_over_all_files(
+    terminal_client, three_traces, tmp_path, offset, head
+):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    def windowed(viewer):
+        viewer = viewer if offset is None else viewer.offset(offset)
+        return viewer if head is None else viewer.head(head)
+
+    one = windowed(dftu_utils.trace.TraceViewer(*three_traces))
+    many = windowed(DaskTraceViewer(*three_traces, client=terminal_client))
+    want = _sorted_rows(one.collect())
+    pages = [row for page in many.pages(3) for row in _sorted_rows(page)]
+    assert sorted(pages) == want
+    parts = many.sink(str(tmp_path / "out"))["files"]
+    written = dftu_utils.trace.TraceViewer(parts, str(tmp_path / "out_index")).collect()
+    assert (_sorted_rows(written) if len(written) else []) == want
+    with pytest.raises(dftu_utils.errors.DFTUtilsValueError, match="flamegraph cannot follow"):
+        many.flamegraph()
+
+
+def test_an_offset_of_zero_is_no_window(terminal_client, three_traces, tmp_path):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    plain = DaskTraceViewer(*three_traces, client=terminal_client)
+    for viewer in (plain.offset(0), plain.offset(4).offset(0)):
+        assert viewer.flamegraph().to_dict() == plain.flamegraph().to_dict()
+        parts = viewer.sink(str(tmp_path / "out"))["files"]
+        assert len(parts) == 3
+        written = dftu_utils.trace.TraceViewer(parts, str(tmp_path / "out_index")).collect()
+        one = dftu_utils.trace.TraceViewer(*three_traces)
+        assert _sorted_rows(written) == _sorted_rows(one.collect())
+
+
+def test_sink_refuses_a_folder_with_a_part_that_it_does_not_write(
+    terminal_client, three_traces, tmp_path
+):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    def held():
+        return {p.name: p.read_bytes() for p in out.iterdir()}
+
+    out = tmp_path / "out"
+    viewer = DaskTraceViewer(*three_traces, client=terminal_client)
+    viewer.sink(str(out))
+    (out / "part-old.pfw.gz").write_bytes(b"")  # no part of a sink
+    before = held()
+    with pytest.raises(dftu_utils.errors.DFTUtilsValueError, match=re.escape(str(out))) as e:
+        viewer.head(5).sink(str(out))
+    assert "part-1.pfw.gz" in str(e.value)
+    assert held() == before
+    assert len(viewer.sink(str(out))["files"]) == 3
+    (out / "part-1.pfw.gz").unlink()
+    (out / "part-2.pfw.gz").unlink()
+    assert len(viewer.head(5).sink(str(out))["files"]) == 1
+
+
+def test_buckets_from_the_first_event_start_at_that_of_all_files(terminal_client, three_traces):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    def bucketed(viewer):
+        return viewer.time_bucket(10_000, "min").group_by("name").agg("count", "sum:dur")
+
+    viewer = dftu_utils.trace.TraceViewer(*three_traces)
+    viewer.collect()  # builds the index, which has the first time
+    one = bucketed(viewer).collect()
+    many = bucketed(DaskTraceViewer(*three_traces, client=terminal_client))
+    assert _sorted_rows(many.collect()) == _sorted_rows(one)
 
 
 if __name__ == "__main__":

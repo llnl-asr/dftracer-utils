@@ -116,6 +116,34 @@ TEST_SUITE("gzip_rechunker") {
         CHECK_FALSE(needs_rechunk(gz, 10 * 1024 * 1024));  // under cap -> no
     }
 
+    TEST_CASE("a cut member over the stream bound yields its whole lines") {
+        const fileio_test::ScratchDir dir("rechunk_cut");
+        const dstd::Path gz = dir.file("cut.pfw.gz");
+        const auto payload = make_lines(60000);
+        write_single_member_gz(gz, payload);
+        const auto whole = dstd::fs::stat(gz.view()).value().size;
+        REQUIRE(dstd::fs::resize_file(gz.view(), whole / 2).has_value());
+
+        auto file = dstd::File::open(gz, {});
+        REQUIRE(file);
+        const int fd = file->native_handle();
+        dstd::String out;
+        dftu_utils_test::ok([&]() -> coro::CoroTask<void> {
+            auto gen =
+                fileio::compress::decode_gzip_members(fd, whole / 2, 1u << 20);
+            while (true) {
+                auto chunk = co_await gen.next();
+                if (!chunk) break;
+                REQUIRE(*chunk);
+                out.append((*chunk)->data(), (*chunk)->size());
+            }
+        }()
+                                         .get());
+        REQUIRE_FALSE(out.empty());
+        CHECK(out.back() == '\n');
+        CHECK(payload.starts_with(out));
+    }
+
     TEST_CASE("first_member samples past a tiny first member") {
         const fileio_test::ScratchDir dir("rechunk_sample");
         const dstd::Path gz = dir.file("wrapped.pfw.gz");

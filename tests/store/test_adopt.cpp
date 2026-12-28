@@ -92,7 +92,7 @@ struct Row {
 void publish_rows(Store& store, const NamespaceSpec& spec,
                   dstd::StringView path, dstd::Span<const Row> rows,
                   std::uint64_t params = 0, std::uint64_t mtime = 1,
-                  bool replaces_older = false) {
+                  bool replaces_older = false, bool with_sources = true) {
     auto ns = store.ns(spec);
     REQUIRE(ns.has_value());
     const ScopeKey scope = ScopeKey::file(path);
@@ -101,9 +101,10 @@ void publish_rows(Store& store, const NamespaceSpec& spec,
     for (const Row& row : rows) batch.put(view_of(row.key), view_of(row.value));
     REQUIRE(run(store.commit(std::move(batch))).has_value());
     const dstd::Vector<SourceStat> sources{SourceStat{mtime, 2, 3}};
-    const OwnedPublish target{Publish{&*ns, &scope, params, &sources,
-                                      Publish::Change::Ready, replaces_older},
-                              build};
+    const OwnedPublish target{
+        Publish{&*ns, &scope, params, with_sources ? &sources : nullptr,
+                Publish::Change::Ready, replaces_older},
+        build};
     REQUIRE(run(store.publish_owned(dstd::Span<const OwnedPublish>(&target, 1)))
                 .has_value());
 }
@@ -358,21 +359,40 @@ TEST_SUITE("store adopt") {
         CHECK(info.sources[0].mtime == 8);
     }
 
+    TEST_CASE("a copy with sources clashes with one without them") {
+        const NamespaceSpec spec = spec_of("dftu.test.sources");
+        const dstd::Vector<Row> rows{{"a", "1"}};
+        for (const bool from_has_them : {true, false}) {
+            CAPTURE(from_has_them);
+            Pair stores;
+            publish_rows(stores.from, spec, FILE_PATH, rows, 0, 1, false,
+                         from_has_them);
+            publish_rows(stores.into, spec, FILE_PATH, rows, 0, 1, false,
+                         !from_has_them);
+            close(stores.from);
+            close(stores.into);
+            stores.check_clash();
+        }
+    }
+
     TEST_CASE("the stamp of a copied scope is the one of the source") {
         Pair stores;
         const NamespaceSpec spec = shared_spec("dftu.idx.test.stamp");
         publish_rows(
             stores.into, spec, FILE_PATH,
             dstd::Vector<Row>{{"a", "1"}, {internal::STAMP_KEY, "old"}});
+        // A key as long as the stamp key is a row like any other.
         publish_rows(stores.from, spec, FILE_PATH,
-                     dstd::Vector<Row>{{"b", "2"}});
+                     dstd::Vector<Row>{{"b", "2"}, {"cccccccccccccccc", "3"}});
         close(stores.from);
         close(stores.into);
         stores.check_clash();
         copy_clashes(stores.from, stores.into, 1);
-        CHECK(shown(stores.into, spec, FILE_PATH) == "1/0:a=1;b=2;");
+        CHECK(shown(stores.into, spec, FILE_PATH) ==
+              "1/0:a=1;b=2;cccccccccccccccc=3;");
         REQUIRE(stores.adopt().has_value());
-        CHECK(shown(stores.into, spec, FILE_PATH) == "1/0:a=1;b=2;");
+        CHECK(shown(stores.into, spec, FILE_PATH) ==
+              "1/0:a=1;b=2;cccccccccccccccc=3;");
     }
 
     TEST_CASE("a scope that changed since the look stops the whole copy") {

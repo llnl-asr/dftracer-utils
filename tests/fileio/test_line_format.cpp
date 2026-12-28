@@ -157,6 +157,9 @@ TEST_CASE("line_format - run-time parse errors") {
         CHECK(j.error().is_code(common::ErrorCode::InvalidArgument));
     }
     CHECK(line_format::LineFormat::parse("a {\n}").has_value() == false);
+    const auto spec = line_format::LineFormat::parse("{:04}");
+    REQUIRE_FALSE(spec.has_value());
+    CHECK(spec.error().is_code(common::ErrorCode::InvalidArgument));
     CHECK(line_format::LineFormat::parse("a { } {x}").has_value());
 }
 

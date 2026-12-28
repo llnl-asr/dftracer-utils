@@ -1158,6 +1158,34 @@ TEST_CASE(
 }
 #endif
 
+TEST_CASE("back pressure: bytes that a holder must first give back are taken") {
+    struct Holder : memory::detail::Reclaimer {
+        std::size_t reclaimable() const override { return 32 << 20; }
+        std::size_t reclaim(std::size_t) override { return 0; }
+    };
+    struct Budget {
+        explicit Budget(std::size_t bytes) {
+            memory::Config config;
+            config.budget = bytes;
+            memory::configure(config);
+        }
+        ~Budget() { memory::configure(memory::Config{}); }
+    };
+    const Budget budget(std::size_t{64} << 20);
+    memory::PoolHandle holds = child_pool("holding", 0);
+    memory::PoolHandle pool = child_pool("asking extents", 0);
+    REQUIRE(static_cast<bool>(holds));
+    REQUIRE(static_cast<bool>(pool));
+    Holder holder;
+    auto slot = memory::detail::PoolAccess::attach(*holds, holder);
+    auto held = memory::detail::PoolAccess::reserve(*holds, 32 << 20);
+    REQUIRE(held);
+    engine::WriterExtents extents(EXTENT_BYTES, *pool);
+    CHECK(extents.take(48 << 20) ==
+          engine::WriterExtents::Take::TakenOverQuota);
+    extents.release(48 << 20);
+}
+
 // The cases under a hard cap each run in a fresh process: the room the cap
 // leaves must not depend on what the tests before them left in the heap.
 // The extent cases make no runtime, so no worker gives pages back.

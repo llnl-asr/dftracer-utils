@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
+#include <sys/stat.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 
@@ -99,6 +100,25 @@ TEST_CASE("without a variable or a local disk the first usable fallback wins") {
     REQUIRE(dir.has_value());
     CHECK(dir->str() == good);
     CHECK(dstd::fs::is_directory(good).value());
+}
+
+TEST_CASE("an existing folder that cannot be written is passed over") {
+    if (::geteuid() == 0) return;
+    DiskDir d("spill_dir_read_only");
+    const dstd::Path locked = d.path() / "locked";
+    const dstd::Path good = d.path() / "good";
+    REQUIRE(dstd::fs::create_directories(locked).has_value());
+    REQUIRE(::chmod(locked.c_str(), 0500) == 0);
+    const dstd::Path as_fallback[] = {dstd::Path(locked), dstd::Path(good)};
+    const auto second = common::detail::choose_spill_dir("", {}, as_fallback);
+    const dstd::Path only_good[] = {dstd::Path(good)};
+    const auto after_root =
+        common::detail::choose_spill_dir("", locked, only_good);
+    ::chmod(locked.c_str(), 0700);
+    REQUIRE(second.has_value());
+    CHECK(second->str() == good);
+    REQUIRE(after_root.has_value());
+    CHECK(after_root->str() == good);
 }
 
 TEST_CASE("a small writable mount does not win over a large per-user disk") {

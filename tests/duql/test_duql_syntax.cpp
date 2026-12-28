@@ -1427,6 +1427,8 @@ TEST_CASE("macros expand before lowering") {
           lowered("\"tmp\" in args.file"));
     CHECK(filter("def f(x) = x.a == 1; any(items, f(.))") ==
           lowered("any(items, .a == 1)"));
+    CHECK(filter("def f(x) = x > 1; f(a) and f(b)") ==
+          lowered("a > 1 and b > 1"));
     const dstd::Vector<dstd::Pair<const char*, const char*>> errors = {
         {"def a(x) = b(x); def b(x) = a(x); a(1) > 0", "a -> b -> a"},
         {"def f(x) = x > 1; f(1, 2)", "takes 1 argument(s), got 2"},

@@ -184,6 +184,12 @@ TEST_CASE("parse - a field named any still parses") {
     CHECK(cmp.field.path == "any");
     CHECK_FALSE(parse("any( == 1").has_value());
     CHECK_FALSE(parse("any(tags == 1").has_value());
+    CHECK(parse(R"("x" in any.tags)").has_value());
+}
+
+TEST_CASE("parse - a duql version too large to read is refused") {
+    CHECK(parse("duql 0.0 x == 1").has_value());
+    CHECK_FALSE(parse("duql 99999999999999999999.0 x == 1").has_value());
 }
 
 TEST_CASE("duql::detail::field_node reads the any form") {

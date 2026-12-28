@@ -5,8 +5,10 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/literal_set.h>
 #include <doctest/doctest.h>
+#include <sys/mman.h>
 
 #include <cstdint>
+#include <limits>
 
 using namespace dftracer::utils;
 
@@ -61,4 +63,20 @@ TEST_CASE("a scan that finds every literal stops early and keeps all bits") {
     REQUIRE(bits != nullptr);
     CHECK(hit(bits, 0));
     CHECK(hit(bits, 1));
+}
+
+TEST_CASE("a line longer than 4 GiB is not scanned") {
+    if (!duql::LiteralSet::AVAILABLE) return;
+    const duql::LiteralSet set =
+        duql::LiteralSet::make(dstd::Vector<dstd::StringView>{"read"});
+    REQUIRE(set);
+    const std::size_t size =
+        std::size_t{std::numeric_limits<std::uint32_t>::max()} + 2;
+    // Untouched pages: the mapping costs address space only.
+    void* data =
+        ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    REQUIRE(data != MAP_FAILED);
+    CHECK(set.scan(dstd::StringView(static_cast<const char*>(data), size)) ==
+          nullptr);
+    ::munmap(data, size);
 }

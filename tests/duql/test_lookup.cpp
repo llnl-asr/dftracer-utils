@@ -118,6 +118,8 @@ TEST_CASE("lookups evaluate on JSON and flattened records") {
     CHECK_FALSE(on_json(arrow, R"({})"));
     CHECK(on_map(arrow, 1));
     CHECK_FALSE(on_map(arrow, 2));
+    CHECK(on_json(bound(dstd::fmt<"{}where run -> runs.nope is missing">(lets)),
+                  R"({"run":1})"));
 
     // Run 2 has two rows with equal values: one value, no conflict.
     const Query same =
@@ -364,20 +366,21 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
               dstd::String::npos);
     }
 
-    const std::int64_t opid[] = {1, 1, 1, 2, 3, 1};
-    const std::int64_t lo[] = {10, 11, 0, 0, 0, 0};
-    const std::int64_t hi[] = {20, 30, 5, 100, 100, 100};
-    const std::uint8_t hi_valid[] = {0b011111};
-    const dataframe::Series k = dataframe::Series::flat_i64(opid, 6);
-    const dataframe::Series a = dataframe::Series::flat_i64(lo, 6);
-    const dataframe::Series b = dataframe::Series::flat_i64(hi, 6, hi_valid);
+    const std::int64_t opid[] = {1, 1, 1, 2, 3, 1, 1};
+    const std::int64_t lo[] = {10, 11, 0, 0, 0, 0, 0};
+    const std::int64_t hi[] = {20, 30, 5, 100, 100, 100, 100};
+    const std::uint8_t lo_valid[] = {0b0111111};
+    const std::uint8_t hi_valid[] = {0b1011111};
+    const dataframe::Series k = dataframe::Series::flat_i64(opid, 7);
+    const dataframe::Series a = dataframe::Series::flat_i64(lo, 7, lo_valid);
+    const dataframe::Series b = dataframe::Series::flat_i64(hi, 7, hi_valid);
     const dstd::Vector<const dataframe::Series*> keys = {&k, &a, &b};
     auto band = [&](dstd::StringView agg) {
         const auto [bp, bl] = lookup_of(
             dstd::fmt<"derive v = (from data | where pid == ^.pid and ts "
                       "between ^.lo and ^.hi | agg { v = {} })">(agg));
         return dftu_utils_test::ok(
-            dftracer::utils::dataframe::query::lookup_column(*bl, keys, 6));
+            dftracer::utils::dataframe::query::lookup_column(*bl, keys, 7));
     };
     auto ints = [](const dataframe::Series& s) {
         dstd::Vector<dstd::String> out;
@@ -389,11 +392,14 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
         return out;
     };
     using V = dstd::Vector<dstd::String>;
-    CHECK(ints(band("count()")) == V{"3", "3", "0", "1", "0", "0"});
-    CHECK(ints(band("count(dur)")) == V{"3", "2", "0", "1", "0", "0"});
-    CHECK(ints(band("sum(dur)")) == V{"15", "10", "null", "7", "null", "null"});
-    CHECK(ints(band("min(dur)")) == V{"1", "1", "null", "7", "null", "null"});
-    CHECK(ints(band("max(dur)")) == V{"9", "9", "null", "7", "null", "null"});
+    CHECK(ints(band("count()")) == V{"3", "3", "0", "1", "0", "0", "0"});
+    CHECK(ints(band("count(dur)")) == V{"3", "2", "0", "1", "0", "0", "0"});
+    CHECK(ints(band("sum(dur)")) ==
+          V{"15", "10", "null", "7", "null", "null", "null"});
+    CHECK(ints(band("min(dur)")) ==
+          V{"1", "1", "null", "7", "null", "null", "null"});
+    CHECK(ints(band("max(dur)")) ==
+          V{"9", "9", "null", "7", "null", "null", "null"});
     const dataframe::Series mean = band("mean(dur)");
     CHECK(mean.type() == dataframe::TypeId::Float64);
     CHECK(mean.data<double>()[0] == doctest::Approx(5.0));
@@ -402,6 +408,19 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     const auto [sp, sl] = lookup_of(
         "derive v = (from data | where pid == ^.pid and ts between ^.lo and "
         "^.hi | select dur)");
+    const std::int64_t huge[] = {
+        std::numeric_limits<std::int64_t>::max(), 1, 0, 0, 0, 0};
+    side->columns[0] = dataframe::Series::flat_i64(huge, 6);
+    const auto [op, ol] = lookup_of(
+        "derive v = (from data | where pid == ^.pid and ts between ^.lo and "
+        "^.hi | agg { v = sum(dur) })");
+    const auto overflow =
+        dftracer::utils::dataframe::query::lookup_column(*ol, keys, 7);
+    REQUIRE(!overflow.has_value());
+    CHECK(dstd::String(overflow.error().message()).find("overflows int64") !=
+          dstd::String::npos);
+    side->columns[0] = dataframe::Series::flat_i64(dur, 6, dur_valid);
+
     const std::int64_t one_lo[] = {10, 0};
     const std::int64_t one_hi[] = {10, 100};
     const dataframe::Series k2 = dataframe::Series::flat_i64(opid, 2);

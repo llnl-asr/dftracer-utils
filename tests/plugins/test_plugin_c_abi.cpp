@@ -262,6 +262,62 @@ TEST_CASE("C ABI: spawn runs a function and reports its status") {
     }
 }
 
+TEST_CASE("C ABI: two map jobs side by side each fill their own slots") {
+    HostFixture fx;
+    Ctx c;
+    const auto* tk = static_cast<const dftu_svc_task*>(
+        fx.host().get_service(fx.host().h, DFTU_SVC_TASK));
+    ::dftu_job_desc desc{};
+    desc.struct_size = sizeof desc;
+    desc.where = DFTU_JOB_INLINE;
+    desc.fn = [](dftu_ctx*, void* times, const void* in, void* out,
+                 dftu_task**) -> dftu_status {
+        *static_cast<std::int64_t*>(out) =
+            *static_cast<const std::int64_t*>(in) *
+            *static_cast<const std::int64_t*>(times);
+        return DFTU_OK;
+    };
+    desc.in_ty = desc.out_ty = DFTU_T_I64;
+    desc.in_size = desc.out_size = sizeof(std::int64_t);
+    std::int64_t times[] = {2, 10};
+    ::dftu_job* maps[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        desc.state = &times[i];
+        ::dftu_job* body = nullptr;
+        REQUIRE(tk->job(c.get(), fx.host().h, &desc, &body) == DFTU_OK);
+        REQUIRE(tk->map(c.get(), fx.host().h, body, 0, &maps[i]) == DFTU_OK);
+    }
+    ::dftu_job* both = nullptr;
+    REQUIRE(tk->all(c.get(), fx.host().h, maps, 2, &both) == DFTU_OK);
+    const std::int64_t in[] = {1, 2, 3};
+    std::int64_t twice[3] = {}, tenfold[3] = {};
+    const ::dftu_job_items items{in, 3};
+    ::dftu_job_slots slots[] = {{twice, 3}, {tenfold, 3}};
+    ::dftu_task* t = nullptr;
+    REQUIRE(tk->start(c.get(), fx.host().h, both, &items, slots, &t) ==
+            DFTU_OK);
+    REQUIRE(run(t) == DFTU_OK);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(twice[i] == 2 * in[i]);
+        CHECK(tenfold[i] == 10 * in[i]);
+    }
+}
+
+TEST_CASE("C ABI: drive takes a NULL release") {
+    HostFixture fx;
+    Ctx c;
+    const auto* tk = static_cast<const dftu_svc_task*>(
+        fx.host().get_service(fx.host().h, DFTU_SVC_TASK));
+    int state = 0;
+    ::dftu_task* t = nullptr;
+    REQUIRE(tk->drive(
+                c.get(), fx.host().h,
+                [](dftu_ctx*, void*, dftu_task**, std::uint32_t,
+                   std::uint32_t*) -> dftu_status { return DFTU_END; },
+                &state, nullptr, &t) >= 0);
+    CHECK(run(t) == DFTU_OK);
+}
+
 TEST_CASE("C ABI: drive runs rounds and status reads a failed task") {
     HostFixture fx;
     Ctx c;

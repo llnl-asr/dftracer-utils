@@ -395,6 +395,13 @@ TEST_SUITE("View duql joins") {
         for (std::int64_t r = 0; r < f.num_rows(); ++r)
             total += bnum(f, r, "share");
         CHECK(total == doctest::Approx(1.0));
+        const auto w = flat_frame(v.duql(
+            "where type == \"ev\" | window sort i { x = row_number() + (from "
+            "data | where type == \"ev\" | agg { t = sum(dur) }) } | select "
+            "x"));
+        CHECK(column_texts(w, "x") ==
+              dstd::Vector<dstd::String>{"451", "452", "453", "454", "455",
+                                         "456", "457", "458", "459"});
         CHECK(has(error_of_frame([&] {
                       return v.duql(
                           "derive x = (from data | where type == \"ev\" | "

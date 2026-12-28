@@ -26,7 +26,7 @@ struct Counted {
     static auto config_keys() {
         return std::array<ConfigKey, 2>{
             ConfigKey{"stride", ValueKind::I64, false, "rows counted per row"},
-            ConfigKey{"label", ValueKind::Str, true, "name of the result"}};
+            ConfigKey{"label", ValueKind::Str, true}};
     }
 
     void step(dataframe::FrameView df, Host) {

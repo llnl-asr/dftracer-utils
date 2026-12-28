@@ -133,6 +133,8 @@ TEST_CASE("subsumption - top-level OR decomposes on both sides") {
     // A single branch cannot cover the union.
     CHECK_FALSE(
         subsumes("name == \"read\"", "name == \"read\" or name == \"write\""));
+    CHECK_FALSE(
+        subsumes("name == \"write\"", "name == \"read\" or name == \"write\""));
     // A broader OR subsumes a narrower one (every query branch fits some mv
     // branch).
     CHECK(subsumes("name == \"read\" or name == \"write\" or name == \"open\"",
@@ -184,4 +186,5 @@ TEST_CASE("subsumption - any() leaves are not intervals on the path") {
     CHECK_FALSE(subsumes("any(sizes) > 50 and any(sizes) < 60",
                          "any(sizes) > 55 and any(sizes) < 58"));
     CHECK(subsumes(R"(any(tags) == "a")", R"(any(tags) == "a")"));
+    CHECK_FALSE(subsumes("any(x) == 1 or any(x) == 2", "x == 1"));
 }

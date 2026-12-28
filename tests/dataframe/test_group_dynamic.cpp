@@ -671,7 +671,7 @@ TEST_CASE("the layout of the columns changes no window") {
     CHECK(coded.columns[4].encoding() == Encoding::Dictionary);
     dstd::Vector<GroupAgg> aggs = exact_aggs();
     aggs.pop_back();
-    aggs.push_back(agg(Agg::First, "l", "words"));
+    aggs.push_back(agg(Agg::CountValid, "l", "words"));
     const DataFrame* const inputs[] = {&flat, &chunked, &selected, &constant,
                                        &coded};
     constexpr std::int64_t PERIODS[] = {1, 2, 16};

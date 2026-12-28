@@ -1321,7 +1321,8 @@ class Expr(_Namespaces):
 
     def argmax(self, by: Expr) -> Agg:
         """The String repr of this expression at the row maximizing ``by``,
-        per group (an :class:`Agg`)."""
+        per group (an :class:`Agg`). ``by`` holds numbers, bools or times; a
+        text or nested column raises."""
         return Agg("argmax", self, by=by)
 
     def argmin(self, by: Expr) -> Agg:

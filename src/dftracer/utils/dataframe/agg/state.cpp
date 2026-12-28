@@ -195,39 +195,19 @@ void fs_add(FieldStat& fs, const Series& c, std::int64_t i, FieldStatDomain d) {
     }
 }
 
-// The type a text aggregate met as a non-null nested cell, set by cell_repr and
-// read by agg_accumulate after its row loop, so the per-row path stays free of
-// a result and a column that is all null or out of range is not refused.
-thread_local TypeId t_nested_text_type = TypeId::Unknown;
-thread_local bool t_has_nested_text = false;
-
 // Generic string form of a cell, for ArgMax's repr and SetUnion's values:
 // exact_fixed_text for a float, the raw text for a String column. Two cells of
-// one text count as one value.
+// one text count as one value. unread_values refuses a nested column before.
 dstd::String cell_repr(const Series& c, std::int64_t i) {
     switch (c.type()) {
         case TypeId::String:
         case TypeId::LargeString:
         case TypeId::Binary:
         case TypeId::LargeBinary:
-            return dstd::String(c.string_at(i));
-        case TypeId::Decimal128: {
-            dstd::String text;
-            append_decimal128(text,
-                              load_i128(c.data<std::uint8_t>() +
-                                        static_cast<std::size_t>(i) * 16),
-                              c.data_type().decimal_scale());
-            return text;
-        }
-        // A nested cell has no integer to read; the integer reader would give
-        // 0 for every row.
-        case TypeId::List:
-        case TypeId::LargeList:
-        case TypeId::FixedSizeList:
-        case TypeId::Struct:
-            t_nested_text_type = c.type();
-            t_has_nested_text = true;
-            return {};
+        case TypeId::FixedSizeBinary:
+        case TypeId::Decimal128:
+        case TypeId::Decimal256:
+            return cell_to_string(c, i);
         default:
             break;
     }
@@ -1908,21 +1888,93 @@ dstd::Result<void> text_reduced(const AggSpec& s) {
         common::ErrorCode::InvalidArgument, s.out);
 }
 
-// The error for a co-moment aggregate of `st` over a column with values that
-// are no numbers, if one is.
-dstd::Result<void> co_moment_ops(const AggState& st,
+// The error for aggregate `s`, which reads a column of type `t` as numbers.
+dstd::Result<void> no_numbers(const AggSpec& s, TypeId t) {
+    if (is_text_field_type(t)) return text_reduced(s);
+    return common::make_error<
+        "group_by: aggregate '{}' cannot read a {} column">(
+        common::ErrorCode::InvalidArgument, s.out, type_name(t));
+}
+
+// The type of the items of a list column, read from the type alone: child(0) of
+// a SELECTION would materialize the column. Unknown for any other column.
+DataType set_item_type(const Series& c) {
+    if (!set_is_list(c.type())) return DataType{};
+    const DataType t = c.data_type();
+    return t.fields.empty() ? DataType{} : t.fields.front().type;
+}
+
+// The error for a set_union over a column of type `t` with items of `item`.
+dstd::Result<void> set_refused(const AggSpec& s, TypeId t, TypeId item) {
+    return common::make_error<
+        "set_union: aggregate '{}' does not support {}; use a string, bool, "
+        "number or a list of those, or typed=True for a date or timestamp">(
+        common::ErrorCode::InvalidArgument, s.out,
+        (set_is_list(t) ? dstd::fmt<"a list of {}">(type_name(item))
+                        : dstd::fmt<"a column of type {}">(type_name(t))));
+}
+
+// The error for a sketch_quantile over a column of type `t`.
+dstd::Result<void> sketch_refused(const AggSpec& s, TypeId t) {
+    return common::make_error<
+        "group_by: aggregate '{}' reads base64 sketch text, not a {} column">(
+        common::ErrorCode::InvalidArgument, s.out, type_name(t));
+}
+
+// Whether a set_union reads a column of type `t` with items of `item`.
+bool set_reads(TypeId t, TypeId item, bool typed) {
+    return set_takes(t, typed) || (set_is_list(t) && set_takes(item, typed));
+}
+
+// The error for an aggregate of `st` that would read values that are no
+// numbers as zeros, if one is.
+dstd::Result<void> unread_values(const AggState& st,
                                  dstd::Span<const Series* const> values) {
-    const auto unread = [&](std::int32_t vc) {
-        const Series& c = *values[static_cast<std::size_t>(vc)];
-        return !has_numbers(c.type()) && c.null_count() < c.length();
+    const auto type_of = [&](std::int32_t vc) {
+        return values[static_cast<std::size_t>(vc)]->type();
     };
-    for (std::size_t slot = 0; slot < st.n_co; ++slot) {
-        const std::int32_t value = st.co_val_col[slot];
-        const std::int32_t by = st.co_by_col[slot];
-        if (!unread(value) && !unread(by)) continue;
-        for (const AggSpec& s : st.specs)
-            if (agg_uses_by_col(s.op) && s.value_col == value && s.by_col == by)
-                return text_reduced(s);
+    const auto unread = [&](std::int32_t vc) {
+        if (vc < 0 || has_numbers(type_of(vc))) return false;
+        const Series& c = *values[static_cast<std::size_t>(vc)];
+        return c.null_count() < c.length();
+    };
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        const AggSpec& sp = st.specs[s];
+        const bool has_by = agg_uses_by_col(sp.op);
+        const bool is_raw = agg_uses_raw_value(sp.op);
+        if (has_by && unread(sp.by_col)) {
+            if (!is_raw) return no_numbers(sp, type_of(sp.by_col));
+            return common::make_error<
+                "group_by: aggregate '{}' orders by a {} column, which holds "
+                "no numbers">(common::ErrorCode::InvalidArgument, sp.out,
+                              type_name(type_of(sp.by_col)));
+        }
+        const bool is_read =
+            st.spec_field[s] >= 0
+                ? sp.op != AggOp::CountValid
+                : has_by || sp.op == AggOp::Prod || sp.op == AggOp::BitOr;
+        if (sp.value_col < 0 || (!is_raw && !is_read)) continue;
+        const TypeId t = type_of(sp.value_col);
+        const Series& c = *values[static_cast<std::size_t>(sp.value_col)];
+        if (sp.op == AggOp::SetUnion) {
+            const TypeId item = set_item_type(c).id;
+            if (!set_reads(t, item, set_typed(sp)) &&
+                c.null_count() < c.length())
+                return set_refused(sp, t, item);
+            continue;
+        }
+        if (sp.op == AggOp::SketchQuantile) {
+            if (narrow_varwidth_type(t) != TypeId::String &&
+                c.null_count() < c.length())
+                return sketch_refused(sp, t);
+            continue;
+        }
+        if (is_raw) {
+            if (is_nested(t) && unread(sp.value_col)) return no_numbers(sp, t);
+            continue;
+        }
+        if (is_text_field_type(t) && reads_text(sp.op)) continue;
+        if (unread(sp.value_col)) return no_numbers(sp, t);
     }
     return {};
 }
@@ -3559,6 +3611,48 @@ dstd::Result<void> PartForms::check_cut(
     return {};
 }
 
+bool read_in_place(const dftu_series& c) {
+    if (is_text_field_type(c.type)) return true;
+    if (!c.is_chunked()) return c.encoding == Encoding::Flat;
+    return std::all_of(
+        c.nested.begin(), c.nested.end(),
+        [](const dftu_nested& chunk) { return read_in_place(*chunk.series); });
+}
+
+namespace {
+
+// Columns of a caller, with some replaced by columns held here.
+class ReadColumns {
+   public:
+    explicit ReadColumns(dstd::Span<const Series* const> in) : in_(in) {}
+
+    void put(std::size_t i, Series column) {
+        if (out_.empty()) {
+            own_.reserve(in_.size());
+            out_.assign(in_.begin(), in_.end());
+        }
+        own_.push_back(std::move(column));
+        out_[i] = &own_.back();
+    }
+    dstd::Span<const Series* const> columns() const {
+        return out_.empty() ? in_ : dstd::Span<const Series* const>(out_);
+    }
+
+   private:
+    dstd::Span<const Series* const> in_;
+    dstd::Vector<Series> own_;
+    dstd::Vector<const Series*> out_;
+};
+
+dstd::Result<Series> flat_copy(const Series& c) {
+    Series flat = c.materialize();
+    if (flat.valid()) return flat;
+    return common::make_error<"group_by: a {} column cannot be made flat">(
+        common::ErrorCode::InvalidArgument, type_name(c.type()));
+}
+
+}  // namespace
+
 dstd::Result<void> agg_accumulate(AggState& st,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
@@ -3567,25 +3661,52 @@ dstd::Result<void> agg_accumulate(AggState& st,
     if (!st.init_error.empty())
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   st.init_error);
-    dstd::Vector<Series> as_f64;
-    dstd::Vector<const Series*> cast_values;
-    for (std::size_t i = 0; i < values.size(); ++i)
-        if (values[i] != nullptr &&
-            agg_decimal_as_f64(st.specs, static_cast<std::int32_t>(i),
+    ReadColumns flat_keys(keys), flat_values(values);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (read_in_place(*keys[i]->handle())) continue;
+        dstd::Result<Series> flat = flat_copy(*keys[i]);
+        if (!flat) return flat.error();
+        flat_keys.put(i, std::move(*flat));
+    }
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (values[i] == nullptr) continue;
+        if (agg_decimal_as_f64(st.specs, static_cast<std::int32_t>(i),
                                values[i]->type())) {
-            if (cast_values.empty()) {
-                as_f64.reserve(values.size());
-                cast_values.assign(values.begin(), values.end());
-            }
             // A cast keeps a dictionary a dictionary, but the fold reads a
             // Float64 value column as its rows' doubles.
             Series cast = values[i]->cast(TypeId::Float64);
             if (cast.encoding() != Encoding::Flat) cast = cast.materialize();
-            as_f64.push_back(std::move(cast));
-            cast_values[i] = &as_f64.back();
+            flat_values.put(i, std::move(cast));
+        } else if (!read_in_place(*values[i]->handle())) {
+            dstd::Result<Series> flat = flat_copy(*values[i]);
+            if (!flat) return flat.error();
+            flat_values.put(i, std::move(*flat));
         }
-    if (!cast_values.empty()) values = cast_values;
-    if (dstd::Result<void> r = co_moment_ops(st, values); !r) return r;
+    }
+    keys = flat_keys.columns();
+    values = flat_values.columns();
+    dstd::Vector<Series> dyn_own;
+    dstd::Vector<AggDynInput> dyn_flat;
+    for (std::size_t i = 0; i < dyn_in.size(); ++i) {
+        const Series& c = *dyn_in[i].col;
+        if (!has_numbers(c.type()) && c.null_count() < c.length())
+            return common::make_error<
+                "group_by: argument '{}' is a {} column, which holds no "
+                "numbers">(common::ErrorCode::InvalidArgument, dyn_in[i].name,
+                           type_name(c.type()));
+        if (read_in_place(*c.handle())) continue;
+        if (dyn_flat.empty()) {
+            dyn_own.reserve(dyn_in.size());
+            dyn_flat.assign(dyn_in.begin(), dyn_in.end());
+        }
+        dstd::Result<Series> flat = flat_copy(c);
+        if (!flat) return flat.error();
+        dyn_own.push_back(std::move(*flat));
+        dyn_flat[i].col = &dyn_own.back();
+    }
+    if (!dyn_flat.empty()) dyn_in = dyn_flat;
+    if (begin != end)
+        if (dstd::Result<void> r = unread_values(st, values); !r) return r;
     // The columns before a sibling's widen: the ops that compare or combine
     // a value's bits (arg_max, arg_min, bitwise) read them exact.
     const dstd::Span<const Series* const> exact = values;
@@ -3673,36 +3794,22 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 st.set_elem_type[slot] = vc->data_type();
                 continue;
             }
-            // The element type, read from the type alone: child(0) of a
-            // SELECTION would materialize the column.
-            const DataType vt = set_is_list(t) ? vc->data_type() : DataType{};
-            const TypeId elem =
-                vt.fields.empty() ? TypeId::Unknown : vt.fields.front().type.id;
-            if (set_is_list(t) && set_takes(elem, typed)) {
+            const DataType item = set_item_type(*vc);
+            if (set_is_list(t) && set_takes(item.id, typed)) {
                 // The batch loop flattens a chunked or selected list.
                 if (set_typed(st.specs[s]))
-                    st.specs[s].param = 1.0 + static_cast<double>(elem);
-                st.set_elem_type[slot] = vt.fields.front().type;
+                    st.specs[s].param = 1.0 + static_cast<double>(item.id);
+                st.set_elem_type[slot] = item;
                 continue;
             }
-            return common::make_error<
-                "set_union: aggregate '{}' does not support {}; use "
-                "a string, bool, number or a list of those, or "
-                "typed=True for a date or timestamp">(
-                common::ErrorCode::InvalidArgument, st.specs[s].out,
-                (set_is_list(t)
-                     ? dstd::fmt<"a list of {}">(type_name(elem))
-                     : dstd::fmt<"a column of type {}">(type_name(t))));
+            return set_refused(st.specs[s], t, item.id);
         }
         for (std::size_t s = 0; s < st.specs.size(); ++s) {
             if (st.specs[s].op != AggOp::SketchQuantile) continue;
             const Series* vc =
                 values[static_cast<std::size_t>(st.specs[s].value_col)];
             if (narrow_varwidth_type(vc->type()) != TypeId::String)
-                return common::make_error<
-                    "group_by: aggregate '{}' reads base64 sketch text, "
-                    "not a {} column">(common::ErrorCode::InvalidArgument,
-                                       st.specs[s].out, type_name(vc->type()));
+                return sketch_refused(st.specs[s], vc->type());
         }
         st.inited = true;
     }
@@ -3773,7 +3880,6 @@ dstd::Result<void> agg_accumulate(AggState& st,
     if (accumulate_plain(st, keys, values, begin, end))
         return dstd::Result<void>();
     st.settle_light();
-    t_has_nested_text = false;
     std::size_t separator_group = static_cast<std::size_t>(-1);
 
     // Precompute DDSketch bucket keys for each sketch field in one SIMD pass
@@ -4141,12 +4247,6 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 st.group_of(keys, i);
         dstd::Result<void> fed = st.udaf_update(udaf_gids, values, begin, end);
         if (!fed) return fed;
-    }
-    if (t_has_nested_text) {
-        t_has_nested_text = false;
-        return common::make_error<
-            "agg: a {} column has no text form for this aggregate">(
-            common::ErrorCode::InvalidArgument, type_name(t_nested_text_type));
     }
     if (separator_group != static_cast<std::size_t>(-1))
         return common::make_error<

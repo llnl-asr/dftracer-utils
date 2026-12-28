@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
@@ -3455,20 +3456,12 @@ std::size_t repr_row_bytes(const Series& v) {
     constexpr std::size_t INT_TEXT = 24;
     constexpr std::size_t FIXED_PLACES = 8;
     constexpr std::size_t MOST_DIGITS = 309;
-    // A sign, a point, a leading zero and the digits of the widest value.
-    constexpr std::size_t DECIMAL128_TEXT = 3 + 39;
-    // A Decimal256 is written as the shortest text of its double.
-    constexpr std::size_t SHORTEST_DOUBLE_TEXT = 32;
     if (byte_text(v.type()) || is_nested(v.type())) return 0;
-    if (v.type() == TypeId::Decimal256) return SHORTEST_DOUBLE_TEXT;
-    if (v.type() == TypeId::Decimal128) {
-        // A negative scale writes that many zeros after the digits, and a
-        // scale past the digits that many places after "0.".
-        const std::int64_t scale = v.handle()->decimal_scale();
-        if (scale < 0)
-            return DECIMAL128_TEXT + static_cast<std::size_t>(-scale);
-        return std::max(DECIMAL128_TEXT, static_cast<std::size_t>(scale) + 3);
-    }
+    if (v.type() == TypeId::FixedSizeBinary)
+        return static_cast<std::size_t>(v.data_type().fixed_size());
+    if (v.type() == TypeId::Decimal128 || v.type() == TypeId::Decimal256)
+        return decimal_text_bytes(v.type() == TypeId::Decimal256,
+                                  v.data_type().decimal_scale());
     if (col_domain(v.type()) != FieldStatDomain::F64) return INT_TEXT;
     const dftu_series& h = *v.handle();
     if (h.encoding != Encoding::Flat || !h.data.block() ||

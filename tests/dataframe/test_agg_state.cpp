@@ -869,8 +869,7 @@ TEST_CASE("packed accumulation of a float sum is fatal") {
     CHECK(result.aborted_with("a float sum is order bound"));
 }
 
-TEST_CASE(
-    "a text aggregate over a nested column refuses only a cell it reads") {
+TEST_CASE("a text aggregate refuses a nested column, but not for no rows") {
     const std::int64_t k[2] = {1, 1};
     const std::int64_t by[2] = {5, 6};
     const std::int64_t leaf[2] = {7, 8};
@@ -4166,4 +4165,180 @@ TEST_CASE("a group min keeps -0.0 and its max +0.0 in any fold order") {
         agg_merge(*sa, *sb);
         check_zeros(agg_finalize(*sa, "k"));
     }
+}
+
+TEST_CASE("agg_accumulate reads its columns in each layout") {
+    const std::int64_t rows = 12;
+    const Sample s(rows);
+    dstd::Vector<std::int64_t> all(rows);
+    std::iota(all.begin(), all.end(), std::int64_t{0});
+    const auto fold = [&](dstd::Span<const AggSpec> of, auto layout) {
+        const dstd::Vector<AggSpec> specs(of.begin(), of.end());
+        dstd::Vector<Series> held;
+        held.push_back(layout(s.sk1));
+        for (const Series* c : s.values) held.push_back(layout(*c));
+        dstd::Vector<const Series*> values;
+        for (std::size_t i = 1; i < held.size(); ++i)
+            values.push_back(&held[i]);
+        AggStatePtr st = agg_new(specs);
+        dftu_utils_test::ok(agg_accumulate(
+            *st, dstd::Span<const Series* const>(s.keys1), values));
+        const Series* const key = &held[0];
+        AggStatePtr keyed = agg_new(specs);
+        dftu_utils_test::ok(agg_accumulate(
+            *keyed, dstd::Span<const Series* const>(&key, 1), s.values));
+        agg_merge(*st, *keyed);
+        return sorted_frame(*st, "k1");
+    };
+    const auto flat = [](const Series& c) { return c.share(); };
+    const auto check = [&](auto layout) {
+        check_mixed_match(fold(mixed_specs(), layout),
+                          fold(mixed_specs(), flat));
+        const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "sum"}};
+        check_columns_match(fold(sum, layout), fold(sum, flat),
+                            {{"sum", Cmp::Int}});
+    };
+    SUBCASE("a selection, as a frame filter gives") {
+        check([&](const Series& c) { return selection_over(c, all); });
+    }
+    SUBCASE("a dictionary of text") {
+        check([](const Series& c) {
+            return c.type() == TypeId::String ? c.dictionary_encode()
+                                              : c.share();
+        });
+    }
+}
+
+TEST_CASE("argmax reads a fixed-width value in a later chunk") {
+    const std::int64_t head[] = {1, 2}, tail[] = {345, 4};
+    const std::int64_t k[] = {7, 7, 7, 7}, by[] = {0, 1, 9, 2};
+    const Series key = Series::flat_i64(k, 4), order = Series::flat_i64(by, 4);
+    const auto text_of = [&](const Series& first, const Series& rest) {
+        const Series whole{
+            make_chunked({adopt_series(first.share().release()),
+                          adopt_series(rest.share().release())})};
+        const Series* const keys[] = {&key};
+        const Series* const values[] = {&whole, &order};
+        AggSpec most{AggOp::ArgMax, 0, "most"};
+        most.by_col = 1;
+        AggStatePtr st = agg_new({most});
+        dftu_utils_test::ok(agg_accumulate(*st, keys, values));
+        return dstd::String(agg_finalize(*st, "k").columns[1].string_at(0));
+    };
+    CHECK(text_of(make_decimal128(head, 10, 2), make_decimal128(tail, 10, 2)) ==
+          "3.45");
+    CHECK(text_of(make_decimal256(head, 40, 2), make_decimal256(tail, 40, 2)) ==
+          "3.45");
+    const dstd::String front[] = {"aa", "bb"}, back[] = {"cd", "ee"};
+    CHECK(text_of(make_fixed_size_binary(front, 2),
+                  make_fixed_size_binary(back, 2)) == "cd");
+}
+
+TEST_CASE("a dynamic input that holds no numbers is refused") {
+    const std::int64_t k[] = {1, 1};
+    const dstd::String words[] = {"a", "b"};
+    const Series key = Series::flat_i64(k, 2);
+    const Series text = Series::strings(dstd::Span<const dstd::String>(words));
+    const Series* const keys[] = {&key};
+    AggStatePtr st = agg_new({}, {{AggOp::Sum, 0.0, "sum_"}});
+    const AggDynInput dyn[] = {{"w", &text}};
+    const auto fed = agg_accumulate(*st, keys, {}, dyn);
+    REQUIRE_FALSE(fed);
+    CHECK(fed.error().message().find("argument 'w'") != dstd::String::npos);
+}
+
+TEST_CASE("SetUnion refuses a nested type that a later batch brings") {
+    const std::int64_t k[] = {1, 1}, v[] = {5, 6};
+    const Series key = Series::flat_i64(k, 2);
+    const Series* const keys[] = {&key};
+    const auto one_each = [](Series items) {
+        return Series::list(dstd::Vector<std::int32_t>{0, 1, 2},
+                            std::move(items));
+    };
+    const Series numbers = one_each(Series::flat_i64(v, 2));
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::flat_i64(v, 2));
+    const Series records = Series::structs({"a"}, std::move(fields));
+    const Series lists = one_each(one_each(Series::flat_i64(v, 2)));
+    for (const Series* later : {&records, &lists}) {
+        AggStatePtr st = agg_new({AggSpec{AggOp::SetUnion, 0, "u"}});
+        const Series* const first[] = {&numbers};
+        dftu_utils_test::ok(agg_accumulate(*st, keys, first));
+        const Series* const second[] = {later};
+        const auto fed = agg_accumulate(*st, keys, second);
+        REQUIRE_FALSE(fed);
+        CHECK(fed.error().message().find("does not support") !=
+              dstd::String::npos);
+    }
+}
+
+TEST_CASE("SetUnion refuses a list of dates that a later batch brings") {
+    const std::int64_t k[] = {1, 1}, v[] = {5, 6};
+    const Series key = Series::flat_i64(k, 2);
+    const Series* const keys[] = {&key};
+    const dstd::Vector<std::int32_t> days{7, 8};
+    const dstd::Vector<std::int32_t> ends{0, 1, 2};
+    const Series numbers = Series::list(ends, Series::flat_i64(v, 2));
+    const Series dates =
+        Series::list(ends, make_fixed<std::int32_t>(TypeId::Date32, days));
+    AggStatePtr st = agg_new({AggSpec{AggOp::SetUnion, 0, "u"}});
+    const Series* const first[] = {&numbers};
+    dftu_utils_test::ok(agg_accumulate(*st, keys, first));
+    const Series* const second[] = {&dates};
+    const auto fed = agg_accumulate(*st, keys, second);
+    REQUIRE_FALSE(fed);
+    CHECK(fed.error().message().find("a list of ") != dstd::String::npos);
+}
+
+TEST_CASE("a set or sketch takes a later batch of no rows of any type") {
+    const std::int64_t k[] = {1, 1}, v[] = {5, 6};
+    const Series key = Series::flat_i64(k, 2);
+    const Series* const keys[] = {&key};
+    const Series numbers = Series::flat_i64(v, 2);
+    const Series text = make_string({"", ""});
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::flat_i64(v, 2));
+    const Series records = Series::structs({"a"}, std::move(fields));
+    AggStatePtr st = agg_new({AggSpec{AggOp::SetUnion, 0, "u"},
+                              AggSpec{AggOp::SketchQuantile, 1, "q", 0.5}});
+    const Series* const first[] = {&numbers, &text};
+    dftu_utils_test::ok(agg_accumulate(*st, keys, first));
+    const Series* const second[] = {&records, &numbers};
+    dftu_utils_test::ok(agg_accumulate(*st, keys, second, 0, 0));
+}
+
+TEST_CASE("a set, a sketch and an argmax refuse a later type") {
+    const std::int64_t k[] = {1};
+    const Series key = Series::flat_i64(k, 1);
+    const Series* const keys[] = {&key};
+    const Series number = Series::flat_i64(k, 1);
+    const Series text = make_string({""});
+    dstd::Vector<Series> fields;
+    fields.push_back(Series::flat_i64(k, 1));
+    const Series records = Series::structs({"a"}, std::move(fields));
+    struct Case {
+        AggSpec spec;
+        const Series *held, *later;
+    };
+    const Case cases[] = {
+        {AggSpec{AggOp::SetUnion, 1, "u"}, &number, &records},
+        {AggSpec{AggOp::SketchQuantile, 1, "q", 0.5}, &text, &number},
+        {AggSpec{AggOp::ArgMax, 1, "a", 0.0, 0}, &number, &records}};
+    for (const Case& c : cases) {
+        CAPTURE(c.spec.out);
+        AggStatePtr st = agg_new({c.spec});
+        const Series* const first[] = {&number, c.held};
+        dftu_utils_test::ok(agg_accumulate(*st, keys, first));
+        const Series* const second[] = {&number, c.later};
+        CHECK_FALSE(agg_accumulate(*st, keys, second));
+    }
+}
+
+TEST_CASE("Count reads no value column, whatever its spec names") {
+    const std::int64_t k[] = {1, 1};
+    const Series key = Series::flat_i64(k, 2);
+    const Series* const keys[] = {&key};
+    AggStatePtr st = agg_new({AggSpec{AggOp::Count, 0, "n"}});
+    dftu_utils_test::ok(agg_accumulate(*st, keys, {}));
+    CHECK(agg_finalize(*st, "k").columns[1].data<std::int64_t>()[0] == 2);
 }

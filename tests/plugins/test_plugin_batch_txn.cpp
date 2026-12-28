@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/nested_cells.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -703,20 +704,19 @@ TEST_CASE("a batch whose values a fold of its types refuses is kept out") {
     Batch bad = full_batch("k2");
     std::size_t room = 0;
     SUBCASE("a nested value that has no text") {
-        // A row with no order value is skipped, so the first batch passes.
-        const auto pick = [](bool ordered) {
-            return [ordered](const plugins::Host& host, const dftu_dataframe*) {
-                const std::uint8_t validity = ordered ? 1 : 0;
-                const std::int64_t one = 1;
+        // A column of nulls only is taken, so the first batch passes.
+        const auto pick = [](bool has_list) {
+            return [has_list](const plugins::Host& host,
+                              const dftu_dataframe*) {
                 const std::int32_t offsets[] = {0, 1};
                 dataframe::DataFrame frame;
                 for (const char* name : {"k", "list", "order"})
                     frame.names.emplace_back(name);
                 frame.columns.push_back(ints({1}));
-                frame.columns.push_back(
-                    dataframe::Series::list(offsets, ints({7})));
-                frame.columns.push_back(dataframe::Series::flat(
-                    dataframe::TypeId::Int64, &one, 1, &validity));
+                frame.columns.push_back(dataframe::test_types::with_nulls(
+                    dataframe::Series::list(offsets, ints({7})),
+                    has_list ? 1 : 0));
+                frame.columns.push_back(ints({1}));
                 dftu_dataframe* const own =
                     dataframe::dataframe_handle_wrap(std::move(frame));
                 const auto acc =
@@ -1442,7 +1442,7 @@ TEST_CASE("values of a fixed width copy the live state only at a new width") {
         Batch batch = full_batch(dstd::fmt<"k{}">(i));
         batch.last = [&](const plugins::Host& host, const dftu_dataframe*) {
             return feed_columns(
-                host.agg("fixed", {"k"}, {plugins::agg::last("v", "last_v")}),
+                host.agg("fixed", {"k"}, {plugins::agg::count_valid("v", "n")}),
                 typed_columns(
                     ints({1, 2}),
                     dataframe::test_types::make_fixed_size_binary(

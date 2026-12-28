@@ -158,7 +158,8 @@ inline constexpr AggOp AGG_OP_LAST = AggOp::BitwiseXor;
 
 /// Ops taking a second input through `by_col`: the extremum ArgMax/ArgMin
 /// maximize/minimize, the ordered list/top-k ops order by, the co-moment ops
-/// read as x, and occupancy reads as dur.
+/// read as x, and occupancy reads as dur. It holds numbers, bools or times:
+/// text and nested values that are not null are an error.
 inline bool agg_uses_by_col(AggOp op) {
     return op == AggOp::ArgMax || op == AggOp::ArgMin ||
            op == AggOp::ListSorted || op == AggOp::TopK ||
@@ -267,13 +268,16 @@ AggStatePtr agg_new(dstd::Vector<AggSpec> specs,
 /// the specs reference) into `state`. The composite key is hashed and compared
 /// column-by-column (no string concatenation); each key column keeps its own
 /// type. `end < 0` means the whole column. Serial; one thread per state - the
-/// parallel/async drivers give each chunk its own state.
+/// parallel/async drivers give each chunk its own state. A column in a layout
+/// other than FLAT, chunks of FLAT or text is copied flat on each call, so a
+/// caller that folds one by row ranges materializes it first.
 ///
 /// Returns an InvalidArgument error, and leaves `state` unusable, for a spec
 /// the columns cannot feed (a key column type that cannot be grouped, a
 /// numeric reduction over a String column, a SetUnion over an unsupported
 /// type or over a string that holds the separator byte 0x1e, a text
-/// aggregate over a nested column, an unsupported dyn op).
+/// aggregate over a nested column, an unsupported dyn op, a dyn input that
+/// holds no numbers).
 dstd::Result<void> agg_accumulate(AggState& state,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,

@@ -2144,7 +2144,7 @@ TEST_CASE("the pieces written at once stay within their share of the budget") {
                           Series::strings(dstd::Span<const dstd::String>(t)));
     const dstd::Vector<GroupAgg> sums{agg(Agg::Sum, "v", "s")};
     const dstd::Vector<GroupAgg> lists{
-        agg(Agg::ListSorted, "t", "l", static_cast<double>(ROWS), "t")};
+        agg(Agg::ListSorted, "t", "l", static_cast<double>(ROWS), "k")};
     const DataFrame want_sums = by_key(eager(each, sums));
     const DataFrame want_texts = by_key(eager(text_keys, sums));
     const DataFrame want_lists = by_key(eager(heavy, lists));

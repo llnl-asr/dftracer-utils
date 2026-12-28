@@ -774,6 +774,27 @@ function(need_highway)
             hwy PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_hwy_inc}")
         endif()
       endif()
+      # The vqsort_*.cc files compile slowly, so keep the key types we sort.
+      get_target_property(_hwy_all hwy_contrib SOURCES)
+      set(_hwy_kept "")
+      foreach(_src IN LISTS _hwy_all)
+        if(NOT _src MATCHES "/vqsort_[^/]*$"
+           OR _src MATCHES "/vqsort_(128a|f64a|u64a)\\.cc$")
+          list(APPEND _hwy_kept "${_src}")
+        endif()
+      endforeach()
+      set_target_properties(hwy_contrib PROPERTIES SOURCES "${_hwy_kept}")
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        if(DFTRACER_UTILS_ENABLE_ASAN)
+          # GCC is far too slow on these files with inline checks at -O1.
+          target_compile_options(
+            hwy_contrib
+            PRIVATE -O0 --param=asan-instrumentation-with-call-threshold=0)
+        elseif(DFTRACER_UTILS_ENABLE_TSAN)
+          # GCC 13 at -O1 reads a saved AVX-512 mask back too wide here.
+          target_compile_options(hwy_contrib PRIVATE -O0)
+        endif()
+      endif()
       dftracer_utils_ok("Added highway ${highway_VERSION} SIMD library via CPM")
     endif()
   endif()

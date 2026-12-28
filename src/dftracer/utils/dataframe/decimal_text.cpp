@@ -1,21 +1,29 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 
+#include <algorithm>
+
 namespace dftracer::utils::dataframe {
 
-void append_decimal128(dstd::String& out, I128 v, std::int32_t scale) {
-    char digits[40];
-    std::size_t n = 0;
-    U128 mag = abs_u128(v);
-    do {
-        digits[n++] = static_cast<char>('0' + static_cast<int>(mag % 10));
-        mag /= 10;
-    } while (mag != 0);
-    if (v < 0) out += '-';
+namespace {
+
+// Appends the digits of a value, the lowest first, at `scale`.
+void append_scaled(dstd::String& out, dstd::StringView digits, bool negative,
+                   std::int64_t scale) {
+    std::size_t n = digits.size();
     const bool zero = n == 1 && digits[0] == '0';
+    const std::size_t zeros =
+        scale < 0 && !zero ? static_cast<std::size_t>(-scale) : 0;
+    // A caller that keeps the text pays for its size, not for a doubled one.
+    if (out.empty())
+        out.reserve((negative ? 1 : 0) +
+                    (scale <= 0 ? n + zeros
+                                : std::max(n + 1, static_cast<std::size_t>(
+                                                      scale + 2))));
+    if (negative) out += '-';
     if (scale <= 0) {
         while (n) out += digits[--n];
-        if (!zero) out.append(static_cast<std::size_t>(-scale), '0');
+        out.append(zeros, '0');
         return;
     }
     const auto frac = static_cast<std::size_t>(scale);
@@ -27,6 +35,45 @@ void append_decimal128(dstd::String& out, I128 v, std::int32_t scale) {
         out += '.';
     }
     while (n) out += digits[--n];
+}
+
+}  // namespace
+
+void append_decimal128(dstd::String& out, I128 v, std::int32_t scale) {
+    char digits[40];
+    std::size_t n = 0;
+    U128 mag = abs_u128(v);
+    do {
+        digits[n++] = static_cast<char>('0' + static_cast<int>(mag % 10));
+        mag /= 10;
+    } while (mag != 0);
+    append_scaled(out, dstd::StringView(digits, n), v < 0, scale);
+}
+
+void append_decimal256(dstd::String& out, const Limbs256& v,
+                       std::int32_t scale) {
+    char digits[80];
+    std::size_t n = 0;
+    Limbs256 mag = abs256(v);
+    do {
+        U128 rest = 0;
+        for (std::size_t w = mag.size(); w-- > 0;) {
+            rest = (rest << 64) | mag[w];
+            mag[w] = static_cast<std::uint64_t>(rest / 10);
+            rest %= 10;
+        }
+        digits[n++] = static_cast<char>('0' + static_cast<int>(rest));
+    } while (mag != Limbs256{});
+    append_scaled(out, dstd::StringView(digits, n), is_negative256(v), scale);
+}
+
+std::size_t decimal_text_bytes(bool is_wide, std::int32_t scale) {
+    // A sign, a zero, a point and the digits of the widest value.
+    const std::size_t widest = 3 + (is_wide ? 77 : 39);
+    if (scale < 0)
+        return widest +
+               static_cast<std::size_t>(-static_cast<std::int64_t>(scale));
+    return std::max(widest, static_cast<std::size_t>(scale) + 3);
 }
 
 dstd::Optional<I128> parse_decimal128(dstd::StringView text,

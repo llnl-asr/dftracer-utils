@@ -937,7 +937,7 @@ TEST_CASE("a lazy group-by of a wide struct admits its slices") {
     frame.columns.push_back(Series::structs(names, std::move(fields)));
     auto run = [&] {
         dstd::Vector<GroupAgg> aggs;
-        aggs.push_back(GroupAgg{Agg::First, "s", "first_s"});
+        aggs.push_back(GroupAgg{Agg::CountValid, "s", "valid_s"});
         aggs.push_back(GroupAgg{Agg::Count, "k", "n"});
         return default_runtime()
             .submit(frame.lazy().group_by("k", std::move(aggs)).collect(N))

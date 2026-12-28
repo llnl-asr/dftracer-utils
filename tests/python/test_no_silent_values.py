@@ -4,6 +4,7 @@
 floats, statistics of text, and times beside JSON."""
 
 import datetime
+import decimal
 
 import pytest
 
@@ -75,6 +76,16 @@ def test_filter_and_clip_against_a_large_python_int():
     assert d["x"].is_between(BIG + 1, BIG + 1).to_list() == [False, True, False]
 
 
+NOT_NUMBERS = DataFrame(
+    {
+        "k": [1, 1, 2],
+        "x": [1, 2, 3],
+        "text": ["x", "z", "y"],
+        "list": [[1], [3], [2]],
+        "struct": [{"a": 1}, {"a": 3}, {"a": 2}],
+    }
+)
+
 STATISTICS = [
     "mean",
     "std",
@@ -124,6 +135,91 @@ def test_a_grouped_co_moment_of_text_is_an_error(op, lazy):
             out = (d.lazy() if lazy else d).group_by("k").agg(spec)
             if lazy:
                 out.collect()
+
+
+def _refused(frame, spec, lazy, match):
+    with pytest.raises(ValueError, match=match):
+        out = (frame.lazy() if lazy else frame).group_by("k").agg(spec)
+        if lazy:
+            out.collect()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("op", ["argmax", "argmin", "topk", "bottomk", "list_sorted"])
+@pytest.mark.parametrize("by", ["text", "list", "struct"])
+def test_an_order_by_values_that_are_no_numbers_is_an_error(op, by, lazy):
+    _refused(NOT_NUMBERS, Agg(op, Col("x"), "z", by=Col(by)), lazy, "aggregate 'z' orders by a")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("op", ["sum", "min", "mean", "std", "prod", "bit_or", "first", "last"])
+@pytest.mark.parametrize("value", ["list", "struct"])
+def test_a_grouped_aggregate_of_nested_values_is_an_error(op, value, lazy):
+    _refused(NOT_NUMBERS, Agg(op, Col(value), "z"), lazy, f"cannot read a {value} column")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("op", ["prod", "bit_or"])
+def test_a_grouped_product_of_text_is_an_error(op, lazy):
+    _refused(NOT_NUMBERS, Agg(op, Col("text"), "z"), lazy, "reduces a String column")
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_grouped_aggregate_of_fixed_width_bytes_is_an_error(lazy):
+    pa = pytest.importorskip("pyarrow")
+    d = DataFrame.from_arrow(pa.table({"k": [1, 1], "x": pa.array([b"ab", b"cd"], pa.binary(2))}))
+    _refused(d, Agg("last", Col("x"), "z"), lazy, "cannot read a fixed_size_binary column")
+    _refused(d, Agg("topk", Col("k"), "z", by=Col("x")), lazy, "aggregate 'z' orders by a")
+
+
+WIDE = [decimal.Decimal(t) for t in ("1.50", "-" + "9" * 37 + ".98", "-" + "9" * 37 + ".97")]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("kind", ["fixed bytes", "decimal256"])
+def test_a_text_aggregate_keeps_each_fixed_width_value(kind, lazy):
+    pa = pytest.importorskip("pyarrow")
+    fixed = kind == "fixed bytes"
+    values = [b"ab", b"cd", b"ce"] if fixed else WIDE
+    text = [v.decode() if fixed else str(v) for v in values]
+    x = pa.array(values, pa.binary(2) if fixed else pa.decimal256(40, 2))
+    d = DataFrame.from_arrow(pa.table({"k": [1, 1, 1], "n": [1, 3, 2], "x": x}))
+    aggs = [
+        Agg("argmax", Col("x"), "most", by=Col("n")),
+        Agg("topk", Col("x"), "top", param=3.0, by=Col("n")),
+        Agg("list_sorted", Col("x"), "list", param=3.0, by=Col("n")),
+        Agg("distinct", Col("x"), "kinds"),
+    ]
+    out = (d.lazy() if lazy else d).group_by("k").agg(*aggs)
+    row = (out.collect() if lazy else out).to_dicts()[0]
+    assert row["most"] == text[1]
+    assert list(row["top"]) == [text[1], text[2], text[0]]
+    assert list(row["list"]) == [text[0], text[2], text[1]]
+    assert row["kinds"] == 3
+
+
+@pytest.mark.parametrize("fn", ["distinct", "argmax"])
+@pytest.mark.parametrize("rows", [[None, [("b", 2)]], [[("b", 2)], None]])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_a_text_aggregate_refuses_a_map_column(fn, rows, lazy):
+    # The null row wins the argmax, so only the losing row holds a map.
+    pa = pytest.importorskip("pyarrow")
+    maps = pa.array(rows, pa.map_(pa.utf8(), pa.int64()))
+    n = [2, 1] if rows[0] is None else [1, 2]
+    d = DataFrame.from_arrow(pa.table({"k": [1, 1], "n": n, "m": maps}))
+    by = {"by": Col("n")} if fn == "argmax" else {}
+    _refused(d, Agg(fn, Col("m"), "z", **by), lazy, "cannot read a map column")
+
+
+def test_a_grouped_count_takes_nested_values():
+    out = NOT_NUMBERS.group_by("k").agg(Agg("count_valid", Col("list"), "z"))
+    assert out["z"].to_list() == [2, 1]
+
+
+def test_an_order_by_an_all_null_text_column_picks_no_row():
+    d = DataFrame({"k": [1, 1], "c": Series.from_list([None, None], DType.STRING), "x": [1, 2]})
+    out = d.group_by("k").agg(Agg("topk", Col("x"), "z", param=1.0, by=Col("c")))
+    assert out["z"].to_list() == [[]]
 
 
 def test_a_grouped_co_moment_takes_an_all_null_text_column():

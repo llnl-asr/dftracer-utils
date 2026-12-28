@@ -206,6 +206,23 @@ TEST_SUITE("dataframe_types_compute") {
             append_decimal128(out, v, scale);
             return out;
         };
+        const auto wide_text = [](const Limbs256& v, std::int32_t scale) {
+            dstd::String out;
+            append_decimal256(out, v, scale);
+            CHECK(out.size() <= decimal_text_bytes(true, scale));
+            // The library may round a capacity up by a few bytes.
+            CHECK(out.capacity() < decimal_text_bytes(true, scale) + 16);
+            return out;
+        };
+        const Limbs256 lowest{0, 0, 0, std::uint64_t{1} << 63};
+        const dstd::String digits =
+            "5789604461865809771178549250434395392663"
+            "4992332820282019728792003956564819968";
+        CHECK(wide_text(lowest, 0) == "-" + digits);
+        CHECK(wide_text(lowest, -3) == "-" + digits + "000");
+        CHECK(wide_text(lowest, 77) == "-0." + digits);
+        CHECK(wide_text(lowest, 79) == "-0.00" + digits);
+        CHECK(wide_text(Limbs256{}, -1000000).capacity() < 100);
         const I128 max38 = static_cast<I128>(pow10_u128(38) - 1);
         const struct {
             I128 v;
@@ -224,6 +241,11 @@ TEST_SUITE("dataframe_types_compute") {
         for (const auto& c : cases) {
             CAPTURE(dstd::StringView(c.text));
             CHECK(text_of(c.v, c.scale) == c.text);
+            const auto low = static_cast<U128>(c.v);
+            const std::uint64_t sign = c.v < 0 ? ~std::uint64_t{0} : 0;
+            CHECK(wide_text({static_cast<std::uint64_t>(low),
+                             static_cast<std::uint64_t>(low >> 64), sign, sign},
+                            c.scale) == c.text);
             const auto back = parse_decimal128(c.text, c.precision, c.scale);
             REQUIRE(back.has_value());
             CHECK(*back == c.v);

@@ -151,8 +151,15 @@ inline dstd::String cell_to_string(const Series& c, std::int64_t i) {
             return dstd::float_text(c.data<float>()[i]);
         case TypeId::Float64:
         case TypeId::Float16:
-        case TypeId::Decimal256:
             return dstd::double_text(read_f64(c, i));
+        case TypeId::Decimal256: {
+            dstd::String text;
+            append_decimal256(text,
+                              load_limbs256(c.data<std::uint8_t>() +
+                                            static_cast<std::size_t>(i) * 32),
+                              c.data_type().decimal_scale());
+            return text;
+        }
         case TypeId::Decimal128: {
             dstd::String text;
             append_decimal128(text,

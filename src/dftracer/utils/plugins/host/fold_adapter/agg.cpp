@@ -251,16 +251,6 @@ dstd::Vector<const dataframe::Series*> pointers_of(const AggFrame& frame) {
     return columns;
 }
 
-// Whether the engine reads `c` as it is: text in any form, any other type only
-// flat or in flat chunks.
-bool read_in_place(const dftu_series& c) {
-    if (dataframe::is_text_field_type(c.type)) return true;
-    if (!c.is_chunked()) return c.encoding == dataframe::Encoding::Flat;
-    return std::all_of(
-        c.nested.begin(), c.nested.end(),
-        [](const dftu_nested& chunk) { return read_in_place(*chunk.series); });
-}
-
 // Whether `frame` folds into `into` with its stats in light rows from start to
 // end, as the plain row loop of the engine does: no chunked column, and no
 // value column of another type than the live one.
@@ -611,7 +601,7 @@ dstd::Result<void> PluginFold::agg_fold(AggAccum& acc,
     dstd::Vector<const dataframe::Series*> columns = pointers_of(frame);
     dstd::Vector<dataframe::Series> flat;
     for (const dataframe::Series*& c : columns) {
-        if (read_in_place(*c->handle())) continue;
+        if (dataframe::read_in_place(*c->handle())) continue;
         if (flat.empty()) flat.reserve(columns.size());
         flat.push_back(c->materialize());
         if (!flat.back().valid())

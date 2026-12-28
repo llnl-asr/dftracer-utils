@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
@@ -18,6 +19,11 @@ namespace dftracer::utils::dataframe {
 using namespace lazy_internal;
 
 namespace {
+
+auto no_index_type(dstd::StringView index) {
+    return invalid_argument<
+        "pivot: cannot give index column '{}' its eager type">(index);
+}
 
 // Long->wide pivot, matching DataFrame::pivot. Pass 1 spools (index, on,
 // value) and collects the distinct `on` values (the output columns, ascending
@@ -331,19 +337,31 @@ class PivotCursor : public EndingCursor {
                     2 * sizeof(std::int64_t);
                 constexpr std::size_t NUMBER_LABEL_BYTES = 32;
                 constexpr std::size_t LABEL_COPIES = 2;
-                constexpr std::size_t PER_VALUE =
-                    3 * sizeof(dstd::String) + HASH_NODES * MAP_NODE_BYTES +
-                    SORT_INDEX_BYTES + LABEL_COPIES * NUMBER_LABEL_BYTES;
+                constexpr std::size_t PER_VALUE = 3 * sizeof(dstd::String) +
+                                                  HASH_NODES * MAP_NODE_BYTES +
+                                                  SORT_INDEX_BYTES;
                 std::size_t bytes = 0;
+                std::size_t labels = 0;
                 std::size_t values = 0;
                 for (const Series& d : distinct.cells()) {
+                    const bool is_wide = d.type() == TypeId::Decimal256;
+                    const std::size_t label =
+                        is_wide || d.type() == TypeId::Decimal128
+                            ? decimal_text_bytes(is_wide,
+                                                 d.data_type().decimal_scale())
+                            : NUMBER_LABEL_BYTES;
+                    labels = dstd::bits::add_sat(
+                        labels, dstd::bits::mul_sat(
+                                    static_cast<std::size_t>(d.length()),
+                                    LABEL_COPIES * label));
                     bytes = dstd::bits::add_sat(bytes, spill::flat_bytes(d));
                     values = dstd::bits::add_sat(
                         values, static_cast<std::size_t>(d.length()));
                 }
                 return dstd::bits::add_sat(
                     dstd::bits::mul_sat(bytes, DISTINCT_COPIES),
-                    dstd::bits::mul_sat(values, PER_VALUE));
+                    dstd::bits::add_sat(
+                        labels, dstd::bits::mul_sat(values, PER_VALUE)));
             });
             if (!room) co_return room.error();
             uniq_room = std::move(*room);
@@ -401,6 +419,10 @@ class PivotCursor : public EndingCursor {
         if (!first_only_ && agg_ != "last") {
             auto agg = agg_from_string(agg_);
             if (!agg) co_return agg.error();
+            // No aggregate gives a value of a fixed width in bytes back.
+            if (index_out_.valid() &&
+                index_out_.type() == TypeId::FixedSizeBinary)
+                co_return no_index_type(index_);
             // A float group key comes back canonical (0.0 for -0.0, one NaN);
             // the index's first row keeps the bits the eager op gives.
             auto grouped = make_group_by(
@@ -537,10 +559,7 @@ class PivotCursor : public EndingCursor {
         DataFrame out;
         out.names.push_back(dstd::SharedString{index_});
         Series index = take_as(ib, first_row, index_out_);
-        if (!index.valid())
-            return invalid_argument<
-                "pivot: cannot give index column '{}' its "
-                "eager type">(index_);
+        if (!index.valid()) return no_index_type(index_);
         out.columns.push_back(std::move(index));
         dstd::Vector<std::int64_t> ti(R);
         for (std::int64_t c = 0; c < C; ++c) {

@@ -331,6 +331,9 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
 /// Whether the drivers and the accumulator read `c` as it is: FLAT, or text
 /// held by reference (a dictionary or a view).
 bool in_place_keep(const Series& c);
+/// Whether the row loops of @ref agg_accumulate read `c` as it is: text in any
+/// layout, any other type FLAT, whole or in chunks.
+bool read_in_place(const dftu_series& c);
 
 /// The rows of `in` as a FLAT column, shared when it is one. A `key` held by
 /// reference stays as it is.

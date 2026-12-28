@@ -29,7 +29,7 @@ dstd::Result<ConfigTree::Node> ConfigTree::build_node(
             for (auto kv : object) {
                 auto child = build_node(kv.value);
                 if (!child) return child.error();
-                n.members.emplace_back(dstd::String(kv.key), std::move(*child));
+                n.members.push_back({dstd::String(kv.key), std::move(*child)});
             }
             break;
         }
@@ -188,8 +188,8 @@ void ConfigTree::set(dstd::StringView dotted_key, dstd::StringView raw_value) {
         }
         Node* child = find_member(*cur, segs[i]);
         if (!child) {
-            cur->members.emplace_back(dstd::String(segs[i]), Node{});
-            child = &cur->members.back().second;
+            cur->members.push_back({dstd::String(segs[i]), Node{}});
+            child = &cur->members.back().value;
         }
         if (child->kind != DFTU_VAL_OBJECT) {
             *child = Node{};
@@ -206,7 +206,7 @@ void ConfigTree::set(dstd::StringView dotted_key, dstd::StringView raw_value) {
     if (Node* leaf = find_member(*cur, segs.back())) {
         *leaf = std::move(value);
     } else {
-        cur->members.emplace_back(dstd::String(segs.back()), std::move(value));
+        cur->members.push_back({dstd::String(segs.back()), std::move(value)});
     }
 }
 
@@ -216,7 +216,7 @@ void ConfigTree::deep_merge(Node& dst, const Node& src) {
             if (Node* d = find_member(dst, k)) {
                 deep_merge(*d, sv);
             } else {
-                dst.members.emplace_back(k, sv);
+                dst.members.push_back({k, sv});
             }
         }
     } else {
@@ -274,12 +274,12 @@ void ConfigTree::materialize_into(const Node& node, dftu_value* out) const {
             out->count = static_cast<std::uint32_t>(node.members.size());
             out->as.members = mem.data();
             for (std::size_t i = 0; i < node.members.size(); ++i) {
-                strings_.push_back(node.members[i].first);
+                strings_.push_back(node.members[i].key);
                 const dstd::String& k = strings_.back();
                 mem[i].key = k.c_str();
                 mem[i].key_len = static_cast<std::uint32_t>(k.size());
                 mem[i].value = &vals[i];
-                materialize_into(node.members[i].second, &vals[i]);
+                materialize_into(node.members[i].value, &vals[i]);
             }
             break;
         }

@@ -1065,7 +1065,7 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
                 if (!split_ok) co_return split_ok.error();
                 continue;
             }
-            cur_.emplace();
+            cur_.emplace(Current{});
             cur_->part = std::move(work.part);
             if (over && reads_heads()) {
                 auto right = cur_->part->right.reader();

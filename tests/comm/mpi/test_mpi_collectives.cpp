@@ -44,7 +44,7 @@ using dftu_comm_test::PickyCodec;
 
 comm::Communicator start_mpi() {
     auto started = comm::Communicator::start(comm::BackendKind::Mpi);
-    if (!started) FAIL(started.error().c_str());
+    if (!started) FAIL(doctest::String(started.error().c_str()));
     comm::Communicator communicator = std::move(*started);
     // A run with DFTU_TEST_LINEAR=1 uses the collectives over the messages, so
     // the counters of the native provider must then fail.

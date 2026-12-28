@@ -69,6 +69,7 @@ jobs:
     with:
       os: ubuntu-24.04
       suites: '["cpp","python"]'
+      clang-mpi: true
       mixed: true
 
   coverage:

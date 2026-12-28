@@ -4317,16 +4317,35 @@ bool cast_shares_text(const Series* c, TypeId to) {
             h->child()->encoding == Encoding::View);
 }
 
+// The kernels grow their buffers by doubling, so an output counts three times.
+constexpr std::size_t GROWTH = 3;
+// Offsets, a bit and a string object a row.
+constexpr std::size_t ROW_BYTES = 48;
+constexpr std::size_t NUMBER_TEXT = 48;
+
+// What an output of `rows` rows takes beside its values.
+std::size_t output_rows_bytes(std::size_t rows) {
+    return add_bytes(mul_bytes(rows, ROW_BYTES), (rows + 7) / 8 + 64);
+}
+
+// A bound on what a cast of the `len` rows of `c` to `to` allocates.
+std::size_t cast_room(const Series* c, std::int64_t len, TypeId to) {
+    const std::size_t rows = count_of(len);
+    const std::size_t values = std::max(rows, dict_values(c));
+    const std::size_t own =
+        add_bytes(output_rows_bytes(rows), mul_bytes(values - rows, ROW_BYTES));
+    if (cast_shares_text(c, to)) return own;
+    const std::size_t out =
+        add_bytes(text_bytes(c, len), mul_bytes(values, NUMBER_TEXT));
+    return add_bytes(own,
+                     add_bytes(read_bytes(c, len), mul_bytes(out, GROWTH)));
+}
+
 // A bound on what op `op` allocates over `len` rows, from its operands and
-// its parameters, taken before its kernel runs. A text output counts three
-// times: the kernels grow their buffers by doubling. A UDF has no bound.
+// its parameters, taken before its kernel runs. A UDF has no bound.
 std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                     dstd::Span<const Series> inputs, std::int64_t offset,
                     std::int64_t len) {
-    constexpr std::size_t GROWTH = 3;
-    // Offsets, a bit and a string object a row.
-    constexpr std::size_t ROW_BYTES = 48;
-    constexpr std::size_t NUMBER_TEXT = 48;
     // A part split and partition size in two passes: its offset and a hit,
     // the hits in a vector that grows by doubling.
     constexpr std::size_t SPLIT_PART = 32;
@@ -4348,8 +4367,7 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
     const Series* b = slot(op.b);
     const Series* c = slot(op.c);
     const std::size_t rows = count_of(len);
-    const std::size_t base =
-        add_bytes(mul_bytes(rows, ROW_BYTES), (rows + 7) / 8 + 64);
+    const std::size_t base = output_rows_bytes(rows);
     // A text kernel that maps a dictionary runs once a value of the
     // dictionary, which can be more than the window's rows.
     const std::size_t values = std::max(rows, dict_values(a));
@@ -4389,10 +4407,7 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
         case OpSelect:
             return made(add_bytes(ta, tb));
         case OpCast:
-            if (cast_shares_text(a, static_cast<TypeId>(op.param)))
-                return add_bytes(base, dict_base);
-            return add_bytes(
-                made(add_bytes(ta, mul_bytes(values, NUMBER_TEXT))), dict_base);
+            return cast_room(a, len, static_cast<TypeId>(op.param));
         case OpConvert:
             // JSON escapes a control byte as six.
             return made(add_bytes(mul_bytes(ta, static_cast<ConvertOp>(
@@ -5087,6 +5102,21 @@ dstd::Result<dstd::Vector<Series>> run_admitted(Run run, bool retry = true) {
 }
 
 }  // namespace
+
+// Each field of a struct may get another type.
+static std::size_t fields_cast_room(const Series& c, TypeId to) {
+    if (c.type() != TypeId::Struct || !c.is_flat())
+        return cast_room(&c, c.length(), to);
+    std::size_t need = 0;
+    for (std::int64_t f = 0; f < c.num_children(); ++f)
+        need = add_bytes(need, fields_cast_room(c.child(f), TypeId::Unknown));
+    return need;
+}
+
+std::size_t spill::cast_bytes(const Series& c, const Series& like) {
+    return add_bytes(null_rows_bytes(like, count_of(c.length())),
+                     fields_cast_room(c, like.type()));
+}
 
 dstd::Result<dstd::Vector<Series>> eval_many(
     dstd::Span<const Expr> roots, dstd::Span<const Series* const> inputs) {

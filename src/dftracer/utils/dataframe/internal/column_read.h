@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <type_traits>
 
 // Read one FLAT numeric cell widened to a common type, dispatching on the
@@ -162,10 +163,9 @@ inline dstd::StringView read_bytes(const Series& c, std::int64_t i) {
 }
 
 /// Moves (`c`, `i`) down every CHUNKED, DICTIONARY and SELECTION layer to the
-/// FLAT, VIEW or CONSTANT column that holds row `i`. False for a null row,
-/// which has no value to read: the own validity of any layer, a SELECTION index
-/// below 0 or a null DICTIONARY entry.
-inline bool find_leaf(const dftu_series*& c, std::int64_t& i) {
+/// FLAT, VIEW or CONSTANT column that holds row `i`, whose own null it does not
+/// look at. False for a null of a layer above it, which has no row there.
+inline bool find_row(const dftu_series*& c, std::int64_t& i) {
     for (;;) {
         if (c->is_chunked()) {
             std::int64_t local = 0;
@@ -173,17 +173,22 @@ inline bool find_leaf(const dftu_series*& c, std::int64_t& i) {
             i = local;
             continue;
         }
+        const bool is_selection = c->encoding == Encoding::Selection;
+        if (!is_selection && c->encoding != Encoding::Dictionary) return true;
         if (c->validity.block() && !bit_at(c->validity.data(), i)) return false;
-        if (c->encoding == Encoding::Dictionary) {
-            i = reinterpret_cast<const std::int32_t*>(c->data.data())[i];
-        } else if (c->encoding == Encoding::Selection) {
-            i = reinterpret_cast<const std::int64_t*>(c->data.data())[i];
-            if (i < 0) return false;
-        } else {
-            return true;
-        }
+        i = is_selection
+                ? reinterpret_cast<const std::int64_t*>(c->data.data())[i]
+                : reinterpret_cast<const std::int32_t*>(c->data.data())[i];
+        if (is_selection && i < 0) return false;
         c = c->child().get();
     }
+}
+
+/// @ref find_row, with false also for a null of the column that holds the row,
+/// which has no value to read.
+inline bool find_leaf(const dftu_series*& c, std::int64_t& i) {
+    return find_row(c, i) &&
+           (!c->validity.block() || bit_at(c->validity.data(), i));
 }
 
 /// Whether `c` holds its own values, with no layer to walk down.
@@ -618,6 +623,40 @@ class RowBlock {
     bool usable_ = false;
     int direct_ = 0;
 };
+
+/// Whether `test(cells, count, valid)` is true for a run of the rows of `c`, a
+/// numeric column of type `T` in any layout; runs are read in parallel. A FLAT
+/// run is read in place, with `valid` its bitmap or null; other rows come a
+/// @ref RowBlock at a time, with 0 for a null.
+template <class T, class Test>
+bool any_run(const dftu_series& c, const Test& test) {
+    if (c.is_chunked())
+        return std::ranges::any_of(c.nested, [&](const dftu_nested& chunk) {
+            return any_run<T>(*chunk.series, test);
+        });
+    if (c.encoding == Encoding::Flat) {
+        const auto* cells = reinterpret_cast<const T*>(c.data.data());
+        const bool has_nulls = c.null_count != 0 && c.validity.block();
+        const std::uint8_t* valid = has_nulls ? c.validity.data() : nullptr;
+        const auto test_part = [&](std::int64_t b, std::int64_t e) {
+            return int{test(cells + b, e - b, valid ? valid + b / 8 : valid)};
+        };
+        return parallel_reduce<int>(c.length, std::int64_t{1} << 16, 0,
+                                    test_part, std::bit_or<>{}) != 0;
+    }
+    const RowBlock<T> rows(c);
+    if (!rows.usable()) {
+        const Series flat = Series{dftu_series_share(&c)}.materialize();
+        return any_run<T>(*flat.handle(), test);
+    }
+    T cells[RowBlock<T>::CAPACITY];
+    for (std::int64_t at = 0; at < c.length; at += rows.CAPACITY) {
+        const std::int64_t n = std::min(rows.CAPACITY, c.length - at);
+        rows.gather(at, n, cells, nullptr);
+        if (test(cells, n, nullptr)) return true;
+    }
+    return false;
+}
 
 /// Rows per range of @ref each_block: whole CAPACITY-row blocks, and a multiple
 /// of 8 so every range owns its own bytes of a packed bitmap.

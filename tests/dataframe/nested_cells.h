@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_TESTS_DATAFRAME_NESTED_CELLS_H
+#define DFTRACER_UTILS_TESTS_DATAFRAME_NESTED_CELLS_H
+
+#include <dataframe/builders_types.h>
+#include <dataframe/series_reprs.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+
+#include <cstdint>
+#include <utility>
+
+namespace dftracer::utils::dataframe::test_types {
+
+inline Series with_nulls(Series c, std::uint8_t valid) {
+    set_validity(c.handle(), &valid, c.length());
+    return c;
+}
+
+inline Series one_field(dstd::StringView name, Series field) {
+    dstd::Vector<Series> fields;
+    fields.push_back(std::move(field));
+    const dstd::String names[] = {dstd::String(name)};
+    return Series::structs(dstd::Span<const dstd::String>(names),
+                           std::move(fields));
+}
+
+/// A Map column of the one key "k" over `values`.
+inline Series map_of(dstd::Vector<std::int32_t> offsets, Series values) {
+    dstd::Vector<Series> fields;
+    fields.push_back(
+        make_string(Cells(static_cast<std::size_t>(values.length()), "k")));
+    fields.push_back(std::move(values));
+    Series out = Series::list(
+        offsets, Series::structs({"key", "value"}, std::move(fields)));
+    out.handle()->type = TypeId::Map;
+    return out;
+}
+
+/// Row `i` of `c` and all cells below it as text.
+inline void append_cell_text(dstd::String& out, const Series& c,
+                             std::int64_t i) {
+    if (!is_nested(c.type()) || c.is_null(i)) {
+        out += repr(c, i);
+        return;
+    }
+    out += '(';
+    if (c.type() == TypeId::Struct) {
+        for (std::int64_t f = 0; f < c.num_children(); ++f) {
+            append_cell_text(out, c.child(f).materialize(), i);
+            out += ',';
+        }
+    } else {
+        const dftu_series& h = *c.handle();
+        const Series items =
+            Series{dftu_series_share(h.child().get())}.materialize();
+        const std::int64_t wide = h.fixed_size();
+        const bool is_large = c.type() == TypeId::LargeList;
+        const auto offset = [&](std::int64_t row) -> std::int64_t {
+            if (c.type() == TypeId::FixedSizeList) return row * wide;
+            if (is_large) return dftu_series_offsets64(&h)[row];
+            return dftu_series_offsets(&h)[row];
+        };
+        for (std::int64_t at = offset(i); at < offset(i + 1); ++at) {
+            append_cell_text(out, items, at);
+            out += ',';
+        }
+    }
+    out += ')';
+}
+
+/// Each row of `c` and all cells below it as text.
+inline dstd::Vector<dstd::String> nested_texts(const Series& c) {
+    const Series flat = c.materialize();
+    dstd::Vector<dstd::String> out(static_cast<std::size_t>(c.length()));
+    for (std::size_t i = 0; i < out.size(); ++i)
+        append_cell_text(out[i], flat, static_cast<std::int64_t>(i));
+    return out;
+}
+
+}  // namespace dftracer::utils::dataframe::test_types
+
+#endif  // DFTRACER_UTILS_TESTS_DATAFRAME_NESTED_CELLS_H

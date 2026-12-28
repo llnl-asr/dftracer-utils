@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -99,6 +100,43 @@ TEST_CASE("a diagonal concat of times and JSON is an error") {
     const DataFrame time = frame({"t"}, seconds({1}));
     const DataFrame* const parts[] = {&json, &time};
     CHECK_FALSE(concat(parts, ConcatHow::Diagonal));
+}
+
+TEST_CASE("a JSON mark set on any layout stays with its rows") {
+    using test_types::Cells;
+    const Cells cells{"1", "2", "1"};
+    const Series flat = make_string(cells);
+    const Series chunked{
+        make_chunked({adopt_series(flat.share().release()),
+                      adopt_series(flat.take({{2, 0}}).release())})};
+    Series constant = flat.take({{0}}).materialize();
+    constant.handle()->encoding = Encoding::Constant;
+    constant.handle()->length = 3;
+    const Series layouts[] = {
+        flat.share(),
+        chunked.share(),
+        constant.share(),
+        selection_over(flat, {2, 1, -1}),
+        selection_over(chunked, {4, 1}),
+        test_types::make_joined_views<TypeId::String>(cells),
+        selection_over(test_types::make_joined_views<TypeId::String>(cells),
+                       {2, 1}),
+        test_types::make_few_used_entries(cells),
+        test_types::make_few_used_by_int64(cells)};
+    for (const Series& layout : layouts) {
+        CAPTURE(static_cast<int>(layout.encoding()));
+        const Series json = layout.as_json();
+        const std::int64_t last = json.length() - 1;
+        CHECK(json.data_type().params.is_json(TypeId::String));
+        CHECK(json.materialize().is_json());
+        CHECK(json.take({{last, 0}}).materialize().is_json());
+        if (json.encoding() != Encoding::Constant)
+            CHECK(json.slice(1, 1).materialize().is_json());
+        CHECK(null_column_like(json, 1).is_json());
+        CHECK(!layout.is_json());
+        CHECK(!layout.materialize().is_json());
+        CHECK(!layout.data_type().params.is_json(TypeId::String));
+    }
 }
 
 TEST_CASE("more JSON text than one column holds is an error") {

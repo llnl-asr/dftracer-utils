@@ -142,24 +142,24 @@ void append_value_key(dstd::String& key, const Series& c, std::int64_t i,
     const TypeId t = c.type();
     if (c.is_null(i)) {
         append_cell(key, c, i, refusal);
+    } else if (t == TypeId::String || t == TypeId::LargeString) {
+        append_value_key(key, c.string_at(i), c.is_json());
+    } else if (!c.is_flat() && c.encoding() != Encoding::View) {
+        at_cell(c.handle(), i, [&](const Series& leaf, std::int64_t at) {
+            append_value_key(key, leaf, at, refusal);
+            return 0;
+        });
     } else if (t == TypeId::Float32 || t == TypeId::Float64) {
         append_value_key(key, number_key(read_f64(c, i)));
     } else if (t == TypeId::Uint64) {
         append_value_key(key, number_key(read_u64(c, i)));
     } else if (is_numeric(t)) {
         append_value_key(key, {NumberKey::Kind::Int, read_u64(c, i)});
-    } else if (t == TypeId::String || t == TypeId::LargeString) {
-        append_value_key(key, c.string_at(i), c.is_json());
-    } else if (c.handle()->is_chunked()) {
-        at_chunk(c, i, [&](const Series& part, std::int64_t at) {
-            append_value_key(key, part, at, refusal);
-            return 0;
-        });
     } else if (t == TypeId::Bool) {
         const auto* bits =
             static_cast<const std::uint8_t*>(dftu_series_data(c.handle()));
         append_bool(key, (bits[i >> 3] >> (i & 7) & 1) != 0);
-    } else if (t == TypeId::Struct && c.is_flat()) {
+    } else if (t == TypeId::Struct) {
         append_struct_key(key, c, i, refusal);
     } else {
         // The type gives the bytes their length.

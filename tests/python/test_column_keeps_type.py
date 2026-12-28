@@ -167,7 +167,7 @@ def test_values_of_a_group(trace: Trace, budget: int) -> None:
 
 
 @pytest.mark.parametrize("budget", [SMALL, LARGE])
-def test_sort_and_join(trace: Trace, budget: int) -> None:
+def test_sort_pivot_join_and_window(trace: Trace, budget: int) -> None:
     lazy = trace.lazy(budget).rename({"args.k": "k", "args.v": "v"})
     mixed = trace.kind not in ("same", "digits")
 
@@ -183,11 +183,23 @@ def test_sort_and_join(trace: Trace, budget: int) -> None:
 
     right_or_refused(lazy.select("k").sort("k"), lambda c: _same(c[0], sorted(trace.k)))
 
+    def pivoted(rows: list[list[Any]]) -> None:
+        _same_counts(rows[0], set(trace.k))
+        assert sum(n or 0 for column in rows[1:] for n in column) == len(trace.k)
+
+    wide = lazy.memory_budget(max(budget, 16 << 20)).with_column("on", col("v"))
+    pivoted(_columns(wide.pivot("k", "on", "v", "count").collect()))
+
     keys = Counter(trace.k)
     counts = lazy.group_by("k").agg(col("v").count().alias("n"))
     right_or_refused(
         lazy.select("k").join(counts, on="k", how="inner"),
         lambda c: _same_counts(zip(*c, strict=True), ((k, keys[k]) for k in trace.k)),
+    )
+
+    ranked = lazy.with_columns(col("v").cum_count().over("k").alias("c")).select("k", "c")
+    right_or_refused(
+        ranked, lambda c: _same_counts(c[1], (i for n in keys.values() for i in range(1, n + 1)))
     )
 
 

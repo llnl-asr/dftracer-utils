@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT
+// A column joined a part at a time has the type and the cells that a concat of
+// all parts gives it, or an error that names it.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
+#include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
+#include <dataframe/nested_cells.h>
+#include <dataframe/selection_over.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <doctest/doctest.h>
+#include <task_result.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <random>
+#include <utility>
+
+using namespace dftracer::utils;
+using namespace dftracer::utils::dataframe;
+using namespace dftracer::utils::dataframe::test_types;
+using dftu_utils_test::ok;
+
+namespace {
+
+using Text = dstd::Vector<dstd::String>;
+using Parts = dstd::Vector<Series>;
+
+Series i8s(dstd::Vector<std::int8_t> v) {
+    return make_fixed<std::int8_t>(TypeId::Int8, v);
+}
+
+Series u64s(dstd::Vector<std::uint64_t> v) {
+    return make_fixed<std::uint64_t>(TypeId::Uint64, v);
+}
+
+Series json_cells(const Text& cells) {
+    return Series::strings(cells).as_json();
+}
+
+Series list_of(dstd::Vector<std::int32_t> offsets, Series items) {
+    return Series::list(offsets, std::move(items));
+}
+
+Series wide_list_of(dstd::Vector<std::int64_t> offsets, Series items) {
+    return make_large_list(offsets, std::move(items));
+}
+
+Series pairs_of(Series items) {
+    const auto rows = static_cast<std::int64_t>(items.length() / 2);
+    auto* col = new_column(TypeId::FixedSizeList, rows);
+    col->set_fixed_size(2);
+    col->set_child(adopt_series(items.release()));
+    return Series{col};
+}
+
+Parts flat_kinds() {
+    constexpr std::uint8_t BITS = 0b01;
+    Parts out;
+    out.push_back(i8s({7}));
+    out.push_back(i64s({7}));
+    out.push_back(i64s({7, -1}));
+    out.push_back(u64s({7}));
+    out.push_back(u64s({7, ~std::uint64_t{0}}));
+    out.push_back(f64s({0.5}));
+    out.push_back(make_string({"7"}));
+    out.push_back(make_large_utf8({"7"}));
+    out.push_back(json_cells({"[7]"}));
+    out.push_back(make_binary({"7"}));
+    out.push_back(Series::flat(TypeId::Bool, &BITS, 1));
+    out.push_back(make_timestamp({{7}}, TimeUnit::Second));
+    out.push_back(make_timestamp({{7}}, TimeUnit::Milli));
+    out.push_back(make_decimal128({{7}}, 5, 0));
+    out.push_back(make_decimal128({{7}}, 5, 1));
+    for (const std::size_t at : {1, 3, 5, 6, 7, 8, 11, 14}) {
+        Series nulls = null_column_like(out[at], 1);
+        out.push_back(out[at].is_json() ? nulls.as_json() : std::move(nulls));
+    }
+    return out;
+}
+
+Parts nested_kinds() {
+    Parts out;
+    out.push_back(one_field("a", i64s({7, -1})));
+    out.push_back(one_field("a", with_nulls(i64s({7, 7}), 0b00)));
+    out.push_back(with_nulls(one_field("a", i64s({7, 7})), 0b00));
+    out.push_back(
+        with_nulls(one_field("a", with_nulls(i64s({7, 7}), 0b10)), 1));
+    // The value with the top bit is not the one shown.
+    out.push_back(
+        with_nulls(one_field("a", with_nulls(i64s({0, 7, -1}), 0b110)), 0b011));
+    out.push_back(one_field("a", make_string({"7"})));
+    out.push_back(one_field("a", json_cells({"[7]"})));
+    out.push_back(one_field("a", make_binary({"7"})));
+    out.push_back(one_field("b", f64s({0.5})));
+    // Below two parents, with the value under a null of one or the other.
+    out.push_back(one_field("a", one_field("c", i64s({7, 7}))));
+    out.push_back(
+        one_field("a", with_nulls(one_field("c", i64s({7, 7})), 0b00)));
+    out.push_back(
+        with_nulls(one_field("a", one_field("c", i64s({7, 7}))), 0b00));
+    out.push_back(one_field("a", one_field("c", make_binary({"7"}))));
+    out.push_back(list_of({0, 0, 1}, i64s({7})));
+    out.push_back(list_of({0, 0}, i64s({})));
+    out.push_back(list_of({1, 2}, i64s({-1, 7})));
+    out.push_back(with_nulls(list_of({0, 1}, i64s({7})), 0));
+    out.push_back(list_of({0, 1}, i8s({7})));
+    out.push_back(list_of({0, 0}, i8s({})));
+    out.push_back(list_of({0, 1}, make_string({"7"})));
+    out.push_back(list_of({0, 1}, one_field("a", i64s({7}))));
+    out.push_back(
+        list_of({0, 1}, with_nulls(one_field("a", make_string({"7"})), 0b00)));
+    out.push_back(wide_list_of({0, 0}, i64s({})));
+    out.push_back(wide_list_of({0, 1}, i8s({7})));
+    out.push_back(map_of({0, 0, 1}, i64s({7})));
+    out.push_back(map_of({0, 0}, i8s({})));
+    out.push_back(map_of({0, 1}, make_string({"7"})));
+    out.push_back(pairs_of(i64s({7, 1})));
+    out.push_back(pairs_of(with_nulls(i8s({7, 1}), 0b00)));
+    out.push_back(with_nulls(pairs_of(make_string({"7", "1"})), 0b00));
+    return out;
+}
+
+Parts pick(const Parts& kinds, dstd::Span<const std::size_t> at) {
+    Parts out;
+    for (const std::size_t i : at) out.push_back(kinds[i].share());
+    return out;
+}
+
+dstd::Result<Series> as_one(const Parts& parts) {
+    dstd::Vector<DataFrame> frames;
+    for (const Series& p : parts) frames.push_back(frame({"k"}, p.share()));
+    dstd::Vector<const DataFrame*> refs;
+    for (const DataFrame& f : frames) refs.push_back(&f);
+    auto out = concat(refs, ConcatHow::Diagonal);
+    if (!out) return out.error();
+    return out->columns.front().share();
+}
+
+void check_named(const dstd::Error& error) {
+    CAPTURE(error.message());
+    CHECK(error.is(dstd::Condition::InvalidArgument));
+    CHECK(dstd::StringView(error.message()).starts_with("column 'k'"));
+}
+
+Series rows_of(const Series& c, std::int64_t first, std::int64_t count) {
+    dstd::Vector<std::int64_t> rows;
+    for (std::int64_t i = 0; i < count; ++i) rows.push_back(first + i);
+    return c.take(rows);
+}
+
+// Joins `parts` one by one. Whether an error named the column where a concat
+// has an answer, which only nested parts may do.
+bool check_joins(const Parts& parts, bool has_cells, bool may_refuse) {
+    const dstd::Result<Series> whole = as_one(parts);
+    JoinedColumn joined("k");
+    for (const Series& p : parts) joined.add(p);
+    if (const auto one = joined.check(); !one) {
+        check_named(one.error());
+        REQUIRE((may_refuse || !whole.has_value()));
+        return whole.has_value();
+    }
+    std::int64_t row = 0;
+    std::size_t refused = 0;
+    for (const Series& p : parts) {
+        const std::int64_t first = row;
+        row += p.length();
+        const dstd::Result<Series> cells = joined.cells(p);
+        if (!cells) {
+            check_named(cells.error());
+            ++refused;
+            continue;
+        }
+        if (!whole) continue;
+        REQUIRE(cells->length() == p.length());
+        if (refused > 0) continue;
+        REQUIRE(cells->data_type() == whole->data_type());
+        if (has_cells) {
+            const Series want = rows_of(*whole, first, p.length());
+            CHECK(nested_texts(*cells) == nested_texts(want));
+        }
+    }
+    if (!whole) {
+        REQUIRE(refused > 0);
+        return false;
+    }
+    REQUIRE((may_refuse || refused == 0));
+    if (refused == 0) REQUIRE(joined.like().data_type() == whole->data_type());
+    return refused > 0;
+}
+
+// How many of the triples of `kinds` are refused though a concat joins them.
+std::size_t check_triples(const Parts& kinds, bool may_refuse) {
+    std::size_t refused = 0;
+    for (std::size_t a = 0; a < kinds.size(); ++a)
+        for (std::size_t b = 0; b < kinds.size(); ++b)
+            for (std::size_t c = 0; c < kinds.size(); ++c) {
+                CAPTURE(a);
+                CAPTURE(b);
+                CAPTURE(c);
+                const std::size_t at[] = {a, b, c};
+                refused += check_joins(pick(kinds, at), true, may_refuse);
+            }
+    return refused;
+}
+
+}  // namespace
+
+TEST_CASE("each three flat parts join to the type of a concat") {
+    CHECK(check_triples(flat_kinds(), false) == 0);
+}
+
+TEST_CASE("each three nested parts join as in a concat or are refused") {
+    constexpr std::size_t MOST = 891;
+    const std::size_t refused = check_triples(nested_kinds(), true);
+    MESSAGE(refused, " triples refused");
+    CHECK(refused <= MOST);
+}
+
+TEST_CASE("lists of two item types are refused by name") {
+    const Parts kinds = nested_kinds();
+    dstd::Vector<Series> lists;
+    for (const Series& c : kinds)
+        if (is_nested(c.type()) && c.type() != TypeId::Struct &&
+            c.null_count() == 0)
+            lists.push_back(c.share());
+    REQUIRE(lists.size() > 8);
+    for (const Series& a : lists)
+        for (const Series& b : lists) {
+            JoinedColumn joined("k");
+            joined.add(a);
+            joined.add(b);
+            const auto one = joined.check();
+            CHECK(one.has_value() == (a.data_type() == b.data_type()));
+            if (!one) check_named(one.error());
+        }
+}
+
+TEST_CASE("a part that has the joined type is not copied") {
+    const dstd::Vector<std::int8_t> cells(100, 7);
+    const Series part = Series::flat(TypeId::Int8, cells.data(), 100);
+    const Series list = list_of({0, 1, 2}, i64s({1, 2}));
+    const Series* two[] = {&list, &list};
+    const Series chunked = ok(concat_columns(two));
+    JoinedColumn numbers("k"), lists("k");
+    numbers.add(part);
+    numbers.add(Series::nulls(TypeId::Int64, 1));
+    CHECK(numbers.varies());
+    CHECK(!numbers.meets());
+    CHECK(ok(numbers.cells(part)).data<std::int8_t>() ==
+          part.data<std::int8_t>());
+    lists.add(list);
+    lists.add(chunked);
+    CHECK(!lists.varies());
+}
+
+TEST_CASE("many parts join to the type and the cells of a concat") {
+    std::mt19937 random(7);
+    const Parts all[] = {flat_kinds(), nested_kinds()};
+    for (const Parts& kinds : all)
+        for (int round = 0; round < 1000; ++round) {
+            dstd::Vector<std::size_t> at;
+            // Few kinds a round, so that most rounds have a joined type.
+            const std::size_t first = random() % kinds.size();
+            const std::size_t other = random() % kinds.size();
+            const std::size_t third = random() % kinds.size();
+            for (int i = 0; i < 6; ++i) {
+                const std::size_t of[] = {first, other, third};
+                at.push_back(of[random() % (round % 3 + 1)]);
+            }
+            CAPTURE(at);
+            check_joins(pick(kinds, at), true, &kinds == &all[1]);
+        }
+}
+
+TEST_CASE("a part of more rows and another layout says what its cells say") {
+    const Series ints = i64s({7, 1, 0, -1});
+    const Series text = make_string({"a", "7", "7", "a"});
+    const Series half[] = {ints.share(), text.share()};
+    for (const Series& other : half) {
+        const Series flat = one_field("a", ints.slice(1, 2));
+        const Series* two[] = {&flat, &flat};
+        Parts parts;
+        parts.push_back(ok(concat_columns(two)));
+        parts.push_back(rows_of(one_field("a", other.share()), 1, 2));
+        parts.push_back(one_field("a", null_column_like(other, 2)));
+        check_joins(parts, true, false);
+    }
+    const Cells values{"a", dstd::nullopt, "7"};
+    for (const TextLayout& layout : TEXT_LAYOUTS) {
+        CAPTURE(layout.name);
+        Parts parts;
+        parts.push_back(layout.make(values));
+        parts.push_back(make_string(values));
+        parts.push_back(Series::nulls(TypeId::Int64, 1));
+        parts.push_back(layout.make(values));
+        check_joins(parts, true, false);
+    }
+}
+
+TEST_CASE("a joined column keeps no cell of a wide part") {
+    constexpr std::size_t FIELDS = 64;
+    const dstd::String text(1000, 'x');
+    dstd::Vector<dstd::String> names;
+    Parts fields;
+    for (std::size_t f = 0; f < FIELDS; ++f) {
+        names.push_back(dstd::fmt<"f{}">(f));
+        fields.push_back(make_string({text, text}));
+    }
+    JoinedColumn joined("k");
+    joined.add(Series::structs(dstd::Span<const dstd::String>(names),
+                               std::move(fields)));
+    const Series& kept = joined.like();
+    CHECK(kept.length() == 0);
+    CHECK(kept.num_children() == static_cast<std::int64_t>(FIELDS));
+}
+
+TEST_CASE("a part of one type in chunks is read in place") {
+    constexpr std::int64_t ROWS = 1 << 20;
+    constexpr std::size_t ROOM = std::size_t{4} << 20;
+    const dstd::Vector<std::int64_t> ones(ROWS, 1);
+    const Series cells = Series::flat_i64(ones.data(), ROWS);
+    const Series chunked{make_chunked({adopt_series(cells.share().release()),
+                                       adopt_series(cells.share().release())})};
+    const Series picked = filter_gt(cells, std::int64_t{0});
+    REQUIRE(!picked.is_flat());
+    JoinedColumn numbers("k");
+    const CapGuard guard(cap_with(ROOM));
+    const std::size_t before = memory::detail::backed_total();
+    for (const Series* part : {&cells, &chunked, &picked}) numbers.add(*part);
+    CHECK(!numbers.varies());
+    CHECK(memory::detail::backed_total() < before + ROOM / 4);
+}
+
+TEST_CASE("the fields of a struct in any layout are read in place") {
+    constexpr std::int64_t ROWS = 1 << 14;
+    constexpr std::size_t WIDTH = 1 << 16;
+    constexpr std::size_t ROOM = std::size_t{4} << 20;
+    const dstd::Vector<dstd::String> wide{dstd::String(WIDTH, 'a')};
+    const Series one = one_field(
+        "a", one_field("b", make_fixed_size_binary(
+                                wide, static_cast<std::int32_t>(WIDTH))));
+    const dstd::Vector<std::int64_t> rows(ROWS, 0);
+    const dstd::Vector<std::int32_t> codes(ROWS, 0);
+    const Series picked = selection_over(one, rows);
+    Series entries = Series::flat(TypeId::Int32, codes.data(), ROWS);
+    adopt_type_from(*entries.handle(), *one.handle());
+    entries.handle()->encoding = Encoding::Dictionary;
+    entries.handle()->set_child(adopt_series(one.share().release()));
+    const Series chunked{
+        make_chunked({adopt_series(picked.share().release()),
+                      adopt_series(entries.share().release())})};
+    JoinedColumn joined("k");
+    const CapGuard guard(cap_with(ROOM));
+    const std::size_t before = memory::detail::backed_total();
+    const Series* const parts[] = {&one, &picked, &entries, &chunked};
+    for (const Series* part : parts) joined.add(*part);
+    CHECK(memory::detail::backed_total() < before + ROOM / 4);
+    CHECK(!joined.varies());
+    CHECK(joined.like().data_type() == one.data_type());
+}
+
+TEST_CASE("only the rows of a view say what a column holds") {
+    // Row 1 is a null with no items, row 2 a null over one.
+    const Series list = with_nulls(
+        Series::list(dstd::Vector<std::int32_t>{0, 1, 1, 2}, i64s({7, 8})),
+        0b001);
+    const Series texts =
+        Series::list(dstd::Vector<std::int32_t>{0, 1}, make_string({"a"}));
+    for (const bool has_items : {false, true}) {
+        CAPTURE(has_items);
+        const dstd::Vector<std::int64_t> rows{-1, has_items ? 2 : 1};
+        const Series parts[] = {selection_over(list, rows),
+                                list.take(rows).materialize()};
+        for (const Series& part : parts) {
+            JoinedColumn joined("k");
+            joined.add(texts);
+            joined.add(part);
+            CHECK(joined.check().has_value() != has_items);
+        }
+    }
+}
+
+TEST_CASE("a null of a list of fixed size has items in any layout") {
+    using Rows = dstd::Vector<dstd::Vector<std::int64_t>>;
+    const Series pairs = make_fixed_size_list_i64(Rows{{7, 1}, {0, 7}});
+    const dstd::Vector<std::int64_t> rows{-1, -1};
+    for (const Rows& other : {Rows{{7, 1, 0}}, Rows{{}}}) {
+        CAPTURE(other.front().size());
+        const Series lists = make_fixed_size_list_i64(other);
+        const Series parts[] = {selection_over(lists, rows),
+                                lists.take(rows).materialize()};
+        for (const Series& part : parts) {
+            JoinedColumn joined("k");
+            joined.add(pairs);
+            joined.add(part);
+            CHECK(!joined.check().has_value());
+        }
+    }
+}

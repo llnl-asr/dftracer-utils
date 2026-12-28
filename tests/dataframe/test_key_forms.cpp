@@ -7,6 +7,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_parts_cursor.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
@@ -175,14 +176,19 @@ dstd::Result<DataFrame> drained(dstd::Span<const Series> keys, bool adopt) {
     return spiller.drain(*live, by_k());
 }
 
+// Each key column as one part. `declared` is the type of the key in the schema.
 class KeyParts : public Source {
    public:
-    explicit KeyParts(dstd::Span<const Series> keys) {
+    explicit KeyParts(dstd::Span<const Series> keys,
+                      TypeId declared = TypeId::Unknown)
+        : declared_(declared) {
         dstd::Vector<DataFrame> parts;
         for (const Series& key : keys) {
             DataFrame f;
             f.names.push_back(dstd::SharedString{"k"});
             f.columns.push_back(key.share());
+            f.names.push_back(dstd::SharedString{"x"});
+            f.columns.push_back(ones().slice(0, key.length()));
             parts.push_back(std::move(f));
         }
         parts_ =
@@ -191,7 +197,8 @@ class KeyParts : public Source {
 
     Schema schema() const override {
         Schema s;
-        s.fields.push_back(Field{"k", scalar(TypeId::Unknown), true});
+        s.fields.push_back(Field{"k", scalar(declared_), true});
+        s.fields.push_back(Field{"x", scalar(TypeId::Int64), true});
         return s;
     }
 
@@ -203,6 +210,7 @@ class KeyParts : public Source {
     }
 
    private:
+    TypeId declared_;
     dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
 };
 
@@ -211,8 +219,9 @@ dstd::Result<DataFrame> firsts(dstd::Span<const Series> keys, bool by_head,
     const LazyFrame all = LazyFrame::scan(dstd::make_shared<KeyParts>(keys))
                               .memory_budget(budget);
     return default_runtime()
-        .submit(
-            (by_head ? all.head_by(by_k(), 1) : all.unique(by_k())).collect())
+        .submit((by_head ? all.head_by(by_k(), 1) : all.unique(by_k()))
+                    .select(by_k())
+                    .collect())
         .get();
 }
 
@@ -272,6 +281,26 @@ void check_forms(const Pairs& apart, bool keys_only, Run run) {
 
 // Integers that no float holds beside floats, which any one type would round.
 const Pairs ROUNDED{"negative big", "big float", "big nan"};
+
+constexpr std::uint64_t LARGE_BUDGET = std::uint64_t{1} << 34;
+
+DataFrame frame_of(Series key) {
+    DataFrame f;
+    f.names.push_back(dstd::SharedString{"k"});
+    f.columns.push_back(std::move(key));
+    return f;
+}
+
+// The rows of `keys` with a value once they are one column.
+std::int64_t present(dstd::Span<const Series> keys) {
+    dstd::Vector<DataFrame> parts;
+    for (const Series& key : keys) parts.push_back(frame_of(key.share()));
+    dstd::Vector<const DataFrame*> refs;
+    for (const DataFrame& p : parts) refs.push_back(&p);
+    const Series all =
+        std::move(ok(concat(refs, ConcatHow::Diagonal)).columns[0]);
+    return all.length() - all.null_count();
+}
 
 }  // namespace
 
@@ -565,6 +594,179 @@ TEST_CASE("an aggregate on disk refuses the types that one state refuses") {
         }
     for (const Names& parts : {Names{"int", "text"}, Names{"json", "int"}})
         CHECK(message(parts, false, true).empty());
+}
+
+TEST_CASE("a pivot keeps one row a key and every digit of it") {
+    for (const std::uint64_t budget : {std::uint64_t{0}, LARGE_BUDGET}) {
+        CAPTURE(budget);
+        check_forms({}, true, [&](dstd::Span<const Series> keys) {
+            auto out =
+                default_runtime()
+                    .submit(LazyFrame::scan(dstd::make_shared<KeyParts>(keys))
+                                .memory_budget(budget)
+                                .pivot("k", "x", "x", "sum")
+                                .collect())
+                    .get();
+            if (!out) return out;
+            const Series n = out->columns[1].cast(TypeId::Int64).materialize();
+            std::int64_t total = 0;
+            for (std::int64_t r = 0; r < n.length(); ++r)
+                total += n.data<std::int64_t>()[r];
+            CHECK(total == present(keys));
+            out->names.resize(1);
+            out->columns.resize(1);
+            if (present(keys) == 3 * N) return out;
+            // A pivot leaves out the rows with no key.
+            dstd::Vector<DataFrame> parts;
+            parts.push_back(std::move(*out));
+            parts.push_back(frame_of(Series::nulls(TypeId::Int64, 1)));
+            return concat({{&parts[0], &parts[1]}}, concat_how_for(parts));
+        });
+    }
+}
+
+// Calls `fn` with three parts of each two forms, the first form twice, and the
+// JSON text of every row, by which equal keys are equal.
+template <class Fn>
+void each_pair(Fn fn) {
+    const dstd::Vector<Form> all = forms();
+    for (const Form& a : all)
+        for (const Form& b : all) {
+            // NaN and null are two keys with one JSON text.
+            if (a.name == "nan" && b.name == "null") continue;
+            if (a.name == "null" && b.name == "nan") continue;
+            const dstd::String pair = dstd::fmt<"{} {}">(a.name, b.name);
+            CAPTURE(pair);
+            dstd::Vector<Series> keys;
+            dstd::Vector<dstd::String> texts;
+            for (const Series* part : {&a.cells, &b.cells, &a.cells}) {
+                keys.push_back(part->share());
+                const Series text = ok(to_json_series(*part));
+                for (std::int64_t i = 0; i < N; ++i)
+                    texts.emplace_back(text.is_null(i)
+                                           ? dstd::StringView("null")
+                                           : text.string_at(i));
+            }
+            fn(pair, keys, texts);
+        }
+}
+
+TEST_CASE("a running count over a key finds equal keys of two types") {
+    for (const std::uint64_t budget : {memory::NO_SPILL_BUDGET, LARGE_BUDGET})
+        each_pair([&](dstd::StringView pair, dstd::Span<const Series> keys,
+                      dstd::Span<const dstd::String> texts) {
+            CAPTURE(budget);
+            dstd::Result<DataFrame> ran =
+                default_runtime()
+                    .submit(ok(LazyFrame::scan(dstd::make_shared<KeyParts>(
+                                                   keys, keys[0].type()))
+                                   .memory_budget(budget)
+                                   .group_by(by_k())
+                                   .transform(GroupwiseOp::CumCount))
+                                .collect())
+                    .get();
+            // Floats round the integers past 2^53 that share a double.
+            if (!ran && ROUNDED.contains(dstd::String(pair))) {
+                CHECK(budget == memory::NO_SPILL_BUDGET);
+                CHECK(ran.error().is(dstd::Condition::InvalidArgument));
+                return;
+            }
+            REQUIRE(ran.has_value());
+            const Series n =
+                ran->columns.back().cast(TypeId::Int64).materialize();
+            REQUIRE(n.length() == 3 * N);
+            dstd::Map<dstd::String, std::int64_t> seen;
+            for (std::int64_t r = 0; r < 3 * N; ++r) {
+                CAPTURE(r);
+                REQUIRE(n.data<std::int64_t>()[r] ==
+                        seen[texts[static_cast<std::size_t>(r)]]++);
+            }
+        });
+}
+
+TEST_CASE("dummies and duplicates find equal values of two types") {
+    each_pair([&](dstd::StringView pair, dstd::Span<const Series> keys,
+                  dstd::Span<const dstd::String> texts) {
+        const LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<KeyParts>(keys)).select(by_k());
+        dstd::Map<dstd::String, std::int64_t> rows;
+        for (const dstd::String& text : texts) ++rows[text];
+
+        const DataFrame twice =
+            ok(default_runtime().submit(plan.is_duplicated().collect()).get());
+        const Series flags =
+            twice.columns.back().cast(TypeId::Int64).materialize();
+        for (std::int64_t r = 0; r < 3 * N; ++r) {
+            CAPTURE(r);
+            REQUIRE((flags.data<std::int64_t>()[r] != 0) ==
+                    (rows[texts[static_cast<std::size_t>(r)]] > 1));
+        }
+
+        const DataFrame wide =
+            ok(default_runtime().submit(plan.to_dummies("k").collect()).get());
+        std::int64_t ones_in = 0;
+        for (const Series& c : wide.columns) {
+            const Series n = c.cast(TypeId::Int64).materialize();
+            for (std::int64_t r = 0; r < n.length(); ++r)
+                ones_in += n.data<std::int64_t>()[r];
+        }
+        // A NaN is null in a column of JSON, as numbers beside others are.
+        const bool is_json = std::ranges::any_of(
+            dstd::Vector<dstd::StringView>{"json", "bool", "text"},
+            [&](dstd::StringView form) {
+                return pair.find(form) != dstd::StringView::npos;
+            });
+        CHECK(ones_in == (is_json ? 3 * N - rows["null"] : present(keys)));
+    });
+}
+
+TEST_CASE("duplicates take an integer beside floats as a double") {
+    constexpr std::int64_t BIG = std::int64_t{1} << 53;
+    using test_types::ints;
+    const auto duplicated = [](dstd::Span<const Series> keys,
+                               std::uint64_t budget) {
+        const DataFrame out =
+            ok(default_runtime()
+                   .submit(LazyFrame::scan(dstd::make_shared<KeyParts>(keys))
+                               .select(by_k())
+                               .memory_budget(budget)
+                               .is_duplicated()
+                               .collect())
+                   .get());
+        return ints(out.columns.back().cast(TypeId::Int64).materialize());
+    };
+    using Flags = dstd::Vector<std::int64_t>;
+    for (const std::uint64_t budget :
+         {memory::NO_SPILL_BUDGET, LARGE_BUDGET, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        dstd::Vector<Series> keys;
+        keys.push_back(test_types::i64s({BIG, BIG + 1, 7}));
+        keys.push_back(test_types::i64s({7, BIG + 2}));
+        CHECK(duplicated(keys, budget) == Flags{0, 0, 1, 1, 0});
+        keys.push_back(test_types::f64s({0.5, 0.25}));
+        CHECK(duplicated(keys, budget) == Flags{1, 1, 1, 1, 0, 0, 0});
+        // Beside text the column is JSON, which keeps each digit.
+        const dstd::Vector<dstd::String> text{"[]"};
+        keys.push_back(Series::strings(text).as_json());
+        CHECK(duplicated(keys, budget) == Flags{0, 0, 1, 1, 0, 0, 0, 0});
+    }
+}
+
+TEST_CASE("the index of a pivot over JSON stays JSON") {
+    const dstd::Vector<dstd::String> text{"\"b\"", "1", "1"};
+    dstd::Vector<Series> keys;
+    keys.push_back(Series::strings(text).as_json());
+    for (const char* agg : {"sum", "first"}) {
+        CAPTURE(agg);
+        const DataFrame out =
+            ok(default_runtime()
+                   .submit(LazyFrame::scan(dstd::make_shared<KeyParts>(keys))
+                               .pivot("k", "x", "x", agg)
+                               .collect())
+                   .get());
+        CHECK(out.columns[0].is_json());
+        CHECK(out.num_rows() == 2);
+    }
 }
 
 TEST_CASE("the text of a number does not depend on where its parts meet") {

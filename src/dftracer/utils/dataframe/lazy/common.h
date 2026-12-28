@@ -22,6 +22,7 @@
 #include <dftracer/utils/dataframe/internal/expr_handle.h>  // expr_handle_wrap/unwrap
 #include <dftracer/utils/dataframe/internal/fingerprint.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/name_cache.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
@@ -1327,6 +1328,185 @@ class ProjectCursor : public Cursor {
    private:
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<std::size_t> pick_;
+};
+
+/// `rows` nulls for a key column that has no value there. A null has one key
+/// text whatever the type, so they need not have the type of the column.
+inline Series null_keys(std::int64_t rows) {
+    return Series::nulls(TypeId::Int8, rows);
+}
+
+/// `cols` with @ref null_keys for each that has no value in its `rows` rows.
+inline dstd::Vector<Series> key_cells(dstd::Span<const Series> cols,
+                                      std::int64_t rows) {
+    dstd::Vector<Series> out;
+    out.reserve(cols.size());
+    for (const Series& c : cols)
+        out.push_back(c.null_count() < rows ? c.share() : null_keys(rows));
+    return out;
+}
+
+/// The error of a key column with no key for its cells, also with none in it.
+inline dstd::Result<void> require_key(const JoinedColumn& c) {
+    const Series& like = c.like();
+    if (!like.valid() || has_cell_key(like.type())) return {};
+    return cell_key_error(like.type());
+}
+
+/// Whether an op reads the cells of a joined column or their key texts only.
+enum class JoinedFor : std::uint8_t { Cells, Keys };
+
+// Gives the first columns of each morsel as the whole input has them:
+// `joined[c]` took each part of column c.
+class JoinedCursor : public Cursor {
+   public:
+    JoinedCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<JoinedColumn> joined,
+                 JoinedFor use)
+        : in_(std::move(in)), joined_(std::move(joined)), use_(use) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        auto task = in_->next(max_rows);
+        auto m = co_await std::move(task).or_fail();
+        for (std::size_t c = 0; m && c < joined_.size(); ++c) {
+            if (!joined_[c].varies()) continue;
+            auto cells = converted(joined_[c], m->columns[c]);
+            if (!cells) co_return cells.error();
+            m->columns[c] = std::move(*cells);
+        }
+        co_return m;
+    }
+
+   private:
+    dstd::Result<Series> converted(const JoinedColumn& joined,
+                                   const Series& part) const {
+        const DataType type = joined.like().data_type();
+        if (part.data_type() == type) return part.share();
+        if (use_ == JoinedFor::Keys && has_cell_key(type.id) &&
+            part.null_count() == part.length())
+            return null_keys(part.length());
+        memory::Reservation room;
+        if (memory::explicit_hard_cap() != 0) {
+            const std::size_t need = spill::cast_bytes(part, joined.like());
+            room = memory::detail::current_pool().try_reserve(need);
+            if (!room)
+                return dstd::Unexpected(
+                    dstd::Error::from_format<"no memory for {} bytes of a "
+                                             "column that changes its type">(
+                        dstd::Condition::OutOfMemory, need));
+        }
+        return joined.cells(part);
+    }
+
+    dstd::UniquePtr<Cursor> in_;
+    dstd::Vector<JoinedColumn> joined_;
+    JoinedFor use_;
+};
+
+/// `in` with each column that changed its type as `joined` has it.
+inline dstd::UniquePtr<Cursor> as_joined(dstd::UniquePtr<Cursor> in,
+                                         dstd::Vector<JoinedColumn> joined,
+                                         JoinedFor use = JoinedFor::Cells) {
+    if (std::ranges::none_of(joined, &JoinedColumn::varies)) return in;
+    return dstd::make_unique<JoinedCursor>(std::move(in), std::move(joined),
+                                           use);
+}
+
+/// Whether a cell of `c`, a column of floats, is -0.0 or a null with its bits.
+inline bool may_have_minus_zero(const Series& c) {
+    const auto has = [&]<class T>(T minus_zero) {
+        const auto test = [&](const T* cells, std::int64_t n, const void*) {
+            T found = 0;
+            for (std::int64_t i = 0; i < n; ++i)
+                found |= T{cells[i] == minus_zero};
+            return found != 0;
+        };
+        return any_run<T>(*c.handle(), test);
+    };
+    switch (c.type()) {
+        case TypeId::Float16:
+            return has(std::uint16_t{0x8000});
+        case TypeId::Float32:
+            return has(std::uint32_t{1} << 31);
+        default:
+            return has(std::uint64_t{1} << 63);
+    }
+}
+
+// The distinct cells of a column with no nested values, over all its parts.
+class DistinctCells {
+   public:
+    explicit DistinctCells(dstd::StringView name) : joined_(name) {}
+
+    dstd::Result<void> add(const Series& part) {
+        joined_.add(part);
+        // Two types may hold one value in different bytes, so each has its own
+        // set, and equal cells of two of them meet in the joined column.
+        DataType type = part.data_type();
+        auto own = std::ranges::find(found_, type, &Found::type);
+        if (own == found_.end())
+            own = found_.insert(found_.end(), Found{std::move(type), {}, 0});
+        dstd::Vector<Series> one;
+        one.push_back(part.share());
+        dstd::Vector<std::int64_t> keep;
+        KeyRefusal refusal;
+        for (std::int64_t i = 0; i < part.length(); ++i)
+            if (!part.is_null(i) &&
+                own->seen.insert(row_key(one, i, refusal)).second)
+                keep.push_back(i);
+        if (is_float_id(part.type())) keep_zeros(part, own->zeros, keep);
+        if (refusal.refused()) return refusal.error();
+        if (!keep.empty()) cells_.push_back(part.take(keep));
+        return {};
+    }
+
+    const JoinedColumn& joined() const { return joined_; }
+    JoinedColumn take_joined() { return std::move(joined_); }
+    /// The cells found, with those of two types not yet compared.
+    dstd::Span<const Series> cells() const { return cells_; }
+
+    /// The distinct cells of the joined column, ascending and with no null, as
+    /// the eager ops have them. Invalid when no part had a value.
+    dstd::Result<Series> sorted() const {
+        if (auto one = joined_.check(); !one) return one.error();
+        if (cells_.empty()) return Series{};
+        dstd::Vector<Series> parts;
+        for (const Series& c : cells_) {
+            auto part = joined_.cells(c);
+            if (!part) return part.error();
+            parts.push_back(std::move(*part));
+        }
+        auto all = concat_columns(column_ptrs(parts));
+        if (!all) return all.error();
+        return all->drop_nulls().unique().materialize();
+    }
+
+   private:
+    // The two zeros of a float are one key, but two cells of a JSON column.
+    // `found` has a bit for each that is kept once there was a -0.0.
+    static void keep_zeros(const Series& part, std::uint8_t& found,
+                           dstd::Vector<std::int64_t>& keep) {
+        constexpr std::uint8_t PLUS = 1, MINUS = 2, BOTH = PLUS | MINUS;
+        if (found == 0 && !may_have_minus_zero(part)) return;
+        for (std::int64_t i = 0; found != BOTH && i < part.length(); ++i) {
+            if (part.is_null(i)) continue;
+            const double v = cell_f64(part.handle(), i);
+            const std::uint8_t zero = std::signbit(v) ? MINUS : PLUS;
+            if (v != 0 || (found & zero) != 0) continue;
+            found |= zero;
+            keep.push_back(i);
+        }
+    }
+
+    // The cells found in the parts of one type.
+    struct Found {
+        DataType type;
+        dstd::HashSet<dstd::String> seen;
+        std::uint8_t zeros = 0;
+    };
+
+    JoinedColumn joined_;
+    dstd::Vector<Found> found_;
+    dstd::Vector<Series> cells_;
 };
 
 // Reads contiguous chunks off an in-memory frame as zero-copy offset views.

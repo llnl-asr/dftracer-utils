@@ -813,6 +813,10 @@ dftu_series* dftu_series_mark_json(const dftu_series* col) {
     if (!col || col->type != TypeId::String) return nullptr;
     auto* out = new dftu_series(*col);
     out->set_json(true);
+    // A base and a chunk hold the whole type of the column over them.
+    for (dftu_nested& layer : out->nested)
+        if (dftu_series* marked = dftu_series_mark_json(layer.series.get()))
+            layer.series = adopt_series(marked);
     return out;
 }
 

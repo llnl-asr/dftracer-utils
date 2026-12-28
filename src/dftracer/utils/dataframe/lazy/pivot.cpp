@@ -212,8 +212,8 @@ class PivotCursor : public EndingCursor {
         const int ci = *on_at;
         const int vi = *values_at;
 
-        dstd::HashSet<dstd::String> seen;
-        dstd::Vector<Series> distinct;
+        JoinedColumn index_parts(index_), value_parts(values_);
+        DistinctCells distinct(on_);
         for (;;) {
             auto task = first_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
@@ -221,12 +221,8 @@ class PivotCursor : public EndingCursor {
             const Series& ic = m->columns[static_cast<std::size_t>(ii)];
             const Series& oc = m->columns[static_cast<std::size_t>(ci)];
             const Series& vc = m->columns[static_cast<std::size_t>(vi)];
-            if (!index_proto_.valid()) {
-                const dstd::Vector<std::int64_t> null_row{-1};
-                index_proto_ = ic.take(null_row);
-                on_proto_ = oc.take(null_row);
-                value_proto_ = vc.take(null_row);
-            }
+            index_parts.add(ic);
+            value_parts.add(vc);
             // A new pivot value keeps its key and a copy of its cell.
             auto distinct_room = admit([&] {
                 constexpr std::size_t KEY_COPIES = 2;
@@ -236,7 +232,7 @@ class PivotCursor : public EndingCursor {
                                         sizeof(dstd::String)));
             });
             if (!distinct_room) co_return distinct_room.error();
-            auto distinct_ok = distinct_into(oc, seen, distinct);
+            auto distinct_ok = distinct.add(oc);
             if (!distinct_ok) co_return distinct_ok;
             // The heap counts the new keys now.
             distinct_room->release();
@@ -293,7 +289,19 @@ class PivotCursor : public EndingCursor {
         }
         gov_.settle();
         first_.reset();
-        if (!index_proto_.valid() && fields_.size() == 3) {
+        for (const JoinedColumn* c : {&index_parts, &value_parts})
+            if (auto one = c->check(); !one) co_return one.error();
+        if (const Series& on = distinct.joined().like();
+            on.valid() && !is_orderable_type(on.type()))
+            co_return invalid_argument<
+                "pivot: columns column '{}' has type '{}' with no per-row "
+                "value to key on">(on_, type_name(on.type()));
+        if (index_parts.like().valid()) {
+            const dstd::Vector<std::int64_t> null_row{-1};
+            index_proto_ = index_parts.like().take(null_row);
+            on_proto_ = distinct.joined().like().take(null_row);
+            value_proto_ = value_parts.like().take(null_row);
+        } else if (fields_.size() == 3) {
             // No row came in: take the types from the plan when it has them.
             auto index = null_column_of(fields_[0], 1, "pivot", "no row");
             if (!index) co_return index.error();
@@ -314,7 +322,7 @@ class PivotCursor : public EndingCursor {
         // its string heads, a node in the map and in the set, the unique
         // sort's index and the text of a number label.
         memory::Reservation uniq_room;
-        if (!distinct.empty()) {
+        if (!distinct.cells().empty()) {
             auto room = admit([&] {
                 constexpr std::size_t DISTINCT_COPIES = 7;
                 constexpr std::size_t MAP_NODE_BYTES = 32;
@@ -328,7 +336,7 @@ class PivotCursor : public EndingCursor {
                     SORT_INDEX_BYTES + LABEL_COPIES * NUMBER_LABEL_BYTES;
                 std::size_t bytes = 0;
                 std::size_t values = 0;
-                for (const Series& d : distinct) {
+                for (const Series& d : distinct.cells()) {
                     bytes = dstd::bits::add_sat(bytes, spill::flat_bytes(d));
                     values = dstd::bits::add_sat(
                         values, static_cast<std::size_t>(d.length()));
@@ -340,11 +348,9 @@ class PivotCursor : public EndingCursor {
             if (!room) co_return room.error();
             uniq_room = std::move(*room);
         }
-        if (!distinct.empty()) {
-            auto all = concat_columns(column_ptrs(distinct));
-            if (!all) co_return all.error();
-            uniq_col_ = all->drop_nulls().unique().materialize();
-        }
+        auto on_values = distinct.sorted();
+        if (!on_values) co_return on_values.error();
+        uniq_col_ = std::move(*on_values);
         // Every pivot value null: no value columns, as in the eager pivot.
         const std::int64_t C = uniq_col_.valid() ? uniq_col_.length() : 0;
         dstd::Vector<Series> one;
@@ -383,7 +389,13 @@ class PivotCursor : public EndingCursor {
         // eager op does: the stable sort keeps each index value's rows in
         // input order and widen picks the row. A group-by first skips nulls.
         first_only_ = agg_ == "first";
-        dstd::UniquePtr<Cursor> cells = std::move(*reader);
+        // From here on each column has one type, the one of the eager op.
+        dstd::Vector<JoinedColumn> columns;
+        columns.push_back(std::move(index_parts));
+        columns.push_back(distinct.take_joined());
+        columns.push_back(std::move(value_parts));
+        dstd::UniquePtr<Cursor> cells =
+            as_joined(std::move(*reader), std::move(columns));
         dstd::Vector<dstd::String> cell_names{i_name, o_name, v_name};
         memory::detail::Scope scope{gov_.run()};
         if (!first_only_ && agg_ != "last") {
@@ -448,7 +460,10 @@ class PivotCursor : public EndingCursor {
         dstd::Vector<std::int64_t> cell_src;
         dstd::String prev;
         std::size_t occupied = 0;
+        // A NaN is null in an index that joined to JSON.
+        const bool has_null_index = ic.null_count() > 0;
         for (std::int64_t i = 0; i < rows; ++i) {
+            if (has_null_index && ic.is_null(i)) continue;
             {
                 dstd::String key = row_key(ione, i, refusal);
                 if (first_row.empty() || key != prev) {
@@ -544,12 +559,15 @@ class PivotCursor : public EndingCursor {
         return MorselResult(morsel_of(std::move(out)));
     }
 
-    // The rows `at` of `src`, cast to the type of `like` when it is known.
+    // The rows `at` of `src`, cast to the type of `like` when it is known. A
+    // group-by gives the first value of a JSON column as plain text.
     static Series take_as(const Series& src, dstd::Span<const std::int64_t> at,
                           const Series& like) {
         Series out = src.take(at).materialize();
         if (like.valid() && out.type() != like.type())
             out = out.cast(like.type());
+        if (like.valid() && like.is_json() && !out.is_json())
+            out = out.as_json();
         return out;
     }
 
@@ -582,22 +600,6 @@ class PivotCursor : public EndingCursor {
                                          : value_out_.share());
         }
         return MorselResult(morsel_of(std::move(out)));
-    }
-
-    // Append the first-occurrence non-null cells of `col` to `chunks`.
-    static dstd::Result<void> distinct_into(const Series& col,
-                                            dstd::HashSet<dstd::String>& seen,
-                                            dstd::Vector<Series>& chunks) {
-        dstd::Vector<Series> one;
-        one.push_back(col.share());
-        dstd::Vector<std::int64_t> keep;
-        KeyRefusal refusal;
-        for (std::int64_t i = 0; i < col.length(); ++i)
-            if (!col.is_null(i) && seen.insert(row_key(one, i, refusal)).second)
-                keep.push_back(i);
-        if (refusal.refused()) return refusal.error();
-        if (!keep.empty()) chunks.push_back(col.take(keep));
-        return {};
     }
 
     Governor gov_{"pivot"};

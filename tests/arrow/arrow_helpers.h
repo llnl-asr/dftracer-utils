@@ -15,9 +15,11 @@
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <nanoarrow/nanoarrow.h>
+#include <testing_utilities.h>
 
 #include <cstdint>
 #include <initializer_list>
@@ -47,7 +49,12 @@ inline DataFrame sample_frame(std::int64_t rows) {
                     Series::flat_f64(b.data(), rows));
 }
 
-inline dstd::Path temp_path(dstd::StringView name) { return dstd::Path{name}; }
+/// A path for the file `name` in a folder of this process that goes when the
+/// process ends.
+inline dstd::Path temp_path(dstd::StringView name) {
+    static const dstd::TempDir dir = dftu_utils_test::make_temp_dir("arrow-");
+    return dir.path() / name;
+}
 
 /// A file `name` that holds one record batch per frame; returns its path.
 inline dstd::Path write_ipc_file(dstd::StringView name,

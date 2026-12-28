@@ -847,6 +847,14 @@ TEST_CASE("arrow stream: importing a LazyFrame pulls only on collect") {
     CHECK_FALSE(default_runtime().submit(std::move(again)).get().has_value());
 }
 
+TEST_CASE("arrow stream: an imported LazyFrame counts the rows of a batch") {
+    ArrowArrayStream stream{};
+    REQUIRE(to_arrow_stream(sample_frame(3), &stream).has_value());
+    auto plan = lazyframe_from_arrow_stream(&stream);
+    REQUIRE(plan.has_value());
+    CHECK(run(plan->slice(1, 5).collect()).num_rows() == 2);
+}
+
 TEST_CASE("arrow stream: a null stream is an error") {
     CHECK_FALSE(series_from_arrow_stream(nullptr).has_value());
     CHECK_FALSE(dataframe_from_arrow_stream(nullptr).has_value());

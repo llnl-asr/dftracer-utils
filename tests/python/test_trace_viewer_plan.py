@@ -92,6 +92,8 @@ class TestDuqlPipeline:
             tv.duql(self.QUERY, min={"a": 1}, n=3)
         with pytest.raises(DFTUtilsValueError, match=r"\$min holds a list"):
             tv.duql(self.QUERY, min=[1], n=3)
+        with pytest.raises(OverflowError):
+            tv.duql(self.QUERY, min=-(2**70), n=3)
 
     def test_stage_of_a_later_release(self, tv):
         with pytest.raises(DFTUtilsValueError, match="Unknown function 'myplug.sessions'"):

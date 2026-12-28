@@ -6,12 +6,18 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/json_value.h>
+#include <dftracer/utils/json/parser.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <doctest/doctest.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -55,6 +61,32 @@ void check_repairs(dstd::Span<const Repair> cases) {
         CHECK(field(v, "b").as_int() == 1);
     }
 }
+
+/// `text` in the last bytes of a page that an unreadable page follows, so a
+/// read past its end faults.
+class AtPageEnd {
+   public:
+    explicit AtPageEnd(dstd::StringView text)
+        : page_(static_cast<std::size_t>(sysconf(_SC_PAGESIZE))),
+          size_(text.size()) {
+        void* map = mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        REQUIRE(map != MAP_FAILED);
+        base_ = static_cast<char*>(map);
+        REQUIRE(mprotect(base_ + page_, page_, PROT_NONE) == 0);
+        std::memcpy(base_ + page_ - size_, text.data(), size_);
+    }
+    AtPageEnd(const AtPageEnd&) = delete;
+    AtPageEnd& operator=(const AtPageEnd&) = delete;
+    ~AtPageEnd() { munmap(base_, 2 * page_); }
+
+    dstd::StringView view() const { return {base_ + page_ - size_, size_}; }
+
+   private:
+    std::size_t page_;
+    std::size_t size_;
+    char* base_ = nullptr;
+};
 
 }  // namespace
 
@@ -481,6 +513,12 @@ TEST_CASE("member names decode and are read many times") {
 
 TEST_CASE("escaped strings decode") {
     Document doc;
+    Value edges = root(doc, R"({"a":"\ud800\udc00","b":"\udbff\udfff",)"
+                            R"("c":"\ue000\ufffd","d":"\udc00\udc00"})");
+    CHECK(field(edges, "a").as_string() == "\xf0\x90\x80\x80");
+    CHECK(field(edges, "b").as_string() == "\xf4\x8f\xbf\xbf");
+    CHECK(field(edges, "c").as_string() == "\xee\x80\x80\xef\xbf\xbd");
+    CHECK(field(edges, "d").as_string() == R"(\udc00\udc00)");
     Value v = root(
         doc, "{\"s\":\"a\\\"b\\\\c\\nd\\u00e9\",\"k\\\"ey\":1,\"\\u0041\":2}");
     CHECK(field(v, "s").as_string() == "a\"b\\c\nd\xc3\xa9");
@@ -746,6 +784,40 @@ TEST_CASE("refused_number gives the double of a number simdjson refuses") {
         CAPTURE(bad);
         CHECK_FALSE(refused_number(bad).has_value());
     }
+}
+
+TEST_CASE("a number or a path is read only up to the end of its view") {
+    using json::detail::refused_number;
+    const double inf = std::numeric_limits<double>::infinity();
+    const dstd::String digits = "1" + dstd::String(400, '0');
+    const dstd::String dotted = digits + ".";
+    const dstd::String exponent = digits + "e";
+    CHECK_FALSE(refused_number(dstd::StringView("-5").substr(0, 1)));
+    for (const auto& text : {dotted, exponent}) {
+        const auto cut = dstd::StringView(text).substr(0, digits.size());
+        CHECK(refused_number(cut) == inf);
+    }
+
+    const AtPageEnd cut_exponent("1e");
+    CHECK_FALSE(refused_number(cut_exponent.view()));
+
+    simdjson::dom::parser parser;
+    const simdjson::padded_string text(dstd::StringView(R"({"a":[7]})"));
+    const json::JsonValue root(parser.parse(text).value());
+    const AtPageEnd open_index("a[0");
+    // A read past the view would end the process.
+    (void)root.at(open_index.view());
+}
+
+TEST_CASE("a JsonParser that rewinds visits every field again") {
+    json::JsonParser parser;
+    REQUIRE(parser.parse(R"({"x":1,"y":2})"));
+    dstd::String names;
+    const auto add = [&](dstd::StringView name, auto&) { names += name; };
+    parser.for_each_field(add);
+    parser.rewind();
+    parser.for_each_field(add);
+    CHECK(names == "xyxy");
 }
 
 TEST_CASE("a string with an invalid escape reads as its raw text") {

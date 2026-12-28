@@ -539,9 +539,12 @@ TEST_CASE("an aggregate on disk refuses the types that one state refuses") {
         return Series::strings(dstd::Span<const dstd::StringView>(&v, 1));
     };
     const std::int64_t number = 42;
+    const dstd::Span<const std::int64_t> one(&number, 1);
     const auto kind = [&](dstd::StringView name) {
-        return name == "int"      ? Series::flat_i64(&number, 1)
-               : name == "time"   ? Series::flat(TypeId::Timestamp, &number, 1)
+        return name == "int"    ? Series::flat_i64(&number, 1)
+               : name == "time" ? Series::flat(TypeId::Timestamp, &number, 1)
+               : name == "milli"
+                   ? test_types::make_timestamp(one, TimeUnit::Milli)
                : name == "binary" ? text("\1\2").cast(TypeId::Binary)
                : name == "json"   ? text("[1]").as_json()
                                   : text("abc");
@@ -579,8 +582,9 @@ TEST_CASE("an aggregate on disk refuses the types that one state refuses") {
     };
     for (const Names& parts :
          {Names{"int", "binary"}, Names{"binary", "int"}, Names{"json", "time"},
-          Names{"time", "json"}, Names{"text", "time"},
-          Names{"int", "text", "binary"}, Names{"int", "text", "time"}})
+          Names{"time", "json"}, Names{"text", "time"}, Names{"time", "milli"},
+          Names{"int", "time"}, Names{"int", "text", "binary"},
+          Names{"int", "text", "time"}})
         for (const bool as_key : {false, true}) {
             CAPTURE(parts.front());
             CAPTURE(parts.back());

@@ -2572,8 +2572,33 @@ void bool_field_meets(AggState& st, std::size_t fj, TypeId t) {
         st.field_type[fj] = TypeId::Int64;
 }
 
-bool same_key_form(const AggState& a, std::size_t k, TypeId t, bool json) {
-    return a.key_type[k] == t && json_key(a, k) == json;
+// Whether a raw value of type `t` says nothing without its unit or scale.
+bool has_unit(TypeId t) {
+    return is_temporal_type(t) || t == TypeId::Decimal128 ||
+           t == TypeId::Decimal256;
+}
+
+bool same_unit(const DataType& a, const DataType& b) {
+    if (a.id != b.id) return !has_unit(a.id) && !has_unit(b.id);
+    return a.time_unit() == b.time_unit() &&
+           a.timezone_id() == b.timezone_id() &&
+           a.decimal_scale() == b.decimal_scale();
+}
+
+// The type of key k of `st`, as far as the raw values depend on it.
+DataType key_unit(const AggState& st, std::size_t k) {
+    DataType t = scalar(st.key_type[k]);
+    if (k < st.key_time_unit.size()) t.set_time_unit(st.key_time_unit[k]);
+    if (k < st.key_timezone.size()) t.set_timezone(st.key_timezone[k]);
+    if (k < st.key_decimal_scale.size())
+        t.set_decimal(st.key_decimal_precision[k], st.key_decimal_scale[k]);
+    t.set_json(json_key(st, k));
+    return t;
+}
+
+bool same_key_form(const AggState& a, std::size_t k, const DataType& t) {
+    return a.key_type[k] == t.id && json_key(a, k) == t.is_json() &&
+           (!has_unit(t.id) || same_unit(key_unit(a, k), t));
 }
 
 bool same_field_form(const AggState& a, const AggState& b, std::size_t fj) {
@@ -2620,8 +2645,7 @@ RawForm raw_meet(RawForm a, RawForm b) {
 
 bool same_forms(const AggState& a, const AggState& b) {
     for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k)
-        if (seeded_key_differs(a, b, k) ||
-            !same_key_form(a, k, b.key_type[k], json_key(b, k)))
+        if (seeded_key_differs(a, b, k) || !same_key_form(a, k, key_unit(b, k)))
             return false;
     for (std::size_t vc = 0;
          vc < std::min(a.raw_form.size(), b.raw_form.size()); ++vc) {
@@ -2958,6 +2982,242 @@ dstd::Result<void> meet_part_ints(dstd::Span<AggState* const> parts,
     return {};
 }
 
+dstd::Result<void> unit_clash(dstd::StringView what, std::size_t at, TypeId a,
+                              TypeId b) {
+    return common::make_error<
+        "group_by: {} column {} is {} in one part and {} (or another unit, "
+        "zone or scale) in another">(common::ErrorCode::InvalidArgument, what,
+                                     at, type_name(a), type_name(b));
+}
+
+// Whether key k of `st` holds values that cannot sit beside those of `t`.
+bool key_unit_clash(const AggState& st, std::size_t k, const DataType& t) {
+    if (st.key_type[k] == TypeId::Unknown || t.id == TypeId::Unknown)
+        return false;
+    return (has_unit(st.key_type[k]) || has_unit(t.id)) &&
+           !same_unit(key_unit(st, k), t) && !key_blank(st, k);
+}
+
+// Notes that the values of dyn name `id` come in type `now`, Unknown for none.
+dstd::Result<void> meet_dyn_type(AggState& st, std::uint32_t id,
+                                 const DataType& now) {
+    if (now.id == TypeId::Unknown) return {};
+    if (id >= st.dyn_type.size()) st.dyn_type.resize(st.dyn_names.size());
+    DataType& held = st.dyn_type[id];
+    if (held.id == TypeId::Unknown) held = now;
+    if (same_unit(held, now)) return {};
+    return common::make_error<
+        "group_by: argument '{}' is {} in one part and {} (or another unit, "
+        "zone or scale) in another">(common::ErrorCode::InvalidArgument,
+                                     st.dyn_name(id), type_name(held.id),
+                                     type_name(now.id));
+}
+
+// Notes the type of each value column of a batch that an aggregate reads, and
+// refuses one of another unit than the batches before it. count_valid reads no
+// value, so it takes any, and set_union has meet_set_items.
+dstd::Result<void> meet_units(AggState& st,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values) {
+    const auto blank = [](const Series& c) {
+        return c.null_count() == c.length();
+    };
+    if (st.inited)
+        for (std::size_t k = 0; k < st.nkeys && k < keys.size(); ++k)
+            if (key_unit_clash(st, k, keys[k]->data_type()) && !blank(*keys[k]))
+                return unit_clash("key", k, st.key_type[k], keys[k]->type());
+    st.value_type.resize(std::max(st.value_type.size(), values.size()));
+    const auto meet = [&](std::int32_t vc) -> dstd::Result<void> {
+        if (vc < 0 || values[static_cast<std::size_t>(vc)] == nullptr)
+            return {};
+        const Series& c = *values[static_cast<std::size_t>(vc)];
+        DataType& held = st.value_type[static_cast<std::size_t>(vc)];
+        DataType now = c.data_type();
+        if (held.id != TypeId::Unknown && same_unit(held, now)) return {};
+        if (now.id == TypeId::Unknown || blank(c)) return {};
+        if (held.id != TypeId::Unknown)
+            return unit_clash("value", static_cast<std::size_t>(vc), held.id,
+                              now.id);
+        held = std::move(now);
+        return {};
+    };
+    for (const AggSpec& sp : st.specs) {
+        if (sp.op == AggOp::Count || sp.op == AggOp::CountValid ||
+            sp.op == AggOp::SetUnion)
+            continue;
+        if (dstd::Result<void> r = meet(sp.value_col); !r) return r;
+        if (agg_uses_by_col(sp.op))
+            if (dstd::Result<void> r = meet(sp.by_col); !r) return r;
+        for (const std::int32_t arg : sp.args)
+            if (dstd::Result<void> r = meet(arg); !r) return r;
+    }
+    return {};
+}
+
+// The type whose text a typed set keeps for an element of type `t`.
+TypeId set_text_type(TypeId t) {
+    if (int_type(t)) return TypeId::Int64;
+    if (is_float_id(t) && t != TypeId::Float32) return TypeId::Float64;
+    return narrow_varwidth_type(t);
+}
+
+// Whether `holds` is true for an element of rows [begin, end) of `values`: its
+// cells, or the items `items` of its lists.
+template <class F>
+bool any_set_item(const Series& values, const Series& items, std::int64_t begin,
+                  std::int64_t end, const F& holds) {
+    const TypeId t = values.type();
+    for (std::int64_t i = begin; i < end; ++i) {
+        if (values.is_null(i)) continue;
+        if (!set_is_list(t)) {
+            if (holds(i)) return true;
+            continue;
+        }
+        const bool wide = t == TypeId::LargeList;
+        const std::int64_t hi =
+            wide ? values.offsets64()[i + 1] : values.offsets()[i + 1];
+        for (std::int64_t k = wide ? values.offsets64()[i]
+                                   : values.offsets()[i];
+             k < hi; ++k)
+            if (!items.is_null(k) && holds(k)) return true;
+    }
+    return false;
+}
+
+// Whether every value of set slot `slot` of `st` is an integer of `dom`.
+bool set_fits(const AggState& st, std::size_t slot, FieldStatDomain dom) {
+    for (std::size_t i = slot; i < st.sets.size(); i += st.n_set)
+        for (const dstd::StringView v : st.sets[i])
+            if (dom == FieldStatDomain::U64
+                    ? !dstd::from_chars<std::uint64_t>(v)
+                    : !dstd::from_chars<std::int64_t>(v))
+                return false;
+    return true;
+}
+
+bool set_blank(const AggState& st, std::size_t slot) {
+    for (std::size_t i = slot; i < st.sets.size(); i += st.n_set)
+        if (!st.sets[i].empty()) return false;
+    return true;
+}
+
+// Brings the typed set of spec `s` to the elements of rows [begin, end) of
+// `values`, whose lists hold `items`. The set takes their type when it has no
+// value yet, or when only their integer domain holds both.
+dstd::Result<void> meet_set_items(AggState& st, std::size_t s,
+                                  const Series& values, const Series& items,
+                                  std::int64_t begin, std::int64_t end) {
+    const auto slot = static_cast<std::size_t>(st.spec_set[s]);
+    DataType& held = st.set_elem_type[slot];
+    const bool is_list = set_is_list(values.type());
+    const Series& read = is_list ? items : values;
+    const DataType now = read.data_type();
+    bool fits = false;
+    if (set_text_type(held.id) == set_text_type(now.id) &&
+        same_unit(held, now)) {
+        const FieldStatDomain dom = col_domain(now.id);
+        if (!int_type(now.id) || dom == col_domain(held.id)) return {};
+        const auto past_held = [&](std::int64_t i) {
+            return dom == FieldStatDomain::U64 ? read_u64(read, i) >> 63 != 0
+                                               : read_i64(read, i) < 0;
+        };
+        if (!any_set_item(values, items, begin, end, past_held)) return {};
+        fits = set_fits(st, slot, dom);
+    } else {
+        if (!any_set_item(values, items, begin, end,
+                          [](std::int64_t) { return true; }))
+            return {};
+        fits = set_blank(st, slot);
+    }
+    if (!fits)
+        return common::make_error<
+            "set_union: aggregate '{}' reads {} in one part and {} (or "
+            "another unit, zone or scale) in another">(
+            common::ErrorCode::InvalidArgument, st.specs[s].out,
+            type_name(held.id), type_name(now.id));
+    held = now;
+    st.specs[s].param = 1.0 + static_cast<double>(now.id);
+    return {};
+}
+
+// Brings the sets of partials `held`, whose first is `into`, and of `other` to
+// one element type, which `into` keeps. Their scalar columns are in one form.
+dstd::Result<void> meet_sets(AggState& into,
+                             dstd::Span<const AggState* const> held,
+                             const AggState& other) {
+    for (std::size_t s = 0; s < std::min(into.specs.size(), other.specs.size());
+         ++s) {
+        if (into.spec_set[s] < 0) continue;
+        const auto slot = static_cast<std::size_t>(into.spec_set[s]);
+        // A typed set holds raw values and an untyped one their text.
+        if (set_typed(into.specs[s]) != set_typed(other.specs[s]))
+            return common::make_error<
+                "agg_merge: set_union '{}' is typed in one partial and "
+                "untyped in the other">(common::ErrorCode::InvalidArgument,
+                                        into.specs[s].out);
+        if (into.specs[s].param < 2.0 || other.specs[s].param < 2.0 ||
+            slot >= other.set_elem_type.size())
+            continue;
+        DataType& a = into.set_elem_type[slot];
+        const DataType& b = other.set_elem_type[slot];
+        if (a == b || set_blank(other, slot)) continue;
+        const bool ints = int_type(a.id) && int_type(b.id);
+        if (ints
+                ? col_domain(a.id) == col_domain(b.id) ||
+                      set_fits(other, slot, col_domain(a.id))
+                : !has_unit(a.id) && set_text_type(a.id) == set_text_type(b.id))
+            continue;
+        const bool fits =
+            std::all_of(held.begin(), held.end(), [&](const AggState* st) {
+                return ints ? set_fits(*st, slot, col_domain(b.id))
+                            : set_blank(*st, slot);
+            });
+        if (!fits)
+            return common::make_error<
+                "agg_merge: set_union '{}' holds {} in one partial and {} (or "
+                "another unit, zone or scale) in the other">(
+                common::ErrorCode::InvalidArgument, into.specs[s].out,
+                type_name(a.id), type_name(b.id));
+        a = b;
+        into.specs[s].param = other.specs[s].param;
+    }
+    return {};
+}
+
+// The same for two partials of one aggregate.
+dstd::Result<void> meet_units(AggState& into, const AggState& other) {
+    for (std::size_t k = 0; k < std::min(into.nkeys, other.nkeys); ++k)
+        if (key_unit_clash(into, k, key_unit(other, k)) && !key_blank(other, k))
+            return unit_clash("key", k, into.key_type[k], other.key_type[k]);
+    into.value_type.resize(
+        std::max(into.value_type.size(), other.value_type.size()));
+    for (std::size_t vc = 0; vc < other.value_type.size(); ++vc) {
+        const DataType& now = other.value_type[vc];
+        DataType& held = into.value_type[vc];
+        if (now.id == TypeId::Unknown) continue;
+        if (held.id == TypeId::Unknown)
+            held = now;
+        else if (!same_unit(held, now))
+            return unit_clash("value", vc, held.id, now.id);
+    }
+    if (other.dyn_type.empty()) return {};
+    const dstd::Vector<std::uint32_t> ids = into.dyn_remap(other);
+    for (std::size_t i = 0; i < other.dyn_type.size(); ++i)
+        if (dstd::Result<void> r =
+                meet_dyn_type(into, ids[i], other.dyn_type[i]);
+            !r)
+            return r;
+    return {};
+}
+
+// Whether a value column of the type of field fj of `st` has its unit too.
+bool same_field_unit(const AggState& st, std::size_t fj, const Series& c) {
+    if (!is_timed_type(c.type())) return true;
+    const DataType t = c.data_type();
+    return t.time_unit() == st.field_time_unit[fj] &&
+           t.timezone() == st.field_timezone[fj];
+}
+
 // `st` widened to take this batch, and the batch columns that must change
 // form to match it in `own`, pointed at by `wide_keys` and `wide_values`
 // (left empty when none does). A side that holds no value takes the other's
@@ -2983,7 +3243,7 @@ dstd::Result<void> widen_to_batch(AggState& st,
     for (std::size_t k = 0; k < st.nkeys && k < keys.size(); ++k) {
         const Series& c = *keys[k];
         const TypeId t = c.type();
-        if (same_key_form(st, k, t, c.is_json()) || t == TypeId::Unknown ||
+        if (same_key_form(st, k, c.data_type()) || t == TypeId::Unknown ||
             blank(c))
             continue;
         if (key_blank(st, k)) {
@@ -3015,7 +3275,8 @@ dstd::Result<void> widen_to_batch(AggState& st,
         if (vc >= values.size() || values[vc] == nullptr) continue;
         const Series& c = *values[vc];
         const TypeId t = c.type();
-        if ((t == st.field_type[fj] && c.is_json() == json_field(st, fj)) ||
+        if ((t == st.field_type[fj] && c.is_json() == json_field(st, fj) &&
+             same_field_unit(st, fj, c)) ||
             t == TypeId::Unknown || fj >= st.field_is_str.size() ||
             fj >= st.field_domain.size() || blank(c))
             continue;
@@ -3082,7 +3343,7 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
             key_to_text(b, k);
             continue;
         }
-        if (same_key_form(a, k, b.key_type[k], json_key(b, k))) continue;
+        if (same_key_form(a, k, key_unit(b, k))) continue;
         const bool a_blank = key_blank(a, k);
         const bool b_blank = key_blank(b, k);
         if (a_blank != b_blank) {
@@ -3168,7 +3429,7 @@ dstd::Result<void> meet_json(dstd::Span<AggState* const> parts) {
     const AggState& front = *parts[0];
     for (std::size_t k = 0; k < front.nkeys; ++k) {
         if (std::all_of(parts.begin(), parts.end(), [&](const AggState* p) {
-                return same_key_form(front, k, p->key_type[k], json_key(*p, k));
+                return same_key_form(front, k, key_unit(*p, k));
             }))
             continue;
         const AggState* first = nullptr;
@@ -3400,6 +3661,15 @@ void PartForms::put_kind(dstd::Vector<dstd::Vector<Kind>>& kinds,
         kinds[at].push_back(kind);
 }
 
+void PartForms::put_unit(dstd::Vector<dstd::Vector<DataType>>& units,
+                         std::size_t at, const DataType& type) {
+    if (type.id == TypeId::Unknown) return;
+    if (units.size() <= at) units.resize(at + 1);
+    dstd::Vector<DataType>& seen = units[at];
+    if (seen.empty() || (seen.size() == 1 && !same_unit(seen[0], type)))
+        seen.push_back(type);
+}
+
 dstd::Result<void> PartForms::check_types(const AggState& st) const {
     // The first two kinds of a key or a field that one state refuses to hold.
     const auto clash = [](dstd::Span<const Kind> kinds, auto is_text,
@@ -3426,6 +3696,14 @@ dstd::Result<void> PartForms::check_types(const AggState& st) const {
     for (std::size_t fj = 0; fj < field_kinds_.size(); ++fj)
         if (clash(field_kinds_[fj], is_text, text_field_ops(st, fj)))
             return field_clash(st, fj);
+    for (std::size_t k = 0; k < key_units_.size(); ++k)
+        if (key_units_[k].size() > 1)
+            return unit_clash("key", k, key_units_[k][0].id,
+                              key_units_[k][1].id);
+    for (std::size_t vc = 0; vc < value_units_.size(); ++vc)
+        if (value_units_[vc].size() > 1)
+            return unit_clash("value", vc, value_units_[vc][0].id,
+                              value_units_[vc][1].id);
     return {};
 }
 
@@ -3436,7 +3714,10 @@ void PartForms::add(const AggState& st) {
             put_key(k, HeldNull);
         if (key_blank(st, k)) continue;
         const TypeId t = st.key_type[k];
-        if (key_typed(st, k)) put_kind(key_kinds_, k, {t, json_key(st, k)});
+        if (key_typed(st, k)) {
+            put_kind(key_kinds_, k, {t, json_key(st, k)});
+            put_unit(key_units_, k, key_unit(st, k));
+        }
         if (st.key_is_bytes[k] != 0) {
             put_key(k, HeldBytes | (json_key(st, k)     ? HeldJson
                                     : !key_typed(st, k) ? HeldSeeded
@@ -3485,6 +3766,8 @@ void PartForms::add(const AggState& st) {
     }
     for (std::size_t vc = 0; vc < st.raw_form.size(); ++vc)
         put_raw(vc, st.raw_form[vc], field_reads(st, vc));
+    for (std::size_t vc = 0; vc < st.value_type.size(); ++vc)
+        put_unit(value_units_, vc, st.value_type[vc]);
 }
 
 void PartForms::add(std::size_t k, const Series& c) {
@@ -3506,6 +3789,12 @@ void PartForms::add(const PartForms& other) {
     for (std::size_t fj = 0; fj < other.field_kinds_.size(); ++fj)
         for (const Kind kind : other.field_kinds_[fj])
             put_kind(field_kinds_, fj, kind);
+    for (std::size_t k = 0; k < other.key_units_.size(); ++k)
+        for (const DataType& type : other.key_units_[k])
+            put_unit(key_units_, k, type);
+    for (std::size_t vc = 0; vc < other.value_units_.size(); ++vc)
+        for (const DataType& type : other.value_units_[vc])
+            put_unit(value_units_, vc, type);
 }
 
 template <class Slot>
@@ -3717,9 +4006,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
         dstd::Result<void> wide =
             widen_to_batch(st, keys, values, widened, wide_keys, wide_values);
         if (!wide) return wide;
-        if (!wide_keys.empty()) keys = wide_keys;
-        if (!wide_values.empty()) values = wide_values;
     }
+    if (begin != end)
+        if (dstd::Result<void> r = meet_units(st, keys, values); !r) return r;
+    if (!wide_keys.empty()) keys = wide_keys;
+    if (!wide_values.empty()) values = wide_values;
     dstd::String sketch_bytes;
     if (st.has_dyn) {
         // Resolve every dyn input once, before the row loop.
@@ -3729,6 +4020,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const AggDynInput& di = dyn_in[s];
             const FieldStatDomain dom = col_domain(di.col->type());
             const std::uint32_t id = st.dyn_intern(di.name, dom);
+            if (di.col->null_count() < di.col->length())
+                if (dstd::Result<void> r =
+                        meet_dyn_type(st, id, di.col->data_type());
+                    !r)
+                    return r;
             // The light words are read in the name's first domain. A call that
             // brings another one keeps the full cells.
             if (st.dyn_domain[static_cast<std::size_t>(id)] != dom)
@@ -3870,6 +4166,14 @@ dstd::Result<void> agg_accumulate(AggState& st,
             set_elems[slot] = vc->child(0);
             if (!leaves_flat(*set_elems[slot].handle()))
                 set_elems[slot] = set_elems[slot].materialize();
+        }
+        for (std::size_t s = 0; s < st.specs.size(); ++s) {
+            if (st.spec_set[s] < 0 || !set_typed(st.specs[s])) continue;
+            const auto slot = static_cast<std::size_t>(st.spec_set[s]);
+            if (dstd::Result<void> r = meet_set_items(
+                    st, s, *set_vals[slot], set_elems[slot], begin, end);
+                !r)
+                return r;
         }
     }
 
@@ -4351,34 +4655,6 @@ dstd::Result<void> check_field_types(const AggState& into,
                 common::ErrorCode::InvalidArgument, j, type_name(a),
                 type_name(b));
     }
-    // A typed set of dates, timestamps or decimals holds raw ticks or bytes,
-    // which mean the same value only under the same unit, zone or scale.
-    for (std::size_t s = 0; s < std::min(into.specs.size(), other.specs.size());
-         ++s) {
-        const int slot = into.spec_set[s];
-        // A typed set holds raw values and an untyped one their text.
-        if (slot >= 0 && set_typed(into.specs[s]) != set_typed(other.specs[s]))
-            return common::make_error<
-                "agg_merge: set_union '{}' is typed in one partial and "
-                "untyped in the other">(common::ErrorCode::InvalidArgument,
-                                        into.specs[s].out);
-        if (slot < 0 || into.specs[s].param < 2.0 ||
-            other.specs[s].param < 2.0 ||
-            static_cast<std::size_t>(slot) >= other.set_elem_type.size())
-            continue;
-        const DataType& a = into.set_elem_type[static_cast<std::size_t>(slot)];
-        const DataType& b = other.set_elem_type[static_cast<std::size_t>(slot)];
-        const auto raw = [](TypeId t) {
-            return t == TypeId::Date32 || t == TypeId::Date64 ||
-                   t == TypeId::Timestamp || t == TypeId::Decimal128;
-        };
-        if ((raw(a.id) || raw(b.id)) && !(a == b))
-            return common::make_error<
-                "agg_merge: set_union '{}' holds {} in one partial and {} "
-                "(or another unit, zone or scale) in the other">(
-                common::ErrorCode::InvalidArgument, into.specs[s].out,
-                type_name(a.id), type_name(b.id));
-    }
     return {};
 }
 
@@ -4403,6 +4679,10 @@ void merge_from(AggState& into, const AggState& other,
     if (!other.inited) return;
     if (into.inited) {
         if (dstd::Result<void> same = check_field_types(into, other); !same) {
+            into.udaf_note(std::move(same.error()));
+            return;
+        }
+        if (dstd::Result<void> same = meet_units(into, other); !same) {
             into.udaf_note(std::move(same.error()));
             return;
         }
@@ -4434,6 +4714,11 @@ void merge_from(AggState& into, const AggState& other,
             all.resize(static_cast<std::size_t>((*copy)->ngroups()));
             std::iota(all.begin(), all.end(), std::int64_t{0});
             merge_from(into, **copy, all, true);
+            return;
+        }
+        const AggState* const held[] = {&into};
+        if (dstd::Result<void> same = meet_sets(into, held, other); !same) {
+            into.udaf_note(std::move(same.error()));
             return;
         }
         for (std::size_t j = 0;
@@ -4728,12 +5013,18 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
                     base->udaf_note(std::move(wide.error()));
                     return base;
                 }
+    dstd::Vector<const AggState*> met{base.get()};
     for (const AggStatePtr& p : partials)
-        if (p && p->inited)
-            if (dstd::Result<void> same = check_field_types(*base, *p); !same) {
+        if (p && p->inited) {
+            dstd::Result<void> same = check_field_types(*base, *p);
+            if (same) same = meet_units(*base, *p);
+            if (same) same = meet_sets(*base, met, *p);
+            met.push_back(p.get());
+            if (!same) {
                 base->udaf_note(std::move(same.error()));
                 return base;
             }
+        }
     // Partials of one layout merge in the light form, which holds a cell as
     // the words its reducers read; any other mix is expanded into field stats.
     bool light = true;

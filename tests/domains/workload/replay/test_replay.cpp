@@ -414,3 +414,19 @@ TEST_CASE("DFTracer Replay - a field is read by its unescaped name") {
         CHECK(traces[0].size == 3);
     }
 }
+
+TEST_CASE("DFTracer Replay - openat creates its file") {
+    const dstd::Path dir = dftu_utils_test::make_unique_test_path("replay_at");
+    REQUIRE(dstd::fs::create_directories(dir).has_value());
+    const dftu_utils_test::ReplayEvent events[] = {
+        {1, "openat", "POSIX", 1000000, 10, R"({"fhash":"abc"})"}};
+    const ReplayResult result =
+        replay_events(dir / "trace.pfw.gz", events, [&](ReplayConfig& config) {
+            config.dftracer_mode = false;
+            config.dry_run = false;
+            config.output_directory = dir / "out";
+        });
+    CHECK(result.executed_events == 1);
+    CHECK(result.failed_events == 0);
+    CHECK(dstd::fs::exists(dir / "out" / "replay_file_abc").value());
+}

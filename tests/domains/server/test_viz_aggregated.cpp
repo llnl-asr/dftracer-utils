@@ -667,6 +667,31 @@ TEST_SUITE("viz_aggregated") {
             if (e["ts"].get_double().value_unsafe() < 100000 + INTERVAL)
                 ++before_next;
         CHECK(before_next > 0);
+
+        // A view inside one window, with no window start of its own.
+        const dstd::String inside =
+            get_body(router,
+                     "/api/viz/density?begin=102500&end=104000&width=100"
+                     "&ts_normalize=0");
+        auto narrow = parser.parse(simdjson::padded_string(inside));
+        CHECK(!est_events(narrow.value()).empty());
+    }
+
+    TEST_CASE("a counter takes the row above the events of its lane") {
+        dstd::String trace = "[\n" + regular_event(1000);
+        trace +=
+            "{\"name\":\"mem\",\"cat\":\"sys\",\"ph\":2,\"pid\":1,\"tid\":1,"
+            "\"ts\":1000,\"args\":{\"v\":1}}\n]\n";
+        const dstd::String body = density_of(trace, "viz_counter_row", "2000");
+        CAPTURE(body);
+        simdjson::dom::parser parser;
+        auto root = parser.parse(simdjson::padded_string(body));
+        std::size_t counters = 0;
+        for (auto block : root.value()["density"].get_array()) {
+            ++counters;
+            CHECK(block["depth"].get_uint64().value_unsafe() == 1);
+        }
+        CHECK(counters == 1);
     }
 
     // A sample of window starts can skip the one pair that is a window apart,

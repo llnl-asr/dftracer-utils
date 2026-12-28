@@ -351,6 +351,8 @@ TEST_CASE("a matrix set without its compacted file reads its raw traces") {
     CHECK(disc.groups[0].files ==
           dstd::Vector<dstd::Path>{dir / "compacted" / "s1.pfw.gz"});
     CHECK(disc.groups[1].sets.at(0).keys.papi_set == "s2");
+    // Only gpu_power_* files there are GPU readings.
+    CHECK(disc.groups[1].sets.at(0).gpu_csvs.empty());
     CHECK(disc.groups[1].files ==
           dstd::Vector<dstd::Path>{dir / "raw" / "s2" / "b-app.pfw.gz",
                                    dir / "raw" / "s2" / "service_h1.pfw.gz"});
@@ -771,8 +773,11 @@ TEST_CASE("per-process counters are pro-rated by overlap") {
                rank(1, 0, 1000) + papi(1, 0, "PAPI_TOT_CYC", 0) +
                    papi(1, 100, "PAPI_TOT_CYC", 1000) +
                    papi(1, 200, "PAPI_TOT_CYC", 2000) +
-                   call(1, 1, "main", 0, 1000) + call(1, 1, "work", 50, 100));
+                   call(1, 1, "main", 0, 1000) + call(1, 1, "work", 50, 100) +
+                   call(1, 1, "late", 300, 10));
     auto r = process_only(d);
+    // A call after the last sample has no value.
+    CHECK(counter(r, "main;late", "PAPI_TOT_CYC").empty());
     const auto w = counter(r, "main;work", "PAPI_TOT_CYC");
     REQUIRE(!w.empty());
     CHECK(num(w, "/v/sum") == doctest::Approx(1500));
@@ -928,6 +933,16 @@ TEST_CASE("a child that ends after its parent skips the run") {
         d, 1,
         rank(1, 0, 1000) + call(1, 1, "p", 0, 100) + call(1, 1, "c", 50, 100));
     CHECK(skipped_with(process_only(d), "ends after its parent"));
+}
+
+TEST_CASE("calls of two threads may overlap") {
+    dftu_utils_test::ScopedTestDir d("genesis_threads");
+    matrix_run(
+        d, 1,
+        rank(1, 0, 1000) + call(1, 1, "p", 0, 100) + call(1, 2, "c", 50, 100));
+    const auto r = process_only(d);
+    CHECK(r.skips.empty());
+    CHECK(r.runs.size() == 1);
 }
 
 TEST_CASE("an overlap in any process skips the run, naming the first") {

@@ -310,6 +310,30 @@ TEST_SUITE("DFTracerReplay") {
         CHECK(r.output.find("Executed:") != dstd::String::npos);
     }
 
+    TEST_CASE("operations above the size limit are filtered") {
+        const auto binary = find_replay_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
+        // The events carry sizes 1024, 2048, ... 5120.
+        const ReplayRun r =
+            replay_sample(binary, "replay_max_size", "test_trace.pfw.gz", 5,
+                          {"--dry-run", "--max-size", "2048"});
+        CAPTURE(r.output);
+        CHECK(r.rc == 0);
+        CHECK(dftu_utils_test::has(r.output, "Executed: 2\n"));
+        CHECK(dftu_utils_test::has(r.output, "Filtered: 3\n"));
+    }
+
+    TEST_CASE("excluding an absent pid replays every event") {
+        const auto binary = find_replay_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
+        const ReplayRun r =
+            replay_sample(binary, "replay_exclude_pid", "test_trace.pfw.gz", 5,
+                          {"--dry-run", "--exclude-pid", "1"});
+        CAPTURE(r.output);
+        CHECK(r.rc == 0);
+        CHECK(dftu_utils_test::has(r.output, "Executed: 5\n"));
+    }
+
     TEST_CASE("50% deterministic sampling") {
         auto binary = find_replay_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");

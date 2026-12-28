@@ -618,6 +618,25 @@ TEST_SUITE("DFTracerComparator") {
         CHECK(rc == 0);
     }
 
+    TEST_CASE("a config with no nodes compares the two traces") {
+        const auto binary = find_comparator_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
+        dftu_utils_test::TestEnvironment env(100);
+        REQUIRE(env.is_valid());
+        const auto f = generate_pfw_gz(env, 50, 0);
+        REQUIRE(!f.empty());
+        const auto config = env.dir() / "config.json";
+        const dstd::String trace(f.str());
+        REQUIRE(dstd::fs::write_file(config, "{\"baseline\":\"" + trace +
+                                                 "\",\"variant\":\"" + trace +
+                                                 "\",\"nodes\":[]}")
+                    .has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            binary, {"--config", dftu_utils_test::cli_arg(config)});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+    }
+
     TEST_CASE("nonexistent baseline fails") {
         auto binary = find_comparator_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");

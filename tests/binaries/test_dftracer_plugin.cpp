@@ -207,6 +207,10 @@ TEST_SUITE("DFTracerPlugin") {
             CHECK(has(golden, "query"));
             CHECK(has(golden, "----"));
 
+            const dstd::String trace =
+                read((project / "data" / "sample.pfw.gz").str());
+            CHECK(trace.starts_with("\x1f\x8b"));
+
             // A second run into the same folder refuses.
             dftu_utils_test::ProcessResult again =
                 dftu_utils_test::run_tool_result(

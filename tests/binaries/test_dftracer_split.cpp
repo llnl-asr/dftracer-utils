@@ -305,7 +305,8 @@ TEST_SUITE("DFTracerSplit") {
         if (!c.is_ready()) return;
 
         const dstd::Path out_dir = c.split_into("split_multi");
-        CHECK(count_gz_files(out_dir.str()) > 0);
+        // Small inputs share one chunk.
+        CHECK(count_gz_files(out_dir.str()) == 1);
     }
 
     TEST_CASE("a rerun does not read its own output back") {
@@ -325,6 +326,25 @@ TEST_SUITE("DFTracerSplit") {
         REQUIRE(split() == 0);
 
         REQUIRE(dstd::fs::create_directories(out / "stale").has_value());
+        REQUIRE(split() == 0);
+        CHECK(count_gz_lines_in_dir(out.str()) == first);
+    }
+
+    TEST_CASE("a rerun through a linked input folder skips its output") {
+        SplitCase c(200);
+        if (!c.is_ready()) return;
+        const auto link = c.env.dir() / "link";
+        REQUIRE(::symlink(c.in().c_str(), link.c_str()) == 0);
+        const auto out = link / "chunks";
+        const auto split = [&] {
+            return dftu_utils_test::run_tool(
+                c.binary,
+                {dftu_utils_test::cli_arg(link), "-o",
+                 dftu_utils_test::cli_arg(out), "--disable-watchdog"});
+        };
+        REQUIRE(split() == 0);
+        const auto first = count_gz_lines_in_dir(out.str());
+        REQUIRE(first > 0);
         REQUIRE(split() == 0);
         CHECK(count_gz_lines_in_dir(out.str()) == first);
     }

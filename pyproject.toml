@@ -142,7 +142,7 @@ before-test = [
   "pip install tomli",
   "python -c 'import tomli, subprocess, sys; subprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\"] + tomli.load(open(\"pyproject.toml\", \"rb\"))[\"project\"][\"optional-dependencies\"][\"dev\"])'",
 ]
-test-command = "pytest -n auto --maxprocesses 4 --dist loadfile {project}/tests"
+test-command = "python {project}/scripts/run_python_tests.py {project}/tests"
 test-requires = "pytest numpy pandas pyarrow pytz>=2024.1,<2026"
 # The tests download tools with uvx, and a Linux container has no runner environment.
 # The pylint count reads only source text, so one normal test job is enough.

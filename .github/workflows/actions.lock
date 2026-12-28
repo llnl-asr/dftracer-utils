@@ -26,6 +26,10 @@ workflows:
         - 'astral-sh/setup-uv@v10.4.2'
         - 'coverallsapp/github-action@v2.3.8'
         - 'mozilla-actions/sccache-action@v0.0.11'
+    '.github/workflows/naming.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'astral-sh/setup-uv@v10.4.2'
     '.github/workflows/package.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

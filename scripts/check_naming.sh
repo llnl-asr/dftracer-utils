@@ -4,12 +4,14 @@
 # cmake/clang_tidy_naming.yaml) on every header in include/ except
 # dstd/vendor, one run per header.
 # Exits 77 (ctest skip) when no clang-tidy can be run, 1 on a naming error, a
-# tool failure or when half of the headers do not parse.
-# Usage: check_naming.sh <source dir> <build dir>
+# tool failure or when half of the headers do not parse, with --all when any
+# does not.
+# Usage: check_naming.sh <source dir> <build dir> [--all]
 # CLANG_TIDY overrides the tool; without it uvx fetches the pinned major.
 
 SRC=$1
 BUILD=$2
+ALL=${3:-}
 
 if [ -n "${CLANG_TIDY:-}" ]; then
     set -- "$CLANG_TIDY"
@@ -89,14 +91,15 @@ RAN=$(ls "$WORK"/*.rc 2>/dev/null | wc -l | tr -d ' ')
 ANALYSED=$((TOTAL - PARSE - TOOL))
 
 if [ "$NAMING" -ne 0 ]; then
-    echo "naming: identifier names break the rules in CLAUDE.md"
+    echo "naming: identifier names break the rules in AGENTS.md"
     exit 1
 fi
 if [ "$RAN" -ne "$TOTAL" ] || [ "$TOOL" -ne 0 ]; then
     echo "naming: clang-tidy failed on $TOOL of $TOTAL headers ($RAN ran)"
     exit 1
 fi
-if [ $((PARSE * 2)) -gt "$TOTAL" ]; then
+if [ $((PARSE * 2)) -gt "$TOTAL" ] ||
+    { [ "$ALL" = --all ] && [ "$PARSE" -ne 0 ]; }; then
     echo "naming: $PARSE of $TOTAL headers do not parse with this clang-tidy;" \
         "too few analysed. First error:"
     echo "$FIRST_PARSE"

@@ -486,6 +486,9 @@ TEST_CASE("round is half away from zero and keeps integers") {
     CHECK(as_dbls(run(dataframe::expr_round(c0(), 400), {&d})) ==
           Opt<double>{dstd::nullopt, dstd::nullopt, dstd::nullopt,
                       dstd::nullopt, dstd::nullopt});
+    const Series large = dbls({1e300, -1e300, 0.125});
+    CHECK(as_dbls(run(dataframe::expr_round(c0(), 10), {&large})) ==
+          Opt<double>{1e300, -1e300, 0.125});
 
     const dstd::Vector<std::int32_t> n32{1234, -1250};
     const Series i32 = Series::flat(TypeId::Int32, n32.data(), 2);

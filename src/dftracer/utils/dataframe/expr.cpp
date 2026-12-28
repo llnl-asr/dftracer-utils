@@ -32,6 +32,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
 #include <dftracer/utils/json/fmt.h>
@@ -3374,7 +3375,7 @@ Series round_kernel(const Series& sa, std::int64_t digits) {
         using A = decltype(xa);
         const A* pa = values_of<A>(a);
         auto rounded = [&](std::int64_t i) {
-            return std::round(static_cast<double>(pa[i]) * scale) / scale;
+            return duql::round_scaled(static_cast<double>(pa[i]), scale);
         };
         if (integer) {
             Cells<std::int64_t> c(n);
@@ -3664,7 +3665,7 @@ Series round_col_kernel(const Series& sa, const Series& sb) {
     auto rounded = [](double x, const Int& d) {
         const double scale = std::pow(10.0, d.neg ? -static_cast<double>(d.mag)
                                                   : static_cast<double>(d.mag));
-        return std::round(x * scale) / scale;
+        return duql::round_scaled(x, scale);
     };
     Series out;
     with_num(a->type, [&](auto xa) {

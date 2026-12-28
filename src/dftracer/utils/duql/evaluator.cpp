@@ -629,7 +629,7 @@ Value round_to(const Value& v, const Value& digits) {
     if (!x || d->mag > 308) return VNull{};
     const double scale = std::pow(10.0, d->neg ? -static_cast<double>(d->mag)
                                                : static_cast<double>(d->mag));
-    const double r = std::round(*x * scale) / scale;
+    const double r = duql::round_scaled(*x, scale);
     if (as_int(v)) return to_int(Value{r});
     return of_double(r);
 }

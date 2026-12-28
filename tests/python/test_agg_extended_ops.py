@@ -48,6 +48,47 @@ def test_argmin_and_argmax():
     assert hi == {"g0": "e", "g1": "d"}
 
 
+@pytest.mark.parametrize("base", [2**53, 1766930000000000000])
+def test_argmin_and_argmax_by_large_integers_one_apart(base):
+    by = pa.array([base + 1, base + 2, base], pa.int64())
+    df = _dataframe_from_arrow(
+        pa.table({"cat": ["a"] * 3, "by": by, "name": ["mid", "high", "low"]})
+    )
+    got = df.group_by("cat").agg(F.name.argmax(F.by).alias("hi"), F.name.argmin(F.by).alias("lo"))
+    assert _rows(got, "hi") == {"a": "high"}
+    assert _rows(got, "lo") == {"a": "low"}
+
+
+@pytest.mark.parametrize("base", [2**53, 1766930000000000000])
+def test_ordered_lists_by_large_integers_one_apart(base):
+    by = pa.array([base + 1, base + 2, base], pa.int64())
+    df = _dataframe_from_arrow(pa.table({"cat": ["a"] * 3, "by": by, "name": ["b", "c", "d"]}))
+    got = df.group_by("cat").agg(
+        F.name.list_sorted(F.by).alias("all"),
+        F.name.topk(F.by, 2).alias("top"),
+        F.name.bottomk(F.by, 1).alias("low"),
+    )
+    assert _rows(got, "all") == {"a": ["d", "b", "c"]}
+    assert _rows(got, "top") == {"a": ["c", "b"]}
+    assert _rows(got, "low") == {"a": ["d"]}
+
+
+def test_ordered_lists_put_nan_last():
+    nan = float("nan")
+    by = pa.array([nan, 3.0, nan, 1.0, 2.0], pa.float64())
+    df = _dataframe_from_arrow(
+        pa.table({"cat": ["a"] * 5, "by": by, "name": ["n", "z", "m", "y", "x"]})
+    )
+    got = df.group_by("cat").agg(
+        F.name.list_sorted(F.by).alias("all"),
+        F.name.topk(F.by, 4).alias("top"),
+        F.name.bottomk(F.by, 3).alias("low"),
+    )
+    assert _rows(got, "all") == {"a": ["y", "x", "z", "m", "n"]}
+    assert _rows(got, "top") == {"a": ["z", "x", "y", "m"]}
+    assert _rows(got, "low") == {"a": ["y", "x", "z"]}
+
+
 def _tied_by_frame(by):
     return _dataframe_from_arrow(
         pa.table(

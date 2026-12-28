@@ -271,6 +271,7 @@ dstd::String over_100_key(const SizedTrace& t, bool has_reads, bool has_rows) {
     REQUIRE(common::stat_input(t.gz, st));
     add("3");
     if (has_reads) add("reads=root");
+    add("integers=exact");
     add(dstd::to_string(
         dftu_utils_test::ok(
             dftracer::utils::trace::index::get_schema("dftracer"))

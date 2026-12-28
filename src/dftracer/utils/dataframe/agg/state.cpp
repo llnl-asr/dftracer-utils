@@ -3854,12 +3854,10 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 static_cast<std::size_t>(g) * st.n_arg_repr;
             for (std::size_t slot = 0; slot < st.n_arg; ++slot) {
                 const Series* byc =
-                    values[static_cast<std::size_t>(st.arg_by_col[slot])];
+                    exact[static_cast<std::size_t>(st.arg_by_col[slot])];
                 if (byc->is_null(i)) continue;
-                // arg_by is double-keyed (storage, merge compare, serialize),
-                // so an integer by-value above 2^53 loses exactness here.
-                const double byv =
-                    read_as_double(*byc, i, col_domain(byc->type()));
+                const FieldStatDomain d = col_domain(byc->type());
+                const OrderKey by = order_key(d, read_bits(*byc, i, d));
                 const std::size_t as = abase + slot;
                 const dstd::Vector<int>& reprs = st.arg_slot_reprs[slot];
                 // A missing value at the winning row reprs as "" (matches the
@@ -3869,11 +3867,12 @@ dstd::Result<void> agg_accumulate(AggState& st,
                         st.arg_val_col[static_cast<std::size_t>(ri)])];
                     return vc->is_null(i) ? dstd::String() : cell_repr(*vc, i);
                 };
-                if (st.arg_has[as] && !arg_beats(st.arg_dir[slot], byv, row,
-                                                 st.arg_by[as], st.arg_row[as]))
+                if (st.arg_has[as] &&
+                    !arg_beats(st.arg_dir[slot], by, row,
+                               {st.arg_by[as], st.arg_has[as]}, st.arg_row[as]))
                     continue;
-                st.arg_by[as] = byv;
-                st.arg_has[as] = 1;
+                st.arg_by[as] = by.bits;
+                st.arg_has[as] = by.kind;
                 st.arg_row[as] = row;
                 for (int ri : reprs)
                     st.arg_repr[rbase + static_cast<std::size_t>(ri)] =
@@ -3988,15 +3987,24 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 const Series* vc =
                     values[static_cast<std::size_t>(st.lst_val_col[slot])];
                 const Series* byc =
-                    values[static_cast<std::size_t>(st.lst_by_col[slot])];
+                    exact[static_cast<std::size_t>(st.lst_by_col[slot])];
                 if (byc->is_null(i) || vc->is_null(i)) continue;
+                const FieldStatDomain d = col_domain(byc->type());
+                const OrderKey by = order_key(d, read_bits(*byc, i, d));
                 ListItems& items = st.lst[lbase + slot];
-                items.emplace_back(
-                    read_as_double(*byc, i, col_domain(byc->type())),
-                    cell_repr(*vc, i));
-                const std::size_t k = st.lst_k[slot];
-                if (k > 0 && items.size() > k)
-                    list_bound(items, st.lst_kind[slot], k);
+                const ListKind kind = st.lst_kind[slot];
+                if (st.lst_k[slot] == 0 || items.size() < st.lst_k[slot]) {
+                    items.emplace_back(by, cell_repr(*vc, i));
+                    continue;
+                }
+                const auto last = std::max_element(
+                    items.begin(), items.end(),
+                    [kind](const ListItem& a, const ListItem& b) {
+                        return list_item_less(kind, a, b);
+                    });
+                if (key_order(list_dir(kind), by, last->first) > 0) continue;
+                ListItem item(by, cell_repr(*vc, i));
+                if (list_item_less(kind, item, *last)) *last = std::move(item);
             }
         }
         if (st.has_ss) {

@@ -114,6 +114,9 @@ void put_bytes(dstd::String& s, dstd::StringView b) {
     put(s, static_cast<std::uint64_t>(b.size()));
     s.append(b);
 }
+// Set in the item count of a list whose items each store their key's kind.
+constexpr std::uint32_t LIST_HAS_KINDS = std::uint32_t{1} << 31;
+
 void put_flag(dstd::String& s, bool b) {
     put(s, static_cast<std::uint8_t>(b ? 1 : 0));
 }
@@ -371,7 +374,7 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
     if (st.has_msk) put_sketches<MergeSketch>(s, st.msk);
     put_flag(s, st.has_arg);
     if (st.has_arg) {
-        put_all<double>(s, st.arg_by);
+        put_all<std::uint64_t>(s, st.arg_by);
         put_all<std::uint8_t>(s, st.arg_has);
         put_all<std::int64_t>(s, st.arg_row);
         put_all_bytes(s, st.arg_repr);
@@ -502,9 +505,14 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
     put_flag(s, st.has_lst);
     if (st.has_lst) {
         for (const ListItems& items : st.lst) {
-            put(s, static_cast<std::uint32_t>(items.size()));
+            const bool has_kinds = std::any_of(
+                items.begin(), items.end(),
+                [](const ListItem& x) { return x.first.kind != 1; });
+            put(s, static_cast<std::uint32_t>(items.size()) |
+                       (has_kinds ? LIST_HAS_KINDS : 0U));
             for (const auto& [by, repr] : items) {
-                put(s, by);
+                put(s, by.bits);
+                if (has_kinds) put(s, by.kind);
                 put_bytes(s, repr);
             }
         }
@@ -772,8 +780,10 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         if (!r.all_resized(sz, st->arg_by, st->arg_has, st->arg_row) ||
             !r.resized(st->arg_repr, rz))
             return corrupt_blob();
-        r.get_all<double>(st->arg_by);
+        r.get_all<std::uint64_t>(st->arg_by);
         r.get_all<std::uint8_t>(st->arg_has);
+        for (const std::uint8_t kind : st->arg_has)
+            if (kind > 3) return corrupt_blob();
         r.get_all<std::int64_t>(st->arg_row);
         r.get_all_bytes(st->arg_repr);
     }
@@ -1034,11 +1044,15 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_lst;
         if (!r.resized(st->lst, sz)) return corrupt_blob();
         for (std::size_t i = 0; i < sz; ++i) {
-            const std::uint32_t cnt = r.get<std::uint32_t>();
+            const std::uint32_t head = r.get<std::uint32_t>();
+            const bool has_kinds = (head & LIST_HAS_KINDS) != 0;
+            const std::uint32_t cnt = head & ~LIST_HAS_KINDS;
             if (!r.count(cnt)) return corrupt_blob();
             st->lst[i].reserve(cnt);
             for (std::uint32_t j = 0; j < cnt; ++j) {
-                const double by = r.get<double>();
+                OrderKey by{r.get<std::uint64_t>(), 1};
+                if (has_kinds) by.kind = r.get<std::uint8_t>();
+                if (by.kind < 1 || by.kind > 3) return corrupt_blob();
                 st->lst[i].emplace_back(by, r.get_bytes());
             }
         }

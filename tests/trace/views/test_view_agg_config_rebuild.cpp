@@ -228,6 +228,7 @@ std::uint64_t rollup_key(dstd::PathView gz, dstd::StringView rules,
     REQUIRE(common::stat_input(gz, st));
     add("3");
     add("reads=root");
+    add("integers=exact");
     add(dstd::to_string(
         dftu_utils_test::ok(trace::index::get_schema("dftracer"))
             ->params_hash()));

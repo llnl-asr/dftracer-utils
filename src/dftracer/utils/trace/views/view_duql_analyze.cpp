@@ -780,6 +780,8 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
     dstd::String key(text);
     // A bare name reads the event root before the arg.
     key += "\nreads=root";
+    // Argmax, round and declared fields keep large integers exact.
+    key += "\nintegers=exact";
     if (input == duql::InputKind::Data) {
         const dstd::String source =
             plan.query ? dstd::String(plan.query->source()) : dstd::String();

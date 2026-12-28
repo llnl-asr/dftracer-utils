@@ -237,6 +237,10 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
     const DataFrame& b, dstd::Span<const dstd::String> keys,
     std::int64_t n_parts);
 
+/// For each column 0 when it has no value, 2 when it is an Int64 column with a
+/// negative value, else 1.
+dstd::Vector<std::uint8_t> value_signs(const DataFrame& b);
+
 /// Hash join `left` with `right` on the key pairs `left_on[i]` = `right_on[i]`
 /// (exact match; a null key never matches; each pair must share a type).
 /// Output: every left column, then every right column except a key sharing

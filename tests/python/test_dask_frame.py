@@ -7,6 +7,9 @@ so the two modes are also equal to each other.
 """
 
 import inspect
+import math
+import random
+import statistics
 import sys
 
 import numpy as np
@@ -16,9 +19,19 @@ import pytest
 pytest.importorskip("distributed")
 cloudpickle = pytest.importorskip("cloudpickle")
 
-from dftracer.utils import DataFrame, col  # noqa: E402
+from dftracer.utils import DataFrame, DType, Series, col  # noqa: E402
 from dftracer.utils.dask import DaskFrame as ExportedDaskFrame  # noqa: E402
-from dftracer.utils.dask._frame import DaskFrame, _join  # noqa: E402
+from dftracer.utils.dask import _frame  # noqa: E402
+from dftracer.utils.dask._frame import (  # noqa: E402
+    DaskFrame,
+    _combine,
+    _finish,
+    _halves,
+    _join,
+    _mean,
+    _partial,
+)
+from dftracer.utils.errors import DFTUtilsValueError  # noqa: E402
 
 # Workers are spawned processes that cannot import this module; ship its functions by value.
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -839,3 +852,368 @@ def test_to_frame_keeps_row_labels_when_only_some_partitions_have_them():
     pd.testing.assert_frame_equal(got, want)
     assert got.index.tolist() == [10, 20, 0, 1]
     f.close()
+
+
+_LIMITS = {"bool": (0, 1)}
+for _bits in (8, 16, 32, 64):
+    _LIMITS[f"int{_bits}"] = (-(2 ** (_bits - 1)), 2 ** (_bits - 1) - 1)
+    _LIMITS[f"uint{_bits}"] = (0, 2**_bits - 1)
+_TOTALS = ("sum", "min", "max", "mean", "var", "std", "count")
+_ENDS = ("first", "last")
+
+
+def rows_frame(rows, dtype):
+    return DataFrame(
+        {
+            "k": Series([k for k, _ in rows], dtype="int64"),
+            "v": Series([v for _, v in rows], dtype=dtype),
+        }
+    )
+
+
+def assert_as_one_process(whole, parts, ops, client=None, exact=False):
+    """Every aggregate of the parts has the type and the values of the whole frame. One process
+    rounds each value before a variance, so that is checked against exact fractions."""
+    want = whole.group_by("k").agg(**{op: getattr(col("v"), op)() for op in ops})
+    want = want.sort_by("k")
+    f = DaskFrame.from_frames(parts, client)
+    out = f.group_by("k").agg(exact=exact, **{op: ("v", op) for op in ops})
+    got = out.to_frame().sort_by("k")
+    out.close()
+    f.close()
+    context = [(p["v"].dtype.name, p["k"].to_list(), p["v"].to_list()) for p in parts]
+    assert got["k"].to_list() == want["k"].to_list(), context
+    for op in ops:
+        assert got[op].dtype == want[op].dtype, (op, context)
+        if op not in ("var", "std") or exact:
+            assert got[op].to_list() == want[op].to_list(), (op, context)
+    if exact or "var" not in ops:
+        return
+    values = {}
+    for k, v in zip(whole["k"].to_list(), whole["v"].to_list()):
+        values.setdefault(k, []).extend([] if v is None else [v + 0])
+    for k, var, std in zip(*(got[c].to_list() for c in ("k", "var", "std"))):
+        if len(values[k]) < 2:
+            assert var is None and std is None, context
+        else:
+            assert math.isclose(var, statistics.variance(values[k]), rel_tol=1e-12), context
+            assert math.isclose(std, statistics.stdev(values[k]), rel_tol=1e-12), context
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("ops", [_TOTALS, _ENDS], ids=["totals", "ends"])
+@pytest.mark.parametrize("dtype", _LIMITS)
+def test_agg_of_any_split_equals_one_process(dtype, ops, exact):
+    r = random.Random(7)
+    low, high = _LIMITS[dtype]
+    pools = [[low, high, 0, None]]
+    if dtype != "bool":
+        pools += [
+            [low, low + 1, low // 2, None],
+            [high, high - 1, high // 2, high // 2 + 1, None],
+            [low, high, 0, 1, high // 2, None],
+        ]
+    for pool in pools:
+        for i in range(8):
+            values = [r.choice(pool) for _ in range(12)]
+            if i % 2:
+                values[:4] = [None] * 4  # a first part with no value
+            if dtype == "bool":
+                values = [None if v is None else bool(v) for v in values]
+            rows = [(r.randrange(3), v) for v in values]
+            for count in (1, 2, 3, 20):
+                cuts = [0, *sorted(r.randrange(13) for _ in range(count - 1)), 12]
+                parts = [rows_frame(rows[a:b], dtype) for a, b in zip(cuts, cuts[1:])]
+                assert_as_one_process(rows_frame(rows, dtype), parts, ops, exact=exact)
+
+
+_HALF_RANGE = 2**62
+_MIXED = {
+    # A worker with only int64 rows, whose sum of group 0 needs uint64.
+    "past int64": (
+        [
+            ([(0, _HALF_RANGE), (0, _HALF_RANGE)], "int64"),
+            ([(1, 2**63 + 1)], "uint64"),
+        ],
+        "uint64",
+    ),
+    "one group": ([([(0, 5), (0, 6)], "int64"), ([(0, 2**63 + 1)], "uint64")], "uint64"),
+    "every sum past its type": (
+        [([(0, 2**63), (0, 2**63)], "uint64"), ([(0, 2**63 - 1), (0, 2**63 - 1)], "int64")],
+        "uint64",
+    ),
+    "no value": (
+        [
+            ([(0, None), (2, None)], "float64"),
+            ([(0, 2**63 - 1)], "int64"),
+            ([], "float64"),
+            ([(1, 2**63 + 1)], "uint64"),
+        ],
+        "uint64",
+    ),
+    "null key": ([([(0, _HALF_RANGE)] * 2, "int64"), ([(None, 2**63)], "uint64")], "uint64"),
+    "negative": ([([(0, -4), (1, 8)], "int64"), ([(1, 2**63)], "uint64")], "float64"),
+}
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("ops", [_TOTALS, _ENDS], ids=["totals", "ends"])
+@pytest.mark.parametrize("case", _MIXED)
+def test_agg_of_int64_and_uint64_partitions_equals_one_process(client, case, ops, exact):
+    parts, dtype = _MIXED[case]
+    rows = [(k, v) for part, _ in parts for k, v in part]
+    if dtype == "float64":
+        rows = [(k, None if v is None else float(v)) for k, v in rows]
+    frames = [rows_frame(part, t) for part, t in parts]
+    assert_as_one_process(rows_frame(rows, dtype), frames, ops, client, exact)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("labels", [False, True])
+def test_to_frame_joins_int64_and_uint64_partitions_as_uint64(client, labels, reverse):
+    values = [[1, 2**63 - 1, None], [2**63 + 1, 2**64 - 1]]
+    parts = [DataFrame({"x": Series(v, dtype=t)}) for v, t in zip(values, ("int64", "uint64"))]
+    if labels:
+        index = pd.Index([7, 8, 9])
+        parts[0] = DataFrame.from_pandas(
+            pd.DataFrame({"x": pd.array(values[0], dtype="Int64")}, index=index)
+        )
+    if reverse:
+        parts, values = parts[::-1], values[::-1]
+    f = DaskFrame.from_frames(parts, client)
+    got = f.to_frame()
+    f.close()
+    assert got["x"].dtype.name == "UINT64"
+    assert got["x"].to_list() == values[0] + values[1]
+    if labels:
+        rows = [[7, 8, 9], [0, 1]]
+        assert got.to_pandas().index.to_list() == sum(rows[::-1] if reverse else rows, [])
+
+
+def test_to_frame_joins_a_negative_int64_with_uint64_as_float64():
+    parts = [
+        DataFrame({"x": Series(v, dtype=t)}) for v, t in (([-1], "int64"), ([2**63], "uint64"))
+    ]
+    got = DaskFrame.from_frames(parts).to_frame()
+    assert got["x"].dtype.name == "FLOAT64"
+    assert got["x"].to_list() == [-1.0, 2.0**63]
+
+
+def test_mean_of_integer_sums_is_rounded_once():
+    r = random.Random(3)
+    pairs = []
+    for _ in range(50_000):
+        n = r.choice([1, 3, r.randrange(1, 100), r.randrange(1, 2**31)])
+        halfway = (2 * r.randrange(2**52, 2**53) + 1) * n  # between two doubles
+        pairs.append((r.choice([halfway + r.choice([-1, 0, 1]), r.randrange(-(2**94), 2**94)]), n))
+    assert sum(float(s) / n != s / n for s, n in pairs) > 1000
+    limbs = [
+        Series([s // 2**64 for s, _ in pairs]),
+        Series([s // 2**32 % 2**32 for s, _ in pairs]),
+        Series([s % 2**32 for s, _ in pairs]),
+    ]
+    got = _mean(limbs, Series([n for _, n in pairs])).to_list()
+    assert got == [s / n for s, n in pairs]
+    whole = [(s, n) for s, n in pairs if abs(s) < 2**63]
+    assert len(whole) > 1000
+    limbs = [Series([s // 2**32 for s, _ in whole]), Series([s % 2**32 for s, _ in whole])]
+    got = _mean(limbs, Series([n for _, n in whole])).to_list()
+    assert got == [s / n for s, n in whole]
+
+
+def test_agg_refuses_a_duration_sum_that_one_partition_cannot_hold():
+    def part(*ns):
+        return DataFrame.from_pandas(
+            pd.DataFrame({"k": [0] * len(ns), "v": pd.to_timedelta(list(ns), unit="ns")})
+        )
+
+    f = DaskFrame.from_frames([part(_HALF_RANGE, _HALF_RANGE), part(7)])
+    with pytest.raises(DFTUtilsValueError, match=r"duration sum of column 'v'.*exact=True"):
+        f.group_by("k").agg(total=("v", "sum"))
+    total = f.group_by("k").agg(exact=True, total=("v", "sum")).to_frame()
+    assert total["total"].null_count == 1
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_shuffle_gives_every_partition_the_type_of_the_whole_column(client, stages):
+    parts = [rows_frame([(k, 7) for k in range(40)], "int64"), rows_frame([(50, 2**63)], "uint64")]
+    f = DaskFrame.from_frames(parts, client)
+    s = f.shuffle("k", 4, stages=stages)
+    got = DaskFrame.from_frames(s._gather(s._parts))
+    assert {p["v"].dtype.name for p in got._parts if len(p)} == {"UINT64"}
+    assert sum(len(p) > 0 for p in got._parts) > 1
+    assert sorted(got.to_frame()["v"].to_list()) == [7] * 40 + [2**63]
+    s.close()
+    f.close()
+
+
+def index_frame(order, dtype, rows, row_dtype="int64"):
+    """Columns in ``order``, of which "row" is the index. "k" is a key of type ``dtype``."""
+    row, k, big = zip(*rows)
+    held = {
+        "row": Series(row, dtype=row_dtype),
+        "k": Series(k, dtype=dtype),
+        "big": Series(big, dtype="uint64"),
+        "half": Series([x + 0.5 for x in k], dtype="float64"),
+    }
+    return DataFrame({c: held[c] for c in order}).set_index("row")
+
+
+def labelled_rows(frame):
+    """The index names, and the type and the sorted rows of all columns with the index."""
+    columns = [*frame.index_names(), *frame.columns]
+    rows = zip(*(frame[c].to_list() for c in columns))
+    return frame.index_names(), {c: frame[c].dtype for c in columns}, sorted(rows)
+
+
+_INDEX_PLACES = [
+    ("row", "k", "half", "big"),
+    ("k", "row", "big", "half"),
+    ("half", "k", "big", "row"),
+]
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+@pytest.mark.parametrize("order", _INDEX_PLACES, ids="-".join)
+def test_shuffle_keeps_the_types_of_columns_beside_an_index(client, order, stages):
+    parts = [
+        index_frame(order, "int64", [(-1, 1, 5), (-2, 2, 2**63 + 1)]),
+        index_frame(order, "uint64", [(3, 1, 2**63 + 1), (4, 3, 7)]),
+    ]
+    f = DaskFrame.from_frames(parts, client)
+    whole = f.to_frame()
+    assert whole["k"].dtype == whole["big"].dtype == DType.UINT64
+    got = f.shuffle("k", 4, stages=stages).to_frame()
+    assert labelled_rows(got) == labelled_rows(whole)
+
+
+@pytest.mark.parametrize("row_dtype", ["uint64", "float64"])
+@pytest.mark.parametrize("order", _INDEX_PLACES, ids="-".join)
+def test_an_index_of_two_types_meets_as_in_one_process(order, row_dtype):
+    parts = [
+        index_frame(order, "int64", [(-1, 1, 5), (-2, 2, 6)]),
+        index_frame(order, "int64", [(3, 1, 2**63 + 1), (4, 3, 8)], row_dtype),
+    ]
+    f = DaskFrame.from_frames(parts)
+    whole = f.to_frame()
+    assert whole["row"].dtype == DType.FLOAT64
+    assert labelled_rows(f.shuffle("k").to_frame()) == labelled_rows(whole)
+    plain = DaskFrame.from_frames([p.reset_index() for p in parts])
+    indexed = plain.map_partitions(lambda p: p.set_index("row")).shuffle("k")
+    assert labelled_rows(indexed.to_frame()) == labelled_rows(whole)
+    ops = {"total": ("row", "sum"), "least": ("row", "min"), "n": ("half", "count")}
+    want = whole.group_by("k").agg(
+        total=col("row").sum(), least=col("row").min(), n=col("half").count()
+    )
+    for exact in (False, True):
+        got = f.group_by("k").agg(exact=exact, **ops).to_frame()
+        assert labelled_rows(got) == labelled_rows(want)
+    right = whole.select("k", "big").rename(columns={"big": "other"})
+    got = f.join(DaskFrame.from_frames([right]), on="k", strategy="shuffle").to_frame()
+    assert labelled_rows(got) == labelled_rows(whole.join(right, on="k"))
+
+
+def test_a_part_with_an_index_beside_one_without_is_refused_as_in_one_process():
+    order = ("row", "k", "big", "half")
+    parts = [
+        index_frame(order, "int64", [(-1, 1, 5)]),
+        index_frame(order, "uint64", [(3, 2, 2**63 + 1)]).reset_index(),
+    ]
+    f = DaskFrame.from_frames(parts)
+    for call in (f.to_frame, lambda: f.shuffle("k", 1), lambda: f.shuffle("k", 8).to_frame()):
+        with pytest.raises(DFTUtilsValueError, match="must share a schema"):
+            call()
+
+
+_PARTIAL_NAMES = ["__hi_x", "__top_x", "__mid_x", "__s_x", "__n_x", "__m_x", "__ref_x", "__d_x"]
+
+
+@pytest.mark.parametrize("name", _PARTIAL_NAMES)
+def test_agg_keeps_user_columns_named_like_a_partial_apart(name):
+    parts = [
+        DataFrame({name: [1, 1, 2], "x": [2**62, 2**62, 3]}),
+        DataFrame({name: [1, 2, 2], "x": [5, 6, 7]}),
+    ]
+    whole = parts[0].concat(parts[1])
+    ops = ("sum", "mean", "first", "max", "std")
+    for key, value in ((name, "x"), ("x", name)):
+        got = DaskFrame.from_frames(parts).group_by(key).agg(**{op: (value, op) for op in ops})
+        want = whole.group_by(key).agg(**{op: getattr(col(value), op)() for op in ops})
+        got, want = got.to_frame().sort_by(key).to_dict(), want.sort_by(key).to_dict()
+        assert list(got) == [key, *ops]
+        assert got.pop("std") == pytest.approx(want.pop("std"), nan_ok=True)
+        assert got == want
+    both = [p.with_columns(k=p["x"] * 0) for p in parts]
+    got = DaskFrame.from_frames(both).group_by("k").agg(a=("x", "sum"), b=(name, "sum"))
+    assert got.to_frame().to_dict() == {"k": [0], "a": [None], "b": [9]}
+    # The column is in the frame but not in the aggregate.
+    got = DaskFrame.from_frames(both).group_by("k").agg(var=("x", "var")).to_frame()
+    assert got["var"].to_list() == pytest.approx([statistics.variance(whole["x"].to_list())])
+
+
+def test_mean_of_more_rows_than_int64_halves_can_sum():
+    def part(*values):
+        return _partial(rows_frame([(0, v) for v in values], "uint64"), ["k"], {"v": ("n", "s")})
+
+    total, n, partials = 8 * (2**64 - 1), 8, part(*[2**64 - 1] * 8)
+    for _ in range(10):
+        partials = _combine([partials] * 8, ["k"])
+        total, n = total * 8, n * 8
+    partials = _combine([partials, part(2**32)], ["k"])
+    out = _finish(partials.frame, ["k"], [("sum", "v", "sum"), ("mean", "v", "mean")])
+    assert n > 2**31
+    assert out["mean"].to_list() == [(total + 2**32) / (n + 1)]
+    assert out["sum"].dtype == DType.UINT64 and out["sum"].to_list() == [None]
+
+
+def test_agg_refuses_a_group_whose_limbs_pass_int64_in_one_partition(monkeypatch):
+    monkeypatch.setattr(_frame, "_HALF", 2**62)
+    f = DaskFrame.from_frames([rows_frame([(0, 2**62 - 1)] * 3, "int64")])
+    with pytest.raises(DFTUtilsValueError, match="too many rows in one partition.*'v'"):
+        f.group_by("k").agg(total=("v", "sum"))
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64"])
+def test_halves_of_an_integer_column_give_it_back(dtype):
+    values = [*_LIMITS[dtype], 0, 1]
+    halves = _halves("v", Series(values, dtype=dtype))
+    high, low = (h.to_list() for h in halves.values())
+    assert [h * 2**32 + n for h, n in zip(high, low)] == values
+    assert all(0 <= n < 2**32 for n in low)
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan, 1e30])
+def test_agg_of_an_int64_sum_past_its_type_beside_floats(value):
+    parts = [rows_frame([(0, 2**62)] * 2, "int64"), rows_frame([(0, value)], "float64")]
+    got = DaskFrame.from_frames(parts).group_by("k").agg(sum=("v", "sum"), mean=("v", "mean"))
+    want = 2.0**63 + value
+    got = got.to_frame()
+    assert got["sum"].to_list() == pytest.approx([want], nan_ok=True)
+    assert got["mean"].to_list() == pytest.approx([want / 3], nan_ok=True)
+    assert [h.to_list() for h in _halves("v", Series([value])).values()] == [[0], [0]]
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_a_column_named_self_meets_as_any_other(stages):
+    parts = [
+        DataFrame({"k": [1, 1], "self": Series([1, 2], dtype="int64")}),
+        DataFrame({"k": [1], "self": Series([2**63], dtype="uint64")}),
+    ]
+    f = DaskFrame.from_frames(parts)
+    want = [1, 2, 2**63]
+    assert f.to_frame()["self"].to_list() == want
+    assert sorted(f.shuffle("k", 4, stages=stages).to_frame()["self"].to_list()) == want
+    got = f.group_by("k").agg(total=("self", "sum"), var=("self", "var")).to_frame()
+    assert got["total"].to_list() == [2**63 + 3]
+    assert got["var"].to_list() == pytest.approx([statistics.variance(want)])
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_shuffle_takes_an_empty_partition_without_a_value_column(stages):
+    parts = [
+        rows_frame([(1, 1), (2, 2)], "int64"),
+        DataFrame({"k": Series([], dtype="int64")}),
+        rows_frame([(2, 2**63)], "uint64"),
+    ]
+    got = DaskFrame.from_frames(parts).shuffle("k", 4, stages=stages).to_frame()
+    assert sorted(zip(got["k"].to_list(), got["v"].to_list())) == [(1, 1), (2, 2), (2, 2**63)]

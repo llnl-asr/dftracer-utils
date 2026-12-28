@@ -2248,8 +2248,10 @@ bool col_top_bit(const Series& c) {
     return false;
 }
 
+}  // namespace
+
 template <class T>
-bool flat_top_bit(const Series& c) {
+static bool flat_top_bit(const Series& c) {
     const T* d = c.data<T>();
     const std::int64_t n = c.length();
     if (c.null_count() == 0) {
@@ -2263,7 +2265,6 @@ bool flat_top_bit(const Series& c) {
     return false;
 }
 
-// col_top_bit with no copy for a flat column.
 bool int_top_bit(const Series& c) {
     const TypeId t = c.type();
     if (t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32 ||
@@ -2285,6 +2286,8 @@ bool int_top_bit(const Series& c) {
             return col_top_bit(c);
     }
 }
+
+namespace {
 
 bool key_top_bit(const AggState& st, std::size_t k) {
     const dstd::Vector<std::int64_t>& keys = st.ikey_cols[k];

@@ -2258,6 +2258,25 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
     return parts;
 }
 
+dstd::Vector<std::uint8_t> value_signs(const DataFrame& b) {
+    constexpr std::int64_t GRAIN_ROWS = 1 << 17;
+    const std::int64_t rows = std::max<std::int64_t>(b.num_rows(), 1);
+    dstd::Vector<std::uint8_t> signs(b.columns.size());
+    parallel_for(static_cast<std::int64_t>(signs.size()),
+                 std::max<std::int64_t>(GRAIN_ROWS / rows, 1),
+                 [&](std::int64_t begin, std::int64_t end) {
+                     for (auto i = static_cast<std::size_t>(begin);
+                          i < static_cast<std::size_t>(end); ++i) {
+                         const Series& c = b.columns[i];
+                         signs[i] =
+                             c.null_count() == c.length()                  ? 0
+                             : c.type() == TypeId::Int64 && int_top_bit(c) ? 2
+                                                                           : 1;
+                     }
+                 });
+    return signs;
+}
+
 namespace {
 
 // One row of a scalar (numeric/bool) column rendered as text, matching

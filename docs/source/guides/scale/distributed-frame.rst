@@ -52,7 +52,7 @@ The patterns
      - ``map_partitions(fn, *args)``
    * - ``rolling``, ``diff`` or ``shift`` across partition seams
      - ``map_partitions(fn, overlap=k, overlap_next=m)``: ``fn`` also sees the last ``k`` rows of the previous partition and the first ``m`` rows of the next one (a ``lead`` or a centered window needs ``overlap_next``)
-   * - Count, sum, min, max, sum of squares, mean, variance, standard deviation per group
+   * - Count, sum, min, max, first, last, sum of squares, mean, variance, standard deviation per group
      - ``group_by(keys).agg(...)``, computed from per-partition partials
    * - Any other reduction as a tree
      - ``reduce(partial, combine, split_every=8)``
@@ -85,6 +85,14 @@ that does not combine from partials (``median``, ``quantile``, ``nunique``,
        return g.quantile(0.5)
 
    medians = frame.shuffle("k").map_partitions(per_group).to_frame()
+
+The split of the rows over the partitions does not change the types or the
+integer values of ``count``, ``sum``, ``min``, ``max``, ``mean``, ``first`` and
+``last``: they are those of one process.
+An integer sum past ``int64`` (or ``uint64`` for an unsigned column) is null, and
+its mean is still right.
+When some partitions hold a column as ``int64`` and others as ``uint64``, the
+result and ``to_frame()`` use ``uint64``, or ``float64`` if a value is negative.
 
 Shuffle and join
 ----------------

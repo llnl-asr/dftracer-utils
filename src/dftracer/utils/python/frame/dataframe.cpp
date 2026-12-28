@@ -1124,6 +1124,24 @@ PyObject* DataFrame_hash_partition(PyObject* self, PyObject* args) {
     });
 }
 
+PyObject* DataFrame_value_signs(PyObject* self, PyObject*) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    const DataFrame& frame = to_dataframe(b);
+    const auto signs = dataframe::value_signs(frame);
+    dftracer::utils::dstd::Vector<std::uint8_t> types;
+    types.reserve(signs.size());
+    for (const auto& c : frame.columns)
+        types.push_back(static_cast<std::uint8_t>(c.type()));
+    const auto to_bytes = [](const auto& v) {
+        return PyBytes_FromStringAndSize(
+            reinterpret_cast<const char*>(v.data()),
+            static_cast<Py_ssize_t>(v.size()));
+    };
+    return Py_BuildValue("NNN", str_list_from(frame.names), to_bytes(types),
+                         to_bytes(signs));
+}
+
 // The expression of an AST, or the empty one for None.
 bool optional_expr(PyObject* ast, dataframe::Expr& out) {
     return ast == Py_None ||
@@ -2025,6 +2043,10 @@ PyMethodDef DataFrame_methods[] = {
     {"hash_partition", DataFrame_hash_partition, METH_VARARGS,
      "hash_partition(keys, n_parts) -> list[DataFrame] partitioned by a stable "
      "hash of the key columns (the distributed shuffle primitive)."},
+    {"_value_signs", DataFrame_value_signs, METH_NOARGS,
+     "_value_signs() -> (names, types, signs) of all columns, the index with "
+     "them. A sign is 0 with no value, 2 for an Int64 with a negative one, "
+     "else 1."},
     {"__arrow_c_array__", DataFrame_arrow_c_array, METH_VARARGS,
      "Arrow PyCapsule export of the struct: (schema_capsule, array_capsule)."},
     {"__arrow_c_stream__", DFTRACER_UTILS_PYCFUNCTION(DataFrame_arrow_c_stream),

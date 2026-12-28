@@ -1217,3 +1217,266 @@ def test_shuffle_takes_an_empty_partition_without_a_value_column(stages):
     ]
     got = DaskFrame.from_frames(parts).shuffle("k", 4, stages=stages).to_frame()
     assert sorted(zip(got["k"].to_list(), got["v"].to_list())) == [(1, 1), (2, 2), (2, 2**63)]
+
+
+_KEYS = {
+    "int8": [-3, 0, 1, 7],
+    "int64": [-3, 0, 1, 7, 2**53 + 1, 2**62],
+    "uint8": [0, 1, 7],
+    "uint64": [0, 1, 7, 2**53, 2**62, 2**63],
+    "float32": [-3.0, -0.0, 1.0, 0.5, math.nan],
+    "float64": [-3.0, 0.0, 1.0, 7.0, 0.5, 2.0**53, 2.0**62, 2.0**63, math.nan],
+    "bool": [True, False],
+    "string": ["", "a", "1"],
+}
+
+
+def key_frame(dtype, start=0, value="v"):
+    keys = [*_KEYS[dtype], None] * 2
+    return DataFrame(
+        {
+            "k": Series(keys, dtype=dtype),
+            value: Series(range(start, start + len(keys)), dtype="int64"),
+        }
+    )
+
+
+def plain_rows(frame):
+    """The type of each column and the rows in one order, a NaN equal to a NaN."""
+    rows = zip(*(frame[c].to_list() for c in frame.columns))
+    return [frame[c].dtype for c in frame.columns], sorted(
+        [repr(round(x, 9) + 0.0 if isinstance(x, float) else x) for x in row] for row in rows
+    )
+
+
+_NUMBER_KEYS = [
+    ("int8", "int64"),
+    ("int64", "uint64"),
+    ("int8", "uint64"),
+    ("int64", "float64"),
+    ("uint64", "float64"),
+    ("uint8", "float32"),
+    ("float32", "float64"),
+]
+
+
+@pytest.mark.parametrize("types", _NUMBER_KEYS, ids="+".join)
+def test_keys_of_two_number_types_meet_as_in_one_process(client, types):
+    parts = [key_frame(t, 100 * i) for i, t in enumerate((*types, types[0]))]
+    f = DaskFrame.from_frames(parts, client)
+    whole = f.to_frame()
+    for exact in (False, True):
+        ops = ("sum", "count", "mean", "std", "first")
+        want = whole.group_by("k").agg(**{op: getattr(col("v"), op)() for op in ops})
+        got = f.group_by("k").agg(exact=exact, **{op: ("v", op) for op in ops})
+        assert plain_rows(got.to_frame()) == plain_rows(want), exact
+    want = whole.group_by("k").agg(total=col("k").sum())
+    assert plain_rows(f.group_by("k").agg(exact=True, total=("k", "sum")).to_frame()) == plain_rows(
+        want
+    )
+    for stages in (1, 2):
+        pieces = f.shuffle("k", 5, stages=stages)
+        pieces = pieces._gather(pieces._parts)
+        assert {p["k"].dtype for p in pieces} == {whole["k"].dtype}
+        homes = [{repr(k) for k in p["k"].to_list()} for p in pieces]
+        assert sum(map(len, homes)) == len(set().union(*homes))
+        assert plain_rows(DaskFrame.from_frames(pieces).to_frame()) == plain_rows(whole)
+    other = DaskFrame.from_frames([key_frame(t, value="w") for t in reversed(types)], client)
+    for how in ("inner", "left", "right", "outer"):
+        want = whole.join(other.to_frame(), on="k", how=how)
+        got = f.join(other, on="k", how=how, strategy="shuffle").to_frame()
+        assert plain_rows(got) == plain_rows(want), how
+
+
+def test_text_and_dictionary_text_keys_meet(client):
+    text = key_frame("string")
+    coded = text.with_columns(k=text["k"].dictionary_encode())
+    f = DaskFrame.from_frames([text, coded], client)
+    want = f.to_frame().group_by("k").agg(total=col("v").sum())
+    for exact in (False, True):
+        got = f.group_by("k").agg(exact=exact, total=("v", "sum")).to_frame()
+        assert plain_rows(got) == plain_rows(want)
+    assert len(f.join(f, on="k", strategy="shuffle").to_frame()) == 3 * 4 * 4
+
+
+@pytest.mark.parametrize("dtype", ["int64", "int32", "float64", "bool", "timestamp[us]", "date32"])
+def test_a_dictionary_key_of_numbers_goes_with_its_flat_values(client, dtype):
+    pa = pytest.importorskip("pyarrow")
+    values = [False, True] if dtype == "bool" else [0, 1, 7, 100]
+    codes = [*range(len(values)), None] * 3
+    parts = []
+    for i, entries in enumerate((values, values[::-1])):
+        coded = pa.DictionaryArray.from_arrays(
+            pa.array(codes, pa.int32()), pa.array(entries, pa.type_for_alias(dtype))
+        )
+        rows = pa.array(range(100 * i, 100 * i + len(codes)))
+        flat = coded.dictionary_decode()
+        parts += [DataFrame.from_arrow(pa.table({"k": k, "v": rows})) for k in (coded, flat)]
+    f = DaskFrame.from_frames(parts, client)
+    whole = DaskFrame.from_frames([parts[1], parts[1], parts[3], parts[3]]).to_frame()
+    pieces = f.shuffle("k", 5)
+    homes = [{repr(k) for k in p["k"].to_list()} for p in pieces._gather(pieces._parts)]
+    assert sum(map(len, homes)) == len(set().union(*homes)) == len(values) + 1
+    want = whole.group_by("k").agg(total=col("v").sum())
+    for exact in (False, True):
+        got = f.group_by("k").agg(exact=exact, total=("v", "sum")).to_frame()
+        assert plain_rows(got) == plain_rows(want)
+
+
+@pytest.mark.parametrize("types", [("int64", "string"), ("uint8", "bool"), ("float64", "bool")])
+def test_key_types_that_do_not_meet_name_the_column(types):
+    f = DaskFrame.from_frames([key_frame(t) for t in types])
+    calls = [
+        f.to_frame,
+        lambda: f.shuffle("k"),
+        lambda: f.group_by("k").agg(total=("v", "sum")),
+        lambda: f.group_by("k").agg(exact=True, total=("v", "sum")),
+        lambda: f.join(key_frame(types[0], value="w"), on="k", strategy="shuffle"),
+    ]
+    for call in calls:
+        with pytest.raises(DFTUtilsValueError, match=f"column 'k' as .*{types[1]}.* share a type"):
+            call()
+
+
+def arrow_parts(*held, name="k"):
+    """One part for each ``(arrow type, values)``. Column "n" numbers the rows of all parts."""
+    pa = pytest.importorskip("pyarrow")
+    parts, start = [], 0
+    for dtype, values in held:
+        n = pa.array(range(start, start + len(values)), pa.int64())
+        parts.append(DataFrame.from_arrow(pa.table({name: pa.array(values, dtype), "n": n})))
+        start += len(values)
+    return parts
+
+
+def _meeting():
+    pa = pytest.importorskip("pyarrow")
+    return {
+        "time32+time64": ((pa.time32("s"), [1, 2, None]), (pa.time64("us"), [10**6, 5])),
+        "time32 s+ms": ((pa.time32("s"), [1, 2]), (pa.time32("ms"), [1000, 5])),
+        "timestamp us+ns": ((pa.timestamp("us"), [-1, 2]), (pa.timestamp("ns"), [-1000, 7])),
+        "duration s+ns": ((pa.duration("s"), [-1, 2]), (pa.duration("ns"), [-(10**9), 7])),
+        "decimal": ((pa.decimal128(10, 2), [1, 2]), (pa.decimal128(12, 3), [1, 5])),
+        "list": ((pa.list_(pa.int32()), [[1], None]), (pa.list_(pa.int64()), [[2**40]])),
+        "string+large": ((pa.string(), ["a", "b"]), (pa.large_string(), ["a"])),
+        "null text+time": ((pa.string(), [None, None]), (pa.time64("ns"), [5])),
+    }
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+@pytest.mark.parametrize("case", list(_meeting()))
+def test_a_shuffle_gives_the_types_that_a_concat_gives(client, case, stages):
+    f = DaskFrame.from_frames(arrow_parts(*_meeting()[case]), client)
+    whole = f.to_frame()
+    shuffled = f.shuffle("n", 6, stages=stages)
+    parts = [p for p in shuffled._gather(shuffled._parts) if len(p)]
+    assert len(parts) > 1
+    assert {(p["k"].dtype, p["k"].time_unit) for p in parts} == {
+        (whole["k"].dtype, whole["k"].time_unit)
+    }
+    got = shuffled.to_frame().sort_by("n")
+    assert got.to_dict() == whole.to_dict()
+
+
+@pytest.mark.parametrize("case", [c for c in _meeting() if c != "list"])
+def test_equal_keys_of_two_units_are_one_group(client, case):
+    f = DaskFrame.from_frames(arrow_parts(*_meeting()[case]), client)
+    ops = ("sum", "first", "std")
+    want = f.to_frame().group_by("k").agg(**{op: getattr(col("n"), op)() for op in ops})
+    for exact in (False, True):
+        got = f.group_by("k").agg(exact=exact, **{op: ("n", op) for op in ops}).to_frame()
+        assert plain_rows(got) == plain_rows(want)
+
+
+@pytest.mark.parametrize("types", [*_NUMBER_KEYS, ("string", "bool")], ids="+".join)
+def test_an_empty_partition_has_no_say_in_the_type_of_a_key(types):
+    empty, held = key_frame(types[0]).head(0), key_frame(types[1])
+    nulls = DataFrame({"k": Series([None], dtype=types[0]), "v": [7]})
+    for parts in ([empty, held], [held, empty, empty], [empty, held, nulls], [empty, empty]):
+        f = DaskFrame.from_frames(parts)
+        want = f.to_frame().group_by("k").agg(total=col("v").sum(), std=col("v").std())
+        for exact in (False, True):
+            got = f.group_by("k").agg(exact=exact, total=("v", "sum"), std=("v", "std"))
+            assert plain_rows(got.to_frame()) == plain_rows(want)
+
+
+def test_a_payload_that_does_not_meet_is_refused_by_name():
+    pa = pytest.importorskip("pyarrow")
+    refused = [
+        ((pa.date32(), [1]), (pa.int64(), [1])),
+        ((pa.timestamp("us", "UTC"), [1]), (pa.timestamp("us", "Asia/Tokyo"), [1])),
+        ((pa.binary(2), [b"ab"]), (pa.binary(3), [b"abc"])),
+    ]
+    for held in refused:
+        f = DaskFrame.from_frames(arrow_parts(*held, name="pay"))
+        with pytest.raises(DFTUtilsValueError, match="column 'pay' as .* share a type"):
+            f.to_frame()
+        with pytest.raises(DFTUtilsValueError, match="column 'pay' as .* share a type"):
+            f.shuffle("n", 8)
+
+
+def test_agg_takes_no_account_of_a_column_that_it_does_not_name(client):
+    parts = [
+        DataFrame({"k": [1, 1, 2], "v": [2, 4, 3], "note": ["a", "b", "c"]}),
+        DataFrame({"k": [1, 2, 2], "v": [0.5, 6.0, 7.0], "note": [1, 2, 3]}),
+    ]
+    f = DaskFrame.from_frames(parts, client)
+    named = DaskFrame.from_frames([p.select("k", "v") for p in parts]).to_frame()
+    want = named.group_by("k").agg(total=col("v").sum(), std=col("v").std())
+    for g in (f, f.map_partitions(lambda p: p.set_index("note"))):
+        got = g.group_by("k").agg(total=("v", "sum"), std=("v", "std")).to_frame()
+        assert plain_rows(got) == plain_rows(want)
+
+
+@pytest.mark.parametrize("ops", [("first", "last"), ("first", "last", "std")], ids="-".join)
+def test_first_and_last_of_keys_that_round_to_one_double(client, ops):
+    base = 2**53
+    keys = [base + 1, base, *range(0, 400, 2), base, base + 1]
+    parts = [
+        DataFrame({"k": keys, "v": list(range(len(keys)))}),
+        DataFrame({"k": [1.5, float(base)], "v": [1000, 1001]}),
+    ]
+    for held in (parts, parts[::-1], [parts[0], parts[0], parts[1]]):
+        f = DaskFrame.from_frames(held, client)
+        want = f.to_frame().group_by("k").agg(**{op: getattr(col("v"), op)() for op in ops})
+        got = f.group_by("k").agg(**{op: ("v", op) for op in ops}).to_frame()
+        assert plain_rows(got) == plain_rows(want)
+
+
+@pytest.mark.parametrize("other", ["float16", "float32", "float64", "int64", "uint8"])
+def test_a_float16_column_meets_the_other_numbers(client, other):
+    parts = [
+        DataFrame.from_pandas(pd.DataFrame({"k": [0, 1], "h": np.array([1.5, 2]).astype(t)}))
+        for t in ("float16", other)
+    ]
+    f = DaskFrame.from_frames(parts, client)
+    whole = f.to_frame()
+    assert whole["h"].dtype == (DType.FLOAT16 if other == "float16" else DType.FLOAT64)
+    assert plain_rows(f.shuffle("h", 8).to_frame()) == plain_rows(whole)
+    for key, value in (("k", "h"), ("h", "k")):
+        want = whole.group_by(key).agg(total=col(value).sum(), last=col(value).last())
+        for exact in (False, True):
+            got = f.group_by(key).agg(exact=exact, total=(value, "sum"), last=(value, "last"))
+            assert plain_rows(got.to_frame()) == plain_rows(want)
+
+
+@pytest.mark.parametrize("stat", ["sum", "median", "nunique", "set_union"])
+def test_an_exact_aggregate_leaves_the_other_columns_alone(client, stat):
+    parts = [
+        DataFrame({"k": [1, 2], "v": [3, 4], "note": ["a", "b"]}),
+        DataFrame({"k": [1, 2], "v": [5, 6], "note": [7, 8]}),
+    ]
+    f = DaskFrame.from_frames(parts, client)
+    with pytest.raises(DFTUtilsValueError, match="note"):
+        f.shuffle("k").to_frame()
+    got = f.group_by("k").agg(exact=True, out=("v", stat)).to_frame()
+    want = {
+        "sum": [8, 10],
+        "median": [4.0, 5.0],
+        "nunique": [2, 2],
+        "set_union": [{"3", "5"}, {"4", "6"}],
+    }
+    out = got["out"].to_list()
+    if stat == "set_union":
+        out = [set(u.split("\x1e")) for u in out]
+    assert dict(zip(got["k"].to_list(), out)) == dict(zip([1, 2], want[stat]))

@@ -312,6 +312,25 @@ TEST_CASE("mixed units reach sort and group by in the same unit") {
     }
 }
 
+TEST_CASE("concat widens a Float16 beside another number to Float64") {
+    const double numbers[] = {1, 2};
+    const Series wide = Series::flat(TypeId::Float64, numbers, 2);
+    const DataFrame half = frame_of(wide.cast(TypeId::Float16));
+    for (const TypeId type :
+         {TypeId::Int64, TypeId::Uint8, TypeId::Float32, TypeId::Float64}) {
+        CAPTURE(static_cast<int>(type));
+        const DataFrame other = frame_of(wide.cast(type));
+        const DataFrame* parts[] = {&half, &other};
+        for (auto how : {ConcatHow::Vertical, ConcatHow::Diagonal}) {
+            const DataFrame out = dftu_utils_test::ok(concat(parts, how));
+            REQUIRE(out.columns[0].type() == TypeId::Float64);
+            const double* got = out.columns[0].data<double>();
+            CHECK(dstd::Vector<double>(got, got + 4) ==
+                  dstd::Vector<double>{1, 2, 1, 2});
+        }
+    }
+}
+
 TEST_CASE("concat refuses overflow and a change of zone") {
     const std::int64_t a[] = {INT64_MAX}, b[] = {1};
     const Series fine = make_timestamp(b);
@@ -474,5 +493,46 @@ TEST_CASE("a broken value under a null row is refused") {
         writable(hidden.handle()->validity)[0] = 0;
         hidden.handle()->null_count = 1;
         CHECK_FALSE(joined(hidden, plain));
+    }
+}
+
+TEST_CASE("a list part with no items has no say in the type of the items") {
+    const std::int64_t none[] = {0, 0};
+    const std::int64_t one[] = {0, 1};
+    const std::int64_t value[] = {5};
+    const Series narrow = Series::flat(TypeId::Int32, value, 0);
+    const Series wide = Series::flat_i64(value, 1);
+    const Series text = make_string({Opt{"a"}});
+    const auto item = [](const Series& s, bool in_struct) {
+        return in_struct ? Series::structs({"a"}, one_list(s.share()))
+                         : s.share();
+    };
+    for (const bool in_struct : {false, true}) {
+        CAPTURE(in_struct);
+        const Series empty = make_large_list(none, item(narrow, in_struct));
+        const Series no_text =
+            make_large_list(none, item(text.slice(0, 0), in_struct));
+        for (const Series* held : {&wide, &text}) {
+            const Series full = make_large_list(one, item(*held, in_struct));
+            const Series* orders[][3] = {{&empty, &no_text, &full},
+                                         {&full, &no_text, &empty},
+                                         {&no_text, &full, &empty}};
+            for (const auto& parts : orders) {
+                const Series out = dftu_utils_test::ok(
+                    concat_columns(dstd::Span<const Series* const>(parts, 3)));
+                CHECK(out.length() == 3);
+                const Series items =
+                    in_struct ? out.child(0).child(0) : out.child(0);
+                CHECK(items.type() == held->type());
+                CHECK(!items.is_json());
+                CHECK(items.length() == 1);
+            }
+        }
+        // With no items at all the types meet as before.
+        const Series wide_none =
+            make_large_list(none, item(wide.slice(0, 0), in_struct));
+        const Series out = dftu_utils_test::ok(joined(empty, wide_none));
+        const Series items = in_struct ? out.child(0).child(0) : out.child(0);
+        CHECK(items.type() == TypeId::Float64);
     }
 }

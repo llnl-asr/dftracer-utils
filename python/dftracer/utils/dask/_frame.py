@@ -154,7 +154,11 @@ def _concat(frames: Sequence[DataFrame]) -> DataFrame:
 
     def eager() -> DataFrame:
         first, *rest = _meet_unsigned(rows)
-        return first.concat(*rest)
+        try:
+            return first.concat(*rest)
+        except DFTUtilsValueError as e:
+            _refuse_by_name(rows, e)
+            raise
 
     # A plan of empty parts only collects to no columns when a column is nested.
     rows = [f for f in frames if len(f)] or [frames[0]]
@@ -170,17 +174,25 @@ def _concat(frames: Sequence[DataFrame]) -> DataFrame:
     return plan.collect()
 
 
-class _Types(NamedTuple):
-    """A byte for each column of a part: its type, and its sign as ``_value_signs`` gives it."""
+def _refuse_by_name(rows: Sequence[DataFrame], error: DFTUtilsValueError) -> None:
+    """Raise ``error`` of a concat again with the first column that does not concat alone."""
+    names = rows[0].column_names
+    if any(f.column_names != names for f in rows):
+        return
+    for c in names:
+        first, *rest = (_only(f, [c]) for f in rows)
+        try:
+            first.concat(*rest)
+        except DFTUtilsValueError:
+            types = " and ".join(sorted({_s(f, c).dtype.name.lower() for f in rows}))
+            raise DFTUtilsValueError(
+                f"the partitions hold column {c!r} as {types}, which do not share a type: {error}"
+            ) from error
 
-    columns: Sequence[str] = ()
-    dtypes: bytes = b""
-    signs: bytes = b""
 
-
-class _Piece(NamedTuple):
-    frame: DataFrame
-    types: _Types  # of the whole partition
+def _only(frame: DataFrame, columns: Sequence[str]) -> DataFrame:
+    """``columns`` of the frame with no index. A column of the index is a plain one."""
+    return _ext.DataFrame.with_index(_ext.DataFrame.select(frame, *columns), [])
 
 
 def _family(dtype: DType) -> str | None:
@@ -190,33 +202,52 @@ def _family(dtype: DType) -> str | None:
     return None if bounds is None else "signed" if bounds[0] else "unsigned"
 
 
+class _Types(NamedTuple):
+    """The column types of a partition, as the bytes of two frames. A partition with no rows has
+    no say in a type, so it gives none."""
+
+    schema: bytes = b""  # no rows
+    rows: bytes = b""  # a few rows that stand for the partition in a concat
+
+
+class _Piece(NamedTuple):
+    frame: DataFrame
+    types: _Types  # of the whole partition
+
+
 def _types(frame: DataFrame) -> _Types:
-    """A part with no rows has no say in a type, so it gives none."""
-    return _Types(*_ext.DataFrame._value_signs(frame)) if len(frame) else _Types()
+    return _Types(*_ext.DataFrame._type_rows(frame)) if len(frame) else _Types()
 
 
-def _common_types(parts: Sequence[_Types]) -> dict[str, DType]:
-    """The type that :func:`_concat` gives each column that the parts hold in more than one number
-    family."""
-    out: dict[str, DType] = {}
-    parts = [p for p in parts if p.columns]
-    if all(p[:2] == parts[0][:2] for p in parts):
-        return out
-    columns: dict[str, list[tuple[DType, int]]] = {}
-    for p in parts:
-        for c, dtype, sign in zip(p.columns, p.dtypes, p.signs):
-            columns.setdefault(c, []).append((DType(dtype), sign))
-    for c, held in columns.items():
-        families = {_family(dtype) for dtype, _ in held}
-        if len(families) > 1 and None not in families:
-            values = (None, 1, -1)
-            rows = [DataFrame({c: Series([values[sign]], dtype=t)}) for t, sign in held]
-            out[c] = _s(_concat(rows), c).dtype
-    return out
+def _meet(parts: Sequence[_Types]) -> DataFrame | None:
+    """Rows with a value at each level, in the types that a concat of all partitions gives, or
+    ``None`` when the partitions have the same types."""
+    held = [p for p in parts if p.schema]
+    if len({p.schema for p in held}) < 2:
+        return None
+    met = _concat([_ext._dataframe_from_bytes(p.rows) for p in held])
+    return _ext.DataFrame._full_rows(met)
 
 
-def _cast_to(frame: DataFrame, types: dict[str, DType]) -> DataFrame:
-    return frame.cast({c: t for c, t in types.items() if c in frame})
+def _concat_as(frames: Sequence[DataFrame], types: DataFrame | None) -> DataFrame:
+    """:func:`_concat` in the types that :func:`_meet` gives. Its rows join the concat, so the
+    rule for types is that of the concat, and then leave."""
+    if types is None:
+        return _concat(frames)
+    out = _concat([types, *frames])
+    return out.slice(len(types), len(out) - len(types))
+
+
+def _replace(frame: DataFrame, columns: DataFrame) -> DataFrame:
+    """``frame`` with each of ``columns`` in place of its own of that name."""
+    for c in columns.columns:
+        frame = _ext.DataFrame.with_column(frame, c, _s(columns, c))
+    return frame
+
+
+def _cast_as(frame: DataFrame, columns: list[str], parts: Sequence[_Types]) -> DataFrame:
+    """``frame`` with ``columns`` in the types that ``parts`` meet in."""
+    return _replace(frame, _concat_as([_only(frame, columns)], _meet(parts)))
 
 
 def _pick(parts: Sequence[_Piece], i: int) -> _Piece:
@@ -232,8 +263,7 @@ def _split(frame: DataFrame, keys: list[str], n: int, is_joined: bool = False) -
 def _join_pieces(pieces: Sequence[_Piece]) -> DataFrame:
     """One output of a shuffle. Each output sees the types of every partition, so all of them
     pick the same ones."""
-    common = _common_types([p.types for p in pieces])
-    return _concat([_cast_to(p.frame, common) if common else p.frame for p in pieces])
+    return _concat_as([p.frame for p in pieces], _meet([p.types for p in pieces]))
 
 
 def _tail(frame: DataFrame, k: int) -> DataFrame:
@@ -419,7 +449,13 @@ def _partial(
     src = frame
     if moment_cols:
         least = cast(DataFrame, refs)
-        src = frame.select(*dict.fromkeys((*keys, *plan))).join(least, on=keys, how="inner")
+        src = frame.select(*dict.fromkeys((*keys, *plan)))
+        own, met = _only(src, keys), _only(least, keys)
+        if not len(own):
+            src = _replace(src, met.head(0))
+        elif _types(own.head(1)).schema != _types(met.head(1)).schema:
+            src = _replace(src, _concat_as([own], met))
+        src = src.join(least, on=keys, how="inner")
         src = src.with_columns(**{f"__d_{c}": _above(src, least, c) for c in moment_cols})
     aggs: dict[str, Agg] = {}
     for c, needs in plan.items():
@@ -443,7 +479,7 @@ def _partial(
                     f"__m_{c}": _s(out, f"__m_{c}").fill_null(0.0),
                 }
             )
-    return _Partials(out, _kinds(frame, list(plan)))
+    return _Partials(out, _kinds(frame, [*keys, *plan]))
 
 
 def _combine(parts: Sequence[_Partials], keys: list[str]) -> _Partials:
@@ -635,9 +671,9 @@ class _GroupBy:
         so an integer sum past its type is null.
 
         An aggregate that does not combine (``median``, ``quantile``, ``nunique``,
-        ``set_union``) is refused unless ``exact=True``: then the frame is shuffled by the
-        group keys once and every aggregate is computed per group, exactly: ``(column,
-        "median")``, ``(column, "quantile", q)`` (or ``col(c).quantile(q)``, which means the
+        ``set_union``) is refused unless ``exact=True``: then the group keys and the
+        named columns are shuffled by the keys once and every aggregate is computed per group,
+        exactly: ``(column, "median")``, ``(column, "quantile", q)`` (or ``col(c).quantile(q)``, which means the
         exact value here), ``(column, "nunique")`` (distinct non-null values) and
         ``(column, "set_union")``. The result then stays hash-partitioned by the keys."""
         self._frame._need_parts("group_by().agg")
@@ -662,7 +698,9 @@ class _GroupBy:
         f = self._frame
         keys = self._keys
         if exact:
-            shuffled = f.shuffle(keys)
+            used = list(dict.fromkeys((*keys, *(c for _, c, _, _, _ in full))))
+            held = f._like([f._submit(_only, p, used) for p in f._parts])
+            shuffled = held.shuffle(keys)
             return shuffled._like(
                 [shuffled._submit(_exact_part, p, keys, full) for p in shuffled._parts]
             )
@@ -750,9 +788,9 @@ class DaskFrame:
         mixed = [c for c, families in kinds.items() if len(families) > 1]
         if not mixed:
             return self
-        common = _common_types(self._gather([self._submit(_types, p) for p in self._parts]))
-        types = {c: t for c, t in common.items() if c in mixed}
-        return self._like([self._submit(_cast_to, p, types) for p in self._parts])
+        held = [self._submit(_only, p, mixed) for p in self._parts]
+        types = self._gather([self._submit(_types, p) for p in held])
+        return self._like([self._submit(_cast_as, p, mixed, types) for p in self._parts])
 
     def close(self) -> None:
         """Release the partitions' futures."""

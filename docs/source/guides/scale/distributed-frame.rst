@@ -102,6 +102,11 @@ many as now). A key goes to the same partition in every worker process, so after
 it every group is whole in one partition and any per-group operation is exact,
 with no merge of partial states.
 
+Equal numbers go to the same partition also when some input partitions hold the key in another type, such as ``int64`` beside ``float64``.
+So do equal times in two units.
+Every output partition then has the type that ``to_frame()`` gives the column.
+Types that do not meet, such as text beside numbers, end with an error that names the column.
+
 A shuffle uses two stages when ``M * N`` (input partitions times output
 partitions) is above 1024 and ``N`` is at least 4. It groups the rows into about
 ``sqrt(N)`` coarse partitions and then splits those, which submits far fewer

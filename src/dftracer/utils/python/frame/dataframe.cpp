@@ -1124,22 +1124,23 @@ PyObject* DataFrame_hash_partition(PyObject* self, PyObject* args) {
     });
 }
 
-PyObject* DataFrame_value_signs(PyObject* self, PyObject*) {
+PyObject* DataFrame_type_rows(PyObject* self, PyObject*) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    const DataFrame& frame = to_dataframe(b);
-    const auto signs = dataframe::value_signs(frame);
-    dftracer::utils::dstd::Vector<std::uint8_t> types;
-    types.reserve(signs.size());
-    for (const auto& c : frame.columns)
-        types.push_back(static_cast<std::uint8_t>(c.type()));
-    const auto to_bytes = [](const auto& v) {
-        return PyBytes_FromStringAndSize(
-            reinterpret_cast<const char*>(v.data()),
-            static_cast<Py_ssize_t>(v.size()));
-    };
-    return Py_BuildValue("NNN", str_list_from(frame.names), to_bytes(types),
-                         to_bytes(signs));
+    return guard([&]() -> PyObject* {
+        using dftracer::utils::python::frame::frame_bytes;
+        const DataFrame rows = dataframe::type_rows(to_dataframe(b));
+        return Py_BuildValue("NN", frame_bytes(rows.head(0)),
+                             frame_bytes(rows));
+    });
+}
+
+PyObject* DataFrame_full_rows(PyObject* self, PyObject*) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    return guard([&]() -> PyObject* {
+        return make_dataframe(dataframe::full_rows(to_dataframe(b)));
+    });
 }
 
 // The expression of an AST, or the empty one for None.
@@ -2043,10 +2044,12 @@ PyMethodDef DataFrame_methods[] = {
     {"hash_partition", DataFrame_hash_partition, METH_VARARGS,
      "hash_partition(keys, n_parts) -> list[DataFrame] partitioned by a stable "
      "hash of the key columns (the distributed shuffle primitive)."},
-    {"_value_signs", DataFrame_value_signs, METH_NOARGS,
-     "_value_signs() -> (names, types, signs) of all columns, the index with "
-     "them. A sign is 0 with no value, 2 for an Int64 with a negative one, "
-     "else 1."},
+    {"_full_rows", DataFrame_full_rows, METH_NOARGS,
+     "_full_rows() -> rows of the types of this frame with a zero or empty "
+     "value at each level."},
+    {"_type_rows", DataFrame_type_rows, METH_NOARGS,
+     "_type_rows() -> (none, few): the bytes of two frames with the types of "
+     "this one, of no rows and of a few that stand for it in a concat."},
     {"__arrow_c_array__", DataFrame_arrow_c_array, METH_VARARGS,
      "Arrow PyCapsule export of the struct: (schema_capsule, array_capsule)."},
     {"__arrow_c_stream__", DFTRACER_UTILS_PYCFUNCTION(DataFrame_arrow_c_stream),

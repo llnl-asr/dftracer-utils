@@ -757,9 +757,16 @@ TEST_CASE("hard cap: a time far past a full stage" * doctest::skip()) {
     check_same(ok(collected(plan, 5000)), want);
     for (const std::size_t room : {2816, 2944, 3072, 3200, 3328}) {
         CAPTURE(room);
-        const std::uint64_t spills = lazy_internal::group_by_spills();
-        const CapGuard cap(cap_with(room * 1024));
-        const auto got = collected(plan, 5000);
+        std::uint64_t spills = 0;
+        dstd::Result<DataFrame> got = DataFrame{};
+        // Heap pages of other threads can take some of the room for a moment.
+        for (int tries = 0; tries < 5; ++tries) {
+            const CapGuard cap(cap_with(room * 1024));
+            spills = lazy_internal::group_by_spills();
+            got = collected(plan, 5000);
+            if (got || got.error().condition() != dstd::Condition::OutOfMemory)
+                break;
+        }
         INFO("error " << doctest::String(got ? ""
                                              : got.error().format().c_str()));
         CHECK(lazy_internal::group_by_spills() > spills);

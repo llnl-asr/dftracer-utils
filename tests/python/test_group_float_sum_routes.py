@@ -92,17 +92,19 @@ def _routes(f, spec):
     plan = f.lazy().group_by("k", *spec)
     kept = f.lazy().filter((col("x") > 0.5) & (col("x") < 5.0)).group_by("k", *spec)
     value = col("v") + 0.0
+    # Batches of one row are slow, so only the short frames have them.
+    least = 1 if f.num_rows < 100000 else 64
     return {
         "eager": lambda: f.group_by("k", *spec),
         "collect(0)": lambda: plan.collect(0),
-        "collect(1)": lambda: plan.collect(1),
+        f"collect({least})": lambda: plan.collect(least),
         "collect(4096)": lambda: plan.collect(4096),
         "kept": lambda: kept.collect(0),
         "kept(4096)": lambda: kept.collect(4096),
         "async": lambda: plan.collect_async(4096).get(),
         "collect_all": lambda: collect_all([plan])[0],
         "spill": lambda: plan.memory_budget(65536).collect(4096),
-        "stream(1)": lambda: _stream(plan, 1),
+        f"stream({least})": lambda: _stream(plan, least),
         "stream(4096)": lambda: _stream(plan, 4096),
         "computed": lambda: f.group_by("k").agg(
             value.sum().alias("sum_v"), value.mean().alias("mean_v")

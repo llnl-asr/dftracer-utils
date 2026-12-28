@@ -145,8 +145,10 @@ def _stream_frame(plan, batch):
 
 def _stream_routes(f, spec):
     plan = f.lazy().group_by("k", *spec)
-    routes = {f"collect({b})": (lambda b=b: plan.collect(b)) for b in BATCHES}
-    routes.update({f"stream({b})": (lambda b=b: _stream_frame(plan, b)) for b in (1, 4096)})
+    # Batches of one row are slow, so only the short frames have them.
+    least = 1 if f.num_rows <= 70000 else 64
+    routes = {f"collect({b})": (lambda b=b: plan.collect(b)) for b in BATCHES if b >= least}
+    routes.update({f"stream({b})": (lambda b=b: _stream_frame(plan, b)) for b in (least, 4096)})
     routes["async"] = lambda: plan.collect_async().get()
     routes["collect_all"] = lambda: collect_all([plan])[0]
     return routes

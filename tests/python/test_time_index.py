@@ -186,6 +186,11 @@ FUNCS = [
 @pytest.mark.parametrize("rule", _vg(RULES, 4, skip=("5s",)))
 def test_resample_every_rule_and_aggregate(name, rule):
     p, o = _both(FRAMES, name)
+    if rule == "5s":
+        # The same stamps closer together: 5,700 bins, not 570,000.
+        start = p.index.min()
+        p = p.set_axis(start + (p.index - start) // 100)
+        o = DataFrame.from_pandas(p)
     for fn in FUNCS:
         _check(lambda x, rule=rule, fn=fn: getattr(x.resample(rule), fn)(), p, o)
 

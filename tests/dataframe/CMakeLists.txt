@@ -164,22 +164,19 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   endif()
   if(peak_cases)
     list(JOIN peak_cases "," peak_filter)
+    set(peak_filter "--test-case=${peak_filter}")
     set(compressed_filter "${peak_filter}")
     if(bin_exec STREQUAL "test_spill")
-      set(compressed_filter "*")
+      # These cases write blocks too small to be compressed.
+      set(compressed_filter
+          "--test-case-exclude=a sort*,two sorts*,sorts that*")
     endif()
     set(peak_compression off)
     set(compressed_compression on)
     foreach(mode IN ITEMS peak compressed)
       set(mode_name dataframe/${bin_exec}_${mode})
       set(compression "DFTRACER_UTILS_SPILL_COMPRESS=${${mode}_compression}")
-      if(split_spill AND mode STREQUAL "compressed")
-        add_test_parts(${mode_name} ${target_name} "16;17;19"
-                       PROPERTIES RUN_SERIAL TRUE ENVIRONMENT "${compression}")
-        continue()
-      endif()
-      add_test(NAME ${mode_name} COMMAND ${target_name}
-                                         "--test-case=${${mode}_filter}")
+      add_test(NAME ${mode_name} COMMAND ${target_name} "${${mode}_filter}")
       set(mode_dir "${test_working_directory}/${mode}")
       file(MAKE_DIRECTORY "${mode_dir}")
       set_tests_properties(${mode_name} PROPERTIES WORKING_DIRECTORY "${mode_dir}"

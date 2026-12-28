@@ -120,14 +120,14 @@ inline bool may_start_double(char c) {
 /// `text` as an integer when all of it is one: int64, or uint64 above int64's
 /// range.
 inline dstd::Optional<Number> parse_integer(dstd::StringView text) {
-    const char* last = text.data() + text.size();
-    if (std::int64_t i = 0;
-        dstd::from_chars(text, i).ptr == last && !text.empty())
-        return Number{i};
-    if (std::uint64_t u = 0;
-        dstd::from_chars(text, u).ptr == last && !text.empty())
-        return Number{u};
-    return dstd::nullopt;
+    const auto whole = [&](auto n) -> dstd::Optional<Number> {
+        const auto read = dstd::from_chars(text, n);
+        if (read.ec != std::errc{} || read.ptr != text.data() + text.size())
+            return dstd::nullopt;
+        return Number{n};
+    };
+    const auto number = whole(std::int64_t{0});
+    return number ? number : whole(std::uint64_t{0});
 }
 
 /// `text` as a number when all of it is one: an integer as int64, or uint64

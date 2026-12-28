@@ -186,6 +186,44 @@ TEST_SUITE("SchemaView") {
         CHECK(max_dur == 3.0);
     }
 
+    TEST_CASE("a declared field takes very large integers and their text") {
+        register_log_schema();
+        TestEnvironment env(10);
+        const dstd::Path plain = env.dir() / "large.ndjson";
+        {
+            dftu_utils_test::FileOut out(plain);
+            for (
+                const char* fields :
+                {R"("took":18446744073709551616,"status":"9223372036854775808")",
+                 R"("took":-9223372036854775809,"status":"18446744073709551615")",
+                 R"("took":"18446744073709551616","status":"7")"})
+                out << R"({"op":"read","worker":"w0","ts_ms":5,)" << fields
+                    << "}\n";
+        }
+        const View v = view_of(gzip_and_index(plain, 16 * 1024));
+        const auto df =
+            dftu_utils_test::ok(v.select({"took", "status"}).collect().get());
+        const auto& took = df.column("took");
+        REQUIRE(took.type() == dataframe::TypeId::Float64);
+        CHECK(took.null_count() == 0);
+        dstd::Set<double> seconds;
+        for (const double s : took.values<double>()) seconds.insert(s);
+        CHECK(seconds == dstd::Set<double>{-9223372036854775809.0,
+                                           18446744073709551616.0});
+        const auto& status = df.column("status");
+        REQUIRE(status.type() == dataframe::TypeId::Uint64);
+        CHECK(status.null_count() == 0);
+        dstd::Set<std::uint64_t> codes;
+        for (const std::uint64_t c : status.values<std::uint64_t>())
+            codes.insert(c);
+        CHECK(codes == dstd::Set<std::uint64_t>{7, 9223372036854775808ULL,
+                                                18446744073709551615ULL});
+        // Too long for the duration of an event, which then has none.
+        const auto busy = dftu_utils_test::ok(
+            v.agg({{AggOp::Busy, "", "busy"}}).collect().get());
+        CHECK(busy.column("busy").values<double>()[0] == 0.0);
+    }
+
     TEST_CASE("a saved view holds the records with no time too") {
         register_log_schema();
         TestEnvironment env(10);

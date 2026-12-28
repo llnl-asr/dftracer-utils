@@ -25,6 +25,18 @@ _NATIVE_MAGIC = (
     else (b"\x7fELF",)
 )
 
+# Python source for the start of a child's script: peak() is the most memory, in
+# bytes, that the child itself held. On Linux ru_maxrss starts at the peak of
+# the process that spawned the child, so a growth below that reads as zero.
+PEAK_SOURCE = """
+import resource, sys
+def peak():
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with open("/proc/self/status") as status:
+        return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
+"""
+
 
 def skip_below_pandas3() -> None:
     """Skip a test that compares our results with pandas when pandas is older

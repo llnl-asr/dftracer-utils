@@ -23,6 +23,7 @@ from dftracer.utils import dftracer_utils_ext as ext  # noqa: E402
 from dftracer.utils.index import Indexer  # noqa: E402
 from dftracer.utils.trace import TraceViewer, discover_trace_files  # noqa: E402
 
+from .common import PEAK_SOURCE  # noqa: E402
 from .test_table_io import (  # noqa: E402
     EQUAL,
     assert_matrix_equal,
@@ -431,20 +432,11 @@ def test_a_filtered_read_streams_in_bounded_memory(tmp_path):
     )
     path = str(tmp_path / "big.pfw.gz")
     save_table(df, path, name="t")
-    script = textwrap.dedent(
+    script = PEAK_SOURCE + textwrap.dedent(
         """
-        import resource, sys
         from dftracer.utils import col
         from dftracer.utils.trace import TraceViewer
         mode, path = sys.argv[1:3]
-
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        def peak():
-            if sys.platform == "darwin":
-                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            with open("/proc/self/status") as status:
-                return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
 
         tv = TraceViewer(path)
         # Count only the read's growth, since a coverage build adds a fixed
@@ -626,20 +618,11 @@ def test_a_very_compressible_table_stays_under_the_budget(tmp_path):
     path = str(tmp_path / "t.pfw.gz")
     _compressible_table(path, rows)
     assert os.path.getsize(path) < 8_000_000
-    script = textwrap.dedent(
+    script = PEAK_SOURCE + textwrap.dedent(
         """
-        import resource, sys
         from dftracer.utils import col
         from dftracer.utils.trace import TraceViewer
         mode, path = sys.argv[1:3]
-
-        # On Linux ru_maxrss also holds the peak of the process that spawned
-        # this one, so read this image's own high-water mark.
-        def peak():
-            if sys.platform == "darwin":
-                return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            with open("/proc/self/status") as status:
-                return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
 
         plan = TraceViewer(path).lazy().memory_budget(128 << 20)
         # Count only the read's growth, since a coverage build adds a fixed

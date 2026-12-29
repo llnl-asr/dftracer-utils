@@ -2,7 +2,10 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/str_format.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/settings.h>
@@ -25,6 +28,41 @@ dstd::Result<std::size_t> read_bytes(dstd::StringView name) {
             ErrorCode::InvalidArgument, name, *raw);
     }
     return static_cast<std::size_t>(*parsed);
+}
+
+// Runs before the line of the memory manager, which knows no spill file, and
+// after the caches let go of theirs.
+void report_spill() noexcept {
+    dstd::shutdown();
+    const SpillBytes spill = spill_bytes();
+    char line[96];
+    const auto made =
+        dstd::fmt_to<"dftracer-utils memory: spill live={} written={}\n">(
+            line, sizeof(line), spill.live, spill.written);
+    memory::detail::report_line({line, made.size});
+}
+
+dstd::Result<void> configure() {
+    auto config = memory_config_from_env();
+    if (!config) return dstd::Unexpected(std::move(config).error());
+    // Here too, so a bad value does not wait for the first spill.
+    if (auto limit = spill_limit(); !limit)
+        return dstd::Unexpected(std::move(limit).error());
+    // What a caller set before the first Runtime stays.
+    const memory::Config set = memory::config();
+    if (config->budget == 0) config->budget = set.budget;
+    if (config->hard_cap == 0) config->hard_cap = set.hard_cap;
+    if (config->limit_headroom == 0)
+        config->limit_headroom = set.limit_headroom;
+    if (config->spill_headroom == 0)
+        config->spill_headroom = set.spill_headroom;
+    memory::configure(*config);
+    const bool reports =
+        Env::get<int>(constants::memory_settings::REPORT_ENV)
+            .value_or(constants::memory_settings::DEFAULT_REPORT) != 0;
+    memory::detail::set_exit_report(reports);
+    if (reports) memory::detail::add_exit_hook(&report_spill);
+    return {};
 }
 
 }  // namespace
@@ -55,23 +93,9 @@ dstd::Result<void> configure_memory_from_env() {
     static std::once_flag once;
     static dstd::Result<void> first;
     std::call_once(once, [] {
-        auto config = memory_config_from_env();
-        if (!config) {
-            first = dstd::Unexpected(std::move(config).error());
-            return;
-        }
-        // What a caller set before the first Runtime stays.
-        const memory::Config set = memory::config();
-        if (config->budget == 0) config->budget = set.budget;
-        if (config->hard_cap == 0) config->hard_cap = set.hard_cap;
-        if (config->limit_headroom == 0)
-            config->limit_headroom = set.limit_headroom;
-        if (config->spill_headroom == 0)
-            config->spill_headroom = set.spill_headroom;
-        memory::configure(*config);
-        auto report = Env::get<int>(constants::memory_settings::REPORT_ENV);
-        memory::detail::set_exit_report(
-            report ? *report != 0 : constants::memory_settings::DEFAULT_REPORT);
+        first = configure();
+        // Each caller checks a copy.
+        first.discard();
     });
     return first;
 }

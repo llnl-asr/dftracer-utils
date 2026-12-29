@@ -143,16 +143,19 @@ class PartFile {
     /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 
-    /// Mapped bytes of the file from `at` on.
+    /// Mapped bytes of the file from `at` on. A mapping keeps the whole file on
+    /// the disk, so it holds the charge of the file too.
     struct Segment {
-        Segment(void* map, std::size_t size, std::uint64_t from)
-            : addr(map), bytes(size), at(from) {}
+        Segment(void* map, std::size_t size, std::uint64_t from,
+                dstd::SharedPtr<const common::SpillCharge> held)
+            : addr(map), bytes(size), at(from), charge(std::move(held)) {}
         Segment(const Segment&) = delete;
         Segment& operator=(const Segment&) = delete;
         ~Segment();
         void* addr;
         std::size_t bytes;
         std::uint64_t at;
+        dstd::SharedPtr<const common::SpillCharge> charge;
     };
 
    private:

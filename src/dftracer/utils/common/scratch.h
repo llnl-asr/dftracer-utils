@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <unistd.h>
 
 #include <cstdint>
 
@@ -38,10 +39,12 @@ const dstd::Path& local_spill_root() noexcept;
 bool should_stage(dstd::CStringView dest) noexcept;
 
 /// A per-invocation scratch working directory:
-///   `<scratch_root>/<user>/dftracer-utils/<unique-id>/`
+///   `<scratch_root>/<user>/dftracer-utils/index_<host>_<pid>_<number>/`
 /// meant to hold all build artifacts for one run (e.g. `.dftindex` plus any
 /// per-worker subdirs) so cleanup is a single directory removal. The directory
-/// is removed on destruction unless release() is called.
+/// is removed on destruction, by the process that made it, unless release() is
+/// called. A new session also removes those that dead processes of this host
+/// left behind, before it looks for room.
 class ScratchSession {
    public:
     /// Creates the session directory on the best scratch mount that has room
@@ -63,6 +66,7 @@ class ScratchSession {
 
    private:
     dstd::Path dir_;
+    pid_t maker_;
     bool keep_ = false;
 };
 

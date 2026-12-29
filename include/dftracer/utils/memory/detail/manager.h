@@ -477,6 +477,9 @@ using Reporter = void (*)(std::string_view text) noexcept;
  */
 Reporter set_reporter(Reporter reporter) noexcept;
 
+/// Gives `line`, which ends with a newline, to the reporter.
+void report_line(std::string_view line) noexcept;
+
 /**
  * @brief Turn the exit check on or off.
  *

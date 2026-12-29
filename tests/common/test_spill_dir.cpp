@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/logging.h>
@@ -10,19 +11,33 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_file.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
+#include <working_directory.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <disk_room.h>
+#endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <thread>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -64,6 +79,30 @@ TEST_CASE("a set variable is the spill directory and is created") {
     CHECK(dstd::fs::is_directory(want).value());
 }
 
+TEST_CASE("a spill directory given by a relative path stays where it is") {
+    const DiskDir d("spill_dir_relative");
+    REQUIRE(dstd::fs::create_directories(d.path() / "job").has_value());
+    const dftu_utils_test::ScopedEnv no_flux("FLUX_JOB_TMPDIR");
+    const dftu_utils_test::ScopedEnv tmp("TMPDIR", "job");
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "0.00000000001%");
+    const dftu_utils_test::WorkingDirectory in_dir(d.path());
+    const dstd::Path here = dstd::fs::current_path().value();
+    {
+        const dftu_utils_test::ScopedEnv unset(
+            common::constants::SPILL_DIR_ENV);
+        CHECK(common::spill_dir().value().str() == (here / "job").str());
+    }
+    const dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
+                                         "spill");
+    CHECK(common::spill_dir().value().str() == (here / "spill").str());
+    // It has a parent to ask when it is gone.
+    auto file = common::SpillFile::create().value();
+    REQUIRE(::rmdir("spill") == 0);
+    const dstd::Vector<char> bytes(std::size_t{1} << 20, 'x');
+    CHECK_FALSE(file->append(bytes.data(), bytes.size()).has_value());
+}
+
 TEST_CASE("a set variable that cannot be used is an error naming it") {
     DiskDir d("spill_dir_bad");
     const dstd::Path file = d.path() / "file";
@@ -87,6 +126,149 @@ TEST_CASE("an unset variable gives a writable directory that is not RAM") {
     CHECK(out.good());
     out.close();
     dstd::fs::remove(probe).discard();
+}
+
+TEST_CASE("the temp folder of the job comes before the local disk") {
+    const DiskDir d("spill_dir_job");
+    const dstd::Path flux = d.path() / "flux";
+    const dstd::Path tmp = d.path() / "tmp";
+    REQUIRE(dstd::fs::create_directories(flux).has_value());
+    REQUIRE(dstd::fs::create_directories(tmp).has_value());
+    const dftu_utils_test::ScopedEnv unset(common::constants::SPILL_DIR_ENV);
+    const dftu_utils_test::ScopedEnv tmp_var("TMPDIR", tmp);
+    {
+        const dftu_utils_test::ScopedEnv var("FLUX_JOB_TMPDIR", flux);
+        CHECK(common::spill_dir().value().str() == flux.str());
+        const dftu_utils_test::ScopedEnv set(common::constants::SPILL_DIR_ENV,
+                                             d.path());
+        CHECK(common::spill_dir().value().str() == d.path().str());
+    }
+    {
+        const dftu_utils_test::ScopedEnv var("FLUX_JOB_TMPDIR",
+                                             d.path() / "gone");
+        CHECK(common::spill_dir().value().str() == tmp.str());
+        CHECK_FALSE(dstd::fs::exists(d.path() / "gone").value());
+    }
+    const dftu_utils_test::ScopedEnv no_flux("FLUX_JOB_TMPDIR");
+    CHECK(common::spill_dir().value().str() == tmp.str());
+#if defined(__APPLE__)
+    char system[1024];
+    REQUIRE(::confstr(_CS_DARWIN_USER_TEMP_DIR, system, sizeof(system)) > 0);
+    const dftu_utils_test::ScopedEnv system_var("TMPDIR", system);
+    CHECK(common::spill_dir().value().str() != system);
+#endif
+}
+
+TEST_CASE("a TMPDIR that is only /tmp is nobody's choice") {
+    const DiskDir d("spill_dir_tmp");
+    const dftu_utils_test::ScopedEnv unset(common::constants::SPILL_DIR_ENV);
+    const dftu_utils_test::ScopedEnv no_flux("FLUX_JOB_TMPDIR");
+    const auto without = [] {
+        const dftu_utils_test::ScopedEnv no_tmp("TMPDIR");
+        return common::spill_dir().value();
+    }();
+    const dstd::Path link = d.path() / "link";
+    REQUIRE(::symlink("/tmp", link.c_str()) == 0);
+    for (const char* same : {"/tmp", "/tmp/", link.c_str()}) {
+        CAPTURE(same);
+        const dftu_utils_test::ScopedEnv tmp_var("TMPDIR", same);
+        CHECK(common::spill_dir().value().str() == without.str());
+    }
+    if (common::is_memory_filesystem(common::filesystem_kind("/tmp"))) return;
+    const dftu_utils_test::ScopedEnv flux("FLUX_JOB_TMPDIR", "/tmp");
+    CHECK(common::spill_dir().value().str() == "/tmp");
+}
+
+TEST_CASE("the working directory on a network disk comes before the home") {
+    using common::FilesystemKind;
+    using common::detail::spill_fallbacks;
+    for (const auto kind : {FilesystemKind::Lustre, FilesystemKind::Nfs}) {
+        const auto dirs = spill_fallbacks("/tmp", "/p/lustre/run", kind, "/h");
+        REQUIRE(dirs.size() == 3);
+        CHECK(dirs[0].str() == "/tmp");
+        CHECK(dirs[1].str() == "/p/lustre/run/.dftracer-utils-spill");
+        CHECK(dirs[2].str() == "/h/.cache/dftracer-utils/spill");
+    }
+    const auto local =
+        spill_fallbacks("", "/work", FilesystemKind::Local, "/h");
+    REQUIRE(local.size() == 1);
+    CHECK(local[0].str() == "/h/.cache/dftracer-utils/spill");
+}
+
+TEST_CASE("child: spill and exit" * doctest::skip()) {
+    fresh_process::announce();
+    const auto file = common::SpillFile::create();
+    REQUIRE(file.has_value());
+    REQUIRE((*file)->append("0123456789", 10).has_value());
+    CHECK(common::ScopedSpillSubdir::create("dftu_work").has_value());
+}
+
+TEST_CASE("child: spill in the working directory and exit" * doctest::skip()) {
+    fresh_process::announce();
+    const dstd::Path work(common::Env::get("DFTU_TEST_WORK").value());
+    const auto dir = common::detail::choose_own_dir(
+        {}, "", work, common::FilesystemKind::Lustre, "");
+    REQUIRE(dir.has_value());
+    CHECK(dir->str() == (work / common::detail::WORK_SPILL_DIR).str());
+    common::SpillCharge charge(*dir);
+    CHECK(charge.admit(10, 10).has_value());
+}
+
+TEST_CASE("an empty spill folder of the working directory goes at the end") {
+    const DiskDir d("spill_dir_work");
+    const dstd::Path hidden = d.path() / common::detail::WORK_SPILL_DIR;
+    const dftu_utils_test::ScopedEnv work("DFTU_TEST_WORK", d.path());
+    const auto run = [] {
+        return fresh_process::run("child: spill in the working directory*")
+            .ok();
+    };
+    REQUIRE(run());
+    CHECK_FALSE(dstd::fs::exists(hidden).value());
+    CHECK(dstd::fs::exists(d.path()).value());
+    // Another process still has a query there.
+    REQUIRE(dstd::fs::create_directories(hidden / "query").has_value());
+    REQUIRE(run());
+    CHECK(dstd::fs::exists(hidden / "query").value());
+    REQUIRE(dstd::fs::remove_all(hidden).has_value());
+    // A link of the user stays, and what it names.
+    const dstd::Path target = d.path() / "target";
+    REQUIRE(dstd::fs::create_directories(target).has_value());
+    REQUIRE(::symlink(target.c_str(), hidden.c_str()) == 0);
+    REQUIRE(run());
+    CHECK(dstd::fs::lstat(hidden).has_value());
+    CHECK(dstd::fs::exists(target).value());
+    REQUIRE(dstd::fs::remove(hidden).has_value());
+    // So does a folder that the variable names.
+    const dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
+                                         hidden);
+    REQUIRE(fresh_process::run("child: spill and exit").ok());
+    CHECK(dstd::fs::exists(hidden).value());
+}
+
+TEST_CASE("a spill folder that another process removes is made again") {
+    const DiskDir d("spill_dir_race");
+    const dstd::Path dir = d.path() / "spill";
+    const dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV, dir);
+    int calls = 0;
+    dstd::Path used;
+    const auto made = common::detail::make_in_spill_dir(
+        "create a file in", used, [&](dstd::PathView at) {
+            if (++calls < 4) REQUIRE(::rmdir(dstd::Path(at).c_str()) == 0);
+            return dstd::TempFile::create(at);
+        });
+    CHECK(made.has_value());
+    CHECK(calls == 4);
+    CHECK(used.str() == dir.str());
+    calls = 0;
+    const auto never = common::detail::make_in_spill_dir(
+        "create a file in", used, [&](dstd::PathView at) {
+            ++calls;
+            REQUIRE(::rmdir(dstd::Path(at).c_str()) == 0);
+            return dstd::TempFile::create(at);
+        });
+    REQUIRE_FALSE(never.has_value());
+    CHECK(calls < 20);
+    CHECK(never.error().message().find(dir.str()) != dstd::String::npos);
 }
 
 TEST_CASE("without a variable or a local disk the first usable fallback wins") {
@@ -206,26 +388,571 @@ TEST_CASE("a temporary file shorter than what went to it is an error") {
           "while a query used it");
 }
 
+TEST_CASE("a spill limit is a share, a byte size or none") {
+    using common::detail::parse_spill_limit;
+    const auto share = parse_spill_limit(" 62.5 % ");
+    REQUIRE(share.has_value());
+    CHECK(share->percent == 62.5);
+    CHECK(share->bytes == 0);
+    const auto size = parse_spill_limit("500GB");
+    REQUIRE(size.has_value());
+    CHECK(size->percent == 0);
+    CHECK(size->bytes == std::uint64_t{500} << 30);
+    const auto none = parse_spill_limit("None");
+    REQUIRE(none.has_value());
+    CHECK(none->percent == 0);
+    CHECK(none->bytes == 0);
+    {
+        const dftu_utils_test::ScopedEnv unset(
+            common::constants::SPILL_LIMIT_ENV);
+        CHECK(common::spill_limit().value().percent == 80);
+    }
+    for (const char* bad :
+         {"0%", "101%", "-5%", "%", "0", "0.5", "-1GB", "lots", "80 percent"}) {
+        CAPTURE(bad);
+        const dftu_utils_test::ScopedEnv var(common::constants::SPILL_LIMIT_ENV,
+                                             bad);
+        const auto dir = common::spill_dir();
+        REQUIRE_FALSE(dir.has_value());
+        CHECK(common::errorcode_of(dir.error()) ==
+              common::ErrorCode::InvalidArgument);
+        CHECK(dir.error().message().find(common::constants::SPILL_LIMIT_ENV) !=
+              dstd::String::npos);
+        CHECK(dir.error().message().find(bad) != dstd::String::npos);
+    }
+}
+
+TEST_CASE("the room of a share ends where the rest of the free space starts") {
+    using common::detail::spill_room;
+    CHECK(spill_room(1000, 1000, 80) == 800);
+    CHECK(spill_room(1000, 201, 80) == 1);
+    CHECK(spill_room(1000, 200, 80) == 0);
+    CHECK(spill_room(1000, 10, 80) == 0);
+    // Space that something else gave back may be used too.
+    CHECK(spill_room(1000, 5000, 80) == 4800);
+    CHECK(spill_room(1000, 7, 100) == 7);
+}
+
+TEST_CASE("a byte limit counts the live bytes of all spill files") {
+    const DiskDir d("spill_limit_bytes");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "10000");
+    const dstd::Vector<char> bytes(4000, 'x');
+    auto one = common::SpillFile::create().value();
+    auto sub = common::ScopedSpillSubdir::create("dftu_limit").value();
+    REQUIRE(one->append(bytes.data(), bytes.size()).has_value());
+    REQUIRE(sub.charge().admit(4000, 4000).has_value());
+    const auto past = one->append(bytes.data(), bytes.size());
+    REQUIRE_FALSE(past.has_value());
+    CHECK(past.error().is(dstd::Condition::NoSpace));
+    const dstd::String text(past.error().message());
+    INFO("error " << dstd::StringView(text));
+    CHECK(text.find("DFTRACER_UTILS_SPILL_LIMIT=10000 is reached: 3.9 KB more "
+                    "asked, 7.8 KB of spill files held") != dstd::String::npos);
+    CHECK(text.find(d.path().str()) != dstd::String::npos);
+    CHECK(text.find("DFTRACER_UTILS_SPILL_DIR") != dstd::String::npos);
+    CHECK(sub.charge().bytes() == 4000);
+    sub.charge().release(4000);
+    CHECK(one->append(bytes.data(), bytes.size()).has_value());
+}
+
+TEST_CASE("threads that write at once do not pass a byte limit together") {
+    const DiskDir d("spill_limit_threads");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    constexpr std::uint64_t LIMIT = 20000;
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "20000");
+    const std::uint64_t before = common::spill_bytes().live;
+    {
+        common::SpillCharge charge(d.path());
+        std::atomic<std::uint64_t> admitted{0};
+        dstd::Vector<dstd::Thread> threads;
+        for (int t = 0; t < 8; ++t)
+            threads.emplace_back([&] {
+                for (int i = 0; i < 5000; ++i)
+                    if (charge.admit(1, 1).has_value()) ++admitted;
+            });
+        for (auto& thread : threads) thread.join();
+        CHECK(before + admitted.load() == LIMIT);
+        CHECK(charge.bytes() == admitted.load());
+        CHECK(common::spill_bytes().live == LIMIT);
+    }
+    CHECK(common::spill_bytes().live == before);
+}
+
+TEST_CASE("a refused append leaves no hole in the file") {
+    const DiskDir d("spill_refused");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "5000");
+    const dstd::Vector<char> bytes(4000, 'x');
+    auto file = common::SpillFile::create().value();
+    CHECK(file->append(bytes.data(), 4000).value() == 0);
+    CHECK_FALSE(file->append(bytes.data(), 4000).has_value());
+    CHECK_FALSE(file->reserve(4000, 4096).has_value());
+    CHECK(file->size() == 4000);
+    CHECK(file->append(bytes.data(), 1000).value() == 4000);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a failed append gives its room back") {
+    const DiskDir d("spill_failed");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    const dstd::Vector<char> bytes(4000, 'x');
+    auto file = common::SpillFile::create().value();
+    CHECK(file->append(bytes.data(), 4000).value() == 0);
+    const std::uint64_t live = common::spill_bytes().live;
+    {
+        const dftu_utils_test::DiskRoom none(0);
+        CHECK_FALSE(file->append(bytes.data(), 4000).has_value());
+    }
+    CHECK(common::spill_bytes().live == live);
+    CHECK(file->append(bytes.data(), 1000).value() == 4000);
+}
+#endif
+
+TEST_CASE("room is given back only from the end of the file") {
+    const DiskDir d("spill_room");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    auto file = common::SpillFile::create().value();
+    const std::uint64_t live = common::spill_bytes().live;
+    const auto held = [&] { return common::spill_bytes().live - live; };
+    REQUIRE(file->reserve(10).has_value());
+    const auto padded = file->reserve(100, 64).value();
+    CHECK(padded.from == 10);
+    CHECK(padded.at == 64);
+    CHECK(held() == 164);
+    // The padding goes back too.
+    file->give_back(padded);
+    CHECK(file->size() == 10);
+    CHECK(held() == 10);
+    const auto hole = file->reserve(100, 64).value();
+    const auto last = file->reserve(5).value();
+    file->give_back(hole);
+    CHECK(file->size() == 169);
+    CHECK(held() == 169);
+    file->give_back(last);
+    CHECK(file->size() == 164);
+    CHECK(held() == 164);
+}
+
+TEST_CASE("a spill folder that is gone is asked for its space by its parent") {
+    const DiskDir d("spill_gone");
+    const dstd::Path spill = d.path() / "spill";
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         spill);
+    // So little that no disk has the bytes of this append.
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "0.00000000001%");
+    auto file = common::SpillFile::create().value();
+    REQUIRE(::rmdir(spill.c_str()) == 0);
+    const dstd::Vector<char> bytes(std::size_t{1} << 20, 'x');
+    const auto past = file->append(bytes.data(), bytes.size());
+    REQUIRE_FALSE(past.has_value());
+    CHECK(past.error().is(dstd::Condition::NoSpace));
+}
+
+TEST_CASE("a forked child spills and counts from zero") {
+    const DiskDir d("spill_fork");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    auto file = common::SpillFile::create().value();
+    REQUIRE(file->append("0123456789", 10).has_value());
+    REQUIRE(common::spill_bytes().written >= 10);
+    const std::uint64_t live = common::spill_bytes().live;
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        const bool is_fresh = common::spill_bytes().written == 0 &&
+                              common::spill_bytes().live == live;
+        auto own = common::SpillFile::create();
+        const bool is_written = own && (*own)->append("0123", 4).has_value() &&
+                                common::spill_bytes().written == 4;
+        ::_exit(is_fresh && is_written ? 0 : 1);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("a forked child leaves the directory of its parent") {
+    const DiskDir d("spill_fork_dir");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    dstd::Optional<common::ScopedSpillSubdir> sub(
+        common::ScopedSpillSubdir::create("dftu_fork").value());
+    const dstd::Path made = sub->path();
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        common::ScopedSpillSubdir moved = std::move(*sub);
+        {
+            const common::ScopedSpillSubdir gone = std::move(moved);
+        }
+        // The child has its own.
+        dstd::Path own;
+        {
+            const auto fresh = common::ScopedSpillSubdir::create("dftu_fork");
+            if (!fresh) ::_exit(2);
+            own = fresh->path();
+        }
+        ::_exit(dstd::fs::exists(own).value_or(true) ? 3 : 0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(dstd::fs::exists(made).value());
+    sub.reset();
+    CHECK_FALSE(dstd::fs::exists(made).value());
+}
+
+TEST_CASE("the written spill bytes stay when the files are gone") {
+    const DiskDir d("spill_written");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    const common::SpillBytes before = common::spill_bytes();
+    const dstd::Vector<char> bytes(4000, 'x');
+    {
+        auto file = common::SpillFile::create().value();
+        REQUIRE(file->append(bytes.data(), bytes.size()).has_value());
+        const auto sub =
+            common::ScopedSpillSubdir::create("dftu_total").value();
+        REQUIRE(sub.charge().admit(500, 500).has_value());
+        sub.charge().release(500);
+        CHECK(common::spill_bytes().live == before.live + 4000);
+    }
+    CHECK(common::spill_bytes().live == before.live);
+    CHECK(common::spill_bytes().written == before.written + 4500);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a share stops the writes once other programs took the space") {
+    const auto set_free = [](std::int64_t bytes) {
+        common::detail::g_spill_free.store(bytes);
+    };
+    const auto reads = [] { return common::detail::g_spill_free_reads.load(); };
+    constexpr std::int64_t GIB = std::int64_t{1} << 30;
+    constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
+    const DiskDir d("spill_limit_share");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    set_free(100 * GIB);
+    common::SpillCharge half = [] {
+        const dftu_utils_test::ScopedEnv limit(
+            common::constants::SPILL_LIMIT_ENV, "50%");
+        return common::SpillCharge(common::spill_dir().value());
+    }();
+    const auto admit = [&](std::uint64_t bytes) {
+        return half.admit(bytes, bytes).has_value();
+    };
+    // Far from the floor one read is enough for 64 MiB.
+    auto before = reads();
+    for (int i = 0; i < 65; ++i) REQUIRE(admit(MIB));
+    CHECK(reads() - before == 1);
+    set_free(50 * GIB + 8 * static_cast<std::int64_t>(MIB));
+    REQUIRE(admit(MIB));
+    // 7 MiB are left, so the next read comes within an eighth of them.
+    set_free(50 * GIB);
+    CHECK_FALSE(admit(MIB));
+    CHECK(half.bytes() == 66 * MIB);
+    {
+        const dftu_utils_test::ScopedEnv limit(
+            common::constants::SPILL_LIMIT_ENV, "none");
+        common::SpillCharge free_of_limit(common::spill_dir().value());
+        before = reads();
+        CHECK(free_of_limit.admit(200 * MIB, 200 * MIB).has_value());
+        CHECK(reads() == before);
+    }
+    // A disk with no free byte has no room, and one that cannot be read is no
+    // limit.
+    set_free(0);
+    CHECK_FALSE(admit(MIB));
+    set_free(-2);
+    CHECK(admit(MIB));
+    set_free(-1);
+}
+
+TEST_CASE("a share starts again when no spill byte is held") {
+    const auto set_free = [](std::int64_t bytes) {
+        common::detail::g_spill_free.store(bytes);
+    };
+    constexpr std::int64_t GIB = std::int64_t{1} << 30;
+    const DiskDir d("spill_limit_again");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "80%");
+    REQUIRE(common::spill_bytes().live == 0);
+    set_free(100 * GIB);
+    common::SpillCharge charge(common::spill_dir().value());
+    const auto admit = [&](std::int64_t bytes) {
+        const auto n = static_cast<std::uint64_t>(bytes);
+        return charge.admit(n, n).has_value();
+    };
+    REQUIRE(admit(GIB));
+    // Another program takes the space during the query.
+    set_free(10 * GIB);
+    CHECK_FALSE(admit(GIB));
+    charge.release(charge.bytes());
+    // The next query has 80% of what is left.
+    CHECK_FALSE(admit(9 * GIB));
+    CHECK(admit(7 * GIB));
+    CHECK_FALSE(admit(9 * GIB));
+    // A disk that is full before the first byte.
+    charge.release(charge.bytes());
+    set_free(0);
+    CHECK_FALSE(admit(1));
+    set_free(-1);
+}
+
+namespace {
+
+constexpr std::int64_t GIB = std::int64_t{1} << 30;
+constexpr std::int64_t MIB = std::int64_t{1} << 20;
+
+// The free space the test sets, under a share of 80%.
+class FreeSpace {
+   public:
+    explicit FreeSpace(std::int64_t bytes)
+        : limit_(common::constants::SPILL_LIMIT_ENV, "80%") {
+        set(bytes);
+    }
+    FreeSpace(const FreeSpace&) = delete;
+    FreeSpace& operator=(const FreeSpace&) = delete;
+    ~FreeSpace() {
+        common::detail::g_spill_hook.store(nullptr);
+        set(-1);
+    }
+    void set(std::int64_t bytes) { common::detail::g_spill_free.store(bytes); }
+
+   private:
+    dftu_utils_test::ScopedEnv limit_;
+};
+
+bool admit(common::SpillCharge& charge, std::int64_t bytes) {
+    const auto n = static_cast<std::uint64_t>(bytes);
+    return charge.admit(n, n).has_value();
+}
+
+std::atomic<bool> g_in_read{false};
+std::atomic<bool> g_go_on{false};
+
+// The first reader stops in the read until g_go_on.
+void stop_first_read(common::detail::SpillPoint point) {
+    if (point != common::detail::SpillPoint::FreeRead) return;
+    if (g_in_read.exchange(true)) return;
+    while (!g_go_on.load()) std::this_thread::yield();
+}
+
+// What two threads get that ask for `bytes` each, the second one while the
+// first reads the free space.
+dstd::Pair<bool, bool> admit_both(common::SpillCharge& charge,
+                                  std::int64_t bytes) {
+    g_in_read = false;
+    g_go_on = false;
+    common::detail::g_spill_hook.store(&stop_first_read);
+    bool first = false;
+    bool second = false;
+    std::atomic<bool> is_second_done{false};
+    dstd::Thread one([&] { first = admit(charge, bytes); });
+    while (!g_in_read.load()) std::this_thread::yield();
+    dstd::Thread two([&] {
+        second = admit(charge, bytes);
+        is_second_done = true;
+    });
+    // A second one that waits for the first is not done before it goes on.
+    for (int i = 0; i < 100000 && !is_second_done.load(); ++i)
+        std::this_thread::yield();
+    g_go_on = true;
+    one.join();
+    two.join();
+    common::detail::g_spill_hook.store(nullptr);
+    return {first, second};
+}
+
+}  // namespace
+
+TEST_CASE("a start that could not be read is read later") {
+    const DiskDir d("spill_start_later");
+    FreeSpace space(-2);
+    common::SpillCharge charge(d.path());
+    CHECK(admit(charge, 1));
+    space.set(10 * MIB);
+    CHECK_FALSE(admit(charge, 65 * MIB));
+    CHECK(admit(charge, 7 * MIB));
+}
+
+TEST_CASE("each spill folder has its own start") {
+    const DiskDir one("spill_start_one");
+    const DiskDir two("spill_start_two");
+    FreeSpace space(100 * GIB);
+    common::SpillCharge first(one.path());
+    common::SpillCharge second(two.path());
+    REQUIRE(admit(second, 1));
+    second.release(1);
+    REQUIRE(admit(first, 1));
+    space.set(10 * GIB);
+    CHECK(admit(second, GIB));
+    CHECK_FALSE(admit(first, GIB));
+}
+
+TEST_CASE("a refused write leaves the next one to be checked") {
+    const DiskDir d("spill_refused_check");
+    FreeSpace space(100 * GIB);
+    common::SpillCharge charge(d.path());
+    REQUIRE(admit(charge, 1));
+    space.set(0);
+    CHECK_FALSE(admit(charge, 100 * MIB));
+    CHECK_FALSE(admit(charge, 1));
+}
+
+TEST_CASE("the second writer of a query waits for the start of the first") {
+    const DiskDir d("spill_start_race");
+    FreeSpace space(100 * GIB);
+    common::SpillCharge charge(d.path());
+    REQUIRE(admit(charge, 1));
+    charge.release(1);
+    SUBCASE("on a disk that is full now") {
+        space.set(0);
+        CHECK(admit_both(charge, 1) == dstd::Pair<bool, bool>(false, false));
+        CHECK(charge.bytes() == 0);
+    }
+    SUBCASE("on a disk that has room under a new start") {
+        space.set(10 * GIB);
+        CHECK(admit_both(charge, GIB) == dstd::Pair<bool, bool>(true, true));
+    }
+    CHECK(common::spill_bytes().live == charge.bytes());
+}
+
+TEST_CASE("a child forked while the free space is read can spill") {
+    const DiskDir d("spill_fork_lock");
+    const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
+                                         d.path());
+    FreeSpace space(100 * GIB);
+    common::SpillCharge charge(d.path());
+    g_in_read = false;
+    g_go_on = false;
+    common::detail::g_spill_hook.store(&stop_first_read);
+    const std::uint64_t live = common::spill_bytes().live;
+    dstd::Thread reader([&] { admit(charge, 1); });
+    while (!g_in_read.load()) std::this_thread::yield();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::alarm(20);
+        // The reader owns no byte yet, so nobody in the child would give it
+        // back.
+        if (common::spill_bytes().live != live) ::_exit(2);
+        auto file = common::SpillFile::create();
+        const bool is_written =
+            file && (*file)->append("0123", 4).has_value() && admit(charge, 1);
+        ::_exit(is_written ? 0 : 1);
+    }
+    g_go_on = true;
+    reader.join();
+    REQUIRE(pid > 0);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("a folder that goes away before its check is made once more") {
+    const DiskDir d("spill_dir_gone");
+    static dstd::Path gone;
+    static int left = 0;
+    gone = d.path() / "spill";
+    const auto usable_after = [&](int removals) {
+        left = removals;
+        common::detail::g_spill_hook.store([](common::detail::SpillPoint at) {
+            if (at == common::detail::SpillPoint::DirMade && left-- > 0)
+                CHECK(::rmdir(gone.c_str()) == 0);
+        });
+        const bool is_usable = common::detail::usable_dir(gone);
+        common::detail::g_spill_hook.store(nullptr);
+        return is_usable;
+    };
+    CHECK(usable_after(1));
+    CHECK(dstd::fs::exists(gone).value());
+    CHECK_FALSE(usable_after(2));
+}
+
+TEST_CASE("nothing is swept when the pid namespace is not known") {
+    const DiskDir root("sweep_no_space");
+    common::detail::g_no_pid_space.store(true);
+    const dstd::String own = common::detail::owned_prefix("dftu_x");
+    const dstd::StringView host = dstd::StringView(own).substr(
+        0, own.size() - dstd::fmt<"{}_">(::getpid()).size());
+    const dstd::Path dead = root.path() / dstd::fmt<"{}2147483646_0">(host);
+    REQUIRE(dstd::fs::create_directories(dead).has_value());
+    common::detail::sweep_stale(root.path(), "dftu_x");
+    common::detail::g_no_pid_space.store(false);
+    CHECK(dstd::fs::exists(dead).value());
+}
+#endif
+
+TEST_CASE("child: the gauge of the spill bytes" * doctest::skip()) {
+    fresh_process::announce();
+    const auto gauges = [] {
+        std::size_t n = 0;
+        for (const auto& slot : memory::detail::external_stats())
+            n += slot.name == "spill";
+        return n;
+    };
+    CHECK(gauges() == 0);
+    const DiskDir d("spill_gauge");
+    common::SpillCharge charge(d.path());
+    REQUIRE(charge.admit(10, 10).has_value());
+    CHECK(gauges() == 1);
+    const common::SpillCharge other(d.path() / "other");
+    CHECK(gauges() == 1);
+}
+
+// The gauge starts the memory manager, which a program that only loads the
+// library must be free to set up first.
+TEST_CASE("the gauge of the spill bytes starts with the first spill") {
+    CHECK(fresh_process::run("child: the gauge of the spill bytes").ok());
+}
+
 TEST_CASE("the sweep removes dead directories of this host only") {
     DiskDir root("sweep_host");
     dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
                                    root.path());
-    char host[256] = {};
-    ::gethostname(host, sizeof(host) - 1);
-    dstd::String tag(host);
-    for (char& c : tag)
-        if (c == '/' || c == '_') c = '-';
+    const dstd::String own = common::detail::owned_prefix("sweeptest");
+    const dstd::StringView host = dstd::StringView(own).substr(
+        0, own.size() - dstd::fmt<"{}_">(::getpid()).size());
     const auto dead_pid = "2147483646";
-    const auto mine =
-        root.path() / (dstd::fmt<"sweeptest_{}_{}_0">(tag, dead_pid));
+    const auto mine = root.path() / (dstd::fmt<"{}{}_0">(host, dead_pid));
+    // Cut to the 32 bits of a pid this is the dead one.
+    const auto no_pid = root.path() / (dstd::fmt<"{}6442450942_0">(host));
+    // The same host name with the pids of another container.
+    char name[256] = {};
+    ::gethostname(name, sizeof(name) - 1);
+    const auto container =
+        root.path() / (dstd::fmt<"sweeptest_{}-1_{}_0">(name, dead_pid));
     const auto other =
         root.path() / (dstd::fmt<"sweeptest_otherhost_{}_0">(dead_pid));
     REQUIRE(dstd::fs::create_directories(mine).has_value());
-    REQUIRE(dstd::fs::create_directories(other).has_value());
+    for (const auto& kept : {no_pid, container, other})
+        REQUIRE(dstd::fs::create_directories(kept).has_value());
     auto sub = dftracer::utils::common::ScopedSpillSubdir::create("sweeptest");
     REQUIRE(sub);
     CHECK_FALSE(dstd::fs::exists(mine).value());
-    CHECK(dstd::fs::exists(other).value());
+    for (const auto& kept : {no_pid, container, other}) {
+        CAPTURE(kept.str());
+        CHECK(dstd::fs::exists(kept).value());
+    }
+#if defined(__linux__)
+    // Containers can share a host name, so it is not all of the owner.
+    CHECK(host != dstd::fmt<"sweeptest_{}_">(name));
+#endif
 }
 
 TEST_CASE("a spill dir on tmpfs warns once") {

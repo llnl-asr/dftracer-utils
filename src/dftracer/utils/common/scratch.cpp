@@ -34,18 +34,6 @@ dstd::String lower(dstd::String s) {
     return s;
 }
 
-bool writable_dir(dstd::PathView dir) {
-    // A failed create_directories shows up as a missing directory below.
-    dstd::fs::create_directories(dir).discard();
-    const auto is_dir = dstd::fs::is_directory(dir);
-    if (!is_dir.has_value() || !*is_dir) return false;
-    const dstd::Path probe =
-        dir / dstd::fmt<".dftracer_probe_{}">(static_cast<long>(::getpid()));
-    if (!dstd::fs::create_directory(probe.view()).has_value()) return false;
-    dstd::fs::remove(probe.view()).discard();
-    return true;
-}
-
 // RAM-backed tmpfs (e.g. /dev/shm) is fastest and needs no fsync; node-local
 // disk is the large-capacity fallback. Larger free space breaks ties.
 int locality_tier(FilesystemKind kind) {
@@ -74,13 +62,37 @@ bool mount_has_room(dstd::PathView mount, FilesystemKind kind,
     return avail >= needed + MIN_HEADROOM_BYTES;
 }
 
+dstd::String current_user() {
+    dstd::String u = env_str("USER");
+    if (u.empty()) u = env_str("LOGNAME");
+    if (u.empty()) {
+        if (struct passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_name)
+            u = pw->pw_name;
+    }
+    return u.empty() ? dstd::String("nobody") : u;
+}
+
+constexpr dstd::StringView SESSION_PREFIX = "index";
+
+// Where the sessions under `root` have their directories.
+dstd::Path session_parent(dstd::PathView root) {
+    return root / current_user() / "dftracer-utils";
+}
+
+// The space of a build that was killed counts for the next one.
+void sweep_sessions(dstd::PathView root) {
+    detail::sweep_stale(session_parent(root), SESSION_PREFIX);
+}
+
 dstd::Path compute_scratch_root(std::uint64_t needed) {
     const dstd::String forced = env_str("DFTRACER_UTILS_INDEX_SCRATCH");
     if (!forced.empty()) {
         const dstd::String f = lower(forced);
         if (f == "off" || f == "none" || f == "0" || f == "false") return {};
-        const dstd::Path forced_path{dstd::StringView(forced)};
-        if (!writable_dir(forced_path.view())) return {};
+        const dstd::Path forced_path =
+            dstd::fs::absolute(dstd::StringView(forced)).value_or(dstd::Path());
+        if (!detail::usable_dir(forced_path)) return {};
+        sweep_sessions(forced_path);
         return mount_has_room(forced_path.view(), filesystem_kind(forced_path),
                               needed)
                    ? forced_path
@@ -93,7 +105,8 @@ dstd::Path compute_scratch_root(std::uint64_t needed) {
     for (const auto& m : list_mounts()) {
         const int tier = locality_tier(m.kind);
         if (tier == 0) continue;
-        if (!writable_dir(m.mountpoint.view())) continue;
+        if (!detail::usable_dir(m.mountpoint)) continue;
+        sweep_sessions(m.mountpoint);
         if (!mount_has_room(m.mountpoint.view(), m.kind, needed)) continue;
         const auto space = dstd::fs::space(m.mountpoint.view());
         if (!space) continue;
@@ -107,16 +120,6 @@ dstd::Path compute_scratch_root(std::uint64_t needed) {
     return best;
 }
 
-dstd::String current_user() {
-    dstd::String u = env_str("USER");
-    if (u.empty()) u = env_str("LOGNAME");
-    if (u.empty()) {
-        if (struct passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_name)
-            u = pw->pw_name;
-    }
-    return u.empty() ? dstd::String("nobody") : u;
-}
-
 std::atomic<std::uint64_t> g_session_counter{0};
 
 dstd::Path compute_local_spill_root() {
@@ -124,7 +127,7 @@ dstd::Path compute_local_spill_root() {
     // small writable mount must not win over /var/tmp on a large disk.
     dstd::Vector<detail::SpillBase> bases;
     auto add = [&](dstd::Path dir) {
-        if (!writable_dir(dir.view())) return;
+        if (!detail::usable_dir(dir)) return;
         const auto space = dstd::fs::space(dir.view());
         if (!space) return;
         bases.push_back({std::move(dir), space->available});
@@ -141,17 +144,18 @@ dstd::Path compute_local_spill_root() {
             filesystem_kind(cache) == FilesystemKind::Local)
             add(std::move(cache));
     }
-    const dstd::Path best = detail::pick_spill_base(bases);
-    if (best.empty()) return {};
-    dstd::Path joined = best;
-    joined /= current_user();
-    joined /= "dftracer-utils";
-    joined /= "spill";
-    const dstd::Path dir = dstd::normalize(joined.view());
-    if (!dstd::fs::create_directories(dir.view()).has_value()) return {};
-    const auto is_dir = dstd::fs::is_directory(dir.view());
-    if (!is_dir.has_value() || !*is_dir) return {};
-    return dir;
+    // A place that takes no new directory after all, such as a disk with no
+    // inode left, leaves the choice to the others.
+    while (!bases.empty()) {
+        const dstd::Path best = detail::pick_spill_base(bases);
+        dstd::Path dir =
+            dstd::normalize(best / current_user() / "dftracer-utils" / "spill");
+        if (detail::usable_dir(dir)) return dir;
+        std::erase_if(bases, [&](const detail::SpillBase& base) {
+            return base.dir.str() == best.str();
+        });
+    }
+    return {};
 }
 
 struct Roots {
@@ -228,28 +232,27 @@ bool should_stage(dstd::CStringView dest) noexcept {
     return find_mountpoint(root).str() != find_mountpoint(dest).str();
 }
 
-ScratchSession::ScratchSession(std::uint64_t estimated_bytes) {
+ScratchSession::ScratchSession(std::uint64_t estimated_bytes)
+    : maker_(::getpid()) {
     const dstd::Path root = compute_scratch_root(estimated_bytes);
     if (root.empty()) return;
     const std::uint64_t id =
         g_session_counter.fetch_add(1, std::memory_order_relaxed);
-    dstd::Path joined = root;
-    joined /= current_user();
-    joined /= "dftracer-utils";
-    joined /= dstd::fmt<"{}_{}">(static_cast<long>(::getpid()), id);
-    const dstd::Path dir = dstd::normalize(joined.view());
+    const dstd::Path dir = dstd::normalize(
+        session_parent(root) /
+        dstd::fmt<"{}{}">(detail::owned_prefix(SESSION_PREFIX), id));
     if (!dstd::fs::create_directories(dir.view()).has_value()) return;
     const auto is_dir = dstd::fs::is_directory(dir.view());
     if (is_dir.has_value() && *is_dir) dir_ = dir;
 }
 
 ScratchSession::ScratchSession(ScratchSession&& other) noexcept
-    : dir_(std::move(other.dir_)), keep_(other.keep_) {
+    : dir_(std::move(other.dir_)), maker_(other.maker_), keep_(other.keep_) {
     other.dir_ = dstd::Path();
 }
 
 ScratchSession::~ScratchSession() {
-    if (dir_.empty() || keep_) return;
+    if (dir_.empty() || keep_ || maker_ != ::getpid()) return;
     dstd::fs::remove_all(dir_.view()).discard();
 }
 

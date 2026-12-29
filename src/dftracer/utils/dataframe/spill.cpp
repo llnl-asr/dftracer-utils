@@ -761,7 +761,7 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
         return common::spill_error("map a file in", file_->dir(),
                                    dstd::internal::errno_error(errno, "mmap"));
     return dstd::SharedPtr<const Segment>(
-        dstd::make_shared<Segment>(map, bytes, from));
+        dstd::make_shared<Segment>(map, bytes, from, file_->charge()));
 }
 
 dstd::Result<dstd::Vector<Series>> PartFile::append(
@@ -845,26 +845,32 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         for (const Series& c : cols) out.push_back(c.share());
         return out;
     }
-    const std::uint64_t base = file_->reserve(region_bytes, REGION_ALIGN);
+    common::SpillFile::Room room;
     {
         coro::BlockingRegion blocking;
+        const auto taken = file_->reserve(region_bytes, REGION_ALIGN);
+        if (!taken) return taken.error();
+        room = *taken;
         for (const ColumnPlan& cp : plans)
             for (const Piece* p :
                  {&cp.text, &cp.validity, &cp.offsets, &cp.data})
                 if (p->bytes != 0) {
                     const auto wrote =
-                        file_->write_at(base + p->at, p->src, p->bytes);
-                    if (!wrote) return wrote.error();
+                        file_->write_at(room.at + p->at, p->src, p->bytes);
+                    if (!wrote) {
+                        file_->give_back(room);
+                        return wrote.error();
+                    }
                 }
     }
-    const std::uint64_t end = base + region_bytes;
-    if (!segment_ || end > segment_->at + segment_->bytes) {
-        auto mapped = map_segment(base, end);
+    if (!segment_ || room.end > segment_->at + segment_->bytes) {
+        auto mapped = map_segment(room.at, room.end);
+        // The bytes are on the disk, so the file keeps their charge.
         if (!mapped) return mapped.error();
         segment_ = std::move(*mapped);
     }
     const BufferView region(memory::Block::borrow(
-        static_cast<std::uint8_t*>(segment_->addr) + (base - segment_->at),
+        static_cast<std::uint8_t*>(segment_->addr) + (room.at - segment_->at),
         region_bytes, release_use, new SegmentUse{{}, segment_}));
     const auto window = [&](const Piece& p) -> BufferView {
         if (p.bytes == 0) return new_buffer(0);
@@ -908,6 +914,7 @@ Dir::~Dir() = default;
 int Dir::next_run() { return runs_.fetch_add(1); }
 
 void Dir::remove_run(dstd::PathView path) const noexcept {
+    if (!dir_.is_maker()) return;
     const auto size = dstd::fs::file_size(path);
     const std::uint64_t bytes = size.has_value() ? *size : 0;
     const auto removed = dstd::fs::remove(path);
@@ -1130,17 +1137,18 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         {reinterpret_cast<const char*>(&stored), sizeof(stored)},
         {reinterpret_cast<const char*>(&raw), sizeof(raw)},
         {payload, payload_bytes}};
+    const std::uint64_t n =
+        sizeof(stored) + sizeof(raw) + static_cast<std::uint64_t>(stored);
     coro::BlockingRegion blocking;
+    if (charge_)
+        if (auto taken = charge_->admit(n, written_ + n); !taken) return taken;
     if (auto wrote = file_.write_all_vectored_at(written_, parts); !wrote) {
-        // The charge does not have what the failed write left.
         file_.resize(written_).discard();
+        if (charge_) charge_->release(n);
         return common::spill_error("write a file in", path_.view().parent(),
                                    wrote.error());
     }
-    const std::uint64_t n =
-        sizeof(stored) + sizeof(raw) + static_cast<std::uint64_t>(stored);
     written_ += n;
-    if (charge_) charge_->add(n);
 #if DFTRACER_UTILS_TEST_PROBES
     g_spill_write_count.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1893,6 +1901,14 @@ dstd::Result<AggRun> write_agg_run(AggState& state, dstd::PathView path,
             dstd::fatal("agg spill: a group state is over 4 GiB");
         const std::uint32_t len = static_cast<std::uint32_t>(blob.size());
         coro::BlockingRegion blocking;
+        if (charge) {
+            const std::uint64_t n = sizeof(len) + blob.size();
+            if (auto taken = charge->admit(n, at + charged + n); !taken) {
+                undo();
+                return taken.error();
+            }
+            charged += n;
+        }
         auto wrote =
             out.write({reinterpret_cast<const char*>(&len), sizeof(len)});
         if (wrote) wrote = out.write(dstd::ByteView(blob));
@@ -1901,8 +1917,6 @@ dstd::Result<AggRun> write_agg_run(AggState& state, dstd::PathView path,
             return common::spill_error("write a file in", path.parent(),
                                        wrote.error());
         }
-        if (charge) charge->add(sizeof(len) + blob.size());
-        charged += sizeof(len) + blob.size();
     }
     coro::BlockingRegion blocking;
     auto ended = out.flush();
@@ -1924,6 +1938,8 @@ dstd::Result<void> append_agg_runs(dstd::PathView from, std::uint64_t bytes,
     if (!in) return in.error();
     auto out = open_run_file(to, dstd::Access::ReadWrite);
     if (!out) return out.error();
+    const auto charge = common::ScopedSpillSubdir::charge_for(to);
+    std::uint64_t admitted = 0;
     const auto copied = [&]() -> dstd::Result<void> {
         for (std::uint64_t done = 0; done < bytes;) {
             const auto part = buffer.first(static_cast<std::size_t>(
@@ -1934,6 +1950,13 @@ dstd::Result<void> append_agg_runs(dstd::PathView from, std::uint64_t bytes,
                 return common::make_error<"agg spill: truncated run">(
                     common::ErrorCode::Io);
             coro::BlockingRegion blocking;
+            if (charge) {
+                if (auto room =
+                        charge->admit(part.size(), at + done + part.size());
+                    !room)
+                    return room;
+                admitted += part.size();
+            }
             if (auto wrote = out->write_all_at(
                     at + done, dstd::ByteView(part.data(), part.size()));
                 !wrote)
@@ -1949,11 +1972,9 @@ dstd::Result<void> append_agg_runs(dstd::PathView from, std::uint64_t bytes,
     }();
     if (!copied) {
         dstd::fs::resize_file(to, at).discard();
-        return copied;
+        if (charge) charge->release(admitted);
     }
-    if (const auto charge = common::ScopedSpillSubdir::charge_for(to))
-        charge->add(bytes);
-    return {};
+    return copied;
 }
 
 AggRunReader::AggRunReader(dstd::SharedPtr<const dstd::File> file,

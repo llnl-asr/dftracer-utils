@@ -128,13 +128,16 @@ dstd::Result<std::uint64_t> GroupByOp::append(Split& to,
                                               dstd::ByteView bytes) const {
     SplitFile& file = *to.file;
     coro::BlockingRegion blocking;
+    if (auto taken =
+            dir_->charge().admit(bytes.size(), file.bytes + bytes.size());
+        !taken)
+        return taken.error();
     if (auto wrote = to.out.write_all_at(file.bytes, bytes); !wrote) {
-        // The charge does not have what the failed write left.
         to.out.resize(file.bytes).discard();
+        dir_->charge().release(bytes.size());
         return dstd::Unexpected(common::spill_error(
             "write a file in", dir_->path(), wrote.error()));
     }
-    dir_->charge().add(bytes.size());
     return std::exchange(file.bytes, file.bytes + bytes.size());
 }
 

@@ -1215,7 +1215,8 @@ class LargePartition : public SpilledPartition {
     }
     // The files of the columns, or of the results.
     dstd::SharedPtr<spill::RunFiles> run_files() const {
-        return dstd::make_shared<spill::RunFiles>(dir_, MAX_FILES, blocks_);
+        return dstd::make_shared<spill::RunFiles>(
+            dir_, MAX_FILES, blocks_, budget_, sch_.size() + specs_.size());
     }
     // The columns that the functions `which` read, with the order columns.
     dstd::Vector<std::size_t> columns_of(

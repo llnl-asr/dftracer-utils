@@ -66,7 +66,8 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
                                      test_group_dynamic.cpp
-                                     test_spill_full_disk.cpp)
+                                     test_spill_full_disk.cpp
+                                     test_spool_gather.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})

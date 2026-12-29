@@ -89,13 +89,14 @@ class GraceJoin {
    public:
     /// Gives an @ref ErrorCode::InvalidArgument error for an uneven or empty
     /// key list and an @ref ErrorCode::NotFound error for a key column that
-    /// a side lacks.
+    /// a side lacks. `right_bytes` is the size of the right side when that is
+    /// known, else 0: a small one is split into fewer parts.
     static dstd::Result<dstd::UniquePtr<GraceJoin>> make(
         dstd::Vector<dstd::String> left_names,
         dstd::Vector<dstd::String> right_names,
         dstd::Vector<dstd::String> left_on, dstd::Vector<dstd::String> right_on,
         JoinHow how, dstd::String suffix, std::uint64_t budget,
-        bool nulls_equal = false);
+        bool nulls_equal = false, std::uint64_t right_bytes = 0);
 
     /// Use @ref make; the key positions are those it resolved.
     GraceJoin(dstd::Vector<dstd::String> left_names,
@@ -103,13 +104,23 @@ class GraceJoin {
               dstd::Vector<dstd::String> left_on,
               dstd::Vector<dstd::String> right_on, JoinHow how,
               dstd::String suffix, std::uint64_t budget, bool nulls_equal,
-              dstd::SharedPtr<spill::Dir> dir,
+              std::uint64_t right_bytes, dstd::SharedPtr<spill::Dir> dir,
               dstd::Vector<std::size_t> left_key,
               dstd::Vector<std::size_t> right_key);
 
     dstd::Result<void> add_right(const DataFrame& right);
 
     dstd::Result<void> add_left(const DataFrame& left);
+
+    /// The memory of the small pieces of both sides that wait for a write.
+    std::uint64_t waiting_bytes() const noexcept {
+        return top_.empty() ? 0 : top_.front()->files->waiting_bytes();
+    }
+    /// Writes them. After start() the first reader of a part does it.
+    dstd::Result<void> write_waiting() {
+        if (top_.empty()) return {};
+        return top_.front()->files->write_waiting();
+    }
 
     /// `left_templates` gives one column per left name, read for its type,
     /// for the unmatched right rows of a right or outer join.
@@ -119,8 +130,9 @@ class GraceJoin {
 
    private:
     struct Part {
-        explicit Part(const dstd::SharedPtr<spill::RunFiles>& files)
-            : right(0, files), left(0, files) {}
+        explicit Part(const dstd::SharedPtr<spill::RunFiles>& run_files)
+            : files(run_files), right(0, files), left(0, files) {}
+        dstd::SharedPtr<spill::RunFiles> files;
         spill::Spool right;
         spill::Spool left;
         std::int64_t right_rows = 0;
@@ -235,6 +247,7 @@ class GraceJoin {
     dstd::String suffix_;
     std::uint64_t budget_;
     bool nulls_equal_ = false;
+    std::uint64_t right_bytes_ = 0;
     dstd::SharedPtr<spill::Dir> dir_;
     Parts top_;
     dstd::Deque<Work> queue_;

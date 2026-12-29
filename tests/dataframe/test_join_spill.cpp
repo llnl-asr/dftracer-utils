@@ -1923,8 +1923,8 @@ TEST_SUITE("join spill") {
     TEST_CASE("a nest over very many keys that no split cuts") {
         constexpr std::int64_t KEYS = 120'000;
         constexpr std::uint64_t BUDGET = MIB;
-        // 16 bytes a row make 1.8 MiB, which splits into 4 parts.
-        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 4);
+        // 16 bytes a row make 1.8 MiB, which splits into 16 parts.
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 16);
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), KEYS),
                               row_numbers(KEYS, 0));

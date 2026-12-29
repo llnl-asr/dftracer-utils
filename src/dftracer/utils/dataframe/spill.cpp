@@ -11,12 +11,15 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -1138,6 +1141,9 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         sizeof(stored) + sizeof(raw) + static_cast<std::uint64_t>(stored);
     written_ += n;
     if (charge_) charge_->add(n);
+#if DFTRACER_UTILS_TEST_PROBES
+    g_spill_write_count.fetch_add(1, std::memory_order_relaxed);
+#endif
     return {};
 }
 
@@ -1382,9 +1388,51 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     co_return std::move(m);
 }
 
+dstd::Optional<dstd::Vector<Series>> join_flat(
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes) {
+    memory::Reservation room;
+    if (memory::explicit_hard_cap() != 0) {
+        room = memory::detail::current_pool().try_reserve(bytes);
+        if (!room) return dstd::nullopt;
+    }
+    dstd::Vector<Series> out;
+    out.reserve(pieces.front()->size());
+    dstd::Vector<const Series*> chunks(pieces.size());
+    for (std::size_t c = 0; c < pieces.front()->size(); ++c) {
+        for (std::size_t p = 0; p < pieces.size(); ++p)
+            chunks[p] = &(*pieces[p])[c];
+        auto column = concat_flat_columns(chunks);
+        if (!column) return dstd::nullopt;
+        out.push_back(std::move(*column));
+    }
+    return out;
+}
+
+bool same_types(dstd::Span<const Series> a, dstd::Span<const Series> b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const Series& x, const Series& y) {
+                          return x.data_type() == y.data_type();
+                      });
+}
+
+std::uint64_t spool_write_bytes() noexcept {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const auto bytes = g_spool_write_bytes.load(std::memory_order_relaxed))
+        return bytes;
+#endif
+    return SPOOL_WRITE_BYTES;
+}
+
 RunFiles::RunFiles(dstd::SharedPtr<Dir> dir, std::size_t max_files,
-                   std::uint64_t memory)
-    : dir_(std::move(dir)), max_files_(max_files), memory_(memory) {}
+                   std::uint64_t memory, std::uint64_t budget,
+                   std::size_t spools)
+    : dir_(std::move(dir)),
+      max_files_(max_files),
+      memory_(memory),
+      most_waiting_bytes_(budget / share::SMALL),
+      write_bytes_(
+          std::min(spool_write_bytes(),
+                   most_waiting_bytes_ / std::max<std::size_t>(spools, 1))) {}
 
 RunFiles::~RunFiles() {
     for (File& f : files_) {
@@ -1412,6 +1460,8 @@ dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
     if (!f.reader) {
         // An open that failed can be tried again.
         if (f.writer) {
+            auto wrote = write_waiting();
+            if (!wrote) return wrote.error();
             auto closed = f.writer->close();
             if (!closed) return closed.error();
             f.bytes = f.writer->bytes();
@@ -1422,6 +1472,23 @@ dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
         f.reader = dstd::to_shared_ptr(std::move(*opened));
     }
     return f.reader;
+}
+
+dstd::Result<void> RunFiles::write_waiting() {
+    while (!waiting_.empty()) {
+        auto wrote = waiting_.back()->write_waiting();
+        if (!wrote) return wrote;
+    }
+    return {};
+}
+
+dstd::Result<void> RunFiles::make_room() {
+    // To join a large piece with each few new rows would copy it over and over.
+    for (const std::int64_t times : {1, 16}) {
+        for (Spool* const s : waiting_) s->join_last(times);
+        if (waiting_bytes_ <= most_waiting_bytes_ / 2) return {};
+    }
+    return write_waiting();
 }
 
 Spool::Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir)
@@ -1435,6 +1502,7 @@ void Spool::drop() noexcept {
     offsets_ = dstd::Vector<std::uint64_t>();
     splits_ = dstd::Vector<dstd::Pair<std::size_t, std::size_t>>();
     if (files_) files_->held_ -= bytes_;
+    forget_waiting();
     files_.reset();
     bytes_ = 0;
     prefix_.reset();
@@ -1465,7 +1533,10 @@ dstd::Result<void> Spool::write(Writer& writer,
     }
     const auto first = offsets_.size();
     auto split = write_pieces(writer, columns, rows, piece_rows, &offsets_);
-    if (!split) return split.error();
+    if (!split) {
+        offsets_.resize(first);
+        return split.error();
+    }
     splits_.emplace_back(first, offsets_.size());
 #if DFTRACER_UTILS_TEST_PROBES
     ++g_spool_split_count;
@@ -1478,7 +1549,8 @@ dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
     const std::size_t bytes = columns_bytes(columns);
     total_bytes_ += bytes;
     rows_ += rows;
-    if (!spilling_ && files_ && files_->held_ + bytes > files_->memory_) {
+    if (!spilling_ && files_ &&
+        (files_->memory_ == 0 || files_->held_ + bytes > files_->memory_)) {
         auto opened = open_run();
         if (!opened) return opened;
     }
@@ -1489,13 +1561,175 @@ dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
         m.rows = rows;
         m.columns = std::move(columns);
         mem_.push_back(std::move(m));
-        if (bytes_ > budget_) return open_run();  // later morsels go to disk
+        // Later morsels go to disk.
+        if (budget_ == 0 || bytes_ > budget_) return open_run();
         return {};
     }
     Writer* const writer =
         files_ ? files_->files_[file_].writer.get() : writer_.get();
     if (!writer) dstd::fatal("spool: a run file was read before its last add");
+    if (files_) return gather(*writer, std::move(columns), rows);
     return write(*writer, columns, rows);
+}
+
+namespace {
+// The whole buffers of a flat column, which a slice shares with its parent.
+std::size_t whole_buffers(const Series& c) {
+    const dftu_series& h = *c.handle();
+    std::size_t bytes = 0;
+    for (const BufferView* b : {&h.data, &h.offsets, &h.validity})
+        if (b->block()) bytes += b->block().size();
+    return bytes;
+}
+
+// What a morsel takes besides its buffers. A shared name counts for each.
+std::size_t object_bytes(dstd::Span<const Series> columns) {
+    std::size_t bytes = sizeof(Morsel) + columns.size() * PIECE_COLUMN_BYTES;
+    for (const Series& c : columns) bytes += c.handle()->name.size();
+    return bytes;
+}
+
+std::size_t kept_bytes(const Morsel& m) {
+    std::size_t bytes = object_bytes(m.columns);
+    for (const Series& c : m.columns) bytes += whole_buffers(c);
+    return bytes;
+}
+
+// The most morsels of one spool that wait. No room is asked for the lists of
+// them that a join makes.
+constexpr std::size_t MOST_WAITING = 1024;
+
+// A borrowed buffer can keep far more than its bytes, and a lent one can
+// change before the write. The labels of an index are not counted.
+bool can_wait(const Series& c) {
+    const dftu_series& h = *c.handle();
+    return c.encoding() == Encoding::Flat && !is_nested(c.type()) &&
+           !h.labels && is_owned(h.data) && is_owned(h.offsets) &&
+           is_owned(h.validity);
+}
+
+bool same_names(dstd::Span<const Series> a, dstd::Span<const Series> b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const Series& x, const Series& y) {
+                          return x.handle()->name == y.handle()->name;
+                      });
+}
+}  // namespace
+
+dstd::Result<void> Spool::gather(Writer& writer, dstd::Vector<Series> columns,
+                                 std::int64_t rows) {
+    RunFiles& files = *files_;
+    Morsel m;
+    m.rows = rows;
+    m.columns = std::move(columns);
+    const std::size_t objects = object_bytes(m.columns);
+    const std::size_t kept = kept_bytes(m);
+    // The copy of a nested column can take much more than its bytes.
+    const bool is_small = kept - objects < files.write_bytes_ &&
+                          kept <= files.most_waiting_bytes_ / 2 &&
+                          std::ranges::all_of(m.columns, can_wait);
+    if (!is_small || (!waiting_.empty() &&
+                      !(same_types(waiting_.front().columns, m.columns) &&
+                        same_names(waiting_.front().columns, m.columns)))) {
+        auto wrote = write_waiting();
+        if (!wrote) return wrote;
+    }
+    if (!is_small) return write(writer, m.columns, rows);
+    if (files.waiting_bytes_ + kept > files.most_waiting_bytes_) {
+        auto made = files.make_room();
+        if (!made) return made;
+    }
+    if (waiting_.size() == MOST_WAITING) {
+        join_last(1);
+        if (waiting_.size() == MOST_WAITING) {
+            auto wrote = write_waiting();
+            if (!wrote) return wrote;
+        }
+    }
+    if (waiting_.empty()) files.waiting_.push_back(this);
+    waiting_.push_back(std::move(m));
+    set_waiting_bytes(waiting_bytes_ + kept);
+    return waiting_bytes_ - waiting_.size() * objects < files.write_bytes_
+               ? dstd::Result<void>{}
+               : write_waiting();
+}
+
+void Spool::join_last(std::int64_t times) {
+    std::size_t first = waiting_.size() - 1;
+    std::int64_t rows = waiting_[first].rows;
+    while (first > 0 &&
+           waiting_[first - 1].rows <= dstd::bits::mul_sat(times, rows))
+        rows += waiting_[--first].rows;
+    join_from(first);
+}
+
+void Spool::join_from(std::size_t first) {
+    const auto last = dstd::Span<const Morsel>(waiting_).subspan(first);
+    if (last.size() < 2) return;
+    // Waking other threads costs more than so small a copy.
+    const detail::SerialScope serial(true);
+    dstd::Vector<const dstd::Vector<Series>*> pieces;
+    std::int64_t rows = 0;
+    std::size_t bytes = 0;
+    for (const Morsel& m : last) {
+        pieces.push_back(&m.columns);
+        rows += m.rows;
+        bytes += kept_bytes(m);
+    }
+    // A null map takes a byte a row while it is made.
+    auto joined = join_flat(pieces, bytes + pieces.front()->size() *
+                                                static_cast<std::size_t>(rows));
+    if (!joined) return;
+#if DFTRACER_UTILS_TEST_PROBES
+    g_spool_joined_rows.fetch_add(static_cast<std::uint64_t>(rows),
+                                  std::memory_order_relaxed);
+#endif
+    for (std::size_t c = 0; c < joined->size(); ++c)
+        (*joined)[c].handle()->name = (*pieces[0])[c].handle()->name;
+    waiting_.resize(first + 1);
+    // The empty places are not counted.
+    dstd::shrink_to_fit(waiting_);
+    waiting_.back().columns = std::move(*joined);
+    waiting_.back().rows = rows;
+    set_waiting_bytes(waiting_bytes_ - bytes + kept_bytes(waiting_.back()));
+}
+
+dstd::Result<void> Spool::write_waiting() {
+    if (waiting_.empty()) return {};
+    join_from(0);
+    Writer& writer = *files_->files_[file_].writer;
+    std::size_t left = waiting_bytes_;
+    for (std::size_t i = 0; i < waiting_.size(); ++i) {
+        auto wrote = write(writer, waiting_[i].columns, waiting_[i].rows);
+        if (!wrote) {
+            // A read that failed can be tried again.
+            waiting_.erase(waiting_.begin(),
+                           waiting_.begin() + static_cast<std::ptrdiff_t>(i));
+            set_waiting_bytes(left);
+            return wrote;
+        }
+        left -= kept_bytes(waiting_[i]);
+    }
+    forget_waiting();
+    return {};
+}
+
+void Spool::set_waiting_bytes(std::size_t bytes) noexcept {
+    files_->waiting_bytes_ -= waiting_bytes_;
+    files_->waiting_bytes_ += bytes;
+    waiting_bytes_ = bytes;
+}
+
+void Spool::forget_waiting() noexcept {
+    if (waiting_.empty()) return;
+    waiting_ = dstd::Vector<Morsel>();
+    set_waiting_bytes(0);
+    auto& all = files_->waiting_;
+    // The files write their spools from the back.
+    if (all.back() == this)
+        all.pop_back();
+    else
+        all.erase(std::find(all.begin(), all.end(), this));
 }
 
 dstd::Result<void> Spool::open_run() {
@@ -1581,6 +1815,8 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader(Reverse order) {
+    if (order == Reverse::Blocks && files_ && files_->write_bytes_ != 0)
+        dstd::fatal("spool: blocks that were written together have no borders");
     auto disk = open_disk();
     if (!disk) return disk.error();
     auto offsets = offsets_;
@@ -1598,9 +1834,10 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader(Reverse order) {
 }
 
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(dstd::SharedPtr<Dir> dir,
-                                                      std::size_t count) {
+                                                      std::size_t count,
+                                                      std::uint64_t budget) {
     const auto files = dstd::make_shared<RunFiles>(
-        std::move(dir), std::size_t{1}, std::uint64_t{0});
+        std::move(dir), std::size_t{1}, std::uint64_t{0}, budget, count);
     dstd::Vector<dstd::UniquePtr<Spool>> out;
     out.reserve(count);
     for (std::size_t i = 0; i < count; ++i)

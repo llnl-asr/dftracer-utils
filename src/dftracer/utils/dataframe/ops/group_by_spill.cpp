@@ -37,9 +37,6 @@ namespace {
 // A piece of fewer bytes leaves joined with the next ones.
 constexpr std::size_t MIN_PIECE_BYTES = std::size_t{64} << 10;
 
-// What a column of a piece takes to hold besides its values and its name.
-constexpr std::size_t PIECE_COLUMN_BYTES = 512;
-
 constexpr int GROUP_SPILL_MAX_DEPTH = 3;
 
 constexpr std::size_t GROUP_SPILL_PARTS = 64;
@@ -726,33 +723,20 @@ namespace {
 // no room for it. The join only saves the column headers.
 dstd::Optional<DataFrame> join_pieces(dstd::Span<const DataFrame> pieces,
                                       std::size_t bytes) {
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
-        room = memory::detail::current_pool().try_reserve(bytes);
-        if (!room) return dstd::nullopt;
-    }
+    dstd::Vector<const dstd::Vector<Series>*> columns;
+    for (const DataFrame& p : pieces) columns.push_back(&p.columns);
+    auto joined = spill::join_flat(columns, bytes);
+    if (!joined) return dstd::nullopt;
     DataFrame out;
     out.names = pieces.front().names;
-    out.columns.reserve(out.names.size());
-    dstd::Vector<const Series*> chunks(pieces.size());
-    for (std::size_t c = 0; c < out.names.size(); ++c) {
-        for (std::size_t p = 0; p < pieces.size(); ++p)
-            chunks[p] = &pieces[p].columns[c];
-        auto column = concat_flat_columns(chunks);
-        if (!column) return dstd::nullopt;
-        out.columns.push_back(std::move(*column));
-    }
+    out.columns = std::move(*joined);
     return out;
 }
 
 // Whether a join of `a` and `b` changes no value. JSON makes the text next to
 // it JSON too.
 bool same_types(const DataFrame& a, const DataFrame& b) {
-    if (a.names != b.names || a.columns.size() != b.columns.size())
-        return false;
-    for (std::size_t c = 0; c < a.columns.size(); ++c)
-        if (a.columns[c].data_type() != b.columns[c].data_type()) return false;
-    return true;
+    return a.names == b.names && spill::same_types(a.columns, b.columns);
 }
 
 }  // namespace
@@ -789,7 +773,7 @@ void GroupByOp::queue_pieces(std::int64_t rows) {
             break;
         }
         held += (*piece)->num_rows();
-        bytes += size + (*piece)->columns.size() * PIECE_COLUMN_BYTES;
+        bytes += size + (*piece)->columns.size() * spill::PIECE_COLUMN_BYTES;
         for (const auto& name : (*piece)->names) bytes += name.size();
         small.push_back(std::move(**piece));
         // Such as a dyn column that has another type in this part.

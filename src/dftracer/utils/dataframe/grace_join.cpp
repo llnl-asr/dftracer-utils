@@ -35,7 +35,8 @@ std::atomic<std::uint64_t> g_grace_disk_part_count{0};
 namespace {
 
 constexpr std::size_t MIN_PARTS = 2;
-constexpr std::size_t MAX_PARTS = 32;
+constexpr std::size_t MIN_FIRST_PARTS = 32;
+constexpr std::size_t MAX_PARTS = 256;
 constexpr std::size_t UNMATCHABLE_PARTS = 2;
 constexpr int MAX_LEVEL = 4;
 // Left rows probed before the first probe has shown how many a row makes.
@@ -78,12 +79,22 @@ dstd::Vector<dstd::SharedString> shared_names(
     return out;
 }
 
-std::size_t parts_for(std::uint64_t bytes, std::uint64_t budget) {
-    const std::uint64_t target =
-        std::max<std::uint64_t>(budget / share::SPILL_STATE, 1);
+// The most parts of one split: as many as gather writes of the full size for
+// both sides in an eighth of the budget.
+std::size_t most_parts(std::uint64_t budget) {
+    const std::uint64_t fit =
+        budget / share::SMALL / (2 * spill::spool_write_bytes());
+    std::size_t n = MIN_FIRST_PARTS;
+    while (n < MAX_PARTS && 2 * n <= fit) n *= 2;
+    return n;
+}
+
+// How many parts, at most `most`, leave about `target` of `bytes` in each.
+std::size_t parts_for(std::uint64_t bytes, std::uint64_t target,
+                      std::size_t most) {
+    target = std::max<std::uint64_t>(target, 1);
     std::size_t n = MIN_PARTS;
-    while (n < MAX_PARTS && static_cast<std::uint64_t>(n) * target < bytes)
-        n *= 2;
+    while (n < most && static_cast<std::uint64_t>(n) * target < bytes) n *= 2;
     return n;
 }
 
@@ -355,7 +366,8 @@ GraceJoin::GraceJoin(dstd::Vector<dstd::String> left_names,
                      dstd::Vector<dstd::String> left_on,
                      dstd::Vector<dstd::String> right_on, JoinHow how,
                      dstd::String suffix, std::uint64_t budget,
-                     bool nulls_equal, dstd::SharedPtr<spill::Dir> dir,
+                     bool nulls_equal, std::uint64_t right_bytes,
+                     dstd::SharedPtr<spill::Dir> dir,
                      dstd::Vector<std::size_t> left_key,
                      dstd::Vector<std::size_t> right_key)
     : left_names_(shared_names(left_names)),
@@ -368,13 +380,14 @@ GraceJoin::GraceJoin(dstd::Vector<dstd::String> left_names,
       suffix_(std::move(suffix)),
       budget_(budget),
       nulls_equal_(nulls_equal),
+      right_bytes_(right_bytes),
       dir_(std::move(dir)) {}
 
 dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
     dstd::Vector<dstd::String> left_names,
     dstd::Vector<dstd::String> right_names, dstd::Vector<dstd::String> left_on,
     dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
-    std::uint64_t budget, bool nulls_equal) {
+    std::uint64_t budget, bool nulls_equal, std::uint64_t right_bytes) {
     if (left_on.size() != right_on.size() || left_on.empty())
         return invalid_argument<"join: uneven or empty key list">();
     dstd::Vector<std::size_t> left_key;
@@ -394,14 +407,16 @@ dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
     return dstd::make_unique<GraceJoin>(
         std::move(left_names), std::move(right_names), std::move(left_on),
         std::move(right_on), how, std::move(suffix), budget, nulls_equal,
-        std::move(*dir), std::move(left_key), std::move(right_key));
+        right_bytes, std::move(*dir), std::move(left_key),
+        std::move(right_key));
 }
 
 GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
     // One file for all parts, so a join opens one however many it has. The
     // first morsel of each side stays in memory.
     const auto files = dstd::make_shared<spill::RunFiles>(
-        dir_, std::size_t{1}, std::numeric_limits<std::uint64_t>::max());
+        dir_, std::size_t{1}, std::numeric_limits<std::uint64_t>::max(),
+        budget_, 2 * n);
     Parts out;
     out.reserve(n);
     for (std::size_t i = 0; i < n; ++i)
@@ -412,12 +427,13 @@ GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
 // Splits `rows` by the hash of their value keys into `into`.
 dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
                                     int level, Parts& into) {
+    using PartId = std::uint16_t;
     const std::int64_t n = rows.num_rows();
     if (n == 0) return {};
     const dstd::Vector<std::size_t>& key = right_side ? right_key_ : left_key_;
     // The part of each row, then the row lists at their full size.
-    std::size_t need = static_cast<std::size_t>(n) *
-                       (sizeof(std::uint8_t) + sizeof(std::int64_t));
+    std::size_t need =
+        static_cast<std::size_t>(n) * (sizeof(PartId) + sizeof(std::int64_t));
     if (memory::explicit_hard_cap() != 0)
         for (const Series& c : rows.columns)
             if (c.encoding() != Encoding::Flat) need += spill::flat_bytes(c);
@@ -427,8 +443,8 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
     flats.reserve(rows.columns.size());
     for (const Series& c : rows.columns) flats.push_back(flat(c));
     static_assert(MAX_PARTS + UNMATCHABLE_PARTS <
-                  std::numeric_limits<std::uint8_t>::max());
-    constexpr std::uint8_t NO_PART = std::numeric_limits<std::uint8_t>::max();
+                  std::numeric_limits<PartId>::max());
+    constexpr PartId NO_PART = std::numeric_limits<PartId>::max();
     const bool drops_unmatchable = right_side && !keeps_right(how_);
     // The last two first partitions hold the rows that no key matches, one
     // side in each, so that these rows never meet.
@@ -437,7 +453,7 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
         is_first ? into.size() - UNMATCHABLE_PARTS : into.size();
     const std::size_t unmatchable =
         is_first ? hashed_count + (right_side ? 1 : 0) : 0;
-    dstd::Vector<std::uint8_t> part(static_cast<std::size_t>(n));
+    dstd::Vector<PartId> part(static_cast<std::size_t>(n));
     dstd::Vector<std::size_t> counts(into.size());
     dstd::Vector<Series> key_columns;
     for (const std::size_t k : key) key_columns.push_back(flats[k].share());
@@ -451,16 +467,15 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
         const std::size_t p =
             hash ? dstd::hash::partition_of(*hash, hashed_count, level)
                  : unmatchable;
-        part[static_cast<std::size_t>(r)] = static_cast<std::uint8_t>(p);
+        part[static_cast<std::size_t>(r)] = static_cast<PartId>(p);
         ++counts[p];
     }
     dstd::Vector<dstd::Vector<std::int64_t>> picks(into.size());
     for (std::size_t p = 0; p < into.size(); ++p) picks[p].reserve(counts[p]);
     for (std::int64_t r = 0; r < n; ++r)
-        if (const std::uint8_t p = part[static_cast<std::size_t>(r)];
-            p != NO_PART)
+        if (const PartId p = part[static_cast<std::size_t>(r)]; p != NO_PART)
             picks[p].push_back(r);
-    part = dstd::Vector<std::uint8_t>{};
+    part = dstd::Vector<PartId>{};
     room->release();
     for (std::size_t p = 0; p < into.size(); ++p) {
         if (picks[p].empty()) continue;
@@ -487,7 +502,14 @@ dstd::Result<void> GraceJoin::add_right(const DataFrame& right) {
         return invalid_argument<
             "join: a right side whose columns change between morsels cannot "
             "spill">();
-    if (top_.empty()) top_ = make_parts(MAX_PARTS + UNMATCHABLE_PARTS);
+    if (top_.empty()) {
+        std::size_t n = most_parts(budget_);
+        // The index and the joined copy of a part take room beside its rows.
+        if (right_bytes_ != 0)
+            n = std::max(MIN_FIRST_PARTS,
+                         parts_for(right_bytes_, budget_ / share::SMALL, n));
+        top_ = make_parts(n + UNMATCHABLE_PARTS);
+    }
     for (const std::size_t k : right_key_)
         DFTRACER_UTILS_TRY_VOID(check_join_key(right.columns[k].type()));
     if (!right_template_) {
@@ -555,7 +577,9 @@ DataFrame GraceJoin::empty_right() const {
 // seed of the next level, and queues its parts first.
 coro::CoroTask<dstd::Result<void>> GraceJoin::split_part(
     Work work, std::int64_t max_rows) {
-    const std::size_t n = parts_for(work.part->right.total_bytes(), budget_);
+    const std::size_t n =
+        parts_for(work.part->right.total_bytes(), budget_ / share::SMALL,
+                  most_parts(budget_));
     Parts subs = make_parts(n);
     const int level = work.level + 1;
     auto split_right = [&](DataFrame f) { return split(f, true, level, subs); };
@@ -775,8 +799,8 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
     std::int64_t max_rows) {
     Current& c = *cur_;
     const std::size_t groups = c.groups.count();
-    const std::size_t count = std::min(groups, MAX_PARTS);
-    auto out = spill::make_part_spools(dir_, count);
+    const std::size_t count = std::min(groups, most_parts(budget_));
+    auto out = spill::make_part_spools(dir_, count, budget_);
     auto write = [&](const DataFrame& f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
         auto room = join_room(static_cast<std::size_t>(n) * PICK_BYTES +
@@ -798,35 +822,9 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
         }
         return {};
     };
-    // Small morsels are joined first, so a part is not made of tiny pieces.
-    const std::uint64_t limit = block_bytes(budget_);
-    dstd::Vector<DataFrame> parts;
-    std::uint64_t held = 0;
-    auto write_held = [&]() -> dstd::Result<void> {
-        if (parts.size() > 1 && concat_how_for(parts) == ConcatHow::Vertical) {
-            auto joined = join_rows(parts);
-            if (!joined) return joined.error();
-            parts.clear();
-            parts.push_back(std::move(*joined));
-        }
-        for (const DataFrame& f : parts) {
-            auto wrote = write(f);
-            if (!wrote) return wrote;
-        }
-        parts.clear();
-        held = 0;
-        return {};
-    };
-    auto hold = [&](DataFrame f) -> dstd::Result<void> {
-        held += spill::columns_bytes(f.columns);
-        parts.push_back(std::move(f));
-        return held < limit ? dstd::Result<void>{} : write_held();
-    };
-    auto reading = for_each_morsel(open_run(), right_names_, max_rows, hold);
+    auto reading = for_each_morsel(open_run(), right_names_, max_rows, write);
     auto read_ok = co_await std::move(reading);
     if (!read_ok) co_return read_ok.error();
-    auto rest = write_held();
-    if (!rest) co_return rest.error();
     std::size_t end = groups;
     for (std::size_t p = count; p-- > 0;) {
         std::size_t first = end;

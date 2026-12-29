@@ -95,21 +95,19 @@ static coro::CoroTask<HttpResponse> handle_file_info(const HttpRequest& /*req*/,
 
 // --- GET /api/info ---
 static coro::CoroTask<HttpResponse> handle_info(const HttpRequest& /*req*/,
-                                                const QueryParams& /*params*/,
+                                                const QueryParams& params,
                                                 TraceIndex& index) {
-    auto global_min_native = index.global_min_timestamp_us();
-    auto global_max_native = index.global_max_timestamp_us();
-    bool has_time_range =
-        global_max_native > 0 &&
-        global_min_native != std::numeric_limits<std::uint64_t>::max();
-    // Client works in microseconds; scale native (index-unit) bounds to us.
-    auto global_min = index.native_to_us(global_min_native);
-    auto global_max = index.native_to_us(global_max_native);
+    const auto shown = index.shown_range(params);
+    const dstd::StringView file = params.get("file");
+    dstd::Vector<const TraceIndex::FileInfo*> files;
+    if (const auto* one = file.empty() ? nullptr : index.find_file(file))
+        files.push_back(one);
+    if (file.empty())
+        for (const auto& f : index.files()) files.push_back(&f);
 
     auto& b = scratch_json_builder();
     b.start_object();
-    b.append_key_value("file_count",
-                       static_cast<std::int64_t>(index.file_count()));
+    b.append_key_value("file_count", static_cast<std::int64_t>(files.size()));
 
     // The trace fields the viewer's filters name: dftracer's own, or the
     // record schema's roles and label; empty when the schema binds none.
@@ -132,30 +130,35 @@ static coro::CoroTask<HttpResponse> handle_info(const HttpRequest& /*req*/,
     b.end_object();
     b.end_object();
 
-    if (has_time_range) {
+    // Rounded up, so a range holds its last event.
+    const auto last_us = [&index](std::uint64_t native) {
+        const std::uint64_t us = index.native_to_us(native);
+        return static_cast<std::int64_t>(
+            index.us_to_native(us) < native ? us + 1 : us);
+    };
+    if (shown.valid) {
         b.append_comma();
         append_key(b, "time_range");
         b.start_object();
-        append_members(
-            b, "min_timestamp_us", static_cast<std::int64_t>(global_min),
-            "max_timestamp_us", static_cast<std::int64_t>(global_max));
+        append_members(b, "min_timestamp_us",
+                       static_cast<std::int64_t>(
+                           index.native_to_us(shown.min_timestamp_us)),
+                       "max_timestamp_us", last_us(shown.max_timestamp_us));
         b.end_object();
     }
 
     b.append_comma();
     append_key(b, "files");
     b.start_array();
-    append_each(b, index.files(), [&](const auto& f) {
+    append_each(b, files, [&](const TraceIndex::FileInfo* f) {
         b.start_object();
-        append_file_flags(b, f);
-        if (f.min_timestamp_us > 0 || f.max_timestamp_us > 0) {
+        append_file_flags(b, *f);
+        if (f->min_timestamp_us > 0 || f->max_timestamp_us > 0) {
             b.append_comma();
             append_members(b, "min_timestamp_us",
                            static_cast<std::int64_t>(
-                               index.native_to_us(f.min_timestamp_us)),
-                           "max_timestamp_us",
-                           static_cast<std::int64_t>(
-                               index.native_to_us(f.max_timestamp_us)));
+                               index.native_to_us(f->min_timestamp_us)),
+                           "max_timestamp_us", last_us(f->max_timestamp_us));
         }
         b.end_object();
     });
@@ -199,9 +202,9 @@ void register_trace_api(Router& router, TraceIndex& index) {
         },
         RouteDoc{"Global summary: file count and time bounds.",
                  "Trace data",
-                 {},
-                 R"({"file_count":2,"global_min_timestamp_us":1000000,)"
-                 R"("global_max_timestamp_us":6999732})"});
+                 {{"file", "Limit to one trace file", false, ""}},
+                 R"({"file_count":2,"time_range":{"min_timestamp_us":1000000,)"
+                 R"("max_timestamp_us":6999732}})"});
 
     router.get(
         "/api/rowset",

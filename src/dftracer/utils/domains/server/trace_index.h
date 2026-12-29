@@ -30,6 +30,8 @@
 
 namespace dftracer::utils::domains::server {
 
+class QueryParams;
+
 /// Byte budget for the per-index viz result cache.
 inline constexpr std::size_t VIZ_RESULT_CACHE_BYTES = 256UL * 1024 * 1024;
 
@@ -127,6 +129,10 @@ class TraceIndex {
     /// US trace they are microseconds; for NS/MS/SEC traces use native_to_us().
     std::uint64_t global_min_timestamp_us() const { return global_min_ts_; }
     std::uint64_t global_max_timestamp_us() const { return global_max_ts_; }
+    /// The first and last native time of the file `?file=` of `params` names,
+    /// or of all files. Time 0 of a normalized answer is its minimum.
+    dftracer::utils::trace::index::gzip::TimeBounds shown_range(
+        const QueryParams& params) const;
 
     /// Lazily-built activity summary. Null until the build finishes.
     const VizSummary* viz_summary() const {
@@ -260,8 +266,6 @@ class TraceIndex {
     std::mutex viz_store_mutex_;
     dstd::SharedPtr<VizStore> viz_store_;
 };
-
-class QueryParams;
 
 /// Collect the candidate files for a streaming query: the explicit `?file=`
 /// (when present and found in the index) or all indexed files. Callers apply

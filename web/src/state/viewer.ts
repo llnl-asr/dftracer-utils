@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { createEffect } from "solid-js";
-import { fetchInfo, fetchLayers, fetchProcTree, fetchVizBreaks, SINGLE_FILE } from "../data/api";
+import { fetchInfo, fetchLayers, fetchProcTree, fetchVizBreaks } from "../data/api";
 import { CONFIG } from "../data/config";
 import { setSchema } from "../data/fields";
 import { onHostMessage, post } from "../data/vscode";
@@ -174,14 +174,11 @@ export function createViewer() {
         // on the run; zoom out or Reset still shows them.
         const outside = br.outside ?? 0;
         display.setOutsideRun(outside);
-        // A single-file view fits itself to the file instead.
         if (br.run && outside > 0) {
           const run = br.run;
-          if (!SINGLE_FILE) {
-            shell.span.run = run.end - run.begin;
-            kpis.setWall(shell.span.run);
-            shell.timeline()?.showRealRange(run.begin, run.end);
-          }
+          shell.span.run = run.end - run.begin;
+          kpis.setWall(shell.span.run);
+          shell.timeline()?.showRealRange(run.begin, run.end);
         }
       })
       .catch(() => {});
@@ -206,7 +203,8 @@ export function createViewer() {
       setSchema(i.schema);
       shell.setInfo(i);
       const tr = i.time_range;
-      const span = tr ? tr.max_timestamp_us - tr.min_timestamp_us : 0;
+      // A trace inside one microsecond still has a view.
+      const span = tr ? Math.max(1, tr.max_timestamp_us - tr.min_timestamp_us) : 0;
       if (span > 0) {
         shell.span.total = span;
         shell.timeline()?.setTotalSpan(span);

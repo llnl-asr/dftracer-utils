@@ -62,22 +62,11 @@ static dstd::String serve_counters_from_summary(
         if (oi < 0 || oi >= buckets) continue;
         auto root = parser.parse(simdjson::padded_string(sp.json));
         if (root.error()) continue;
-        auto cr = root.value_unsafe()["cat"];
-        if (cr.error() || !cr.is_string()) continue;
-        const dstd::StringView cat = cr.get_string().value_unsafe();
-        if (cat != "POSIX" && cat != "STDIO" && cat != "IO") continue;
+        const IoRecord io = io_of(root.value_unsafe());
+        if (!io.counted) continue;
         ops[oi] += 1;
-        auto ret = root.value_unsafe()["args"]["ret"];
-        const double bytes = ret.error() ? 0 : json_number(ret.value_unsafe());
-        if (!(bytes > 0)) continue;
-        auto nr = root.value_unsafe()["name"];
-        const dstd::StringView name = !nr.error() && nr.is_string()
-                                          ? nr.get_string().value_unsafe()
-                                          : dstd::StringView{};
-        if (name.find("write") != dstd::StringView::npos)
-            write[oi] += bytes;
-        else if (name.find("read") != dstd::StringView::npos)
-            read[oi] += bytes;
+        write[oi] += io.write;
+        read[oi] += io.read;
     }
     return serialize_counters_body(
         read, write, ops, original_begin, original_end, buckets,

@@ -115,7 +115,8 @@ struct VizWindow {
     double end;                ///< Absolute native time for the scan predicate.
     double original_begin;     ///< Client-sent value (normalized us).
     double original_end;       ///< Client-sent value (normalized us).
-    std::uint64_t global_min;  ///< 0 when normalization is off or unavailable.
+    std::uint64_t shown_min;   ///< First native time of what is shown, or 0.
+    std::uint64_t global_min;  ///< shown_min, or 0 when normalization is off.
     bool normalize;
 };
 
@@ -188,12 +189,9 @@ parse_viz_window(const QueryParams& params, TraceIndex& index,
 
     auto ts_norm_param = params.get("ts_normalize");
     bool normalize = ts_norm_param.empty() || ts_norm_param != "0";
-    std::uint64_t global_min = 0;
-    if (normalize) {
-        global_min = index.global_min_timestamp_us();
-        if (global_min == std::numeric_limits<std::uint64_t>::max())
-            global_min = 0;
-    }
+    const auto shown = index.shown_range(params);
+    const std::uint64_t shown_min = shown.valid ? shown.min_timestamp_us : 0;
+    const std::uint64_t global_min = normalize ? shown_min : 0;
     double original_begin = begin;
     double original_end = end;
     if (index.time_metric() != TraceIndex::TimeMetric::Us) {
@@ -211,8 +209,8 @@ parse_viz_window(const QueryParams& params, TraceIndex& index,
         !std::isfinite(original_end - original_begin))
         return dftracer::utils::dstd::Unexpected(HttpResponse::bad_request(
             "begin and end must be finite numbers with a finite span"));
-    return VizWindow{begin,        end,        original_begin,
-                     original_end, global_min, normalize};
+    return VizWindow{begin,     end,        original_begin, original_end,
+                     shown_min, global_min, normalize};
 }
 
 /// parse_viz_window for an endpoint that needs both `begin` and `end`.

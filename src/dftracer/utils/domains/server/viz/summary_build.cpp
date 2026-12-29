@@ -77,6 +77,16 @@ coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_records(
 // workers scan disjoint checkpoint (time) ranges, so they touch mostly-disjoint
 // buckets. Only first-time lane and name creation take a brief lock.
 
+dstd::StringView file_hash_of(simdjson::dom::element root, dstd::String& hold) {
+    auto value = find_path(root, "fhash");
+    if (!value)
+        if (auto args = find_args(root)) value = find_path(*args, "fhash");
+    if (!value) return {};
+    if (value->is_string()) return value->get_string().value_unsafe();
+    hold = scalar_text(*value);
+    return hold;
+}
+
 namespace {
 
 template <class Parts, class Out>
@@ -470,18 +480,6 @@ static void note_last(dstd::HashMap<std::int64_t, double>& last,
     if (!fresh) it->second = std::max(it->second, t);
 }
 
-// The group value of "fhash", which `hold` keeps when it is not text of `root`.
-static dstd::StringView file_hash_of(simdjson::dom::element root,
-                                     dstd::String& hold) {
-    auto value = find_path(root, "fhash");
-    if (!value)
-        if (auto args = find_args(root)) value = find_path(*args, "fhash");
-    if (!value) return {};
-    if (value->is_string()) return value->get_string().value_unsafe();
-    hold = scalar_text(*value);
-    return hold;
-}
-
 static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     dftracer::utils::json::RecordParser& parser = b.parsers[w];
     dstd::String& buf = b.parse_bufs[w];
@@ -828,32 +826,17 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     atomic_max(b.gmax_dur, static_cast<std::uint64_t>(dur < 0 ? 0 : dur));
 
     // Counters: read/write bytes and op counts for POSIX/STDIO/IO events.
-    auto cat_r = root["cat"];
-    if (cat_r.error() || !cat_r.is_string()) return;
-    dstd::StringView cat = cat_r.get_string().value_unsafe();
-    if (cat != "POSIX" && cat != "STDIO" && cat != "IO") return;
-    // A request counts the I/O of a record outside the levels from
-    // long_events, at its own time.
-    if (!outside) atomic_add_double(b.cops[bi], 1.0);
-    double bytes = 0;
-    auto args = root["args"];
-    if (!args.error() && args.is_object()) {
-        auto ret = args["ret"];
-        if (!ret.error()) bytes = json_number(ret.value_unsafe());
-    }
-    if (bytes <= 0) return;
-    dstd::StringView name;
-    auto nr = root["name"];
-    if (!nr.error() && nr.is_string()) name = nr.get_string().value_unsafe();
-    bool is_write = name.find("write") != dstd::StringView::npos;
-    bool is_read = name.find("read") != dstd::StringView::npos;
-    if (!outside && is_write)
-        atomic_add_double(b.cwrite[bi], bytes);
-    else if (!outside && is_read)
-        atomic_add_double(b.cread[bi], bytes);
-    if ((is_read || is_write) && !fhash.empty() &&
+    const IoRecord io = io_of(root);
+    if (!io.counted) return;
+    if ((io.read > 0 || io.write > 0) && !fhash.empty() &&
         b.io_fh[w].find(fhash) == b.io_fh[w].end())
         b.io_fh[w].emplace(dstd::String(fhash));
+    // A request counts the I/O of a record outside the levels from
+    // long_events, at its own time.
+    if (outside) return;
+    atomic_add_double(b.cops[bi], 1.0);
+    if (io.write > 0) atomic_add_double(b.cwrite[bi], io.write);
+    if (io.read > 0) atomic_add_double(b.cread[bi], io.read);
 }
 
 // The traced run, [first start record, last end record], from the dftracer
@@ -911,6 +894,18 @@ traced_run(dstd::Span<const TraceIndex::FileInfo* const> files, double last,
 }
 
 }  // namespace
+
+dstd::Vector<dstd::Pair<std::uint64_t, std::uint64_t>> gaps_between(
+    dstd::Vector<dstd::Pair<std::uint64_t, std::uint64_t>> spans) {
+    std::sort(spans.begin(), spans.end());
+    dstd::Vector<dstd::Pair<std::uint64_t, std::uint64_t>> gaps;
+    std::uint64_t run_end = spans.empty() ? 0 : spans.front().second;
+    for (const auto& [begin, end] : spans) {
+        if (begin > run_end) gaps.emplace_back(run_end, begin);
+        run_end = std::max(run_end, end);
+    }
+    return gaps;
+}
 
 // Build the activity summary by scanning every event once. Blocks the caller
 // (the first overview request) for the scan; cached for the server's lifetime.
@@ -1412,24 +1407,11 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     if (!summary->app_spans.empty()) {
         // Break = dead time between runs: merge app-spans into run clusters and
         // emit every gap between them, no size threshold.
-        dstd::Vector<const VizSummary::AppSpan*> spans;
+        dstd::Vector<dstd::Pair<std::uint64_t, std::uint64_t>> spans;
         spans.reserve(summary->app_spans.size());
-        for (const auto& sp : summary->app_spans) spans.push_back(&sp);
-        std::sort(spans.begin(), spans.end(),
-                  [](const auto* lhs, const auto* rhs) {
-                      return lhs->begin < rhs->begin;
-                  });
-        dstd::Vector<dstd::Pair<std::uint64_t, std::uint64_t>> runs;
-        for (const auto* sp : spans) {
-            if (!runs.empty() && sp->begin <= runs.back().second)
-                runs.back().second = std::max(runs.back().second, sp->end);
-            else
-                runs.emplace_back(sp->begin, sp->end);
-        }
-        for (std::size_t i = 1; i < runs.size(); ++i)
-            if (runs[i].first > runs[i - 1].second)
-                summary->idle_gaps.emplace_back(runs[i - 1].second,
-                                                runs[i].first);
+        for (const auto& sp : summary->app_spans)
+            spans.emplace_back(sp.begin, sp.end);
+        summary->idle_gaps = gaps_between(std::move(spans));
     } else if (nb > 0 && summary->bucket_us > 0) {
         // No app-spans (malformed trace): fall back to a lane-activity scan,
         // requiring a gap to be a fraction of active (not total) time.

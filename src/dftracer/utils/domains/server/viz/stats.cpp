@@ -234,8 +234,12 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
         co_await apply_file_agg_windows(req, params, index, windows);
     if (!laid) co_return HttpResponse::from_error(laid.error());
     // Events open before `event_begin` are served from long_events below. An
-    // aggregate needs the scan to reach back one of its windows.
-    const double event_begin = std::max(0.0, begin - enc_threshold_native);
+    // aggregate needs the scan to reach back one of its windows. long_events
+    // does not say which file an event is from, so one file is read from its
+    // start.
+    const double event_begin = params.get("file").empty()
+                                   ? std::max(0.0, begin - enc_threshold_native)
+                                   : 0.0;
     const double scan_begin =
         std::min(event_begin, std::max(0.0, begin - windows.widest()));
     // A file that ends before `begin` can still hold an aggregate that

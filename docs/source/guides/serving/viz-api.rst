@@ -71,8 +71,8 @@ Trace Event JSON for rendering a timeline.
      - How far (us) to look behind ``begin`` for events that started earlier
        but extend into the window. Default ``0``.
    * - ``ts_normalize``
-     - ``1`` (default) sends/receives timestamps relative to the trace's
-       global minimum; ``0`` uses absolute timestamps.
+     - ``1`` (default) sends/receives timestamps relative to the first
+       time of the trace, or of ``file``; ``0`` uses absolute timestamps.
 
 ``lanes`` and ``filters`` both compile down to the same duql predicate
 that ``duql`` accepts; pass whichever shape is convenient for your client -
@@ -97,8 +97,8 @@ Other visualization routes
    * - ``/api/viz/breaks``
      - Globally-idle time gaps and multi-run detection, for drawing "run"
        boundaries, plus the traced ``run`` and the count of events
-       ``outside`` it. Param: ``ts_normalize`` (default ``1``). No time window
-       needed; it looks at the whole trace.
+       ``outside`` it. Params: ``file``, ``ts_normalize`` (default ``1``). No
+       time window needed; it looks at the whole trace or the whole file.
    * - ``/api/viz/counters``
      - Read/write bytes and I/O op counts per time bucket (``ph=2``
        events). Extra: ``buckets`` (target bucket count, default ``800``,

@@ -139,8 +139,7 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
                 co_return HttpResponse::from_error(app_spans.error());
             dstd::String body = build_viz_events_body(
                 collected, global_min, original_begin, original_end, limit,
-                false, index.native_to_us(index.global_min_timestamp_us()),
-                index.time_metric());
+                false, index.native_to_us(win->shown_min), index.time_metric());
             co_return HttpResponse::ok(body);
         }
     }
@@ -183,8 +182,7 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
 
     dstd::String body = build_viz_events_body(
         collected_events, global_min, original_begin, original_end, limit,
-        truncated, index.native_to_us(index.global_min_timestamp_us()),
-        index.time_metric());
+        truncated, index.native_to_us(win->shown_min), index.time_metric());
     co_return HttpResponse::ok(body);
 }
 

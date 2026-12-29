@@ -58,10 +58,9 @@ void tag_invoke(simdjson::serialize_tag, BuilderType& b, const ProcNode& n) {
 coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                                                  const QueryParams& params,
                                                  TraceIndex& index) {
-    std::uint64_t gmin = index.global_min_timestamp_us();
-    std::uint64_t gmax = index.global_max_timestamp_us();
-    if (gmin == std::numeric_limits<std::uint64_t>::max() || gmax <= gmin)
-        co_return HttpResponse::ok("{\"nodes\":[]}");
+    const auto shown = index.shown_range(params);
+    const std::uint64_t gmin = shown.min_timestamp_us;
+    if (!shown.valid) co_return HttpResponse::ok("{\"nodes\":[]}");
 
     auto ts_norm_param = params.get("ts_normalize");
     bool normalize = ts_norm_param.empty() || ts_norm_param != "0";
@@ -210,9 +209,9 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
             acc.forks.emplace_back(f.ts, f.pid, f.child);
         for (const auto& h : summary->hosts) acc.hh.emplace(h.first, h.second);
     } else {
-        auto files =
-            select_viz_target_files(index, params, static_cast<double>(gmin),
-                                    static_cast<double>(gmax));
+        auto files = select_viz_target_files(
+            index, params, static_cast<double>(gmin),
+            static_cast<double>(shown.max_timestamp_us));
         const auto scanned =
             co_await views::View::from_files(to_view_files(files))
                 .phase(views::Phase::Events)
@@ -294,6 +293,10 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                 rank.insert_or_assign(pid, std::move(r));
     const double proc_dur_us =
         dftracer::utils::trace::time_metric_us_scale(index.time_metric());
+    // A time of 0 can precede the first nonzero time.
+    const auto rel = [base](std::uint64_t t) {
+        return t > base ? t - base : 0;
+    };
     for (auto& [fts, pid] : procs) {
         std::int64_t parent = -1;
         std::uint64_t spawn_ts = 0;
@@ -305,7 +308,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                      (sit == spawn_of.end() || sit->second <= fts);
         if (valid) {
             parent = pit->second;
-            if (sit != spawn_of.end()) spawn_ts = sit->second - base;
+            if (sit != spawn_of.end()) spawn_ts = rel(sit->second);
         } else {
             auto hi = std::upper_bound(
                 inf_forks.begin(), inf_forks.end(),
@@ -317,7 +320,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                 if (!used[idx] && it->second != pid) {
                     used[idx] = true;
                     parent = it->second;
-                    spawn_ts = it->first - base;
+                    spawn_ts = rel(it->first);
                     break;
                 }
             }
@@ -337,7 +340,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                 "hosts", fields.entity_name, "name", entity_key(pid)));
         auto rk = rank.find(pid);
         nodes.push_back({pid, parent, index.native_to_us(spawn_ts),
-                         index.native_to_us(fts > base ? fts - base : 0), host,
+                         index.native_to_us(rel(fts)), host,
                          bp != bytes.end() ? bp->second : 0,
                          op != io_ops.end() ? op->second : 0,
                          (ib != io_busy.end() ? ib->second : 0.0) * proc_dur_us,

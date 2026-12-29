@@ -1094,6 +1094,79 @@ TEST_SUITE("CommMpiCollectives") {
         collectives->release(GROUP);
     }
 
+    TEST_CASE("a dropped call still moves the data its peers wait for") {
+        comm::Communicator communicator = start_mpi();
+        const std::uint32_t n = communicator.size();
+        const std::uint32_t me = communicator.rank();
+        if (n < 2) return;
+        auto collectives = comm::detail::Hooks::collectives(communicator);
+        const dstd::Vector<std::uint32_t> ranks = every_rank(communicator);
+        constexpr std::uint64_t GROUP = 907;
+        collectives->bind_group(
+            GROUP, dstd::Span<const std::uint32_t>(ranks.data(), ranks.size()));
+        // One byte per member, or for a personal call one byte for each member.
+        auto plain = dstd::make_shared<dstd::Vector<std::byte>>(
+            1, static_cast<std::byte>(me));
+        const std::size_t head = n * sizeof(std::uint64_t);
+        auto pieces = dstd::make_shared<dstd::Vector<std::byte>>(
+            head + n, static_cast<std::byte>(me));
+        const dstd::Vector<std::uint64_t> sizes(n, 1);
+        std::memcpy(pieces->data(), sizes.data(), head);
+        // Nobody drops the first call, which makes the communicator.
+        constexpr CallKind KINDS[] = {CallKind::Gather, CallKind::Gather,
+                                      CallKind::AllGather, CallKind::AllToAll};
+        std::atomic<int> ended{0};
+        std::atomic<int> wrong{0};
+        std::uint64_t seq = 0;
+        for (const CallKind kind : KINDS) {
+            CAPTURE(static_cast<int>(kind));
+            const bool personal = kind == CallKind::AllToAll;
+            auto arrive = [&] {
+                comm::backend::Record record;
+                record.kind = static_cast<std::uint32_t>(kind);
+                record.flags = comm::backend::RECORD_TABLE |
+                               (personal ? comm::backend::RECORD_PERSONAL : 0);
+                comm::backend::Contribution mine;
+                mine.keep = personal ? pieces : plain;
+                mine.bytes = personal ? *pieces : *plain;
+                collectives->arrive(
+                    GROUP, seq, n, me, record, std::move(mine),
+                    [&, kind, personal](const comm::backend::SlotEnd& end) {
+                        const comm::backend::Table& table =
+                            personal && me < end.tables.size() ? end.tables[me]
+                                                               : end.table;
+                        const bool takes = kind != CallKind::Gather || me == 0;
+                        if (end.why != nullptr ||
+                            table.size() != (takes ? n : 0))
+                            wrong.fetch_add(1);
+                        else
+                            for (std::uint32_t at = 0; at < table.size(); ++at)
+                                if (table.at(at).size() != 1 ||
+                                    table.at(at)[0] !=
+                                        static_cast<std::byte>(at))
+                                    wrong.fetch_add(1);
+                        ended.fetch_add(1);
+                    });
+            };
+            const bool drops = seq != 0 && me != 0;
+            const int before = ended.load();
+            if (seq == 0 || drops) arrive();
+            meet(communicator);
+            // Rank 0 did not arrive, so the call holds no record of it yet.
+            if (drops) collectives->drop(GROUP, seq, nullptr);
+            meet(communicator);
+            if (seq != 0 && me == 0) arrive();
+            if (!drops)
+                REQUIRE(dftu_comm_test::spin_until(
+                    [&] { return ended.load() == before + 1; }, HANG_LIMIT));
+            meet(communicator);
+            ++seq;
+        }
+        CHECK(ended.load() == (me == 0 ? 4 : 1));
+        CHECK(wrong.load() == 0);
+        collectives->release(GROUP);
+    }
+
     TEST_CASE("split children far apart in id never share a communicator") {
         comm::Communicator communicator = start_mpi();
         const std::uint32_t n = communicator.size();

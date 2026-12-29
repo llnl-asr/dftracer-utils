@@ -495,7 +495,6 @@ class Impl : public backend::Collectives,
     /// The communicator is made, or the creation failed: start the slots that
     /// waited for it, and let the parent go on.
     void created(const GroupPtr& group, MPI_Comm comm, int rc) {
-        context_->native_end();
         if (rc != MPI_SUCCESS) {
             group->state = Group::Failed;
             group->failed = mpi_failure("MPI_Comm_create_group", rc);
@@ -512,6 +511,7 @@ class Impl : public backend::Collectives,
             pump(group->parent);
             maybe_free(group->parent);
         }
+        context_->native_end();
     }
 
     /// Frees the communicator of a released group that has no request in
@@ -618,12 +618,14 @@ class Impl : public backend::Collectives,
         ++group->inflight;
         context_->watch(request, [self = shared_from_this(), group,
                                   after = std::move(next)]() mutable {
-            self->context_->native_end();
             self->context_->submit(
                 [self, group, after = std::move(after)]() mutable {
                     after();
                     --group->inflight;
                     self->maybe_free(group);
+                    // After the next step is posted: a shutdown that reads zero
+                    // in between leaves the peers waiting in that step.
+                    self->context_->native_end();
                 });
         });
     }
@@ -642,7 +644,8 @@ class Impl : public backend::Collectives,
     }
 
     /// The records of every member are here: choose the path and post the
-    /// next collectives, or end the slot.
+    /// next collectives, or end the slot. A slot that this rank dropped goes on
+    /// too, because its peers may already wait in the next collective.
     void gathered(const RunPtr& run) {
         const GroupPtr& group = run->group;
         const SlotPtr& slot = run->slot;
@@ -652,10 +655,6 @@ class Impl : public backend::Collectives,
         for (std::uint32_t at = 0; at < n; ++at) {
             run->records[at] = run->all[at].record;
             run->sizes[at] = run->all[at].size;
-        }
-        if (slot->ended.load(std::memory_order_acquire)) {
-            release_turn(group);
-            return;
         }
         const dstd::Span<const Record> records(run->records.data(), n);
         const Record& base = records[0];
@@ -949,10 +948,6 @@ class Impl : public backend::Collectives,
         const GroupPtr& group = run->group;
         const SlotPtr& slot = run->slot;
         const std::uint32_t n = slot->members;
-        if (slot->ended.load(std::memory_order_acquire)) {
-            release_turn(group);
-            return;
-        }
         std::uint64_t total = 0;
         std::uint64_t biggest = 0;
         for (std::uint32_t from = 0; from < n; ++from) {

@@ -5,6 +5,7 @@
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
 #include <dftracer/utils/duql/evaluator.h>
+#include <dftracer/utils/trace/schema.h>
 
 namespace dftracer::utils::domains::server {
 
@@ -291,16 +292,13 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
             auto tr = root["ts"];
             if (tr.error()) return;
             double ts = json_number(tr.value_unsafe());
-            bool is_agg = false;
             auto phr = root["ph"];
-            if (!phr.error()) {
-                if (phr.is_int64())
-                    is_agg = phr.get_int64().value_unsafe() == 3;
-                else if (phr.is_uint64())
-                    is_agg = phr.get_uint64().value_unsafe() == 3;
-                else if (phr.is_string())
-                    is_agg = phr.get_string().value_unsafe() == "A";
-            }
+            const auto phase = phr.error()
+                                   ? trace::RecordPhase::Unknown
+                                   : trace::read_phase(phr.value_unsafe());
+            // A counter sample is not a call, as in the summary.
+            if (phase == trace::RecordPhase::Counter) return;
+            const bool is_agg = phase == trace::RecordPhase::Aggregated;
             // Plain events opening before `event_begin` are served from
             // long_events below; skip here to not double-count.
             if (!is_agg && ts < event_begin) return;
@@ -408,7 +406,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
         total_dur += kv.second.total;
     }
     std::sort(rows.begin(), rows.end(), [](const StatRow& a, const StatRow& b) {
-        return a.total > b.total;
+        return a.total != b.total ? a.total > b.total : *a.key < *b.key;
     });
 
     scale_stat_durations(rows, total_dur, index.time_metric());

@@ -6,6 +6,7 @@
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_api.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -25,11 +26,25 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
 using namespace dftracer::utils::domains::server::viz_test;
 
-namespace {}  // namespace
+namespace {
+
+dstd::String without_coverage(dstd::StringView body) {
+    constexpr dstd::StringView KEY = ",\"coverage\":";
+    dstd::String out;
+    for (;;) {
+        const auto at = body.find(KEY);
+        out += body.substr(0, at);
+        if (at == dstd::StringView::npos) return out;
+        body.remove_prefix(body.find_first_of(",}", at + KEY.size()));
+    }
+}
+
+}  // namespace
 
 TEST_SUITE("viz_stats_fastpath") {
-    // The stored-aggregate fast path must produce byte-identical output to a
-    // full live decode (nofast=1) for every unfiltered group-by-name window.
+    // A filter that keeps every event forces the live scan. Its rows must equal
+    // those of the unfiltered request but for the coverage, which the summary
+    // does not hold.
     TEST_CASE("fast path equals live scan over a multi-member trace") {
         const int n = 3000;
         // Not a .gz file: TraceIndex scans the dir and must see only the trace.
@@ -83,11 +98,56 @@ TEST_SUITE("viz_stats_fastpath") {
                     "&end=" + dstd::to_string(w.end) +
                     "&summary=1&ts_normalize=0&group=" + g;
                 dstd::String fast = get_body(router, q);
-                dstd::String live = get_body(router, q + "&nofast=1");
+                dstd::String live = get_body(router, q + "&duql=dur%3E%3D0");
                 INFO("group=" << g << " window [" << w.begin << ", " << w.end
                               << "]");
-                CHECK(fast == live);
+                CHECK(fast.find("\"count\"") != dstd::String::npos);
+                CHECK(without_coverage(fast) == without_coverage(live));
             }
+        }
+    }
+
+    TEST_CASE("rows with equal totals come in the order of their names") {
+        const char* names[] = {"write", "stat", "read",
+                               "open",  "mmap", "close"};
+        dstd::String trace = "[\n";
+        for (int i = 0; i < 60; ++i)
+            trace += dstd::fmt<
+                "{\"id\":{},\"name\":\"{}\",\"cat\":\"c{}\",\"pid\":1,\"tid\":"
+                "1,"
+                "\"ts\":{},\"dur\":10,\"ph\":1}\n">(
+                i, names[i % 6], names[i % 6], 1000 + 20 * i);
+        const auto served = serve("viz_stats_ties", trace);
+
+        const auto in_order = [](dstd::StringView body,
+                                 dstd::StringView prefix) {
+            std::size_t last = 0;
+            for (const char* name :
+                 {"close", "mmap", "open", "read", "stat", "write"}) {
+                const auto at =
+                    body.find(dstd::fmt<"\"{}{}\"">(prefix, name), last);
+                if (at == dstd::StringView::npos) return false;
+                last = at;
+            }
+            return true;
+        };
+        const dstd::StringView all = "begin=0&end=1000000";
+        const dstd::StringView part = "begin=0&end=595";
+        for (const auto window : {all, part}) {
+            CAPTURE(window);
+            const auto stats =
+                get(*served, dstd::fmt<"/api/viz/stats?{}&summary=1">(window));
+            CHECK_MESSAGE(in_order(stats, ""), stats);
+            // Only a live scan knows the coverage.
+            CHECK((stats.find("\"coverage\":0") == dstd::String::npos) ==
+                  (window == part));
+            const auto cats =
+                get(*served,
+                    dstd::fmt<"/api/viz/stats?{}&summary=1&group=cat">(window));
+            CHECK_MESSAGE(in_order(cats, "c"), cats);
+            const auto tree = get(
+                *served, dstd::fmt<"/api/viz/calltree?{}&summary=1">(window));
+            CHECK_MESSAGE(in_order(tree, ""), tree);
         }
     }
 }

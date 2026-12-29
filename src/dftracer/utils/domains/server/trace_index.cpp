@@ -1207,9 +1207,9 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     w.u32(VIZ_SUMMARY_FORMAT_VERSION);
     // Changed with the meaning of the stored values, so no copy of an older
     // server is used. Such copies group files by the arg hash, name a window's
-    // by hash, put near values in one lane or keep call tree times in the unit
-    // of the trace.
-    w.str("fhash=path,lane=value,calltree=us");
+    // by hash, put near values in one lane, keep call tree times in the unit
+    // of the trace or keep rows with equal totals in no fixed order.
+    w.str("fhash=path,lane=value,calltree=us,ties=key");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

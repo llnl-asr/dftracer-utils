@@ -240,11 +240,9 @@ class GzipIndexer : public CheckpointIndexer {
     // Cached values (atomic for thread-safe lazy initialization)
     mutable std::atomic<bool> cached_is_valid_{false};
     mutable std::atomic<std::uint64_t> cached_max_bytes_{0};
-    mutable std::atomic<bool> cached_max_bytes_ready_{false};
     mutable std::atomic<std::uint64_t> cached_line_count_{0};
-    mutable std::atomic<bool> cached_line_count_ready_{false};
     mutable std::atomic<std::uint64_t> cached_checkpoint_size_{0};
-    mutable std::atomic<bool> cached_checkpoint_size_ready_{false};
+    mutable std::atomic<bool> cached_has_damage_{false};
     mutable dstd::Vector<GzipMemberRecord> cached_members_;
     mutable dstd::Vector<std::uint64_t> cached_heads_;
     // One snapshot per loaded indexer, so a restart read opens nothing.

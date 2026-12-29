@@ -42,9 +42,9 @@ dstd::Optional<InputStats> index_input_stats(
     bool any_start = false;
     PlanSnapshots snaps;
     for (const auto& f : plan.files) {
-        const trace::index::Snapshot* opened = snaps.open(f);
-        if (!opened) return dstd::nullopt;
-        const trace::index::Snapshot& snapshot = *opened;
+        const auto opened = snaps.open(f);
+        if (!opened.has_value() || *opened == nullptr) return dstd::nullopt;
+        const trace::index::Snapshot& snapshot = **opened;
         const dstd::String logical = fileio::get_logical_path(f.file_path);
         common::InputFileStat now;
         if (!common::stat_input(f.file_path, now)) return dstd::nullopt;

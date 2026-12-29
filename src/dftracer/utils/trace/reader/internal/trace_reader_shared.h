@@ -407,8 +407,7 @@ inline bool store_referenced_nested(duql::ValueMap& fields,
 // used by read_json.
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
     dstd::SharedPtr<Reader> reader, dstd::Path index_path, dstd::Path file_path,
-    ReadConfig config, dstd::Optional<duql::Query> query,
-    bool extend_to_line_boundary = false);
+    ReadConfig config, dstd::Optional<duql::Query> query);
 
 }  // namespace dftracer::utils::trace::reader::internal
 

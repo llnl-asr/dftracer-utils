@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_FILE_GROUP_H
 
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -41,9 +42,10 @@ class FileGroup {
     /// Moves the puts of `build` into the store, so the group holds no data,
     /// and adds it. `path` is the logical path the build is named by. One the
     /// group already holds publishes the group first, so the later build
-    /// replaces the earlier one. Returns the staging error, empty on success.
-    coro::CoroTask<dstd::String> add(FileBuild build, std::size_t tag,
-                                     dstd::String path);
+    /// replaces the earlier one. Fails when the puts cannot be staged, and the
+    /// group does not hold the build then.
+    coro::CoroTask<dstd::Result<void>> add(FileBuild build, std::size_t tag,
+                                           dstd::String path);
 
     /// Publishes the group in one record and empties it. The result also
     /// covers the publishes `add` made since the last commit().

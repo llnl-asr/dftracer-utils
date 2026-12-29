@@ -1036,11 +1036,7 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     if (from >= to || span.first_line_num > span.last_line_num)
         co_return dstd::Result<void>{};
     auto buf = dstd::make_shared<dstd::String>();
-    // The flag of a line left open is on the first of the empty members after
-    // it, not on this one.
-    auto first = job.chunk;
-    while (first > 0 && spans[first - 1].uc_size == 0) --first;
-    if (!job.whole_file && spans[first].opens_mid_line) {
+    if (!job.whole_file && span.opens_mid_line) {
         auto tail = co_await tail_before(*reader, job, spans);
         if (!tail) co_return tail.error();
         buf->swap(*tail);

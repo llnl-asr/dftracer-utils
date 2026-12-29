@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <utility>
 
 namespace dftracer::utils::trace::reader::internal {
 
@@ -140,18 +141,22 @@ class MemberDecodeCache {
         coro::AsyncMutexGuard guard(entry->mutex);
         if (!entry->ready.load(std::memory_order_relaxed)) {
             auto produced = co_await produce();
-            if (!produced) co_return produced.error();
+            if (!produced) {
+                forget(shard, key, *entry);
+                co_return produced.error();
+            }
             entry->bytes = std::move(*produced);
-            entry->size = entry->bytes ? entry->bytes->data.size() : 0;
-            entry->ready.store(true, std::memory_order_release);
+            entry->size = entry->bytes ? entry->bytes->data.capacity() : 0;
             decodes_.fetch_add(1, std::memory_order_relaxed);
-            // A writer can still fill a hole or end a cut member.
-            const bool can_change =
-                entry->bytes && (entry->bytes->is_hole || entry->bytes->is_cut);
-            if (capacity_ == 0 || can_change) {
-                std::lock_guard<std::mutex> g(shard.mu);
-                shard.map.erase(key);  // retain nothing; coalesce-only
-            } else {
+            // A writer can still fill a hole or end a cut member. A member
+            // with no text would hold only an empty buffer.
+            const bool is_kept =
+                capacity_ != 0 &&
+                (!entry->bytes ||
+                 !(entry->bytes->is_cut || entry->bytes->data.empty()));
+            if (!is_kept) {
+                forget(shard, key, *entry);  // coalesce-only
+            } else if (entry->is_mapped) {
                 total_bytes_.fetch_add(entry->size, std::memory_order_relaxed);
                 // This key is not in a policy yet, so it is never the victim
                 // of its own insert. One shard lock at a time: no lock order.
@@ -163,7 +168,11 @@ class MemberDecodeCache {
                 }
                 std::lock_guard<std::mutex> g(shard.mu);
                 shard.policy->touch(key);
+                entry->ready.store(true, std::memory_order_release);
             }
+            // The map does not hold it, so no other request can touch its key.
+            if (!entry->is_mapped)
+                entry->ready.store(true, std::memory_order_release);
         }
         co_return entry->bytes;
     }
@@ -188,16 +197,29 @@ class MemberDecodeCache {
    private:
     struct Entry {
         coro::AsyncMutex mutex;
-        // Written under `mutex`, also read under the shard lock.
+        // Written under `mutex`, also read under the shard lock. Under that
+        // lock an entry of the map is ready just when it is charged and its
+        // key is in the policy.
         std::atomic<bool> ready{false};
         Bytes bytes;
         std::size_t size = 0;
+        // Whether the map holds this entry until it is ready. Guarded by
+        // `mutex`. A request that waited on a decode that failed holds an
+        // entry the map no longer has, or has replaced.
+        bool is_mapped = true;
     };
     struct Shard {
         std::mutex mu;
         dstd::HashMap<MemberKey, dstd::SharedPtr<Entry>, MemberKeyHash> map;
         dstd::UniquePtr<dstd::cache::EvictionPolicy<MemberKey>> policy;
     };
+
+    /// Takes `entry` out of the map. The caller holds `entry.mutex`.
+    static void forget(Shard& shard, const MemberKey& key, Entry& entry) {
+        if (!std::exchange(entry.is_mapped, false)) return;
+        std::lock_guard<std::mutex> g(shard.mu);
+        shard.map.erase(key);
+    }
 
     bool over_budget() const {
         return total_bytes_.load(std::memory_order_relaxed) > capacity_;

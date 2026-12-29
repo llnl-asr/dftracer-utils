@@ -18,7 +18,8 @@ namespace dftracer::utils::trace::reader {
  * @brief Async generator that yields lines from indexed archive files.
  *
  * Uses co_await on ReaderStream::read_async() for non-blocking I/O,
- * and co_yield to produce Line objects lazily.
+ * and co_yield to produce Line objects lazily. A line is a view that is valid
+ * until the next one, however long it is.
  *
  * Usage:
  * @code
@@ -50,13 +51,6 @@ async_indexed_file_lines(IndexedFileLineIteratorConfig config) {
         co_return;
     }
 
-    // Resolve end if needed
-    if (config.range_type() == reader::internal::RangeType::LineRange &&
-        config.end() == 0) {
-        std::size_t line_count = config.reader()->line_count();
-        config = config.with_line_range(config.start(), line_count);
-    }
-
     // Build stream config
     reader::internal::StreamConfig stream_config;
     if (config.range_type() == reader::internal::RangeType::LineRange) {
@@ -71,6 +65,8 @@ async_indexed_file_lines(IndexedFileLineIteratorConfig config) {
             .to(config.end());
     }
 
+    stream_config.buffer_size(config.buffer_size());
+
     auto opened = config.reader()->stream(stream_config);
     if (!opened.has_value()) {
         co_yield dstd::Result<fileio::lines::Line>(opened.error());
@@ -78,34 +74,22 @@ async_indexed_file_lines(IndexedFileLineIteratorConfig config) {
     }
     auto stream = std::move(*opened);
 
-    dstd::String stream_buffer;
-    stream_buffer.resize(config.buffer_size());
-    dstd::String line_buffer;
     std::size_t current_position = config.start();
     const bool is_line_range =
         config.range_type() == reader::internal::RangeType::LineRange;
 
-    while (!stream->done() &&
-           (!is_line_range || current_position <= config.end())) {
-        // Async read - this is the key difference from sync version
-        auto read = co_await stream->read_async(stream_buffer.data(),
-                                                stream_buffer.size());
+    while (!stream->done() && (!is_line_range || config.end() == 0 ||
+                               current_position <= config.end())) {
+        auto read = co_await stream->read_async();
         if (!read.has_value()) {
             co_yield dstd::Result<fileio::lines::Line>(read.error());
             co_return;
         }
-        std::size_t bytes_read = *read;
-
-        if (bytes_read == 0) break;
-
-        // Strip trailing newline
-        if (bytes_read > 0 && stream_buffer[bytes_read - 1] == '\n') {
-            bytes_read--;
-        }
-
-        line_buffer.assign(stream_buffer.data(), bytes_read);
-        co_yield fileio::lines::Line(dstd::StringView(line_buffer),
-                                     current_position);
+        dstd::StringView text(read->data(), read->size());
+        if (text.empty()) break;
+        const bool is_open = text.back() != '\n';
+        if (!is_open) text.remove_suffix(1);
+        co_yield fileio::lines::Line(text, current_position, is_open);
         current_position++;
     }
 }

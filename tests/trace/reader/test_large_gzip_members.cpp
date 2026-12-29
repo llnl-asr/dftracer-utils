@@ -167,4 +167,53 @@ TEST_SUITE("ReaderInflater") {
                                        text.begin(), text.end(), '\n')));
         CHECK(arts->members.size() == 1);
     }
+
+    TEST_CASE("a skip past the end is the end of the data and no error") {
+        const auto text = hex_lines(1u << 20, 8);
+        TempFile f(gzip_member(text));
+        auto file = dstd::File::open(f.path, {});
+        REQUIRE(file);
+        const int fd = file->native_handle();
+        trace::reader::internal::ReaderInflater inf;
+        off_t offset = 0;
+        dftu_utils_test::ok(inf.initialize(fd, offset).get());
+        dftu_utils_test::ok(inf.skip_bytes(fd, offset, text.size() + 1).get());
+        unsigned char byte = 0;
+        std::size_t got = 1;
+        dftu_utils_test::ok(inf.read(fd, offset, &byte, 1, got).get());
+        CHECK(got == 0);
+    }
+
+    TEST_CASE("bytes given back are read again, but only of the text held") {
+        const auto a = hex_lines(1000, 9);
+        const auto b = hex_lines(1000, 10);
+        auto comp = gzip_member(a);
+        const auto second = gzip_member(b);
+        comp.insert(comp.end(), second.begin(), second.end());
+        TempFile f(comp);
+        auto file = dstd::File::open(f.path, {});
+        REQUIRE(file);
+        const int fd = file->native_handle();
+        trace::reader::internal::ReaderInflater inf;
+        off_t offset = 0;
+        dftu_utils_test::ok(inf.initialize(fd, offset).get());
+        const auto read = [&](std::size_t n) {
+            dstd::String out(n, '\0');
+            std::size_t got = 0;
+            dftu_utils_test::ok(
+                inf.read(fd, offset,
+                         reinterpret_cast<unsigned char*>(out.data()), n, got)
+                    .get());
+            out.resize(got);
+            return out;
+        };
+        const dstd::String text = a + b;
+        CHECK(read(100) == text.substr(0, 100));
+        CHECK(inf.unread(30));
+        CHECK(read(a.size() - 70 + 5) == text.substr(70, a.size() - 70 + 5));
+        // The first member is gone, so its last byte cannot come back.
+        CHECK(!inf.unread(6));
+        CHECK(inf.unread(5));
+        CHECK(read(text.size()) == b);
+    }
 }

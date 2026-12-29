@@ -933,7 +933,7 @@ static coro::CoroTask<int> run_detailed_stats(
 
 // One file's statistics from the per-file rows the index build wrote. The
 // duration sketch and histogram stay empty, as on the View path. Nullopt when
-// a row the report needs is missing or not current.
+// a row the report needs is missing, not current or without some chunk.
 static dstd::Result<dstd::Optional<ChunkStatistics>> file_rows_to_statistics(
     const dftracer::utils::trace::index::Snapshot& snapshot,
     const dftracer::utils::trace::index::FileRef& file,
@@ -959,8 +959,10 @@ static dstd::Result<dstd::Optional<ChunkStatistics>> file_rows_to_statistics(
     if (cats) {
         // Categories are reported in lower case, as the View path groups them.
         dstd::StringViewMap<std::uint64_t> raw;
-        auto added = add_path_counts(snapshot, file, "cat", raw);
-        if (!added) return added.error();
+        const auto added =
+            add_path_counts(snapshot, file, "cat", cs.total_events, raw);
+        if (!added.has_value()) return added.error();
+        if (!*added) return dstd::Optional<ChunkStatistics>();
         for (const auto& [cat, count] : raw) {
             dstd::String lower(cat);
             ::dftracer::utils::common::detail::lower_ascii(lower);
@@ -968,8 +970,10 @@ static dstd::Result<dstd::Optional<ChunkStatistics>> file_rows_to_statistics(
         }
     }
     if (names) {
-        auto added = add_path_counts(snapshot, file, "name", cs.name_counts);
-        if (!added) return added.error();
+        const auto added = add_path_counts(snapshot, file, "name",
+                                           cs.total_events, cs.name_counts);
+        if (!added.has_value()) return added.error();
+        if (!*added) return dstd::Optional<ChunkStatistics>();
     }
     if (pid_tids) cs.pid_tid_counts = std::move(*pid_tids);
     return dstd::Optional<ChunkStatistics>(std::move(cs));

@@ -512,12 +512,12 @@ coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
                                      f.file_path, filled.error().message());
             continue;
         }
-        const dstd::String staging =
+        const auto staged =
             co_await pending[slot].add(std::move(*started.build), 0,
                                        fileio::get_logical_path(f.file_path));
-        if (!staging.empty()) {
+        if (!staged.has_value()) {
             DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
-                                     f.file_path, staging);
+                                     f.file_path, staged.error().message());
             continue;
         }
         if (pending[slot].full()) co_await commit_bootstrap(pending[slot]);
@@ -1021,11 +1021,11 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
                                  f.file_path, filled.error().message());
         co_return out;
     }
-    const dstd::String failure = co_await group->add(
+    const auto staged = co_await group->add(
         std::move(*started.build), 0, fileio::get_logical_path(f.file_path));
-    if (!failure.empty()) {
+    if (!staged.has_value()) {
         DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
-                                 f.file_path, failure);
+                                 f.file_path, staged.error().message());
         co_return out;
     }
     if (run->keep_state) {

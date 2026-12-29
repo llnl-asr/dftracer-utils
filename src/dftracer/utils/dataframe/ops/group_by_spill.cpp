@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -337,12 +338,16 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state, Split& to,
     dstd::Vector<dstd::Vector<std::int64_t>> sliced(
         large.empty() ? 0 : split.size());
     for (std::size_t p = 0; p < sliced.size(); ++p) {
-        const auto at = std::stable_partition(
-            split[p].begin(), split[p].end(), [&](std::int64_t g) {
-                return !std::binary_search(large.begin(), large.end(), g);
-            });
-        sliced[p].assign(at, split[p].end());
-        split[p].erase(at, split[p].end());
+        // Not std::stable_partition: its scratch memory would come on top of
+        // the room reserved above.
+        const auto is_large = [&](std::int64_t g) {
+            return std::binary_search(large.begin(), large.end(), g);
+        };
+        std::copy_if(split[p].begin(), split[p].end(),
+                     std::back_inserter(sliced[p]), is_large);
+        split[p].erase(
+            std::remove_if(split[p].begin(), split[p].end(), is_large),
+            split[p].end());
     }
     // A part can get most of the groups when their keys are close, so they are
     // cut into pieces that each read back within a batch.

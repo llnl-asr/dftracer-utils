@@ -120,13 +120,16 @@ class [[nodiscard]] Error {
     Error() noexcept;
     template <ErrorEnum E>
     Error(E code) noexcept : info_(&error_info(code)) {}
+    /// When the message cannot be stored for lack of memory, the error has the
+    /// name of its condition as message, so only an error made without a text
+    /// has none.
     template <ErrorEnum E>
     Error(E code, StringView message) noexcept : info_(&error_info(code)) {
         if (!message.empty()) context_ = make_context(message);
     }
     /// An error whose message is the format `S` filled with `a...`, written
-    /// straight into the one block that holds the message. When the block
-    /// cannot be allocated the error has no message. A format with no holes
+    /// straight into the one block that holds the message, or the name of the
+    /// condition when that block cannot be allocated. A format with no holes
     /// allocates nothing: the error points at the constant text.
     template <FixedString S, ErrorEnum E, class... A>
     static Error from_format(E code, const A&... a) noexcept {
@@ -148,6 +151,8 @@ class [[nodiscard]] Error {
                     FORMAT, text, a...);
                 finish_context(error.context_,
                                static_cast<std::size_t>(end - text));
+            } else {
+                error.context_ = lost_message();
             }
             return error;
         }
@@ -196,6 +201,7 @@ class [[nodiscard]] Error {
     static char* context_text(Context* context) noexcept;
     static void finish_context(Context* context, std::size_t length) noexcept;
     static Context* make_static_context(const StaticMessage* message) noexcept;
+    static Context* lost_message() noexcept;
     static void retain_context(Context* context) noexcept;
     static void release_context(Context* context) noexcept;
 

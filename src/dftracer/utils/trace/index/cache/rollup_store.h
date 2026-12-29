@@ -23,7 +23,8 @@ dstd::SharedPtr<CacheStore> open_rollup_db(dstd::PathView path,
                                            CacheStore::Mode mode);
 
 /// Whether a writer can still change a file of `plan` with no change of its
-/// size and mtime, so a result may not be kept under them.
+/// size and mtime, so a result may not be kept under them. Also true when the
+/// index of a file is there and cannot be read, which leaves that open.
 bool has_unsettled_file(const trace::views::detail::ViewPlan& plan);
 
 /// Persist the engine partial `state` as the rollup identified by `sig`, in

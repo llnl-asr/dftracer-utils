@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/extensions/chunk_dimension_stats.h>
+#include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
+#include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/chunk_pruner.h>
 #include <dftracer/utils/trace/index/schemas/dft/chunk_statistics.h>
+#include <dftracer/utils/trace/index/schemas/dft/merged_statistics.h>
+#include <dftracer/utils/trace/index/tables.h>
+#include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
+#include <trace/index/extension_rewrite.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index::extensions;
@@ -63,11 +73,12 @@ static trace::index::gzip::GzipMemberRecord member_record(
 // `members` replaces the base member of the same index, or adds a new one.
 // `name_file_bloom` adds the file-level "name" bloom that the tier-0 file skip
 // probes. The base fixture writes none, which is itself a case worth keeping:
-// a file without blooms must stay unpruned.
+// a file without blooms must stay unpruned. `chunk1_counts` replaces the stored
+// counts of "cat" in chunk 1.
 static void populate_test_idx(
     dstd::PathView index_path, dstd::CStringView file_path,
     dstd::Vector<trace::index::gzip::GzipMemberRecord> members = {},
-    bool name_file_bloom = false) {
+    bool name_file_bloom = false, dstd::StringView chunk1_counts = {}) {
     auto index = dftu_utils_test::open_test_index(index_path);
     auto writer = dftu_utils_test::register_test_file(
         index, dftu_utils_test::index_key(file_path), 12345);
@@ -82,6 +93,10 @@ static void populate_test_idx(
     };
     for (std::uint64_t ckpt = 0; ckpt < 3; ++ckpt)
         put_chunk_dims(writer, ckpt, chunks[ckpt]);
+    if (!chunk1_counts.empty())
+        dftracer::utils::trace::index::put_path_granule(
+            writer, trace::index::store::IndexExtension::Counts, "cat", 1,
+            chunk1_counts);
     // Two data events per chunk, one line each, so the statistics describe
     // every record and all-match proofs (NOT) are allowed.
     dstd::Vector<trace::index::gzip::GzipMemberRecord> all;
@@ -139,19 +154,40 @@ struct PrunerIndex {
 static PrunerIndex make_pruner_index(
     dstd::StringView name,
     dstd::Vector<trace::index::gzip::GzipMemberRecord> members = {},
-    bool name_file_bloom = false) {
+    bool name_file_bloom = false, dstd::StringView chunk1_counts = {}) {
     const dstd::Path test_dir = dftu_utils_test::make_unique_test_path(name);
     REQUIRE(dstd::fs::create_directories(test_dir).has_value());
     PrunerIndex pi{(dstd::PathView(test_dir) / "test.pfw.gz.idx"),
                    dstd::Path("/fake/test.pfw.gz")};
     populate_test_idx(pi.index_path, pi.file_path, std::move(members),
-                      name_file_bloom);
+                      name_file_bloom, chunk1_counts);
     return pi;
 }
 
 static ChunkPrunerOutput run_pruner(const PrunerIndex& pi,
                                     dstd::StringView query_str) {
     return run_pruner(pi.index_path, pi.file_path, query_str);
+}
+
+// The bytes `raw` of a count map as a granule stores them.
+static dstd::Vector<std::uint8_t> stored_counts(
+    dstd::Span<const std::uint8_t> raw) {
+    dstd::Vector<std::uint8_t> out;
+    dstd::append_u32_le(out, static_cast<std::uint32_t>(raw.size()));
+    const auto member = gzip_member_helpers::gzip_member(dstd::StringView(
+        reinterpret_cast<const char*>(raw.data()), raw.size()));
+    out.insert(out.end(), member.begin(), member.end());
+    return out;
+}
+
+// Whether the index has the counts of "cat" of all six events.
+static bool has_whole_counts(const PrunerIndex& pi) {
+    const auto snapshot = dftu_utils_test::index_snapshot(pi.index_path);
+    const auto file =
+        dftu_utils_test::require_indexed_file(snapshot, pi.file_path);
+    dstd::StringViewMap<std::uint64_t> cats;
+    return dftu_utils_test::ok(trace::index::schemas::dft::add_path_counts(
+        snapshot, file, "cat", 6, cats));
 }
 
 using Chunks = dstd::Vector<std::uint64_t>;
@@ -337,5 +373,81 @@ TEST_SUITE("ChunkPruner") {
             CHECK(out.success);
             CHECK(out.file_may_match);
         }
+    }
+
+    TEST_CASE("Pruner - damaged counts keep their chunk") {
+        CHECK(has_whole_counts(make_pruner_index("test_pruner_whole")));
+        const std::uint8_t no_entries[] = {0, 0, 0, 0};
+        const dstd::String damaged[] = {
+            kinds::encode_counts({2, dstd::Vector<std::uint8_t>{9, 0, 0, 0}}),
+            kinds::encode_counts({2, stored_counts(no_entries)}), "short"};
+        for (const auto& payload : damaged) {
+            CAPTURE(payload.size());
+            const PrunerIndex pi =
+                make_pruner_index("test_pruner_damaged", {}, false, payload);
+            // Chunk 1 holds only STDIO.
+            check_candidates(pi, R"(cat == "STDIO")", {1});
+            check_candidates(pi, R"(cat == "MPI")", {1, 2});
+            check_candidates(pi, R"(NOT cat == "STDIO")", {0, 1, 2});
+            CHECK_FALSE(has_whole_counts(pi));
+        }
+    }
+
+    TEST_CASE("Pruner - counts with a value cut to its length keep the chunk") {
+        // As older writers left them: the length field holds 65535 at most.
+        const dstd::String value(70000, 'a');
+        CountsBuilder builder;
+        builder.add_text(value);
+        const auto raw = builder.serialize();
+        REQUIRE(raw.size() == 4 + 2 + 65535 + 8);
+        const PrunerIndex pi =
+            make_pruner_index("test_pruner_cut_value", {}, false,
+                              kinds::encode_counts({2, stored_counts(raw)}));
+        check_candidates(pi, dstd::fmt<R"(cat == "{}")">(value), {1});
+        CHECK_FALSE(has_whole_counts(pi));
+    }
+
+    TEST_CASE("a filter gives the rows of chunks with damaged counts") {
+        dftu_utils_test::TestEnvironment env;
+        REQUIRE(env.is_valid());
+        dstd::String text = "[\n";
+        for (int i = 0; i < 300; ++i)
+            dstd::fmt_append<
+                "{\"id\":{},\"name\":\"read\",\"cat\":\"{}\",\"pid\":1,"
+                "\"tid\":1,\"ph\":\"X\",\"ts\":{},\"dur\":5}\n">(
+                text, i, i % 100 == 0 ? "RARE" : "POSIX", i * 10);
+        const dstd::Path trace = env.dir() / "t.pfw.gz";
+        dftu_utils_test::write_gz_trace(trace, text);
+        dftu_utils_test::ok(
+            dftu_utils_test::ok(
+                trace::index::Indexer::open({dstd::String(trace.str())}, {}))
+                .build());
+
+        constexpr auto COUNTS = trace::index::store::IndexExtension::Counts;
+        int damaged = 0;
+        extension_rewrite_helpers::rewrite_extension(
+            trace, trace::internal::determine_index_path(trace), COUNTS,
+            [&](auto& build, const auto& snapshot, const auto& file) {
+                for (const auto& path : dftu_utils_test::index_take(
+                         trace::index::paths(snapshot, file, COUNTS))) {
+                    trace::index::put_path(build, COUNTS, path);
+                    for (const auto& [granule, bytes] :
+                         dftu_utils_test::index_take(trace::index::granules(
+                             snapshot, file, COUNTS, path))) {
+                        dstd::String cut(bytes);
+                        // The last bytes are the length of the counts.
+                        cut.back() = static_cast<char>(cut.back() ^ 1);
+                        trace::index::put_path_granule(build, COUNTS, path,
+                                                       granule, cut);
+                        ++damaged;
+                    }
+                }
+            });
+        REQUIRE(damaged > 0);
+        CHECK(dftu_utils_test::ok(trace::views::View::from_file(trace, {})
+                                      .duql(R"(cat == "RARE")")
+                                      .collect()
+                                      .get())
+                  .num_rows() == 3);
     }
 }

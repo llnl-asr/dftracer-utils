@@ -6,8 +6,8 @@
 // cache stores; not installed.
 
 #include <dftracer/utils/dstd/map.h>
-#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -36,21 +36,24 @@ auto files_by_path(const Plan& plan) {
 class PlanSnapshots {
    public:
     /// The snapshot of the index that holds @p file; null when the file has no
-    /// index path or its snapshot cannot be opened. Valid while this object
-    /// lives.
+    /// index path. An error when the index is there and cannot be opened, which
+    /// says nothing about the file. Valid while this object lives.
     template <class File>
-    const trace::index::Snapshot* open(const File& file) {
+    dstd::Result<const trace::index::Snapshot*> open(const File& file) {
         if (file.index_path.empty()) return nullptr;
-        auto [it, fresh] = snaps_.try_emplace(file.index_path);
-        if (fresh) {
-            auto opened = trace::index::plan::open_snapshot(it->first);
-            if (opened) it->second.emplace(std::move(*opened));
-        }
-        return it->second ? &*it->second : nullptr;
+        auto it = snaps_.find(file.index_path);
+        if (it == snaps_.end())
+            it =
+                snaps_
+                    .emplace(file.index_path,
+                             trace::index::plan::open_snapshot(file.index_path))
+                    .first;
+        if (!it->second.has_value()) return it->second.error();
+        return &*it->second;
     }
 
    private:
-    dstd::Map<dstd::Path, dstd::Optional<trace::index::Snapshot>> snaps_;
+    dstd::Map<dstd::Path, dstd::Result<trace::index::Snapshot>> snaps_;
 };
 
 }  // namespace dftracer::utils::trace::index::cache

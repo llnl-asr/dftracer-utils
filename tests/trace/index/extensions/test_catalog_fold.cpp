@@ -1415,12 +1415,11 @@ TEST_SUITE("CatalogFold") {
                                            trace::index::store::PathStat{});
         grouped.finish(trace::index::store::IndexExtension::Catalog, 0);
         // The group stages its puts now and publishes them at commit.
-        CHECK(dftu_utils_test::ok(
-                  default_runtime()
-                      .submit(group.add(std::move(grouped), 0,
-                                        dftu_utils_test::index_key(gz)))
-                      .get())
-                  .empty());
+        dftu_utils_test::ok(
+            default_runtime()
+                .submit(group.add(std::move(grouped), 0,
+                                  dftu_utils_test::index_key(gz)))
+                .get());
         REQUIRE(group.size() == 1);
         auto repair = dftu_utils_test::rebuild_test_file(opened, gz);
         for (int i = 0; i < PATHS; ++i)

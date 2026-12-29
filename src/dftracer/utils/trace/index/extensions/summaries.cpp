@@ -251,8 +251,9 @@ bool CountsQuery::all_match_counts(const CountsBuilder::Map& counts) const {
 bool CountsQuery::may_match(dstd::StringView payload) const {
     const auto counts = kinds::decode_counts(payload);
     if (!counts || !counts->compressed) return true;
-    return may_match_counts(CountsBuilder::decompress(
-        counts->compressed->data(), counts->compressed->size()));
+    const auto values = CountsBuilder::decompress(counts->compressed->data(),
+                                                  counts->compressed->size());
+    return !values || may_match_counts(*values);
 }
 
 bool PostingsQuery::may_match(dstd::StringView payload) const {
@@ -446,6 +447,12 @@ bool CountsBuilder::finish_granule(ExtensionOut& out) {
     return !out.over;
 }
 
+namespace {
+// The most that the 16-bit length field of a value holds. A stored value of
+// this length may be a cut one.
+constexpr std::size_t MAX_KEY_BYTES = 0xFFFF;
+}  // namespace
+
 dstd::Vector<std::uint8_t> CountsBuilder::serialize() const {
     if (!counts_ || counts_->empty()) return {};
     dstd::Vector<std::uint8_t> buf;
@@ -453,7 +460,7 @@ dstd::Vector<std::uint8_t> CountsBuilder::serialize() const {
     dstd::append_u32_le(buf, static_cast<std::uint32_t>(counts_->size()));
     for (const auto& [key, count] : *counts_) {
         const auto key_size = static_cast<std::uint16_t>(
-            std::min<std::size_t>(key.size(), 0xFFFF));
+            std::min<std::size_t>(key.size(), MAX_KEY_BYTES));
         dstd::append_u16_le(buf, key_size);
         buf.insert(buf.end(), key.data(), key.data() + key_size);
         dstd::append_u64_le(buf, count);
@@ -463,6 +470,9 @@ dstd::Vector<std::uint8_t> CountsBuilder::serialize() const {
 
 dstd::Optional<dstd::Vector<std::uint8_t>> CountsBuilder::compress(
     std::size_t cap_bytes) const {
+    if (!counts_) return dstd::nullopt;
+    for (const auto& [key, count] : *counts_)
+        if (key.size() >= MAX_KEY_BYTES) return dstd::nullopt;
     auto raw = serialize();
     if (raw.empty()) return dstd::nullopt;
     fileio::compress::GzipMemberCompressor compressor;
@@ -477,37 +487,51 @@ dstd::Optional<dstd::Vector<std::uint8_t>> CountsBuilder::compress(
     return out;
 }
 
-CountsBuilder::Map CountsBuilder::deserialize(const std::uint8_t* data,
-                                              std::size_t len) {
+dstd::Expected<CountsBuilder::Map, CountsError> CountsBuilder::deserialize(
+    const std::uint8_t* data, std::size_t len) {
+    const dstd::Unexpected<CountsError> damaged(CountsError::Damaged);
+    if (!data || len < 4) return damaged;
     Map result;
-    if (!data || len < 4) return result;
-    std::size_t pos = 0;
-    const std::uint32_t num = dstd::read_u32_le(data + pos);
-    pos += 4;
-    for (std::uint32_t i = 0; i < num && pos + 2 <= len; ++i) {
+    bool has_cut_value = false;
+    std::size_t pos = 4;
+    for (std::uint32_t left = dstd::read_u32_le(data); left > 0; --left) {
+        if (len - pos < 2) return damaged;
         const std::uint16_t key_size = dstd::read_u16_le(data + pos);
         pos += 2;
-        if (pos + key_size + 8 > len) break;
-        dstd::String key(reinterpret_cast<const char*>(data + pos), key_size);
+        if (len - pos < std::size_t{key_size} + 8) return damaged;
+        const dstd::StringView key(reinterpret_cast<const char*>(data + pos),
+                                   key_size);
         pos += key_size;
-        const std::uint64_t count = dstd::read_u64_le(data + pos);
+        const bool added =
+            result.emplace(key, dstd::read_u64_le(data + pos)).second;
         pos += 8;
-        result[std::move(key)] = count;
+        // Two long values can be the same once cut.
+        if (key_size == MAX_KEY_BYTES)
+            has_cut_value = true;
+        else if (!added)
+            return damaged;
     }
+    if (pos != len || result.empty()) return damaged;
+    if (has_cut_value)
+        return dstd::Unexpected<CountsError>(CountsError::CutValue);
     return result;
 }
 
-CountsBuilder::Map CountsBuilder::decompress(const std::uint8_t* data,
-                                             std::size_t len) {
-    if (!data || len < 4) return {};
-    const std::uint32_t decoded_size = dstd::read_u32_le(data);
+dstd::Expected<CountsBuilder::Map, CountsError> CountsBuilder::decompress(
+    const std::uint8_t* data, std::size_t len) {
+    const dstd::Unexpected<CountsError> damaged(CountsError::Damaged);
+    if (!data || len < 4) return damaged;
+    const std::size_t raw_size = dstd::read_u32_le(data);
+    const std::size_t member_size = len - 4;
+    if (raw_size > member_size * fileio::compress::MAX_DEFLATE_RATIO)
+        return damaged;
     fileio::compress::GzipMemberDecompressor decompressor;
-    if (!decompressor.valid()) return {};
-    dstd::Vector<std::uint8_t> decompressed(decoded_size);
-    auto res = decompressor.decompress(data + 4, len - 4, decompressed.data(),
-                                       decompressed.size());
-    if (!res || res->out_bytes != decoded_size) return {};
-    return deserialize(decompressed.data(), res->out_bytes);
+    dstd::Vector<std::uint8_t> raw(raw_size);
+    const auto res =
+        decompressor.decompress(data + 4, member_size, raw.data(), raw.size());
+    if (!res || res->out_bytes != raw_size || res->in_bytes != member_size)
+        return damaged;
+    return deserialize(raw.data(), raw_size);
 }
 
 void PostingsBuilder::add_str(dstd::Span<const dstd::StringView> values) {

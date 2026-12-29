@@ -22,6 +22,7 @@
 #include <generator_ok.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/index/extension_rewrite.h>
 #include <trace/views/test_view_common.h>
 
 #include <algorithm>
@@ -253,6 +254,27 @@ struct BuiltTrace {
         run(build_tier(gz));
     }
 };
+
+// Writes the members of `gz` as an older build did: a line left open before an
+// empty last member does not show in the file's metadata.
+void forget_open_line(dstd::PathView gz) {
+    extension_rewrite_helpers::rewrite_extension(
+        gz, determine_index_path(gz, dstd::Path()),
+        trace::index::store::IndexExtension::Members,
+        [](auto& build, const auto& snapshot, const auto& file) {
+            for (const auto& member : dftu_utils_test::index_take(
+                     trace::index::members(snapshot, file)))
+                trace::index::put_gzip_member(build, member);
+            const auto meta = dftu_utils_test::index_take(
+                trace::index::file_metadata(snapshot, file));
+            REQUIRE(meta.has_value());
+            REQUIRE(meta->has_open_line);
+            trace::index::put_file_metadata(
+                build, meta->checkpoint_size, meta->line_count, meta->max_bytes,
+                meta->truncated, false, meta->next_member_idx,
+                meta->has_mid_line_chunk);
+        });
+}
 
 // Counts the files that a build writes to an index while it lives.
 class WriteCount {
@@ -848,6 +870,14 @@ TEST_SUITE("ViewIndexGrow") {
     }
 
     TEST_CASE("a line split over two members stays one event") {
+        bool has_empty = false;
+        bool is_old = false;
+        SUBCASE("next to each other") {}
+        SUBCASE("with an empty one between") { has_empty = true; }
+        SUBCASE("with an empty one between, in an index of an older build") {
+            has_empty = true;
+            is_old = true;
+        }
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
         const dstd::Path dir = env.dir();
@@ -858,11 +888,20 @@ TEST_SUITE("ViewIndexGrow") {
                      member(dir, dstd::String("[\n") +
                                      events(0, MEMBER_EVENTS, "A", "first") +
                                      line.substr(0, cut)));
+        if (has_empty) append_bytes(gz, member(dir, ""));
         run(build_tier(gz));
         CHECK(rows(dir, R"(name == "split")") == 0);
+        if (is_old) forget_open_line(gz);
+        LiveView live({gz});
+        const auto open_rows = dftu_utils_test::ok(live.new_rows());
+        CHECK_FALSE(open_rows.has_value());
 
         append_bytes(gz, member(dir, line.substr(cut)));
         run(build_tier(gz));
+        const auto whole_rows = dftu_utils_test::ok(live.new_rows());
+        REQUIRE(whole_rows.has_value());
+        CHECK(dftu_utils_test::ok(whole_rows->collect().get()).num_rows() ==
+              MEMBER_EVENTS + 1);
         const Rebuilt once(gz);
         CHECK(rows(once.dir, R"(name == "split")") == 1);
         CHECK(rows(dir, R"(name == "split")") == 1);

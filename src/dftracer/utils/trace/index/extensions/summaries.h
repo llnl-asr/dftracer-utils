@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_EXTENSIONS_SUMMARIES_H
 
 #include <dftracer/utils/dataframe/timestamp_histogram.h>
+#include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -110,6 +111,13 @@ class BloomBuilder final : public HashedBuilder<BloomBuilder> {
     dstd::Vector<unsigned char> blob_;
 };
 
+/// Why stored counts are of no use.
+enum class CountsError {
+    Damaged,
+    /// They list a value cut to 65535 bytes, as older writers left it.
+    CutValue,
+};
+
 /// How often each value occurs in a granule, kept only while its compressed
 /// form fits the cap.
 class CountsBuilder final : public GranuleOnlyBuilder {
@@ -152,11 +160,15 @@ class CountsBuilder final : public GranuleOnlyBuilder {
     /// [u32 LE entry_count] [u16 LE key_size, key bytes, u64 LE count]*
     dstd::Vector<std::uint8_t> serialize() const;
     /// zlib of @ref serialize behind its length; nothing when it passes
-    /// `cap_bytes`.
+    /// `cap_bytes` or a value has 65535 bytes or more.
     dstd::Optional<dstd::Vector<std::uint8_t>> compress(
         std::size_t cap_bytes) const;
-    static Map deserialize(const std::uint8_t* data, std::size_t len);
-    static Map decompress(const std::uint8_t* data, std::size_t len);
+    /// @ref serialize wrote every byte, at least one value and every value
+    /// once, so anything else is damage.
+    static dstd::Expected<Map, CountsError> deserialize(
+        const std::uint8_t* data, std::size_t len);
+    static dstd::Expected<Map, CountsError> decompress(const std::uint8_t* data,
+                                                       std::size_t len);
 
    private:
     dstd::Optional<Map> counts_;

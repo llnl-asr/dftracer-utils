@@ -44,6 +44,7 @@ struct CountsGranule {
 };
 
 dstd::String encode_counts(const CountsGranule& counts);
+/// Nothing for damaged bytes.
 dstd::Optional<CountsGranule> decode_counts(dstd::StringView bytes);
 
 dstd::String encode_bloom(dstd::Span<const unsigned char> bloom,

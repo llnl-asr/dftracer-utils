@@ -447,11 +447,11 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
                 started->finish(store::IndexExtension::Agg, agg_params);
             auto adding =
                 group.add(std::move(*started), tag++, f->logical_path);
-            const dstd::String staged = co_await std::move(adding);
-            if (!staged.empty())
+            const auto staged = co_await std::move(adding);
+            if (!staged.has_value())
                 co_return common::make_error<"index of {}: {}">(
                     ErrorCode::Io, f->final_path.str(),
-                    dstd::StringView(staged));
+                    staged.error().message());
         }
         auto committing = group.commit();
         auto result = co_await std::move(committing);

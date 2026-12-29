@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/debug.h>
+#include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
@@ -16,6 +21,15 @@ using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
 
 namespace {
+
+// Starts @p test_case without the debug mode, which counts blocks in its own
+// way.
+fresh_process::Result run_plain(dftracer::utils::dstd::StringView test_case) {
+    ::setenv(constants::DEBUG_ENV, "0", 1);
+    auto result = fresh_process::run(test_case, 60000);
+    ::setenv(constants::DEBUG_ENV, debug_enabled() ? "1" : "0", 1);
+    return result;
+}
 
 constexpr std::size_t BIG_BYTES = std::size_t{3} << 20;
 constexpr std::size_t OVER_ALIGN = 256;
@@ -183,11 +197,33 @@ TEST_SUITE("GlobalNew") {
         CHECK(live() + 5000 <= held);
     }
 
-    TEST_CASE("a nothrow new above the limit returns null") {
+    TEST_CASE("nothrow new with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        const FallibleRefused refused(std::size_t{16} << 20);
+        REQUIRE(refused.holds());
+        Wide* wide = escape(new (std::nothrow) Wide[64]);
+        CHECK(wide != nullptr);
+        char* bytes = escape(new (std::nothrow) char[BIG_BYTES]);
+        REQUIRE(bytes != nullptr);
+        bytes[BIG_BYTES - 1] = 1;
+        delete[] bytes;
+        delete[] wide;
+    }
+
+    TEST_CASE("a nothrow new takes the room a fallible request may not") {
+        CHECK(run_plain("nothrow new with no fallible room").ok());
+    }
+
+    TEST_CASE("nothrow new above the limit" * doctest::skip()) {
+        fresh_process::announce_abort();
         // Volatile, so the size is not a constant the compiler rejects.
         volatile std::size_t huge = std::size_t{1} << 62;
-        char* p = new (std::nothrow) char[huge];
-        CHECK(p == nullptr);
+        escape(new (std::nothrow) char[huge]);
+    }
+
+    TEST_CASE("a nothrow new above the limit ends the process") {
+        CHECK(run_plain("nothrow new above the limit")
+                  .aborted_with("out of memory allocating"));
     }
 
     TEST_CASE("global new bytes are not counted again as external bytes") {

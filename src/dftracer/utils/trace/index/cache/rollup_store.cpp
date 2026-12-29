@@ -183,14 +183,16 @@ bool has_unsettled_file(const trace::views::detail::ViewPlan& plan) {
     PlanSnapshots snaps;
     return std::any_of(
         plan.files.begin(), plan.files.end(), [&](const auto& f) {
-            const trace::index::Snapshot* opened = snaps.open(f);
-            if (!opened) return false;
+            const auto opened = snaps.open(f);
+            if (!opened.has_value()) return true;
+            const trace::index::Snapshot* snapshot = *opened;
+            if (snapshot == nullptr) return false;
             const auto found =
-                opened->file(fileio::get_logical_path(f.file_path));
+                snapshot->file(fileio::get_logical_path(f.file_path));
             if (!found) return true;
             if (!*found) return false;
-            const auto unseen =
-                trace::index::can_change_unseen(*opened, **found, f.file_path);
+            const auto unseen = trace::index::can_change_unseen(
+                *snapshot, **found, f.file_path);
             return !unseen.has_value() || *unseen;
         });
 }

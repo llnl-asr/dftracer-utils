@@ -18,6 +18,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
+#include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -82,33 +83,6 @@ struct WideSettings {
     WideSettings& operator=(const WideSettings&) = delete;
 
     static constexpr std::size_t WIDE_BUDGET = std::size_t{1} << 50;
-};
-
-// A hard cap whose fallible cap is the backed bytes now: no fallible room,
-// and the fatal room under the hard cap. No cap after.
-struct FallibleFull {
-    FallibleFull() {
-        constexpr std::size_t FATAL_ROOM = 4 * MIB;
-        set_fallible_reserve_max(FATAL_ROOM);
-        const std::size_t backed = backed_total();
-        // The fatal room shrinks with a small cap: lower the cap until the
-        // fallible cap meets the backed bytes.
-        std::size_t cap = backed + FATAL_ROOM;
-        for (int step = 0; step < 64; ++step) {
-            const std::size_t fallible = fallible_cap_for(cap);
-            if (fallible <= backed) break;
-            cap -= fallible - backed;
-        }
-        Config c;
-        c.hard_cap = cap;
-        configure(c);
-    }
-    ~FallibleFull() {
-        configure(no_cap());
-        set_fallible_reserve_max(64 * MIB);
-    }
-    FallibleFull(const FallibleFull&) = delete;
-    FallibleFull& operator=(const FallibleFull&) = delete;
 };
 
 // One byte past what a 48-bit field holds.
@@ -549,6 +523,17 @@ TEST_CASE("a reallocate on a cold thread at a full hard cap names its size") {
     auto result =
         fresh_process::run("cold reallocate at a full hard cap", 60000);
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
+}
+
+TEST_CASE("a required C block takes the room a fallible one may not") {
+    trim(Mode::All);
+    FallibleFull full;
+    CHECK(c_malloc(MIB) == nullptr);
+    CHECK(last_refused() == Refused::Cap);
+    void* block = c_malloc_required(MIB);
+    REQUIRE(block != nullptr);
+    touch(block, MIB);
+    c_free(block);
 }
 
 TEST_CASE("an arena request past the address space is a size refusal") {

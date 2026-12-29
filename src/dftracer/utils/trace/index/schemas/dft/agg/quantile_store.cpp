@@ -153,6 +153,19 @@ namespace {
 // Most stores hold a few values, so the buffer starts small and then jumps
 // to EXACT_CAPACITY: two allocations at most, not one per doubling.
 constexpr std::size_t EXACT_FIRST_CAPACITY = 8;
+
+// Merges the sorted runs [0, mid) and [mid, end) of `v`, at most
+// EXACT_CAPACITY values. std::inplace_merge would take heap memory for it.
+void merge_runs(dstd::Vector<double>& v, std::size_t mid) {
+    double tail[QuantileStore::EXACT_CAPACITY];
+    std::size_t left = v.size() - mid;
+    std::copy(v.begin() + static_cast<std::ptrdiff_t>(mid), v.end(), tail);
+    for (std::size_t at = v.size(); left > 0;) {
+        --at;
+        v[at] =
+            mid > 0 && v[mid - 1] > tail[left - 1] ? v[--mid] : tail[--left];
+    }
+}
 }  // namespace
 
 void QuantileStore::reserve_exact(std::size_t need) {
@@ -188,9 +201,9 @@ void QuantileStore::add_many(dstd::Span<const double> values) {
         const std::size_t mid = exact_.size();
         for (double v : values)
             if (v == v) exact_.push_back(v);
-        const auto at = exact_.begin() + static_cast<std::ptrdiff_t>(mid);
-        std::sort(at, exact_.end());
-        std::inplace_merge(exact_.begin(), at, exact_.end());
+        std::sort(exact_.begin() + static_cast<std::ptrdiff_t>(mid),
+                  exact_.end());
+        merge_runs(exact_, mid);
         return;
     }
     feed(*sketch_, values.data(), values.size());
@@ -203,10 +216,7 @@ void QuantileStore::merge(const QuantileStore& other) {
             const std::size_t mid = exact_.size();
             exact_.insert(exact_.end(), other.exact_.begin(),
                           other.exact_.end());
-            std::inplace_merge(
-                exact_.begin(),
-                exact_.begin() + static_cast<std::ptrdiff_t>(mid),
-                exact_.end());
+            merge_runs(exact_, mid);
         } else {
             to_sketch(other.exact_.data(), other.exact_.size());
         }

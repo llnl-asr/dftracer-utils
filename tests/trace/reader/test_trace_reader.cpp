@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
@@ -13,10 +14,12 @@
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/internal/trace_reader_shared.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
+#include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
 #include <refused_lines.h>
@@ -726,7 +729,7 @@ TEST_SUITE("TraceReader") {
         CHECK(subset < total);
     }
 
-    TEST_CASE("read_lines plain file byte range completes current line") {
+    TEST_CASE("read_lines plain file byte range leaves a cut last line") {
         auto test_file = make_unique_test_path("trace_reader_plain_range.pfw");
         const dstd::String first_line =
             R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"ph":1,"args":{"ret":1}})";
@@ -752,14 +755,20 @@ TEST_SUITE("TraceReader") {
 
         auto lines = line_texts_read(reader, rc);
 
+        REQUIRE(lines.size() == 1);
+        CHECK(lines[0] == first_line);
+
+        rc.start_byte = rc.end_byte;
+        rc.end_byte = 0;
+        lines = line_texts_read(reader, rc);
         REQUIRE(lines.size() == 2);
-        CHECK(lines[0].find(R"("name":"read")") != dstd::String::npos);
-        CHECK(lines[1].find(R"("name":"write")") != dstd::String::npos);
+        CHECK(lines[0] == second_line);
+        CHECK(lines[1] == third_line);
 
         dstd::fs::remove(gz_file).discard();
     }
 
-    TEST_CASE("read_lines plain file byte range skips partial first line") {
+    TEST_CASE("read_lines plain file byte range takes a cut first line whole") {
         auto test_file =
             make_unique_test_path("trace_reader_plain_skip_partial.pfw");
         {
@@ -778,9 +787,10 @@ TEST_SUITE("TraceReader") {
         rc.end_byte = 100;
         auto lines = line_texts_read(reader, rc);
 
-        REQUIRE(lines.size() == 2);
-        CHECK(lines[0] == "beta");
-        CHECK(lines[1] == "gamma");
+        REQUIRE(lines.size() == 3);
+        CHECK(lines[0] == "alpha");
+        CHECK(lines[1] == "beta");
+        CHECK(lines[2] == "gamma");
 
         dstd::fs::remove(gz_file).discard();
     }
@@ -1476,6 +1486,17 @@ static CoroTask<dstd::Vector<dstd::String>> collect_json_text(
     co_return out;
 }
 
+static CoroTask<dstd::String> collect_raw_text(
+    AsyncGenerator<dstd::Span<const char>> gen) {
+    dstd::String out;
+    while (true) {
+        auto chunk = co_await gen.next();
+        if (!chunk) break;
+        out.append(chunk->data(), chunk->size());
+    }
+    co_return out;
+}
+
 struct WindowFixture {
     dstd::Path gz;
     dstd::Vector<dstd::String> lines;
@@ -1546,6 +1567,73 @@ void check_windows(const WindowFixture& f, dstd::Vector<std::size_t> cuts) {
 
 }  // namespace
 
+TEST_SUITE("TraceReader last line") {
+    TEST_CASE("a last line that no newline ends is read") {
+        const auto event = [](dstd::StringView name, int i) {
+            return dstd::fmt<
+                "{\"name\":\"{}\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,"
+                "\"ph\":1,\"ts\":{},\"dur\":5,\"pad\":\"{}\"}">(
+                name, i, dstd::hash::splitmix64(static_cast<std::uint64_t>(i)));
+        };
+        constexpr int COUNT = 3000;
+        dstd::String body;
+        // The index has no statistics of the last line. A filter finds it by
+        // the line before it in its chunk, which has its name too.
+        for (int i = 1; i < COUNT; ++i)
+            body += event(i + 1 < COUNT ? "read" : "last", i) + "\n";
+        const dstd::String last = event("last", COUNT);
+        const std::size_t half = body.find('\n', body.size() / 2) + 1;
+        dstd::Vector<dstd::String> members;
+        bool is_filtered = true;
+        SUBCASE("in one member of many pieces") { members = {body + last}; }
+        SUBCASE("in the last of several members") {
+            members = {body.substr(0, half), body.substr(half) + last};
+        }
+        SUBCASE("in a member of its own") {
+            members = {body, last};
+            is_filtered = false;
+        }
+
+        TestEnvironment env(0);
+        const dstd::Path gz = env.dir() / "t.pfw.gz";
+        dstd::String bytes;
+        for (const auto& text : members) {
+            const auto member = gzip_member_helpers::gzip_member(text);
+            bytes.append(reinterpret_cast<const char*>(member.data()),
+                         member.size());
+        }
+        dftu_utils_test::ok(dstd::fs::write_file(gz, bytes));
+
+        for (const bool indexed : {false, true}) {
+            CAPTURE(indexed);
+            if (indexed) REQUIRE(build_index(gz, "", 32 * 1024));
+            TraceReader reader({.file_path = gz, .checkpoint_size = 32 * 1024});
+            REQUIRE(reader.has_index() == indexed);
+            ReadConfig all;
+            ReadConfig from_second;
+            from_second.start_line = 2;
+            ReadConfig only_last;
+            only_last.query = R"(name == "last")";
+            const dstd::Pair<const ReadConfig*, std::size_t> cases[] = {
+                {&all, COUNT}, {&from_second, COUNT - 1}, {&only_last, 2}};
+            for (const auto& [config, count] : cases) {
+                CAPTURE(count);
+                if (config == &only_last && !is_filtered) continue;
+                const auto lines = line_texts_read(reader, *config);
+                CHECK(lines.size() == count);
+                if (!lines.empty()) CHECK(lines.back() == last);
+                CHECK(json_lines_read(reader, *config) == count);
+            }
+        }
+        const auto view = trace::views::View::from_file(gz, {});
+        CHECK(dftu_utils_test::ok(view.collect().get()).num_rows() == COUNT);
+        if (is_filtered)
+            CHECK(dftu_utils_test::ok(
+                      view.duql(R"(name == "last")").collect().get())
+                      .num_rows() == 2);
+    }
+}
+
 TEST_SUITE("TraceReader byte windows") {
     TEST_CASE("adjacent windows give each line once and whole, at any cut") {
         const WindowFixture f = window_fixture(1, 1024 * 1024);
@@ -1581,6 +1669,400 @@ TEST_SUITE("TraceReader byte windows") {
         }
         CHECK(mid_line_pieces > 0);
         check_windows(f, cuts);
+    }
+}
+
+namespace {
+
+dstd::Path gzip_of_members(dstd::PathView dir,
+                           dstd::Span<const dstd::String> members) {
+    dstd::String bytes;
+    for (const auto& text : members) bytes += member_bytes(text);
+    dstd::Path gz = dstd::Path(dir) / "t.pfw.gz";
+    ok(dstd::fs::write_file(gz, bytes));
+    return gz;
+}
+
+dstd::Vector<dstd::String> json_texts_read(TraceReader& reader,
+                                           const ReadConfig& config) {
+    return ok(collect_json_text(ok_items(reader.read_json(config))).get());
+}
+
+// Events of one name per run, so a filter by name prunes the other runs.
+struct NamedLines {
+    dstd::String text;
+    dstd::Vector<dstd::String> lines;
+    dstd::Vector<bool> is_wanted;
+    // The offset past each line and its newline. The last line has none.
+    dstd::Vector<std::size_t> ends;
+
+    void add(dstd::StringView name, int count, std::size_t pad = 0) {
+        for (int i = 0; i < count; ++i) {
+            dstd::String line = dstd::fmt<
+                "{\"name\":\"{}\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,"
+                "\"ph\":1,\"ts\":{},\"dur\":5,\"pad\":\"">(name, lines.size());
+            std::uint64_t seed = lines.size();
+            for (std::size_t n = 0; n <= pad / 16; ++n)
+                dstd::fmt_append<"{:016x}">(line,
+                                            dstd::hash::splitmix64(seed += n));
+            line += "\"}";
+            text += line;
+            text += '\n';
+            lines.push_back(std::move(line));
+            is_wanted.push_back(name == "a");
+            ends.push_back(text.size());
+        }
+    }
+
+    void add_blank() {
+        text += '\n';
+        lines.emplace_back();
+        is_wanted.push_back(false);
+        ends.push_back(text.size());
+    }
+
+    void open_last_line() {
+        text.pop_back();
+        --ends.back();
+    }
+
+    // The lines a window of bytes holds: those that end in it.
+    dstd::Vector<dstd::String> in_window(std::size_t start, std::size_t end,
+                                         bool is_filtered) const {
+        dstd::Vector<dstd::String> out;
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            if (start < ends[i] && ends[i] <= end &&
+                (is_wanted[i] || !is_filtered))
+                out.push_back(lines[i]);
+        return out;
+    }
+
+    // Lines `first` to `last`, 1-based.
+    dstd::Vector<dstd::String> in_lines(std::size_t first,
+                                        std::size_t last) const {
+        dstd::Vector<dstd::String> out;
+        for (std::size_t i = first; i <= last && i <= lines.size(); ++i)
+            if (is_wanted[i - 1]) out.push_back(lines[i - 1]);
+        return out;
+    }
+};
+
+constexpr std::size_t NAMED_CHECKPOINT = 32 * 1024;
+// Keeps a member with no line too: nothing shows that it has no such line.
+constexpr const char* WANTED = R"(name != "b")";
+
+// Every split of the file at `cuts` gives each wanted line once, in the window
+// that a read with no filter has it in.
+void check_filtered_windows(TraceReader& reader, const NamedLines& f,
+                            dstd::Vector<std::size_t> cuts) {
+    cuts.push_back(0);
+    cuts.push_back(f.text.size());
+    std::erase_if(cuts, [&](std::size_t at) { return at > f.text.size(); });
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    for (std::size_t i = 0; i + 1 < cuts.size(); ++i) {
+        ReadConfig config;
+        config.start_byte = cuts[i];
+        config.end_byte = cuts[i + 1];
+        CAPTURE(config.start_byte);
+        CAPTURE(config.end_byte);
+        for (const bool is_filtered : {false, true}) {
+            CAPTURE(is_filtered);
+            config.query = is_filtered ? WANTED : "";
+            auto want = f.in_window(cuts[i], cuts[i + 1], is_filtered);
+            const auto lines = line_texts_read(reader, config);
+            CHECK(lines.size() == want.size());
+            CHECK((lines == want));
+            // An empty line is no JSON.
+            std::erase(want, dstd::String());
+            const auto json = json_texts_read(reader, config);
+            CHECK(json.size() == want.size());
+            CHECK((json == want));
+            if (reader.has_index() || is_filtered) continue;
+            dstd::String joined;
+            for (const auto& line : want) joined += line;
+            CHECK((read_through<&TraceReader::read_raw, collect_raw_text>(
+                       reader, config) == joined));
+        }
+    }
+}
+
+// The members of `gz` in the index, and that a filter by name prunes some.
+dstd::Vector<GzipMemberRecord> pruned_members(dstd::PathView gz) {
+    REQUIRE(build_index(gz, "", NAMED_CHECKPOINT));
+    const auto indexer =
+        create_indexer(gz, determine_index_path(gz), NAMED_CHECKPOINT, false);
+    REQUIRE(indexer != nullptr);
+    const auto root = determine_index_path(gz);
+    const auto snapshot = ok(trace::index::plan::open_snapshot(root));
+    const auto query = duql::Query::from_string(WANTED);
+    REQUIRE(query.has_value());
+    trace::index::plan::PruneRequest request;
+    request.index_path = root;
+    request.file_path = dstd::Path(gz);
+    request.query = &*query;
+    request.snapshot = &snapshot;
+    request.metadata = trace::index::plan::MetadataUse::All;
+    const auto pruned = ok(trace::index::plan::prune_file(request).get());
+    REQUIRE_FALSE(pruned.all_chunks);
+    REQUIRE(pruned.candidates.size() < pruned.total_chunks);
+    return indexer->members();
+}
+
+}  // namespace
+
+TEST_SUITE("TraceReader filtered windows") {
+    TEST_CASE("a filtered read of a window gives the lines of the window") {
+        NamedLines f;
+        dstd::Vector<dstd::String> members;
+        std::size_t from = 0;
+        const auto cut_member = [&](std::size_t at) {
+            members.push_back(f.text.substr(from, at - from));
+            from = at;
+        };
+        SUBCASE("members of whole lines") {
+            for (const char* name : {"a", "b", "a", "a", "b", "a"}) {
+                f.add(name, 40);
+                cut_member(f.text.size());
+            }
+        }
+        SUBCASE("members with empty lines") {
+            for (const char* name : {"a", "b", "a", "b", "a"}) {
+                if (members.size() % 2 == 0) f.add_blank();
+                f.add(name, 20);
+                f.add_blank();
+                f.add_blank();
+                f.add(name, 20);
+                if (members.size() != 1) f.add_blank();
+                cut_member(f.text.size() - (members.size() == 2 ? 1 : 0));
+            }
+        }
+        SUBCASE("with empty members and an open last line") {
+            for (const char* name : {"b", "a", "b", "a"}) {
+                f.add(name, 40);
+                if (name == dstd::StringView("a")) members.emplace_back();
+                cut_member(f.text.size());
+                members.emplace_back();
+            }
+            f.open_last_line();
+            members[members.size() - 2].pop_back();
+        }
+        SUBCASE("pieces of one member, and a line over several of them") {
+            // A chunk that opens inside a line keeps the chunk before it, so
+            // only the ones after the last wanted line are pruned.
+            f.add("a", 300, 160);
+            f.add("b", 4000, 160);
+            cut_member(f.text.size());
+            f.add("b", 1, 700'000);
+            f.add("a", 1, 700'000);
+            f.add("a", 300, 160);
+            f.open_last_line();
+            cut_member(f.text.size());
+        }
+        SUBCASE("members that end before a newline or inside a line") {
+            for (const char* name : {"b", "a", "a", "b", "b", "", "b", "a"}) {
+                if (*name == 0) {
+                    cut_member(f.text.size());
+                    continue;
+                }
+                f.add(name, 40);
+                const std::size_t end = f.text.size();
+                f.add(name, 1);
+                cut_member(members.size() % 2 == 0 ? end - 1 : end + 30);
+                members.emplace_back();
+            }
+            cut_member(f.text.size());
+        }
+
+        TestEnvironment env(0);
+        const dstd::Path gz = gzip_of_members(env.dir(), members);
+        {
+            TraceReader whole({.file_path = gz});
+            REQUIRE_FALSE(whole.has_index());
+            ReadConfig wanted;
+            wanted.query = WANTED;
+            REQUIRE((line_texts_read(whole, wanted) ==
+                     f.in_window(0, f.text.size(), true)));
+            const std::size_t first = f.ends[0];
+            const std::size_t last = f.text.size() - 1;
+            check_filtered_windows(whole, f, {first - 1, first, first + 1});
+            check_filtered_windows(whole, f, {first + 20, first + 30, last});
+        }
+        const auto pieces = pruned_members(gz);
+        TraceReader reader(
+            {.file_path = gz, .checkpoint_size = NAMED_CHECKPOINT});
+        REQUIRE(reader.has_index());
+
+        dstd::Vector<std::size_t> all;
+        check_filtered_windows(reader, f, {});
+        for (const auto& piece : pieces) {
+            const auto at = static_cast<std::size_t>(piece.uc_offset);
+            if (at == 0 || at >= f.text.size()) continue;
+            CAPTURE(at);
+            const auto line = static_cast<std::size_t>(
+                std::upper_bound(f.ends.begin(), f.ends.end(), at) -
+                f.ends.begin());
+            for (const std::size_t cut : {at - 1, at, at + 1})
+                check_filtered_windows(reader, f, {cut});
+            // Both ends inside one line, and at the newline of one.
+            check_filtered_windows(reader, f, {at + 20, at + 30});
+            check_filtered_windows(
+                reader, f, {f.ends[line] - 1, f.ends[line], f.ends[line] + 1});
+            all.push_back(at + 30);
+            all.push_back(at + piece.uc_size / 2);
+        }
+        check_filtered_windows(reader, f, all);
+
+        const auto view = trace::views::View::from_file(gz, {});
+        CHECK(ok(view.collect().get()).num_rows() ==
+              f.lines.size() - static_cast<std::size_t>(std::count(
+                                   f.lines.begin(), f.lines.end(), "")));
+        CHECK(ok(view.duql(WANTED).collect().get()).num_rows() ==
+              f.in_window(0, f.text.size(), true).size());
+    }
+
+    TEST_CASE("a filtered read of a line range gives no other line") {
+        NamedLines f;
+        dstd::Vector<dstd::String> members;
+        for (const char* name : {"a", "b", "a"}) {
+            const std::size_t from = f.text.size();
+            f.add(name, 40);
+            members.push_back(f.text.substr(from));
+        }
+        TestEnvironment env(0);
+        const dstd::Path gz = gzip_of_members(env.dir(), members);
+        pruned_members(gz);
+        TraceReader reader(
+            {.file_path = gz, .checkpoint_size = NAMED_CHECKPOINT});
+        const dstd::Pair<std::size_t, std::size_t> ranges[] = {
+            {1, 120}, {2, 3}, {39, 82}, {41, 80}, {100, 119}, {90, 0}};
+        for (const auto& [first, last] : ranges) {
+            CAPTURE(first);
+            CAPTURE(last);
+            ReadConfig config;
+            config.start_line = first;
+            config.end_line = last;
+            config.query = WANTED;
+            const auto want = f.in_lines(first, last == 0 ? 120 : last);
+            CHECK((line_texts_read(reader, config) == want));
+            CHECK((json_texts_read(reader, config) == want));
+        }
+    }
+
+    TEST_CASE("an empty member is no place in the text") {
+        NamedLines f;
+        f.add("a", 20);
+        const std::size_t half = f.text.size();
+        f.add("b", 20);
+        TestEnvironment env(0);
+        const dstd::Path gz = gzip_of_members(
+            env.dir(), dstd::Vector<dstd::String>{f.text.substr(0, half),
+                                                  f.text.substr(half), ""});
+        pruned_members(gz);
+        TraceReader reader(
+            {.file_path = gz, .checkpoint_size = NAMED_CHECKPOINT});
+        ReadConfig config;
+        config.query = WANTED;
+        const auto want = f.in_window(0, f.text.size(), true);
+        CHECK((line_texts_read(reader, config) == want));
+        CHECK((json_texts_read(reader, config) == want));
+    }
+
+    TEST_CASE("the numbers of the lines count the empty ones") {
+        TestEnvironment env(0);
+        const dstd::Path gz = gzip_of_members(
+            env.dir(), dstd::Vector<dstd::String>{"{\"a\":1}\n\n{\"b\":2}\n",
+                                                  "\n\n{\"c\":3}"});
+        const dstd::Vector<dstd::String> want{R"({"a":1})", "", R"({"b":2})",
+                                              "",           "", R"({"c":3})"};
+        for (const bool indexed : {false, true}) {
+            CAPTURE(indexed);
+            if (indexed) REQUIRE(build_index(gz));
+            TraceReader reader({.file_path = gz});
+            REQUIRE(reader.has_index() == indexed);
+            CHECK(line_texts_read(reader) == want);
+            ReadConfig config;
+            config.start_line = 2;
+            CHECK(line_numbers_read(reader, config) ==
+                  dstd::Vector<std::size_t>{2, 3, 4, 5, 6});
+            CHECK(json_lines_read(reader) == 3);
+        }
+    }
+
+    TEST_CASE("the record of each member says if it opens inside a line") {
+        // An older build left the flag out after an empty member, and the
+        // reader of the records puts it back: look at what the build gives.
+        TestEnvironment env(0);
+        const dstd::Path gz = gzip_of_members(
+            env.dir(), dstd::Vector<dstd::String>{"a\nb", "", "c\n", "d\n"});
+        dftu_utils_test::run_coro(
+            [&](coro::Scope& scope) -> coro::CoroTask<void> {
+                const CheckpointIndexer::VisitorList none;
+                auto building = trace::index::gzip::build_gzip_index_artifacts(
+                    gz, NAMED_CHECKPOINT, none, &scope);
+                const auto built = co_await std::move(building);
+                CHECK(built.has_value());
+                if (!built) co_return;
+                CHECK(built->members.size() == 4);
+                for (std::size_t i = 0; i < built->members.size(); ++i) {
+                    CAPTURE(i);
+                    CHECK(built->members[i].opens_mid_line ==
+                          (i == 1 || i == 2));
+                }
+            });
+    }
+
+    TEST_CASE("a line range past the last line gives nothing") {
+        NamedLines f;
+        f.add("a", 10);
+        TestEnvironment env(0);
+        const dstd::Path gz =
+            gzip_of_members(env.dir(), dstd::Vector<dstd::String>{f.text});
+        for (const bool indexed : {false, true}) {
+            CAPTURE(indexed);
+            if (indexed) REQUIRE(build_index(gz));
+            TraceReader reader({.file_path = gz});
+            REQUIRE(reader.has_index() == indexed);
+            for (const std::size_t last : {0, 10, 11, 20}) {
+                CAPTURE(last);
+                ReadConfig config;
+                config.start_line = 11;
+                config.end_line = last;
+                CHECK(lines_read(reader, config) == 0);
+                CHECK(json_lines_read(reader, config) == 0);
+                CHECK(raw_bytes_read(reader, config) == 0);
+            }
+        }
+    }
+
+    TEST_CASE("read_raw of a line range gives only its lines") {
+        TestEnvironment env(0);
+        const dstd::Path gz =
+            gzip_of_members(env.dir(), dstd::Vector<dstd::String>{"a\nb\n"});
+        for (const bool indexed : {false, true}) {
+            CAPTURE(indexed);
+            if (indexed) REQUIRE(build_index(gz));
+            TraceReader reader({.file_path = gz});
+            REQUIRE(reader.has_index() == indexed);
+            for (const bool line_aligned : {true, false})
+                for (const bool multi_line : {true, false}) {
+                    CAPTURE(line_aligned);
+                    CAPTURE(multi_line);
+                    ReadConfig config;
+                    config.line_aligned = line_aligned;
+                    config.multi_line = multi_line;
+                    config.start_line = 2;
+                    config.end_line = 2;
+                    const auto second =
+                        ok(collect_raw_text(ok_items(reader.read_raw(config)))
+                               .get());
+                    // With no index a chunk is a line with no newline.
+                    CHECK(second == (indexed ? "b\n" : "b"));
+                    config.start_line = 3;
+                    config.end_line = 0;
+                    CHECK(raw_bytes_read(reader, config) == 0);
+                }
+        }
     }
 }
 
@@ -2015,17 +2497,6 @@ WindowFixture long_line_fixture(bool indexed) {
     f.write_gzip("long_line", content);
     if (indexed) REQUIRE(dftu_utils_test::build_index(f.gz, "", 1024 * 1024));
     return f;
-}
-
-static CoroTask<dstd::String> collect_raw_text(
-    AsyncGenerator<dstd::Span<const char>> gen) {
-    dstd::String out;
-    while (true) {
-        auto chunk = co_await gen.next();
-        if (!chunk) break;
-        out.append(chunk->data(), chunk->size());
-    }
-    co_return out;
 }
 
 }  // namespace

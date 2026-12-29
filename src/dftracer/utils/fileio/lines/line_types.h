@@ -25,10 +25,11 @@ namespace dftracer::utils::fileio::lines {
 struct Line {
     dstd::StringView content;
     std::size_t line_number;  ///< 1-based line number
+    bool is_open = false;     ///< No newline ends it, as the last of a file.
 
     Line() : line_number(0) {}
-    Line(dstd::StringView text, std::size_t number)
-        : content(text), line_number(number) {}
+    Line(dstd::StringView text, std::size_t number, bool open = false)
+        : content(text), line_number(number), is_open(open) {}
 
     bool empty() const { return content.empty(); }
     std::size_t size() const { return content.size(); }

@@ -3,9 +3,12 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 
 #include <cstdint>
 #include <latch>
@@ -150,6 +153,42 @@ TEST_SUITE("libdeflate_gzip") {
         auto r =
             dec.decompress(junk.data(), junk.size(), out.data(), out.size());
         CHECK_FALSE(r.has_value());
+    }
+
+    TEST_CASE("decoders with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        const auto payload = make_payload(300000, 5);
+        const auto member =
+            fileio::compress::GzipMemberCompressor().compress_member(
+                payload.data(), payload.size());
+        REQUIRE(member.has_value());
+        dstd::Vector<std::uint8_t> out(payload.size());
+        const FallibleRefused refused(std::size_t{16} << 20);
+        REQUIRE(refused.holds());
+
+        CHECK_FALSE(fileio::compress::GzipMemberCompressor().valid());
+        const fileio::compress::GzipMemberDecompressor whole;
+        const auto got = whole.decompress(member->data(), member->size(),
+                                          out.data(), out.size());
+        REQUIRE(got.has_value());
+        CHECK(got->out_bytes == payload.size());
+        CHECK(out == payload);
+
+        fileio::compress::GzipStreamInflater stream;
+        REQUIRE(stream.init(31));
+        stream.set_input(member->data(), member->size());
+        out.assign(out.size(), 0);
+        stream.set_output(out.data(), out.size());
+        while (stream.inflate() == fileio::compress::InflateStatus::Ok) {
+        }
+        CHECK(stream.avail_out() == 0);
+        CHECK(out == payload);
+    }
+
+    TEST_CASE("a member and a stream decode in the fatal room") {
+        const auto child =
+            fresh_process::run("decoders with no fallible room", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
     }
 
     TEST_CASE("a destroyed compressor frees its worst-case buffer") {

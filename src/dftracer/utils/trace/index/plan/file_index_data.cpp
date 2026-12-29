@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/column_name.h>
+#include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
@@ -9,6 +10,8 @@
 #include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/tables.h>
+
+#include <utility>
 
 namespace dftracer::utils::trace::index::plan {
 
@@ -23,11 +26,26 @@ bool under(dstd::StringView path, dstd::StringView base) {
            path[base.size()] == '.';
 }
 
-const dstd::StringViewMap<std::uint64_t>* GranuleCounts::get() const {
-    if (!values && !compressed.empty())
-        values = trace::index::extensions::CountsBuilder::decompress(
-            compressed.data(), compressed.size());
-    return values ? &*values : nullptr;
+const dstd::StringViewMap<std::uint64_t>* FileIndexData::values(
+    const GranuleCounts& granule) {
+    if (!granule.values && !granule.compressed.empty()) {
+        auto values = trace::index::extensions::CountsBuilder::decompress(
+            granule.compressed.data(), granule.compressed.size());
+        granule.compressed = {};
+        if (values)
+            granule.values = std::move(*values);
+        else if (values.error() ==
+                 trace::index::extensions::CountsError::Damaged)
+            note_damaged_counts();
+    }
+    return granule.values ? &*granule.values : nullptr;
+}
+
+void FileIndexData::note_damaged_counts() {
+    if (std::exchange(noted_damaged_counts_, true)) return;
+    DFTRACER_UTILS_LOG_WARN(
+        "index: damaged value counts of {}; its chunks are read without them",
+        file->path());
 }
 
 bool FileIndexData::current(IndexExtension ext) {
@@ -400,9 +418,10 @@ const FileIndexData::Zones& FileIndexData::zones_of(dstd::StringView name) {
 const FileIndexData::Counts& FileIndexData::counts(dstd::StringView path) {
     return evidence(
         counts_, path, IndexExtension::Counts,
-        [](Counts& out, std::uint64_t granule, const auto& bytes) {
+        [this](Counts& out, std::uint64_t granule, const auto& bytes) {
             auto counts = trace::index::extensions::kinds::decode_counts(bytes);
-            if (!counts || !counts->compressed) return;
+            if (!counts) return note_damaged_counts();
+            if (!counts->compressed) return;
             auto& g = out[granule];
             g.observed = counts->observed;
             g.compressed = std::move(*counts->compressed);

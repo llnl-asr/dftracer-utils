@@ -300,9 +300,6 @@ constexpr std::size_t WHOLE_MEMBER_BYTES = std::size_t{8} << 20;
 // bound for each large member.
 constexpr std::size_t STREAM_INPUT_BYTES = std::size_t{256} << 10;
 
-// No deflate stream expands past 1032 output bytes per input byte.
-constexpr std::uint64_t MAX_DEFLATE_RATIO = 1032;
-
 // Zero bytes an older padded striped writer left before a stripe boundary;
 // it wrote fewer than 25.
 constexpr std::uint64_t MAX_ZERO_GAP = 32;
@@ -775,7 +772,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
                      WHOLE_MEMBER_BYTES);
         const bool size_known =
             known != nullptr &&
-            known->isize <= known->c_size * MAX_DEFLATE_RATIO;
+            known->isize <= known->c_size * fileio::compress::MAX_DEFLATE_RATIO;
         bool stream_it =
             candidates != nullptr &&
             (span >= ckpt_size / 8 || (size_known && known->isize > bound));
@@ -1373,7 +1370,9 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                                    : 0;
         }
 
-        if (msg.member_ended) has_open_line = msg.has_open_line;
+        // An empty member leaves the line before it as it is.
+        if (msg.member_ended && global_uc > member_text_start)
+            has_open_line = msg.has_open_line;
         if (msg.member_ended || msg.restart) {
             GzipRecordKind kind = piece_kind;
             if (msg.restart && kind == GzipRecordKind::Member)
@@ -1397,7 +1396,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
             if (!added) co_return added;
             piece_opens_mid_line =
                 msg.restart ? msg.window.empty() || msg.window.back() != '\n'
-                            : msg.has_open_line;
+                            : has_open_line;
             if (msg.restart) {
                 piece_kind = GzipRecordKind::Restart;
                 piece_bits = msg.bits;
@@ -1880,11 +1879,8 @@ GzipIndexer::GzipIndexer(dstd::Path gz_path, dstd::Path idx_path,
       force_rebuild_(force_rebuild),
       cached_is_valid_(false),
       cached_max_bytes_(0),
-      cached_max_bytes_ready_(false),
       cached_line_count_(0),
-      cached_line_count_ready_(false),
-      cached_checkpoint_size_(0),
-      cached_checkpoint_size_ready_(false) {
+      cached_checkpoint_size_(0) {
     if (!check_arguments(gz_path_, ckpt_size_))
         dstd::fatal("GzipIndexer: the arguments were not checked");
     open();
@@ -1904,11 +1900,9 @@ GzipIndexer::GzipIndexer(GzipIndexer&& other) noexcept
       visitors_(std::move(other.visitors_)),
       cached_is_valid_(other.cached_is_valid_.load()),
       cached_max_bytes_(other.cached_max_bytes_.load()),
-      cached_max_bytes_ready_(other.cached_max_bytes_ready_.load()),
       cached_line_count_(other.cached_line_count_.load()),
-      cached_line_count_ready_(other.cached_line_count_ready_.load()),
       cached_checkpoint_size_(other.cached_checkpoint_size_.load()),
-      cached_checkpoint_size_ready_(other.cached_checkpoint_size_ready_.load()),
+      cached_has_damage_(other.cached_has_damage_.load()),
       cached_members_(std::move(other.cached_members_)),
       cached_heads_(std::move(other.cached_heads_)),
       snapshot_(std::move(other.snapshot_)),
@@ -1925,12 +1919,9 @@ GzipIndexer& GzipIndexer::operator=(GzipIndexer&& other) noexcept {
         visitors_ = std::move(other.visitors_);
         cached_is_valid_.store(other.cached_is_valid_.load());
         cached_max_bytes_.store(other.cached_max_bytes_.load());
-        cached_max_bytes_ready_.store(other.cached_max_bytes_ready_.load());
         cached_line_count_.store(other.cached_line_count_.load());
-        cached_line_count_ready_.store(other.cached_line_count_ready_.load());
         cached_checkpoint_size_.store(other.cached_checkpoint_size_.load());
-        cached_checkpoint_size_ready_.store(
-            other.cached_checkpoint_size_ready_.load());
+        cached_has_damage_.store(other.cached_has_damage_.load());
         cached_loaded_.store(other.cached_loaded_.load());
         std::lock_guard<std::mutex> lock(cached_members_mutex_);
         cached_members_ = std::move(other.cached_members_);
@@ -2014,11 +2005,9 @@ GzipIndexer::try_build_async() const {
     if (!members) co_return members.error();
     cached_is_valid_ = true;
     cached_checkpoint_size_ = final_ckpt_size;
-    cached_checkpoint_size_ready_ = true;
     cached_line_count_ = metadata.line_count;
-    cached_line_count_ready_ = true;
     cached_max_bytes_ = metadata.max_bytes;
-    cached_max_bytes_ready_ = true;
+    cached_has_damage_ = metadata.truncated;
     std::lock_guard<std::mutex> lock(cached_members_mutex_);
     cached_members_.assign(members->begin(), members->end());
     cache_heads();
@@ -2138,12 +2127,10 @@ dstd::Result<void> GzipIndexer::load() const {
         if (!members) return members.error();
         cached_line_count_.store(metadata.line_count,
                                  std::memory_order_relaxed);
-        cached_line_count_ready_.store(true, std::memory_order_relaxed);
         cached_max_bytes_.store(metadata.max_bytes, std::memory_order_relaxed);
-        cached_max_bytes_ready_.store(true, std::memory_order_relaxed);
         cached_checkpoint_size_.store(metadata.checkpoint_size,
                                       std::memory_order_relaxed);
-        cached_checkpoint_size_ready_.store(true, std::memory_order_relaxed);
+        cached_has_damage_.store(metadata.truncated, std::memory_order_relaxed);
         cached_members_.assign(members->begin(), members->end());
         cache_heads();
     }
@@ -2184,9 +2171,7 @@ bool GzipIndexer::is_indexed() const {
 
 bool GzipIndexer::has_damage() const {
     ensure_loaded();
-    if (!file_ref_) return false;
-    const auto stored = trace::index::file_metadata(*snapshot_, *file_ref_);
-    return stored && *stored && (*stored)->truncated;
+    return cached_has_damage_.load(std::memory_order_relaxed);
 }
 
 bool GzipIndexer::find_member(std::size_t target_offset,

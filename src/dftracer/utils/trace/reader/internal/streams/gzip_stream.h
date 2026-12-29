@@ -216,39 +216,30 @@ class GzipStream : public StreamBase {
         // Inlined rather than a helper coroutine: GCC 12's coroutine frontend
         // miscompiles this small frame's resume-index dispatch, so the co_await
         // stays in the caller's frame. See docs/concepts/coroutine-caveats.
-        use_member_ = false;
-        if (indexer_ && indexer_->find_member(start_bytes_, member_)) {
-            use_member_ = co_await inflater_.seek_to_member(
+        use_member_ = indexer_ && indexer_->find_member(start_bytes_, member_);
+        if (use_member_) {
+            auto sought = co_await inflater_.seek_to_member(
                 fd_.native_handle(), file_offset_, member_, member_window(),
                 expected_out_bytes());
-            mid_line_start_ = use_member_ && piece_starts_mid_line();
-            if (use_member_)
-                DFTRACER_UTILS_LOG_DEBUG(
-                    "Using member {} at uncompressed offset {} for target {}",
-                    member_.member_idx, member_.uc_offset, start_bytes_);
-        }
-
-        if (!use_member_ &&
-            member_.kind !=
-                dftracer::utils::trace::index::gzip::GzipRecordKind::Member) {
-            co_return reader_error<ReaderErrorType::CompressionError,
-                                   "Failed to start at a restart point of {}">(
-                current_gz_path_.str());
-        }
-        if (!use_member_) {
-            const auto initialize_ok = co_await inflater_.initialize(
+            if (!sought.has_value())
+                co_return inflate_error(sought.error(), start_bytes_);
+            mid_line_start_ = piece_starts_mid_line();
+            DFTRACER_UTILS_LOG_DEBUG(
+                "Using member {} at uncompressed offset {} for target {}",
+                member_.member_idx, member_.uc_offset, start_bytes_);
+        } else {
+            auto begun = co_await inflater_.initialize(
                 fd_.native_handle(), file_offset_, 0,
                 common::constants::indexer::ZLIB_GZIP_WINDOW_BITS,
                 expected_out_bytes());
-            if (!initialize_ok) {
-                co_return reader_error(ReaderErrorType::CompressionError,
-                                       "Failed to initialize inflater");
-            }
+            if (!begun.has_value())
+                co_return inflate_error(begun.error(), start_bytes_);
         }
 
-        decompression_initialized_ = true;
         auto initialized = co_await on_initialized();
         if (!initialized.has_value()) co_return initialized.error();
+        // Only now: a read after a failure must seek again.
+        decompression_initialized_ = true;
         co_return dstd::Result<void>{};
     }
 
@@ -263,12 +254,36 @@ class GzipStream : public StreamBase {
     /// than reach for the member record directly.
     std::size_t seek_anchor_offset() const { return member_.uc_offset; }
 
-    coro::CoroTask<void> skip(std::size_t target_position) {
-        std::size_t current_pos = seek_anchor_offset();
-        if (target_position > current_pos) {
-            co_await inflater_.skip_bytes(fd_.native_handle(), file_offset_,
-                                          target_position - current_pos);
-        }
+    /// The error of the stream when its inflater failed with `cause` at the
+    /// uncompressed offset `position`. A failure must never pass for the end
+    /// of the data, which would drop the rest of the file.
+    dstd::Unexpected<dstd::Error> inflate_error(const dstd::Error &cause,
+                                                std::size_t position) const {
+        if (cause.is(dstd::Condition::Compression))
+            return reader_error<ReaderErrorType::CompressionError,
+                                "gzip decode failed mid-stream at position {}">(
+                position);
+        return reader_error<ReaderErrorType::FileIoError,
+                            "Failed to read {} at position {}: {}">(
+            current_gz_path_.str(), position, cause.message());
+    }
+
+    /// The error of data that ends at `position`, before the index says.
+    dstd::Unexpected<dstd::Error> ended_early(std::size_t position) const {
+        return reader_error<
+            ReaderErrorType::FileIoError,
+            "{} has no data at position {}, but its index has {} bytes">(
+            current_gz_path_.str(), position, max_file_bytes_);
+    }
+
+    coro::CoroTask<dstd::Result<void>> skip(std::size_t target_position) {
+        const std::size_t from = seek_anchor_offset();
+        if (target_position <= from) co_return dstd::Result<void>{};
+        auto skipped = co_await inflater_.skip_bytes(
+            fd_.native_handle(), file_offset_, target_position - from);
+        if (!skipped.has_value())
+            co_return inflate_error(skipped.error(), target_position);
+        co_return dstd::Result<void>{};
     }
 
     bool is_at_target_end() const {
@@ -307,22 +322,17 @@ class GzipStream : public StreamBase {
             // GCC 12 lays the frame out differently in the ramp and the
             // actor when a temporary lives in the condition of an `if` across
             // the co_await, so the result goes through a local.
-            const bool restarted = co_await inflater_.seek_to_member(
+            auto sought = co_await inflater_.seek_to_member(
                 fd_.native_handle(), file_offset_, member_, member_window(),
                 expected_out_bytes());
-            if (!restarted) {
-                co_return reader_error(ReaderErrorType::CompressionError,
-                                       "Failed to reinitialize from member");
-            }
+            if (!sought.has_value())
+                co_return inflate_error(sought.error(), seek_anchor_offset());
         } else {
-            const auto initialize_ok = co_await inflater_.initialize(
+            auto begun = co_await inflater_.initialize(
                 fd_.native_handle(), file_offset_, 0,
                 common::constants::indexer::ZLIB_GZIP_WINDOW_BITS,
                 expected_out_bytes());
-            if (!initialize_ok) {
-                co_return reader_error(ReaderErrorType::CompressionError,
-                                       "Failed to initialize inflater");
-            }
+            if (!begun.has_value()) co_return inflate_error(begun.error(), 0);
         }
         co_return dstd::Result<void>{};
     }

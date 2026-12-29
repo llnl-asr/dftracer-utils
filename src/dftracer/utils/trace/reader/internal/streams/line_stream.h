@@ -65,20 +65,15 @@ class LineStream : public ReaderStream {
             auto result = try_parse_next_line();
 
             if (result == ParseResult::HasLine) {
-                co_return dstd::Span<const char>(current_line_.data(),
-                                                 current_line_.size());
+                co_return take_line();
             }
             if (result == ParseResult::Finished) {
                 co_return {};
             }
 
             if (underlying_stream_->done()) {
-                if (handle_eof_line()) {
-                    co_return dstd::Span<const char>(current_line_.data(),
-                                                     current_line_.size());
-                }
-                is_finished_ = true;
-                co_return {};
+                finish();
+                co_return take_line();
             }
 
             auto chunk = co_await underlying_stream_->read_async();
@@ -88,8 +83,8 @@ class LineStream : public ReaderStream {
             current_span_ = *chunk;
             span_pos_ = 0;
             if (current_span_.empty()) {
-                is_finished_ = true;
-                co_return dstd::Span<const char>{};
+                finish();
+                co_return take_line();
             }
         }
     }
@@ -128,11 +123,8 @@ class LineStream : public ReaderStream {
             }
 
             if (underlying_stream_->done()) {
-                if (handle_eof_line()) {
-                    co_return output_pending_line(buffer, buffer_size);
-                }
-                is_finished_ = true;
-                co_return std::size_t{0};
+                finish();
+                co_return output_pending_line(buffer, buffer_size);
             }
 
             auto chunk = co_await underlying_stream_->read_async();
@@ -142,8 +134,8 @@ class LineStream : public ReaderStream {
             current_span_ = *chunk;
             span_pos_ = 0;
             if (current_span_.empty()) {
-                is_finished_ = true;
-                co_return std::size_t{0};
+                finish();
+                co_return output_pending_line(buffer, buffer_size);
             }
         }
     }
@@ -261,19 +253,19 @@ class LineStream : public ReaderStream {
         }
     }
 
-    bool handle_eof_line() {
-        if (line_accumulator_.empty()) {
-            return false;
-        }
+    /// Ends the stream. Text after the last newline is the last line.
+    void finish() {
+        is_finished_ = true;
         current_line_ = std::move(line_accumulator_);
         line_accumulator_.clear();
-        if (should_output_current_line() && !is_beyond_range()) {
-            has_pending_line_ = true;
-            output_position_ = 0;
-            current_line_number_++;
-            return true;
-        }
-        return false;
+        if (!should_output_current_line()) current_line_.clear();
+        has_pending_line_ = !current_line_.empty();
+        output_position_ = 0;
+    }
+
+    dstd::Span<const char> take_line() {
+        has_pending_line_ = false;
+        return {current_line_.data(), current_line_.size()};
     }
 
     void finalize_line_with_accumulator(std::size_t line_size) {

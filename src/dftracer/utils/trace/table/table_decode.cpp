@@ -39,11 +39,9 @@ using detail::Field;
 using detail::Kind;
 using fileio::compress::GzipDecode;
 using fileio::compress::GzipMemberDecompressor;
+using fileio::compress::MAX_DEFLATE_RATIO;
 
 constexpr std::size_t MIN_PART_BYTES = std::size_t{256} << 10;
-// Deflate cannot expand a byte past about 1032 bytes; a member that claims more
-// is corrupt or forged.
-constexpr std::size_t MAX_RATIO = 1032;
 constexpr std::size_t RATIO_SLACK = std::size_t{1} << 20;
 // The fewest compressed bytes a slab reader holds before it gives a member
 // whose end it cannot find to the in-order inflate.
@@ -125,7 +123,7 @@ dstd::Result<Buffer> inflate_in_order(const unsigned char* comp,
                                       std::size_t comp_size,
                                       InflateStats& stats) {
     stats.inflated_in_order = true;
-    const std::size_t limit = comp_size * MAX_RATIO + RATIO_SLACK;
+    const std::size_t limit = comp_size * MAX_DEFLATE_RATIO + RATIO_SLACK;
     GzipMemberDecompressor dec;
     if (!dec.valid())
         return common::make_error(ErrorCode::Compression,
@@ -185,7 +183,7 @@ std::size_t claimed_sizes(const unsigned char* base,
         const std::size_t in_size = end - starts[m];
         if (in_size < 18) return m;
         const std::size_t claimed = trailer_size(base + end);
-        if (claimed > in_size * MAX_RATIO + 64) return m;
+        if (claimed > in_size * MAX_DEFLATE_RATIO + 64) return m;
         out_at[m + 1] = out_at[m] + claimed;
     }
     return count;
@@ -311,7 +309,7 @@ dstd::Result<bool> SlabReader::inflate_first(Buffer& out) {
                            "failed to allocate a gzip decompressor");
     const std::size_t hold = hold_bytes(slab_);
     const std::size_t limit =
-        std::min(comp_.size * MAX_RATIO + RATIO_SLACK, hold);
+        std::min(comp_.size * MAX_DEFLATE_RATIO + RATIO_SLACK, hold);
     out = Buffer::with_capacity(
         std::min(std::max(slab_, std::size_t{1} << 20), limit));
     fileio::compress::DecompressResult res{};

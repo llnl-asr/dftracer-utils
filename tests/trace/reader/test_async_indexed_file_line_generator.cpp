@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -146,6 +147,42 @@ TEST_SUITE("AsyncIndexedFileLineGenerator") {
             REQUIRE(lines.size() == 1);
             CHECK(lines[0].content == test_line(7));
             CHECK(lines[0].line_number == 7);
+        }
+
+        SUBCASE("A last line that no newline ends") {
+            TestEnvironment env(0);
+            const dstd::Path plain = env.dir() / "open.txt";
+            const dstd::Path gz_path = env.dir() / "open.txt.gz";
+            ok(dstd::fs::write_file(plain, "one\ntwo\nthree"));
+            REQUIRE(compress_file_to_gzip(plain, gz_path));
+            build_test_index(gz_path, 1024);
+            const auto lines =
+                read_line_copies(line_range_config(gz_path, 2, 0));
+            REQUIRE(lines.size() == 2);
+            CHECK(lines[0].content == "two");
+            CHECK(lines[1].content == "three");
+            CHECK(lines[1].line_number == 3);
+        }
+
+        SUBCASE("A line longer than the buffer") {
+            TestEnvironment env(0);
+            const dstd::Path plain = env.dir() / "long.txt";
+            const dstd::Path gz_path = env.dir() / "long.txt.gz";
+            ok(dstd::fs::write_file(plain, "a\nabcdef\n\nabcdefgh"));
+            REQUIRE(compress_file_to_gzip(plain, gz_path));
+            build_test_index(gz_path, 1024);
+            const auto check = [&](IndexedFileLineIteratorConfig config,
+                                   std::size_t first) {
+                const auto lines = read_line_copies(config.with_buffer_size(3));
+                REQUIRE(lines.size() == 3);
+                CHECK(lines[0].content == "abcdef");
+                CHECK(lines[1].content == "");
+                CHECK(lines[2].content == "abcdefgh");
+                for (std::size_t i = 0; i < 3; ++i)
+                    CHECK(lines[i].line_number == first + i);
+            };
+            check(line_range_config(gz_path, 2, 0), 2);
+            check(line_range_config(gz_path, 2, 0).with_byte_range(2, 18), 2);
         }
 
         SUBCASE("Auto-detect end line") {

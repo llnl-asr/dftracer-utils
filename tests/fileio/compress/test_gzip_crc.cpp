@@ -171,12 +171,15 @@ PathResult read_with_inflater(dstd::CStringView path,
         off_t offset = 0;
         trace::index::gzip::GzipMemberRecord rec;
         rec.kind = kind;
-        ok = co_await inflater.seek_to_member(fd, offset, rec, dstd::String());
+        auto sought =
+            co_await inflater.seek_to_member(fd, offset, rec, dstd::String());
+        ok = sought.has_value();
         dstd::Vector<unsigned char> buf(1u << 20);
         while (ok) {
             std::size_t got = 0;
-            ok =
+            auto read =
                 co_await inflater.read(fd, offset, buf.data(), buf.size(), got);
+            ok = read.has_value();
             if (!ok || got == 0) break;
             out.append(reinterpret_cast<char*>(buf.data()), got);
         }

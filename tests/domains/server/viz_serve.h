@@ -24,8 +24,10 @@
 namespace dftracer::utils::domains::server::viz_test {
 
 /// An index over the trace files of `dir`, kept in `dir/idx`, ready to serve.
-inline dstd::UniquePtr<TraceIndex> index_over(const dstd::Path& dir) {
-    auto index = dstd::make_unique<TraceIndex>(dir, dir / "idx");
+inline dstd::UniquePtr<TraceIndex> index_over(const dstd::Path& dir,
+                                              std::size_t max_concurrent = 8) {
+    auto index =
+        dstd::make_unique<TraceIndex>(dir, dir / "idx", max_concurrent);
     Runtime rt(4);
     auto task = coro::with_scope(
         [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {
@@ -39,10 +41,11 @@ inline dstd::UniquePtr<TraceIndex> index_over(const dstd::Path& dir) {
 /// `content` written as the one trace file of `dir`, then indexed. Discovery
 /// lists .pfw.gz files only.
 inline dstd::UniquePtr<TraceIndex> build_index(dstd::StringView content,
-                                               const dstd::Path& dir) {
+                                               const dstd::Path& dir,
+                                               std::size_t max_concurrent = 8) {
     REQUIRE(dstd::fs::create_directories(dir).has_value());
     gzip_member_helpers::write_single_member(dir / "trace.pfw.gz", content);
-    return index_over(dir);
+    return index_over(dir, max_concurrent);
 }
 
 /// Sends a request to `router` and returns the response.

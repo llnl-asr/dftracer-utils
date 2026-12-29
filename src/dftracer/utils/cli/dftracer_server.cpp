@@ -19,9 +19,11 @@
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
@@ -47,8 +49,8 @@ class ServerArgParse : public cli::ArgParse {
     std::uint16_t port = 8080;
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
-    std::size_t member_cache_size = 1024ull * 1024 * 1024;  // 1 GB
-    std::uint64_t timeout_seconds = 0;                      // 0 = no timeout
+    std::size_t member_cache_size = 0;
+    std::uint64_t timeout_seconds = 0;  // 0 = no timeout
     double timeout_raw = 0;
 
     explicit ServerArgParse(cli::ArgParser& p) : ArgParse(p) {
@@ -98,8 +100,11 @@ class ServerArgParse : public cli::ArgParse {
             member_cache_size, {"--member-cache-size"},
             "Decoded gzip members retained to share across concurrent "
             "queries (0 disables retention but still coalesces in-flight "
-            "decodes). Accepts units, e.g. 512MB, 2GB; default: 1GB",
-            dstd::to_string(1024ull * 1024 * 1024));
+            "decodes). Accepts units, e.g. 512MB, 2GB; default: a quarter of "
+            "the memory budget, at most 1GB",
+            dstd::to_string(std::min<std::size_t>(
+                1024ull * 1024 * 1024,
+                memory::detail::Manager::get().budget() / 4)));
 
         parser().seconds(
             timeout_raw, {"--timeout"},

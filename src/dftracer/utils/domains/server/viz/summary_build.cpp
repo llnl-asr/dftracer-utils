@@ -29,6 +29,8 @@
 #include <dftracer/utils/json/json_doc_guard.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/record_parser.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/schema.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
@@ -107,34 +109,48 @@ void merge_cell(VizSummary::Cell& dst, const VizSummary::Cell& src) {
     }
 }
 
+using KeyedCells = dstd::Vector<dstd::Pair<std::uint64_t, VizSummary::Cell>>;
+
+std::uint64_t cell_key(std::uint32_t lane, std::uint64_t bucket) {
+    return (static_cast<std::uint64_t>(lane) << 32) | bucket;
+}
+
+// The key of the bucket 4^`steps` times wider that holds the bucket of `key`.
+std::uint64_t wider_key(std::uint64_t key, unsigned steps) {
+    return cell_key(static_cast<std::uint32_t>(key >> 32),
+                    (key & 0xFFFFFFFFULL) >> (2 * steps));
+}
+
+// Folds sorted cells into buckets 4^`steps` times wider, in place. The order
+// stays because the lane is in the high bits.
+void fold_sorted(KeyedCells& cells, unsigned steps) {
+    std::size_t out = 0;
+    for (const auto& [key, cell] : cells) {
+        const std::uint64_t k = wider_key(key, steps);
+        if (out > 0 && cells[out - 1].first == k)
+            merge_cell(cells[out - 1].second, cell);
+        else
+            cells[out++] = {k, cell};
+    }
+    cells.resize(out);
+}
+
+void sort_by_key(KeyedCells& cells) {
+    std::sort(cells.begin(), cells.end(),
+              [](const auto& x, const auto& y) { return x.first < y.first; });
+}
+
 // One worker's sparse cells at the finest level, keyed by lane and bucket.
 // `demote` coarsens the whole accumulator by 4x when it outgrows its budget;
 // since every level is an exact 4:1 fold of the one below, workers can sit at
 // different depths and still merge.
 struct FineAcc {
-    dstd::HashMap<std::uint64_t, std::uint32_t> slot;
-    dstd::Vector<std::uint64_t> keys;
-    dstd::Vector<VizSummary::Cell> cells;
+    dstd::HashMap<std::uint64_t, VizSummary::Cell> cells;
     unsigned demote = 0;
-
-    static std::uint64_t key_of(std::uint32_t lane, std::uint64_t bucket) {
-        return (static_cast<std::uint64_t>(lane) << 32) | bucket;
-    }
 
     void add(std::uint32_t lane, std::uint64_t bucket, double dur,
              std::uint32_t name_id) {
-        std::uint64_t k = key_of(lane, bucket >> (2 * demote));
-        auto it = slot.find(k);
-        std::uint32_t i;
-        if (it != slot.end()) {
-            i = it->second;
-        } else {
-            i = static_cast<std::uint32_t>(cells.size());
-            slot.emplace(k, i);
-            keys.push_back(k);
-            cells.emplace_back();
-        }
-        auto& c = cells[i];
+        auto& c = cells[cell_key(lane, bucket >> (2 * demote))];
         c.count += 1;
         c.total += static_cast<std::uint64_t>(dur < 0 ? 0 : dur);
         std::uint32_t d = dur >= 4294967295.0
@@ -147,35 +163,45 @@ struct FineAcc {
     }
 
     void coarsen() {
+        KeyedCells flat = std::move(cells).extract();
+        sort_by_key(flat);
+        fold_sorted(flat, 1);
+        cells.replace(std::move(flat));
         ++demote;
-        dstd::HashMap<std::uint64_t, std::uint32_t> ns;
-        dstd::Vector<std::uint64_t> nk;
-        dstd::Vector<VizSummary::Cell> nc;
-        ns.reserve(keys.size() / 2);
-        for (std::size_t i = 0; i < keys.size(); ++i) {
-            std::uint64_t k = key_of(static_cast<std::uint32_t>(keys[i] >> 32),
-                                     (keys[i] & 0xFFFFFFFFULL) >> 2);
-            auto it = ns.find(k);
-            if (it == ns.end()) {
-                ns.emplace(k, static_cast<std::uint32_t>(nc.size()));
-                nk.push_back(k);
-                nc.push_back(cells[i]);
-            } else {
-                merge_cell(nc[it->second], cells[i]);
-            }
-        }
-        slot = std::move(ns);
-        keys = std::move(nk);
-        cells = std::move(nc);
     }
 };
+
+// Bytes at the peak of a build: a cell sits in a hash table with room to grow,
+// then in the merge next to its level. A counter bucket has three values in the
+// shared lists and three in the level.
+constexpr std::size_t CELL_BYTES = 96;
+constexpr std::size_t COUNTER_BUCKET_BYTES = 6 * sizeof(double);
+constexpr std::size_t FULL_BUILD_BYTES =
+    VizSummary::MAX_FINE_CELLS * CELL_BYTES +
+    VizSummary::MAX_FINE_BUCKETS * COUNTER_BUCKET_BYTES;
+constexpr std::size_t MIN_BUILD_BYTES = FULL_BUILD_BYTES / 64;
+
+// The part of a full build that half of the memory budget has room for now.
+// The cell and bucket limits shrink by it, so a small budget gives wider
+// buckets and never fewer events. Many lanes can take more, as level 0 keeps
+// MIN_BUCKETS_PER_LANE. The reservation is given back, as the heap counts.
+double build_share() {
+    std::size_t bytes =
+        std::min(memory::detail::Manager::get().budget() / 2, FULL_BUILD_BYTES);
+    while (bytes > MIN_BUILD_BYTES &&
+           !memory::detail::current_pool().try_reserve(bytes))
+        bytes /= 2;
+    return static_cast<double>(std::max(bytes, MIN_BUILD_BYTES)) /
+           static_cast<double>(FULL_BUILD_BYTES);
+}
 
 struct SumBuild {
     explicit SumBuild(const TraceFields& f) : fields(f) {}
     const TraceFields& fields;
-    std::size_t nb = 0;       // level 0 (counter grid)
+    std::size_t nb = 0;         // level 0 (counter grid)
     double bucket_us = 1;
-    std::size_t nb_fine = 0;  // finest level, before any coarsening
+    unsigned extra_levels = 0;  // levels below level 0
+    std::size_t nb_fine = 0;    // finest level, before any coarsening
     double fine_bucket_us = 1;
     // Only events at least this wide are kept whole in `long_evs`; narrower
     // ones fold into cells and a request finds them by scanning back at most
@@ -258,6 +284,8 @@ struct SumBuild {
     // VizSummary::long_events).
     dstd::Vector<dstd::Vector<VizSummary::AppSpan>> long_evs;
     dstd::Vector<std::size_t> long_outside;  // per worker, in long_evs
+    // Per worker, at least the width of each long event that went to a cell.
+    dstd::Vector<double> long_dropped;
 
     // Per-worker column discovery: distinct column names, and the event names
     // already harvested (schema is per event name).
@@ -379,8 +407,7 @@ struct SumBuild {
         auto bucket = rel <= 0 ? 0 : static_cast<std::uint64_t>(rel);
         if (bucket >= nb_fine) bucket = nb_fine - 1;
         acc.add(lane, bucket, dur, name_id);
-        while (acc.cells.size() > fine_cell_cap &&
-               acc.demote < VizSummary::EXTRA_LEVELS)
+        while (acc.cells.size() > fine_cell_cap && acc.demote < extra_levels)
             acc.coarsen();
     }
 
@@ -410,6 +437,9 @@ struct SumBuild {
                 return a.end - a.begin > x.end - x.begin;
             });
         for (auto it = keep; it != lv.end(); ++it) {
+            long_dropped[w] = std::max(
+                long_dropped[w],
+                static_cast<double>(it->end - it->begin) + listed_error(*it));
             auto lane = get_lane(w, it->pid, it->tid);
             if (lane != NO_LANE)
                 fold_cell(w, lane, static_cast<double>(it->begin),
@@ -808,17 +838,18 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         if (over) {
             outside = false;
             to_cell = true;
+            b.long_dropped[w] = std::max(b.long_dropped[w], dur);
         }
     }
     if (!to_cell && ((dur >= b.enc_threshold_us && dur > 0) || outside)) {
         // Wide enough to enclose many windows: keep it whole so a deep zoom can
         // find it without an unbounded scan back. Narrower events fold into
         // cells (and a request finds them with a short scan back).
-        b.push_long(
-            w,
-            VizSummary::AppSpan{saturate_u64(ts), saturate_u64(ts + dur), pid,
-                                tid, name_id, dstd::String(event)},
-            outside);
+        b.push_long(w,
+                    VizSummary::AppSpan{saturate_u64(ts),
+                                        saturate_u64(ts + std::max(0.0, dur)),
+                                        pid, tid, name_id, dstd::String(event)},
+                    outside);
     } else {
         auto lane = b.get_lane(w, pid, tid);
         if (lane != SumBuild::NO_LANE) b.fold_cell(w, lane, ts, dur, name_id);
@@ -943,8 +974,12 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         }
     }
 
+    const double share = build_share();
+    const auto scaled = [share](std::size_t full) {
+        return static_cast<std::size_t>(static_cast<double>(full) * share);
+    };
     std::size_t est_lanes = std::max<std::size_t>(1, index.file_count()) * 8;
-    std::size_t nb = VizSummary::MAX_CELLS / est_lanes;
+    std::size_t nb = scaled(VizSummary::MAX_CELLS) / est_lanes;
     nb = std::clamp(nb, VizSummary::MIN_BUCKETS_PER_LANE,
                     VizSummary::MAX_BUCKETS_PER_LANE);
     // The finest level is 4^EXTRA_LEVELS times nb. Buckets under 1 us hold
@@ -968,7 +1003,11 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     b.outside_cap = VizSummary::MAX_LONG_EVENTS / 4;
     b.bucket_us = span / static_cast<double>(nb);
     b.max_lanes = VizSummary::MAX_LANES;
-    b.nb_fine = nb << (2 * VizSummary::EXTRA_LEVELS);
+    b.extra_levels = VizSummary::EXTRA_LEVELS;
+    while (b.extra_levels > 0 &&
+           (nb << (2 * b.extra_levels)) > scaled(VizSummary::MAX_FINE_BUCKETS))
+        --b.extra_levels;
+    b.nb_fine = nb << (2 * b.extra_levels);
     b.fine_bucket_us = span / static_cast<double>(b.nb_fine);
     // Whole-run enclosers span >= 1/K of the trace: there are at most ~K of
     // them per lane per depth, so the list stays bounded with no quota.
@@ -979,14 +1018,15 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     b.cwrite = dstd::Vector<std::atomic<double>>(b.nb_fine);
     b.cops = dstd::Vector<std::atomic<double>>(b.nb_fine);
     b.fine_cell_cap =
-        std::max<std::size_t>(1, VizSummary::MAX_FINE_CELLS / slots);
+        std::max<std::size_t>(1, scaled(VizSummary::MAX_FINE_CELLS) / slots);
     b.long_cap = std::max<std::size_t>(2, VizSummary::MAX_LONG_EVENTS / slots);
-    [&](auto&... v) { (v.resize(slots), ...); }(
-        b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
-        b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
-        b.app_end, b.cm_app, b.long_evs, b.long_outside, b.cols, b.col_seen,
-        b.name_cat, b.io_fh, b.procs, b.forks, b.hh_parts, b.c_series,
-        b.agg_window, b.pid_last);
+    [&](auto&... v) {
+        (v.resize(slots), ...);
+    }(b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
+      b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
+      b.app_end, b.cm_app, b.long_evs, b.long_outside, b.long_dropped, b.cols,
+      b.col_seen, b.name_cat, b.io_fh, b.procs, b.forks, b.hh_parts, b.c_series,
+      b.agg_window, b.pid_last);
 
     const auto scanned =
         co_await views::View::from_files(to_view_files(files))
@@ -1022,7 +1062,6 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
                 summary->agg_interval_by_pid.insert_or_assign(pid, us);
     }
     summary->names = std::move(b.names);
-    summary->long_threshold_us = b.enc_threshold_us;
     summary->fine_bucket_us = b.fine_bucket_us;
 
     // Merge per-worker ph=2 samples by series key into sparse, ascending
@@ -1082,13 +1121,20 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     // the budget (the enc_threshold keep-rule already bounds this in practice).
     b.keep_widest_long(0, b.long_evs[0], VizSummary::MAX_LONG_EVENTS);
     summary->long_events = std::move(b.long_evs[0]);
+    // A request trusts the list for every event at least this wide.
+    const double dropped =
+        *std::max_element(b.long_dropped.begin(), b.long_dropped.end());
+    summary->long_threshold_us =
+        dropped > 0
+            ? std::max(b.enc_threshold_us,
+                       std::nextafter(dropped,
+                                      std::numeric_limits<double>::infinity()))
+            : b.enc_threshold_us;
 
     // Workers that outgrew their cell budget coarsened independently; the
     // merged pyramid can only be as fine as the coarsest of them.
     unsigned demote = 0;
     for (auto& acc : b.fine) demote = std::max(demote, acc.demote);
-    for (auto& acc : b.fine)
-        while (acc.demote < demote) acc.coarsen();
     std::sort(summary->long_events.begin(), summary->long_events.end(),
               [](const VizSummary::AppSpan& a, const VizSummary::AppSpan& x) {
                   return a.begin < x.begin;
@@ -1097,88 +1143,70 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     {
         std::size_t total = 0;
         for (auto& acc : b.fine) total += acc.cells.size();
-        dstd::Vector<dstd::Pair<std::uint64_t, VizSummary::Cell>> merged;
+        KeyedCells merged;
         merged.reserve(total);
         for (auto& acc : b.fine) {
-            for (std::size_t i = 0; i < acc.keys.size(); ++i)
-                merged.emplace_back(acc.keys[i], acc.cells[i]);
+            const KeyedCells part = std::move(acc.cells).extract();
+            const unsigned steps = demote - acc.demote;
             acc = FineAcc{};
+            for (const auto& [key, cell] : part)
+                merged.emplace_back(wider_key(key, steps), cell);
         }
-        std::sort(
-            merged.begin(), merged.end(),
-            [](const auto& x, const auto& y) { return x.first < y.first; });
+        sort_by_key(merged);
+        fold_sorted(merged, 0);
 
-        std::size_t nb_fine = b.nb_fine >> (2 * demote);
         // Counters were folded at the pre-coarsening resolution; bring them to
         // the merged one, then they ride the same 4:1 folds as the cells.
-        dstd::Vector<double> cread(nb_fine, 0.0), cwrite(nb_fine, 0.0),
-            cops(nb_fine, 0.0);
-        for (std::size_t i = 0; i < b.nb_fine; ++i) {
-            std::size_t j = i >> (2 * demote);
-            if (j >= nb_fine) j = nb_fine - 1;
-            cread[j] += b.cread[i].load(std::memory_order_relaxed);
-            cwrite[j] += b.cwrite[i].load(std::memory_order_relaxed);
-            cops[j] += b.cops[i].load(std::memory_order_relaxed);
-        }
+        std::size_t nb_level = b.nb_fine >> (2 * demote);
+        const auto take = [&](dstd::Vector<std::atomic<double>>& shared) {
+            dstd::Vector<double> out(nb_level, 0.0);
+            for (std::size_t i = 0; i < shared.size(); ++i)
+                out[i >> (2 * demote)] +=
+                    shared[i].load(std::memory_order_relaxed);
+            dstd::Vector<std::atomic<double>>().swap(shared);
+            return out;
+        };
+        const auto coarser = [&](dstd::Span<const double> finer) {
+            dstd::Vector<double> out(nb_level, 0.0);
+            for (std::size_t i = 0; i < finer.size(); ++i)
+                out[i >> 2] += finer[i];
+            return out;
+        };
 
-        for (std::size_t l = 0; l <= VizSummary::EXTRA_LEVELS - demote; ++l) {
-            if (l > 0) {
-                // Fold 4:1 into the next coarser level, in place: keys stay
-                // sorted because the lane stays in the high bits.
-                std::size_t out = 0;
-                for (std::size_t i = 0; i < merged.size(); ++i) {
-                    std::uint64_t k = (merged[i].first & ~0xFFFFFFFFULL) |
-                                      ((merged[i].first & 0xFFFFFFFFULL) >> 2);
-                    if (out > 0 && merged[out - 1].first == k) {
-                        merge_cell(merged[out - 1].second, merged[i].second);
-                    } else {
-                        merged[out] = merged[i];
-                        merged[out].first = k;
-                        ++out;
-                    }
-                }
-                merged.resize(out);
-                nb_fine >>= 2;
-                auto fold = [](dstd::Span<const double> src, std::size_t n) {
-                    dstd::Vector<double> dst(n, 0.0);
-                    for (std::size_t i = 0; i < src.size(); ++i) {
-                        std::size_t j = i >> 2;
-                        dst[j < n ? j : n - 1] += src[i];
-                    }
-                    return dst;
-                };
-                cread = fold(cread, nb_fine);
-                cwrite = fold(cwrite, nb_fine);
-                cops = fold(cops, nb_fine);
-            } else {
-                std::size_t out = 0;
-                for (std::size_t i = 0; i < merged.size(); ++i) {
-                    if (out > 0 && merged[out - 1].first == merged[i].first) {
-                        merge_cell(merged[out - 1].second, merged[i].second);
-                    } else {
-                        merged[out++] = merged[i];
-                    }
-                }
-                merged.resize(out);
-            }
-
+        for (unsigned l = 0; l <= b.extra_levels - demote; ++l) {
             VizSummary::Level level;
-            level.nbuckets = nb_fine;
-            level.bucket_us = span / static_cast<double>(nb_fine);
-            level.read_bytes = cread;
-            level.write_bytes = cwrite;
-            level.ops = cops;
+            if (l == 0) {
+                level.read_bytes = take(b.cread);
+                level.write_bytes = take(b.cwrite);
+                level.ops = take(b.cops);
+            } else {
+                fold_sorted(merged, 1);
+                nb_level >>= 2;
+                const auto& finer = summary->levels.back();
+                level.read_bytes = coarser(finer.read_bytes);
+                level.write_bytes = coarser(finer.write_bytes);
+                level.ops = coarser(finer.ops);
+            }
+            level.nbuckets = nb_level;
+            level.bucket_us = span / static_cast<double>(nb_level);
             level.lanes.resize(b.lane_keys.size());
             for (std::size_t i = 0; i < b.lane_keys.size(); ++i) {
                 level.lanes[i].pid = b.lane_keys[i].pid;
                 level.lanes[i].tid = b.lane_keys[i].tid;
             }
-            for (const auto& [k, cell] : merged) {
-                auto li = static_cast<std::size_t>(k >> 32);
-                if (li >= level.lanes.size()) continue;
-                level.lanes[li].buckets.push_back(
-                    static_cast<std::uint32_t>(k & 0xFFFFFFFFULL));
-                level.lanes[li].cells.push_back(cell);
+            for (std::size_t i = 0; i < merged.size();) {
+                const std::uint64_t li = merged[i].first >> 32;
+                std::size_t end = i;
+                while (end < merged.size() && merged[end].first >> 32 == li)
+                    ++end;
+                auto& lane = level.lanes[static_cast<std::size_t>(li)];
+                lane.buckets.reserve(end - i);
+                lane.cells.reserve(end - i);
+                for (; i < end; ++i) {
+                    lane.buckets.push_back(static_cast<std::uint32_t>(
+                        merged[i].first & 0xFFFFFFFFULL));
+                    lane.cells.push_back(merged[i].second);
+                }
             }
             summary->levels.push_back(std::move(level));
         }

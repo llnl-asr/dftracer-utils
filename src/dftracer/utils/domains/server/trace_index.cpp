@@ -301,17 +301,32 @@ namespace {
 // fingerprint, so a bump recomputes the stored viz results as well.
 constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 1;
 
-struct BufWriter {
-    dstd::String b;
-    void u32(std::uint32_t v) { b.append(reinterpret_cast<char*>(&v), 4); }
-    void u64(std::uint64_t v) { b.append(reinterpret_cast<char*>(&v), 8); }
+// Counts the bytes of a value, so a writer can take them in one block.
+struct ByteCounter {
+    std::size_t size = 0;
+    void append(dstd::StringView s) { size += s.size(); }
+};
+
+template <class Out>
+struct BasicBufWriter {
+    Out b;
+    void u32(std::uint32_t v) { raw(v); }
+    void u64(std::uint64_t v) { raw(v); }
     void i64(std::int64_t v) { u64(static_cast<std::uint64_t>(v)); }
-    void dbl(double v) { b.append(reinterpret_cast<char*>(&v), 8); }
+    void dbl(double v) { raw(v); }
     void str(dstd::StringView s) {
         u64(s.size());
         b.append(s);
     }
+
+   private:
+    template <class T>
+    void raw(const T& v) {
+        b.append(
+            dstd::StringView(reinterpret_cast<const char*>(&v), sizeof(v)));
+    }
 };
+using BufWriter = BasicBufWriter<dstd::String>;
 
 struct BufReader {
     const char* p;
@@ -367,7 +382,8 @@ struct BufReader {
     }
 };
 
-void write_group_rows(BufWriter& w,
+template <class Out>
+void write_group_rows(BasicBufWriter<Out>& w,
                       dstd::Span<const VizSummary::GroupRow> rows) {
     w.u64(rows.size());
     for (const auto& r : rows) {
@@ -393,7 +409,9 @@ bool read_group_rows(BufReader& r, dstd::Vector<VizSummary::GroupRow>& rows) {
     return r.ok;
 }
 
-void write_spans(BufWriter& w, dstd::Span<const VizSummary::AppSpan> spans) {
+template <class Out>
+void write_spans(BasicBufWriter<Out>& w,
+                 dstd::Span<const VizSummary::AppSpan> spans) {
     w.u64(spans.size());
     for (const auto& s : spans) {
         w.u64(s.begin);
@@ -420,7 +438,8 @@ bool read_spans(BufReader& r, dstd::Vector<VizSummary::AppSpan>& spans) {
     return r.ok;
 }
 
-void serialize_summary(BufWriter& w, const VizSummary& s) {
+template <class Out>
+void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
     w.u64(s.t_begin);
     w.u64(s.t_end);
     w.u64(s.nbuckets);
@@ -564,10 +583,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
         auto rvec_lvl = [&](dstd::Vector<double>& v) -> bool {
             std::uint64_t n = r.u64();
             std::uint64_t nonzero = r.u64();
-            constexpr std::uint64_t MAX_BUCKETS =
-                VizSummary::MAX_BUCKETS_PER_LANE
-                << (2 * VizSummary::EXTRA_LEVELS);
-            if (n != lv.nbuckets || n > MAX_BUCKETS || !r.fits(nonzero, 4 + 8))
+            if (n != lv.nbuckets || n > VizSummary::MAX_FINE_BUCKETS ||
+                !r.fits(nonzero, 4 + 8))
                 return false;
             v.assign(n, 0.0);
             for (std::uint64_t i = 0; i < nonzero; ++i) {
@@ -1208,9 +1225,10 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     // Changed with the meaning of the stored values, so no copy of an older
     // server is used. Such copies group files by the arg hash, name a window's
     // by hash, put near values in one lane, keep call tree times in the unit
-    // of the trace, keep rows with equal totals in no fixed order or count a
-    // file's view from the first time of all files.
-    w.str("fhash=path,lane=value,calltree=us,ties=key,origin=file");
+    // of the trace, keep rows with equal totals in no fixed order, count a
+    // file's view from the first time of all files or drop long events with no
+    // mark.
+    w.str("fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);
@@ -1432,9 +1450,15 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::persist_viz_summary() {
     if (viz_summary_state_.load(std::memory_order_acquire) != 2 ||
         !viz_summary_)
         co_return dstd::Result<void>{};
+    const auto write = [&](auto& w) {
+        w.str(folder_fingerprint());
+        serialize_summary(w, *viz_summary_);
+    };
+    BasicBufWriter<ByteCounter> counted;
+    write(counted);
     BufWriter w;
-    w.str(folder_fingerprint());
-    serialize_summary(w, *viz_summary_);
+    w.b.reserve(counted.b.size);
+    write(w);
 
     const dstd::Path store_path = viz_store_path(*this);
     auto opened = dftracer::utils::store::Store::open(store_path);
@@ -1443,8 +1467,8 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::persist_viz_summary() {
     if (!ns) co_return ns.error();
     const auto scope = viz_folder_scope(*this);
     auto batch = opened->batch(*ns, scope);
-    batch.put(dstd::ByteView(VIZ_SUMMARY_KEY),
-              dstd::ByteView(w.b.data(), w.b.size()));
+    batch.put_ref(dstd::ByteView(VIZ_SUMMARY_KEY),
+                  dstd::ByteView(w.b.data(), w.b.size()));
     const auto committed = co_await opened->commit(std::move(batch));
     if (!committed) co_return committed.error();
     co_return dstd::Result<void>{};

@@ -71,7 +71,7 @@ Server flags
      - Decompression checkpoint interval (bytes) for auto-indexing. Smaller
        gives finer zoom-in seeks at the cost of a larger index.
    * - ``--member-cache-size``
-     - ``1073741824`` (1 GB)
+     - a quarter of the memory budget, at most 1 GB
      - Bytes of decoded gzip members retained to share across concurrent
        queries. ``0`` disables retention.
    * - ``--executor-threads``
@@ -81,6 +81,23 @@ Server flags
      - ``0`` (disabled)
      - Shut the server down after this much uptime. Accepts units such as
        ``30s``, ``10m`` or ``1.5h``.
+
+Limit the memory
+----------------
+
+On the first start the server reads the traces and builds a summary that the timeline answers from.
+The size of that summary and of the decoded-member cache follows the memory budget, which is a third of the available memory unless you set it:
+
+.. code-block:: bash
+
+   DFTRACER_UTILS_MEM_BUDGET=512MB dftracer_server ./traces
+
+A small budget gives the summary wider time buckets, not fewer events.
+A deep zoom then reads the trace more often, so it takes longer.
+The budget is a target and not a hard limit.
+Each worker thread also holds the part of the trace it reads, and the summary keeps at least 4,096 time buckets for each traced thread.
+The summary is saved in the index with the detail it was built with.
+To get a finer one after you raise the budget, use a new ``--index-dir``.
 
 Security and access token
 -------------------------

@@ -390,12 +390,8 @@ static dstd::String serve_density_from_summary(
     for (const auto& sp : s.long_events) {
         if (has_pid && sp.pid != want_pid) continue;
         if (has_tid && sp.tid != want_tid) continue;
-        // A record of no length at the window's start still lies in it.
-        if (static_cast<double>(sp.begin) >= end_abs ||
-            (static_cast<double>(sp.end) <= begin_abs &&
-             static_cast<double>(sp.begin) < begin_abs))
-            continue;
-        if (static_cast<double>(sp.end - sp.begin) >= threshold)
+        if (!long_event_in(sp, begin_abs, end_abs, 0)) continue;
+        if (long_event_in(sp, begin_abs, end_abs, threshold))
             wide.push_back(&sp);
         else
             fold_span(sp);
@@ -660,12 +656,9 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // honoring it literally rescans everything before the window. Anything that
     // wide is already in the summary's long-event list, so take enclosers from
     // there and scan back only far enough to catch the ones too short to list.
-    // Only whole-run enclosers (>= half the span) are guaranteed complete in
-    // the summary's long-event list (compact_long exempts them from its
-    // per-bucket quota). Shorter enclosers the quota may have dropped, so the
-    // live scan back must reach them instead of trusting the list. All three
-    // uses below share this one threshold so there is no gap and no
-    // double-serve.
+    // The list is complete only for events at least `long_threshold_us` wide,
+    // so the live scan back must reach the shorter ones. All three uses below
+    // share this one threshold so there is no gap and no double-serve.
     const VizSummary* enc_summary = nullptr;
     double enc_threshold_native = 0;
     if (lookback > 0 && viz_summary_eligible(params, fields)) {
@@ -993,15 +986,13 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         const auto [has_pid, has_tid, want_pid, want_tid] =
             pid_tid_filter(params);
         for (const auto& sp : enc_summary->long_events) {
-            auto dur = static_cast<double>(sp.end - sp.begin);
-            // Shorter enclosers are caught by the live scan above; serving them
-            // here too would double them (and the quota may have dropped some).
-            if (dur < enc_threshold_native) continue;
-            if (static_cast<double>(sp.begin) >= begin ||
-                static_cast<double>(sp.end) <= begin)
-                continue;
             if (has_pid && sp.pid != want_pid) continue;
             if (has_tid && sp.tid != want_tid) continue;
+            // Shorter enclosers are caught by the live scan above; serving them
+            // here too would double them (and the quota may have dropped some).
+            if (!long_event_in(sp, begin, begin, enc_threshold_native))
+                continue;
+            auto dur = static_cast<double>(sp.end - sp.begin);
             if (dur > max_dur) max_dur = dur;
             big.push_back(sp.json);
             big_dur.push_back(dur);

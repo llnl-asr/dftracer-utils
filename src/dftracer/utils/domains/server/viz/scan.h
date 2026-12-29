@@ -465,10 +465,16 @@ inline ViewDefinition build_viz_view(const QueryParams& params, double begin,
     // concatenations).
     dstd::String dsl;
     dsl.reserve(128);
-    char numbuf[20];  // max digits of a uint64_t
-    auto append_u64 = [&](std::uint64_t v) {
+    char numbuf[32];  // room for any uint64_t or double
+    auto append_number = [&](double v) {
+        char* const last = numbuf + sizeof(numbuf);
+        // duql reads a whole number as an int64 and refuses a larger one. An
+        // exponent makes it a double.
+        const bool whole = v >= 0 && v < 0x1p63 && v == std::floor(v);
         dsl.append(numbuf,
-                   dstd::to_chars_u64(numbuf, numbuf + sizeof(numbuf), v));
+                   whole ? dstd::to_chars_u64(numbuf, last,
+                                              static_cast<std::uint64_t>(v))
+                         : dstd::to_chars_scientific(numbuf, last, v));
     };
     auto conjoin = [&dsl]() {
         if (!dsl.empty()) dsl += " and ";
@@ -476,12 +482,12 @@ inline ViewDefinition build_viz_view(const QueryParams& params, double begin,
 
     if (!fields.by_path) {
         dsl += "ts >= ";
-        append_u64(saturate_u64(begin));
+        append_number(begin);
         dsl += " and ts <= ";
-        append_u64(saturate_u64(end));
+        append_number(end);
         if (min_dur > 0) {
             dsl += " and dur >= ";
-            append_u64(saturate_u64(min_dur));
+            append_number(std::floor(min_dur));
         }
     } else if (min_dur > 0 && !fields.duration.empty()) {
         dsl += fields.duration;

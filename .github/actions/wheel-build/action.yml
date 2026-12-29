@@ -19,6 +19,9 @@ inputs:
   native:
     description: Where the native package that ships comes from, `build` (this wheel), `artifact` or `pypi`.
     default: build
+  tests:
+    description: The Python tests to run, `all` or only those marked `wheel`.
+    default: all
 
 runs:
   using: composite
@@ -72,8 +75,6 @@ runs:
       run: |
         for f in cmake ninja; do brew list --versions "$f" >/dev/null || brew install "$f"; done
 
-    # The tests run uvx. A Linux wheel is tested in the manylinux image, which
-    # has uv; a macOS wheel is tested on the runner.
     - name: Set up uv
       uses: astral-sh/setup-uv@v10.4.2
 
@@ -81,8 +82,8 @@ runs:
       uses: pypa/cibuildwheel@v4.4.0
       env:
         CIBW_BUILD: cp${{ inputs.python }}-*
-        # A wheel to publish is tested below, with the native package that ships.
-        CIBW_TEST_SKIP: ${{ inputs.publish == 'true' && '*' || '' }}
+        # The tests run below, with the native package that ships.
+        CIBW_TEST_SKIP: "*"
         CIBW_SKIP: "*-win32 *-manylinux_i686 *-musllinux_* *-manylinux_ppc64le *-manylinux_s390x"
         # build-dir is fixed, not build/{wheel_tag}: the path appears in the
         # compiler input, so one per Python version would never hit.
@@ -91,7 +92,7 @@ runs:
         CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}/.deps:/deps"
         # The container does not inherit the host env, so the version and the
         # cache settings must be passed in.
-        CIBW_ENVIRONMENT_PASS_LINUX: DFTRACER_UTILS_QUICK_TESTS SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS SCCACHE_BUCKET SCCACHE_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+        CIBW_ENVIRONMENT_PASS_LINUX: SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS SCCACHE_BUCKET SCCACHE_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
         CIBW_ENVIRONMENT_LINUX: >-
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS=$SETUPTOOLS_SCM_PRETEND_VERSION_FOR_DFTRACER_UTILS
           CMAKE_C_COMPILER_LAUNCHER=sccache CMAKE_CXX_COMPILER_LAUNCHER=sccache CMAKE_ASM_COMPILER_LAUNCHER=sccache
@@ -158,7 +159,6 @@ runs:
         scripts/ci/check_wheel_pair.sh "${{ inputs.python }}" dist/main/*.whl dist/native/*.whl
 
     - name: Run the Python tests with the pair
-      if: inputs.publish == 'true'
       shell: bash
       env:
         DFTRACER_UTILS_SKIP_PYLINT: "1"
@@ -169,7 +169,7 @@ runs:
         uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
         # The type tests check the source tree, which has no version file without a build.
         cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
-        .pair/bin/python scripts/run_python_tests.py tests/python -q
+        .pair/bin/python scripts/run_python_tests.py tests/python -q ${{ inputs.tests != 'all' && '--wheel' || '' }}
 
     - name: Upload the native wheel
       if: inputs.publish == 'true' && inputs.native == 'build'

@@ -39,6 +39,8 @@ from .jit_common import (
 
 pa = pytest.importorskip("pyarrow")
 
+pytestmark = pytest.mark.wheel
+
 
 @requires_cxx
 def test_jit_plan_duql_narrows_scan(tmp_path):

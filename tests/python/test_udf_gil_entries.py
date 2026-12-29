@@ -24,10 +24,13 @@ from dftracer.utils import dftracer_utils_ext as _ext  # noqa: E402
 
 from .common import valgrind_scale  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(_ext, "LazyFrame") or not hasattr(_ext, "udf_register_batch"),
-    reason="extension built without Arrow support",
-)
+pytestmark = [
+    pytest.mark.wheel,
+    pytest.mark.skipif(
+        not hasattr(_ext, "LazyFrame") or not hasattr(_ext, "udf_register_batch"),
+        reason="extension built without Arrow support",
+    ),
+]
 
 ROWS = 300_000
 TIMEOUT = 60

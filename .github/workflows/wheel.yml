@@ -20,6 +20,11 @@ on:
         required: false
         default: '["310","311","313","314","315"]'
         type: string
+      all-tests:
+        description: A JSON list of the Python versions whose wheel gets all Python tests, or empty for each. The others get the tests marked `wheel`.
+        required: false
+        default: ""
+        type: string
       publish:
         description: Build for PyPI, test each wheel with the native package that ships and upload it.
         required: false
@@ -71,6 +76,7 @@ jobs:
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
           native: ${{ inputs.publish && inputs.native-published && 'pypi' || 'build' }}
+          tests: ${{ (inputs.all-tests == '' || contains(fromJSON(inputs.all-tests), inputs.warm)) && 'all' || 'wheel' }}
 
   rest:
     needs: warm
@@ -99,3 +105,4 @@ jobs:
           sccache-secret-access-key: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
           publish: ${{ inputs.publish }}
           native: ${{ !inputs.publish && 'build' || inputs.native-published && 'pypi' || 'artifact' }}
+          tests: ${{ (inputs.all-tests == '' || contains(fromJSON(inputs.all-tests), matrix.python)) && 'all' || 'wheel' }}

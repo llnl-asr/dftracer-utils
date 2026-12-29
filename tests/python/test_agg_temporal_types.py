@@ -10,6 +10,8 @@ import dftracer.utils as dft
 from dftracer.utils import dftracer_utils_ext as ext
 from dftracer.utils._enums import DType
 
+pytestmark = pytest.mark.wheel
+
 VALUES = [10, 20, 30, 40, 50, 60]
 KEYS = ["a", "a", "b", "b", "a", "b"]
 UNIT_CODES = {"s": 0, "ms": 1, "us": 2, "ns": 3}

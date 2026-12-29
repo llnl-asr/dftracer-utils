@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """scripts/run_python_tests.py: each test runs once, and no failure is lost."""
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,7 +30,7 @@ def test_serial(pytestconfig):
 def run(folder, *args, other=True, serial=True, mark="pytest.mark.serial"):
     text = SUITE.replace("OTHER", str(other)).replace("SERIAL", str(serial))
     (folder / "test_suite.py").write_text(text.replace("MARK", mark))
-    (folder / "pytest.ini").write_text("[pytest]\nmarkers = serial\n")
+    (folder / "pytest.ini").write_text("[pytest]\nmarkers =\n  serial\n  wheel\n")
     done = subprocess.run(
         [sys.executable, SCRIPT, folder, "-q", "-p", "no:cacheprovider", *args],
         cwd=folder,
@@ -47,6 +48,30 @@ def test_the_serial_tests_run_after_the_others_and_alone(tmp_path):
 def test_a_mixed_run_holds_every_test_once(tmp_path):
     code, ran, _ = run(tmp_path, "--mixed")
     assert (code, sorted(ran)) == (0, ["other worker", "serial worker"])
+
+
+@pytest.mark.parametrize("mixed", [[], ["--mixed"]])
+def test_a_wheel_run_holds_only_the_marked_tests(tmp_path, mixed):
+    mark = "pytest.mark.serial\n@pytest.mark.wheel"
+    code, ran, _ = run(tmp_path, "--wheel", *mixed, mark=mark)
+    assert (code, ran) == ((0, ["serial worker"]) if mixed else (5, ["serial alone"]))
+
+
+def test_a_file_that_uses_threads_or_a_version_joins_the_wheel_run(tmp_path):
+    shutil.copy(Path(__file__).with_name("conftest.py"), tmp_path)
+    for name, line in {
+        "threads": "import threading",
+        "version": "old = pytest.__version__ < '3'",
+        "windows": "skip = sys.platform == 'win32'",
+        "plain": "pass",
+    }.items():
+        text = f"import pytest, sys\n{line}\ndef test_{name}(): pass\n"
+        (tmp_path / f"test_{name}.py").write_text(text)
+    command = [sys.executable, SCRIPT, tmp_path, "--wheel", "--mixed", "-v"]
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+    names = ["plain", "threads", "version", "windows"]
+    assert [n for n in names if f"::test_{n}" in done.stdout] == ["threads", "version"]
 
 
 @pytest.mark.parametrize("bad", ["other", "serial"])

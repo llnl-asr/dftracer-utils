@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 """Pytest configuration for dftracer-utils tests."""
 
+import functools
 import os
+import re
 import subprocess
 import tempfile
 
@@ -10,6 +12,17 @@ import pytest
 # Force an eager default runtime so tests are deterministic (the extension reads
 # this when it lazily builds the default runtime). Set before importing the ext.
 os.environ.setdefault("DFTRACER_UTILS_ELASTIC", "0")
+
+# A file that uses one of these can give another result on another wheel.
+_WHEEL = re.compile(
+    r"\b(threading|multiprocessing|concurrent\.futures|atexit|os\.fork|__version__|"
+    r"sys\.version_info|platform\.(system|machine)|sys\.platform(?! == .win32))"
+)
+
+
+@functools.cache
+def _is_wheel_file(path):
+    return _WHEEL.search(path.read_text(encoding="utf-8")) is not None
 
 
 def pytest_configure(config):
@@ -29,6 +42,12 @@ def pytest_configure(config):
         "markers",
         "serial: runs while no other test runs, also under pytest-xdist; for a "
         "test that measures peak memory, threads or time.",
+    )
+    config.addinivalue_line(
+        "markers",
+        "wheel: runs on every wheel, because the result can depend on the Python, the "
+        "platform, the installed files or a library version. A file that uses threads, "
+        "fork or such a version gets it by itself.",
     )
 
 
@@ -75,7 +94,11 @@ def pytest_runtest_makereport(item, call):
     return report
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if _is_wheel_file(item.path):
+            item.add_marker("wheel")
     if not os.environ.get("DFTRACER_UTILS_VALGRIND"):
         return
 

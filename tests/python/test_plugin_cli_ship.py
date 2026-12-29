@@ -18,6 +18,8 @@ import pytest
 
 from dftracer.utils import plugin_cli
 
+pytestmark = pytest.mark.wheel
+
 _HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
 
 

@@ -39,6 +39,7 @@ jobs:
       wheels: ${{ steps.tier.outputs.wheels }}
       native: ${{ steps.tier.outputs.native }}
       risky: ${{ steps.tier.outputs.risky }}
+      all-wheel-tests: ${{ steps.tier.outputs.all-wheel-tests }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -83,6 +84,17 @@ jobs:
               - 'tests/trace/**/*memory*'
               - 'cmake/**'
               - '.github/workflows/{test,sanitizers}.yml'
+            packaging:
+              - 'pyproject.toml'
+              - 'setup.py'
+              - 'VERSION'
+              - 'CMakeLists.txt'
+              - 'CMakePresets.json'
+              - 'scripts/ci/**'
+              - 'scripts/run_python_tests.py'
+              - '.github/actions/wheel-build/**'
+              - '.github/workflows/{ci,wheel}.yml'
+              - 'tests/python/{conftest,test_wheel_contents}.py'
       # A file matches only when it matches every pattern, so `native` is any
       # change outside the Python package, its tests and the docs.
       - uses: dorny/paths-filter@v4.0.3
@@ -105,6 +117,7 @@ jobs:
           WEB: ${{ steps.filter.outputs.web }}
           NATIVE: ${{ steps.native.outputs.native }}
           RISKY: ${{ steps.filter.outputs.risky }}
+          PACKAGING: ${{ steps.filter.outputs.packaging }}
         run: |
           if [ "$FULL" = true ]; then
             CODE=true WEB=true NATIVE=true RISKY=true
@@ -115,6 +128,8 @@ jobs:
           fi
           wheels=$CODE
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$FULL" != true ]; then wheels=false; fi
+          all_wheel_tests=$RISKY
+          if [ "$PACKAGING" = true ]; then all_wheel_tests=true; fi
           {
             echo "full=$FULL"
             echo "code=$CODE"
@@ -122,6 +137,7 @@ jobs:
             echo "wheels=$wheels"
             echo "native=$NATIVE"
             echo "risky=$RISKY"
+            echo "all-wheel-tests=$all_wheel_tests"
           } | tee -a "$GITHUB_OUTPUT"
 
   # The plugin ABI must not lose a line that a released tag published unless
@@ -264,6 +280,7 @@ jobs:
     with:
       os: ubuntu-22.04
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
+      all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310"]' }}
     secrets: inherit
@@ -277,6 +294,7 @@ jobs:
     with:
       os: ubuntu-22.04-arm
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
+      all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["315"]' }}
     secrets: inherit
@@ -301,6 +319,7 @@ jobs:
     with:
       os: macos-15
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
+      all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
     secrets: inherit
 

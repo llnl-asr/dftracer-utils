@@ -33,6 +33,8 @@ from .test_table_io import (  # noqa: E402
     save_table,
 )
 
+pytestmark = pytest.mark.wheel
+
 REFUSED = [
     ("phase", ("any",)),
     ("time_range", (0, 10)),

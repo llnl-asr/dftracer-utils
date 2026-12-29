@@ -64,11 +64,8 @@ class RunLoop final : public Executor {
         return &timer_service_;
     }
 
-    detail::ParkNode* park(void* waiter,
-                           detail::ParkCancelFn cancel) noexcept override {
-        return parked_.park(waiter, cancel);
-    }
-    void unpark(detail::ParkNode* n) noexcept override { parked_.unpark(n); }
+    void park(detail::ParkNode& n) noexcept override { parked_.park(n); }
+    void unpark(detail::ParkNode& n) noexcept override { parked_.unpark(n); }
     void wake_cancelled() noexcept override {
         if (parked_.cancel_requested_waiters()) detail::sweep_later(this);
     }

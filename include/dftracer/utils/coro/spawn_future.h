@@ -54,14 +54,10 @@ struct SharedState {
     dstd::Optional<dstd::Error> error;
     /// The spawned task stopped and gave no result. Written before DONE.
     bool stopped{false};
-    /// The task that waits, so a stop of the spawn can stop it. Written before
-    /// the waiter publishes itself.
-    detail::ParkOwner waiter_owner;
-    /// The registry entry of the waiter and the executor that holds it.
-    /// Written before the waiter publishes itself. The side that wakes the
-    /// waiter owns them from then on.
-    detail::ParkNode* waiter_park{nullptr};
-    Executor* waiter_executor{nullptr};
+    /// The registry entry of the waiter. Its owner is the task that waits, so a
+    /// stop of the spawn can stop it. Written before the waiter publishes
+    /// itself. The side that wakes the waiter owns it from then on.
+    detail::ParkNode waiter_park;
     Executor* executor{nullptr};
     dstd::SharedPtr<std::atomic<bool>> cancel_token;
     /// Cancels a task spawned by a @ref Scope, which reads it at its waits.
@@ -113,19 +109,14 @@ struct SharedState {
             // prev is a waiting coroutine handle address.
             auto waiter = std::coroutine_handle<>::from_address(
                 reinterpret_cast<void*>(prev));
-            if (stopped || error) {
-                // The entry names the waiter's frame, which the stop can free
-                // while this future still lives.
-                if (waiter_park) {
-                    waiter_executor->unpark(waiter_park);
-                    waiter_park = nullptr;
-                }
-                if (error) {
-                    detail::fail_or_continue(executor, waiter_owner, waiter,
-                                             std::move(*error));
-                } else {
-                    detail::stop_or_continue(executor, waiter_owner, waiter);
-                }
+            // The waiter leaves the registry on its executor, after the post.
+            if (error) {
+                detail::fail_or_continue(waiter_park.executor, waiter_park,
+                                         waiter_park.owner, waiter,
+                                         std::move(*error));
+            } else if (stopped) {
+                detail::stop_or_continue(waiter_park.executor, waiter_park,
+                                         waiter_park.owner, waiter);
             } else {
                 detail::post_resumption(executor, waiter);
             }
@@ -164,9 +155,7 @@ class SpawnFuture {
     SpawnFuture& operator=(const SpawnFuture&) = delete;
 
     ~SpawnFuture() {
-        if (state_ && state_->waiter_park) {
-            state_->waiter_executor->unpark(state_->waiter_park);
-        }
+        if (state_) state_->waiter_park.leave();
     }
 
     // ====================================================================
@@ -182,15 +171,11 @@ class SpawnFuture {
     /// by shutdown, and its scope still joins it.
     bool await_suspend(std::coroutine_handle<> awaiting) noexcept {
         handle_ = awaiting;
-        state_->waiter_owner = detail::current_park_owner();
-        executor_ = detail::resume_executor_for(state_->executor);
+        detail::ParkNode& park = state_->waiter_park;
         // Registered before the flag publishes the waiter: once it does, the
         // spawn may resume the frame on another thread at any moment.
-        state_->waiter_executor = executor_;
-        if (executor_) {
-            state_->waiter_park = executor_->park(
-                this, &detail::cancel_parked_thunk<SpawnFuture>);
-        }
+        park.park(detail::resume_executor_for(state_->executor), this,
+                  &detail::cancel_parked_thunk<SpawnFuture>);
         auto addr = reinterpret_cast<std::uintptr_t>(awaiting.address());
         auto expected = SharedState<T>::EMPTY;
         // If the CAS fails the state is already DONE: do not suspend.
@@ -199,14 +184,13 @@ class SpawnFuture {
                                                  std::memory_order_acquire)) {
             return true;
         }
-        if (state_->waiter_park) executor_->unpark(state_->waiter_park);
-        state_->waiter_park = nullptr;
+        park.leave();
         if (state_->error) {
-            return detail::fail_task(executor_, nullptr, state_->waiter_owner,
+            return detail::fail_task(park.executor, park.owner,
                                      std::move(*state_->error));
         }
         if (state_->stopped) {
-            return detail::stop_task(executor_, nullptr, state_->waiter_owner);
+            return detail::stop_task(park.executor, park.owner);
         }
         return false;
     }
@@ -216,8 +200,8 @@ class SpawnFuture {
         if (state_->flag.compare_exchange_strong(
                 expected, SharedState<T>::CANCELLED, std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
-            cancelled_ = true;
-            detail::stop_or_resume(executor_, state_->waiter_park, handle_);
+            state_->waiter_park.cancelled = true;
+            detail::stop_or_resume(state_->waiter_park, handle_);
             return false;
         }
         // Registered, and await_suspend() publishes the waiter next.
@@ -225,11 +209,7 @@ class SpawnFuture {
     }
 
     T await_resume() {
-        if (state_->waiter_park) {
-            executor_->unpark(state_->waiter_park);
-            state_->waiter_park = nullptr;
-        }
-        if (cancelled_) detail::cancelled_unstoppable("future wait");
+        state_->waiter_park.end_wait("future wait");
         if (state_->stopped) detail::cancelled_unstoppable("a stopped future");
         if (state_->error) {
             dstd::fatal(
@@ -258,8 +238,6 @@ class SpawnFuture {
    private:
     dstd::SharedPtr<SharedState<T>> state_;
     std::coroutine_handle<> handle_{};
-    Executor* executor_ = nullptr;
-    bool cancelled_ = false;
 };
 
 }  // namespace dftracer::utils::coro

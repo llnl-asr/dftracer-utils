@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -65,6 +66,10 @@ constexpr std::size_t RECORD_ITEM_BUDGET = 72;
 constexpr std::size_t FILE_STAT_BUDGET = 40;
 // Lives in the frame of each task that awaits I/O.
 constexpr std::size_t IO_OP_BUDGET = 80;
+// Lives in each waiter that a cancel can wake, in place of a heap block for
+// each suspend: the callback with its argument, the executor, the task that
+// waits, two links and two flags.
+constexpr std::size_t PARK_NODE_BUDGET = 8 * sizeof(void*);
 // A flow collection of a YAML text holds one entry per scalar and container,
 // so the entry stays at 12 bytes: a 32-bit offset or skip index, a 32-bit
 // length and a kind with its flags.
@@ -80,6 +85,7 @@ constexpr std::size_t DATAFRAME_BUDGET = 2 * sizeof(dstd::Vector<void*>) + 8;
 
 static_assert(within<dftu_series, SERIES_BUDGET, 8>());
 static_assert(within<runtime::io::IoOp, IO_OP_BUDGET, 8>());
+static_assert(within<coro::detail::ParkNode, PARK_NODE_BUDGET, 8>());
 static_assert(within<dataframe::DataType, DATA_TYPE_BUDGET, 8>());
 static_assert(within<dataframe::Field, FIELD_BUDGET, 8>());
 static_assert(within<dataframe::Morsel, MORSEL_BUDGET, 8>());
@@ -116,6 +122,7 @@ TEST_CASE("the layout budgets hold") {
     CHECK(sizeof(dftracer::utils::store::engine::RecordItem) <=
           RECORD_ITEM_BUDGET);
     CHECK(sizeof(dstd::fs::FileStat) <= FILE_STAT_BUDGET);
+    CHECK(sizeof(coro::detail::ParkNode) <= PARK_NODE_BUDGET);
     CHECK(sizeof(yaml::TapeEntry) <= TAPE_ENTRY_BUDGET);
     CHECK(sizeof(yaml::LineEntry) <= LINE_ENTRY_BUDGET);
     CHECK(sizeof(yaml::Value) <= YAML_VALUE_BUDGET);

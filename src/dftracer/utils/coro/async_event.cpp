@@ -6,7 +6,7 @@
 namespace dftracer::utils::coro {
 
 AsyncEvent::WaitAwaitable::~WaitAwaitable() {
-    if (park_) executor_->unpark(park_);
+    park_.leave();
     if (!queued_) return;
     std::lock_guard<std::mutex> lock(event_.mutex_);
     event_.remove_locked(this);
@@ -17,20 +17,15 @@ bool AsyncEvent::WaitAwaitable::suspend(std::coroutine_handle<> h,
     std::lock_guard<std::mutex> lock(event_.mutex_);
     if (event_.is_set()) return false;
     handle_ = h;
-    executor_ = executor;
     detail::fifo_push<&WaitAwaitable::next_>(event_.head_, event_.tail_, this);
     queued_ = true;
-    if (executor_) park_ = executor_->park(this, &cancel_thunk);
+    park_.park(executor, this, &cancel_thunk);
     return true;
 }
 
 void AsyncEvent::WaitAwaitable::await_resume() {
-    if (park_) {
-        executor_->unpark(park_);
-        park_ = nullptr;
-    }
     queued_ = false;
-    if (cancelled_) detail::cancelled_unstoppable("event wait");
+    park_.end_wait("event wait");
 }
 
 bool AsyncEvent::WaitAwaitable::cancel_thunk(void* self) noexcept {
@@ -40,9 +35,9 @@ bool AsyncEvent::WaitAwaitable::cancel_thunk(void* self) noexcept {
                                           std::try_to_lock);
         if (!lock) return true;
         if (!waiter->event_.remove_locked(waiter)) return false;
-        waiter->cancelled_ = true;
+        waiter->park_.cancelled = true;
     }
-    detail::stop_or_resume(waiter->executor_, waiter->park_, waiter->handle_);
+    detail::stop_or_resume(waiter->park_, waiter->handle_);
     return false;
 }
 
@@ -53,7 +48,7 @@ void AsyncEvent::set() {
         set_.store(true, std::memory_order_release);
         for (WaitAwaitable* waiter = head_; waiter;) {
             WaitAwaitable* next = waiter->next_;
-            wakes.add(waiter->handle_, waiter->executor_);
+            wakes.add(waiter->handle_, waiter->park_.executor);
             waiter->next_ = nullptr;
             waiter = next;
         }

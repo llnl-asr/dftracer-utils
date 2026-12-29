@@ -993,10 +993,10 @@ class AbortJob {
 };
 
 AbortJob run_abort(dstd::SharedPtr<GroupState> group, std::uint32_t rank,
-                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   coro::detail::ParkNode& park,
                    std::coroutine_handle<> handle) {
     (void)cancel_group(*group, rank);
-    coro::detail::stop_or_resume(&executor, park, handle);
+    coro::detail::stop_or_resume(park, handle);
     co_return;
 }
 
@@ -1057,10 +1057,10 @@ void peer_abort(const dstd::SharedPtr<Backend>& backend, std::uint64_t id,
 }
 
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
-                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   coro::detail::ParkNode& park,
                    std::coroutine_handle<> handle) noexcept {
-    AbortJob job = run_abort(group, rank, executor, park, handle);
-    executor.post(job.handle);
+    AbortJob job = run_abort(group, rank, park, handle);
+    park.executor->post(job.handle);
 }
 
 }  // namespace detail

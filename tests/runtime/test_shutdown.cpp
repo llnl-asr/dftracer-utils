@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/completion_latch.h>
 #include <dftracer/utils/coro/detail/coro.h>
+#include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/join_handle.h>
 #include <dftracer/utils/coro/reserve_async.h>
@@ -129,6 +130,18 @@ coro::CoroTask<void> stuck_child(Gate* gate) {
     co_await awaiter;
     co_return;
 }
+
+/// A wait that ignores a cancel, so a shutdown gives up on its frame.
+struct IgnoresCancel {
+    coro::detail::ParkNode node;
+
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) noexcept {
+        node.park(coro::Executor::current(), this,
+                  [](void*) noexcept { return false; });
+    }
+    void await_resume() noexcept { node.leave(); }
+};
 
 }  // namespace
 
@@ -350,6 +363,23 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         ::close(fds[0]);
         ::close(fds[1]);
     }
+}
+
+TEST_CASE("a frame that a shutdown gives up on outlives the pool") {
+    Probe probe;
+    auto wait = [&]() -> coro::CoroTask<void> {
+        IgnoresCancel stuck;
+        probe.entered.store(true);
+        co_await stuck;
+    };
+    coro::CoroTask<void> task = wait();
+    {
+        Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+        rt.executor()->post(task.handle());
+        wait_until_entered(probe);
+        shutdown_or_fail(rt);
+    }
+    CHECK_FALSE(task.handle().done());
 }
 
 TEST_CASE("a worker blocked as shutdown begins can wait for another worker") {

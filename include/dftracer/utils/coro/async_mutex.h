@@ -118,10 +118,6 @@ class AsyncMutexLockOperation {
     explicit AsyncMutexLockOperation(AsyncMutex& mutex) noexcept
         : mutex_(mutex) {}
 
-    ~AsyncMutexLockOperation() {
-        if (park_) executor_->unpark(park_);
-    }
-
     bool await_ready() const noexcept { return false; }
 
     bool await_suspend(std::coroutine_handle<> awaiter) noexcept {
@@ -138,7 +134,7 @@ class AsyncMutexLockOperation {
     [[gnu::noinline]] bool queue(std::coroutine_handle<> awaiter) noexcept {
         std::uint32_t s;
         awaiter_ = awaiter;
-        executor_ = detail::resume_executor_for(nullptr);
+        Executor* executor = detail::resume_executor_for(nullptr);
         bool acquired = false;
         {
             std::lock_guard<std::mutex> lock(mutex_.queue_mutex_);
@@ -163,18 +159,13 @@ class AsyncMutexLockOperation {
             }
             if (acquired) return false;
             mutex_.push_locked(this);
-            if (executor_) {
-                park_ = executor_->park(
-                    this,
-                    &detail::cancel_parked_thunk<AsyncMutexLockOperation>);
-            }
+            park_.park(executor, this,
+                       &detail::cancel_parked_thunk<AsyncMutexLockOperation>);
         }
         return true;
     }
 
-    void await_resume() {
-        detail::end_parked_wait(executor_, park_, "mutex lock");
-    }
+    void await_resume() { park_.end_wait("mutex lock"); }
 
     bool cancel_parked() noexcept {
         {
@@ -183,9 +174,9 @@ class AsyncMutexLockOperation {
             if (!lock) return true;
             if (!queued_) return false;
             mutex_.remove_locked(this);
-            park_->cancelled = true;
+            park_.cancelled = true;
         }
-        detail::stop_or_resume(executor_, park_, awaiter_);
+        detail::stop_or_resume(park_, awaiter_);
         return false;
     }
 
@@ -195,9 +186,8 @@ class AsyncMutexLockOperation {
     AsyncMutex& mutex_;
     AsyncMutexLockOperation* prev_ = nullptr;
     AsyncMutexLockOperation* next_ = nullptr;
-    Executor* executor_ = nullptr;
     std::coroutine_handle<> awaiter_;
-    detail::ParkNode* park_ = nullptr;
+    detail::ParkNode park_;
     bool queued_ = false;
 };
 
@@ -267,9 +257,9 @@ void AsyncMutex::unlock_contended() {
     // thread can drive. A waiter of this executor is posted too while an outer
     // unlock resumes one, else that unlock would not return as long as new
     // waiters come.
-    if (next->executor_ != nullptr &&
-        (t_handing_off || next->executor_ != Executor::current())) {
-        detail::post_resumption(next->executor_, next->awaiter_);
+    Executor* const home = next->park_.executor;
+    if (home != nullptr && (t_handing_off || home != Executor::current())) {
+        detail::post_resumption(home, next->awaiter_);
         return;
     }
     // `next` is off the queue, so its links are free to chain the hand-offs.

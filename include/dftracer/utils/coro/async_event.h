@@ -52,11 +52,9 @@ class AsyncEvent {
 
         AsyncEvent& event_;
         std::coroutine_handle<> handle_;
-        Executor* executor_{nullptr};
         WaitAwaitable* next_{nullptr};
-        detail::ParkNode* park_{nullptr};
+        detail::ParkNode park_;
         bool queued_{false};
-        bool cancelled_{false};
     };
 
     AsyncEvent() = default;

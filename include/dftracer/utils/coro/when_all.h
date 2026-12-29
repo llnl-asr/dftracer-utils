@@ -114,6 +114,12 @@ class WhenAllVectorAwaitable {
         : state_(dstd::make_shared<WhenAllVectorState<Awaitable>>(
               std::move(awaitables))) {}
 
+    WhenAllVectorAwaitable(WhenAllVectorAwaitable&&) noexcept = default;
+    WhenAllVectorAwaitable(const WhenAllVectorAwaitable&) = delete;
+    ~WhenAllVectorAwaitable() {
+        if (state_) state_->leave();
+    }
+
     /// Always return false: wrapper coroutines are launched in
     /// await_suspend, so we must always enter it.  If all sub-awaitables
     /// complete synchronously, await_suspend returns false (no suspend).
@@ -296,6 +302,12 @@ class WhenAllTupleAwaitable {
     explicit WhenAllTupleAwaitable(Awaitables&&... awaitables)
         : state_(dstd::make_shared<WhenAllTupleState<Awaitables...>>(
               std::forward<Awaitables>(awaitables)...)) {}
+
+    WhenAllTupleAwaitable(WhenAllTupleAwaitable&&) noexcept = default;
+    WhenAllTupleAwaitable(const WhenAllTupleAwaitable&) = delete;
+    ~WhenAllTupleAwaitable() {
+        if (state_) state_->leave();
+    }
 
     /// Always return false: wrapper coroutines are launched in
     /// await_suspend, so we must always enter it.  If all sub-awaitables

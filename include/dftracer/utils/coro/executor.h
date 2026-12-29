@@ -13,8 +13,7 @@
 namespace dftracer::utils::coro {
 
 namespace detail {
-struct ParkNode;
-using ParkCancelFn = bool (*)(void*) noexcept;
+class ParkNode;
 }  // namespace detail
 
 /// Executor - where coroutines get resumed.
@@ -53,17 +52,15 @@ class Executor {
     virtual bool runs_remote_wakeups() const noexcept { return true; }
 
     /// Registers a waiter suspended on an awaitable that only another party can
-    /// finish, so shutdown can cancel it. Register once the
-    /// waiter is queued and before its lock is released, and unpark() the
-    /// returned entry from await_resume. An awaitable whose lock a shutdown
-    /// takes registers before it locks and queues, and reads the owner's cancel
-    /// flag again once queued. The default returns null and the
-    /// waiter is never cancelled.
-    virtual detail::ParkNode* park(void* /*waiter*/,
-                                   detail::ParkCancelFn) noexcept {
-        return nullptr;
-    }
-    virtual void unpark(detail::ParkNode*) noexcept {}
+    /// finish, so shutdown can cancel it. The node is a member of the waiter
+    /// and stays registered until @ref unpark. Register once the
+    /// waiter is queued and before its lock is released, and leave from
+    /// await_resume. An awaitable whose lock a shutdown takes registers before
+    /// it locks and queues, and reads the owner's cancel flag again once
+    /// queued. By default the waiter is never cancelled. An override hands the
+    /// node to a registry, since only a node in a registry gets an @ref unpark.
+    virtual void park(detail::ParkNode&) noexcept {}
+    virtual void unpark(detail::ParkNode&) noexcept {}
 
     /// Wakes the parked waiters of tasks that were cancelled, as a cancelled
     /// wait. Call it after the cancel flag is set.

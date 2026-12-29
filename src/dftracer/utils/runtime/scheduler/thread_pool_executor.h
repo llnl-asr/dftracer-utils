@@ -344,11 +344,10 @@ class ThreadPoolExecutor final : public TaskExecutor {
     /// is in a blocking call.
     bool quiesce();
 
-    coro::detail::ParkNode* park(
-        void* waiter, coro::detail::ParkCancelFn cancel) noexcept override {
-        return park_registry_.park(waiter, cancel);
+    void park(coro::detail::ParkNode& n) noexcept override {
+        park_registry_.park(n);
     }
-    void unpark(coro::detail::ParkNode* n) noexcept override {
+    void unpark(coro::detail::ParkNode& n) noexcept override {
         park_registry_.unpark(n);
     }
     void wake_cancelled() noexcept override {

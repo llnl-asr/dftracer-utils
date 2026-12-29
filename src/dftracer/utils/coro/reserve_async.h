@@ -198,8 +198,6 @@ class ReserveAsync {
     ReserveAsync(memory::Pool& pool, std::size_t bytes,
                  Clock::time_point deadline) noexcept
         : pool_(&pool), bytes_(bytes), deadline_(deadline) {}
-    ReserveAsync(ReserveAsync&&) noexcept = default;
-    ReserveAsync& operator=(ReserveAsync&&) = delete;
     ReserveAsync(const ReserveAsync&) = delete;
     ReserveAsync& operator=(const ReserveAsync&) = delete;
 
@@ -215,7 +213,7 @@ class ReserveAsync {
             }
             state_->cancel_timer();
         }
-        if (park_) park_executor_->unpark(park_);
+        park_.leave();
     }
 
     bool await_ready() noexcept {
@@ -263,18 +261,14 @@ class ReserveAsync {
         }
         state_ = state;
         state->self = state;
-        park_executor_ = exec;
-        if (exec)
-            park_ =
-                exec->park(this, &detail::cancel_parked_thunk<ReserveAsync>);
+        park_.park(exec, this, &detail::cancel_parked_thunk<ReserveAsync>);
         // From the push on, a grant may resume the frame on another thread,
         // so only the local `state` is touched below.
         memory::Status pushed = state->node->push();
         if (pushed != memory::Status::Pending) {
             state->end_retry();
             state->self.reset();
-            if (park_) exec->unpark(park_);
-            park_ = nullptr;
+            park_.leave();
             return false;
         }
         state->listed.store(true, std::memory_order_release);
@@ -291,8 +285,7 @@ class ReserveAsync {
             state->end_retry();
             state->self.reset();
             setup_ = id.error();
-            if (park_) exec->unpark(park_);
-            park_ = nullptr;
+            park_.leave();
             return false;
         }
         state->timer.store(*id, std::memory_order_release);
@@ -312,10 +305,7 @@ class ReserveAsync {
     Result await_resume() {
         // Off its timers first: the unpark can end the timers' owner.
         if (state_) state_->cancel_timer();
-        if (park_) {
-            park_executor_->unpark(park_);
-            park_ = nullptr;
-        }
+        park_.leave();
         if (reserved_) return std::move(reserved_);
         if (setup_ != memory::Status::Ok) return dstd::Unexpected(setup_);
         if (!state_) return dstd::Unexpected(reserved_.status());
@@ -331,8 +321,7 @@ class ReserveAsync {
 
    private:
     dstd::SharedPtr<detail::ReserveWaitState> state_;
-    Executor* park_executor_ = nullptr;
-    detail::ParkNode* park_ = nullptr;
+    detail::ParkNode park_;
     memory::Pool* pool_;
     std::size_t bytes_;
     Clock::time_point deadline_;

@@ -30,7 +30,7 @@ namespace dftracer::utils::coro::detail {
 struct CompletionState {
     std::coroutine_handle<> awaiting_coroutine{};
     Executor* executor{nullptr};
-    ParkOwner owner;
+    ParkOwner owner{};
     CompletionLatch latch;
     /// A child stopped. Set before the child counts as done.
     std::atomic<bool> stopped{false};
@@ -70,53 +70,41 @@ struct CompletionState {
     /// and the frame stays suspended. False when the awaiter continues.
     bool end_early() noexcept {
         if (failed.load(std::memory_order_acquire)) {
-            return fail_task(executor, nullptr, owner, std::move(*error));
+            return fail_task(executor, owner, std::move(*error));
         }
-        return stop_wanted() && stop_task(executor, nullptr, owner);
+        return stop_wanted() && stop_task(executor, owner);
     }
 
     /// Continues the awaiter once its children are done: ends it as stopped or
-    /// with the error, or resumes it.
+    /// with the error, or resumes it. The awaiter leaves the registry on its
+    /// executor, after the post, so a driver always sees a parked wait or a
+    /// queued job.
     void continue_awaiter() noexcept {
         if (failed.load(std::memory_order_acquire)) {
-            if (park_) {
-                executor->unpark(park_);
-                park_ = nullptr;
-            }
-            fail_or_continue(executor, owner, awaiting_coroutine,
+            fail_or_continue(executor, park_, owner, awaiting_coroutine,
                              std::move(*error));
             return;
         }
         if (stop_wanted()) {
-            // The entry names the awaiter's frame, which the stop can free
-            // while the children still hold this state.
-            if (park_) {
-                executor->unpark(park_);
-                park_ = nullptr;
-            }
-            stop_or_continue(executor, owner, awaiting_coroutine);
+            stop_or_continue(executor, park_, owner, awaiting_coroutine);
             return;
         }
         resume_continuation(executor, awaiting_coroutine);
-    }
-
-    ~CompletionState() {
-        if (park_) executor->unpark(park_);
     }
 
     /// Called by await_suspend after deciding to suspend but before returning.
     void mark_suspended_and_check_completion() {
         // Children that are already done leave nothing to wait for, so the
         // registry is not touched.
-        if (executor && !latch.settled()) {
-            park_ = executor->park(this, &CompletionState::cancel_thunk);
+        if (!latch.settled()) {
+            park_.park(executor, this, &CompletionState::cancel_thunk);
         }
         const std::uint8_t before = latch.on_suspended();
         if (before &
             (CompletionLatch::BIT_COMPLETED | CompletionLatch::BIT_CANCELLED)) {
             if (!(before & CompletionLatch::BIT_COMPLETED)) {
-                cancelled_ = true;
-                stop_or_resume(executor, park_, awaiting_coroutine);
+                park_.cancelled = true;
+                stop_or_resume(park_, awaiting_coroutine);
                 return;
             }
             continue_awaiter();
@@ -127,17 +115,18 @@ struct CompletionState {
     /// the awaiter could not stop or fail and shutdown, a stopped child or a
     /// failed child resumed it.
     void finish_wait() {
-        if (park_) {
-            executor->unpark(park_);
-            park_ = nullptr;
-        }
         if (failed.load(std::memory_order_acquire)) {
             dstd::fatal(
                 "coro: a wait for failed tasks in a frame that cannot fail");
         }
-        if (cancelled_) cancelled_unstoppable("a wait for tasks");
+        park_.end_wait("a wait for tasks");
         if (stop_wanted()) cancelled_unstoppable("a wait for stopped tasks");
     }
+
+    /// For the end of the awaiter's frame, which a shutdown can destroy after
+    /// the post: the registry names the task of that frame, and a child can
+    /// hold this state longer.
+    void leave() noexcept { park_.leave(); }
 
     static bool cancel_thunk(void* self) noexcept {
         static_cast<CompletionState*>(self)->cancel_parked();
@@ -146,14 +135,13 @@ struct CompletionState {
 
     void cancel_parked() noexcept {
         if (latch.on_cancelled()) {
-            cancelled_ = true;
-            stop_or_resume(executor, park_, awaiting_coroutine);
+            park_.cancelled = true;
+            stop_or_resume(park_, awaiting_coroutine);
         }
     }
 
    private:
-    ParkNode* park_ = nullptr;
-    bool cancelled_ = false;
+    ParkNode park_;
 };
 
 /// Hands the children of a vector when_all / when_any to its wrapper

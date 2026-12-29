@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <coro/drive.h>
+#include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_mutex.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/when_any.h>
 #include <dftracer/utils/coro/yield.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
@@ -210,6 +212,20 @@ TEST_SUITE("UserExecutor") {
 
         CHECK(done.load());
         CHECK(calls.load() == 1);
+    }
+
+    TEST_CASE("a waiting frame outlives its post-only executor") {
+        coro::AsyncEvent event;
+        auto exec = dstd::make_unique<MiniExecutor>();
+        auto wait = [&]() -> coro::CoroTask<void> { co_await event.wait(); };
+        {
+            coro::CoroTask<void> task = wait();
+            exec->post(task.handle());
+            exec->run();
+            REQUIRE_FALSE(task.handle().done());
+            exec.reset();
+        }
+        event.set();
     }
 
     TEST_CASE(

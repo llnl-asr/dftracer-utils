@@ -1371,7 +1371,8 @@ PyMethodDef LazyFrame_methods[] = {
      "_reads_within(outer) -> LazyFrame whose source reads keep to the budget "
      "of `outer`."},
     {"auto_spill", lazy_noarg<&LazyFrame::auto_spill>, METH_NOARGS,
-     "auto_spill() -> LazyFrame with the spill budget at ~1/3 of memory."},
+     "auto_spill() -> LazyFrame with the spill budget at "
+     "DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of memory."},
     {"output_schema", LazyFrame_output_schema, METH_NOARGS,
      "output_schema() -> [(name, dtype id, time unit, timezone)] without "
      "running; the unit (0 s, 1 ms, 2 us, 3 ns) and the zone are those of "

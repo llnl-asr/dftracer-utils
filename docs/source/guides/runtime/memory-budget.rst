@@ -22,22 +22,18 @@ things during a run, both intermediate memory, never the returned result:
 - **Scan decode.** The bytes decompressed concurrently across worker slices are
   always held under the ceiling, so a large trace cannot OOM the box.
   This bound is always on.
-  With no explicit budget it defaults to a RAM fraction.
-  That is about one third of detected memory.
+  With no explicit budget it is ``DFTRACER_UTILS_MEM_BUDGET``, else half of detected memory.
   Detected memory is the cgroup limit, ``/proc/meminfo``, or the free and inactive pages on macOS.
   It is 1 GB where none can be read.
   A single unit larger than the whole ceiling still runs once the scan is otherwise idle rather than deadlocking.
   A scan that cannot make progress fails loudly instead of hanging.
-- **Group-map spill.** Set an explicit non-zero ``bytes`` and each worker's
-  aggregation group map spills to sorted temporary runs past that size.
-  The default ``0`` keeps the group map purely in memory without spilling,
-  while the scan-decode bound above still applies.
+- **Group-map spill.** Each worker's aggregation group map spills to sorted
+  temporary runs past its share of the budget.
+  The default ``0`` is ``DFTRACER_UTILS_MEM_BUDGET``, else about one third of available memory.
+  ``NO_SPILL_BUDGET`` keeps the group map in memory.
 
-``auto_spill()`` is the convenience form: it caps at roughly one third of
-available memory, enabling group-map spill at that size. Both are chainable and
-available on the Python viewer too. Pick an explicit ``memory_budget`` when an
-aggregation's distinct-group count is large enough to want spilling; leave it
-unset to rely on the always-on scan-decode default.
+``auto_spill()`` sets the default budget explicitly. Both are chainable and
+available on the Python viewer too.
 
 .. tab-set::
 

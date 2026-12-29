@@ -65,6 +65,8 @@ void expect_heaps(std::size_t heaps) noexcept;
 /// The budget the page heap keeps its backed bytes under when it maps. Zero
 /// until the manager has resolved its budget.
 std::size_t map_budget() noexcept;
+/// What process_budget() gives: the budget as it was asked for, 0 for none.
+void set_process_budget(std::size_t bytes) noexcept;
 void set_map_budget(std::size_t bytes) noexcept;
 
 /// No hard cap: a limit no charge ever meets.

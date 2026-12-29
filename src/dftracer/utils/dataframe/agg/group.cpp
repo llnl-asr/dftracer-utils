@@ -4234,6 +4234,9 @@ bool windows_pay(dstd::Span<const Series* const> keys,
     constexpr std::int64_t PART_ROWS = PROBE_ROWS / PROBE_PARTS;
     // Uneven steps, as even ones can meet the same keys of a repeated pattern.
     constexpr double GOLDEN_STEP = 0.6180339887498949;
+    const dstd::Result<memory::Reservation> object_room =
+        admit_tables(object_bytes(keys, values, specs));
+    if (!object_room) return true;
     Window w;
     const dstd::Result<memory::Reservation> state_room =
         admit_tables(agg_empty_bytes(specs));

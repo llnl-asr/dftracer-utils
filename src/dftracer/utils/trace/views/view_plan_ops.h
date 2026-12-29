@@ -102,7 +102,6 @@ ScanPlan agg_numeric_args(const ScanPlan& plan,
 ScanPlan memory_budget(const ScanPlan& plan, std::uint64_t bytes);
 ScanPlan count_scans(const ScanPlan& plan,
                      dstd::SharedPtr<ScanCounter> counter);
-ScanPlan auto_spill(const ScanPlan& plan);
 ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols);
 ScanPlan name_columns(const ScanPlan& plan,
                       dstd::Vector<dataframe::Field> columns,

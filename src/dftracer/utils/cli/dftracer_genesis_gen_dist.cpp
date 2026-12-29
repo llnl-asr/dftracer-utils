@@ -916,10 +916,10 @@ int run_distributed(GenDistArgParse& cli) {
     }
     // Ranks on one node share its memory, so an automatic budget is split
     // between them.
-    if (cli.memory.memory_budget == 0)
+    if (cli.memory.memory_budget == 0 && memory::process_budget() == 0)
         cli.memory.memory_budget = std::max<std::uint64_t>(
             memory::MIN_MEMORY_BUDGET_BYTES,
-            memory::resolve_spill_budget(0) / cli.comm_args.node().size());
+            memory::automatic_budget() / cli.comm_args.node().size());
     const Shard shard{rank, size};
     const dstd::Path part(dstd::fmt<"{}.{}.part">(cli.output, rank));
     Report report;

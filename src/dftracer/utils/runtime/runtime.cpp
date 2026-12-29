@@ -120,6 +120,7 @@ Runtime::Runtime(const ExecutorConfig& config,
     : threads_(resolve_threads(config.thread_count)),
       io_backend_(config.io_backend_type),
       io_batch_threshold_(config.io_batch_threshold) {
+    configure_memory_or_fatal();
     executor_ = start_executor(config, threads_);
     watchdog_ = std::move(watchdog);
     if (watchdog_) {

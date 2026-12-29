@@ -176,8 +176,9 @@ class Indexer:
                 evidence may use, in (0, 1], at least 8 MiB.
             auto_max_distinct: Per-chunk distinct cap for an auto string
                 field's bloom.
-            memory_budget: Bytes the build may hold at once; 0 is about a
-                third of available memory.
+            memory_budget: Bytes the build may hold at once; 0 is
+                ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available
+                memory.
             schema: A registered record schema id; None detects each file's.
             format: The reader of every file by name, "jsonl" or a registered
                 file format; None picks one per file by content.

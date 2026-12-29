@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/memory/arena.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -3936,6 +3937,60 @@ TEST_CASE("first settings read beside a change" * doctest::skip()) {
 TEST_CASE("the first settings read takes both values from one state") {
     CHECK(
         fresh_process::run("first settings read beside a change", 60000).ok());
+}
+
+TEST_CASE("a fork in a change to the automatic budget keeps it automatic") {
+    Config before = no_cap();
+    before.budget = 4 * MIB;
+    configure(before);
+    set_cap_probe(actor_probe);
+    {
+        Actor change;
+        change.start(CapProbe::SettingsBudget, 1, [] { configure(no_cap()); });
+        CHECK(change.is(Actor::PAUSED));
+        int status = memory_test::run_in_child([] {
+            if (process_budget() != 0) ::_exit(3);
+            if (Manager::get().budget() <= 4 * MIB) ::_exit(4);
+            ::_exit(0);
+        });
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+        change.finish();
+    }
+    set_cap_probe(nullptr);
+    CHECK(process_budget() == 0);
+}
+
+TEST_CASE("config never gives a mix of two changes") {
+    Config before = no_cap();
+    before.budget = 4 * MIB;
+    before.spill_headroom = MIB;
+    configure(before);
+    set_cap_probe(actor_probe);
+    Config got;
+    {
+        Actor change;
+        change.start(CapProbe::SettingsBudget, 1, [] {
+            Config after = no_cap();
+            after.budget = 8 * MIB;
+            after.spill_headroom = 2 * MIB;
+            configure(after);
+        });
+        CHECK(change.is(Actor::PAUSED));
+        std::atomic<bool> is_reading{false};
+        std::thread reader([&] {
+            is_reading.store(true, std::memory_order_release);
+            got = config();
+        });
+        while (!is_reading.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        change.finish();
+        reader.join();
+    }
+    set_cap_probe(nullptr);
+    CHECK(got.budget == 8 * MIB);
+    CHECK(got.spill_headroom == 2 * MIB);
+    configure(no_cap());
 }
 
 TEST_CASE("a waiter is never refused on a mix of old and new settings") {

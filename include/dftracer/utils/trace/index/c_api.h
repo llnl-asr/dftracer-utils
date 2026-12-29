@@ -48,8 +48,8 @@ typedef struct dftu_indexer_options {
      * "postings"); a count of 0 builds all four. */
     const char* const* extensions;
     uint32_t extension_count;
-    /** Bytes a build may hold at once; 0 = about a third of available
-     * memory, UINT64_MAX = unbounded. */
+    /** Bytes a build may hold at once; 0 = DFTRACER_UTILS_MEM_BUDGET, else
+     * about a third of available memory, UINT64_MAX = unbounded. */
     uint64_t memory_budget;
     /** A registered schema id; NULL or "" detects each file's schema. */
     const char* schema;

@@ -15,6 +15,8 @@ std::size_t compute_memory_budget(std::size_t user_override_bytes) {
     if (user_override_bytes > 0 &&
         user_override_bytes != memory::NO_SPILL_BUDGET)
         return user_override_bytes;
+    if (const std::uint64_t set = memory::process_budget(); set != 0)
+        return static_cast<std::size_t>(set);
     std::size_t avail = memory::detect_available_memory();
     std::size_t budget = avail * DEFAULT_MEMORY_BUDGET_FRACTION_PERCENT / 100;
     return std::max(budget, memory::MIN_MEMORY_BUDGET_BYTES);

@@ -4,6 +4,9 @@ unlinked file in DFTRACER_UTILS_SPILL_DIR and returns the unbudgeted values."""
 
 import os
 import resource
+import subprocess
+import sys
+import textwrap
 
 import pytest
 
@@ -79,3 +82,75 @@ def test_a_failed_spill_write_tells_the_cause_and_the_way_out(step, tmp_path, mo
     assert "DFTRACER_UTILS_SPILL_DIR" in text
     assert list(tmp_path.iterdir()) == []
     assert plan.collect(MORSEL).num_rows > 0
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_the_budget_of_the_process_is_the_budget_of_each_plan(step, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    bad = str(blocker / "sub")
+    script = textwrap.dedent(
+        """
+        import sys
+        import pyarrow as pa
+        from dftracer.utils import DataFrame
+
+        n = 200_000
+        frame = DataFrame.from_arrow(
+            pa.table({"i": [(x * 7919) % n for x in range(n)], "f": [x * 1.5 for x in range(n)]})
+        ).lazy()
+        plan = {
+            "collect": lambda lf: lf,
+            "sort": lambda lf: lf.sort("i"),
+            "group_by": lambda lf: lf.group_by("i").agg({"f": "sum"}),
+            "unique": lambda lf: lf.unique(subset=["f"]),
+        }[sys.argv[1]](frame)
+        try:
+            print("rows", plan.collect(10_000).num_rows)
+        except Exception as e:
+            print(type(e).__name__, e)
+        """
+    )
+
+    base = {k: v for k, v in os.environ.items() if k != "DFTRACER_UTILS_MEM_BUDGET"}
+    base["DFTRACER_UTILS_SPILL_DIR"] = bad
+
+    def run(**env):
+        return subprocess.run(
+            [sys.executable, "-I", "-c", script, step],
+            capture_output=True,
+            text=True,
+            env=base | env,
+            check=True,
+        ).stdout
+
+    assert run() == "rows 200000\n"
+    # The plan goes past 1 MiB, so it needs the directory that cannot be made.
+    said = run(DFTRACER_UTILS_MEM_BUDGET="1MiB")
+    assert bad in said
+    assert "DFTRACER_UTILS_SPILL_DIR" in said
+
+
+def test_a_plan_with_no_limit_keeps_the_plans_inside_it_in_memory(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    script = textwrap.dedent(
+        """
+        import pyarrow as pa
+        from dftracer.utils import DataFrame
+
+        n = 200_000
+        frame = DataFrame.from_arrow(pa.table({"i": [(x * 7919) % n for x in range(n)]})).lazy()
+        plan = frame.concat(frame.sort("i")).memory_budget(2**64 - 1)
+        print("rows", plan.collect().num_rows)
+        """
+    )
+    env = dict(
+        os.environ,
+        DFTRACER_UTILS_SPILL_DIR=str(blocker / "sub"),
+        DFTRACER_UTILS_MEM_BUDGET="1MiB",
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", script], capture_output=True, text=True, env=env, check=False
+    )
+    assert done.stdout == "rows 400000\n", done.stderr[-2000:]

@@ -18,7 +18,8 @@ namespace dftracer::utils::common {
 dstd::Result<memory::Config> memory_config_from_env();
 
 /**
- * Applies memory_config_from_env() to the memory library once per process.
+ * Applies memory_config_from_env() to the memory library once per process. A
+ * budget or cap that no variable names stays as memory::configure() set it.
  * Safe to call from every Runtime, the Python module init and each CLI main.
  * Later calls apply nothing and return the first call's result, so a bad value
  * fails every caller alike.

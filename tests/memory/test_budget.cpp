@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
 #include <doctest/doctest.h>
 
 #include <cstdint>
@@ -37,4 +38,25 @@ TEST_CASE("explicit values stay") {
     CHECK(memory::resolve_spill_budget(12345) == 12345);
     CHECK(memory::resolve_spill_budget(memory::MIN_MEMORY_BUDGET_BYTES / 2) ==
           memory::MIN_MEMORY_BUDGET_BYTES / 2);
+}
+
+TEST_CASE("auto follows the budget set for the process") {
+    constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
+    const memory::Config before = memory::config();
+    CHECK(memory::process_budget() == 0);
+    CHECK(before.budget == 0);
+
+    memory::Config config = before;
+    config.budget = 5 * MIB;
+    memory::configure(config);
+    CHECK(memory::process_budget() == 5 * MIB);
+    CHECK(memory::resolve_spill_budget(0) == 5 * MIB);
+    CHECK(memory::resolve_spill_budget(7) == 7);
+    CHECK(memory::resolve_spill_budget(memory::NO_SPILL_BUDGET) ==
+          memory::NO_SPILL_BUDGET);
+    CHECK(memory::automatic_budget() >= memory::MIN_MEMORY_BUDGET_BYTES);
+
+    memory::configure(before);
+    CHECK(memory::process_budget() == 0);
+    CHECK(memory::resolve_spill_budget(0) >= memory::MIN_MEMORY_BUDGET_BYTES);
 }

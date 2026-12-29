@@ -131,7 +131,8 @@ struct GzipLineWriter::Impl {
             budget / UNIT_BYTES, std::uint64_t{1} << 40);
         const std::size_t job_unit = units_of(job_b);
         job_cap = std::max<std::size_t>(job_unit, total / 2);
-        prod_cap = std::max<std::size_t>(2 * member_units, total - job_cap);
+        prod_cap = std::max<std::size_t>(2 * member_units,
+                                         total > job_cap ? total - job_cap : 0);
         const std::size_t max_jobs =
             std::min<std::size_t>(w + EXTRA_IN_FLIGHT, job_cap / job_unit);
         slots = dstd::make_unique<coro::AsyncSemaphore>(

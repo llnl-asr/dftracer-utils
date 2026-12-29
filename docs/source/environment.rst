@@ -214,9 +214,11 @@ Memory and kernels
    * - ``DFTRACER_UTILS_MEM_BUDGET``
      - a third of the available memory
      - The sum of reservations that the memory manager accepts, in bytes or
-       with a unit such as ``4GB``. Unset or ``0`` uses a third of the
-       available memory (the cgroup limit when there is one). A value that is
-       not a byte size is an error that names the variable.
+       with a unit such as ``4GB``. It is also the budget of each query, view,
+       index build and tool that sets none of its own (``memory_budget``,
+       ``--memory-budget``), so work past it spills. Unset or ``0`` uses a
+       third of the available memory (the cgroup limit when there is one). A
+       value that is not a byte size is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``
      - 90% of the process limit
      - Bytes of heap the process may hold from the operating system, in bytes

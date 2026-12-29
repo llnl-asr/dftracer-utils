@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
@@ -6428,7 +6429,7 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
 // unless it sets its own.
 LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
     if (detail::PlanAccess::memory_budget(inner) != 0) return inner;
-    return inner.memory_budget(budget == memory::NO_SPILL_BUDGET ? 0 : budget);
+    return inner.memory_budget(budget);
 }
 
 // Build the cursor for one op over `in`, resolving names against `sch` (the
@@ -8396,6 +8397,7 @@ dstd::String plan_text(const PlanParts& plan, std::uint64_t memory_budget) {
 }  // namespace
 
 dstd::String LazyFrame::explain() const {
+    (void)status();
     return plan_text(optimize_parts(source_, ops_), memory_budget_);
 }
 
@@ -8406,14 +8408,15 @@ LazyFrame LazyFrame::memory_budget(std::uint64_t bytes) const {
 }
 
 LazyFrame LazyFrame::auto_spill() const {
-    // Same policy as the default (0) and as View: ~1/3 of available
-    // memory.
+    (void)status();
     return memory_budget(memory::resolve_spill_budget(0));
 }
 
+// Every terminal asks this before it reads the budget or the hard cap, so the
+// memory settings of the environment hold for a plan run before any Runtime.
 dstd::Result<void> LazyFrame::status() const {
     if (error_) return *error_;
-    return {};
+    return common::configure_memory_from_env();
 }
 
 dstd::Vector<dstd::String> LazyFrame::index_names() const {
@@ -10576,7 +10579,9 @@ coro::CoroTask<dstd::Result<void>> batch_leaves(
                 !m->parts.source->streams_in_batch())
                 continue;
             has_dynamic = true;
-            has_budget |= has_cap(m->memory_budget);
+            has_budget |=
+                has_cap(m->memory_budget != 0 ? m->memory_budget
+                                              : memory::process_budget());
         }
         const bool should_replay = has_nested && has_dynamic && !has_output;
         dstd::Vector<PlannedNode*> stream, buffered;
@@ -11228,8 +11233,7 @@ void visit_plan(const LazyFrame& lf,
 
 LazyFrame reads_within(LazyFrame inner, std::uint64_t budget) {
     if (PlanAccess::memory_budget(inner) != 0) return inner;
-    return PlanAccess::with_source_budget(
-        std::move(inner), budget == memory::NO_SPILL_BUDGET ? 0 : budget);
+    return PlanAccess::with_source_budget(std::move(inner), budget);
 }
 
 LazyFrame unique_except(const LazyFrame& lf, dstd::Vector<dstd::String> skip) {

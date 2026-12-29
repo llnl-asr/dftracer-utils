@@ -161,7 +161,7 @@ A sort that writes more runs than it can read at once merges groups of
 runs into longer ones first.
 The right plan of a join runs under the budget of
 the plan that joins it unless it sets its own.
-``0`` is auto (about a third of available memory), and ``auto_spill()`` says that at the call site.
+``0`` is auto (``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available memory), and ``auto_spill()`` says that at the call site.
 The same budget reaches a plugin node in the plan and a plugin's fold slice, see
 :doc:`../runtime/memory-budget`.
 

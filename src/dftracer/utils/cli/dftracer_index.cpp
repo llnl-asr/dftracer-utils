@@ -90,8 +90,9 @@ class IndexArgParse : public cli::ArgParse {
         parser().bytes(
             memory_budget, {"--memory-budget"},
             "Bytes the build may hold at once; past it large files are "
-            "indexed fewer at a time and spill to disk (0 = auto: ~1/3 of "
-            "available memory). Accepts units, e.g. 512MB, 4GB",
+            "indexed fewer at a time and spill to disk (0 = auto: "
+            "DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of available memory). "
+            "Accepts units, e.g. 512MB, 4GB",
             "0");
 
         parser().option(

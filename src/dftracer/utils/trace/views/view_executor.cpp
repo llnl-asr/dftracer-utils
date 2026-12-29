@@ -2640,7 +2640,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
 // export_counters with bounded memory: workers aggregate their share of chunks
 // into in-memory maps, spilling to sorted runs when over budget; the runs are
 // k-way merged and streamed to the sink, so peak memory stays bounded no matter
-// the group cardinality. memory_budget == 0 keeps it purely in-memory.
+// the group cardinality.
 coro::CoroTask<dstd::Result<ExportStats>> run_export_counters(
     const ViewPlan& plan, ExportSink& sink) {
     ensure_schema(plan);

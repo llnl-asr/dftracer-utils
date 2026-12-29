@@ -951,17 +951,26 @@ TEST_CASE("GzipLineWriter - a drop without close on an executor joins") {
 }
 
 TEST_CASE("GzipLineWriter - producers stay within the memory budget") {
+    // Each compressed bound is about one member, so the first holds about 8
+    // members of both kinds in total. The second is less than one member with
+    // its bound, so the writer holds the least it works with.
+    constexpr std::size_t MEMBER = 64 * 1024;
+    std::size_t budget = 0, most = 0;
+    SUBCASE("of a few members") {
+        budget = most = 4 * 2 * (MEMBER + MEMBER / 8);
+    }
+    SUBCASE("smaller than a member") {
+        budget = MEMBER;
+        most = 5 * MEMBER;
+    }
     auto path = dftu_utils_test::make_unique_test_path("glw_budget.pfw.gz");
-    constexpr std::size_t PRODUCERS = 8, PER = 4000, MEMBER = 64 * 1024;
+    constexpr std::size_t PRODUCERS = 8, PER = 4000;
     GzipWriterOptions o;
     o.ordered = false;
     o.member_size = MEMBER;
     o.workers = 2;
-    // Each compressed bound is about one member, so this holds about 8
-    // members of both kinds in total.
-    o.memory_budget = 4 * 2 * (MEMBER + MEMBER / 8);
+    o.memory_budget = budget;
     std::uint64_t expect_lines = PRODUCERS * PER;
-    const std::size_t memory_budget = o.memory_budget;
     WriteSummary sum;
     dftu_utils_test::run_coro([&](coro::Scope& scope) -> coro::CoroTask<void> {
         auto body =
@@ -976,7 +985,7 @@ TEST_CASE("GzipLineWriter - producers stay within the memory budget") {
         REQUIRE(s.has_value());
         sum = *s;
     });
-    CHECK(sum.peak_bytes <= memory_budget);
+    CHECK(sum.peak_bytes <= most);
     CHECK(sum.peak_in_flight <= 4);
     CHECK(sum.lines == expect_lines);
     const dstd::String text = gunzip_all(dstd::String(path.str()));

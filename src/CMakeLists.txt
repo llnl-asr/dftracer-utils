@@ -3336,6 +3336,10 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
   # Link to unified library to test if this fixes the bus error
   target_link_libraries(dftracer_utils_ext PRIVATE dftracer_utils::shared)
   target_set_warnings(dftracer_utils_ext)
+  # A CPython type table names only the slots it fills. CPython's own build turns
+  # this warning off too.
+  target_compile_options(dftracer_utils_ext
+                         PRIVATE -Wno-missing-field-initializers)
 
   target_link_libraries(dftracer_utils_ext PRIVATE dftracer_utils_arrow::shared)
 

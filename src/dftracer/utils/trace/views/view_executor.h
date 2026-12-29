@@ -213,19 +213,19 @@ struct ViewSessionState;
 struct AggBranch {
     dstd::Vector<GroupKey> group_by;
     dstd::Vector<AggSpec> agg;
-    dstd::SharedPtr<dataframe::DataFrame> out;
+    dstd::SharedPtr<dataframe::DataFrame> out = {};
     // The branch's full plan (collect(const View&)), used directly instead of
     // overlaying group_by/agg on the base. apply_query filters per event on the
     // shared scan, keeping the branch off the no-scan rollup/tier path.
-    dstd::SharedPtr<const ViewPlan> plan;
+    dstd::SharedPtr<const ViewPlan> plan = {};
     bool apply_query = false;
     // When set, emits the serialized (raw-keyed) aggregate partial into
     // `partial_out` for a distributed merge instead of a DataFrame into `out`.
     // Forces a scan (raw partial, no rollup relabel).
-    dstd::SharedPtr<dstd::String> partial_out;
+    dstd::SharedPtr<dstd::String> partial_out = {};
     // A predicated collect (no branch plan): the per-event filter overlaid onto
     // the base plan, applied by the branch's engine fold (apply_query).
-    dstd::Optional<duql::Query> query;
+    dstd::Optional<duql::Query> query = {};
 };
 
 // One branch of a fused session: a predicate selecting events, a per-event

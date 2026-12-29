@@ -118,7 +118,7 @@ struct OutputOptions {
     /// Events: the record schema the index decodes the lines with; empty is
     /// "dftracer".
     dstd::String schema;
-    dstd::Path index_dir;  ///< empty is the default root of the files
+    dstd::Path index_dir = {};  ///< empty is the default root of the files
 
     /// Records: the args object of the header without "nrows". The writer
     /// puts the row count in a fixed-width slot at the start of the object.

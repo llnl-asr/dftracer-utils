@@ -81,7 +81,8 @@ void cursor_destroy(void* self) { delete static_cast<Cursor*>(self); }
 
 const ::dftu_cursor_vt CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                     .next = next,
-                                    .destroy = cursor_destroy};
+                                    .destroy = cursor_destroy,
+                                    .narrow = nullptr};
 
 dftu_status scan(dftu_ctx* ctx, void*, const ::dftu_plugin_host*,
                  const ::dftu_scan_request* request, std::int32_t*,
@@ -112,7 +113,12 @@ void source_destroy(void*) {}
 const ::dftu_source_vt SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                     .schema = schema,
                                     .scan = scan,
-                                    .destroy = source_destroy};
+                                    .destroy = source_destroy,
+                                    .schema_types = nullptr,
+                                    .apply = nullptr,
+                                    .explain = nullptr,
+                                    .plan = nullptr,
+                                    .plan_duql = nullptr};
 
 ::dftu_plugin g_plugin;
 

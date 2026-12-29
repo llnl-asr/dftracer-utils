@@ -83,7 +83,8 @@ void once_cursor_destroy(void* self) { delete static_cast<OnceCursor*>(self); }
 
 const ::dftu_cursor_vt BAD_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                         .next = bad_next,
-                                        .destroy = once_cursor_destroy};
+                                        .destroy = once_cursor_destroy,
+                                        .narrow = nullptr};
 
 template <const ::dftu_cursor_vt* VT>
 dftu_status once_scan(dftu_ctx*, void*, const dftu_plugin_host*,
@@ -99,7 +100,12 @@ void bad_source_destroy(void*) {}
 const ::dftu_source_vt BAD_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                         .schema = bad_schema,
                                         .scan = once_scan<&BAD_CURSOR_VT>,
-                                        .destroy = bad_source_destroy};
+                                        .destroy = bad_source_destroy,
+                                        .schema_types = nullptr,
+                                        .apply = nullptr,
+                                        .explain = nullptr,
+                                        .plan = nullptr,
+                                        .plan_duql = nullptr};
 
 /* ---- broken_frame.bad_udf(x): one Int64 column per batch ---- */
 
@@ -152,12 +158,18 @@ dftu_status good_next(dftu_ctx*, void* self, std::int64_t,
 
 const ::dftu_cursor_vt GOOD_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                          .next = good_next,
-                                         .destroy = once_cursor_destroy};
+                                         .destroy = once_cursor_destroy,
+                                         .narrow = nullptr};
 
 const ::dftu_source_vt GOOD_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                          .schema = bad_schema,
                                          .scan = once_scan<&GOOD_CURSOR_VT>,
-                                         .destroy = bad_source_destroy};
+                                         .destroy = bad_source_destroy,
+                                         .schema_types = nullptr,
+                                         .apply = nullptr,
+                                         .explain = nullptr,
+                                         .plan = nullptr,
+                                         .plan_duql = nullptr};
 
 /* ---- broken_frame.bad_node: the broken frame behind a node cursor ---- */
 
@@ -194,7 +206,8 @@ void node_cursor_destroy(void* self) {
 
 const ::dftu_cursor_vt NODE_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                          .next = node_next,
-                                         .destroy = node_cursor_destroy};
+                                         .destroy = node_cursor_destroy,
+                                         .narrow = nullptr};
 
 dftu_status node_open(dftu_ctx*, void*, const ::dftu_plugin_host*,
                       void* in_self, const ::dftu_cursor_vt* in_vt,
@@ -208,7 +221,8 @@ dftu_status node_open(dftu_ctx*, void*, const ::dftu_plugin_host*,
 const ::dftu_node_vt BAD_NODE_VT = {.struct_size = sizeof(dftu_node_vt),
                                     .output_schema = node_schema,
                                     .open = node_open,
-                                    .destroy = nullptr};
+                                    .destroy = nullptr,
+                                    .explain = nullptr};
 
 /* ---- broken_frame.bad_format: the broken frame behind a file cursor ---- */
 
@@ -253,7 +267,11 @@ const ::dftu_file_format_vt BAD_FORMAT_VT = {
     .chunk_stats = nullptr,
     .scan = format_scan,
     .close = nullptr,
-    .destroy = nullptr};
+    .destroy = nullptr,
+    .chunk_token = nullptr,
+    .explain = nullptr,
+    .plan = nullptr,
+    .plan_duql = nullptr};
 
 /* ---- broken_frame.bad_udaf(x): finalize hands back the broken column ---- */
 

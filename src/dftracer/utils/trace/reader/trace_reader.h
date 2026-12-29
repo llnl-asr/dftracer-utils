@@ -36,8 +36,8 @@ struct JsonLine {
 
 /// File-level configuration for @ref TraceReader.
 struct TraceReaderConfig {
-    dstd::Path file_path;  ///< Path to trace file (.pfw.gz or plain).
-    dstd::Path index_dir;  ///< Directory containing `.dftindex` roots.
+    dstd::Path file_path;       ///< Path to trace file (.pfw.gz or plain).
+    dstd::Path index_dir = {};  ///< Directory containing `.dftindex` roots.
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;  ///< Checkpoint
                                                               ///< interval.

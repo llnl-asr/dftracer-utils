@@ -1440,7 +1440,7 @@ struct DecodeHints {
     /// keys all match their slots leaves the count unchanged. `names` says
     /// whether they hold member names, not paths.
     struct KeySlots {
-        dftracer::utils::dstd::Vector<KeyAt> at;
+        dftracer::utils::dstd::Vector<KeyAt> at = {};
         std::uint64_t writes = 0;
         bool names = false;
     };

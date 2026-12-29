@@ -25,7 +25,7 @@ struct HttpResponse {
     };
 
     using StreamGenerator = coro::AsyncGenerator<StreamChunk>;
-    dstd::UniquePtr<StreamGenerator> stream;
+    dstd::UniquePtr<StreamGenerator> stream = {};
 
     bool is_streaming() const { return stream != nullptr; }
 

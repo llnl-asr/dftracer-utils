@@ -79,7 +79,7 @@ jobs:
 
       - name: Build the dataframe and coro tests
         run: |
-          cmake --preset ubsan \
+          cmake --preset ubsan -DDFTRACER_UTILS_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
             -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
           all=$(ninja -C build/build-ubsan -t targets all)

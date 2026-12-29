@@ -6,7 +6,8 @@
 // include doctest.h, which reads DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN only once.
 #include <ostream>
 
-namespace doctest::detail {
+namespace doctest {
+namespace detail {
 
 template <typename T, typename Enable>
 struct filldata;
@@ -24,6 +25,7 @@ struct filldata<const char *, void> {
 template <>
 struct filldata<char *, void> : filldata<const char *, void> {};
 
-}  // namespace doctest::detail
+}  // namespace detail
+}  // namespace doctest
 
 #endif  // DFTRACER_UTILS_TESTS_DOCTEST_TEXT_H

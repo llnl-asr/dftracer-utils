@@ -949,7 +949,7 @@ TEST_SUITE("vec") {
         Series sf = add(Series::flat(TypeId::Float32, af.data(), 2),
                         Series::flat(TypeId::Float32, bf.data(), 2));
         REQUIRE(sf.valid());
-        CHECK(sf.data<float>()[0] == doctest::Approx(1.75f));
+        CHECK(sf.data<float>()[0] == doctest::Approx(1.75));
     }
 
     TEST_CASE("compare produces a bit-packed bool column") {
@@ -3992,12 +3992,15 @@ TEST_CASE("a column and its slices count their nulls at any bit and length") {
         state = state * 1103515245U + 12345U;
         const bool ok = ((state >> 16) % 3) != 0;
         is_valid.push_back(ok);
-        if (ok) valid[static_cast<std::size_t>(i >> 3)] |= 1U << (i & 7);
+        if (ok)
+            valid[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1U << (i & 7));
     }
     // Bits past the length hold ones: a count must not read them.
     for (std::int64_t i = N; i < static_cast<std::int64_t>(valid.size()) * 8;
          ++i)
-        valid[static_cast<std::size_t>(i >> 3)] |= 1U << (i & 7);
+        valid[static_cast<std::size_t>(i >> 3)] |=
+            static_cast<std::uint8_t>(1U << (i & 7));
     auto nulls_in = [&](std::int64_t off, std::int64_t len) {
         std::int64_t n = 0;
         for (std::int64_t i = off; i < off + len; ++i)

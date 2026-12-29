@@ -146,7 +146,7 @@ jobs:
       - name: Build
         if: ${{ !inputs.coverage && matrix.suite == 'cpp' }}
         run: |
-          cmake --preset tests ${{ inputs.clang-mpi && '-DDFTRACER_UTILS_ENABLE_MPI=ON' || '' }}
+          cmake --preset tests -DDFTRACER_UTILS_WARNINGS_AS_ERRORS=${{ runner.os == 'Linux' && 'ON' || 'OFF' }} ${{ inputs.clang-mpi && '-DDFTRACER_UTILS_ENABLE_MPI=ON' || '' }}
           cmake --build --preset tests
 
       # Without them the Python tests that load a plugin skip.

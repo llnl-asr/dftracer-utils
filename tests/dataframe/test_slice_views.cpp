@@ -118,7 +118,9 @@ Series float64_of(bool nulls) {
 Series bool_of(bool nulls) {
     dstd::Vector<std::uint8_t> bits((N + 7) / 8, 0);
     for (std::int64_t i = 0; i < N; ++i)
-        if (i % 3 != 1) bits[static_cast<std::size_t>(i >> 3)] |= 1u << (i & 7);
+        if (i % 3 != 1)
+            bits[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
     auto valid = bitmap(nulls);
     return Series::flat(TypeId::Bool, bits.data(), N,
                         nulls ? valid.data() : nullptr);

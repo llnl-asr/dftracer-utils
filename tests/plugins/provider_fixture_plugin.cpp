@@ -103,7 +103,8 @@ void rows_cursor_destroy(void* self) {
 
 const ::dftu_cursor_vt ROWS_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                          .next = rows_next,
-                                         .destroy = rows_cursor_destroy};
+                                         .destroy = rows_cursor_destroy,
+                                         .narrow = nullptr};
 
 dftu_status rows_scan(dftu_ctx*, void*, const dftu_plugin_host*,
                       const ::dftu_scan_request*, std::int32_t*,
@@ -119,7 +120,12 @@ void rows_source_destroy(void*) { g_rows_source_destroy.fetch_add(1); }
 const ::dftu_source_vt ROWS_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                          .schema = rows_schema,
                                          .scan = rows_scan,
-                                         .destroy = rows_source_destroy};
+                                         .destroy = rows_source_destroy,
+                                         .schema_types = nullptr,
+                                         .apply = nullptr,
+                                         .explain = nullptr,
+                                         .plan = nullptr,
+                                         .plan_duql = nullptr};
 
 /* ---- provider_fixture.failing: next() fails on the first call ---- */
 
@@ -142,7 +148,8 @@ void failing_cursor_destroy(void*) { g_failing_cursor_destroy.fetch_add(1); }
 const ::dftu_cursor_vt FAILING_CURSOR_VT = {
     .struct_size = sizeof(dftu_cursor_vt),
     .next = failing_next,
-    .destroy = failing_cursor_destroy};
+    .destroy = failing_cursor_destroy,
+    .narrow = nullptr};
 
 dftu_status failing_scan(dftu_ctx*, void*, const dftu_plugin_host*,
                          const ::dftu_scan_request*, std::int32_t*,
@@ -160,7 +167,12 @@ const ::dftu_source_vt FAILING_SOURCE_VT = {
     .struct_size = sizeof(dftu_source_vt),
     .schema = failing_schema,
     .scan = failing_scan,
-    .destroy = failing_source_destroy};
+    .destroy = failing_source_destroy,
+    .schema_types = nullptr,
+    .apply = nullptr,
+    .explain = nullptr,
+    .plan = nullptr,
+    .plan_duql = nullptr};
 
 /* ---- fold side: never exercised (the test never calls Plugins::run) ---- */
 

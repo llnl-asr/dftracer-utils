@@ -2385,7 +2385,8 @@ class OneKey final : public Source {
         for (const char* name : {"k", "y"})
             out.fields.push_back(Field{
                 name,
-                DataType(name[0] == 'k' ? TypeId::Int64 : TypeId::Float64),
+                DataType{
+                    name[0] == 'k' ? TypeId::Int64 : TypeId::Float64, {}, {}},
                 true});
         return out;
     }

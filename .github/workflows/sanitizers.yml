@@ -82,9 +82,9 @@ jobs:
 
       - name: Build the tests
         run: |
-          flags=()
+          flags=(-DDFTRACER_UTILS_WARNINGS_AS_ERRORS=ON)
           if [ "$PRESET" != tsan ]; then
-            flags=(-DCMAKE_C_FLAGS=-fno-sanitize-recover=all -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all)
+            flags+=(-DCMAKE_C_FLAGS=-fno-sanitize-recover=all -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all)
           fi
           cmake --preset "$PRESET" "${flags[@]}"
           all=$(ninja -C "build/build-$PRESET" -t targets all)

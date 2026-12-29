@@ -1215,6 +1215,7 @@ set(TEST_BINARY_SOURCES
 if(DFTRACER_UTILS_BUILD_SHARED)
   add_library(dftu_fake_comm_backend MODULE comm/fake_backend/c_api.cpp)
   target_link_libraries(dftu_fake_comm_backend PRIVATE dftracer_utils)
+  target_set_warnings(dftu_fake_comm_backend)
   target_include_directories(dftu_fake_comm_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   set_target_properties(
     dftu_fake_comm_backend
@@ -1225,6 +1226,7 @@ if(DFTRACER_UTILS_BUILD_SHARED)
   # The same library with this build's stamp and another API version.
   add_library(dftu_fake_comm_api_backend MODULE comm/fake_backend/api/c_api.cpp)
   target_link_libraries(dftu_fake_comm_api_backend PRIVATE dftracer_utils)
+  target_set_warnings(dftu_fake_comm_api_backend)
   target_include_directories(dftu_fake_comm_api_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   target_compile_definitions(
     dftu_fake_comm_api_backend

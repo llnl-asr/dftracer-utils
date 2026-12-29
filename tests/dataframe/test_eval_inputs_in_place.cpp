@@ -68,7 +68,9 @@ Series floats(std::int64_t n, bool nulls) {
 Series bools(std::int64_t n) {
     dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>((n + 7) / 8), 0);
     for (std::int64_t i = 0; i < n; ++i)
-        if (i % 3 != 1) bits[static_cast<std::size_t>(i >> 3)] |= 1u << (i & 7);
+        if (i % 3 != 1)
+            bits[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
     auto v = valid_bits(n);
     return Series::flat(TypeId::Bool, bits.data(), n, v.data());
 }

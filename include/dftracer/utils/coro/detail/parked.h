@@ -3,15 +3,14 @@
 #define DFTRACER_UTILS_CORO_DETAIL_PARKED_H
 
 #include <dftracer/utils/dstd/error.h>
-#include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
-#include <cstdint>
 #include <mutex>
-#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -49,8 +48,8 @@ struct ParkOwnerOps {
 };
 
 struct ParkOwner {
-    const void* promise{nullptr};
-    const ParkOwnerOps* ops{nullptr};
+    const void* promise;
+    const ParkOwnerOps* ops;
 };
 
 static_assert(sizeof(ParkOwner) == 2 * sizeof(void*),
@@ -138,50 +137,45 @@ ParkOwner park_owner_of(Handle h) noexcept {
     }
 }
 
-struct ParkNode;
+class ParkNode;
 
-/// Called from a cancel callback, with the waiter already out of its
-/// awaitable's queue: posts a job to `executor` that removes `node` and ends
-/// the owner task as cancelled, so the waiter never resumes. Returns false,
-/// and posts nothing, when the owner cannot be stopped; the caller then
-/// resumes the waiter.
-bool stop_parked(Executor* executor, ParkNode* node) noexcept;
+/// Ends the task that parked `node` as cancelled, so the waiter never resumes:
+/// a job on the node's executor (in place when it has none) takes the node out
+/// of the registry and then ends the task. The waiter is already out of its
+/// awaitable's queue. Returns false, and does nothing, when the task cannot
+/// stop; the caller then resumes the waiter. Touches nothing of the waiter
+/// after it returns true, since its frame can be gone.
+bool stop_parked(ParkNode& node) noexcept;
 
-/// Ends the task `owner` names as cancelled, through a job on `executor` (in
-/// place when it is null), and removes `node` first when it is not null.
-/// Returns false, and does nothing, when the owner cannot stop. For a finished
-/// wait that completes with a stop, where no cancel callback runs. Touches
-/// nothing of the waiter after it returns true, since its frame can be gone.
-bool stop_task(Executor* executor, ParkNode* node, ParkOwner owner) noexcept;
+/// As @ref stop_parked, for the task `owner` names in a wait that is not
+/// parked.
+bool stop_task(Executor* executor, ParkOwner owner) noexcept;
 
-/// Ends the task `owner` names with `error`, through a job on `executor` (in
-/// place when it is null), and removes `node` first when it is not null.
-/// Returns false, does nothing and keeps `error` when the owner cannot end
-/// with an error. Touches nothing of the waiter after it returns true, since
-/// its frame can be gone.
-bool fail_task(Executor* executor, ParkNode* node, ParkOwner owner,
+/// As @ref stop_task, but ends the task with `error`, and keeps `error` when it
+/// returns false.
+bool fail_task(Executor* executor, ParkOwner owner,
                dstd::Error&& error) noexcept;
 
 /// Continues the waiter `handle` of a wait that ended with an error: ends its
 /// task through @ref fail_task, or resumes it when the task cannot end, and
-/// the wait then ends the process.
-void fail_or_continue(Executor* executor, ParkOwner owner,
+/// the wait then ends the process. The job that ends the task takes `node` out
+/// of the registry first.
+void fail_or_continue(Executor* executor, ParkNode& node, ParkOwner owner,
                       std::coroutine_handle<> handle,
                       dstd::Error&& error) noexcept;
 
 /// Continues the waiter `handle` of a wait that ended with a stop: ends its
 /// task through @ref stop_task, or resumes it when the task cannot stop, and
-/// the wait then ends the process.
-void stop_or_continue(Executor* executor, ParkOwner owner,
+/// the wait then ends the process. The job that ends the task takes `node` out
+/// of the registry first.
+void stop_or_continue(Executor* executor, ParkNode& node, ParkOwner owner,
                       std::coroutine_handle<> handle) noexcept;
 
 /// For a cancel callback, after the waiter left its awaitable's queue: ends
-/// the owner task through @ref stop_parked and clears `park`, which the stop
-/// releases. When the owner cannot stop, keeps `park` and resumes `handle`, and
-/// the wait then sees the cancel. Touches nothing of the waiter after a stop is
-/// posted, since its frame can be gone by then.
-void stop_or_resume(Executor* executor, ParkNode*& park,
-                    std::coroutine_handle<> handle) noexcept;
+/// the owner task through @ref stop_parked, or resumes `handle` when it cannot
+/// stop, and the wait then sees the cancel. Touches nothing of the waiter after
+/// that, since its frame can be gone by then.
+void stop_or_resume(ParkNode& node, std::coroutine_handle<> handle) noexcept;
 
 /// Posts a job to `executor` that calls its wake_cancelled() again.
 void sweep_later(Executor* executor) noexcept;
@@ -191,24 +185,54 @@ void sweep_later(Executor* executor) noexcept;
 [[noreturn]] void cancelled_unstoppable(dstd::StringView what) noexcept;
 
 /// The registry entry of a coroutine suspended on an awaitable that only
-/// another party can finish. Shutdown wakes the waiter with a cancelled status
-/// through it.
-struct ParkNode : dstd::HeapObject {
-    ParkNode(ParkCancelFn c, void* w) noexcept
-        : cancel(c),
-          waiter(w),
-          cancelled(false),
-          prev_(nullptr),
-          next_(nullptr) {}
+/// another party can finish. A cancel and a shutdown wake the waiter with a
+/// cancelled status through it. It is a member of the waiter, so a park needs
+/// no memory, and it cannot move, since the registry links it by address. A
+/// frame that waits ends only through a wake or a stop: one destroyed before
+/// leaves the registry, but can stay in the queue of what it waits for.
+class ParkNode {
+   public:
+    // Most waits never park, so only the flags are set before park().
+    ParkNode() noexcept {}
+    ~ParkNode() { leave(); }
+    ParkNode(const ParkNode&) = delete;
+    ParkNode& operator=(const ParkNode&) = delete;
 
+    /// Registers `w` with `exec` for the task that suspends now, see
+    /// @ref Executor::park. A null `exec` registers nothing. One node takes one
+    /// wait: ends the process when it is parked already.
+    void park(Executor* exec, void* w, ParkCancelFn c) noexcept;
+
+    /// Leaves the registry. Blocks while a sweep runs over it, and the node can
+    /// be freed after that. Does nothing when no registry holds it.
+    void leave() noexcept {
+        if (parked_) [[unlikely]]
+            unpark();
+    }
+
+    /// For the await_resume of a wait: leaves the registry, and ends the
+    /// process when the wait was cancelled in a frame that cannot stop.
+    void end_wait(dstd::StringView what) noexcept {
+        if (!parked_) return;
+        unpark();
+        if (cancelled) cancelled_unstoppable(what);
+    }
+
+    /// Set by @ref park, and kept after the node left.
     ParkCancelFn cancel;
     void* waiter;
+    Executor* executor;
     ParkOwner owner;
-    /// Free for the awaitable to use. Set by its cancel callback.
-    bool cancelled;
+    /// Set by the cancel callback of the awaitable, cleared by @ref park.
+    bool cancelled{false};
 
    private:
     friend class ParkRegistry;
+
+    void unpark() noexcept;
+
+    /// Written by the registry, with its lock held.
+    bool parked_{false};
     ParkNode* prev_;
     ParkNode* next_;
 };
@@ -261,65 +285,58 @@ Node* fifo_pop(Node*& head, Node*& tail) noexcept {
     return node;
 }
 
-/// For the await_resume of a wait that parked: leaves the registry, and ends
-/// the process when the wait was cancelled in a frame that cannot stop.
-template <typename Exec>
-void end_parked_wait(Exec* executor, ParkNode*& park, dstd::StringView what) {
-    if (park) [[unlikely]] {
-        const bool cancelled = park->cancelled;
-        executor->unpark(park);
-        park = nullptr;
-        if (cancelled) cancelled_unstoppable(what);
-    }
-}
-
 /// The waiters of one executor. Thread-safe.
 class ParkRegistry {
    public:
     ParkRegistry() = default;
+    /// Lets go of the waiters that never left, such as one whose stop job was
+    /// destroyed, so they can end after the executor is gone.
+    ~ParkRegistry() {
+        for (Shard& s : shards_) {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            for (ParkNode* n = s.head; n;) {
+                std::exchange(n, n->next_)->parked_ = false;
+            }
+        }
+    }
     ParkRegistry(const ParkRegistry&) = delete;
     ParkRegistry& operator=(const ParkRegistry&) = delete;
 
-    /// Registers `waiter`. Returns null, and the waiter stays unregistered,
-    /// when there is no memory for the entry.
-    ParkNode* park(void* waiter, ParkCancelFn cancel) noexcept {
-        auto* n = new (std::nothrow) ParkNode(cancel, waiter);
-        if (n == nullptr) return nullptr;
-        Shard& s = shard_of(*n);
+    void park(ParkNode& n) noexcept {
+        Shard& s = shard_of(n);
         std::lock_guard<std::mutex> lock(s.mutex);
-        n->next_ = s.head;
-        if (s.head) s.head->prev_ = n;
-        s.head = n;
+        // Under the lock: two threads can park one node at once, and a node
+        // linked to itself never lets a sweep end.
+        if (n.parked_) dstd::fatal("coro: two waits on one awaitable at once");
+        n.parked_ = true;
+        n.prev_ = nullptr;
+        n.next_ = s.head;
+        if (s.head) s.head->prev_ = &n;
+        s.head = &n;
         s.size.store(s.size.load(std::memory_order_relaxed) + 1,
                      std::memory_order_release);
-        n->owner = current_park_owner();
         // Pairs with the fence in cancel_requested_waiters(): that sweep sees
         // this waiter, or the check below sees the cancel.
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (n->owner.promise &&
-            n->owner.ops->cancel_requested(n->owner.promise)) {
+        if (n.owner.promise && n.owner.ops->cancel_requested(n.owner.promise)) {
             note_park_after_cancel();
         }
-        return n;
     }
 
-    /// Removes and frees `n`. Blocks while cancel_all() runs over the same
-    /// shard. Null is ignored.
-    void unpark(ParkNode* n) noexcept {
-        if (n == nullptr) return;
-        Shard& s = shard_of(*n);
-        {
-            std::lock_guard<std::mutex> lock(s.mutex);
-            if (n->prev_) {
-                n->prev_->next_ = n->next_;
-            } else {
-                s.head = n->next_;
-            }
-            if (n->next_) n->next_->prev_ = n->prev_;
-            s.size.store(s.size.load(std::memory_order_relaxed) - 1,
-                         std::memory_order_release);
+    /// Removes `n`. Blocks while a sweep runs over the same shard, so the sweep
+    /// never reads a node that is gone. `n` can be freed after it.
+    void unpark(ParkNode& n) noexcept {
+        Shard& s = shard_of(n);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (n.prev_) {
+            n.prev_->next_ = n.next_;
+        } else {
+            s.head = n.next_;
         }
-        delete n;
+        if (n.next_) n.next_->prev_ = n.prev_;
+        n.parked_ = false;
+        s.size.store(s.size.load(std::memory_order_relaxed) - 1,
+                     std::memory_order_release);
     }
 
     /// Wakes every registered waiter. A waiter leaves the registry when its
@@ -374,8 +391,7 @@ class ParkRegistry {
     };
 
     Shard& shard_of(const ParkNode& n) noexcept {
-        const auto a = reinterpret_cast<std::uintptr_t>(&n);
-        return shards_[(a >> 6) % SHARDS];
+        return shards_[dstd::PtrHash{}(&n) % SHARDS];
     }
 
     Shard shards_[SHARDS];

@@ -640,6 +640,7 @@ set(TEST_CPP_SOURCES
     runtime/scheduler/test_dynamic_workers.cpp
     runtime/scheduler/test_runtime_elasticity.cpp
     runtime/scheduler/test_blocking_handoff.cpp
+    coro/test_parked.cpp
     coro/test_run_loop.cpp
     # Coroutine tests
     test_testing_utilities.cpp
@@ -819,6 +820,7 @@ function(add_test_parts name target ends)
 endfunction()
 
 set(DFTRACER_UTILS_MEMORY_DEBUG_TESTS trace/index/test_parse_allocations
+                                      coro/test_parked
                                       dstd/test_path
                                       dstd/test_fs_allocations)
 foreach(test_file ${TEST_CPP_SOURCES})

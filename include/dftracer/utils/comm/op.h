@@ -43,13 +43,13 @@ void cancel_group(GroupState& group, const PendingOp* op,
                   std::uint32_t rank) noexcept;
 
 /// Aborts @p group because the awaiting rank @p rank was cancelled, and then
-/// ends its wait as @ref coro::detail::stop_or_resume does, in one job on
-/// @p executor. The abort comes first, so a collective that a peer in this
-/// process starts after the scope of the stopped task joined never succeeds. A
-/// peer in another process learns of the abort by a message. @p park is part of
-/// the awaited @ref Op, which lives until the wait ends.
+/// ends its wait as @ref coro::detail::stop_or_resume does, in one job on the
+/// executor of @p park. The abort comes first, so a collective that a peer in
+/// this process starts after the scope of the stopped task joined never
+/// succeeds. A peer in another process learns of the abort by a message. @p
+/// park is part of the awaited @ref Op, which lives until the wait ends.
 void abandon_group(const dstd::SharedPtr<GroupState>& group, std::uint32_t rank,
-                   coro::Executor& executor, coro::detail::ParkNode*& park,
+                   coro::detail::ParkNode& park,
                    std::coroutine_handle<> handle) noexcept;
 
 /// One coroutine suspended on a @ref PendingOp.
@@ -104,12 +104,12 @@ class PendingOp {
      * it.
      *
      * Gives false when the call already ended, so the caller resumes without
-     * suspending. Otherwise it gives the registry entry in @p node, which the
-     * caller gives back to `Executor::unpark` once the wait ends.
+     * suspending. Otherwise @p node, a member of the awaiter, is parked and the
+     * caller leaves the registry with it once the wait ends.
      */
     bool park(std::coroutine_handle<> handle, coro::Executor* executor,
               void* awaiter, coro::detail::ParkCancelFn cancel,
-              coro::detail::ParkNode*& node) noexcept;
+              coro::detail::ParkNode& node) noexcept;
 
     /// Removes the waiter @p handle when the call is still pending, and gives
     /// true. Waits for the lock of the call. False once the call ended or when
@@ -267,7 +267,8 @@ class OpState<void> : public PendingOp {
  * is a cancellation of the call, a passed deadline or the abort of its group.
  * Copies refer to the same call and read the same outcome. @ref test asks,
  * @ref wait waits, and `co_await` waits without holding a thread. Reading the
- * outcome of one call from two threads at once is not allowed.
+ * outcome of one call from two threads at once is not allowed. One handle takes
+ * one wait at a time, on one thread; copy it for a second waiter.
  *
  * A `co_await` parks with the executor of the waiting task, so a cancel of that
  * task or a shutdown of the executor ends the wait as cancelled, and the group
@@ -285,9 +286,7 @@ class Op {
     /// value and is never copied with it.
     struct AwaitState {
         std::coroutine_handle<> handle;
-        coro::Executor* executor = nullptr;
-        coro::detail::ParkNode* park = nullptr;
-        bool cancelled = false;
+        coro::detail::ParkNode park;
     };
 
     Op(const Op& other) noexcept
@@ -350,22 +349,22 @@ class Op {
         detail::cancel_group(*group_, state_.get(), rank_);
     }
 
-    bool await_ready() const noexcept { return state_->is_done(); }
+    bool await_ready() const noexcept {
+        // A stopped task never took the flag of its wait.
+        await_.park.cancelled = false;
+        return state_->is_done();
+    }
 
     template <class Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         await_.handle = handle;
-        await_.executor = coro::detail::executor_for(handle);
-        return state_->park(handle, await_.executor, this, &Op::cancel_thunk,
-                            await_.park);
+        return state_->park(handle, coro::detail::executor_for(handle), this,
+                            &Op::cancel_thunk, await_.park);
     }
 
     dstd::Result<T> await_resume() {
-        if (await_.park != nullptr) {
-            await_.executor->unpark(await_.park);
-            await_.park = nullptr;
-        }
-        if (!await_.cancelled) return state_->take();
+        await_.park.leave();
+        if (!await_.park.cancelled) return state_->take();
         if (!group_) {
             state_->wait_done();
             return state_->take();
@@ -383,18 +382,15 @@ class Op {
     /// The waiting task was cancelled: it leaves the wait, so it resumes once,
     /// and the group is aborted for the peers that already matched the call.
     void cancel_await() noexcept {
-        if (await_.executor == nullptr) return;
         if (!state_->withdraw(await_.handle)) return;
-        await_.cancelled = true;
+        await_.park.cancelled = true;
         if (group_) {
-            detail::abandon_group(group_, rank_, *await_.executor, await_.park,
-                                  await_.handle);
+            detail::abandon_group(group_, rank_, await_.park, await_.handle);
             return;
         }
         state_->cancel_alone(
             dstd::Error{dstd::Condition::Cancelled, "canceled a call"});
-        coro::detail::stop_or_resume(await_.executor, await_.park,
-                                     await_.handle);
+        coro::detail::stop_or_resume(await_.park, await_.handle);
     }
 
     dstd::SharedPtr<OpState<T>> state_;

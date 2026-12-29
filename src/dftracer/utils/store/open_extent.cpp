@@ -421,8 +421,7 @@ void ExtentWriter::begin_write() {
 struct ExtentWriter::IdleWait {
     ExtentWriter& writer;
     std::coroutine_handle<> handle;
-    coro::Executor* executor = nullptr;
-    coro::detail::ParkNode* park = nullptr;
+    coro::detail::ParkNode park;
 
     bool await_ready() const {
         std::lock_guard<std::mutex> lock(writer.idle_mutex_);
@@ -433,11 +432,11 @@ struct ExtentWriter::IdleWait {
         std::lock_guard<std::mutex> lock(writer.idle_mutex_);
         if (writer.in_flight_ == 0) return false;
         handle = awaiting;
-        executor = coro::Executor::current();
+        coro::Executor* executor = coro::Executor::current();
         if (executor == nullptr) executor = &writer.executor_;
         writer.idle_waiters_.push_back(this);
         coro::detail::ParkOwnerScope no_owner({});
-        park = executor->park(this, &IdleWait::ignore_cancel);
+        park.park(executor, this, &IdleWait::ignore_cancel);
         return true;
     }
 
@@ -445,10 +444,7 @@ struct ExtentWriter::IdleWait {
     static bool ignore_cancel(void*) noexcept { return false; }
 
     dstd::Expected<void, dstd::Error> await_resume() {
-        if (park != nullptr) {
-            executor->unpark(park);
-            park = nullptr;
-        }
+        park.leave();
         if (writer.failed()) {
             return dstd::Unexpected<dstd::Error>(writer.error());
         }
@@ -466,7 +462,7 @@ void ExtentWriter::release_in_flight() {
         if (in_flight_ == 0) {
             waiters.reserve(idle_waiters_.size());
             for (IdleWait* waiter : idle_waiters_) {
-                waiters.emplace_back(waiter->executor, waiter->handle);
+                waiters.emplace_back(waiter->park.executor, waiter->handle);
             }
             idle_waiters_.clear();
             if (on_idle_ != nullptr) on_idle_(on_written_context_);
@@ -776,7 +772,7 @@ dstd::Expected<void, dstd::Error> ExtentWriter::wait_idle() {
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>>
 ExtentWriter::wait_idle_async() {
-    IdleWait idle{*this, {}, nullptr, nullptr};
+    IdleWait idle{*this, {}, {}};
     co_return co_await idle;
 }
 

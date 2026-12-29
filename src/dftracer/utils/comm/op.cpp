@@ -43,11 +43,11 @@ void PendingOp::fail(dstd::Error why) noexcept {
 
 bool PendingOp::park(std::coroutine_handle<> handle, coro::Executor* executor,
                      void* awaiter, coro::detail::ParkCancelFn cancel,
-                     coro::detail::ParkNode*& node) noexcept {
+                     coro::detail::ParkNode& node) noexcept {
     // Registered before the lock: a shutdown holds the registry while it ends
     // calls, which takes the lock. The end of this call takes the lock too, so
     // the waiter it resumes finds the entry.
-    if (executor != nullptr) node = executor->park(awaiter, cancel);
+    node.park(executor, awaiter, cancel);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!done_.load(std::memory_order_relaxed)) {
@@ -55,18 +55,14 @@ bool PendingOp::park(std::coroutine_handle<> handle, coro::Executor* executor,
             // A cancel between the park and this queue found no entry, so the
             // end of the suspend sweeps again. Read under the lock: the task
             // cannot resume, and so cannot end, before the unlock.
-            const coro::detail::ParkOwner owner =
-                coro::detail::current_park_owner();
-            if (node != nullptr && owner.promise != nullptr &&
+            const coro::detail::ParkOwner owner = node.owner;
+            if (owner.promise != nullptr &&
                 owner.ops->cancel_requested(owner.promise))
                 coro::detail::note_park_after_cancel();
             return true;
         }
     }
-    if (node != nullptr) {
-        executor->unpark(node);
-        node = nullptr;
-    }
+    node.leave();
     return false;
 }
 

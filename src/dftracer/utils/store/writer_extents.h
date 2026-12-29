@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_STORE_WRITER_EXTENTS_H
 #define DFTRACER_UTILS_STORE_WRITER_EXTENTS_H
 
+#include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -11,13 +12,7 @@
 #include <mutex>
 
 namespace dftracer::utils::coro {
-
 class Executor;
-
-namespace detail {
-struct ParkNode;
-}  // namespace detail
-
 }  // namespace dftracer::utils::coro
 
 namespace dftracer::utils::store::engine {
@@ -103,8 +98,7 @@ class WriterExtents {
         WriterExtents* extents_;
         std::uint64_t epoch_;
         std::coroutine_handle<> parked_;
-        coro::Executor* executor_ = nullptr;
-        coro::detail::ParkNode* park_ = nullptr;
+        coro::detail::ParkNode park_;
     };
 
     SpaceWait wait_release(std::uint64_t epoch) noexcept {

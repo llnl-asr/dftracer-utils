@@ -82,7 +82,7 @@ void post_resumption(Executor* executor, std::coroutine_handle<> handle) {
 
 namespace {
 struct ParkThreadState {
-    ParkOwner owner;
+    ParkOwner owner{};
     bool parked_after_cancel{false};
 };
 thread_local ParkThreadState t_park;
@@ -106,8 +106,8 @@ struct StopJob {
     std::coroutine_handle<promise_type> handle;
 };
 
-StopJob run_stop(Executor* executor, ParkNode* node, ParkOwner owner) {
-    if (node != nullptr) executor->unpark(node);
+StopJob run_stop(ParkNode* node, ParkOwner owner) {
+    if (node != nullptr) node->leave();
     if (!owner.ops->stop(owner.promise)) {
         cancelled_unstoppable("a wait in a task that holds a scope");
     }
@@ -120,64 +120,78 @@ StopJob run_sweep(Executor* executor) {
     co_return;
 }
 
-StopJob run_fail(Executor* executor, ParkNode* node, ParkOwner owner,
-                 dstd::Error error) {
-    if (node != nullptr) executor->unpark(node);
+StopJob run_fail(ParkNode* node, ParkOwner owner, dstd::Error error) {
+    if (node != nullptr) node->leave();
     if (!owner.ops->fail(owner.promise, error)) {
         dstd::fatal("coro: a failed wait in a task that holds a scope");
     }
     co_return;
 }
-}  // namespace
 
-bool fail_task(Executor* executor, ParkNode* node, ParkOwner owner,
-               dstd::Error&& error) noexcept {
-    if (owner.ops == nullptr || owner.ops->fail == nullptr ||
-        owner.ops->refuses_stop(owner.promise)) {
-        return false;
-    }
-    if (executor == nullptr) return owner.ops->fail(owner.promise, error);
-    StopJob job = run_fail(executor, node, owner, std::move(error));
-    executor->post(job.handle);
-    return true;
-}
-
-void fail_or_continue(Executor* executor, ParkOwner owner,
-                      std::coroutine_handle<> handle,
-                      dstd::Error&& error) noexcept {
-    if (fail_task(executor, nullptr, owner, std::move(error))) return;
-    post_resumption(executor, handle);
-}
-
-bool stop_task(Executor* executor, ParkNode* node, ParkOwner owner) noexcept {
+bool stop(Executor* executor, ParkNode* node, ParkOwner owner) noexcept {
     if (owner.ops == nullptr || owner.ops->stop == nullptr ||
         owner.ops->refuses_stop(owner.promise)) {
         return false;
     }
     if (executor == nullptr) return owner.ops->stop(owner.promise);
-    StopJob job = run_stop(executor, node, owner);
+    StopJob job = run_stop(node, owner);
     executor->post(job.handle);
     return true;
 }
 
-bool stop_parked(Executor* executor, ParkNode* node) noexcept {
-    if (node == nullptr) return false;
-    return stop_task(executor, node, node->owner);
+bool fail(Executor* executor, ParkNode* node, ParkOwner owner,
+          dstd::Error&& error) noexcept {
+    if (owner.ops == nullptr || owner.ops->fail == nullptr ||
+        owner.ops->refuses_stop(owner.promise)) {
+        return false;
+    }
+    if (executor == nullptr) return owner.ops->fail(owner.promise, error);
+    StopJob job = run_fail(node, owner, std::move(error));
+    executor->post(job.handle);
+    return true;
+}
+}  // namespace
+
+void ParkNode::park(Executor* exec, void* w, ParkCancelFn c) noexcept {
+    cancelled = false;
+    cancel = c;
+    waiter = w;
+    executor = exec;
+    owner = current_park_owner();
+    if (exec != nullptr) exec->park(*this);
 }
 
-void stop_or_continue(Executor* executor, ParkOwner owner,
+void ParkNode::unpark() noexcept { executor->unpark(*this); }
+
+bool fail_task(Executor* executor, ParkOwner owner,
+               dstd::Error&& error) noexcept {
+    return fail(executor, nullptr, owner, std::move(error));
+}
+
+void fail_or_continue(Executor* executor, ParkNode& node, ParkOwner owner,
+                      std::coroutine_handle<> handle,
+                      dstd::Error&& error) noexcept {
+    if (fail(executor, &node, owner, std::move(error))) return;
+    post_resumption(executor, handle);
+}
+
+bool stop_task(Executor* executor, ParkOwner owner) noexcept {
+    return stop(executor, nullptr, owner);
+}
+
+bool stop_parked(ParkNode& node) noexcept {
+    return stop(node.executor, &node, node.owner);
+}
+
+void stop_or_continue(Executor* executor, ParkNode& node, ParkOwner owner,
                       std::coroutine_handle<> handle) noexcept {
-    if (stop_task(executor, nullptr, owner)) return;
+    if (stop(executor, &node, owner)) return;
     post_resumption(executor, handle);
 }
 
-void stop_or_resume(Executor* executor, ParkNode*& park,
-                    std::coroutine_handle<> handle) noexcept {
-    ParkNode* node = park;
-    park = nullptr;
-    if (stop_parked(executor, node)) return;
-    park = node;
-    post_resumption(executor, handle);
+void stop_or_resume(ParkNode& node, std::coroutine_handle<> handle) noexcept {
+    if (stop_parked(node)) return;
+    post_resumption(node.executor, handle);
 }
 
 void sweep_later(Executor* executor) noexcept {

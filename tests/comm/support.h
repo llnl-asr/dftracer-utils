@@ -130,19 +130,26 @@ struct QueueExecutor : dftracer::utils::coro::Executor {
 
     /// Runs the queued handles, then the handles they post.
     void run() {
-        for (;;) {
-            std::coroutine_handle<> handle;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (ready.empty()) break;
-                handle = ready.front();
-                ready.erase(ready.begin());
-            }
-            if (!handle.done()) {
-                dftracer::utils::coro::resume_on(*this, handle);
-            }
+        while (run_one()) {
         }
         dftracer::utils::coro::drain_thread_local_destroys();
+    }
+
+    /// Runs the oldest queued handle. False when none is queued.
+    bool run_one() {
+        std::coroutine_handle<> handle = take();
+        if (!handle) return false;
+        if (!handle.done()) dftracer::utils::coro::resume_on(*this, handle);
+        return true;
+    }
+
+    /// Takes the oldest queued handle, or null.
+    std::coroutine_handle<> take() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ready.empty()) return {};
+        const std::coroutine_handle<> handle = ready.front();
+        ready.erase(ready.begin());
+        return handle;
     }
 
     std::size_t queued() {
@@ -150,14 +157,12 @@ struct QueueExecutor : dftracer::utils::coro::Executor {
         return ready.size();
     }
 
-    dftracer::utils::coro::detail::ParkNode* park(
-        void* waiter,
-        dftracer::utils::coro::detail::ParkCancelFn cancel) noexcept override {
-        return registry.park(waiter, cancel);
+    void park(dftracer::utils::coro::detail::ParkNode& node) noexcept override {
+        registry.park(node);
     }
 
     void unpark(
-        dftracer::utils::coro::detail::ParkNode* node) noexcept override {
+        dftracer::utils::coro::detail::ParkNode& node) noexcept override {
         registry.unpark(node);
     }
 

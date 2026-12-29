@@ -57,14 +57,12 @@ struct ParkedPair {
 /// Stops the armed scope from inside a park: after the registry read the
 /// owner's cancel flag and before the wait is queued.
 struct StopInParkExecutor : dftu_comm_test::QueueExecutor {
-    coro::detail::ParkNode* park(
-        void* waiter, coro::detail::ParkCancelFn cancel) noexcept override {
-        coro::detail::ParkNode* node = registry.park(waiter, cancel);
+    void park(coro::detail::ParkNode& node) noexcept override {
+        registry.park(node);
         if (coro::Scope* scope = std::exchange(armed, nullptr)) {
             scope->request_stop();
             ++stopped;
         }
-        return node;
     }
 
     coro::Scope* armed = nullptr;
@@ -247,7 +245,47 @@ TEST_SUITE("CommOp") {
         CHECK(later_outcome.error().message() == woke_with->message());
     }
 
+    TEST_CASE("a handle that waits again forgets an earlier cancel") {
+        dftu_comm_test::QueueExecutor exec;
+        comm::Communicator canceled = make_communicator(2, exec);
+        comm::Communicator communicator = make_communicator(2, exec);
+        comm::Group world0 = communicator.world(0);
+        comm::Group world1 = communicator.world(1);
+        bool done_before = false;
+        SUBCASE("for a call that is done") { done_before = true; }
+        SUBCASE("for a call in flight") {}
+        dstd::Optional<comm::Op<void>> peer;
+        dstd::Optional<bool> first;
+        dstd::Optional<bool> second;
+        // Not a task, so a cancel resumes it.
+        auto body = [&]() -> coro::detail::Coro {
+            comm::Op<void> call = canceled.world(0).barrier();
+            auto outcome = co_await call;
+            first = outcome.has_value();
+            call = world0.barrier();
+            if (done_before) peer = world1.barrier();
+            outcome = co_await call;
+            second = outcome.has_value();
+        };
+        exec.post(body().release());
+        exec.run();
+        exec.cancel_all();
+        exec.run();
+        CHECK(first == false);
+        if (!done_before) {
+            CHECK_FALSE(second.has_value());
+            peer = world1.barrier();
+            exec.run();
+        }
+        CHECK(second == true);
+    }
+
     TEST_CASE("a woken task that holds no wait never resumes") {
+        bool by_copy = false;
+        SUBCASE("and its handle takes the next call by move") {}
+        SUBCASE("and its handle takes the next call by copy") {
+            by_copy = true;
+        }
         ParkedPair pair;
         auto& [exec, communicator, world0, world1, parked, registered] = pair;
         std::atomic<bool> body_end{false};
@@ -283,6 +321,64 @@ TEST_SUITE("CommOp") {
         auto later_outcome = later.wait();
         REQUIRE_FALSE(later_outcome.has_value());
         CHECK(later_outcome.error().message() == ended.error().message());
+
+        // The stopped wait leaves nothing in the handle for its next call.
+        comm::Communicator fresh = make_communicator(2, exec);
+        comm::Group fresh0 = fresh.world(0);
+        comm::Group fresh1 = fresh.world(1);
+        comm::Op<void> next = fresh0.barrier();
+        comm::Op<void> peer = fresh1.barrier();
+        if (by_copy)
+            *parked = next;
+        else
+            *parked = std::move(next);
+        bool next_ok = false;
+        auto again = [&]() -> coro::CoroTask<void> {
+            auto outcome = co_await *parked;
+            next_ok = outcome.has_value();
+        };
+        driver_done.store(false);
+        exec.post(drive(again(), driver_done, driver_error).release());
+        exec.run();
+        CHECK(driver_done.load());
+        CHECK(next_ok);
+        next = fresh0.barrier();
+        peer = fresh1.barrier();
+        CHECK(next.wait().has_value());
+        CHECK(peer.wait().has_value());
+    }
+
+    TEST_CASE("a handle awaited again after a stop gives the call's outcome") {
+        ParkedPair pair;
+        auto& [exec, communicator, world0, world1, parked, registered] = pair;
+        std::atomic<bool> driver_done{false};
+        dstd::Optional<dstd::Error> driver_error;
+        dstd::Optional<bool> outcome_ok;
+        parked = world0.barrier();
+        auto body = [&]() -> coro::CoroTask<void> {
+            auto outcome = co_await *parked;
+            outcome_ok = outcome.has_value();
+        };
+        exec.post(drive(body(), driver_done, driver_error).release());
+        exec.run();
+        REQUIRE(exec.parked() == 1);
+
+        // The peer ends the call after the wait left it and before the job that
+        // aborts the group.
+        exec.cancel_all();
+        comm::Op<void> peer = world1.barrier();
+        CHECK(peer.wait().has_value());
+        exec.run();
+        REQUIRE(driver_done.load());
+        REQUIRE_FALSE(outcome_ok.has_value());
+
+        driver_done.store(false);
+        exec.post(drive(body(), driver_done, driver_error).release());
+        exec.run();
+        CHECK(driver_done.load());
+        CHECK(parked->status() == comm::OpStatus::Ok);
+        CHECK(parked->wait().has_value());
+        CHECK(outcome_ok == true);
     }
 
     TEST_CASE("a stop between the park and the queue of a wait is not lost") {

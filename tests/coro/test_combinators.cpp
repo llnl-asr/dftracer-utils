@@ -259,8 +259,7 @@ struct BusyWait {
     std::atomic<bool> refused{false};
     std::atomic<bool> given_up{false};
     std::atomic<bool> woken{false};
-    Executor* executor{nullptr};
-    coro::detail::ParkNode* park{nullptr};
+    coro::detail::ParkNode park;
     std::coroutine_handle<> handle;
 
     static bool cancel(void* self) noexcept {
@@ -273,7 +272,7 @@ struct BusyWait {
             }
             if (w.woken.exchange(true)) return false;
         }
-        coro::detail::stop_or_resume(w.executor, w.park, w.handle);
+        coro::detail::stop_or_resume(w.park, w.handle);
         return false;
     }
 
@@ -289,7 +288,7 @@ struct BusyWait {
         {
             std::lock_guard<std::mutex> lock(mutex);
         }
-        coro::detail::post_resumption(executor, handle);
+        coro::detail::post_resumption(park.executor, handle);
     }
 };
 
@@ -302,14 +301,11 @@ struct BusyWaitAwaiter {
         const bool hold = in_park;
         std::lock_guard<std::mutex> lock(wait.mutex);
         wait.handle = h;
-        wait.executor = Executor::current();
-        wait.park = wait.executor->park(&wait, &BusyWait::cancel);
+        wait.park.park(Executor::current(), &wait, &BusyWait::cancel);
         wait.parked.store(true);
         if (hold) wait.hold_until_refused();
     }
-    void await_resume() {
-        coro::detail::end_parked_wait(w.executor, w.park, "busy wait");
-    }
+    void await_resume() { w.park.end_wait("busy wait"); }
 };
 
 }  // namespace
@@ -359,15 +355,14 @@ struct SelfCancelWait {
     std::atomic<SpawnFuture<void>*> task{nullptr};
     std::atomic<bool> ready{false};
     std::atomic<bool> woken{false};
-    Executor* executor{nullptr};
-    coro::detail::ParkNode* park{nullptr};
+    coro::detail::ParkNode park;
     std::coroutine_handle<> handle;
 
     static bool cancel(void* self) noexcept {
         auto& w = *static_cast<SelfCancelWait*>(self);
         if (!w.ready.load()) return true;
         if (w.woken.exchange(true)) return false;
-        coro::detail::stop_or_resume(w.executor, w.park, w.handle);
+        coro::detail::stop_or_resume(w.park, w.handle);
         return false;
     }
 };
@@ -378,14 +373,11 @@ struct SelfCancelAwaiter {
     void await_suspend(std::coroutine_handle<> h) {
         SelfCancelWait& wait = w;
         wait.handle = h;
-        wait.executor = Executor::current();
-        wait.park = wait.executor->park(&wait, &SelfCancelWait::cancel);
+        wait.park.park(Executor::current(), &wait, &SelfCancelWait::cancel);
         wait.task.load()->cancel();
         wait.ready.store(true);
     }
-    void await_resume() {
-        coro::detail::end_parked_wait(w.executor, w.park, "self cancel wait");
-    }
+    void await_resume() { w.park.end_wait("self cancel wait"); }
 };
 
 }  // namespace

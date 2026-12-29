@@ -282,13 +282,11 @@ constexpr std::size_t WAIT_WITHOUT_RETRY =
     system_block(sizeof(memory::detail::ReserveWait),
                  alignof(memory::detail::ReserveWait));
 
-// Room for every block of a timed wait but its deadline timer: those, the look
-// and the park entry.
+// Room for every block of a timed wait but its deadline timer: those and the
+// look.
 constexpr std::size_t WAIT_WITHOUT_TIMER =
     WAIT_WITHOUT_RETRY +
-    system_block(TimerService::REPEATING_BLOCK, alignof(std::max_align_t)) +
-    system_block(sizeof(coro::detail::ParkNode),
-                 __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+    system_block(TimerService::REPEATING_BLOCK, alignof(std::max_align_t));
 
 // Counts the cap reads of this thread. At read t_clear_at, after its
 // allocation took the cap, it clears the cap.
@@ -447,9 +445,9 @@ TEST_CASE("a refused wait node keeps its own refusal") {
 TEST_CASE("a timer that does not fit the cap ends the wait with its refusal") {
     const TimedOutcome out = check_timed_at_cap(WAIT_WITHOUT_TIMER, 0);
     if (memory::detail::active_backend() == memory::Backend::System) {
-        // The wait state, the node, the look, the park entry and the timer
-        // each read the cap once, so the timer's block was the one refused.
-        CHECK(out.reads >= 5);
+        // The wait state, the node, the look and the timer each read the cap
+        // once, so the timer's block was the one refused.
+        CHECK(out.reads == 4);
     }
 }
 
@@ -907,16 +905,17 @@ struct EndsAtUnpark final : Executor {
     memory::Reservation held;
     int parked = 0;
     int posted = 0;
+    coro::detail::ParkRegistry registry;
 
     EndsAtUnpark() : service(dstd::make_unique<TimerService>()) {}
     void post(std::coroutine_handle<>) noexcept override { ++posted; }
     TimerService* timers() noexcept override { return service.get(); }
-    coro::detail::ParkNode* park(void*,
-                                 coro::detail::ParkCancelFn) noexcept override {
+    void park(coro::detail::ParkNode& node) noexcept override {
         ++parked;
-        return reinterpret_cast<coro::detail::ParkNode*>(this);
+        registry.park(node);
     }
-    void unpark(coro::detail::ParkNode*) noexcept override {
+    void unpark(coro::detail::ParkNode& node) noexcept override {
+        registry.unpark(node);
         --parked;
         held.release();
         service.reset();

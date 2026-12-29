@@ -39,7 +39,6 @@ Batch | the payload of an Arrow C capsule
 PluginHostState | derives dstd::HeapObject
 ArrowStreamingIteratorState | derives dstd::HeapObject
 src/dftracer/utils/plugins/host/fold_adapter.cpp | SketchBox | derives dstd::HeapObject
-ParkNode | derives dstd::HeapObject
 
 # The heap itself, and code that compiles in a plugin on the plugin's allocator.
 src/dftracer/utils/memory/* | the heap

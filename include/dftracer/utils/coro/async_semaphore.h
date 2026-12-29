@@ -42,10 +42,6 @@ class AsyncSemaphore {
         AcquireOperation(AsyncSemaphore& sem, std::uint64_t n) noexcept
             : sem_(sem), need_(n > sem.capacity_ ? sem.capacity_ : n) {}
 
-        ~AcquireOperation() {
-            if (park_) executor_->unpark(park_);
-        }
-
         bool await_ready() const noexcept { return false; }
 
         bool await_suspend(std::coroutine_handle<> h) noexcept {
@@ -60,19 +56,15 @@ class AsyncSemaphore {
             // releaser's current thread, which may be off-executor (an
             // io-completion thread) where yield_to_executor would silently drop
             // the resume.
-            executor_ = detail::resume_executor_for(nullptr);
+            Executor* executor = detail::resume_executor_for(nullptr);
             handle_ = h;
-            sem_.waiters_.push_back(Waiter{need_, h, executor_, this});
-            if (executor_) {
-                park_ = executor_->park(
-                    this, &detail::cancel_parked_thunk<AcquireOperation>);
-            }
+            sem_.waiters_.push_back(Waiter{need_, h, executor, this});
+            park_.park(executor, this,
+                       &detail::cancel_parked_thunk<AcquireOperation>);
             return true;
         }
 
-        void await_resume() {
-            detail::end_parked_wait(executor_, park_, "semaphore acquire");
-        }
+        void await_resume() { park_.end_wait("semaphore acquire"); }
 
         bool cancel_parked() noexcept {
             {
@@ -83,18 +75,17 @@ class AsyncSemaphore {
                     [this](const Waiter& w) { return w.op == this; });
                 if (it == sem_.waiters_.end()) return false;
                 sem_.waiters_.erase(it);
-                park_->cancelled = true;
+                park_.cancelled = true;
             }
-            detail::stop_or_resume(executor_, park_, handle_);
+            detail::stop_or_resume(park_, handle_);
             return false;
         }
 
        private:
         AsyncSemaphore& sem_;
         std::uint64_t need_;
-        Executor* executor_ = nullptr;
         std::coroutine_handle<> handle_{};
-        detail::ParkNode* park_ = nullptr;
+        detail::ParkNode park_;
     };
 
     /// Acquire `n` permits (co_await). `n` above capacity is clamped.

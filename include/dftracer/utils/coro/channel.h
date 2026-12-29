@@ -155,9 +155,9 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
                                                   std::try_to_lock);
                 if (!lock) return true;
                 if (!derived().remove_waiter_locked()) return false;
-                cancelled_ = true;
+                park_.cancelled = true;
             }
-            detail::stop_or_resume(waiter_.executor, park_, waiter_.handle);
+            detail::stop_or_resume(park_, waiter_.handle);
             return false;
         }
 
@@ -188,22 +188,16 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
 
         void park_waiter() {
             suspended_ = true;
-            if (waiter_.executor) {
-                park_ = waiter_.executor->park(this, &WaitOp::cancel_thunk);
-            }
+            park_.park(waiter_.executor, this, &WaitOp::cancel_thunk);
         }
 
         void end_wait(dstd::StringView what) {
-            if (park_) {
-                waiter_.executor->unpark(park_);
-                park_ = nullptr;
-            }
             suspended_ = false;
-            if (cancelled_) detail::cancelled_unstoppable(what);
+            park_.end_wait(what);
         }
 
         void detach() {
-            if (park_) waiter_.executor->unpark(park_);
+            park_.leave();
             if (!suspended_ || !channel_) return;
 
             std::lock_guard<std::mutex> lock(channel_->state_mutex_);
@@ -217,8 +211,7 @@ class BasicChannel : public std::enable_shared_from_this<BasicChannel<Queue>> {
         Derived& derived() { return static_cast<Derived&>(*this); }
 
         bool suspended_{false};
-        bool cancelled_{false};
-        detail::ParkNode* park_{nullptr};
+        detail::ParkNode park_;
     };
 
    public:

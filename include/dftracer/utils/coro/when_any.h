@@ -181,7 +181,11 @@ class WhenAnyAwaitable {
     explicit WhenAnyAwaitable(dstd::Vector<Awaitable> awaitables)
         : state_(dstd::make_shared<SharedState>(std::move(awaitables))) {}
 
-    ~WhenAnyAwaitable() = default;
+    WhenAnyAwaitable(WhenAnyAwaitable&&) noexcept = default;
+    WhenAnyAwaitable(const WhenAnyAwaitable&) = delete;
+    ~WhenAnyAwaitable() {
+        if (state_) state_->leave();
+    }
 
     bool await_ready() const noexcept { return false; }
 
@@ -603,7 +607,11 @@ class WhenAnyTupleAwaitable {
     explicit WhenAnyTupleAwaitable(Awaitables&&... aws)
         : state_(dstd::make_shared<State>(std::forward<Awaitables>(aws)...)) {}
 
-    ~WhenAnyTupleAwaitable() = default;
+    WhenAnyTupleAwaitable(WhenAnyTupleAwaitable&&) noexcept = default;
+    WhenAnyTupleAwaitable(const WhenAnyTupleAwaitable&) = delete;
+    ~WhenAnyTupleAwaitable() {
+        if (state_) state_->leave();
+    }
 
     bool await_ready() const noexcept { return false; }
 
@@ -699,12 +707,10 @@ class TimeoutAwaitable {
     struct State {
         CompletionLatch latch;
         std::coroutine_handle<> handle{};
-        Executor* executor = nullptr;
         TimerService* timers = nullptr;
         std::atomic<TimerService::TimerId> timer{0};
         Outcome outcome = Outcome::Pending;
-        detail::ParkNode* park = nullptr;
-        detail::ParkOwner owner;
+        detail::ParkNode park;
         void (*fire_hook)(void*) noexcept = nullptr;
         void* fire_context = nullptr;
 
@@ -712,13 +718,7 @@ class TimeoutAwaitable {
             if (latch.on_cancelled()) {
                 outcome = Outcome::Cancelled;
                 cancel_timer();
-                // The entry names the waiter's frame, which the stop can free
-                // while this state lives on in a when_any.
-                if (park != nullptr) {
-                    detail::stop_or_resume(executor, park, handle);
-                } else {
-                    detail::stop_or_continue(executor, owner, handle);
-                }
+                detail::stop_or_resume(park, handle);
             }
         }
 
@@ -726,7 +726,7 @@ class TimeoutAwaitable {
             if (latch.on_completed()) {
                 outcome = Outcome::Fired;
                 if (fire_hook != nullptr) fire_hook(fire_context);
-                resume_continuation(executor, handle);
+                resume_continuation(park.executor, handle);
             }
         }
 
@@ -769,7 +769,7 @@ class TimeoutAwaitable {
         // nothing.
         state_->latch.on_cancelled();
         state_->cancel_timer();
-        if (state_->park) state_->executor->unpark(state_->park);
+        state_->park.leave();
     }
 
     bool await_ready() const noexcept { return false; }
@@ -780,12 +780,9 @@ class TimeoutAwaitable {
 
         State& st = *state_;
         st.handle = h;
-        st.owner = detail::current_park_owner();
-        st.executor = detail::resume_executor_for(nullptr);
         st.timers = timers;
-        if (st.executor) {
-            st.park = st.executor->park(&st, &State::cancel_thunk);
-        }
+        st.park.park(detail::resume_executor_for(nullptr), &st,
+                     &State::cancel_thunk);
         st.timer.store(timers->register_timeout(
                            duration_, [state = state_] { state->on_fire(); }),
                        std::memory_order_release);
@@ -798,21 +795,14 @@ class TimeoutAwaitable {
         if (before & CompletionLatch::BIT_CANCELLED) {
             st.outcome = Outcome::Cancelled;
             st.cancel_timer();
-            detail::ParkNode* node = st.park;
-            st.park = nullptr;
-            if (detail::stop_task(st.executor, node, st.owner)) return true;
-            st.park = node;
-            return false;
+            return detail::stop_parked(st.park);
         }
         return true;
     }
 
     void await_resume() {
         State& st = *state_;
-        if (st.park) {
-            st.executor->unpark(st.park);
-            st.park = nullptr;
-        }
+        st.park.leave();
         st.cancel_timer();
         if (st.outcome == Outcome::Cancelled) {
             detail::cancelled_unstoppable("a timer wait");

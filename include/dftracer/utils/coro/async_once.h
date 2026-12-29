@@ -54,7 +54,7 @@ class AsyncOnce {
             while (w != nullptr) {
                 Awaiter* next = w->next_;  // w may resume + destroy before we
                                            // read it
-                resume_continuation(w->executor_, w->handle_);
+                resume_continuation(w->park_.executor, w->handle_);
                 w = next;
             }
             co_return value_;
@@ -78,36 +78,23 @@ class AsyncOnce {
 
         Awaiter(const Awaiter& other) noexcept : self_(other.self_) {}
 
-        ~Awaiter() {
-            if (park_) executor_->unpark(park_);
-        }
-
         bool await_ready() const noexcept {
             return self_->state_.load(std::memory_order_acquire) == READY;
         }
 
         bool await_suspend(std::coroutine_handle<> h) noexcept {
             handle_ = h;
-            executor_ = detail::resume_executor_for(nullptr);
+            Executor* executor = detail::resume_executor_for(nullptr);
             std::lock_guard<std::mutex> lock(self_->mutex_);
             if (self_->state_.load(std::memory_order_relaxed) == READY)
                 return false;
             next_ = self_->waiters_;
             self_->waiters_ = this;
-            if (executor_) {
-                park_ = executor_->park(this,
-                                        &detail::cancel_parked_thunk<Awaiter>);
-            }
+            park_.park(executor, this, &detail::cancel_parked_thunk<Awaiter>);
             return true;
         }
 
-        void await_resume() {
-            if (park_) {
-                executor_->unpark(park_);
-                park_ = nullptr;
-            }
-            if (cancelled_) detail::cancelled_unstoppable("once wait");
-        }
+        void await_resume() { park_.end_wait("once wait"); }
 
         bool cancel_parked() noexcept {
             {
@@ -120,9 +107,9 @@ class AsyncOnce {
                 if (*link == nullptr) return false;
                 *link = next_;
                 next_ = nullptr;
-                cancelled_ = true;
+                park_.cancelled = true;
             }
-            detail::stop_or_resume(executor_, park_, handle_);
+            detail::stop_or_resume(park_, handle_);
             return false;
         }
 
@@ -131,10 +118,8 @@ class AsyncOnce {
 
         AsyncOnce* self_;
         std::coroutine_handle<> handle_{};
-        Executor* executor_ = nullptr;
         Awaiter* next_ = nullptr;
-        detail::ParkNode* park_ = nullptr;
-        bool cancelled_ = false;
+        detail::ParkNode park_;
     };
 
     std::atomic<std::uint8_t> state_{NOT_STARTED};

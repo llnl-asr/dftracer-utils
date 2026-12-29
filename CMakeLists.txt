@@ -105,6 +105,7 @@ option(DFTRACER_UTILS_ENABLE_PCH "Enable precompiled headers" OFF)
 option(DFTRACER_UTILS_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(DFTRACER_UTILS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(DFTRACER_UTILS_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(DFTRACER_UTILS_WARNINGS_AS_ERRORS "Fail the build on a compiler warning" OFF)
 option(DFTRACER_UTILS_VALGRIND_MODE
        "Build for Valgrind (disables io_uring; bug #428364 in Valgrind <3.23.0)"
        OFF)

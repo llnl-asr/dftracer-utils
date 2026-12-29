@@ -44,7 +44,7 @@ struct PruneRequest {
     /// for the whole query. When null, prune_file takes one for the call.
     const trace::index::Snapshot* snapshot = nullptr;
     /// {begin, end} in microseconds; 0 leaves that side open.
-    dstd::Optional<dstd::Pair<double, double>> time_range;
+    dstd::Optional<dstd::Pair<double, double>> time_range = {};
     /// Chunk count to expand "every chunk" to when a time range applies and
     /// the query pruning did not report one.
     std::uint64_t chunk_count = 0;

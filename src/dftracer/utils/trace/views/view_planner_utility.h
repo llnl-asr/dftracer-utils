@@ -29,7 +29,7 @@ struct ViewPlannerInput {
     dstd::Path index_path;  // `.dftindex` store path
     std::size_t uncompressed_size = 0;
     std::size_t checkpoint_count = 0;
-    dstd::Optional<dstd::Pair<double, double>> time_range;  // {begin, end}
+    dstd::Optional<dstd::Pair<double, double>> time_range = {};  // {begin, end}
     // Emit every checkpoint (real byte offsets, still parallel) and skip
     // time-based pruning. For when chunk timestamp stats can't be trusted (e.g.
     // multi-node clock skew); the reader still filters events by the query.

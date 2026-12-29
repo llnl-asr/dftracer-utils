@@ -211,6 +211,9 @@ Pass with ``-D`` at configure time, for example
    * - ``DFTRACER_UTILS_TESTS``
      - ``OFF``
      - Build the C++ test suite (the ``tests`` preset sets this).
+   * - ``DFTRACER_UTILS_WARNINGS_AS_ERRORS``
+     - ``OFF``
+     - Fail the build on a compiler warning. The Linux test jobs of CI set it.
    * - ``DFTRACER_UTILS_COVERAGE``
      - ``OFF``
      - Coverage instrumentation.

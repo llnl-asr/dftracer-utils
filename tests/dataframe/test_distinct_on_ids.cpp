@@ -39,7 +39,9 @@ bool nullish(std::int64_t i) { return i % 11 == 4 || i % 17 == 9; }
 dstd::Vector<std::uint8_t> validity_bits() {
     dstd::Vector<std::uint8_t> v(static_cast<std::size_t>((N + 7) / 8), 0);
     for (std::int64_t i = 0; i < N; ++i)
-        if (!nullish(i)) v[static_cast<std::size_t>(i >> 3)] |= 1u << (i & 7);
+        if (!nullish(i))
+            v[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
     return v;
 }
 
@@ -80,7 +82,8 @@ Series flat_bool() {
     dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>((N + 7) / 8), 0);
     for (std::int64_t i = 0; i < N; ++i)
         if ((i * 3 + i / 5) % 4 < 2)
-            bits[static_cast<std::size_t>(i >> 3)] |= 1u << (i & 7);
+            bits[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
     const auto valid = validity_bits();
     return Series::flat(TypeId::Bool, bits.data(), N, valid.data());
 }

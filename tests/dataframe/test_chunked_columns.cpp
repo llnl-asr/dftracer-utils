@@ -120,7 +120,8 @@ Series piece_of(Kind kind, std::int64_t from, std::int64_t to, bool nulls,
             dstd::Vector<std::uint8_t> bits((n + 7) / 8, 0);
             for (std::int64_t i = 0; i < n; ++i)
                 if ((from + i) % 3 != 1)
-                    bits[static_cast<std::size_t>(i >> 3)] |= 1u << (i & 7);
+                    bits[static_cast<std::size_t>(i >> 3)] |=
+                        static_cast<std::uint8_t>(1u << (i & 7));
             return Series::flat(TypeId::Bool, bits.data(), n, v);
         }
         default:

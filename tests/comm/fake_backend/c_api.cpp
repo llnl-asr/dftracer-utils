@@ -2,7 +2,7 @@
 // A backend library built for another comm: its stamp is not the stamp of the
 // comm that loads it, so the loader must refuse it.
 #include <comm/fake_backend/never_started.h>
-#include <dftracer/utils/comm/backend/loader.h>
+#include <dftracer/utils/comm/mpi/c_api.h>
 #include <dftracer/utils/common/versions.h>
 
 extern "C" const dftracer::utils::comm::backend::BackendEntry*

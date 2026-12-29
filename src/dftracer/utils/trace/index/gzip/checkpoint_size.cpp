@@ -207,7 +207,8 @@ std::size_t determine_checkpoint_size(std::size_t user_checkpoint_size,
                     "assume ratio {:.1f}",
                     path, ratio);
                 U = std::max<std::size_t>(
-                    comp_bytes, (std::size_t)((long double)comp_bytes * ratio));
+                    comp_bytes, static_cast<std::size_t>(
+                                    static_cast<double>(comp_bytes) * ratio));
             }
         } else {
             // uncompressed file

@@ -383,7 +383,6 @@ dstd::Map<dstd::String, std::uintmax_t> data_files_below(dstd::PathView dir) {
     return found;
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
 trace::index::schemas::dft::agg::tier::TimeBounds time_bounds_of(
     dstd::PathView root) {
     const auto bounds = dftu_utils_test::ok(
@@ -393,6 +392,7 @@ trace::index::schemas::dft::agg::tier::TimeBounds time_bounds_of(
     return *bounds;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
 /// The index-wide aggregation records, the config and the time bounds.
 dstd::Pair<dstd::Optional<dstd::String>, dstd::Optional<dstd::String>> meta_of(
     dstd::PathView root) {

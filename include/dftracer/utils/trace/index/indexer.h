@@ -58,7 +58,7 @@ struct SummaryChoice {
 
 struct IndexerOptions {
     /// Directory holding the index; empty puts it beside each trace.
-    dstd::Path index_dir;
+    dstd::Path index_dir = {};
     /// The reader of every file, by name: "jsonl" for the built-in trace
     /// reader or a registered file format. Empty picks one per file by
     /// content, as @ref dataframe::LazyFrame::scan_file does. An unknown name

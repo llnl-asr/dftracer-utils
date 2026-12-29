@@ -143,7 +143,7 @@ struct ViewPlan {
     dstd::SharedPtr<const dataframe::Source> table;
 
     dstd::Optional<duql::Query> query;
-    dstd::Optional<dstd::Pair<double, double>> time_range;
+    dstd::Optional<dstd::Pair<double, double>> time_range = {};
     // Default spans every phase of the source's data; callers that want only
     // ph=1 events (or only ph=2) say so with .phase().
     Phase phase = Phase::Any;

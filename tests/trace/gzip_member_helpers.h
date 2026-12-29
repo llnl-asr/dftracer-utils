@@ -57,7 +57,7 @@ struct RechunkCase {
     dftracer::utils::dstd::Path dir;
     dftracer::utils::dstd::Path src;
     dftracer::utils::dstd::Path gz;
-    dftracer::utils::dstd::Path index_dir;
+    dftracer::utils::dstd::Path index_dir = {};
 };
 
 inline RechunkCase make_rechunk_case(

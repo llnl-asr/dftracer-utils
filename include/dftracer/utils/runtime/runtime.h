@@ -140,9 +140,9 @@ struct RuntimeSettings {
     /// Spawn the full pool at once (true) or grow it on demand (false);
     /// unset keeps the mode (elastic for a new runtime, unless
     /// DFTRACER_UTILS_ELASTIC is off).
-    dstd::Optional<bool> eager;
+    dstd::Optional<bool> eager = {};
     /// The stall after which the executor reports a deadlock.
-    dstd::Optional<std::chrono::seconds> deadlock_timeout;
+    dstd::Optional<std::chrono::seconds> deadlock_timeout = {};
     /// Fixed when the runtime is made: a later different value keeps the
     /// runtime's and logs a warning.
     runtime::io::IoBackendType io_backend = runtime::io::IoBackendType::Auto;

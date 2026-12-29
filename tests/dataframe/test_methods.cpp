@@ -50,7 +50,8 @@ Series i64_nullable(dstd::Vector<std::int64_t> v, dstd::Vector<int> valid) {
     dstd::Vector<std::uint8_t> bitmap(static_cast<std::size_t>((n + 7) / 8), 0);
     for (std::int64_t i = 0; i < n; ++i)
         if (valid[static_cast<std::size_t>(i)])
-            bitmap[static_cast<std::size_t>(i >> 3)] |= (1u << (i & 7));
+            bitmap[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
     return Series::flat_i64(v.data(), n, bitmap.data());
 }
 struct AbRow {

@@ -122,7 +122,6 @@ Written write_all(dstd::PathView path, GzipWriterOptions o,
                   dstd::Span<const dstd::String> pieces,
                   bool cut_after_each = false) {
     Written w;
-    std::mutex mu;
     dstd::Path owned_path(path);
     o.on_member = [&](const MemberInfo& m) { w.members.push_back(m); };
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {

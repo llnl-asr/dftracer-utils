@@ -1879,7 +1879,7 @@ Vals frame_cells(const Members& mem, std::size_t k, const Vals& v) {
 Val variance_ref(const Vals& cells, bool root, std::int64_t min_count) {
     dstd::Vector<long double> x;
     for (const Val& c : cells)
-        if (c) x.push_back(*c);
+        if (c) x.push_back(static_cast<long double>(*c));
     const auto n = static_cast<std::int64_t>(x.size());
     if (n < 2 || n < min_count) return Val{};
     long double mean = 0;

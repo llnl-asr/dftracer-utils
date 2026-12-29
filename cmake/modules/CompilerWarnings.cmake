@@ -3,13 +3,6 @@
 # a target
 
 function(target_set_warnings TARGET_NAME)
-  # Parse optional arguments
-  set(options WARNINGS_AS_ERRORS)
-  set(oneValueArgs "")
-  set(multiValueArgs "")
-  cmake_parse_arguments(WARNINGS "${options}" "${oneValueArgs}"
-                        "${multiValueArgs}" ${ARGN})
-
   if(MSVC)
     # MSVC warnings
     target_compile_options(
@@ -50,7 +43,7 @@ function(target_set_warnings TARGET_NAME)
                       # conversion has been implicitly applied
     )
 
-    if(WARNINGS_WARNINGS_AS_ERRORS)
+    if(DFTRACER_UTILS_WARNINGS_AS_ERRORS)
       target_compile_options(${TARGET_NAME} PRIVATE /WX)
     endif()
   else()
@@ -111,8 +104,6 @@ function(target_set_warnings TARGET_NAME)
                                                         # non-literal null sentinels
                 -Wno-maybe-uninitialized # Suppress warnings about
                                          # maybe-uninitialized variables
-                -Wno-missing-field-initializers # GCC false positive with
-                                                # aggregate/designated init
                 -Wno-psabi # Silence the noisy aarch64 ABI note for by-value
                            # small aggregates (e.g. std::pair<double,double>);
                            # informational, not a bug
@@ -163,20 +154,11 @@ function(target_set_warnings TARGET_NAME)
     # path and not the other, so their bits would differ.
     target_compile_options(${TARGET_NAME} PRIVATE -ffp-contract=off)
 
-    if(WARNINGS_WARNINGS_AS_ERRORS)
+    if(DFTRACER_UTILS_WARNINGS_AS_ERRORS)
       target_compile_options(${TARGET_NAME} PRIVATE -Werror)
     endif()
   endif()
 
   # Print message about warnings being enabled
   dftracer_utils_ok("Enabled comprehensive warnings for target: ${TARGET_NAME}")
-  if(WARNINGS_WARNINGS_AS_ERRORS)
-    dftracer_utils_ok(
-      "Warnings will be treated as errors for target: ${TARGET_NAME}")
-  endif()
-endfunction()
-
-# Convenience function to set warnings with errors enabled
-function(target_set_warnings_as_errors TARGET_NAME)
-  target_set_warnings(${TARGET_NAME} WARNINGS_AS_ERRORS)
 endfunction()

@@ -99,7 +99,8 @@ void async_cursor_destroy(void* self) {
 
 const dftu_cursor_vt ASYNC_CURSOR_VT = {.struct_size = sizeof(dftu_cursor_vt),
                                         .next = async_next,
-                                        .destroy = async_cursor_destroy};
+                                        .destroy = async_cursor_destroy,
+                                        .narrow = nullptr};
 
 dftu_status async_schema(dftu_ctx*, void*, const char* const** names,
                          std::int32_t* count) {
@@ -118,7 +119,13 @@ dftu_status async_scan(dftu_ctx*, void*, const dftu_plugin_host*,
 
 const dftu_source_vt ASYNC_SOURCE_VT = {.struct_size = sizeof(dftu_source_vt),
                                         .schema = async_schema,
-                                        .scan = async_scan};
+                                        .scan = async_scan,
+                                        .destroy = nullptr,
+                                        .schema_types = nullptr,
+                                        .apply = nullptr,
+                                        .explain = nullptr,
+                                        .plan = nullptr,
+                                        .plan_duql = nullptr};
 
 }  // namespace
 

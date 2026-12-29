@@ -291,7 +291,7 @@ struct TraceWriteOptions {
     /// aggregation tier). `index_dir` is the index root; empty is the default
     /// root of `output_path`. Plain output cannot be indexed.
     bool build_index = false;
-    dstd::Path index_dir;
+    dstd::Path index_dir = {};
     /// 0 writes one file at `output_path`. Otherwise `output_path` is a folder
     /// of `part-NNNNN.pfw.gz` files, each ending at the first line end at or
     /// past this many uncompressed bytes.

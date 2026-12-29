@@ -7,6 +7,7 @@
 #include <dataframe/cap_guard.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
@@ -790,14 +791,6 @@ dstd::Result<NestCount> drained(GraceJoin& join) {
     return default_runtime().submit(run(join)).get();
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
-// The hard cap that leaves a reservation `room` beside the bytes held now.
-std::size_t asked_cap(std::size_t room) {
-    memory::detail::trim(memory::detail::Mode::All);
-    return cap_for(memory::detail::backed_total() + room);
-}
-#endif
-
 constexpr std::size_t MIB = std::size_t{1} << 20;
 
 // Checks that `rows_at(budget)` gives `want` with no budget and, read from
@@ -818,7 +811,7 @@ void check_spilled(dstd::Span<const dstd::String> want, std::uint64_t budget,
     spills();
 #if DFTRACER_UTILS_TEST_PROBES
     if (!is_capped) return;
-    const CapGuard cap(asked_cap(512 * MIB));
+    const CapGuard cap(cap_with(512 * MIB));
     spills();
 #else
     (void)is_capped;
@@ -2162,7 +2155,7 @@ TEST_SUITE("join spill") {
         auto join = dftu_utils_test::ok(
             GraceJoin::make({"k"}, dstd::to_strings(right.names), {"k"}, {"k"},
                             JoinHow::Inner, "m", 1024 * MIB));
-        const CapGuard cap(asked_cap(16 * MIB));
+        const CapGuard cap(cap_with(16 * MIB));
         dftu_utils_test::ok(join->add_right(right));
     }
 
@@ -2185,7 +2178,7 @@ TEST_SUITE("join spill") {
             for (std::size_t mib = 16; mib < 160; mib += 12) {
                 CAPTURE(mib);
                 auto join = spilled_nest(left, right, MIB, 50'000);
-                const CapGuard cap(asked_cap(mib * MIB));
+                const CapGuard cap(cap_with(mib * MIB));
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
@@ -2219,7 +2212,7 @@ TEST_SUITE("join spill") {
                 CAPTURE(run);
                 auto join = spilled_nest(left, right, MIB, morsel);
                 const CapGuard cap(
-                    asked_cap(static_cast<std::size_t>(run) * STEP));
+                    cap_with(static_cast<std::size_t>(run) * STEP));
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
@@ -2262,7 +2255,7 @@ TEST_SUITE("join spill") {
             for (int run = 0; run < RUNS; ++run) {
                 CAPTURE(run);
                 const CapGuard cap(
-                    asked_cap(static_cast<std::size_t>(run) * STEP));
+                    cap_with(static_cast<std::size_t>(run) * STEP));
                 const auto out =
                     default_runtime().submit(plan.collect(ROWS)).get();
                 if (out.has_value()) {
@@ -3040,7 +3033,7 @@ TEST_SUITE("join spill") {
             // disk where a part takes no split.
             const std::uint64_t slice_count = probe.sliced_groups;
             {
-                const CapGuard cap(asked_cap(512 * MIB));
+                const CapGuard cap(cap_with(512 * MIB));
                 check(2048);
             }
             CHECK(probe.sliced_groups > slice_count);

@@ -29,6 +29,9 @@ std::uint64_t expr_fingerprint(const Expr& e);
 // entry keeps the column reference.
 Expr expr_rebind_cols(const Expr& e, dstd::Span<const Expr> by_index);
 
+// Whether `e` calls a UDF that is volatile.
+bool expr_is_volatile(const Expr& e);
+
 // A stable text for the expression tree, equal for equal trees in any process
 // (literals and is_in values written out, no addresses): an identity that may
 // be persisted.

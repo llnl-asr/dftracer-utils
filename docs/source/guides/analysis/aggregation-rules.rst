@@ -233,7 +233,10 @@ Each partition folds its own rows into its own state.
 So the memory above the input is one copy of the groups, not one copy per thread.
 The groups come back in the order that they first appear in the frame.
 
-When ``DFTRACER_UTILS_MEM_HARD_LIMIT`` leaves no room for the groups in memory, a group-by with keys goes through files on disk.
+When the groups pass ``DFTRACER_UTILS_MEM_BUDGET``, a group-by with keys goes through files on disk and keeps that order.
+See :doc:`../runtime/memory-budget`.
+
+When ``DFTRACER_UTILS_MEM_HARD_LIMIT`` leaves no room for the groups in memory, a group-by with keys also goes through files on disk.
 This also applies when an aggregate reads an expression, such as ``(col("x") * 2).sum()``.
 The groups then come back in no set order, so sort them when the order matters.
 ``reduce`` with no keys, ``group_by_dynamic`` and ``pivot`` stay in memory and raise ``MemoryError``.

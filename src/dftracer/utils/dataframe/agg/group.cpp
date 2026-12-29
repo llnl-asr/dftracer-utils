@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/platform_compat.h>  // hardware_concurrency
 #include <dftracer/utils/coro/executor.h>           // BlockingRegion
 #include <dftracer/utils/dataframe/agg/computed.h>
@@ -11,6 +12,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/internal/expr_windows.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
@@ -20,6 +22,7 @@
 #include <dftracer/utils/dataframe/internal/string_reader.h>  // SHORT_TEXT_BYTES
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/join.h>                    // gathered_bytes
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>  // take_all_ascending
 #include <dftracer/utils/dataframe/kernels/reduce.h>  // sum
@@ -4202,10 +4205,175 @@ std::uint64_t whole_copy_limit() {
     return memory::resolve_spill_budget(0) / share::SPILL_STATE;
 }
 
+// The rows a sample of a frame folds.
+constexpr std::int64_t PROBE_ROWS = AGG_GRAIN / 8;
+
+// The bytes that `lanes` folds of a group-by hold in all, about, from a fold of
+// rows all over the frame. It takes more rows while its state keeps to a share
+// of the budget. Nothing when a few hundred rows do not, and 0 when the rows
+// give an error, which the group-by itself then reports.
+dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
+                                      dstd::Span<const Series* const> values,
+                                      dstd::Span<const AggSpec> specs,
+                                      const AggComputed* computed,
+                                      std::int64_t lanes) {
+    constexpr std::int64_t FIRST_ROWS = 16;
+    constexpr std::int64_t FEW_ROWS = 256;
+    constexpr double FEW_PAIRS = 8;
+    const std::int64_t n = keys.front()->length();
+    const std::uint64_t most = memory::resolve_spill_budget(0) / share::CHUNK;
+    const dstd::Result<memory::Reservation> object_room =
+        admit_tables(object_bytes(keys, values, specs));
+    if (!object_room) return dstd::nullopt;
+    const dstd::Result<memory::Reservation> state_room =
+        admit_tables(agg_empty_bytes(specs));
+    if (!state_room) return dstd::nullopt;
+
+    // The keys, the values and the inputs of the roots. The fold reads those
+    // in `taken`, each once.
+    const auto roots =
+        computed != nullptr ? computed->roots : dstd::Span<const Expr>{};
+    dstd::Vector<const Series*> columns(keys.begin(), keys.end());
+    columns.insert(columns.end(), values.begin(), values.end());
+    const std::size_t first_input = columns.size();
+    if (computed != nullptr)
+        columns.insert(columns.end(), computed->inputs.begin(),
+                       computed->inputs.end());
+    dstd::Vector<const Series*> taken;
+    dstd::Vector<Series> read;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        const auto reads = [&](const Expr& e) {
+            return expr_references(e,
+                                   static_cast<std::int32_t>(i - first_input));
+        };
+        if (columns[i] == nullptr ||
+            (i >= first_input &&
+             std::none_of(roots.begin(), roots.end(), reads)) ||
+            std::find(taken.begin(), taken.end(), columns[i]) != taken.end())
+            continue;
+        taken.push_back(columns[i]);
+        read.push_back(columns[i]->share());
+    }
+
+    // Drawn at random, as estimate_groups expects: rows at even steps meet each
+    // run of a sorted key once, which looks like keys that never repeat.
+    const auto hash = [](std::int64_t i) {
+        return dstd::hash::splitmix64(static_cast<std::uint64_t>(i));
+    };
+    dstd::Vector<std::int64_t> at(
+        static_cast<std::size_t>(std::min(n, PROBE_ROWS)));
+    std::iota(at.begin(), at.end(), std::int64_t{0});
+    if (n > PROBE_ROWS)
+        for (std::int64_t& row : at)
+            row = static_cast<std::int64_t>(hash(row) %
+                                            static_cast<std::uint64_t>(n));
+    else
+        std::sort(at.begin(), at.end(), [&](std::int64_t a, std::int64_t b) {
+            return hash(a) < hash(b);
+        });
+
+    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    const auto fold = [&](dstd::Span<const std::int64_t> rows,
+                          std::int64_t base,
+                          std::size_t bytes) -> dstd::Result<void> {
+        dstd::Vector<Series> picked;
+        picked.reserve(read.size());
+        {
+            const dstd::Result<memory::Reservation> room = admit_tables(bytes);
+            if (!room) return room.error();
+            for (const Series& c : read) {
+                picked.push_back(c.take(rows));
+                if (!picked.back().valid()) return table_out_of_memory(bytes);
+            }
+        }
+        dstd::Vector<const Series*> some = columns;
+        for (const Series*& c : some) {
+            const auto it = std::find(taken.begin(), taken.end(), c);
+            if (it != taken.end())
+                c = &picked[static_cast<std::size_t>(it - taken.begin())];
+        }
+        const auto from = dstd::Span<const Series* const>(some);
+        const auto count = static_cast<std::int64_t>(rows.size());
+        const AggComputed part{roots, from.subspan(first_input), count};
+        const auto windows = compile_computed(&part);
+        if (!windows) return windows.error();
+        Window w;
+        const dstd::Result<void> loaded = load_window(
+            from.first(keys.size()), from.subspan(keys.size(), values.size()),
+            *windows, 0, count, w);
+        if (!loaded) return loaded.error();
+        const dstd::Result<memory::Reservation> room =
+            admit_tables(fold_room(*st, count, w));
+        if (!room) return room.error();
+        agg_set_row_base(*st, base);
+        return agg_accumulate(*st, w.keys, w.values);
+    };
+    // As many rows again each time, for which the state grows as much again.
+    std::int64_t picks = 0;
+    double grown = 0;
+    const auto probes = static_cast<std::int64_t>(at.size());
+    while (picks < probes && agg_approx_bytes(*st) <= most / 2) {
+        const std::int64_t rows =
+            std::min(std::max(picks, FIRST_ROWS), probes - picks);
+        const auto part = dstd::Span<std::int64_t>(at).subspan(
+            static_cast<std::size_t>(picks), static_cast<std::size_t>(rows));
+        // A take of rows that ascend joins no chunks.
+        std::sort(part.begin(), part.end());
+        const std::size_t bytes = gathered_bytes(read, part);
+        if (bytes > most) break;
+        const std::size_t items = agg_item_bytes(*st);
+        const dstd::Result<void> folded = fold(part, picks, bytes);
+        if (!folded) {
+            // The state can hold some groups of the part already.
+            if (folded.error().condition() == dstd::Condition::OutOfMemory)
+                return dstd::nullopt;
+            return 0.0;
+        }
+        // A top value can leave for a shorter one.
+        grown =
+            static_cast<double>(std::max(agg_item_bytes(*st), items) - items) /
+            static_cast<double>(rows);
+        picks += rows;
+    }
+    if (picks < std::min(probes, FEW_ROWS)) return dstd::nullopt;
+    const std::size_t items = agg_item_bytes(*st);
+    std::size_t ranked = 0;
+    for (const dstd::Vector<double>& v : st->qv)
+        ranked += v.capacity() * sizeof(double);
+    const double group =
+        static_cast<double>(agg_approx_bytes(*st) - items - ranked) /
+        static_cast<double>(st->ngroups());
+    std::size_t seen = st->ngroups();
+    if (picks < n) {
+        const auto groups_of = [&](std::uint64_t rows) {
+            return static_cast<double>(
+                std::count(st->counts.begin(), st->counts.end(), rows));
+        };
+        const double once = groups_of(1);
+        const double twice = groups_of(2);
+        seen = estimate_groups(static_cast<double>(seen), once, twice, n);
+        // Few pairs say little: one common key can hide keys that never
+        // repeat. A row then brings a new group as often as a row of the sample
+        // is alone in its group.
+        if (twice < FEW_PAIRS)
+            seen = std::max(seen, static_cast<std::size_t>(
+                                      once / static_cast<double>(picks) *
+                                      static_cast<double>(n)));
+    }
+    const auto groups = static_cast<double>(
+        lanes == 1 ? seen : lanes * lane_groups(seen, n / lanes));
+    // An exact quantile keeps each row's value, in arrays up to twice as long.
+    const double kept = 2.0 * sizeof(double) * static_cast<double>(st->n_qv) *
+                        static_cast<double>(n);
+    // Lists go on as the last rows of the sample did, and a set that has all
+    // its values stays as it is.
+    return groups * group + kept + static_cast<double>(items) +
+           grown * static_cast<double>(n - picks);
+}
+
 // Whether windows are worth it over a flat copy of `copy` bytes. A copy that
 // fits the budget is the faster way, so the lanes must hold less than half of
-// it. A fold of rows from all over the frame shows the size of a group and how
-// many come; its first rows alone can all be of one group.
+// it.
 bool windows_pay(dstd::Span<const Series* const> keys,
                  dstd::Span<const Series* const> values,
                  dstd::Span<const AggSpec> specs, double copy) {
@@ -4227,42 +4395,11 @@ bool windows_pay(dstd::Span<const Series* const> keys,
             return s.op == AggOp::Quantile;
         }))
         return false;
-    constexpr std::int64_t PROBE_ROWS = AGG_GRAIN / 8;
-    const std::int64_t n = keys.front()->length();
-    if (n <= PROBE_ROWS || agg_specs_serial(specs)) return true;
-    constexpr std::int64_t PROBE_PARTS = 8;
-    constexpr std::int64_t PART_ROWS = PROBE_ROWS / PROBE_PARTS;
-    // Uneven steps, as even ones can meet the same keys of a repeated pattern.
-    constexpr double GOLDEN_STEP = 0.6180339887498949;
-    const dstd::Result<memory::Reservation> object_room =
-        admit_tables(object_bytes(keys, values, specs));
-    if (!object_room) return true;
-    Window w;
-    const dstd::Result<memory::Reservation> state_room =
-        admit_tables(agg_empty_bytes(specs));
-    if (!state_room) return true;
-    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    for (std::int64_t p = 0; p < PROBE_PARTS; ++p) {
-        const double at = static_cast<double>(p) * GOLDEN_STEP;
-        const auto b = static_cast<std::int64_t>(
-            (at - std::floor(at)) * static_cast<double>(n - PART_ROWS));
-        agg_set_row_base(*st, b);
-        // The fold itself reports an error of these rows.
-        if (!load_window(keys, values, NO_COMPUTED, b, b + PART_ROWS, w))
-            return true;
-        const dstd::Result<memory::Reservation> room =
-            admit_tables(fold_room(*st, PART_ROWS, w));
-        if (!room || !agg_accumulate(*st, w.keys, w.values)) return true;
-    }
-    if (st->ngroups() == 0) return true;
-    const double group = static_cast<double>(agg_approx_bytes(*st)) /
-                         static_cast<double>(st->ngroups());
-    const auto groups = static_cast<double>(
-        LANES * lane_groups(estimate_groups(*st, n), n / LANES));
-    // An exact quantile keeps each row's value, in arrays up to twice as long.
-    const double kept = 2.0 * sizeof(double) * static_cast<double>(st->n_qv) *
-                        static_cast<double>(n);
-    return groups * group + kept < (fits ? copy / 2 : copy);
+    if (keys.front()->length() <= PROBE_ROWS || agg_specs_serial(specs))
+        return true;
+    const dstd::Optional<double> state =
+        state_estimate(keys, values, specs, nullptr, LANES);
+    return !state || *state < (fits ? copy / 2 : copy);
 }
 
 // The group-by in the lanes, the views made FLAT a window at a time.
@@ -5042,12 +5179,43 @@ static bool room_for_disk_run() {
 
 namespace {
 
-// Refuses a spec that names a value column past the `values` there are.
-dstd::Result<void> check_columns(dstd::Span<const AggSpec> specs,
-                                 std::size_t values) {
+// Refuses a key, an input of the roots or the value column of a spec that is
+// not there, and a column with fewer rows than the fold reads. A root makes the
+// value column that it stands for.
+dstd::Result<void> check_columns(dstd::Span<const Series* const> keys,
+                                 dstd::Span<const Series* const> values,
+                                 dstd::Span<const AggSpec> specs,
+                                 const AggComputed* computed) {
+    const auto has_root = [&](std::size_t v) {
+        return computed != nullptr && v < computed->roots.size() &&
+               computed->roots[v].valid();
+    };
+    const auto inputs = computed != nullptr ? computed->inputs
+                                            : dstd::Span<const Series* const>{};
+    if (std::any_of(keys.begin(), keys.end(), is_missing) ||
+        std::any_of(inputs.begin(), inputs.end(), is_missing) ||
+        std::any_of(values.begin(), values.end(), [](const Series* c) {
+            return c != nullptr && is_missing(c);
+        }))
+        return common::make_error(common::ErrorCode::InvalidArgument,
+                                  "group_by: a key or an input is not there");
+    Computed drawn;
+    if (computed != nullptr) drawn.rows = computed_rows(*computed);
+    const std::int64_t rows = fold_rows(keys, values, &drawn);
+    const auto is_short = [&](const Series* c) {
+        return c != nullptr && c->length() < rows;
+    };
+    if (std::any_of(keys.begin(), keys.end(), is_short) ||
+        std::any_of(values.begin(), values.end(), is_short) ||
+        std::any_of(inputs.begin(), inputs.end(), is_short))
+        return common::make_error(
+            common::ErrorCode::InvalidArgument,
+            "group_by: a column has fewer rows than the first one");
     for (const AggSpec& sp : specs) {
-        const auto missing = [&](std::int32_t v) {
-            return v >= 0 && static_cast<std::size_t>(v) >= values;
+        const auto missing = [&](std::int32_t col) {
+            const auto v = static_cast<std::size_t>(col);
+            return col >= 0 && (v >= values.size() ||
+                                (values[v] == nullptr && !has_root(v)));
         };
         if ((sp.op != AggOp::Count && missing(sp.value_col)) ||
             (agg_uses_by_col(sp.op) && missing(sp.by_col)) ||
@@ -5059,26 +5227,107 @@ dstd::Result<void> check_columns(dstd::Span<const AggSpec> specs,
     return {};
 }
 
-// The answer of `in_memory(specs)`, or of a run through disk when a hard cap
-// refuses it.
+// The most bytes the keys and the values that a group-by keeps take, about. It
+// reads no row.
+double most_kept(dstd::Span<const Series* const> keys,
+                 dstd::Span<const Series* const> values,
+                 dstd::Span<const AggSpec> specs) {
+    // A list or set keeps each number as a text of its own.
+    constexpr double ITEM_COPIES =
+        static_cast<double>(KEPT_ENTRY_BYTES) / sizeof(std::int64_t);
+    const auto rows = static_cast<double>(keys.front()->length());
+    double bytes = 0;
+    for (const Series* k : keys) bytes += flat_estimate(*k);
+    for (const AggSpec& sp : specs) {
+        if (sp.op == AggOp::Quantile) bytes += 2.0 * sizeof(double) * rows;
+        if (sp.op != AggOp::First && sp.op != AggOp::Last &&
+            !agg_uses_raw_value(sp.op))
+            continue;
+        bytes += 2.0 * static_cast<double>(KEPT_ENTRY_BYTES) * rows;
+        if (sp.value_col < 0) continue;
+        const Series* v = values[static_cast<std::size_t>(sp.value_col)];
+        // The size of a computed value shows only once it is made.
+        if (v == nullptr) return std::numeric_limits<double>::infinity();
+        bytes += ITEM_COPIES * flat_estimate(*v);
+    }
+    return bytes;
+}
+
+// Whether the state of a group-by in memory passes `budget`, as far as a
+// sample shows. It does when no sample can be made. Specs that must read the
+// rows in turn may run user code, which a sample must not, and a volatile root
+// runs once a row.
+bool past_budget(dstd::Span<const Series* const> keys,
+                 dstd::Span<const Series* const> values,
+                 dstd::Span<const AggSpec> specs, const AggComputed* computed,
+                 std::uint64_t budget) {
+    if (keys.empty() || keys.front()->length() == 0) return false;
+    if (computed != nullptr &&
+        std::any_of(computed->roots.begin(), computed->roots.end(),
+                    expr_is_volatile))
+        return false;
+    const auto most = static_cast<double>(budget);
+    const auto rows = static_cast<double>(keys.front()->length());
+    const double kept = most_kept(keys, values, specs);
+    // With each row a group of its own. The exact bytes of a group take a state
+    // to measure, which a small frame does not pay for.
+    const auto fits = [&](std::size_t group) {
+        return kept + rows * static_cast<double>(group) <= most;
+    };
+    // A UDAF sets the size of its own state, which can pass object_bytes.
+    const bool has_udaf =
+        std::any_of(specs.begin(), specs.end(),
+                    [](const AggSpec& sp) { return sp.op == AggOp::Udaf; });
+    if ((!has_udaf && fits(object_bytes(keys, values, specs))) ||
+        fits(table_group_bytes(specs, keys.size())) || agg_specs_serial(specs))
+        return false;
+    const dstd::Optional<double> state =
+        state_estimate(keys, values, specs, computed, 1);
+    return !state || *state > most;
+}
+
+// The answer of `in_memory(specs)`, or of a run through disk when the state
+// passes the budget or a hard cap refuses it.
 template <class InMemory>
 dstd::Result<DataFrame> group_agg_within_cap(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed* computed,
     InMemory in_memory) {
-    if (auto known = check_columns(specs, values.size()); !known)
+    if (auto known = check_columns(keys, values, specs, computed); !known)
         return known.error();
-    if (memory::explicit_hard_cap() == 0) return in_memory(std::move(specs));
-    dstd::Result<DataFrame> out = in_memory(specs);
-    if (out || out.error().condition() != dstd::Condition::OutOfMemory ||
-        keys.empty())
-        return out;
+    if (key_names.size() > keys.size())
+        return dstd::Error::from_format<"group_by: {} names for {} keys">(
+            dstd::Condition::InvalidArgument, key_names.size(), keys.size());
+    dstd::Vector<dstd::String> names;
+    if (key_names.size() < keys.size()) {
+        names.assign(key_names.begin(), key_names.end());
+        while (names.size() < keys.size())
+            names.push_back(dstd::fmt<"key{}">(names.size()));
+        key_names = names;
+    }
+    bool has_values = true;
     for (std::size_t i = 0; i < values.size(); ++i)
-        if (values[i] == nullptr &&
-            (computed == nullptr || i >= computed->roots.size() ||
-             !computed->roots[i].valid()))
+        has_values &= values[i] != nullptr ||
+                      (computed != nullptr && i < computed->roots.size() &&
+                       computed->roots[i].valid());
+    if (auto known = common::configure_memory_from_env(); !known)
+        return known.error();
+    const std::size_t cap = memory::explicit_hard_cap();
+    const std::uint64_t budget = memory::resolve_spill_budget(0);
+    if (has_values && (cap == 0 || budget < cap) &&
+        past_budget(keys, values, specs, computed, budget)) {
+        dstd::Result<DataFrame> out = keep_key_types(
+            keys, ops::group_columns(keys, values, specs, key_names, computed,
+                                     budget));
+        if (out || out.error().condition() != dstd::Condition::OutOfMemory)
             return out;
+    }
+    if (cap == 0) return in_memory(std::move(specs), key_names);
+    dstd::Result<DataFrame> out = in_memory(specs, key_names);
+    if (out || out.error().condition() != dstd::Condition::OutOfMemory ||
+        keys.empty() || !has_values)
+        return out;
 #if DFTRACER_UTILS_TEST_PROBES
     if (ops::group_by_probe().no_disk.load()) return out;
 #endif
@@ -5096,12 +5345,11 @@ dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::Span<const dstd::String> key_names) {
-    return group_agg_within_cap(keys, values, std::move(specs), key_names,
-                                nullptr, [&](dstd::Vector<AggSpec> todo) {
-                                    return group_agg_in_memory(keys, values,
-                                                               std::move(todo),
-                                                               key_names);
-                                });
+    return group_agg_within_cap(
+        keys, values, std::move(specs), key_names, nullptr,
+        [&](dstd::Vector<AggSpec> todo, dstd::Span<const dstd::String> names) {
+            return group_agg_in_memory(keys, values, std::move(todo), names);
+        });
 }
 
 // No route folds over kept rows now: the caller filters, then groups.
@@ -5160,12 +5408,12 @@ dstd::Result<DataFrame> group_agg_computed(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed& computed) {
-    return group_agg_within_cap(keys, values, std::move(specs), key_names,
-                                &computed, [&](dstd::Vector<AggSpec> todo) {
-                                    return group_agg_computed_in_memory(
-                                        keys, values, std::move(todo),
-                                        key_names, computed);
-                                });
+    return group_agg_within_cap(
+        keys, values, std::move(specs), key_names, &computed,
+        [&](dstd::Vector<AggSpec> todo, dstd::Span<const dstd::String> names) {
+            return group_agg_computed_in_memory(keys, values, std::move(todo),
+                                                names, computed);
+        });
 }
 
 dstd::Result<DataFrame> group_agg(const Series& key,
@@ -5173,9 +5421,11 @@ dstd::Result<DataFrame> group_agg(const Series& key,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::StringView key_name) {
     const Series* const key_ptr = &key;
+    const dstd::Span<const Series* const> keys(&key_ptr, 1);
+    if (auto known = check_columns(keys, values, specs, nullptr); !known)
+        return known.error();
     const dstd::String name(key_name);
-    return group_agg_in_memory(dstd::Span<const Series* const>(&key_ptr, 1),
-                               values, std::move(specs),
+    return group_agg_in_memory(keys, values, std::move(specs),
                                dstd::Span<const dstd::String>(&name, 1));
 }
 

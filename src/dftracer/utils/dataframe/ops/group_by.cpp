@@ -619,17 +619,19 @@ namespace {
 
 // The rows of whole columns for `op`, the keys first and then the values, those
 // of `computed` made for the rows at hand alone. A frame of no row gives one
-// morsel, so the op sees the types.
+// morsel, so the op sees the types. With `numbered` the row numbers are one
+// more value.
 class ColumnRows final : public Cursor {
    public:
     ColumnRows(dstd::Span<const Series* const> keys,
                dstd::Span<const Series* const> values, const Computed& computed,
-               GroupByOp& op, std::uint64_t budget)
+               GroupByOp& op, std::uint64_t budget, bool numbered)
         : frame_(dstd::make_shared<DataFrame>()),
           rows_(whole_columns(keys, values)),
           computed_(computed),
           op_(op),
           keys_(keys.size()),
+          numbered_(numbered),
           left_(frame_->num_rows()) {
         std::size_t copies = 0;
         int at = 0;
@@ -694,15 +696,21 @@ class ColumnRows final : public Cursor {
             for (const Series& c : frame_->columns)
                 out.columns.push_back(c.share());
         }
-        if (!computed_.any()) return out;
-        // A refusal of more than one row is asked again for fewer.
-        auto made = computed_.windows->eval_admitted(at_, n, n < 2);
-        if (!made) return made.error();
-        for (std::size_t j = 0; j < made->size(); ++j)
-            out.columns.insert(
-                out.columns.begin() +
-                    static_cast<std::ptrdiff_t>(keys_ + computed_.slots[j]),
-                std::move((*made)[j]));
+        if (computed_.any()) {
+            // A refusal of more than one row is asked again for fewer.
+            auto made = computed_.windows->eval_admitted(at_, n, n < 2);
+            if (!made) return made.error();
+            for (std::size_t j = 0; j < made->size(); ++j)
+                out.columns.insert(
+                    out.columns.begin() +
+                        static_cast<std::ptrdiff_t>(keys_ + computed_.slots[j]),
+                    std::move((*made)[j]));
+        }
+        if (numbered_) {
+            dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(n));
+            std::iota(rows.begin(), rows.end(), at_);
+            out.columns.push_back(Series::flat_i64(rows.data(), n));
+        }
         return out;
     }
 
@@ -711,6 +719,7 @@ class ColumnRows final : public Cursor {
     const Computed& computed_;
     GroupByOp& op_;
     std::size_t keys_;
+    bool numbered_;
     // The row of the next pull, -1 before the first one.
     std::int64_t at_ = -1;
     std::int64_t left_;
@@ -723,14 +732,26 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
                                       dstd::Span<const Series* const> values,
                                       dstd::Vector<AggSpec> specs,
                                       dstd::Span<const dstd::String> key_names,
-                                      const AggComputed* computed) {
+                                      const AggComputed* computed,
+                                      std::uint64_t budget) {
     g_group_columns_runs.fetch_add(1, std::memory_order_relaxed);
     const auto windows = compile_computed(computed);
     if (!windows) return windows.error();
-    const std::uint64_t budget = spill_retry_budget(0);
-    auto op = GroupByOp::bind(key_names, values.size(), std::move(specs),
-                              budget, DEFAULT_BATCH_SIZE);
-    ColumnRows rows(keys, values, *windows, *op, budget);
+    const bool in_order = budget != 0;
+    if (!in_order) budget = spill_retry_budget(0);
+    dstd::String first_row = "first row";
+    if (in_order) {
+        const auto taken = [&](const auto& name) { return name == first_row; };
+        while (std::any_of(key_names.begin(), key_names.end(), taken) ||
+               std::any_of(specs.begin(), specs.end(),
+                           [&](const AggSpec& sp) { return taken(sp.out); }))
+            first_row += '_';
+        specs.push_back(AggSpec{
+            AggOp::Min, static_cast<std::int32_t>(values.size()), first_row});
+    }
+    auto op = GroupByOp::bind(key_names, values.size() + (in_order ? 1 : 0),
+                              std::move(specs), budget, DEFAULT_BATCH_SIZE);
+    ColumnRows rows(keys, values, *windows, *op, budget, in_order);
     auto ran =
         exec::run_sink_now(rows, *op, DEFAULT_BATCH_SIZE, MAX_ACCUMULATE_BATCH);
     if (!ran) return ran.error();
@@ -742,8 +763,15 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
         auto added = parts.add(std::move(**piece));
         if (!added) return added.error();
     }
+    const bool sorted = !in_order || !op->spilled();
     op.reset();
-    return exec::join_parts_now(parts.take());
+    auto out = exec::join_parts_now(parts.take());
+    if (out && !sorted) out = sort_by(*out, first_row, false);
+    if (out && in_order) {
+        out->names.pop_back();
+        out->columns.pop_back();
+    }
+    return out;
 }
 
 }  // namespace dftracer::utils::dataframe::ops

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -258,6 +260,9 @@ constexpr std::int64_t PROBE_GRAIN = std::int64_t{1} << 15;
 // its validity.
 constexpr std::size_t VIEW_BYTES = 16;
 constexpr std::size_t VARYING_CELL_BYTES = 8 + VIEW_BYTES + 1;
+// What a value in a list takes besides its bytes: its row in the gather and its
+// validity.
+constexpr std::size_t LIST_VALUE_BYTES = sizeof(std::int64_t) + 1;
 
 std::size_t null_cell_bytes(const dftu_series& c) {
     const bool fills =
@@ -299,7 +304,7 @@ dstd::Optional<std::size_t> cell_bytes(const dftu_series& c, std::int64_t r) {
         const auto width = byte_width(child.type, child.fixed_size());
         if (width)
             return static_cast<std::size_t>(values.hi - values.lo) *
-                   (sizeof(std::int64_t) + *width + 1);
+                   (LIST_VALUE_BYTES + *width);
         for (std::int64_t v = values.lo; v < values.hi; ++v)
             total += sizeof(std::int64_t) + VARYING_CELL_BYTES +
                      child_bytes(child, v);
@@ -313,10 +318,23 @@ struct RowSizer {
         const dftu_series* column;
         std::size_t null_bytes;
     };
+    // A FLAT list column of values of one width.
+    struct Lists {
+        const std::int32_t* off32 = nullptr;
+        const std::int64_t* off64 = nullptr;
+        std::size_t each = 0;
+        std::size_t bytes(std::int64_t first, std::int64_t last) const {
+            const std::int64_t values =
+                off64 ? off64[last] - off64[first]
+                      : std::int64_t{off32[last]} - off32[first];
+            return static_cast<std::size_t>(values) * each;
+        }
+    };
     std::size_t fixed = 0;
     // What a null row takes besides `fixed`.
     std::size_t nulls = 0;
     dstd::Vector<KeyView> text;
+    dstd::Vector<Lists> lists;
     dstd::Vector<Other> others;
 
     void add(const Series& c) {
@@ -336,10 +354,29 @@ struct RowSizer {
             text.emplace_back(c);
             return;
         }
+        const auto& child = h.child();
+        if (h.encoding == Encoding::Flat && child &&
+            (h.type == TypeId::List || h.type == TypeId::LargeList)) {
+            if (const auto width =
+                    byte_width(child->type, child->fixed_size())) {
+                Lists l;
+                l.each = LIST_VALUE_BYTES + *width;
+                if (h.type == TypeId::LargeList)
+                    l.off64 =
+                        reinterpret_cast<const std::int64_t*>(h.offsets.data());
+                else
+                    l.off32 =
+                        reinterpret_cast<const std::int32_t*>(h.offsets.data());
+                lists.push_back(l);
+                return;
+            }
+        }
         others.push_back({&h, null_cell_bytes(h)});
         nulls += others.back().null_bytes;
     }
-    bool varies() const { return !text.empty() || !others.empty(); }
+    bool varies() const {
+        return !text.empty() || !lists.empty() || !others.empty();
+    }
     bool empty() const { return fixed == 0; }
     // Row `r`, or the null row that -1 gathers.
     std::size_t at(std::int64_t r) const {
@@ -349,6 +386,7 @@ struct RowSizer {
         for (const KeyView& k : text)
             if (k.kind != KeyView::StrView || !k.is_null(r))
                 total += k.bytes(r).size();
+        for (const Lists& l : lists) total += l.bytes(r, r + 1);
         for (const Other& o : others)
             total += cell_bytes(*o.column, r).value_or(o.null_bytes);
         return total;
@@ -367,6 +405,7 @@ struct RowSizer {
             total += static_cast<std::size_t>(tail.data() + tail.size() -
                                               k.bytes(first).data());
         }
+        for (const Lists& l : lists) total += l.bytes(first, last);
         return total;
     }
     std::size_t sum(dstd::Span<const std::int64_t> rows) const {
@@ -2495,7 +2534,11 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
                                         dstd::Span<const dstd::String> left_on,
                                         dstd::Span<const dstd::String> right_on,
                                         JoinHow how, dstd::StringView suffix,
-                                        bool nulls_equal) {
+                                        bool nulls_equal,
+                                        std::uint64_t most = 0) {
+    // Before the hash table, which a hard cap can refuse.
+    const auto found_budget = lazy_internal::eager_budget(most);
+    if (!found_budget) return found_budget.error();
     dstd::Vector<Series> shared;
     shared.reserve(right.columns.size());
     for (const Series& c : right.columns) shared.push_back(c.share());
@@ -2510,17 +2553,37 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
     const auto fields = join_out_fields(fields_of(left), fields_of(right),
                                         left_on, right_on, how, suffix);
     if (!fields) return fields.error();
-    auto out = hj->probe(left);
-    if (!out) return out.error();
-    auto rest = hj->flush(left.names, left.columns);
-    if (!rest) return rest.error();
-    if (rest->num_rows() > 0) {
+    // A lookup or nest gives each left row once.
+    const std::uint64_t budget =
+        by_value(how) ? memory::NO_SPILL_BUDGET : *found_budget;
+    const std::uint64_t share = lazy_internal::output_share(budget);
+    exec::PartHolder parts(budget);
+    ProbePlace at;
+    do {
+        // The first piece has the types of a result with no row.
+        const bool is_first = at.left == 0 && at.right < 0;
+        auto piece = hj->probe_some(left, at, share);
+        if (!piece) return piece.error();
+        if (!is_first && piece->num_rows() == 0) continue;
+        auto added = parts.add(std::move(*piece));
+        if (!added) return added.error();
+    } while (at.left < left.num_rows());
+    FlushPlace rest_at;
+    while (true) {
+        auto rest = hj->flush_some(left.names, left.columns, rest_at, share);
+        if (!rest) return rest.error();
+        if (rest->num_rows() == 0) break;
         const auto fits = match_offsets(*rest, *fields);
         if (!fits) return fits.error();
-        const DataFrame* const parts[] = {&*out, &*rest};
-        out = concat(parts);
-        if (!out) return out.error();
+        auto added = parts.add(std::move(*rest));
+        if (!added) return added.error();
     }
+    // The hash table goes before the pieces are joined.
+    {
+        const HashJoin done = std::move(*hj);
+    }
+    auto out = exec::join_held(std::move(parts));
+    if (!out) return out.error();
     // The concat joins text as views of the narrow type.
     const auto typed = match_offsets(*out, *fields);
     if (!typed) return typed.error();
@@ -2548,7 +2611,8 @@ DataFrame prefix_metrics(const DataFrame& b, std::size_t n_key,
 
 static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
                                                const DataFrame& variant,
-                                               std::int64_t n_key) {
+                                               std::int64_t n_key,
+                                               std::uint64_t budget) {
     if (n_key < 1) return invalid_argument<"compare_agg: n_key < 1">();
     const auto nk = static_cast<std::size_t>(n_key);
     if (nk > base.names.size() || nk > variant.names.size())
@@ -2564,11 +2628,20 @@ static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
         keys.emplace_back(base.names[i].view());
     }
 
-    auto outer =
-        join(prefix_metrics(base, nk, "l_"), prefix_metrics(variant, nk, "r_"),
-             keys, keys, JoinHow::Outer, "_right");
+    auto outer = join_raw(prefix_metrics(base, nk, "l_"),
+                          prefix_metrics(variant, nk, "r_"), keys, keys,
+                          JoinHow::Outer, "_right", false, budget);
     if (!outer) return outer.error();
-    auto sorted = sort_by_multi(*outer, keys, false);
+    const auto sort_it = [&]() -> dstd::Result<DataFrame> {
+        if (budget != memory::NO_SPILL_BUDGET)
+            return sort_by_multi(*outer, keys, false);
+        dstd::Vector<const Series*> by;
+        for (const dstd::String& key : keys)
+            by.push_back(&outer->columns[static_cast<std::size_t>(
+                outer->column_index(key))]);
+        return sort_in_memory(*outer, std::move(by), {}, {});
+    };
+    auto sorted = sort_it();
     if (!sorted) return sorted.error();
     DataFrame joined = std::move(*sorted);
 
@@ -2617,10 +2690,10 @@ dstd::Result<DataFrame> join(const DataFrame& left, const DataFrame& right,
 
 dstd::Result<DataFrame> compare_agg(const DataFrame& base,
                                     const DataFrame& variant,
-                                    std::int64_t n_key) {
+                                    std::int64_t n_key, std::uint64_t budget) {
     dstd::Result<DataFrame> out =
         compare_agg_raw(without_hidden_index_columns(base),
-                        without_hidden_index_columns(variant), n_key);
+                        without_hidden_index_columns(variant), n_key, budget);
     if (out) index_drop<"compare_agg">(*out);
     return out;
 }

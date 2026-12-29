@@ -322,10 +322,13 @@ dstd::Result<DataFrame> join(const DataFrame& left, const DataFrame& right,
 /// column of `base` as `l_<m>` and of `variant` as `r_<m>`, then append
 /// `delta_<m>` (r - l) and `pct_<m>` (100 * delta / l, Float64) for each
 /// numeric metric `m` present on both sides. An InvalidArgument error if
-/// `n_key < 1`, exceeds a frame's width, or a key name differs.
+/// `n_key < 1`, exceeds a frame's width, or a key name differs. The join and
+/// the sort go to disk past `budget`: 0 is that of the process, and
+/// memory::NO_SPILL_BUDGET writes no file.
 dstd::Result<DataFrame> compare_agg(const DataFrame& base,
                                     const DataFrame& variant,
-                                    std::int64_t n_key);
+                                    std::int64_t n_key,
+                                    std::uint64_t budget = 0);
 
 /// Drop every row that is null in ANY column (a combined not-null mask, then
 /// filter).
@@ -451,10 +454,13 @@ dstd::Result<DataFrame> value_counts(const Series& v);
 /// the value columns do not all share a type they must all be numeric and are
 /// cast to a common type (Float64 if any is float, else Int64). `melt` is an
 /// alias. A NotFound error on an unknown column; an InvalidArgument error on
-/// an empty `value_vars` or an unmixable set of value types.
+/// an empty `value_vars` or an unmixable set of value types. A result past
+/// `budget` bytes (memory::resolve_spill_budget) goes to a mapped file, also
+/// for @ref explode, @ref unnest and @ref to_dummies.
 dstd::Result<DataFrame> unpivot(const DataFrame& b,
                                 dstd::Span<const dstd::String> id_vars,
-                                dstd::Span<const dstd::String> value_vars);
+                                dstd::Span<const dstd::String> value_vars,
+                                std::uint64_t budget = 0);
 
 /// The values [first, last) of the list in row `row`. A null or empty list has
 /// none, and leaves as it does from the whole column.
@@ -470,6 +476,7 @@ struct ListPart {
 /// `column` is absent; an InvalidArgument error if it is not a List column.
 /// With `part`, only the rows of those values.
 dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
+                                std::uint64_t budget = 0,
                                 dstd::Optional<ListPart> part = {});
 
 /// UNNEST a List column: as explode, but an empty or null list drops the row
@@ -477,7 +484,7 @@ dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
 /// column is replaced by one column per struct field, named by the field.
 /// Errors as @ref explode, and InvalidArgument for a field name with a NUL.
 dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
-                               bool keep_empty,
+                               bool keep_empty, std::uint64_t budget = 0,
                                dstd::Optional<ListPart> part = {});
 
 /// One-hot encode `column`: replace it in place with one Int8 column per

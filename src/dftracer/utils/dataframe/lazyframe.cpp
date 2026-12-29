@@ -1392,8 +1392,10 @@ class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
 
     dstd::Result<DataFrame> reshape(DataFrame f,
                                     dstd::Optional<ListPart> part) {
-        if (kind_ == Kind::Explode) return explode(f, column_, part);
-        auto out = unnest(f, column_, kind_ == Kind::UnnestKeepEmpty, part);
+        if (kind_ == Kind::Explode)
+            return explode(f, column_, memory::NO_SPILL_BUDGET, part);
+        auto out = unnest(f, column_, kind_ == Kind::UnnestKeepEmpty,
+                          memory::NO_SPILL_BUDGET, part);
         if (out) out_names_ = dstd::to_strings(out->names);
         return out;
     }
@@ -1544,7 +1546,7 @@ class UnpivotCursor : public ReshapeCursor<UnpivotCursor> {
 
    private:
     dstd::Result<DataFrame> reshape(DataFrame f) {
-        return f.unpivot(id_, val_);
+        return dataframe::unpivot(f, id_, val_, memory::NO_SPILL_BUDGET);
     }
 
     // Each input row makes one output row per value column, of the id columns,
@@ -6912,6 +6914,13 @@ dstd::Result<ScanResult> InMemorySource::scan(const ScanRequest& req) const {
 
 namespace {
 dstd::Optional<DataFrame> empty_result_frame(const LazyFrame& lf);
+
+// Whether a group-by is out of memory before it passes the budget of the
+// process, past which the direct group-by goes to disk by itself.
+bool cap_comes_first() {
+    const std::uint64_t cap = memory::explicit_hard_cap();
+    return cap != 0 && cap <= memory::resolve_spill_budget(0);
+}
 }  // namespace
 
 // Whole-column execution over a resident frame (map plans fuse via
@@ -7079,7 +7088,8 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                 },
                 [&](const GroupByOp& o) -> dstd::Result<DataFrame> {
                     if (o.dyn.empty())
-                        return streams_next && at + 1 == ops.size()
+                        return streams_next && at + 1 == ops.size() &&
+                                       cap_comes_first()
                                    ? group_by_in_memory(df, o.keys, o.aggs)
                                    : df.group_by(o.keys, o.aggs);
                     // DataFrame::group_by drops the dyn side-channel; run the

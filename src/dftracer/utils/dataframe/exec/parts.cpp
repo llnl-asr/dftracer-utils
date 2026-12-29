@@ -98,4 +98,14 @@ dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts) {
     return made->finish();
 }
 
+dstd::Result<DataFrame> join_held(PartHolder held) {
+    dstd::Vector<DataFrame> parts = held.take();
+    if (held.spilled() || parts.size() < 2)
+        return join_parts_now(std::move(parts));
+    dstd::Vector<const DataFrame*> each;
+    each.reserve(parts.size());
+    for (const DataFrame& p : parts) each.push_back(&p);
+    return concat(each);
+}
+
 }  // namespace dftracer::utils::dataframe::exec

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
@@ -7,6 +8,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/containment.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>  // shared cell helpers
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series, BufferView
@@ -27,6 +29,7 @@
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
+#include <dftracer/utils/dataframe/join.h>  // gathered_bytes
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -52,6 +55,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
@@ -979,6 +983,8 @@ static dstd::Result<DataFrame> sort_by_raw(const DataFrame& b,
                                            bool descending, bool nulls_last) {
     const dstd::Result<std::int64_t> k = require_index(b, name, "sort_by");
     if (!k) return k.error();
+    if (auto known = common::configure_memory_from_env(); !known)
+        return known.error();
     const auto at = static_cast<std::size_t>(*k);
     if (is_orderable_type(b.columns[at].type()))
         if (const auto budget = sort_spill_budget(b, 1)) {
@@ -3772,6 +3778,8 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
         if (!k) return k.error();
         keys.push_back(&b.columns[static_cast<std::size_t>(*k)]);
     }
+    if (auto known = common::configure_memory_from_env(); !known)
+        return known.error();
     if (const auto budget = sort_spill_budget(b, names.size()))
         if (std::all_of(keys.begin(), keys.end(), [](const Series* k) {
                 return is_orderable_type(k->type());
@@ -4214,8 +4222,14 @@ Series flat_copy(const Series& c) {
                : Series{dftu_series_materialize(c.handle())};
 }
 
-// Human-readable rendering of cell (c, i) for a dummy column label. `c` is
-// FLAT.
+// The most the rows of `columns` take made FLAT.
+std::size_t flat_total(dstd::Span<const Series> columns) {
+    std::size_t bytes = 0;
+    for (const Series& c : columns)
+        bytes = dstd::bits::add_sat(bytes, spill::flat_bytes(c));
+    return bytes;
+}
+
 bool is_float_type(TypeId t) {
     return t == TypeId::Float32 || t == TypeId::Float64;
 }
@@ -4224,7 +4238,7 @@ bool is_float_type(TypeId t) {
 
 static dstd::Result<DataFrame> unpivot_raw(
     const DataFrame& b, dstd::Span<const dstd::String> id_vars,
-    dstd::Span<const dstd::String> value_vars) {
+    dstd::Span<const dstd::String> value_vars, std::uint64_t budget) {
     if (value_vars.empty())
         return invalid_argument<"unpivot: value_vars must be non-empty">();
 
@@ -4259,33 +4273,91 @@ static dstd::Result<DataFrame> unpivot_raw(
     }
 
     const std::int64_t n = b.num_rows();
-    dstd::Vector<std::int64_t> identity(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        identity[static_cast<std::size_t>(i)] = i;
-
     dstd::Result<DataFrame> selected = select(b, id_vars);
     if (!selected) return selected.error();
-    DataFrame id_df = std::move(*selected);
+    const DataFrame id_df = std::move(*selected);
+    // The rows [from, from + rows) of value column `j`.
+    auto block = [&](std::size_t j, std::int64_t from,
+                     std::int64_t rows) -> dstd::Result<DataFrame> {
+        const dstd::Vector<dstd::String> varnames(
+            static_cast<std::size_t>(rows), value_vars[j]);
+        dstd::Result<DataFrame> with_variable = with_column(
+            id_df.slice(from, rows), "variable", Series::strings(varnames));
+        if (!with_variable) return with_variable.error();
+        // The slice of a frame also cuts a nested or a constant column.
+        DataFrame one;
+        one.names.emplace_back("value");
+        one.columns.push_back(
+            b.columns[static_cast<std::size_t>(val_idx[j])].share());
+        Series values = flat_copy(one.slice(from, rows).columns.front());
+        if (values.type() != common) values = values.cast(common);
+        return with_column(*with_variable, "value", values);
+    };
+
+    const auto found_budget = lazy_internal::eager_budget(budget);
+    if (!found_budget) return found_budget.error();
+    budget = *found_budget;
+    dstd::Vector<std::size_t> sizes;
+    std::size_t bytes = 0;
+    if (budget != memory::NO_SPILL_BUDGET && n > 0) {
+        const auto rows = static_cast<std::size_t>(n);
+        const std::size_t ids = flat_total(id_df.columns);
+        for (std::size_t j = 0; j < value_vars.size(); ++j) {
+            const Series& src = b.columns[static_cast<std::size_t>(val_idx[j])];
+            const std::size_t made =
+                src.type() == common
+                    ? spill::flat_bytes(src)
+                    : dstd::bits::mul_sat(rows, byte_width(common).value_or(0));
+            const std::size_t names = dstd::bits::mul_sat(
+                rows, value_vars[j].size() + sizeof(std::int32_t));
+            sizes.push_back(
+                dstd::bits::add_sat(ids, dstd::bits::add_sat(made, names)));
+            bytes = dstd::bits::add_sat(bytes, sizes.back());
+        }
+    }
+    if (bytes > budget) {
+        const std::uint64_t share = lazy_internal::output_share(budget);
+        exec::PartHolder parts(budget);
+        dstd::Vector<std::int64_t> at;
+        for (std::size_t j = 0; j < value_vars.size(); ++j) {
+            // The columns whose rows differ in size.
+            dstd::Vector<Series> uneven;
+            const auto add_uneven = [&](const Series& c) {
+                if (!byte_width(c.type(), c.handle()->fixed_size()))
+                    uneven.push_back(c.share());
+            };
+            for (const Series& c : id_df.columns) add_uneven(c);
+            add_uneven(b.columns[static_cast<std::size_t>(val_idx[j])]);
+            const std::int64_t most = lazy_internal::rows_within(
+                share, sizes[j] / static_cast<std::size_t>(n), n);
+            auto added = exec::add_slices(
+                parts, n, most,
+                [&](std::int64_t from, std::int64_t rows)
+                    -> dstd::Result<dstd::Optional<DataFrame>> {
+                    if (rows > 1 && !uneven.empty()) {
+                        at.resize(static_cast<std::size_t>(rows));
+                        std::iota(at.begin(), at.end(), from);
+                        // Twice the share, as short text counts more here than
+                        // in the mean.
+                        if (gathered_bytes(uneven, at) / 2 > share)
+                            return dstd::Optional<DataFrame>{};
+                    }
+                    auto one = block(j, from, rows);
+                    if (!one) return one.error();
+                    return dstd::Optional<DataFrame>(std::move(*one));
+                });
+            if (!added) return added.error();
+        }
+        return exec::join_held(std::move(parts));
+    }
+
     dstd::Vector<DataFrame> blocks;
     blocks.reserve(value_vars.size());
     for (std::size_t j = 0; j < value_vars.size(); ++j) {
-        DataFrame block = take(id_df, identity);
-        dstd::Vector<dstd::String> varnames(static_cast<std::size_t>(n),
-                                            value_vars[j]);
-        dstd::Result<DataFrame> with_variable =
-            with_column(block, "variable", Series::strings(varnames));
-        if (!with_variable) return with_variable.error();
-
-        const Series& src = b.columns[static_cast<std::size_t>(val_idx[j])];
-        Series matv = flat_copy(src);
-        Series valcol =
-            matv.type() == common ? std::move(matv) : matv.cast(common);
-        dstd::Result<DataFrame> with_value =
-            with_column(*with_variable, "value", valcol);
-        if (!with_value) return with_value.error();
-        blocks.push_back(std::move(*with_value));
+        auto one = block(j, 0, n);
+        if (!one) return one.error();
+        blocks.push_back(std::move(*one));
     }
-
     dstd::Vector<const DataFrame*> parts;
     parts.reserve(blocks.size());
     for (const DataFrame& blk : blocks) parts.push_back(&blk);
@@ -4296,48 +4368,116 @@ namespace {
 
 dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                                      dstd::StringView column, bool keep_empty,
-                                     bool flatten_struct,
-                                     dstd::Optional<ListPart> part,
-                                     dstd::StringView who) {
+                                     bool flatten_struct, dstd::StringView who,
+                                     std::uint64_t budget,
+                                     dstd::Optional<ListPart> part) {
     std::int64_t ci = index_of(b, column);
     if (ci < 0) return not_found<"{}: no column named {}">(who, column);
     const Series& lists = b.columns[static_cast<std::size_t>(ci)];
     if (lists.type() != TypeId::List && lists.type() != TypeId::LargeList)
         return invalid_argument<"{}: {} is not a List column">(who, column);
 
-    dstd::Vector<std::int64_t> rep_idx;
-    dstd::Vector<std::int64_t> child_idx;
-    Series child;
+    // The output rows that read row rep_idx[i] of the other columns and value
+    // child_idx[i] of `child`.
+    const auto gathered =
+        [&](const Series& child, dstd::Vector<std::int64_t>& rep_idx,
+            dstd::Vector<std::int64_t>& child_idx) -> dstd::Result<DataFrame> {
+        const bool flatten = flatten_struct && child.type() == TypeId::Struct;
+        // A null struct has no fields, whatever its columns hold under it.
+        if (flatten && child.null_count() > 0)
+            for (std::int64_t& at : child_idx)
+                if (at >= 0 && child.is_null(at)) at = -1;
+        DataFrame out;
+        out.names.reserve(b.names.size());
+        out.columns.reserve(b.columns.size());
+        for (std::size_t k = 0; k < b.columns.size(); ++k) {
+            if (static_cast<std::int64_t>(k) != ci) {
+                out.names.push_back(b.names[k]);
+                out.columns.push_back(b.columns[k].take(rep_idx));
+            } else if (flatten) {
+                // The structs first: an encoded child is made FLAT to read a
+                // field.
+                const Series picked = child.take(child_idx).materialize();
+                const std::int64_t nf = picked.num_children();
+                for (std::int64_t f = 0; f < nf; ++f) {
+                    dstd::String name = picked.field_name(f);
+                    // A column name is read back as a C string, which ends at a
+                    // NUL.
+                    if (std::memchr(name.data(), 0, name.size()) != nullptr)
+                        return invalid_argument<
+                            "{}: a field of {} holds a NUL byte in its name, "
+                            "which a column name cannot hold">(who, column);
+                    out.names.emplace_back(std::move(name));
+                    out.columns.push_back(picked.child(f));
+                }
+            } else {
+                out.names.push_back(b.names[k]);
+                out.columns.push_back(child.take(child_idx));
+            }
+        }
+        return out;
+    };
+
     if (part) {
         const ListCell cell = list_cell(*lists.handle(), part->row);
         // A null row of an encoded list has no child, which leaves the type.
-        child = Series{new dftu_series(
+        const Series child{new dftu_series(
             cell.child ? *cell.child : *type_source(lists.handle())->child())};
         const auto count = static_cast<std::size_t>(part->last - part->first);
-        rep_idx.assign(count, part->row);
-        child_idx.resize(count);
+        dstd::Vector<std::int64_t> rep_idx(count, part->row);
+        dstd::Vector<std::int64_t> child_idx(count);
         std::iota(child_idx.begin(), child_idx.end(),
                   cell.values.lo + part->first);
         if (keep_empty && cell.values.lo == cell.values.hi) {
             rep_idx.push_back(part->row);
             child_idx.push_back(-1);
         }
-    } else {
-        Series lst = flat_copy(lists);
-        if (lst.type() == TypeId::LargeList) {
-            lst = Series{narrow_large_list(lst.handle())};
-            if (!lst.valid())
-                return invalid_argument<"{}: {} has more than 2^31 list items">(
-                    who, column);
-        }
-        const std::int64_t n = lst.length();
-        const std::int32_t* offs = lst.offsets();
-        child = lst.child(0);
-        const bool has_nulls = lst.null_count() > 0;
-        for (std::int64_t i = 0; i < n; ++i) {
+        return gathered(child, rep_idx, child_idx);
+    }
+
+    Series lst = flat_copy(lists);
+    if (lst.type() == TypeId::LargeList) {
+        lst = Series{narrow_large_list(lst.handle())};
+        if (!lst.valid())
+            return invalid_argument<"{}: {} has more than 2^31 list items">(
+                who, column);
+    }
+    const std::int64_t n = lst.length();
+    const std::int32_t* offs = lst.offsets();
+    Series child = lst.child(0);
+    const bool has_nulls = lst.null_count() > 0;
+
+    dstd::Vector<Series> others;
+    for (std::size_t k = 0; k < b.columns.size(); ++k)
+        if (static_cast<std::int64_t>(k) != ci)
+            others.push_back(b.columns[k].share());
+
+    // The output rows of input row `i`. A null list may still span child items,
+    // which are not its values.
+    const auto made_by = [&](std::int64_t i) -> std::size_t {
+        const std::int32_t items =
+            has_nulls && lst.is_null(i) ? 0 : offs[i + 1] - offs[i];
+        return static_cast<std::size_t>(items > 0 ? items : keep_empty);
+    };
+    // The row of each input that an output row reads.
+    constexpr std::size_t PLACE_BYTES = 2 * sizeof(std::int64_t);
+    // The output of the input rows [from, from + rows), or nothing when more
+    // than one of them takes more than `share` bytes.
+    auto piece =
+        [&](std::int64_t from, std::int64_t rows,
+            std::uint64_t share) -> dstd::Result<dstd::Optional<DataFrame>> {
+        std::size_t made = 0;
+        for (std::int64_t i = from; i < from + rows; ++i) made += made_by(i);
+        const bool cuts = share != memory::NO_SPILL_BUDGET && rows > 1;
+        if (cuts && made * PLACE_BYTES > share)
+            return dstd::Optional<DataFrame>{};
+        dstd::Vector<std::int64_t> rep_idx;
+        dstd::Vector<std::int64_t> child_idx;
+        rep_idx.reserve(made);
+        child_idx.reserve(made);
+        for (std::int64_t i = from; i < from + rows; ++i) {
             std::int32_t s = offs[i];
             std::int32_t e = offs[i + 1];
-            // A null list may still span child items, which are not its values.
             if (e == s || (has_nulls && lst.is_null(i))) {
                 if (!keep_empty) continue;
                 rep_idx.push_back(i);
@@ -4349,56 +4489,114 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                 }
             }
         }
-    }
+        if (cuts && gathered_bytes(others, rep_idx) +
+                            gathered_bytes(dstd::Span<const Series>(&child, 1),
+                                           child_idx) >
+                        share)
+            return dstd::Optional<DataFrame>{};
+        auto out = gathered(child, rep_idx, child_idx);
+        if (!out) return out.error();
+        return dstd::Optional<DataFrame>(std::move(*out));
+    };
 
-    const bool flatten = flatten_struct && child.type() == TypeId::Struct;
-    // A null struct has no fields, whatever its columns hold under it.
-    if (flatten && child.null_count() > 0)
-        for (std::int64_t& at : child_idx)
-            if (at >= 0 && child.is_null(at)) at = -1;
-    DataFrame out;
-    out.names.reserve(b.names.size());
-    out.columns.reserve(b.columns.size());
-    for (std::size_t k = 0; k < b.columns.size(); ++k) {
-        if (static_cast<std::int64_t>(k) != ci) {
-            out.names.push_back(b.names[k]);
-            out.columns.push_back(b.columns[k].take(rep_idx));
-        } else if (flatten) {
-            // The structs first: an encoded child is made FLAT to read a field.
-            const Series picked = child.take(child_idx).materialize();
-            const std::int64_t nf = picked.num_children();
-            for (std::int64_t f = 0; f < nf; ++f) {
-                dstd::String name = picked.field_name(f);
-                // A column name is read back as a C string, which ends at a
-                // NUL.
-                if (std::memchr(name.data(), 0, name.size()) != nullptr)
-                    return invalid_argument<
-                        "{}: a field of {} holds a NUL byte in its name, which "
-                        "a column name cannot hold">(who, column);
-                out.names.emplace_back(std::move(name));
-                out.columns.push_back(picked.child(f));
-            }
-        } else {
-            out.names.push_back(b.names[k]);
-            out.columns.push_back(child.take(child_idx));
+    const auto found_budget = lazy_internal::eager_budget(budget);
+    if (!found_budget) return found_budget.error();
+    budget = *found_budget;
+    if (budget != memory::NO_SPILL_BUDGET && n > 0) {
+        std::size_t longest = 1;
+        std::size_t made = 0;
+        for (std::int64_t i = 0; i < n; ++i) {
+            const std::size_t one = made_by(i);
+            longest = std::max(longest, one);
+            made += one;
+        }
+        const std::size_t each = flat_total(others);
+        using dstd::bits::add_sat;
+        using dstd::bits::mul_sat;
+        const std::size_t items =
+            add_sat(flat_total(dstd::Span<const Series>(&child, 1)),
+                    mul_sat(made, PLACE_BYTES));
+        if (add_sat(mul_sat(each, longest), items) > budget) {
+            const auto rows = static_cast<std::size_t>(n);
+            const std::uint64_t share = lazy_internal::output_share(budget);
+            exec::PartHolder parts(budget);
+            auto added = exec::add_slices(
+                parts, n,
+                lazy_internal::rows_within(
+                    share,
+                    add_sat(mul_sat(each / rows, made / rows + 1),
+                            items / rows),
+                    n),
+                [&](std::int64_t from, std::int64_t count) {
+                    return piece(from, count, share);
+                });
+            if (!added) return added.error();
+            return exec::join_held(std::move(parts));
         }
     }
-    return out;
+    auto whole = piece(0, n, memory::NO_SPILL_BUDGET);
+    if (!whole) return whole.error();
+    return std::move(**whole);
 }
 
 }  // namespace
 
 static dstd::Result<DataFrame> explode_raw(const DataFrame& b,
                                            dstd::StringView column,
+                                           std::uint64_t budget,
                                            dstd::Optional<ListPart> part) {
-    return explode_impl(b, column, true, false, part, "explode");
+    return explode_impl(b, column, true, false, "explode", budget, part);
 }
 
 static dstd::Result<DataFrame> unnest_raw(const DataFrame& b,
                                           dstd::StringView column,
-                                          bool keep_empty,
+                                          bool keep_empty, std::uint64_t budget,
                                           dstd::Optional<ListPart> part) {
-    return explode_impl(b, column, keep_empty, true, part, "unnest");
+    return explode_impl(b, column, keep_empty, true, "unnest", budget, part);
+}
+
+// For each row of `values` the place of its value in `uniq`, the distinct
+// values, or -1 for a null: one hash lookup a row, not a comparison with each
+// distinct value.
+static dstd::Result<dstd::Vector<std::int32_t>> value_numbers(
+    const Series& values, const Series& uniq) {
+    TypeId refused = TypeId::Unknown;
+    dstd::String text;
+    dstd::HashMap<dstd::String, std::int32_t> number_of;
+    number_of.reserve(static_cast<std::size_t>(uniq.length()));
+    for (std::int64_t u = 0; u < uniq.length(); ++u) {
+        text.clear();
+        if (!try_append_cell(text, uniq, u, refused))
+            return cell_key_error(refused);
+        number_of.emplace(text, static_cast<std::int32_t>(u));
+    }
+    const std::int64_t n = values.length();
+    dstd::Vector<std::int32_t> out;
+    out.reserve(static_cast<std::size_t>(n));
+    // The keys of some rows at once: a lookup right after the write of its key
+    // waits for that write.
+    constexpr std::int64_t KEY_ROWS = 1024;
+    constexpr std::size_t KEY_BYTES = std::size_t{1} << 16;
+    dstd::Vector<std::size_t> ends;
+    for (std::int64_t i = 0; i < n;) {
+        text.clear();
+        ends.clear();
+        const std::int64_t from = i;
+        for (; i < std::min(n, from + KEY_ROWS) && text.size() < KEY_BYTES;
+             ++i) {
+            if (!try_append_cell(text, values, i, refused))
+                return cell_key_error(refused);
+            ends.push_back(text.size());
+        }
+        std::size_t begin = 0;
+        for (std::int64_t j = from; j < i; ++j) {
+            const std::size_t end = ends[static_cast<std::size_t>(j - from)];
+            const auto key = dstd::StringView(text).substr(begin, end - begin);
+            out.push_back(values.is_null(j) ? -1 : number_of.find(key)->second);
+            begin = end;
+        }
+    }
+    return out;
 }
 
 static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
@@ -4407,48 +4605,69 @@ static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
         require_index(b, column, "to_dummies");
     if (!col) return col.error();
     const std::int64_t ci = *col;
-    Series mat = flat_copy(b.columns[static_cast<std::size_t>(ci)]);
-    if (!is_orderable_type(mat.type()))
-        return invalid_argument<
-            "to_dummies: column '{}' has type '{}' with no per-row value to "
-            "key on">(column, type_name(mat.type()));
-    const std::int64_t n = mat.length();
-
+    const std::int64_t n = b.num_rows();
     // Distinct non-null values, ascending, for a deterministic column order.
-    Series uniq = flat_copy(mat.drop_nulls().unique());
+    Series uniq;
+    dstd::Vector<std::int32_t> bucket;
+    {
+        const Series mat = flat_copy(b.columns[static_cast<std::size_t>(ci)]);
+        if (!is_orderable_type(mat.type()))
+            return invalid_argument<
+                "to_dummies: column '{}' has type '{}' with no per-row value "
+                "to key on">(column, type_name(mat.type()));
+        uniq = flat_copy(mat.drop_nulls().unique());
+        auto numbers = value_numbers(mat, uniq);
+        if (!numbers) return numbers.error();
+        bucket = std::move(*numbers);
+    }
     const std::int64_t d = uniq.length();
 
-    TypeId refused = TypeId::Unknown;
-    dstd::Vector<dstd::String> row_key(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        if (!try_append_cell(row_key[static_cast<std::size_t>(i)], mat, i,
-                             refused))
-            return cell_key_error(refused);
-
-    // Bucket id of each row (its index into `uniq`), one hash lookup per row,
-    // instead of comparing every row against every distinct value.
-    dstd::HashMap<dstd::String, std::int64_t> bucket_of;
-    bucket_of.reserve(static_cast<std::size_t>(d));
-    for (std::int64_t u = 0; u < d; ++u) {
-        dstd::String ukey;
-        if (!try_append_cell(ukey, uniq, u, refused))
-            return cell_key_error(refused);
-        bucket_of.emplace(std::move(ukey), u);
+    // The rows of each value, one value after the other.
+    dstd::Vector<std::int64_t> ends(static_cast<std::size_t>(d) + 1, 0);
+    for (const std::int32_t at : bucket)
+        if (at >= 0) ++ends[static_cast<std::size_t>(at) + 1];
+    std::partial_sum(ends.begin(), ends.end(), ends.begin());
+    dstd::Vector<std::int64_t> rows_of(static_cast<std::size_t>(ends.back()));
+    {
+        dstd::Vector<std::int64_t> next(ends.begin(), ends.end());
+        for (std::int64_t i = 0; i < n; ++i)
+            if (const std::int32_t at = bucket[static_cast<std::size_t>(i)];
+                at >= 0)
+                rows_of[static_cast<std::size_t>(
+                    next[static_cast<std::size_t>(at)]++)] = i;
     }
-    dstd::Vector<std::int64_t> bucket(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        bucket[static_cast<std::size_t>(i)] =
-            mat.is_null(i) ? -1
-                           : bucket_of.at(row_key[static_cast<std::size_t>(i)]);
 
-    // One flag byte per (row, dummy) is set once, in row-major order.
-    dstd::Vector<dstd::Vector<std::int8_t>> bits(
-        static_cast<std::size_t>(d),
-        dstd::Vector<std::int8_t>(static_cast<std::size_t>(n), 0));
-    for (std::int64_t i = 0; i < n; ++i)
-        if (bucket[static_cast<std::size_t>(i)] >= 0)
-            bits[static_cast<std::size_t>(bucket[static_cast<std::size_t>(i)])]
-                [static_cast<std::size_t>(i)] = 1;
+    // An assignment of {} would keep the room.
+    dstd::Vector<std::int32_t>().swap(bucket);
+
+    // Whole columns go to the holder, some at once.
+    const auto found_budget = lazy_internal::eager_budget(0);
+    if (!found_budget) return found_budget.error();
+    const std::uint64_t budget = *found_budget;
+    const std::int64_t most =
+        lazy_internal::rows_within(lazy_internal::output_share(budget),
+                                   static_cast<std::uint64_t>(n), d + 1);
+    exec::PartHolder parts(budget);
+    dstd::Vector<std::int8_t> flags(static_cast<std::size_t>(n), 0);
+    for (std::int64_t from = 0; from < d; from += most) {
+        DataFrame some;
+        for (std::int64_t u = from; u < std::min(d, from + most); ++u) {
+            const auto mine = dstd::Span<const std::int64_t>(rows_of).subspan(
+                static_cast<std::size_t>(ends[static_cast<std::size_t>(u)]),
+                static_cast<std::size_t>(ends[static_cast<std::size_t>(u) + 1] -
+                                         ends[static_cast<std::size_t>(u)]));
+            for (const std::int64_t i : mine)
+                flags[static_cast<std::size_t>(i)] = 1;
+            some.names.push_back(dstd::SharedString{
+                dstd::fmt<"{}_{}">(column, cell_to_string(uniq, u))});
+            some.columns.push_back(Series::flat(TypeId::Int8, flags.data(), n));
+            for (const std::int64_t i : mine)
+                flags[static_cast<std::size_t>(i)] = 0;
+        }
+        auto added = parts.add(std::move(some));
+        if (!added) return added.error();
+    }
+    dstd::Vector<DataFrame> made = parts.take();
 
     DataFrame out;
     out.names.reserve(b.names.size() + static_cast<std::size_t>(d) - 1);
@@ -4459,12 +4678,11 @@ static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
             out.columns.push_back(b.columns[k].share());
             continue;
         }
-        for (std::int64_t u = 0; u < d; ++u) {
-            out.names.push_back(dstd::SharedString{
-                dstd::fmt<"{}_{}">(column, cell_to_string(uniq, u))});
-            out.columns.push_back(Series::flat(
-                TypeId::Int8, bits[static_cast<std::size_t>(u)].data(), n));
-        }
+        for (DataFrame& some : made)
+            for (std::size_t u = 0; u < some.columns.size(); ++u) {
+                out.names.push_back(std::move(some.names[u]));
+                out.columns.push_back(std::move(some.columns[u]));
+            }
     }
     return out;
 }
@@ -4986,22 +5204,26 @@ dstd::Result<DataFrame> reduce(const DataFrame& b,
 
 dstd::Result<DataFrame> unpivot(const DataFrame& b,
                                 dstd::Span<const dstd::String> id_vars,
-                                dstd::Span<const dstd::String> value_vars) {
-    dstd::Result<DataFrame> out = unpivot_raw(b, id_vars, value_vars);
+                                dstd::Span<const dstd::String> value_vars,
+                                std::uint64_t budget) {
+    dstd::Result<DataFrame> out = unpivot_raw(b, id_vars, value_vars, budget);
     if (out) index_drop<"unpivot">(*out);
     return out;
 }
 
 dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
+                                std::uint64_t budget,
                                 dstd::Optional<ListPart> part) {
-    dstd::Result<DataFrame> out = explode_raw(b, column, part);
+    dstd::Result<DataFrame> out = explode_raw(b, column, budget, part);
     if (out) index_keep<"explode">(b, *out);
     return out;
 }
 
 dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
-                               bool keep_empty, dstd::Optional<ListPart> part) {
-    dstd::Result<DataFrame> out = unnest_raw(b, column, keep_empty, part);
+                               bool keep_empty, std::uint64_t budget,
+                               dstd::Optional<ListPart> part) {
+    dstd::Result<DataFrame> out =
+        unnest_raw(b, column, keep_empty, budget, part);
     if (out) index_keep<"unnest">(b, *out);
     return out;
 }

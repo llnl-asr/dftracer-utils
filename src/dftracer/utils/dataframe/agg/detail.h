@@ -180,6 +180,10 @@ inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
 /// and in the tables that find the keys, spare capacity included.
 std::size_t agg_cell_bytes(const AggState& st);
 
+/// The part of agg_approx_bytes in the values that lists and sets keep, which
+/// grows with the rows and not with the groups alone.
+std::size_t agg_item_bytes(const AggState& st);
+
 /// The bytes that the texts of `groups`, their keys and their first and last
 /// values, hold outside their cells.
 std::size_t agg_text_bytes(const AggState& st,

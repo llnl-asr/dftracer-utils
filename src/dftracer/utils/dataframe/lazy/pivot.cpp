@@ -431,16 +431,16 @@ class PivotCursor : public EndingCursor {
                 dstd::Vector<dstd::String>{i_name, o_name},
                 dstd::Vector<GroupAgg>{GroupAgg{*agg, v_name, "v"},
                                        GroupAgg{Agg::First, i_name, "i"}},
-                budget_ / share::SPOOL);
+                common::share_spill_budget(budget_, share::SPOOL));
             if (!grouped) co_return grouped.error();
             cells = std::move(*grouped);
             cell_names = {i_name, o_name, "v", "i"};
             index_bits_ = true;
         }
-        auto sorted =
-            make_sort_merge(std::move(cells), std::move(cell_names),
-                            dstd::Vector<dstd::String>{i_name},
-                            dstd::Vector<bool>{false}, budget_ / share::SPOOL);
+        auto sorted = make_sort_merge(
+            std::move(cells), std::move(cell_names),
+            dstd::Vector<dstd::String>{i_name}, dstd::Vector<bool>{false},
+            common::share_spill_budget(budget_, share::SPOOL));
         if (!sorted) co_return sorted.error();
         sorted_ = std::move(*sorted);
         co_return dstd::Result<void>{};

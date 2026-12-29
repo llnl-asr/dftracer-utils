@@ -537,9 +537,10 @@ void agg_seed_finalize(dstd::Span<AggState* const> states);
 
 /// Fused group-by: accumulate the whole batch in one pass over all specs (the
 /// sync driver chunks via the parallel_for seam and merges), then finalize.
-/// Errors are those of @ref agg_accumulate. When an explicit hard cap has no
-/// room for the groups, they go through part files on disk, and then come in no
-/// set order.
+/// Errors are those of @ref agg_accumulate. The groups come in first-seen
+/// order. Past the memory budget of the process they go through part files on
+/// disk in that order too. When an explicit hard cap has no room for them they
+/// go there as well, and then come in no set order.
 dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,

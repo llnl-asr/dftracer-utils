@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -24,6 +25,8 @@ class PartHolder {
 
     dstd::Result<void> add(DataFrame&& df);
     dstd::Vector<DataFrame> take() { return std::move(parts_); }
+    /// Whether a part went to the file.
+    bool spilled() const { return file_ != nullptr; }
 
    private:
     std::uint64_t budget_;
@@ -32,6 +35,24 @@ class PartHolder {
     std::uint64_t held_ = 0;
     spill::BufferExtents seen_;
 };
+
+/// Adds `rows` rows to `to` in slices of at most `most` rows. `make(from, n)`
+/// gives the frame of the `n` rows at `from` as a Result<Optional<DataFrame>>.
+/// No frame asks for half the rows, which one row must not do.
+template <class Make>
+dstd::Result<void> add_slices(PartHolder& to, std::int64_t rows,
+                              std::int64_t most, Make&& make) {
+    for (std::int64_t from = 0; from < rows;) {
+        std::int64_t n = std::min(most, rows - from);
+        auto part = make(from, n);
+        while (part && !*part) part = make(from, n /= 2);
+        if (!part) return part.error();
+        auto added = to.add(std::move(**part));
+        if (!added) return added;
+        from += n;
+    }
+    return {};
+}
 
 /// The join of the parts of one result, a chunk of each column for each part.
 /// The parts reach ConcatPlan as they arrived and it aligns them to the output
@@ -61,6 +82,10 @@ class PartJoin {
 
 /// The parts as one frame, joined on this thread. No part gives an empty frame.
 dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts);
+
+/// The parts of `held` as the result of an op on a frame in memory: flat
+/// columns while they fit its budget, else @ref join_parts_now.
+dstd::Result<DataFrame> join_held(PartHolder held);
 
 }  // namespace dftracer::utils::dataframe::exec
 

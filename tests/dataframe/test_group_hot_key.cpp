@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dataframe/total_udaf.h>
 #include <dftracer/utils/common/external_sort.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/dataframe/agg.h>
@@ -72,34 +73,11 @@ dstd::String content(AggState& st) {
     return agg_serialize(st);
 }
 
-struct Total {
+struct TotalCell {
+    std::int64_t total = 0;
+};
+struct Total : test_types::TotalUdaf<Total, TotalCell> {
     static constexpr const char* NAME = "hot_key_total";
-    static constexpr UdafFlag FLAGS = UdafFlag::ParallelSafe;
-    struct State {
-        std::int64_t total = 0;
-    };
-    static dstd::Result<dstd::UniquePtr<Total>> bind(UdfBind& bind) {
-        bind.result(TypeId::Int64);
-        return dstd::make_unique<Total>();
-    }
-    dstd::Result<void> update(UdafStateSet<State>& states,
-                              const UdfBatch& batch) const {
-        const auto in = batch.arg(0).values<std::int64_t>();
-        for (std::uint64_t i = 0; i < states.size(); ++i)
-            if (State* s = states[i])
-                s->total += in[static_cast<std::size_t>(i)];
-        return {};
-    }
-    dstd::Result<void> combine(State& into, const State& from) const {
-        into.total += from.total;
-        return {};
-    }
-    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
-        dstd::Vector<std::int64_t> out;
-        for (std::uint64_t i = 0; i < states.size(); ++i)
-            out.push_back(states[i]->total);
-        return Column::from_int64(std::move(out));
-    }
 };
 
 // The most heap bytes held above the start, at the points that call note().

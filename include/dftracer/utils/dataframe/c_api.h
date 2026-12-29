@@ -1481,7 +1481,9 @@ enum {
 /** Rolling-window reduction (`op` is a dftu_rolling_op:
  * DFTU_ROLLING_SUM/MEAN/MIN/MAX) over `window` trailing rows; the first
  * window-1 rows and every window holding a null are null (pandas
- * `min_periods = window`). Returns Float64. */
+ * `min_periods = window`). The sum of an integer column is Int64 or Uint64,
+ * NULL when it leaves that type, and its min and max keep the column's type;
+ * the rest is Float64. */
 DFTU_EXPORT dftu_series* dftu_series_rolling(const dftu_series* v,
                                              int64_t window,
                                              dftu_rolling_op op);

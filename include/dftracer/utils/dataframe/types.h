@@ -796,6 +796,16 @@ enum class GroupwiseOp : std::int32_t {
     CumProd = 18,
 };
 
+/// What a float NaN is to a group-wise transform. `Missing` is the rule of
+/// pandas: the running functions skip it and give NaN on its row, a rank is
+/// NaN there and a fill replaces it. `Value` is the rule of the Series ops and
+/// of `over()`: sums and products carry it on, a running min or max prefers a
+/// number, a fill keeps it and its rank is null.
+enum class NanRule : std::int32_t {
+    Missing = 0,
+    Value = 1,
+};
+
 /// Mirrors dftu_rolling_op.
 enum class RollingOp : std::int32_t {
     Sum = 0,

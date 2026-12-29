@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_f64
 #include <dftracer/utils/dataframe/internal/exact_cells.h>
+#include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>  // is_string_column
@@ -12,11 +13,11 @@
 #include <dftracer/utils/dataframe/kernels/cast.h>            // cast_simd
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce
 #include <dftracer/utils/dataframe/kernels/filter.h>      // take
+#include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>  // argsort, parallel_packed_sort
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
@@ -902,11 +903,172 @@ static dstd::Vector<std::uint8_t> full_window_mask(std::int64_t n,
     return valid;
 }
 
+namespace {
+
+constexpr std::int64_t ROLLING_GRAIN = std::int64_t{1} << 16;
+
+std::int64_t rolling_grain(std::int64_t n, std::int64_t window) {
+    return std::max(ROLLING_GRAIN, std::min(window, n) * 4);
+}
+
+// Calls emit(i, state) for each full window that ends at a row i, with the
+// state that steps::FrameFold gives for its doubles: a stretch ends at each
+// multiple of `window`, so the chunks do not change an answer.
+template <class State, class Emit>
+void rolling_fold(const double* p, std::int64_t n, std::int64_t window,
+                  Emit&& emit) {
+    parallel_for(
+        n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
+            Scratch<State> tail(static_cast<std::size_t>(std::min(window, n)));
+            State* const tails = tail.data();
+            for (std::int64_t end = b - b % window; end < e;) {
+                const std::int64_t first =
+                    std::max<std::int64_t>(0, end - window + 1);
+                State back;
+                for (std::int64_t i = end; i >= first; --i) {
+                    back.add(p[i]);
+                    tails[i - first] = back;
+                }
+                if (end >= b && end >= window - 1) emit(end, back);
+                const std::int64_t stop = std::min(e, end + window);
+                State head;
+                for (std::int64_t i = end + 1; i < stop; ++i) {
+                    head.add(p[i]);
+                    if (i < b || i < window - 1) continue;
+                    State all = tails[i - window + 1 - first];
+                    all.merge(head);
+                    emit(i, all);
+                }
+                end += window;
+            }
+        });
+}
+
+// The best value of each full window, by the order of the column's values.
+template <class T, class Out>
+void rolling_extreme(const T* p, std::int64_t n, std::int64_t window,
+                     bool smallest, Out* out) {
+    const auto keeps = [&](T back, T x) {
+        if constexpr (std::is_same_v<T, double>)
+            return steps::beats(back, x, smallest);
+        else
+            return smallest ? back < x : back > x;
+    };
+    parallel_for(
+        n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
+            steps::SlidingExtreme best;
+            for (std::int64_t i = std::max<std::int64_t>(0, b - window + 1);
+                 i < e; ++i) {
+                best.enter(i, [&](std::int64_t back) {
+                    return !keeps(p[back], p[i]);
+                });
+                best.drop_before(i - window + 1);
+                if (i >= b && i >= window - 1) out[i] = p[best.best()];
+            }
+        });
+}
+
+// The sum of each full window of integers, in 128 bits: emit(i, sum).
+template <class T, class Emit>
+void rolling_integers(const T* p, std::int64_t n, std::int64_t window,
+                      Emit&& emit) {
+    parallel_for(n, rolling_grain(n, window),
+                 [&](std::int64_t b, std::int64_t e) {
+                     const std::int64_t first =
+                         std::max<std::int64_t>(0, b - window + 1);
+                     steps::Wide sum = 0;
+                     for (std::int64_t i = first; i < e; ++i) {
+                         sum += static_cast<steps::Wide>(p[i]);
+                         if (i - window >= first)
+                             sum -= static_cast<steps::Wide>(p[i - window]);
+                         if (i >= b && i >= window - 1) emit(i, sum);
+                     }
+                 });
+}
+
+// The column that a rolling kernel writes from row `window - 1` on, with the
+// rows that `valid` clears as nulls.
+Series rolling_output(TypeId type, std::int64_t n, std::int64_t window,
+                      dstd::Span<const std::uint8_t> valid) {
+    auto* out = new dftu_series();
+    out->type = type;
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    out->data = new_buffer(buffer_bytes(type, n));
+    std::memset(writable(out->data), 0,
+                buffer_bytes(type, std::min(window - 1, n)));
+    out->null_count = n;
+    for (const std::uint8_t byte : valid)
+        out->null_count -= std::popcount(byte);
+    if (out->null_count > 0) {
+        out->validity = new_buffer(valid.size());
+        std::memcpy(writable(out->validity), valid.data(), valid.size());
+    }
+    return Series{out};
+}
+
+template <class T>
+T* rows_of(const Series& out) {
+    return reinterpret_cast<T*>(writable(out.handle()->data));
+}
+
+// A rolling reduction of an integer column. A sum is an Int64 or a Uint64, and
+// one that leaves it refuses the column, as FRAME_SUM does.
+template <class T>
+void rolling_whole(const Series& v, std::int64_t window, RollingOp op,
+                   dstd::Span<const std::uint8_t> valid, Series& out) {
+    const std::int64_t n = v.length();
+    const T* p = v.data<T>();
+    if (op == RollingOp::Min || op == RollingOp::Max) {
+        out = rolling_output(v.type(), n, window, valid);
+        rolling_extreme(p, n, window, op == RollingOp::Min, rows_of<T>(out));
+        return;
+    }
+    if (op == RollingOp::Mean) {
+        out = rolling_output(TypeId::Float64, n, window, valid);
+        double* to = rows_of<double>(out);
+        rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
+            to[i] = rounded_mean(sum, static_cast<std::uint64_t>(window));
+        });
+        return;
+    }
+    using Sum =
+        std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t>;
+    constexpr bool IS_SIGNED = std::is_signed_v<T>;
+    out = rolling_output(IS_SIGNED ? TypeId::Int64 : TypeId::Uint64, n, window,
+                         valid);
+    Sum* to = rows_of<Sum>(out);
+    std::atomic<bool> overflowed{false};
+    rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
+        to[i] = static_cast<Sum>(sum);
+        if (!(IS_SIGNED ? steps::fits_int64(sum) : steps::fits_uint64(sum)) &&
+            bit_at(valid.data(), i)) [[unlikely]]
+            overflowed.store(true, std::memory_order_relaxed);
+    });
+    if (!overflowed.load(std::memory_order_relaxed)) return;
+    DFTRACER_UTILS_LOG_ERROR(
+        "{}",
+        steps::overflow_message("rolling sum", IS_SIGNED ? "int64" : "uint64"));
+    out = Series{};
+}
+
+}  // namespace
+
 Series rolling(const Series& v, std::int64_t window, RollingOp op) {
     if (refuse_non_numeric("rolling", v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
     dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
+    if (is_numeric_dispatchable(v.type()) && !is_float_id(v.type())) {
+        const Series flat =
+            v.encoding() == Encoding::Flat ? v.share() : v.materialize();
+        if (!flat.valid()) return Series{};
+        null_windows(flat, flat.null_count(), window, valid);
+        Series out;
+        DFTRACER_UTILS_NUMERIC_DISPATCH(v.type(), rolling_whole, flat, window,
+                                        op, valid, out)
+        return out;
+    }
 
     // A dense FLAT Float64 column is read in place.
     std::int64_t nulls = 0;
@@ -919,74 +1081,27 @@ Series rolling(const Series& v, std::int64_t window, RollingOp op) {
         vals = window_values(v, nulls);
         p = vals.data();
     }
-
-    // The output written in place; a chunk warms its window up from the
-    // `window - 1` rows before it, so the chunks run in parallel.
-    auto* res = new dftu_series();
-    res->type = TypeId::Float64;
-    res->encoding = Encoding::Flat;
-    res->length = n;
-    res->data = new_buffer(static_cast<std::size_t>(n) * sizeof(double));
-    double* out = reinterpret_cast<double*>(writable(res->data));
-    constexpr std::int64_t GRAIN_ROWS = std::int64_t{1} << 16;
-    const std::int64_t grain = std::max(GRAIN_ROWS, std::min(window, n) * 4);
-    if (op == RollingOp::Sum || op == RollingOp::Mean) {
-        parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
-            // Kahan-compensated adds and removes, as pandas' rolling sum:
-            // a plain running sum drifts by the window's magnitude on a
-            // long series and no longer rounds like a fresh sum would.
-            double run = 0.0, add_c = 0.0, sub_c = 0.0;
-            const auto kahan = [&run](double x, double& c) {
-                const double y = x - c;
-                const double t = run + y;
-                c = (t - run) - y;
-                run = t;
-            };
-            const std::int64_t i0 = std::max<std::int64_t>(0, b - window + 1);
-            for (std::int64_t i = i0; i < e; ++i) {
-                kahan(p[i], add_c);
-                if (i - window >= i0) kahan(-p[i - window], sub_c);
-                if (i >= b) {
-                    if (i >= window - 1)
-                        out[i] = op == RollingOp::Mean
-                                     ? run / static_cast<double>(window)
-                                     : run;
-                    else
-                        out[i] = 0.0;
-                }
-            }
-        });
-    } else {
-        // Monotonic deque of indices: front holds the window extreme.
-        const bool is_max = op == RollingOp::Max;
-        parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
-            dstd::Deque<std::int64_t> dq;
-            for (std::int64_t i = std::max<std::int64_t>(0, b - window + 1);
-                 i < e; ++i) {
-                const double x = p[i];
-                while (!dq.empty()) {
-                    const double back = p[dq.back()];
-                    if (is_max ? (back <= x) : (back >= x))
-                        dq.pop_back();
-                    else
-                        break;
-                }
-                dq.push_back(i);
-                if (dq.front() <= i - window) dq.pop_front();
-                if (i >= b) out[i] = i >= window - 1 ? p[dq.front()] : 0.0;
-            }
-        });
-    }
     null_windows(v, nulls, window, valid);
-    res->null_count = 0;
-    for (std::int64_t i = 0; i < n; ++i)
-        if (!((valid[static_cast<std::size_t>(i >> 3)] >> (i & 7)) & 1))
-            ++res->null_count;
-    if (res->null_count > 0) {
-        res->validity = new_buffer(valid.size());
-        std::memcpy(writable(res->validity), valid.data(), valid.size());
+    Series result = rolling_output(TypeId::Float64, n, window, valid);
+    double* out = rows_of<double>(result);
+    switch (op) {
+        case RollingOp::Sum:
+            rolling_fold<steps::FrameSum>(
+                p, n, window, [&](std::int64_t i, const steps::FrameSum& s) {
+                    out[i] = s.total();
+                });
+            break;
+        case RollingOp::Mean:
+            rolling_fold<steps::FrameSum>(
+                p, n, window, [&](std::int64_t i, const steps::FrameSum& s) {
+                    out[i] = s.mean(window);
+                });
+            break;
+        default:
+            rolling_extreme(p, n, window, op == RollingOp::Min, out);
+            break;
     }
-    return Series{res};
+    return result;
 }
 
 namespace {
@@ -1006,21 +1121,6 @@ double quantile_sorted(dstd::Vector<double>& x, double q) {
     return quantile_lerp(x[lo], x[lo + 1], frac);
 }
 
-// Sample variance of a scratch window (divide by n-1); 0 for fewer than 2.
-double window_sample_var(dstd::Span<const double> x) {
-    const std::size_t n = x.size();
-    if (n < 2) return 0.0;
-    double mean = 0.0;
-    for (double v : x) mean += v;
-    mean /= static_cast<double>(n);
-    double s2 = 0.0;
-    for (double v : x) {
-        double d = v - mean;
-        s2 += d * d;
-    }
-    return s2 / static_cast<double>(n - 1);
-}
-
 // Materialize each trailing `window` as a scratch vector and reduce it with
 // `agg`; the first window-1 rows and every window holding a null are null. Rows
 // are independent (each reads only its own trailing window), so above a size
@@ -1029,12 +1129,10 @@ double window_sample_var(dstd::Span<const double> x) {
 // ever touch their own disjoint `out` slots.
 template <class Agg>
 Series rolling_window(const Series& v, std::int64_t window, Agg agg,
-                      dstd::StringView op_name, std::int64_t min_window = 1) {
+                      dstd::StringView op_name) {
     if (refuse_non_numeric(op_name, v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
-    // A window too short for the statistic is null, as polars (pandas: NaN).
-    if (window < min_window) return Series::nulls(TypeId::Float64, n);
     dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
     dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
 
@@ -1072,20 +1170,35 @@ Series rolling_window(const Series& v, std::int64_t window, Agg agg,
 
 }  // namespace
 
+namespace {
+
+Series rolling_spread(const Series& v, std::int64_t window, bool root) {
+    if (refuse_non_numeric(root ? "rolling_std" : "rolling_var", v.type()))
+        return Series{};
+    const std::int64_t n = v.length();
+    // A window too short for the statistic is null, as polars (pandas: NaN).
+    if (window < 2) return Series::nulls(TypeId::Float64, n);
+    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
+    std::int64_t nulls = 0;
+    const Scratch<double> vals = window_values(v, nulls);
+    null_windows(v, nulls, window, valid);
+    Series result = rolling_output(TypeId::Float64, n, window, valid);
+    double* out = rows_of<double>(result);
+    rolling_fold<steps::Spread>(
+        vals.data(), n, window, [&](std::int64_t i, const steps::Spread& s) {
+            out[i] = root ? std::sqrt(s.variance()) : s.variance();
+        });
+    return result;
+}
+
+}  // namespace
+
 Series rolling_var(const Series& v, std::int64_t window) {
-    return rolling_window(
-        v, window,
-        [](dstd::Span<const double> w) { return window_sample_var(w); },
-        "rolling_var", 2);
+    return rolling_spread(v, window, false);
 }
 
 Series rolling_std(const Series& v, std::int64_t window) {
-    return rolling_window(
-        v, window,
-        [](dstd::Span<const double> w) {
-            return std::sqrt(window_sample_var(w));
-        },
-        "rolling_std", 2);
+    return rolling_spread(v, window, true);
 }
 
 Series rolling_median(const Series& v, std::int64_t window) {

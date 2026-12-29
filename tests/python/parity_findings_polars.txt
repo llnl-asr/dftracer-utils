@@ -90,11 +90,8 @@ series.map#1[F] | semantics | [raises] polars raised TypeError, ours returned
 series.truncate#1[I] | shape | [shape] length 5 vs 7
 series.truncate#1[F] | shape | [shape] length 4 vs 6
 series.ewm_mean#1[F] | semantics | [values] [1.5, 1.5, nan, nan, nan, nan] vs [1.5, None, nan, nan, nan, nan]
-series.rolling_sum#1[I] | semantics | [dtype] float64 vs int64
-series.rolling_sum#1[F] | semantics | [values] [None, None, None, nan, nan, nan] vs [None, None, None, nan, 0.5, 3.0]
-series.rolling_mean#1[F] | semantics | [values] [None, None, None, nan, nan, nan] vs [None, None, None, nan, 0.25, 1.5]
-series.rolling_min#1[I] | semantics | [dtype] float64 vs int64
-series.rolling_max#1[I] | semantics | [dtype] float64 vs int64
+series.rolling_min#1[F] | semantics | [values] a number is better than NaN, as in min() and max()
+series.rolling_max#1[F] | semantics | [values] a number is better than NaN, as in min() and max()
 series.rolling_quantile#1[F] | keyword | [error] ours raised TypeError: function takes at most 2 arguments (3 given)
 series.rolling_sum#2[I] | semantics | [error] ours raised TypeError: rolling_sum() got an unexpected keyword argument 'window_size'
 series.rolling_sum#2[F] | semantics | [error] ours raised TypeError: rolling_sum() got an unexpected keyword argument 'window_size'
@@ -223,11 +220,8 @@ expr.get#1[I] | engine | [error] ours raised DFTUtilsValueError: expr: string me
 expr.get#1[F] | engine | [error] ours raised DFTUtilsValueError: expr: string method needs a String column, got float64
 expr.get#1[S] | engine | [shape] rows 5 vs 1
 expr.ewm_mean#1[F] | semantics | [values] r: [1.5, 1.5, nan, nan, nan, nan] vs [1.5, None, nan, nan, nan, nan]
-expr.rolling_sum#1[I] | semantics | [dtype] r: float64 vs int64
-expr.rolling_sum#1[F] | semantics | [values] r: [None, None, None, nan, nan, nan] vs [None, None, None, nan, 0.5, 3.0]
-expr.rolling_mean#1[F] | semantics | [values] r: [None, None, None, nan, nan, nan] vs [None, None, None, nan, 0.25, 1.5]
-expr.rolling_min#1[I] | semantics | [dtype] r: float64 vs int64
-expr.rolling_max#1[I] | semantics | [dtype] r: float64 vs int64
+expr.rolling_min#1[F] | semantics | [values] r: a number is better than NaN, as in min() and max()
+expr.rolling_max#1[F] | semantics | [values] r: a number is better than NaN, as in min() and max()
 expr.rolling_quantile#1[F] | keyword | [error] ours raised TypeError: Expr.rolling_quantile() takes 3 positional arguments but 4 were given
 expr.sample#1[I] | keyword | [error] ours raised TypeError: Expr.sample() got an unexpected keyword argument 'n'
 expr.sample#1[F] | keyword | [error] ours raised TypeError: Expr.sample() got an unexpected keyword argument 'n'
@@ -245,7 +239,3 @@ dt.total_seconds#1[D] | semantics | [dtype] float64 vs int64
 series.diff#1[I] | semantics | [dtype] float64 vs int64: an integer diff gives a float, as pandas
 series.diff#2[I] | semantics | [dtype] float64 vs int64: an integer diff gives a float, as pandas
 expr.diff#1[I] | semantics | [dtype] r: float64 vs int64: an integer diff gives a float, as pandas
-series.forward_fill#1[F] | semantics | [values] a fill goes over NaN, as pandas; polars keeps NaN
-series.backward_fill#1[F] | semantics | [values] a fill goes over NaN, as pandas; polars keeps NaN
-expr.forward_fill#1[F] | semantics | [values] r: a fill goes over NaN, as pandas; polars keeps NaN
-expr.backward_fill#1[F] | semantics | [values] r: a fill goes over NaN, as pandas; polars keeps NaN

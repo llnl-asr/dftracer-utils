@@ -701,15 +701,13 @@ TEST_CASE(
                         dftracer::utils::common::ErrorCode::NotFound);
 }
 
-TEST_CASE("window - FillForward fills over a float NaN, keeps it unfilled") {
-    // Two partitions: 1, NaN, NaN, 4, NaN and a lone NaN. A NaN is a present
-    // value that pandas fills over, so it is missing here; with nothing before
-    // it to fill from, the row keeps its own NaN.
+TEST_CASE("window - FillForward keeps a float NaN and carries it on") {
+    // A NaN is a value: only a null is filled, and a NaN fills it.
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const dstd::Vector<std::int64_t> p = {1, 1, 1, 1, 1, 2};
     const dstd::Vector<std::int64_t> o = {1, 2, 3, 4, 5, 1};
-    const dstd::Vector<double> v = {nan, 4.0, nan, nan, 8.0, nan};
-    const dstd::Vector<std::uint8_t> ok(6, 1);
+    const dstd::Vector<double> v = {0.0, 4.0, 0.0, nan, 0.0, nan};
+    const dstd::Vector<std::uint8_t> ok = {0, 1, 0, 1, 0, 1};
     const DataFrame in =
         test_types::frame({"p", "o", "v"}, plain(p), plain(o), f64s(v, ok));
     const DataFrame out =
@@ -717,14 +715,14 @@ TEST_CASE("window - FillForward fills over a float NaN, keeps it unfilled") {
     REQUIRE(out.num_rows() == 6);
     const Vals ff = dbls(out, "ff");
     REQUIRE(ff.size() == 6);
-    const bool nan0 = ff[0].has_value() && std::isnan(*ff[0]);
-    const bool nan5 = ff[5].has_value() && std::isnan(*ff[5]);
-    CHECK(nan0);
+    CHECK_FALSE(ff[0].has_value());
     CHECK(ff[1] == 4.0);
     CHECK(ff[2] == 4.0);
-    CHECK(ff[3] == 4.0);
-    CHECK(ff[4] == 8.0);
-    CHECK(nan5);
+    for (const std::size_t r : {3, 4, 5}) {
+        CAPTURE(r);
+        REQUIRE(ff[r].has_value());
+        CHECK(std::isnan(*ff[r]));
+    }
 }
 
 TEST_CASE("window - frame determinism across input order") {
@@ -1437,9 +1435,10 @@ TEST_CASE("window - randomized frames match a naive per-row reference") {
                 vc.type,
                 per_row(s,
                         [&v](const Part& part, std::size_t i) -> Val {
-                            double sum = 0.0;
+                            Val sum;
                             for (std::size_t j = 0; j <= i; ++j)
-                                if (v[part[j]]) sum += *v[part[j]];
+                                if (v[part[j]])
+                                    sum = sum.value_or(0.0) + *v[part[j]];
                             return sum;
                         }),
                 false);
@@ -1476,6 +1475,13 @@ TEST_CASE("window - randomized frames match a naive per-row reference") {
                 per_row(
                     s,
                     [&v, integral](const Part& part, std::size_t i) -> Val {
+                        if (std::none_of(part.begin(),
+                                         part.begin() +
+                                             static_cast<std::ptrdiff_t>(i + 1),
+                                         [&v](std::size_t row) {
+                                             return v[row].has_value();
+                                         }))
+                            return Val{};
                         if (integral) {
                             std::uint64_t wrapped = 1;
                             for (std::size_t j = 0; j <= i; ++j)
@@ -2670,15 +2676,15 @@ const DataFrame& large_input() {
 }
 
 // `specs` over `df` under `budget` equals the kernel over the whole input, bit
-// for bit, and `spills` partitions went to disk.
-void check_lazy(const DataFrame& df, dstd::CStringView order,
-                dstd::Span<const dftu_window_spec> specs, std::uint64_t budget,
-                std::uint64_t spills) {
+// for bit. Gives how many partitions went to disk.
+std::uint64_t check_bits(const DataFrame& df, dstd::CStringView order,
+                         dstd::Span<const dftu_window_spec> specs,
+                         std::uint64_t budget) {
     const DataFrame want = eager_window(df, order, specs);
     const std::uint64_t before = window_spills();
     const DataFrame got = test_types::run(
         lazy_window(df, order, specs).memory_budget(budget).collect(512));
-    CHECK(window_spills() - before == spills);
+    const std::uint64_t spilled = window_spills() - before;
     REQUIRE(got.num_rows() == want.num_rows());
     REQUIRE(got.columns.size() == want.columns.size());
     for (std::size_t c = 0; c < want.columns.size(); ++c) {
@@ -2695,6 +2701,14 @@ void check_lazy(const DataFrame& df, dstd::CStringView order,
         CAPTURE(first);
         CHECK(wrong == 0);
     }
+    return spilled;
+}
+
+// The same, and `spills` partitions went to disk.
+void check_lazy(const DataFrame& df, dstd::CStringView order,
+                dstd::Span<const dftu_window_spec> specs, std::uint64_t budget,
+                std::uint64_t spills) {
+    CHECK(check_bits(df, order, specs, budget) == spills);
 }
 
 // The same over large_input() under a budget far below its two large
@@ -2831,6 +2845,83 @@ TEST_CASE("window - every frame of a large partition is right from disk") {
                               0.5, "f");
         });
     }
+}
+
+TEST_CASE("window - a sum of doubles has one answer on every path") {
+    // Values of every size, so a path that adds or takes out in another order
+    // shows, with an infinity and a NaN in some frames.
+    constexpr std::int64_t ROWS = 7000;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    std::mt19937_64 rng(11);
+    dstd::Vector<std::int64_t> p(ROWS), o(ROWS), i(ROWS);
+    dstd::Vector<double> g(ROWS), f(ROWS);
+    dstd::Vector<std::uint8_t> keys(ROWS, 1), some(ROWS, 1);
+    for (std::size_t r = 0; r < p.size(); ++r) {
+        const std::uint64_t x = rng();
+        // A first partition of 4000 rows, then short ones.
+        p[r] = r < 4000 ? 0 : 1 + static_cast<std::int64_t>(r - 4000) / 37;
+        o[r] = static_cast<std::int64_t>(r);
+        g[r] = static_cast<double>(r / 3);
+        const bool last = r + 1 == p.size() || (r >= 4000 && r % 37 > 33);
+        if (last) keys[r] = 0;
+        some[r] = x % 6 != 0;
+        f[r] = static_cast<double>(x % 1009) * 0.1 - 50.0;
+        i[r] = static_cast<std::int64_t>(x >> 2) - (std::int64_t{1} << 61);
+        const double large[] = {1e300, -1e300, 1.7e308, 1e-300, inf,
+                                nan,   -0.0,   1e16,    -1e16};
+        if ((x >> 20) % 19 == 0) f[r] = large[(x >> 32) % 9];
+    }
+    const auto df =
+        test_types::frame({"p", "o", "g", "f", "i"}, plain(p), plain(o),
+                          f64s(g, keys), f64s(f, some), i64s(i, some));
+    for (const bool range : {false, true})
+        for (const auto& [a, b] : {dstd::Pair<std::int64_t, std::int64_t>{0, 0},
+                                   {3, 0},
+                                   {2, 4},
+                                   {ALL, 0},
+                                   {ALL, 5},
+                                   {0, ALL},
+                                   {4, ALL},
+                                   {ALL, ALL}}) {
+            CAPTURE(range);
+            CAPTURE(a);
+            CAPTURE(b);
+            dstd::Vector<dftu_window_spec> specs;
+            for (const dftu_window_func func :
+                 {DFTU_WINDOW_FRAME_SUM, DFTU_WINDOW_FRAME_MEAN,
+                  DFTU_WINDOW_FRAME_MIN, DFTU_WINDOW_FRAME_MAX,
+                  DFTU_WINDOW_FRAME_VAR, DFTU_WINDOW_FRAME_STD})
+                specs.push_back(lazy_frame(func, "f", a, b, range));
+            for (const dftu_window_func func :
+                 {DFTU_WINDOW_FRAME_MEAN, DFTU_WINDOW_FRAME_VAR,
+                  DFTU_WINDOW_FRAME_MAX})
+                specs.push_back(lazy_frame(func, "i", a, b, range, 2));
+            const std::size_t frames = specs.size();
+            for (const dftu_window_func func :
+                 {DFTU_WINDOW_RUNNING_SUM, DFTU_WINDOW_RUNNING_PROD,
+                  DFTU_WINDOW_RUNNING_MIN, DFTU_WINDOW_RUNNING_MAX,
+                  DFTU_WINDOW_FILL_FORWARD})
+                specs.push_back(lazy_spec(func, "f"));
+            const dstd::CStringView order = range ? "g" : "o";
+            // Alone most functions stream. A quantile of the whole partition
+            // makes the window hold it, in memory and on disk.
+            for (std::size_t k = 0; k < specs.size(); ++k) {
+                CAPTURE(static_cast<int>(specs[k].func));
+                const std::uint64_t spills =
+                    check_bits(df, order, {&specs[k], 1}, 4096);
+                // How many rows a range holds is not known before they are
+                // read, so its large partition goes to disk.
+                if (k < frames && range && !(a == ALL && b == ALL))
+                    CHECK(spills == 1);
+                else if (b != ALL)
+                    CHECK(spills == 0);
+            }
+            specs.push_back(
+                lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "f", ALL, ALL, range));
+            check_lazy(df, order, specs, 0, 0);
+            check_lazy(df, order, specs, 4096, 1);
+        }
 }
 
 TEST_CASE("window - functions that stream go to disk with one that does not") {
@@ -3152,6 +3243,73 @@ TEST_CASE("window - one large partition stays within the budget") {
     }
 }
 
+TEST_CASE("window - a frame of many rows stays within the budget") {
+    const bool slow = instrumentation::active();
+    const std::int64_t n = slow ? 40'000 : 1'000'000;
+    const std::uint64_t budget = slow ? 256 << 10 : 8 << 20;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size());
+    dstd::Vector<double> v(p.size());
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    for (std::size_t i = 0; i < v.size(); ++i)
+        v[i] = static_cast<double>(i * 7919 % 10'007);
+    const DataFrame rising = test_types::frame(
+        {"p", "o", "v"}, plain(p), plain(o), Series::flat_f64(v.data(), n));
+    // A range then holds the whole partition.
+    const dstd::Vector<std::int64_t> same(p.size(), 5);
+    const DataFrame ties = test_types::frame(
+        {"p", "o", "v"}, plain(p), plain(same), Series::flat_f64(v.data(), n));
+    // A few rows, and then one time for all the others.
+    dstd::Vector<std::int64_t> late(p.size(), n);
+    std::iota(late.begin(), late.begin() + 1000, std::int64_t{0});
+    const DataFrame burst = test_types::frame(
+        {"p", "o", "v"}, plain(p), plain(late), Series::flat_f64(v.data(), n));
+    const auto check = [&](const DataFrame& df,
+                           dstd::Span<const dftu_window_spec> specs) {
+        std::int64_t rows = 0;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            rows = dftu_utils_test::ok(
+                default_runtime()
+                    .submit(read_rows(
+                        lazy_window(df, "o", specs).memory_budget(budget), -1))
+                    .get());
+        });
+        CHECK(rows == n);
+        MESSAGE("func " << static_cast<int>(specs[0].func) << " peak "
+                        << (peak >> 10) << " KiB of a budget of "
+                        << (budget >> 10) << " KiB");
+        if (!slow) CHECK(peak < 2 * budget);
+    };
+    for (const dftu_window_func func :
+         {DFTU_WINDOW_FRAME_SUM, DFTU_WINDOW_FRAME_VAR, DFTU_WINDOW_FRAME_MIN,
+          DFTU_WINDOW_FRAME_COUNT}) {
+        for (const auto& [a, b] :
+             {dstd::Pair<std::int64_t, std::int64_t>{n / 2, 0},
+              {0, n / 2},
+              {n / 2, ALL},
+              {ALL, n / 2}}) {
+            CAPTURE(a);
+            CAPTURE(b);
+            const auto one = lazy_frame(func, "v", a, b, true);
+            check(rising, {&one, 1});
+        }
+        const auto one = lazy_frame(func, "v", 1, 0, true);
+        check(ties, {&one, 1});
+        check(burst, {&one, 1});
+        // The rows after a row are held as those before it are.
+        const auto after = lazy_frame(func, "v", 0, n / 16);
+        check(rising, {&after, 1});
+    }
+    // Each function keeps its own rows, and all of them share the budget.
+    dstd::Vector<dstd::String> names;
+    for (int i = 0; i < 12; ++i) names.push_back(dstd::fmt<"out{}">(i));
+    dstd::Vector<dftu_window_spec> many;
+    for (const dstd::String& name : names) {
+        many.push_back(lazy_frame(DFTU_WINDOW_FRAME_VAR, "v", n / 40, 0));
+        many.back().out = name.c_str();
+    }
+    check(rising, many);
+}
+
 TEST_CASE("window - a frame of wide rows stays within the budget") {
     constexpr std::int64_t ROWS = 3000;
     constexpr std::uint64_t BUDGET = 1 << 20;
@@ -3160,18 +3318,23 @@ TEST_CASE("window - a frame of wide rows stays within the budget") {
     dstd::Vector<dstd::String> s(ROWS, dstd::String(8192, 'x'));
     const auto df = test_types::frame({"p", "o", "s"}, plain(p), plain(o),
                                       Series::strings(s));
-    const auto spec =
-        lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", 1000, 0);
-    std::int64_t rows = 0;
-    const std::size_t peak = dftu_utils_test::peak_of([&] {
-        rows = dftu_utils_test::ok(
-            default_runtime()
-                .submit(read_rows(
-                    lazy_window(df, "o", {&spec, 1}).memory_budget(BUDGET), -1))
-                .get());
-    });
-    CHECK(rows == ROWS);
-    if (!instrumentation::active()) CHECK(peak < 16 * BUDGET);
+    for (const auto& spec :
+         {lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", 1000, 0),
+          lazy_frame(DFTU_WINDOW_FRAME_MIN, "s", 1000, ALL)}) {
+        std::int64_t rows = 0;
+        const std::uint64_t before = window_spills();
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            rows = dftu_utils_test::ok(
+                default_runtime()
+                    .submit(read_rows(
+                        lazy_window(df, "o", {&spec, 1}).memory_budget(BUDGET),
+                        -1))
+                    .get());
+        });
+        CHECK(rows == ROWS);
+        CHECK(window_spills() - before == 1);
+        if (!instrumentation::active()) CHECK(peak < 16 * BUDGET);
+    }
 }
 
 TEST_CASE("window - a stream dropped inside a large partition frees it") {

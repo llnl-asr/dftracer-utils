@@ -1130,7 +1130,8 @@ entry.
      - The number of rows so far.
    * - ``running_min(e)``, ``running_max(e)``, ``running_mean(e)``
      - The minimum, maximum or mean of the non-null values so far; null
-       until the first one.
+       until the first one. ``running_min`` and ``running_max`` take a number
+       before a NaN.
    * - ``ntile(n)``
      - The 1-based bucket of the row when the partition is split into ``n``
        buckets of near-equal size.
@@ -1141,7 +1142,7 @@ entry.
      - The relative rank ``(rank - 1) / (rows - 1)``, and the share of rows
        at or before the row. Rows with equal ``sort`` keys get equal values.
    * - ``fill_forward(e)``
-     - The nearest non-null ``e`` at or before the row.
+     - The nearest non-null ``e`` at or before the row. A NaN is a value.
    * - ``count()``, ``count(e)``
      - Over the whole partition: its rows, or its rows where ``e`` is not
        null.

@@ -49,8 +49,8 @@ series.rank#3[I] | semantics | [dtype] float64 vs uint64
 series.rank#3[F] | semantics | [dtype] float64 vs uint64
 series.rank#4[I] | semantics | [error] ours raised TypeError: Series.rank() got an unexpected keyword argument 'na_option'
 series.rank#4[F] | semantics | [error] ours raised TypeError: Series.rank() got an unexpected keyword argument 'na_option'
-series.ffill#2[I] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
-series.ffill#2[F] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
+series.ffill#2[I] | keyword | [error] ours raised TypeError: Series.ffill() got an unexpected keyword argument 'limit'
+series.ffill#2[F] | keyword | [error] ours raised TypeError: Series.ffill() got an unexpected keyword argument 'limit'
 series.astype#1[I] | semantics | [values] [1.0, None, 3.0, 2.0, 2.0, None, -4.0] vs [1.0, nan, 3.0, 2.0, 2.0, nan, -4.0]
 series.astype#1[F] | semantics | [values] [1.5, None, 3.0, -2.5, 3.0, 0.0] vs [1.5, nan, 3.0, -2.5, 3.0, 0.0]
 series.astype#2[I] | semantics | [raises] pandas raised ValueError, ours returned

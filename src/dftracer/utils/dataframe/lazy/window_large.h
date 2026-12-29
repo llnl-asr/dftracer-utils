@@ -29,7 +29,6 @@ struct WindowSpecInfo {
     bool whole = false;       // a frame over the whole partition
     bool start = false;       // a frame from the partition start
     bool to_end = false;      // a row or range frame to the partition end
-    int tail = -1;            // its slot in PartitionStats::tail_specs
     std::int64_t nth = 0;     // nth_value
     bool range = false;       // a RANGE frame, bounded by `pre` and `fol`
     double pre = 0.0;

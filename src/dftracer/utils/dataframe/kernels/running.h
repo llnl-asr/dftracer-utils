@@ -13,6 +13,8 @@
 // that overflows never throws: it records that in a flag or a return value and
 // the caller reports it once, after its loop.
 
+#include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
@@ -21,6 +23,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -67,9 +71,112 @@ struct SumU64 {
             overflowed = true;
     }
 };
+/// A sum of doubles that may pass the largest double on the way: the sum is
+/// `acc + hi * 2^64`, kept as FieldStat keeps a wide sum, so the sum and the
+/// mean are infinite only where the answer itself is.
 struct SumF64 {
     double acc = 0.0;
-    void add(double v) { acc += v; }
+    double hi = 0.0;
+    void add(double v) {
+        const double t = acc + v;
+        if (std::isfinite(t)) [[likely]]
+            acc = t;
+        else
+            add_past(v);
+    }
+    /// Adds a value that takes `acc` to an infinity or a NaN. Not inlined, so
+    /// the loop over the rows stays small.
+    DFTRACER_UTILS_NOINLINE void add_past(double v) { *this = past(*this, v); }
+    /// The same by value: a loop over one sum then keeps it in registers.
+    DFTRACER_UTILS_NOINLINE static SumF64 past(SumF64 s, double v) {
+        if (!std::isfinite(s.acc) || !std::isfinite(v))
+            return {s.acc + v, s.hi};
+        return {0.0, s.hi + (s.acc * SUM_SCALE_DOWN + v * SUM_SCALE_DOWN)};
+    }
+    void merge(const SumF64& o) {
+        add(o.acc);
+        hi += o.hi;
+    }
+    double total() const { return hi == 0.0 ? acc : join_wide(acc, hi); }
+    double mean(std::int64_t count) const {
+        const double n = static_cast<double>(count);
+        return hi == 0.0 ? acc / n : mean_wide(acc, hi, n);
+    }
+};
+
+/// The sum of the doubles in a frame: a SumF64 with the digits that its adds
+/// round off kept beside it (the two-sum of Knuth), so the answer does not
+/// show where the parts that it joins begin.
+struct FrameSum : SumF64 {
+    /// The state of the running function over the same rows.
+    using Running = SumF64;
+    double lost = 0.0;
+
+    void add(double v) {
+        const double t = acc + v;
+        const double kept = lost + rounded_off(acc, v, t);
+        // Also not finite where a step of the two-sum passes the largest
+        // double.
+        if (!std::isfinite(kept)) [[unlikely]] {
+            *this = past(*this, v);
+            return;
+        }
+        acc = t;
+        lost = kept;
+    }
+    void merge(const FrameSum& o) {
+        add(o.acc);
+        const double t = hi + o.hi;
+        lost += o.lost + rounded_off(hi, o.hi, t) * SUM_SCALE_UP;
+        hi = t;
+    }
+    double total() const {
+        if (hi == 0.0 && std::isfinite(acc + lost)) return acc + lost;
+        if (!std::isfinite(acc)) return acc;
+        const Joined s = joined();
+        const double sum = s.hi * SUM_SCALE_UP + s.lo;
+        if (std::isfinite(sum)) return sum;
+        return (s.hi + s.lo * SUM_SCALE_DOWN) * SUM_SCALE_UP;
+    }
+    double mean(std::int64_t count) const {
+        const double n = static_cast<double>(count);
+        const double sum = total();
+        if (std::isfinite(sum) || !std::isfinite(acc)) return sum / n;
+        const Joined s = joined();
+        return mean_wide(s.lo, s.hi, n);
+    }
+
+   private:
+    /// The sum as `lo + hi * 2^64`, with `lo` small beside the other part.
+    struct Joined {
+        double lo;
+        double hi;
+    };
+    Joined joined() const {
+        const double low = acc * SUM_SCALE_DOWN;
+        const double t = low + hi;
+        return {lost + rounded_off(low, hi, t) * SUM_SCALE_UP, t};
+    }
+    /// What the add `t = a + b` rounds off.
+    static double rounded_off(double a, double b, double t) {
+        const double rounded = t - a;
+        return (a - (t - rounded)) + (b - rounded);
+    }
+    DFTRACER_UTILS_NOINLINE static FrameSum past(FrameSum s, double v) {
+        if (!std::isfinite(s.acc) || !std::isfinite(v)) {
+            s.acc += v;
+            return s;
+        }
+        const double a = s.acc * SUM_SCALE_DOWN;
+        const double b = v * SUM_SCALE_DOWN;
+        const double both = a + b;
+        const double t = s.hi + both;
+        s.lost += (rounded_off(a, b, both) + rounded_off(s.hi, both, t)) *
+                  SUM_SCALE_UP;
+        s.acc = 0.0;
+        s.hi = t;
+        return s;
+    }
 };
 
 /// RUNNING_SUM of a Float32 column as pandas groupby adds it: a Kahan sum in
@@ -110,8 +217,17 @@ struct ProdU64 {
     void mul(std::uint64_t v) { acc *= v; }
 };
 
+/// What a running step has so far, as the output of a row.
+template <class Step>
+auto value_of(const Step& s) {
+    if constexpr (requires { s.total(); })
+        return s.total();
+    else
+        return s.acc;
+}
+
 /// RUNNING_MIN and RUNNING_MAX: the extreme value so far. The first of equal
-/// values wins; a float is ordered by compare_doubles (NaN greatest). The value
+/// values wins, and a number wins over a NaN wherever it stands. The value
 /// is read as the type of the column, so one state is fed only through one of
 /// offer_i, offer_u and offer_f.
 struct Extreme {
@@ -141,7 +257,9 @@ struct Extreme {
         return true;
     }
     bool offer_f(double v, bool smallest) {
-        if (has && !wins(compare_doubles(v, value.d), smallest)) return false;
+        if (has && !(smallest ? v < value.d : v > value.d) &&
+            !(std::isnan(value.d) && !std::isnan(v)))
+            return false;
         value.d = v;
         has = true;
         return true;
@@ -163,16 +281,129 @@ struct FrameSumInt {
     std::uint64_t u64() const { return static_cast<std::uint64_t>(sum); }
 };
 
-/// The float sum of a frame. Rows leave in the order they entered, so the
-/// rounding is that of the add then subtract the window kernel performs.
-struct FrameSumF64 {
-    double sum = 0.0;
-    void enter(double v) { sum += v; }
-    void leave(double v) { sum -= v; }
-    double mean(std::int64_t count) const {
-        return sum / static_cast<double>(count);
+/// The count, mean and sum of squared distances to the mean of doubles, by the
+/// updates that FieldStat makes and cites: a row joins, or the state of the
+/// rows beside it. Equal values have a variance of exactly 0.
+struct Spread {
+    using Running = Spread;
+    std::int64_t n = 0;
+    // The mean is `shift + cmean`, so a mean far from 0 keeps its digits.
+    double shift = 0.0;
+    double cmean = 0.0;
+    double m2 = 0.0;
+
+    void add(double x) {
+        if (n == 0) shift = x;
+        const double before = static_cast<double>(n);
+        const double d = (x - shift) - cmean;
+        const double step = d / static_cast<double>(++n);
+        cmean += step;
+        m2 += d * step * before;
+    }
+    void merge(const Spread& o) {
+        if (o.n == 0) return;
+        if (n == 0) {
+            *this = o;
+            return;
+        }
+        const double na = static_cast<double>(n);
+        const double nb = static_cast<double>(o.n);
+        const double part = nb / (na + nb);
+        const double d = (o.shift - shift) + (o.cmean - cmean);
+        m2 += o.m2 + na * part * d * d;
+        cmean += d * part;
+        n += o.n;
+    }
+    /// The sample variance; NaN when a value was infinite or NaN. Needs two
+    /// values.
+    double variance() const {
+        if (!std::isfinite(m2)) return std::numeric_limits<double>::quiet_NaN();
+        return std::max(m2, 0.0) / static_cast<double>(n - 1);
     }
 };
+
+/// The state of the rows in a frame [lo, hi] whose ends only move forward.
+/// No row is ever taken out, because a large value, an infinity or a NaN would
+/// leave its mark on the rows that stay. Rows up to an `end` are folded from
+/// the end backward, one state for each start, and the rows after it forward
+/// into one more; a frame joins the two. When `lo` passes the end, the rows of
+/// the frame make the next stretch. So a row is folded twice whatever the
+/// frame, and the states kept are one stretch, at most the longest frame.
+template <class State>
+class FrameFold {
+   public:
+    FrameFold() = default;
+    /// `from_start` is for a frame that begins with the partition: it is one
+    /// forward fold, with the bits of the running function.
+    explicit FrameFold(bool from_start) : from_start_(from_start) {}
+
+    /// Forgets the rows, for the next partition.
+    void clear() {
+        head_ = State{};
+        first_ = 0;
+        end_ = at_ = -1;
+    }
+
+    /// The state of [lo, hi], never empty. `read(state, pos)` adds row `pos` to
+    /// `state` if it has a value.
+    template <class Read>
+    State move(std::int64_t lo, std::int64_t hi, Read&& read) {
+        if (from_start_) {
+            if (lo != first_) {
+                head_ = State{};
+                first_ = lo;
+                at_ = lo - 1;
+            }
+            while (at_ < hi)
+                read(static_cast<typename State::Running&>(head_), ++at_);
+            return head_;
+        }
+        if (lo > end_) {
+            first_ = lo;
+            end_ = at_ = hi;
+            head_ = State{};
+            tail_.resize(static_cast<std::size_t>(hi - lo + 1));
+            State s{};
+            for (std::int64_t pos = hi; pos >= lo; --pos) {
+                read(s, pos);
+                tail_[static_cast<std::size_t>(pos - lo)] = s;
+            }
+        }
+        while (at_ < hi) read(head_, ++at_);
+        State out = tail_[static_cast<std::size_t>(lo - first_)];
+        out.merge(head_);
+        return out;
+    }
+
+    /// The memory of the states that wait for a later frame.
+    std::size_t bytes() const { return tail_.capacity() * sizeof(State); }
+
+   private:
+    bool from_start_ = false;
+    std::int64_t first_ = 0;
+    std::int64_t end_ = -1;
+    std::int64_t at_ = -1;
+    State head_{};
+    dstd::Vector<State> tail_;
+};
+
+/// Whether `x` is a better smallest (or largest) value than `m`, by the rule
+/// that Series.min and max fold with (@ref fold_tie), so an extreme does not
+/// depend on the place of a NaN or of a signed zero.
+inline bool beats(double x, double m, bool smallest) {
+    if (smallest ? x < m : x > m) return true;
+    if (smallest ? x > m : x < m) return false;
+    return std::bit_cast<std::uint64_t>(fold_tie(m, x, smallest)) !=
+           std::bit_cast<std::uint64_t>(m);
+}
+/// The same for row `i` of `x` against row `k` of `m`, two columns of one kind.
+inline bool beats(const ColumnReader& x, std::int64_t i, const ColumnReader& m,
+                  std::int64_t k, bool smallest) {
+    if (x.kind() == ColumnReader::Kind::Float)
+        return beats(x.get_double(i), m.get_double(k), smallest);
+    const int c = x.compare(i, m, k);
+    return smallest ? c < 0 : c > 0;
+}
 
 /// FRAME_MIN and FRAME_MAX over a window that slides forward: a deque of the
 /// positions that can still be the extreme, best first. A row that enters pops

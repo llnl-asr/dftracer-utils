@@ -1732,11 +1732,19 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
     def _transform(
         self, kind: str, n: int = 0, method: str = "average", ascending: bool = True
     ) -> LazyFrame:
-        return self._plan._new(
+        out = self._plan._new(
             _ext.LazyFrame._group_transform(
                 self._plan, self._keys, kind, int(n), method, bool(ascending)
             )
         )
+        if not kind.startswith("rolling_"):
+            return out
+        # pandas gives float64 for the rolling windows of an integer column.
+        kept = {*self._keys, *self._plan.index_names()}
+        for name, dtype in out.schema.items():
+            if name not in kept and dtype.is_integer:
+                out = out.with_column(name, col(name).cast("float64"))
+        return out
 
     def median(self) -> LazyFrame:
         """The exact median of each numeric column per group (pandas

@@ -200,7 +200,7 @@ A chunk of the sorted input may end inside a partition, so a partition larger th
 
 - Running sum, product, min, max and forward fill.
 - ``row_number``, ``rank``, ``dense_rank``, ``lag``, ``lead``, ``delta`` and ``rate``.
-- Row frames and range frames of min, max, count, integer sum, quantile, distinct count and arg min and max.
+- Row frames of min, max, count, integer sum, quantile, distinct count and arg min and max.
 - Float sums and means of row frames.
 - ``sessionize``.
 
@@ -221,57 +221,50 @@ Otherwise it is a spilled sort by group and back by row.
 
 These frames stream too, from state carried across the cut:
 
-- Frames from the partition start: count, integer sum, min and max over a row or range frame, and float sums, means, variance and standard deviation over a row frame.
-- Variance and standard deviation frames.
-- Float sums and means over a range frame.
-- Collect frames.
+- Row frames from the partition start: count, sum, mean, min, max, variance and standard deviation.
+- Variance and standard deviation over a row frame.
+- Collect over a row frame.
 - ``first_value``, ``nth_value`` and ``last_value``.
 
-``last_value`` and the shift a variance centers on depend on the sorted order of the whole partition.
+``last_value`` and a float sum, mean or variance over a whole partition depend on the sorted order of the partition.
 A window with more partitions than the figures table holds (an eighth of the budget) has no table.
 For these, the sorted stream is written once to a spool (a quarter of the budget in memory, the rest on disk).
 The figures of each partition are collected in sorted order.
 The window then reads the spool and the figures back in step.
 ``nth_value`` holds back the ``n - 1`` rows before the row it reads, so a large ``n`` needs that many rows.
 
-A frame that ends at the partition end starts each partition from its figures.
-The figures hold every row entered in the window's order.
-The frame drops the rows behind it one by one, and keeps at most the rows it reaches back.
-This covers count, sum and mean over a row frame or a range frame.
-It also covers min, max, variance and standard deviation over a row frame.
-The sum, mean, variance and standard deviation over a whole partition come from the figures too.
-A variance reads the spool a second time, because the Welford steps start from the shift the first pass ends with.
-
-A min or max to the end needs the best of the rows still ahead.
-A variance needs to know whether the rows left are all equal.
+A row frame that ends at the partition end starts each partition from its figures.
+It keeps at most the rows it reaches back.
+A float sum or mean, a variance, a min or a max to the end needs the rows still ahead.
 So the sorted spool is also read backwards once.
 A column per function is written in the morsels of the rows and read back with them.
-The chunk keeps those values for the rows the frame reaches back.
 
-A range frame to the end gives the rows whose order value is missing (null or NaN, which sort last) one frame of their own.
-The float sum or mean of that frame depends on the order the kernel adds and subtracts in.
-So the second pass over the spool replays it once per partition.
+A float sum, a mean or a variance never takes a row out of its frame.
+The frame joins the state of two groups of rows, so it keeps one state for each row it reaches.
+A frame gives the same bits in memory, in chunks and from disk.
+
 A min or max of a text column from the partition start to the row or a few rows after it carries its best value across the cut.
-Range and row frames, and running functions, may share a window as long as each stays within the limits below.
+Row frames and running functions may share a window as long as each stays within the limits below.
 
-Four limits remain.
-A window with any other function holds one whole partition in memory.
-So a single partition larger than the budget needs that much memory, and with no partition columns that is the whole input.
-These cases hold a whole partition:
+Any other window needs its whole partition.
+A partition larger than a quarter of the budget then goes to disk, and each function reads it from there.
+These cases need a whole partition:
 
-- A quantile, distinct count, arg min, arg max or collect frame from the partition start or to the partition end.
-  Their state or result grows with the partition.
-- A min, max, variance, standard deviation or order statistic over a range frame that ends at the partition end.
-- A float sum, mean or variance over a range frame from the partition start.
-  Rows with a null order value would drop the whole prefix, in float order.
+- A range frame that has a bound.
+  How many rows a range holds is known only once they are read, and with equal order values it can hold the whole partition.
+- A row frame whose rows, with the state kept for them, fill a quarter of the budget.
+  The rows of all functions of the window count together.
+- A quantile, distinct count, arg min or arg max from the partition start or to the partition end.
 - Running functions that are mixed with ranks, ``lag``, ``lead``, ``delta``, ``rate`` or a frame the kernel answers from the rows around the cut.
   The same holds for running functions that read one column twice (a running sum and a running min of the same column).
-  They are continued from one seed row that holds a single value per column.
+
+Two functions have no answer from disk, so a window with one of them holds the partition in memory:
+
+- A collect frame that is a range frame, has no bound on one side or reaches 1024 rows or more.
+- A frame of a user-defined aggregate.
 
 ``nth_value`` holds back ``n - 1`` rows.
-A range frame needs one numeric order column.
-In a range frame that does not end at the partition end, the rows whose order value is missing sort last.
-They are held until their partition ends.
+``cume_dist`` holds back the rows of one order value until the next value.
 ``compare_agg`` over plans whose column types are only known after they run reads the types off the first morsel.
 So an empty side gets no ``delta_`` or ``pct_`` columns.
 
@@ -342,7 +335,7 @@ These are arithmetic, comparison, ``cast``, and the string and date ops.
 Under a budget, these also run one morsel at a time:
 
 - ``cumsum``, ``cum_prod``, ``cummax`` and ``cummin`` of an integer column.
-- ``ffill``, ``diff`` and ``shift`` (by 0 to 1024 rows) of a numeric column.
+- ``forward_fill``, ``diff`` and ``shift`` (by 0 to 1024 rows) of a numeric column.
 
 The running value or the last rows of the morsel before are carried over.
 So the result is the op over the whole column, nulls and wrap-around included.

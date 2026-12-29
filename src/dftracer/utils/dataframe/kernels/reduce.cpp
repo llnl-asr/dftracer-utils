@@ -14,6 +14,7 @@
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
+#include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -119,6 +120,17 @@ dstd::int128_t exact_sum(const dftu_series& v) {
     });
 }
 
+// The mean of a Float64 column whose sum passed the largest double.
+double wide_mean(const Series& v, std::int64_t count) {
+    const ColumnCells<double> rows(*v.handle());
+    return rows.read([&](auto at) {
+        steps::SumF64 sum;
+        for (std::int64_t i = 0; i < v.length(); ++i)
+            if (rows.valid(i)) sum.add(at(i));
+        return sum.mean(count);
+    });
+}
+
 }  // namespace
 
 dstd::Result<double> mean_or(const Series& v, double empty) {
@@ -155,6 +167,8 @@ dstd::Result<double> mean_or(const Series& v, double empty) {
         return static_cast<double>(
             float32_mean(total, static_cast<std::uint64_t>(n)));
     }
+    if (!std::isfinite(total) && type == TypeId::Float64)
+        return wide_mean(v, n);
     return total / static_cast<double>(n);
 }
 dstd::Result<double> mean(const Series& v) { return mean_or(v, 0.0); }

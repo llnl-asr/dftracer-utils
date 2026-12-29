@@ -378,7 +378,19 @@ class ColumnOp:
     operand (an expression), ``a`` / ``b`` the scalar operands, ``text`` a
     string or char operand, in the op's signature order."""
 
-    __slots__ = ("op", "column2", "a", "b", "text", "over", "kind", "n", "agg", "unit")
+    __slots__ = (
+        "op",
+        "column2",
+        "a",
+        "b",
+        "text",
+        "over",
+        "kind",
+        "n",
+        "agg",
+        "unit",
+        "nan_missing",
+    )
 
     def __init__(
         self,
@@ -392,6 +404,7 @@ class ColumnOp:
         n: int = 0,
         agg: Agg | None = None,
         unit: str | None = None,
+        nan_missing: bool = False,
     ) -> None:
         self.op = op
         self.column2 = column2
@@ -407,6 +420,8 @@ class ColumnOp:
         # column's own unit once the column is known; `unit` is the unit the
         # caller named, None to read the column's.
         self.unit = unit
+        # Whether the group-wise form takes a NaN as missing, as pandas does.
+        self.nan_missing = nan_missing
 
 
 if TYPE_CHECKING:
@@ -774,6 +789,15 @@ class Expr(_Namespaces):
 
     def backward_fill(self) -> Expr:
         return self._op("dftu.series.bfill")
+
+    def ffill(self) -> Expr:
+        """The pandas ``ffill``: :meth:`forward_fill` that fills a NaN too. A
+        NaN with no number before it stays. ``bfill`` fills from the rows
+        after."""
+        return PandasFill(self, "dftu.series.ffill")
+
+    def bfill(self) -> Expr:
+        return PandasFill(self, "dftu.series.bfill")
 
     def rolling_sum(self, window_size: int) -> Expr:
         """The trailing window of ``window_size`` rows (``rolling_mean`` /
@@ -1510,8 +1534,6 @@ class Expr(_Namespaces):
         cumprod = cum_prod
         cummax = cum_max
         cummin = cum_min
-        ffill = forward_fill
-        bfill = backward_fill
         startswith = starts_with
         endswith = ends_with
         pass
@@ -2558,6 +2580,19 @@ class Select(Expr):
         self.b = b
 
 
+class PandasFill(Select):
+    """The column op ``op``, a fill, with each NaN of ``value`` missing."""
+
+    def __init__(self, value: Expr, op: str) -> None:
+        filled = ColumnOpNode(value.fill_nan(None), ColumnOp(op))
+        super().__init__(filled.is_null(), value, filled)
+        self.value = value
+        self.op = op
+
+    def over(self, keys: str | Sequence[str]) -> Expr:
+        return ColumnOpNode(self.value, ColumnOp(self.op, nan_missing=True)).over(keys)
+
+
 class _Udf(Expr):
     """A call of a registered scalar UDF over ``args``; ``handle`` is the native
     UDF the call holds, so the plugin that registered it stays loaded."""
@@ -3372,8 +3407,12 @@ setattr(Expr, "kurt", _expr_kurt)
 
 def collect_columns(expr: Expr) -> list[str]:
     seen: list[str] = []
+    walked: set[int] = set()
 
     def walk(e: Expr) -> None:
+        if id(e) in walked:
+            return
+        walked.add(id(e))
         if isinstance(e, AggLeaf):
             return
         if isinstance(e, _AnyCol):
@@ -3455,14 +3494,21 @@ def split_column_ops(
     ``__dftu_cop_<i>__`` that is not in ``taken``, and the ops so named in
     evaluation order (an op's argument has its own ops replaced first, so
     each entry's argument is a plain expression over columns, the earlier
-    temporaries included)."""
+    temporaries included). A node that is read in several places is split
+    once."""
     ops: list[tuple[str, Expr, ColumnOp]] = []
+    done: dict[int, Expr] = {}
     n = 0
 
     def rewrite(e: Expr) -> Expr:
-        nonlocal n
         if isinstance(e, (Col, Lit)):
             return e
+        if id(e) not in done:
+            done[id(e)] = split(e)
+        return done[id(e)]
+
+    def split(e: Expr) -> Expr:
+        nonlocal n
         if isinstance(e, ColumnOpNode):
             arg = rewrite(e.arg)
             spec = e.spec

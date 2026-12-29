@@ -250,13 +250,8 @@ Series positional(const Layout& lay, const Series& column,
                     break;
                 }
                 default: {  // FillForward
-                    // A float NaN is a present value that pandas fills over,
-                    // so it counts as missing here. With no value to fill
-                    // with, the row keeps its own (a null or a NaN).
                     const std::int64_t g = lay.row(r);
-                    const bool present = !cell_is_na(column.handle(), g);
-                    fill.step(present, g, from);
-                    if (from < 0) from = g;
+                    fill.step(!cell_is_null(column.handle(), g), g, from);
                     break;
                 }
             }
@@ -267,18 +262,20 @@ Series positional(const Layout& lay, const Series& column,
 }
 
 // One pass per partition with a fresh `Step`: `feed(step, g)` takes the value
-// of each non-null source row `g`, and the running `step.acc` is written for
-// every row. True when a step overflowed.
+// of each non-null source row `g`, and what the step has so far is written for
+// every row, a null before the first value. True when a step overflowed.
 template <class Step, class T, class Feed>
 bool running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
                   Feed&& feed) {
     bool overflowed = false;
     for (const auto& [p, q] : lay.parts) {
         Step step;
-        for (std::int64_t r = p; r < q; ++r) {
+        std::int64_t r = p;
+        for (; r < q && v.is_null(lay.row(r)); ++r) out.null(r);
+        for (; r < q; ++r) {
             const std::int64_t g = lay.row(r);
             if (!v.is_null(g)) feed(step, g);
-            out.set(r, static_cast<T>(step.acc));
+            out.set(r, static_cast<T>(steps::value_of(step)));
         }
         if constexpr (requires { step.overflowed; })
             overflowed |= step.overflowed;
@@ -641,8 +638,10 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
     const bool min_max =
         w.func == WindowFunc::FrameMin || w.func == WindowFunc::FrameMax;
     const bool smallest = w.func == WindowFunc::FrameMin;
-    const bool sum_double =
-        w.func == WindowFunc::FrameSum && vv->kind() == Kind::Float;
+    const bool floating = !counting && vv->kind() == Kind::Float;
+    const bool sum_double = w.func == WindowFunc::FrameSum && floating;
+    const bool fold =
+        sum_double || (w.func == WindowFunc::FrameMean && floating);
     const auto present = [&](std::int64_t g) {
         return counting ? !column.is_null(g) : !vv->is_null(g);
     };
@@ -656,11 +655,12 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
         w.func == WindowFunc::FrameSum && vv->kind() == Kind::Unsigned;
     Column<std::uint64_t> uints(unsigned_sum ? lay.n : 0);
     bool overflowed = false;
+    steps::FrameFold<steps::FrameSum> sum_d(f.preceding == WINDOW_UNBOUNDED);
 
     for (const auto& [p, q] : lay.parts) {
         std::int64_t count = 0;
         steps::FrameSumInt sum_i;
-        steps::FrameSumF64 sum_d;
+        sum_d.clear();
         steps::SlidingExtreme dq;
         const auto position_row = [&](std::int64_t pos) {
             return lay.row(p + pos);
@@ -672,11 +672,11 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
             if (counting) return;
             if (min_max) {
                 dq.enter(pos, [&](std::int64_t back) {
-                    const int c = vv->compare(g, position_row(back));
-                    return smallest ? c <= 0 : c >= 0;
+                    return !steps::beats(*vv, position_row(back), *vv, g,
+                                         smallest);
                 });
-            } else if (w.func == WindowFunc::FrameMean || sum_double) {
-                sum_d.enter(vv->get_double(g));
+            } else if (fold) {
+                return;
             } else if (vv->kind() == Kind::Unsigned) {
                 sum_i.enter_u(vv->get_uint(g));
             } else {
@@ -687,17 +687,21 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
             const std::int64_t g = position_row(pos);
             if (!present(g)) return;
             --count;
-            if (counting || min_max) return;
-            if (w.func == WindowFunc::FrameMean || sum_double)
-                sum_d.leave(vv->get_double(g));
-            else if (vv->kind() == Kind::Unsigned)
+            if (counting || min_max || fold) return;
+            if (vv->kind() == Kind::Unsigned)
                 sum_i.leave_u(vv->get_uint(g));
             else
                 sum_i.leave_i(vv->get_int(g));
         };
+        const auto read = [&](auto& s, std::int64_t pos) {
+            const std::int64_t g = position_row(pos);
+            if (!vv->is_null(g)) s.add(vv->get_double(g));
+        };
         walk_frame(*ctx, p, q, enter, leave,
-                   [&](std::int64_t r, std::int64_t lo, std::int64_t) {
+                   [&](std::int64_t r, std::int64_t lo, std::int64_t hi) {
                        dq.drop_before(lo);
+                       steps::FrameSum sum;
+                       if (fold) sum = sum_d.move(lo, hi, read);
 
                        if (counting) {
                            ints.set(r, count);
@@ -715,9 +719,14 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
                            else
                                ints.null(r);
                        } else if (w.func == WindowFunc::FrameMean) {
-                           doubles.set(r, sum_d.mean(count));
+                           doubles.set(
+                               r, floating
+                                      ? sum.mean(count)
+                                      : rounded_mean(
+                                            sum_i.sum,
+                                            static_cast<std::uint64_t>(count)));
                        } else if (sum_double) {
-                           doubles.set(r, sum_d.sum);
+                           doubles.set(r, sum.total());
                        } else if (unsigned_sum) {
                            if (!sum_i.fits_u64()) overflowed = true;
                            uints.set(r, sum_i.u64());
@@ -842,78 +851,22 @@ dstd::Result<Series> frame_variance(const FrameCtx& c, const Series& column,
     const ColumnReader& v = *view;
     if (auto ok = numeric(v, "FRAME_VAR/FRAME_STD"); !ok) return ok.error();
     Column<double> out(c.lay.n);
-    dstd::Vector<std::int64_t> next_present, prev_present, run_start;
+    steps::FrameFold<steps::Spread> fold(c.f.preceding == WINDOW_UNBOUNDED);
     for (const auto& [p, q] : c.lay.parts) {
-        std::int64_t n = 0;
-        double mean = 0.0, m2 = 0.0;
-        // Variance is shift invariant; centering on the partition mean keeps
-        // the running mean small when the values sit far from zero.
-        double shift = 0.0;
-        std::int64_t present = 0;
-        for (std::int64_t r = p; r < q; ++r) {
-            const std::int64_t g = c.lay.row(r);
-            if (v.is_null(g)) continue;
-            shift += (v.get_double(g) - shift) / static_cast<double>(++present);
-        }
-        const std::int64_t sz = q - p;
-        next_present.assign(static_cast<std::size_t>(sz) + 1, sz);
-        prev_present.assign(static_cast<std::size_t>(sz), -1);
-        run_start.assign(static_cast<std::size_t>(sz), -1);
-        for (std::int64_t i = 0, last = -1; i < sz; ++i) {
-            const std::int64_t g = c.lay.row(p + i);
-            if (!v.is_null(g)) {
-                const bool same =
-                    last >= 0 &&
-                    v.get_double(g) == v.get_double(c.lay.row(p + last));
-                run_start[static_cast<std::size_t>(i)] =
-                    same ? run_start[static_cast<std::size_t>(last)] : i;
-                last = i;
-            }
-            prev_present[static_cast<std::size_t>(i)] = last;
-        }
-        for (std::int64_t i = sz - 1; i >= 0; --i)
-            next_present[static_cast<std::size_t>(i)] =
-                v.is_null(c.lay.row(p + i))
-                    ? next_present[static_cast<std::size_t>(i) + 1]
-                    : i;
+        fold.clear();
         walk_frame(
-            c, p, q,
-            [&](std::int64_t pos) {
-                const std::int64_t g = c.lay.row(p + pos);
-                if (v.is_null(g)) return;
-                const double x = v.get_double(g) - shift;
-                ++n;
-                const double d = x - mean;
-                mean += d / static_cast<double>(n);
-                m2 += d * (x - mean);
-            },
-            [&](std::int64_t pos) {
-                const std::int64_t g = c.lay.row(p + pos);
-                if (v.is_null(g)) return;
-                const double x = v.get_double(g) - shift;
-                if (--n == 0) {
-                    mean = 0.0;
-                    m2 = 0.0;
-                    return;
-                }
-                const double d = x - mean;
-                mean -= d / static_cast<double>(n);
-                m2 -= d * (x - mean);
-            },
+            c, p, q, [](std::int64_t) {}, [](std::int64_t) {},
             [&](std::int64_t r, std::int64_t lo, std::int64_t hi) {
-                if (n < 2 || n < min_count) {
+                const steps::Spread s =
+                    fold.move(lo, hi, [&](steps::Spread& to, std::int64_t pos) {
+                        const std::int64_t g = c.lay.row(p + pos);
+                        if (!v.is_null(g)) to.add(v.get_double(g));
+                    });
+                if (s.n < 2 || s.n < min_count) {
                     out.null(r);
                     return;
                 }
-                const std::int64_t last =
-                    prev_present[static_cast<std::size_t>(hi)];
-                const bool constant =
-                    run_start[static_cast<std::size_t>(last)] <=
-                    next_present[static_cast<std::size_t>(lo)];
-                const double var =
-                    constant ? 0.0
-                             : std::max(m2, 0.0) / static_cast<double>(n - 1);
-                out.set(r, root ? std::sqrt(var) : var);
+                out.set(r, root ? std::sqrt(s.variance()) : s.variance());
             });
     }
     return out.series(TypeId::Float64);

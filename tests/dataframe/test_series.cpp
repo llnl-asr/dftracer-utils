@@ -2265,11 +2265,13 @@ TEST_SUITE("vec") {
         REQUIRE(rs.length() == 5);
         CHECK(rs.is_null(0));
         CHECK(rs.is_null(1));
-        CHECK(rs.data<double>()[2] == doctest::Approx(6.0));
-        CHECK(rs.data<double>()[4] == doctest::Approx(12.0));
+        REQUIRE(rs.type() == TypeId::Int64);
+        CHECK(rs.data<std::int64_t>()[2] == 6);
+        CHECK(rs.data<std::int64_t>()[4] == 12);
         Series rmax = dataframe::rolling(Series::flat_i64(wv.data(), 5), 3,
                                          dataframe::RollingOp::Max);
-        CHECK(rmax.data<double>()[4] == doctest::Approx(5.0));
+        REQUIRE(rmax.type() == TypeId::Int64);
+        CHECK(rmax.data<std::int64_t>()[4] == 5);
         Series rmean = dataframe::rolling(Series::flat_i64(wv.data(), 5), 3,
                                           dataframe::RollingOp::Mean);
         CHECK(rmean.data<double>()[3] == doctest::Approx(3.0));

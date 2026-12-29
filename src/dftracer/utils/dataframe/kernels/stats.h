@@ -76,9 +76,11 @@ Series unique(const Series& v, bool maintain_order = false);
 Series rank(const Series& v, RankMethod method = RankMethod::Average,
             bool descending = false, bool pct = false);
 
-/// Rolling reduction over each row's `window` trailing values, as a Float64
-/// column; the first window-1 rows are null. `op` selects the reduction (see
-/// RollingOp in types.h).
+/// Rolling reduction over each row's `window` trailing values; the first
+/// window-1 rows are null. `op` selects the reduction (see RollingOp in
+/// types.h). A sum of an integer column is Int64 or Uint64, an invalid Series
+/// when it leaves that type; its min and max keep the column's type. Every
+/// other answer is Float64.
 Series rolling(const Series& v, std::int64_t window, RollingOp op);
 
 /// Rolling sample variance / standard deviation over each row's `window`

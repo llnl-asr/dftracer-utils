@@ -259,14 +259,21 @@ inline bool rank_method_from_str(const char* name, dftu_rank_method* out) {
     return false;
 }
 
-// group_transform(keys, kind, n=0, method="average", ascending=True): the
-// shared argument parse of the DataFrame and LazyFrame bindings.
+// group_transform(keys, kind, n=0, method="average", ascending=True,
+// nan_missing=True): the shared argument parse of the DataFrame and LazyFrame
+// bindings.
 struct GroupwiseArgs {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys;
     dftu_groupwise_op kind = DFTU_GROUPWISE_CUMSUM;
     std::int64_t n = 0;
     dftu_rank_method method = DFTU_RANK_AVERAGE;
     int ascending = 1;
+    int nan_missing = 1;
+
+    dataframe::NanRule nan() const {
+        return nan_missing ? dataframe::NanRule::Missing
+                           : dataframe::NanRule::Value;
+    }
 };
 
 template <class Names>
@@ -277,15 +284,18 @@ bool parse_groupwise_args(PyObject* args, PyObject* kwds, Names names_from_obj,
     const char* method = "average";
     long long n = 0;
     int ascending = 1;
-    if (!core::parse_kw<"Os|Lsp">(args, kwds,
-                                  {"keys", "kind", "n", "method", "ascending"},
-                                  &keys_obj, &kind, &n, &method, &ascending))
+    int nan_missing = 1;
+    if (!core::parse_kw<"Os|Lspp">(
+            args, kwds,
+            {"keys", "kind", "n", "method", "ascending", "nan_missing"},
+            &keys_obj, &kind, &n, &method, &ascending, &nan_missing))
         return false;
     if (!names_from_obj(keys_obj, out.keys)) return false;
     if (!groupwise_op_from_str(kind, &out.kind)) return false;
     if (!rank_method_from_str(method, &out.method)) return false;
     out.n = static_cast<std::int64_t>(n);
     out.ascending = ascending;
+    out.nan_missing = nan_missing;
     return true;
 }
 

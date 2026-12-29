@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
@@ -6,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace dftracer::utils::python::frame::series_detail {
 
@@ -40,13 +42,40 @@ Series roll(const Series& a, Roll kind, std::int64_t window, double q) {
     return Series{};
 }
 
+bool holds_integers(const Series& a) {
+    return is_numeric_dispatchable(a.type()) && !is_float_id(a.type());
+}
+
+// `a` as `s.rolling(n)` reads it: pandas gives float64 for an integer column.
+Series as_pandas(const Series& a, Roll kind) {
+    const bool gives_own_type =
+        kind == Roll::Sum || kind == Roll::Min || kind == Roll::Max;
+    return gives_own_type && holds_integers(a) ? a.cast(TypeId::Float64)
+                                               : a.share();
+}
+
 PyObject* rolling_of(PyObject* series, Roll kind, std::int64_t window,
                      double q = 0.0) {
     Held held_a(series);
     Series* a = held_a.get();
     if (!a) return nullptr;
-    return make_series(
-        named_like(kernel(*a, [&] { return roll(*a, kind, window, q); }), *a));
+    Series out = kernel(*a, [&] { return roll(*a, kind, window, q); });
+    if (kind == Roll::Sum && holds_integers(*a))
+        return series_or_error(
+            named_like(std::move(out), *a),
+            "rolling_sum: a sum leaves the 64-bit type of the integers");
+    return make_series(named_like(std::move(out), *a));
+}
+
+PyObject* pandas_rolling(PyObject* series, Roll kind, std::int64_t window,
+                         double q = 0.0) {
+    Held held_a(series);
+    Series* a = held_a.get();
+    if (!a) return nullptr;
+    const auto reduce = [&] {
+        return roll(as_pandas(*a, kind), kind, window, q);
+    };
+    return make_series(named_like(kernel(*a, reduce), *a));
 }
 
 enum class Ewma { Mean, Std };
@@ -83,14 +112,14 @@ PyTypeObject EwmType;
 template <Roll Kind>
 PyObject* Rolling_reduce(PyObject* self, PyObject*) {
     auto* w = reinterpret_cast<WindowObject*>(self);
-    return rolling_of(w->series, Kind, w->window);
+    return pandas_rolling(w->series, Kind, w->window);
 }
 
 PyObject* Rolling_quantile(PyObject* self, PyObject* args, PyObject* kwds) {
     double q = 0.0;
     if (!parse_kw<"d:quantile">(args, kwds, {"q"}, &q)) return nullptr;
     auto* w = reinterpret_cast<WindowObject*>(self);
-    return rolling_of(w->series, Roll::Quantile, w->window, q);
+    return pandas_rolling(w->series, Roll::Quantile, w->window, q);
 }
 
 template <Ewma Kind>
@@ -242,7 +271,7 @@ PyObject* Series_rolling(PyObject* self, PyObject* args, PyObject* kwds) {
                         "rolling op must be sum|mean|min|max");
         return nullptr;
     }
-    return rolling_of(self, kind, window);
+    return pandas_rolling(self, kind, window);
 }
 
 namespace {

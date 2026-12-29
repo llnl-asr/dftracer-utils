@@ -1100,7 +1100,8 @@ class LazyGroupBy {
     /// and a NotFound error for an absent key.
     dstd::Result<LazyFrame> transform(GroupwiseOp kind, std::int64_t n = 0,
                                       RankMethod method = RankMethod::Average,
-                                      bool ascending = true) const;
+                                      bool ascending = true,
+                                      NanRule nan = NanRule::Missing) const;
     dstd::Result<LazyFrame> cumsum() const {
         return transform(GroupwiseOp::CumSum);
     }

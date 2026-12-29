@@ -8105,7 +8105,7 @@ static TypeId native_out_type(GroupwiseOp kind, TypeId in) {
 
 dstd::Optional<LazyFrame> native_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-    GroupwiseOp kind, std::int64_t n, const Schema& typed) {
+    GroupwiseOp kind, std::int64_t n, NanRule nan, const Schema& typed) {
     switch (kind) {
         case GroupwiseOp::CumSum:
         case GroupwiseOp::CumMax:
@@ -8146,11 +8146,12 @@ dstd::Optional<LazyFrame> native_group_transform(
     const dftu_op_desc* op = found->get();
     dstd::Vector<const char*> key_ptrs;
     for (const dstd::String& k : keys) key_ptrs.push_back(k.c_str());
+    // No native kind ranks, so the slot of the rank method has the NaN rule.
     OpArgs args;
     args.strlist(1, key_ptrs)
         .i32(2, static_cast<std::int32_t>(kind))
         .i64(3, n)
-        .i32(4, 0)
+        .i32(4, static_cast<std::int32_t>(nan))
         .i32(5, 1);
     auto owned = OwnedFrameOpArgs::make(*op, args, dstd::Vector<LazyFrame>{});
     if (!owned) return dstd::nullopt;

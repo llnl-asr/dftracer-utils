@@ -312,7 +312,7 @@ Shortcut aggregations like ``group_by(keys).max()`` retain temporal columns in t
 Moment statistics ``variance``, ``stddev``, ``skewness``, and ``kurtosis`` reduce values with Highway SIMD passes.
 ``abs``, ``clip``, and ``round`` are Highway kernels.
 ``rank`` reuses the SIMD ``argsort`` kernel.
-``cumsum``, ``cummax``, ``cummin``, and ``rolling`` execute sequential scans using running accumulators or monotonic deques.
+``cumsum``, ``cummax``, ``cummin``, and ``rolling`` execute sequential scans using running accumulators.
 
 Relational and ordering operations share parity on the View interface.
 ``TraceViewer`` exposes ``group_by``, ``agg``, ``join``, ``limit``, ``sort_by``, and ``topk``.

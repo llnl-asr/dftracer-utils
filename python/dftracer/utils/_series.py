@@ -1731,6 +1731,28 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             return self.fill_null(value)
         return self.fill_nan(value).fill_null(value)
 
+    def ffill(self) -> Self:
+        """The pandas ``ffill`` (``pad``): :meth:`forward_fill` that fills a
+        NaN of a float column too. A NaN with no number before it stays."""
+        return self._filled(lambda s: s.forward_fill())
+
+    def bfill(self) -> Self:
+        """The pandas ``bfill`` (``backfill``): :meth:`ffill` from the rows
+        after."""
+        return self._filled(lambda s: s.backward_fill())
+
+    pad = ffill
+    backfill = bfill
+
+    def _filled(self, fill: Callable[[Self], Self]) -> Self:
+        if not self.dtype.is_float:
+            return fill(self)
+        present = self.fill_nan(None)
+        out = fill(present)
+        if present.null_count == self.null_count:
+            return out
+        return cast("Self", out.where(out.is_not_null(), self))
+
     def take(self, indices: Sequence[int] | Series) -> Self:
         """The pandas ``take``: :meth:`gather`. The rows keep their labels; a
         positional Series is labelled by the positions taken."""
@@ -1784,10 +1806,6 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         cummin = _ext.Series.cum_min
         searchsorted = _ext.Series.search_sorted
         tolist = to_list
-        ffill = _ext.Series.forward_fill
-        pad = _ext.Series.forward_fill
-        bfill = _ext.Series.backward_fill
-        backfill = _ext.Series.backward_fill
         iat = SeriesPandasMixin.iloc
         rtruediv = SeriesPandasMixin.rdiv
         divide = truediv
@@ -1835,21 +1853,21 @@ class _Expanding:
     """``s.expanding()``: the pandas expanding window object, from the
     cumulative kernels (``var`` / ``std`` from the running sum and sum of
     squares, sample ``ddof=1``). A null row repeats the previous value, as
-    pandas: the window still holds the earlier rows."""
+    pandas: the window still holds the earlier rows. A NaN is missing too."""
 
     __slots__ = ("_series",)
 
     def __init__(self, series: Series) -> None:
-        self._series = series
+        self._series = series.fill_nan(None)
 
     def sum(self) -> Series:
-        return self._series.cumsum().ffill()
+        return self._series.cumsum().forward_fill()
 
     def min(self) -> Series:
-        return self._series.cummin().ffill()
+        return self._series.cummin().forward_fill()
 
     def max(self) -> Series:
-        return self._series.cummax().ffill()
+        return self._series.cummax().forward_fill()
 
     def count(self) -> Series[int]:
         return self._series.is_not_null().astype(DType.INT64).cumsum()
@@ -1860,8 +1878,8 @@ class _Expanding:
     def var(self) -> Series[float]:
         s = self._series.astype("float64")
         n = self.count()
-        total = s.cumsum().ffill()
-        squares = (s * s).cumsum().ffill()
+        total = s.cumsum().forward_fill()
+        squares = (s * s).cumsum().forward_fill()
         # (S2 - S^2 / n) / (n - 1); a null divisor where n < 2.
         divisor = n.sub_scalar(1).where(n.ge(2), n.shift(len(n)))
         return (squares - total * total / n) / divisor

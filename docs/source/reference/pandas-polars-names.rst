@@ -77,9 +77,9 @@ Each row gives a canonical name and the other names that reach it.
    * - ``to_list``
      - ``tolist``
    * - ``forward_fill``
-     - ``ffill``, ``pad``
+     - ``ffill`` (own), ``pad`` (own)
    * - ``backward_fill``
-     - ``bfill``, ``backfill``
+     - ``bfill`` (own), ``backfill`` (own)
    * - ``kurtosis``
      - ``kurt`` (own)
    * - ``gather``
@@ -141,9 +141,9 @@ Each row gives a canonical name and the other names that reach it.
    * - ``cum_min``
      - ``cummin``
    * - ``forward_fill``
-     - ``ffill``
+     - ``ffill`` (own)
    * - ``backward_fill``
-     - ``bfill``
+     - ``bfill`` (own)
    * - ``is_between``
      - ``between`` (own)
    * - ``starts_with``

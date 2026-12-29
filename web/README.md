@@ -46,7 +46,8 @@ hostnames, full file paths, and command lines, so treat it as sensitive.
   protects a trusted network or a connection already secured by TLS.
 - **TLS / internet exposure.** There is no HTTPS. For anything beyond localhost
   or a private cluster network, put it behind a reverse proxy (e.g. nginx) that
-  terminates TLS and can add auth and rate limiting.
+  terminates TLS and can add auth and rate limiting. Without a token, start the
+  server with `--allow-origin https://<proxy name>`, or it answers `403`.
 - **Untrusted input.** The `query` DSL is a validated event-field filter (not
   SQL/shell); `?file=` is an exact lookup into the indexed set (no path
   traversal); request size and header count are bounded. All routes are `GET`.

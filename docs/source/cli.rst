@@ -382,6 +382,10 @@ dftracer_server
 - ``--index-dir <path>``: Directory for root-local ``.dftindex`` stores (default: the input folder)
 - ``--token <token>``: Optional access token; when set, every request must
   supply it via ``?token=`` or an ``Authorization: Bearer <token>`` header
+- ``--allow-origin <origin>``: Also let the web pages of this origin read the
+  server, such as ``https://my.site`` or ``'http://localhost:*'``. ``'*'``
+  allows every page. Repeatable. Pages of the server itself and VS Code are
+  always allowed
 - ``--checkpoint-size <bytes>``: Decompression checkpoint interval in bytes
   for auto-indexing (default: 33554432 B / 32 MB). Smaller = finer zoom-in
   seeks, larger index

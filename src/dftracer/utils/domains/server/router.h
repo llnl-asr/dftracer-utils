@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DOMAINS_SERVER_ROUTER_H
 
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/domains/server/origin_policy.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
@@ -79,13 +80,23 @@ class Router {
     /// query param or an "Authorization: Bearer <token>" header) or gets 401.
     void set_auth_token(dstd::String token) { auth_token_ = std::move(token); }
 
+    /// The pages and host names that may read the server. A request from any
+    /// other page gets 403. The host name is not checked when a token is set.
+    void set_origin_policy(OriginPolicy policy) {
+        origins_ = std::move(policy);
+    }
+
     /// Match request method + path, parse query params, invoke handler.
     /// Returns 404 if no route matches.
     coro::CoroTask<HttpResponse> handle(const HttpRequest& req);
 
    private:
+    coro::CoroTask<HttpResponse> answer(const HttpRequest& req);
+    coro::CoroTask<HttpResponse> route(const HttpRequest& req);
+
     dstd::Vector<Route> routes_;
     dstd::String auth_token_;
+    OriginPolicy origins_;
 };
 
 }  // namespace dftracer::utils::domains::server

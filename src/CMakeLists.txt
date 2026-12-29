@@ -376,6 +376,7 @@ list(APPEND DFTRACER_UTILS_DOMAINS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/http_connection.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/http_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/http_response.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/origin_policy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/router.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/signal_handler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/tcp_listener.cpp

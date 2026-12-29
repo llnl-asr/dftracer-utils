@@ -4,6 +4,7 @@
 #include <dftracer/utils/domains/server/http_response.h>
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -150,7 +151,54 @@ bool strip_bearer_prefix(dstd::StringView h, dstd::StringView& token) {
 
 }  // namespace
 
+namespace {
+
+// A page of another site can load any URL with no Origin header, such as in an
+// <img>. It cannot read the answer, but the server does the work.
+bool is_foreign_load(const HttpRequest& req) {
+    const auto site = req.header("Sec-Fetch-Site");
+    return req.path.starts_with("/api/") &&
+           (site == "cross-site" || site == "same-site") &&
+           req.header("Sec-Fetch-Dest") != "document";
+}
+
+}  // namespace
+
 coro::CoroTask<HttpResponse> Router::handle(const HttpRequest& req) {
+    HttpResponse resp = co_await answer(req);
+    resp.headers.emplace_back("Vary", "Origin, Sec-Fetch-Site, Sec-Fetch-Dest");
+    co_return resp;
+}
+
+coro::CoroTask<HttpResponse> Router::answer(const HttpRequest& req) {
+    const auto host = req.header("Host");
+    if (auth_token_.empty() && !host.empty() && !origins_.allows_host(host))
+        co_return HttpResponse::forbidden(
+            dstd::fmt<"This server does not know the host name '{}'. Start it "
+                      "with --allow-origin http://{} to use that name.\n">(
+                host, host));
+    const auto origin = req.header("Origin");
+    if (origin.empty()) {
+        if (is_foreign_load(req))
+            co_return HttpResponse::forbidden(
+                "Another website may not load this address.\n");
+        co_return co_await route(req);
+    }
+    // The browser compares the address it shows, so its word also holds behind
+    // a proxy that changes the Host header or the scheme.
+    const auto site = req.header("Sec-Fetch-Site");
+    const auto own_host = site.empty() ? host : dstd::StringView();
+    if (site != "same-origin" && !origins_.allows_origin(origin, own_host))
+        co_return HttpResponse::forbidden(
+            dstd::fmt<"Pages of {} may not read this server. Start it with "
+                      "--allow-origin {} to allow them.\n">(origin, origin));
+
+    HttpResponse resp = co_await route(req);
+    resp.headers.emplace_back("Access-Control-Allow-Origin", origin);
+    co_return resp;
+}
+
+coro::CoroTask<HttpResponse> Router::route(const HttpRequest& req) {
     // Split path and query string.
     auto path = req.path;
     dstd::StringView query_str;

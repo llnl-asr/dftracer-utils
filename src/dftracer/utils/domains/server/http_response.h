@@ -41,6 +41,7 @@ struct HttpResponse {
     static HttpResponse ok(dstd::String body,
                            dstd::String content_type = "application/json");
     static HttpResponse not_found();
+    static HttpResponse forbidden(dstd::String msg);
     static HttpResponse bad_request(dstd::String msg);
     static HttpResponse internal_error(dstd::String msg);
 

@@ -355,7 +355,9 @@ struct ManagerAccess {
     static std::size_t root_over(const Manager& m, std::size_t budget,
                                  std::size_t extra, bool& past) noexcept;
     static std::size_t resolved_budget() noexcept;
-    static void store_budget(Manager& m, std::size_t bytes) noexcept;
+    static void store_budget(Manager& m, std::size_t bytes,
+                             std::size_t asked) noexcept;
+    static void resolve_again(Manager& m) noexcept;
     // The budget and the spill headroom of one settings change.
     struct Settings {
         std::size_t budget = 0;
@@ -370,6 +372,7 @@ struct ManagerAccess {
     static std::size_t limit(Manager& m) noexcept;
     static void refresh(Manager& m, bool read_process) noexcept;
     static void apply(Manager& m, const Config& config) noexcept;
+    static Config asked(const Manager& m) noexcept;
     static std::uint16_t top_of(Manager& m, std::uint16_t id,
                                 std::uint16_t stop_at = ROOT_POOL_ID) noexcept;
     static std::size_t post_requests(Manager& m, const Pool& caller,
@@ -1128,7 +1131,7 @@ Pool& Manager::root() noexcept { return table_[ROOT_POOL_ID]; }
 Pool& Manager::general() noexcept { return table_[GENERAL_POOL_ID]; }
 
 std::size_t ManagerAccess::resolved_budget() noexcept {
-    const std::uint64_t resolved = resolve_spill_budget(0);
+    const std::uint64_t resolved = automatic_budget();
     return resolved >= std::numeric_limits<std::size_t>::max()
                ? std::numeric_limits<std::size_t>::max()
                : static_cast<std::size_t>(resolved);
@@ -1136,9 +1139,19 @@ std::size_t ManagerAccess::resolved_budget() noexcept {
 
 // Inside begin_settings() and end_settings(). The caller resolves a zero
 // before, so no reader sees a zero budget and no file is read in the change.
-void ManagerAccess::store_budget(Manager& m, std::size_t bytes) noexcept {
+// `asked` is the value before that, stored first: a fork in between leaves the
+// child to resolve it again.
+void ManagerAccess::store_budget(Manager& m, std::size_t bytes,
+                                 std::size_t asked) noexcept {
+    set_process_budget(asked);
     m.budget_.store(bytes, std::memory_order_release);
     set_map_budget(bytes);
+}
+
+void ManagerAccess::resolve_again(Manager& m) noexcept {
+    const auto asked = static_cast<std::size_t>(process_budget());
+    m.budget_.store(asked, std::memory_order_relaxed);
+    set_map_budget(asked);
 }
 
 std::size_t ManagerAccess::headroom_of(std::size_t budget,
@@ -1214,7 +1227,7 @@ std::size_t Manager::budget() noexcept {
 void Manager::set_budget(std::size_t bytes) noexcept {
     const std::size_t b = bytes != 0 ? bytes : ManagerAccess::resolved_budget();
     const std::uint64_t seq = ManagerAccess::begin_settings();
-    ManagerAccess::store_budget(*this, b);
+    ManagerAccess::store_budget(*this, b, bytes);
     ManagerAccess::end_settings(seq);
     ManagerAccess::mark_dirty(*this);
     ManagerAccess::wake(*this);
@@ -1368,24 +1381,44 @@ void ManagerAccess::apply(Manager& m, const Config& config) noexcept {
         config.budget != 0 ? config.budget : resolved_budget();
     m.limit_.store(0, std::memory_order_relaxed);
     limit(m);
+    const std::size_t default_cap =
+        config.hard_cap == 0 ? default_hard_cap() : 0;
+    const std::uint64_t seq = begin_settings();
     if (config.hard_cap == NO_HARD_CAP) {
         set_hard_cap(0);
     } else if (config.hard_cap != 0) {
         set_hard_cap(config.hard_cap);
     } else {
-        set_default_hard_cap(default_hard_cap());
+        set_default_hard_cap(default_cap);
     }
     set_configured_hard_cap(config.hard_cap);
-    const std::uint64_t seq = begin_settings();
-    store_budget(m, budget);
+    store_budget(m, budget, config.budget);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::SettingsBudget);
 #endif
-    m.limit_headroom_.store(config.limit_headroom, std::memory_order_relaxed);
+    m.limit_headroom_.store(config.limit_headroom, std::memory_order_release);
     m.spill_headroom_.store(config.spill_headroom, std::memory_order_release);
     end_settings(seq);
     mark_dirty(m);
     wake(m);
+}
+
+Config ManagerAccess::asked(const Manager& m) noexcept {
+    Config out;
+    out.backend = active_backend();
+    out.decay_ms = decay_ms();
+    while (true) {
+        const std::uint64_t seq =
+            g_settings_seq.load(std::memory_order_acquire);
+        out.budget = process_budget();
+        out.hard_cap = configured_hard_cap();
+        out.limit_headroom = m.limit_headroom_.load(std::memory_order_acquire);
+        out.spill_headroom = m.spill_headroom_.load(std::memory_order_acquire);
+        if ((seq & 1) == 0 &&
+            g_settings_seq.load(std::memory_order_relaxed) == seq)
+            return out;
+        ::sched_yield();
+    }
 }
 
 void Manager::trim(Mode mode) noexcept { detail::trim(mode); }
@@ -1928,9 +1961,11 @@ bool PoolInternals::take_closed(Manager& m, Pool& p) noexcept {
 // forever.
 void PoolInternals::unlock_after_fork() noexcept {
     const std::uint64_t seq = g_settings_seq.load(std::memory_order_relaxed);
-    if ((seq & 1) != 0)
-        g_settings_seq.store(seq + 1, std::memory_order_relaxed);
     Manager* m = g_manager.load(std::memory_order_acquire);
+    if ((seq & 1) != 0) {
+        if (m != nullptr) ManagerAccess::resolve_again(*m);
+        g_settings_seq.store(seq + 1, std::memory_order_relaxed);
+    }
     if (m != nullptr) {
         // Counted only where forget_waits() sets FORKED: a tag needs both.
         g_forks.fetch_add(1, std::memory_order_relaxed);
@@ -2970,6 +3005,10 @@ ReclaimSlot Pool::attach(Reclaimer& reclaimer) {
 
 void configure(const Config& config) noexcept {
     detail::ManagerAccess::apply(detail::Manager::get(), config);
+}
+
+Config config() noexcept {
+    return detail::ManagerAccess::asked(detail::Manager::get());
 }
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES

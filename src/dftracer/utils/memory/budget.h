@@ -15,12 +15,20 @@ static constexpr std::size_t MIN_MEMORY_BUDGET_BYTES = 64 * 1024 * 1024;
 static constexpr std::uint64_t NO_SPILL_BUDGET = ~std::uint64_t{0};
 
 /// Resolve a configured out-of-core spill budget the same way everywhere: 0
-/// means "auto" and becomes ~1/3 of available memory (floored at
-/// MIN_MEMORY_BUDGET_BYTES); NO_SPILL_BUDGET passes through (never spills); any
-/// other value is used as-is. Shared by the View and the lazy @ref
-/// dftracer::utils::dataframe::DataFrame "DataFrame" so both treat 0
+/// means "auto" and becomes the budget of the process when one is set (@ref
+/// process_budget), else @ref automatic_budget; NO_SPILL_BUDGET passes through
+/// (never spills); any other value is used as-is. Shared by the View and the
+/// lazy @ref dftracer::utils::dataframe::DataFrame "DataFrame" so both treat 0
 /// identically.
 std::uint64_t resolve_spill_budget(std::uint64_t configured);
+
+/// The budget somebody set for the whole process, through configure() or
+/// DFTRACER_UTILS_MEM_BUDGET; 0 when nobody did.
+std::uint64_t process_budget() noexcept;
+
+/// A third of the available memory, at least MIN_MEMORY_BUDGET_BYTES, whatever
+/// is set for the process.
+std::uint64_t automatic_budget();
 
 std::size_t detect_available_memory();
 

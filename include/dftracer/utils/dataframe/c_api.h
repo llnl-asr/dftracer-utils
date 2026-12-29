@@ -2517,7 +2517,8 @@ DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_describe(const dftu_lazyframe* lf);
 
 /** Out-of-core budget for the pipeline breakers (sort/unique/group_by): when a
  * sink's in-memory state grows past `bytes` it spills to a sorted temp run,
- * k-way merged at collect. 0 means "auto" (~1/3 of available memory). */
+ * k-way merged at collect. 0 means "auto" (DFTRACER_UTILS_MEM_BUDGET, else
+ * ~1/3 of available memory). */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_memory_budget(
     const dftu_lazyframe* lf, uint64_t bytes);
 

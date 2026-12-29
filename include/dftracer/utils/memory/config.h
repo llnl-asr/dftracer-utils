@@ -32,7 +32,7 @@ struct Config {
      * the default, detail::constants::DEFAULT_HARD_CAP_PERCENT of the process
      * limit (the cgroup limit, else the memory of the machine), in force from
      * the first allocation with no configure() call. @ref NO_HARD_CAP turns the
-     * cap off. config() reports the value the caller passed.
+     * cap off.
      *
      * The cap covers this library's heap: every block of both backends, the
      * system backend's with its header and alignment prefix. It does not
@@ -61,13 +61,13 @@ struct Config {
 };
 
 /**
- * @brief The configuration in effect.
+ * @brief The configuration the last configure() call passed.
  *
  * The backend and the decay time are fixed at the first call to any function
  * in this header. detail::constants::MEMORY_BACKEND_ENV and
- * detail::constants::DECAY_MS_ENV pick them. The other fields hold resolved
- * values, except hard_cap: the value the caller passed, so a saved config
- * restores the same cap, the default or off.
+ * detail::constants::DECAY_MS_ENV pick them. Every other field holds the value
+ * the caller passed, zero for its default, so a saved config restores the same
+ * settings.
  */
 Config config() noexcept;
 

@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -611,6 +612,34 @@ TEST_SUITE("spill") {
         CHECK_FALSE(m->columns[1].is_json());
         CHECK(m->columns[0].string_at(1) == "\"a\"");
     }
+}
+
+// A plan of three rows in a process with a budget of 3 MiB and no runtime.
+LazyFrame first_plan() {
+    fresh_process::announce();
+    const dstd::Vector<std::int64_t> rows{1, 2, 3};
+    DataFrame frame;
+    frame.names.push_back(dstd::SharedString{"i"});
+    frame.columns = one_column(rows);
+    return lazy(std::move(frame));
+}
+
+TEST_CASE("fresh: auto_spill before any runtime" * doctest::skip()) {
+    const dftu_utils_test::ScopedEnv budget(
+        common::constants::memory_settings::BUDGET_ENV, "3MiB");
+    CHECK(first_plan().auto_spill().memory_budget() == 3 << 20);
+}
+
+TEST_CASE("fresh: collect before any runtime" * doctest::skip()) {
+    const dftu_utils_test::ScopedEnv budget(
+        common::constants::memory_settings::BUDGET_ENV, "3MiB");
+    const auto collecting = first_plan().collect();
+    CHECK(memory::process_budget() == 3 << 20);
+}
+
+TEST_CASE("a plan made before any runtime reads the budget of the process") {
+    CHECK(fresh_process::run("fresh: auto_spill before any runtime").ok());
+    CHECK(fresh_process::run("fresh: collect before any runtime").ok());
 }
 
 TEST_SUITE("spill errors") {

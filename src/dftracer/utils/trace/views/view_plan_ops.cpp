@@ -1566,16 +1566,6 @@ ScanPlan count_scans(const ScanPlan& plan,
     return next;
 }
 
-ScanPlan auto_spill(const ScanPlan& plan) {
-    // ~1/3 of available memory, floored so tiny machines still get a workable
-    // in-core window before spilling.
-    std::uint64_t budget =
-        static_cast<std::uint64_t>(memory::detect_available_memory() / 3);
-    if (budget < memory::MIN_MEMORY_BUDGET_BYTES)
-        budget = memory::MIN_MEMORY_BUDGET_BYTES;
-    return memory_budget(plan, budget);
-}
-
 ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols) {
     if (auto shared = shared_column(*plan, cols))
         return failed_plan(plan, std::move(*shared));

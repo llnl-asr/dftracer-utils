@@ -5,8 +5,10 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/pressure.h>
 #include <dftracer/utils/memory/reading_cache.h>
+#include <dftracer/utils/memory/settings.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -142,10 +144,15 @@ constexpr std::uint64_t READING_AGE_NS = 50ULL * 1000 * 1000;
 detail::ReadingCache g_reading{READING_AGE_NS};
 // Free memory alone: two reads close in time agree.
 detail::ReadingCache g_free_reading{READING_AGE_NS};
+std::atomic<std::uint64_t> g_process_budget{0};
 
 }  // namespace
 
 namespace detail {
+
+void set_process_budget(std::size_t bytes) noexcept {
+    g_process_budget.store(bytes, std::memory_order_release);
+}
 
 std::size_t read_free_memory() noexcept {
     return g_free_reading.get(dstd::coarse_now_ns(), read_free_memory_now);
@@ -164,13 +171,19 @@ std::size_t detect_available_memory() {
     return g_reading.get(dstd::coarse_now_ns(), read_available_memory);
 }
 
+std::uint64_t process_budget() noexcept {
+    return g_process_budget.load(std::memory_order_acquire);
+}
+
+std::uint64_t automatic_budget() {
+    return std::max<std::uint64_t>(detect_available_memory() / 3,
+                                   MIN_MEMORY_BUDGET_BYTES);
+}
+
 std::uint64_t resolve_spill_budget(std::uint64_t configured) {
-    if (configured == 0) {
-        const std::uint64_t b =
-            static_cast<std::uint64_t>(detect_available_memory() / 3);
-        return b < MIN_MEMORY_BUDGET_BYTES ? MIN_MEMORY_BUDGET_BYTES : b;
-    }
-    return configured;  // explicit bytes, or NO_SPILL_BUDGET passthrough
+    if (configured != 0) return configured;
+    const std::uint64_t set = process_budget();
+    return set != 0 ? set : automatic_budget();
 }
 
 namespace {

@@ -830,13 +830,13 @@ class LazyFrame {
     /// Out-of-core budget for the pipeline breakers (sort/unique/group_by):
     /// when a sink's in-memory state grows past this many bytes it spills to a
     /// sorted temp run, k-way merged at the end, so peak memory stays bounded.
-    /// 0 (the default) means "auto": ~1/3 of available memory. Pass
-    /// memory::NO_SPILL_BUDGET to disable spilling.
+    /// 0 (the default) means "auto": DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of
+    /// available memory. Pass memory::NO_SPILL_BUDGET to disable spilling.
     LazyFrame memory_budget(std::uint64_t bytes) const;
     /// The budget set by @ref memory_budget; 0 is auto.
     std::uint64_t memory_budget() const noexcept { return memory_budget_; }
-    /// Explicitly set the budget to ~1/3 of available memory (same as the
-    /// default); sugar for readers who want spilling stated at the call site.
+    /// Explicitly set the budget that 0 means now; sugar for readers who want
+    /// spilling stated at the call site.
     LazyFrame auto_spill() const;
 
     /// Append a step running the plan node registered under `name` as the next
@@ -858,7 +858,8 @@ class LazyFrame {
     /// keep it and every later builder keeps passing it on, so a chain reads
     /// as before; every terminal (collect(), stream(), open_cursor(), ...)
     /// returns it without running anything. A plan that holds an error still
-    /// reports the schema as it stood before the failing step.
+    /// reports the schema as it stood before the failing step. A memory
+    /// variable of the environment with a bad value is an error of every plan.
     dstd::Result<void> status() const;
 
     /// Output column names without running the query. Empty for a plan ending

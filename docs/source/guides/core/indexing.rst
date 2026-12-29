@@ -149,8 +149,9 @@ build does nothing, so you can call it at the top of every script.
            - A registered record schema id for every file (default:
              detected per file)
          * - ``--memory-budget``
-           - Bytes the build may hold at once (default: about a third of
-             available memory); accepts units such as ``4GB``
+           - Bytes the build may hold at once (default:
+             ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available
+             memory); accepts units such as ``4GB``
          * - ``--stats-share``
            - Fraction of a file's compressed size that automatic evidence
              may use, in (0, 1] (default 0.05, at least 8 MiB)
@@ -585,8 +586,8 @@ Bound the memory an index build uses
 
 An index build holds each file's chunk evidence until the file is written,
 and several files are built at once. ``memory_budget`` caps that the same way
-``TraceViewer.memory_budget`` caps a scan: 0 (the default) is about a third of
-available memory, and a byte count or a size such as ``"4GB"`` sets it. A file
+``TraceViewer.memory_budget`` caps a scan: 0 (the default) is
+``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available memory, and a byte count or a size such as ``"4GB"`` sets it. A file
 that does not fit waits its turn. The index holds the same data whatever the
 budget; a build that spills is slower. See
 :ref:`how the budget is shared <index-build-memory>`.

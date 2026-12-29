@@ -448,17 +448,20 @@ TEST_CASE("configure sets what config reports and zero selects the default") {
     c.spill_headroom = 0;
     configure(c);
     got = config();
-    CHECK(got.spill_headroom == 32 * MIB);
-    CHECK(got.limit_headroom >= 256 * MIB);
+    CHECK(got.spill_headroom == 0);
+    CHECK(got.limit_headroom == 0);
+    CHECK(Manager::get().spill_headroom() == 32 * MIB);
+    CHECK(Manager::get().limit_headroom() >= 256 * MIB);
 
     c.budget = 8192 * MIB;
     configure(c);
-    CHECK(config().spill_headroom == 8192 * MIB / 100 * 2);
+    CHECK(Manager::get().spill_headroom() == 8192 * MIB / 100 * 2);
 
     configure(Config{});
     got = config();
     CHECK(got.hard_cap == 0);
-    CHECK(got.budget > 0);
+    CHECK(got.budget == 0);
+    CHECK(Manager::get().budget() > 0);
 }
 
 TEST_CASE("a block kept to exit fails the exit check" * doctest::skip()) {

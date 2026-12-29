@@ -6,8 +6,10 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <scoped_env.h>
 
 #include <cstdlib>
@@ -134,8 +136,29 @@ TEST_CASE("a failed reservation maps to the budget error") {
     memory::configure(memory::Config{});
 }
 
-// The only test case that calls configure_memory_from_env: it applies once
-// per process.
+TEST_CASE("fresh: a budget set before the variables are read" *
+          doctest::skip()) {
+    fresh_process::announce();
+    clear_memory_env();
+    memory::Config set;
+    set.budget = 3 * MIB;
+    set.hard_cap = 512 * MIB;
+    set.limit_headroom = 2 * MIB;
+    set.spill_headroom = MIB;
+    memory::configure(set);
+    REQUIRE(common::configure_memory_from_env());
+    CHECK(memory::process_budget() == 3 * MIB);
+    CHECK(memory::explicit_hard_cap() == 512 * MIB);
+    CHECK(memory::config().limit_headroom == 2 * MIB);
+    CHECK(memory::config().spill_headroom == MIB);
+}
+
+TEST_CASE("a budget set before the variables are read stays") {
+    CHECK(fresh_process::run("fresh: a budget set before the variables*").ok());
+}
+
+// The only test case of this process that calls configure_memory_from_env: it
+// applies once per process.
 TEST_CASE("env values reach memory::configure once per process") {
     clear_memory_env();
     MemoryEnv env("512MB", "8GB", "10MB", "5MB");

@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <coro/failing.h>
+#include <dataframe/cap_guard.h>
 #include <dataframe/expr_ok.h>
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/async_event.h>
@@ -23,6 +24,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
@@ -638,6 +640,27 @@ TEST_SUITE("batched leaves") {
         CHECK(log->scans == 0);
         CHECK(out[0].num_rows() == 6);
         CHECK(out[1].num_rows() == 6);
+    }
+
+    TEST_CASE("a budget of the process or of the plans reads members apart") {
+        const auto collect = [](std::uint64_t plan, std::size_t process) {
+            memory::Config config;
+            config.budget = process;
+            ConfigGuard guard(config);
+            auto log = dstd::make_shared<BatchLog>();
+            log->undeclared = true;
+            const auto out = run(dftracer::utils::dataframe::collect_all(
+                {keyed("k", log).memory_budget(plan),
+                 keyed("k", log, false).memory_budget(plan)}));
+            CHECK(out[0].num_rows() == 6);
+            CHECK(out[1].num_rows() == 6);
+            return log->batches;
+        };
+        constexpr std::size_t BUDGET = std::size_t{64} << 20;
+        CHECK(collect(BUDGET, 0) == 0);
+        CHECK(collect(0, BUDGET) == 0);
+        CHECK(collect(memory::NO_SPILL_BUDGET, BUDGET) == 1);
+        CHECK(collect(0, 0) == 1);
     }
 
     TEST_CASE("a member that cannot stream does not hold the others back") {

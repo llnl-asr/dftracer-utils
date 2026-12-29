@@ -141,7 +141,8 @@ PyObject* py_apply_worker_share(PyObject*, PyObject* args) {
 
 // _process_memory_budget() -> int: the memory budget now in effect, in bytes.
 PyObject* py_process_memory_budget(PyObject*, PyObject*) {
-    return PyLong_FromSize_t(dftracer::utils::memory::config().budget);
+    return PyLong_FromSize_t(
+        dftracer::utils::memory::detail::Manager::get().budget());
 }
 
 // _group_by_spills() -> int: the group-bys that wrote their states to disk.

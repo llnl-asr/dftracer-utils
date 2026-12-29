@@ -388,13 +388,13 @@ struct ReaderArgs : CliSchema {
 };
 
 /// --memory-budget, shared by every tool that bounds its memory. 0 means auto,
-/// a third of the memory available to the process.
+/// memory::resolve_spill_budget.
 struct MemoryArgs : CliSchema {
     std::uint64_t memory_budget = 0;
     dstd::StringView help =
         "Most memory the tool holds, with units (e.g. 64GB). Work beyond it "
-        "spills to DFTRACER_UTILS_SPILL_DIR. 0 means a third of the "
-        "available memory";
+        "spills to DFTRACER_UTILS_SPILL_DIR. 0 means "
+        "DFTRACER_UTILS_MEM_BUDGET, else a third of the available memory";
 
     void register_on(ArgParser& p) override {
         p.group("Memory");

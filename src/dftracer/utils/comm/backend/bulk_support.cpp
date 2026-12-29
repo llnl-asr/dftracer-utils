@@ -2,7 +2,7 @@
 #include <dftracer/utils/comm/backend/bulk_support.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dstd/error.h>
-#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <utility>
@@ -255,7 +255,7 @@ dstd::SharedPtr<void> CreditGate::hold(const Key& key, std::uint64_t bytes,
 }
 
 std::uint64_t credit_from_budget(std::uint32_t members) noexcept {
-    const std::uint64_t budget = memory::config().budget;
+    const std::uint64_t budget = memory::detail::Manager::get().budget();
     const std::uint64_t peers = members > 1 ? members - 1 : 1;
     const std::uint64_t share =
         budget / 100 *

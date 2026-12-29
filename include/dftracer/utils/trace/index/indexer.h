@@ -88,8 +88,9 @@ struct IndexerOptions {
     /// Schema every trace is decoded with ("dftracer" or "generic");
     /// empty detects each file's from its first lines.
     dstd::String schema;
-    /// Bytes a build may hold at once, as View::memory_budget: 0 is about a
-    /// third of available memory, memory::NO_SPILL_BUDGET leaves it unbounded.
+    /// Bytes a build may hold at once, as View::memory_budget: 0 is
+    /// DFTRACER_UTILS_MEM_BUDGET, else about a third of available memory;
+    /// memory::NO_SPILL_BUDGET leaves it unbounded.
     std::uint64_t memory_budget = 0;
     /// Runtime for the blocking calls; nullptr uses default_runtime(). Not
     /// owned; it must outlive the Indexer.

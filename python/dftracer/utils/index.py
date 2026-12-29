@@ -257,8 +257,9 @@ class Indexer:
             exact JSON path, so a filter on any field can skip chunks.
         memory_budget: Bytes the build may hold at once, as for
             ``TraceViewer.memory_budget`` (an int or a size such as "4GB");
-            0 is about a third of available memory. Past it, large files are
-            indexed fewer at a time and spill to disk.
+            0 is ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available
+            memory. Past it, large files are indexed fewer at a time and spill
+            to disk.
         summaries: Per path, the summaries it is indexed with, in place of the
             defaults: ``{"args.fhash": ["bloom"], "size": ["zonemap"]}``. A
             path is named as in filters (``"size"``, ``"args.size"`` or a

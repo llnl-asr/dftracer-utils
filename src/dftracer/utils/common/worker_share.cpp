@@ -19,7 +19,8 @@ dstd::Result<WorkerShare> worker_share(std::size_t workers, bool pin) {
     if (budget == 0) {
         auto config = memory_config_from_env();
         if (!config) return dstd::Unexpected(std::move(config).error());
-        budget = memory::resolve_spill_budget(config->budget);
+        budget =
+            config->budget != 0 ? config->budget : memory::automatic_budget();
         if (pin) {
             std::uint64_t expected = 0;
             g_unshared_budget.compare_exchange_strong(expected, budget);

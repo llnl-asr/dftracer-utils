@@ -2056,7 +2056,7 @@ The other sides have no such cap:
   So export (``sink_json``), pruning and scan statistics work as for a
   literal filter.
   The distinct rows must fit the View's memory budget
-  (``View::memory_budget``, about a third of the free memory by default).
+  (``View::memory_budget``, by default ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of the free memory).
   Past it the query fails naming the side and the budget.
   To join a larger
   side, write the test under ``not`` or in a later ``where``.

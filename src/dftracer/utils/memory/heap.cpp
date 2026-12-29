@@ -297,21 +297,21 @@ std::size_t hard_cap() noexcept {
 
 void set_hard_cap(std::size_t bytes) noexcept {
     g_hard_cap_set.store(bytes == 0 ? NO_HARD_CAP : bytes,
-                         std::memory_order_relaxed);
+                         std::memory_order_release);
     g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_release);
 }
 
 void set_default_hard_cap(std::size_t bytes) noexcept {
-    g_hard_cap_set.store(0, std::memory_order_relaxed);
+    g_hard_cap_set.store(0, std::memory_order_release);
     g_hard_cap.store(std::min(bytes, CAP_MAX), std::memory_order_release);
 }
 
 void set_configured_hard_cap(std::size_t value) noexcept {
-    g_hard_cap_set.store(value, std::memory_order_relaxed);
+    g_hard_cap_set.store(value, std::memory_order_release);
 }
 
 std::size_t configured_hard_cap() noexcept {
-    return g_hard_cap_set.load(std::memory_order_relaxed);
+    return g_hard_cap_set.load(std::memory_order_acquire);
 }
 
 std::size_t fallible_cap() noexcept { return fallible_cap_for(hard_cap()); }
@@ -423,7 +423,7 @@ void set_cap_probe(CapProbeHook hook) noexcept {
 }
 
 void unresolve_hard_cap() noexcept {
-    g_hard_cap_set.store(0, std::memory_order_relaxed);
+    g_hard_cap_set.store(0, std::memory_order_release);
     g_hard_cap.store(CAP_UNRESOLVED, std::memory_order_relaxed);
 }
 
@@ -685,17 +685,6 @@ namespace dftracer::utils::memory {
 std::size_t explicit_hard_cap() noexcept {
     const std::size_t cap = detail::configured_hard_cap();
     return cap == NO_HARD_CAP ? 0 : cap;
-}
-
-Config config() noexcept {
-    Config out;
-    out.backend = detail::backend();
-    out.decay_ms = detail::decay_ms();
-    out.budget = detail::Manager::get().budget();
-    out.hard_cap = detail::configured_hard_cap();
-    out.limit_headroom = detail::Manager::get().limit_headroom();
-    out.spill_headroom = detail::Manager::get().spill_headroom();
-    return out;
 }
 
 }  // namespace dftracer::utils::memory

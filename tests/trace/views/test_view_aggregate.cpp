@@ -585,18 +585,19 @@ TEST_SUITE("View") {
         CHECK(in_mem.size() == 2);  // cpu, gpu
         CHECK(in_mem == spilled);   // spill + k-way merge == in-memory result
 
-        // auto_spill() picks ~1/3 memory: large budget, so it runs the spill
-        // path but only flushes the final run - still identical output.
+        // A large budget runs the spill path but only flushes the final run:
+        // still identical output.
         StringSink sa;
         dftu_utils_test::ok(
             views::detail::scan::export_counters(
-                views::detail::scan::auto_spill(
+                views::detail::scan::memory_budget(
                     views::detail::scan::agg_numeric_args(
                         views::detail::scan::group_by(
                             views::detail::scan::phase(
                                 views::detail::scan::from_file(gz, idx),
                                 Phase::Counters),
-                            {GroupKey::name()}))),
+                            {GroupKey::name()})),
+                    std::uint64_t{1} << 30),
                 sa)
                 .get());
         auto autos = sa.lines();

@@ -236,7 +236,8 @@ class ViewArgParse : public cli::ArgParse {
         parser().bytes(
             memory_budget, {"--memory-budget"},
             "Spill aggregation to disk past this many in-core bytes (0 = "
-            "auto: ~1/3 of available memory). Accepts units, e.g. 512MB, "
+            "auto: DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of available memory). "
+            "Accepts units, e.g. 512MB, "
             "4GB",
             "0");
 

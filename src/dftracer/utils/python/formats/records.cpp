@@ -2,7 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/list_helpers.h>
@@ -176,7 +176,7 @@ template <class F>
 dstd::Result<dstd::String> read_whole(dstd::StringView path) {
     auto source = TextSource::open(path);
     if (!source) return dstd::Unexpected<dstd::Error>(source.error());
-    const std::size_t budget = memory::config().budget;
+    const std::size_t budget = memory::detail::Manager::get().budget();
     const std::size_t factor = PARSE_FACTOR<F>;
     const auto too_big = [&](std::uint64_t bytes) {
         return common::make_error<

@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -301,10 +302,10 @@ TEST_SUITE("ViewPartials") {
                                 .get());
             });
             MESSAGE("view budget ", budget, ", process budget ",
-                    memory::config().budget, ", peak bytes ", peak);
+                    memory::resolve_spill_budget(0), ", peak bytes ", peak);
             same_rows(result.regular, expected, {"pid", "fhash"});
             CHECK(peak > 0);
-            CHECK(peak <= (budget || memory::config().budget <= BUDGET
+            CHECK(peak <= (budget || memory::resolve_spill_budget(0) <= BUDGET
                                ? BUDGET
                                : FILE_COUNT * BUDGET));
         }

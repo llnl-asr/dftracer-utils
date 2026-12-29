@@ -1226,11 +1226,11 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
     def memory_budget(self, nbytes: int) -> LazyFrame:
         """Out-of-core spill budget for the pipeline breakers (bytes). 0 means
-        auto (~1/3 of memory); a huge value disables spilling."""
+        auto (``DFTRACER_UTILS_MEM_BUDGET``, else ~1/3 of memory); a huge value disables spilling."""
         return self._rows(_ext.LazyFrame.memory_budget(self, nbytes))
 
     def auto_spill(self) -> LazyFrame:
-        """Set the spill budget to ~1/3 of available memory."""
+        """Set the spill budget to the one that 0 means now."""
         return self._rows(_ext.LazyFrame.auto_spill(self))
 
     def collect(self, batch_size: int = 0) -> DataFrame:

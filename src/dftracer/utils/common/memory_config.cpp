@@ -4,6 +4,8 @@
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <mutex>
 
@@ -58,6 +60,14 @@ dstd::Result<void> configure_memory_from_env() {
             first = dstd::Unexpected(std::move(config).error());
             return;
         }
+        // What a caller set before the first Runtime stays.
+        const memory::Config set = memory::config();
+        if (config->budget == 0) config->budget = set.budget;
+        if (config->hard_cap == 0) config->hard_cap = set.hard_cap;
+        if (config->limit_headroom == 0)
+            config->limit_headroom = set.limit_headroom;
+        if (config->spill_headroom == 0)
+            config->spill_headroom = set.spill_headroom;
         memory::configure(*config);
         auto report = Env::get<int>(constants::memory_settings::REPORT_ENV);
         memory::detail::set_exit_report(

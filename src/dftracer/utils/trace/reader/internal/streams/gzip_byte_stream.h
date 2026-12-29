@@ -35,7 +35,8 @@ class GzipByteStream : public GzipStream {
         if (is_finished_) co_return dstd::Result<void>{};
         const std::size_t anchor = seek_anchor_offset();
         if (start_bytes_ > anchor) {
-            co_await skip(start_bytes_);
+            auto skipped = co_await skip(start_bytes_);
+            if (!skipped.has_value()) co_return skipped.error();
         }
         co_return dstd::Result<void>{};
     }
@@ -73,23 +74,20 @@ class GzipByteStream : public GzipStream {
             "current_position_={}",
             read_size, current_position_);
 
-        bool result = co_await inflater_.read(
+        auto result = co_await inflater_.read(
             fd_.native_handle(), file_offset_,
             reinterpret_cast<unsigned char *>(dest), read_size, bytes_read);
 
         DFTRACER_UTILS_LOG_DEBUG(
             "GzipByteStream::read (zero-copy) - read result: result={}, "
             "bytes_read={}",
-            result, bytes_read);
+            result.has_value(), bytes_read);
 
-        // A decode failure must not pass for clean EOF (which would silently
-        // drop the rest of the file).
-        if (!result) {
-            co_return reader_error<ReaderErrorType::CompressionError,
-                                   "gzip decode failed mid-stream at "
-                                   "position {}">(current_position_);
-        }
+        if (!result.has_value())
+            co_return inflate_error(result.error(), current_position_);
         if (bytes_read == 0) {
+            if (current_position_ < max_file_bytes_)
+                co_return ended_early(current_position_);
             is_finished_ = true;
             co_return 0;
         }

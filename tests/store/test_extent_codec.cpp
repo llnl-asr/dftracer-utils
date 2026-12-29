@@ -5,11 +5,14 @@
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/crc.h>
 #include <dftracer/utils/store/extent_codec.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -440,6 +443,70 @@ TEST_SUITE("store extent codec") {
         auto empty_back = store::engine::decode_meta(view_of(empty));
         REQUIRE(empty_back.has_value());
         CHECK(empty_back->empty());
+    }
+
+    TEST_CASE("pages and metadata with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        const auto raw = text_bytes(2 * PAGE);
+        const dstd::Vector<std::uint32_t> starts{0, PAGE};
+        dstd::Vector<std::uint8_t> extent;
+        dstd::Vector<std::uint8_t> meta;
+        dstd::Thread writer([&] {
+            extent = *store::engine::encode_extent(view_of(raw), starts, ALIGN);
+            meta = store::engine::encode_meta(view_of(raw),
+                                              store::engine::META_ZSTD_LEVEL);
+        });
+        writer.join();
+        REQUIRE(meta[0] == static_cast<std::uint8_t>(store::PageCodec::Zstd));
+        const FallibleRefused refused(std::size_t{16} << 20);
+        REQUIRE(refused.holds());
+
+        CHECK(store::engine::decode_extent(extent).has_value());
+        CHECK(extent == raw);
+        const auto back = store::engine::decode_meta(view_of(meta));
+        REQUIRE(back.has_value());
+        CHECK(*back == raw);
+    }
+
+    TEST_CASE("pages and metadata decode in the fatal room") {
+        const auto child = fresh_process::run(
+            "pages and metadata with no fallible room", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
+    }
+
+    TEST_CASE("compression refused once" * doctest::skip()) {
+        fresh_process::announce();
+        const auto raw = text_bytes(PAGE);
+        const dstd::Vector<std::uint32_t> starts{0};
+        const auto codec_of = [&] {
+            auto stored =
+                store::engine::encode_extent(view_of(raw), starts, ALIGN);
+            REQUIRE(stored.has_value());
+            const auto pages =
+                store::engine::ExtentPages::open(view_of(*stored));
+            REQUIRE(pages.has_value());
+            const auto codec = pages->entry(0).codec;
+            REQUIRE(store::engine::decode_extent(*stored).has_value());
+            CHECK(*stored == raw);
+            return codec;
+        };
+        dstd::Vector<std::uint8_t> meta;
+        {
+            const FallibleRefused refused(std::size_t{16} << 20);
+            REQUIRE(refused.holds());
+            CHECK(codec_of() == store::PageCodec::None);
+            CHECK_FALSE(store::engine::compress_meta(
+                view_of(raw), store::engine::META_ZSTD_LEVEL, meta));
+        }
+        CHECK(codec_of() == store::PageCodec::Zstd);
+        CHECK(store::engine::compress_meta(
+            view_of(raw), store::engine::META_ZSTD_LEVEL, meta));
+    }
+
+    TEST_CASE("a thread compresses again after a refused context") {
+        const auto child =
+            fresh_process::run("compression refused once", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
     }
 
     TEST_CASE("metadata with a bad codec, length or frame does not decode") {

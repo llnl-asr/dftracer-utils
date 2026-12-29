@@ -254,11 +254,9 @@ bool covers_every_line(FileIndexData& d, std::uint64_t ckpt,
            ln->second == observed && present && *present == observed;
 }
 
-dstd::Optional<std::uint64_t> counted(const GranuleCounts& g) {
-    const auto* vc = g.get();
-    if (!vc) return dstd::nullopt;
+std::uint64_t counted(const dstd::StringViewMap<std::uint64_t>& values) {
     std::uint64_t carried = 0;
-    for (const auto& [value, count] : *vc) carried += count;
+    for (const auto& [value, count] : values) carried += count;
     return carried;
 }
 
@@ -660,8 +658,8 @@ class Counts final : public Condition {
         if (!q) return dstd::nullopt;
         ChunkSet out;
         for (const auto& [ckpt, g] : d_.counts(dstd::String(field->path))) {
-            const auto* vc = g.get();
-            if (!vc || !covers_every_line(d_, ckpt, g.observed, counted(g)))
+            const auto* vc = d_.values(g);
+            if (!vc || !covers_every_line(d_, ckpt, g.observed, counted(*vc)))
                 continue;
             if (q->all_match_counts(*vc)) out.insert(ckpt);
         }
@@ -669,10 +667,10 @@ class Counts final : public Condition {
     }
 
    private:
-    static const dstd::StringViewMap<std::uint64_t>* values(
+    const dstd::StringViewMap<std::uint64_t>* values(
         const FileIndexData::Counts& counts, std::uint64_t ckpt) {
         auto it = counts.find(ckpt);
-        return it == counts.end() ? nullptr : it->second.get();
+        return it == counts.end() ? nullptr : d_.values(it->second);
     }
 
     FileIndexData& d_;

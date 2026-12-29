@@ -76,11 +76,6 @@ bool line_matches_query(const Query& q, dstd::StringView content) {
     return duql::evaluate(duql::detail::QueryAccess::root(q), json);
 }
 
-struct LineRange {
-    std::size_t start_line;
-    std::size_t end_line;
-};
-
 coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_stream(
     dstd::UniquePtr<internal::ReaderStream> stream, std::size_t start_line_num,
     const Query* query, bool chunk_prune_only = false,
@@ -111,35 +106,33 @@ coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_stream(
             const void* nl_ptr = std::memchr(data + pos, '\n', len - pos);
             std::size_t end_pos =
                 nl_ptr ? static_cast<const char*>(nl_ptr) - data : len;
-            if (end_pos > pos) {
-                auto line_sv = dstd::StringView(data + pos, end_pos - pos);
-                bool accept = chunk_prune_only || !query ||
-                              line_matches_query(*query, line_sv);
-                if (accept && prefilter && !prefilter->empty() &&
-                    !prefilter->may_match(line_sv)) {
-                    accept = false;
-                }
-                if (accept) {
-                    co_yield Line(line_sv, line_num);
-                }
-                ++line_num;
-            } else {
-                ++line_num;
+            auto line_sv = dstd::StringView(data + pos, end_pos - pos);
+            bool accept = chunk_prune_only || !query ||
+                          line_matches_query(*query, line_sv);
+            if (accept && prefilter && !prefilter->empty() &&
+                !prefilter->may_match(line_sv)) {
+                accept = false;
             }
+            if (accept) {
+                co_yield Line(line_sv, line_num, nl_ptr == nullptr);
+            }
+            ++line_num;
             pos = end_pos + 1;
         }
     }
 }
 
 // Whether [start, end] holds anything once `end` is clamped to the size of
-// `reader`; a zero line start is the first line.
+// `reader`; a zero line start is the first line. A line end past the lines the
+// index counts becomes 0, the end of the file, as the last line has no number
+// when no newline ends it.
 bool clamp_range(internal::Reader& reader, internal::RangeType type,
                  std::size_t& start, std::size_t& end) {
     if (type == internal::RangeType::LineRange) {
         const auto total_lines = reader.line_count();
         if (start == 0) start = 1;
-        if (end == 0 || end > total_lines) end = total_lines;
-        return start <= total_lines;
+        if (end > total_lines) end = 0;
+        return start <= total_lines || (start == total_lines + 1 && end == 0);
     }
     const auto max_bytes = reader.max_bytes();
     if (end == 0 || end > max_bytes) end = max_bytes;
@@ -178,28 +171,6 @@ trace::index::plan::Prefilter prefilter_of(const dstd::Optional<Query>& query) {
                  : trace::index::plan::Prefilter{};
 }
 
-// The line ranges of the candidate checkpoints that `keep` accepts, with
-// neighbors joined.
-template <class Candidates, class Keep>
-dstd::Vector<LineRange> candidate_ranges(
-    dstd::Span<const trace::index::gzip::ChunkSpan> spans,
-    const Candidates& candidates, Keep&& keep) {
-    dstd::Vector<LineRange> ranges;
-    std::uint64_t prev_idx = UINT64_MAX;
-    for (auto ckpt_idx : candidates) {
-        if (ckpt_idx >= spans.size()) continue;
-        const auto& ckpt = spans[ckpt_idx];
-        if (!keep(ckpt)) continue;
-        if (ranges.empty() || ckpt_idx != prev_idx + 1) {
-            ranges.push_back({ckpt.first_line_num, ckpt.last_line_num});
-        } else {
-            ranges.back().end_line = ckpt.last_line_num;
-        }
-        prev_idx = ckpt_idx;
-    }
-    return ranges;
-}
-
 struct ReadWindow {
     internal::RangeType range_type;
     std::size_t start;
@@ -212,6 +183,52 @@ ReadWindow read_window(const ReadConfig& config) {
         return {internal::RangeType::LineRange, config.start_line,
                 config.end_line};
     return {internal::RangeType::ByteRange, config.start_byte, config.end_byte};
+}
+
+// The parts of `window`, as @ref clamp_range left it, that hold the lines of
+// the candidate checkpoints. A line belongs to the checkpoint that it ends in
+// and to the window that it ends in. A checkpoint that a byte window cuts is
+// read by bytes, others by lines and joined with their neighbors.
+dstd::Vector<ReadWindow> candidate_ranges(
+    dstd::Span<const trace::index::gzip::ChunkSpan> spans,
+    dstd::Span<const std::uint64_t> candidates, const ReadWindow& window) {
+    constexpr std::size_t OPEN_END = SIZE_MAX;
+    const bool by_bytes = window.range_type == internal::RangeType::ByteRange;
+    std::size_t last = spans.size();
+    while (last > 0 && spans[last - 1].uc_size == 0) --last;
+
+    dstd::Vector<ReadWindow> ranges;
+    for (const std::uint64_t at : candidates) {
+        if (at >= last) break;
+        const auto& span = spans[at];
+        if (span.uc_size == 0) continue;
+        std::size_t from = span.first_line_num;
+        // A last line that no newline ends has no number.
+        std::size_t to = at + 1 == last ? OPEN_END : span.last_line_num;
+        if (by_bytes) {
+            const std::size_t end = span.uc_offset + span.uc_size;
+            if (end <= window.start || span.uc_offset >= window.end) continue;
+            if (span.uc_offset < window.start || end > window.end) {
+                ranges.push_back(
+                    {internal::RangeType::ByteRange,
+                     std::max<std::size_t>(span.uc_offset, window.start),
+                     std::min(end, window.end)});
+                continue;
+            }
+        } else {
+            from = std::max(from, window.start);
+            if (window.end != 0) to = std::min(to, window.end);
+        }
+        if (from > to) continue;
+        if (!ranges.empty() &&
+            ranges.back().range_type == internal::RangeType::LineRange &&
+            ranges.back().end + 1 == from)
+            ranges.back().end = to;
+        else
+            ranges.push_back({internal::RangeType::LineRange, from, to});
+    }
+    if (!ranges.empty() && ranges.back().end == OPEN_END) ranges.back().end = 0;
+    return ranges;
 }
 
 // The checkpoint spans of `file_path` in `snapshot`; none when the index does
@@ -259,30 +276,33 @@ coro::CoroTask<dstd::Result<PrunedSpans>> prune_to_spans(dstd::Path index_path,
     co_return out;
 }
 
-// The stream of the lines of `range`.
-auto open_line_range(internal::Reader& reader, const LineRange& range,
-                     std::size_t buffer_size) {
+// The stream of the whole lines of `range`.
+auto open_range(internal::Reader& reader, const ReadWindow& range,
+                std::size_t buffer_size) {
+    const auto stream_type = range.range_type == internal::RangeType::ByteRange
+                                 ? internal::StreamType::MultiLinesBytes
+                                 : internal::StreamType::MultiLines;
     return reader.stream(internal::StreamConfig()
-                             .stream_type(internal::StreamType::MultiLines)
-                             .range_type(internal::RangeType::LineRange)
-                             .from(range.start_line)
-                             .to(range.end_line)
+                             .stream_type(stream_type)
+                             .range_type(range.range_type)
+                             .from(range.start)
+                             .to(range.end)
                              .buffer_size(buffer_size));
 }
 
 coro::AsyncGenerator<dstd::Result<Line>> yield_lines_from_ranges(
-    dstd::SharedPtr<internal::Reader> reader, dstd::Vector<LineRange> ranges,
+    dstd::SharedPtr<internal::Reader> reader, dstd::Vector<ReadWindow> ranges,
     std::size_t buffer_size, Query query, bool chunk_prune_only = false,
     trace::index::plan::Prefilter prefilter = {}) {
     for (const auto& range : ranges) {
-        auto stream = open_line_range(*reader, range, buffer_size);
+        auto stream = open_range(*reader, range, buffer_size);
         if (!stream.has_value()) {
             co_yield dstd::Result<Line>(stream.error());
             co_return;
         }
         auto gen =
-            yield_lines_from_stream(std::move(*stream), range.start_line,
-                                    &query, chunk_prune_only, &prefilter);
+            yield_lines_from_stream(std::move(*stream), range.start, &query,
+                                    chunk_prune_only, &prefilter);
         for (;;) {
             auto line = co_await gen.next();
             if (!line) break;
@@ -325,12 +345,12 @@ yield_chunks_from_stream(
 
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>>
 yield_chunks_from_ranges(dstd::SharedPtr<internal::Reader> reader,
-                         dstd::Vector<LineRange> ranges,
+                         dstd::Vector<ReadWindow> ranges,
                          std::size_t buffer_size,
                          trace::index::plan::Prefilter prefilter = {}) {
     for (const auto& range : ranges) {
         auto gen = yield_chunks_from_stream(
-            open_line_range(*reader, range, buffer_size), &prefilter);
+            open_range(*reader, range, buffer_size), &prefilter);
         for (;;) {
             auto chunk = co_await gen.next();
             if (!chunk) break;
@@ -346,12 +366,13 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
     dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
     bool chunk_prune_only = false) {
     trace::index::plan::Prefilter prefilter = prefilter_of(query);
-    auto [range_type, start, end] = read_window(config);
+    auto window = read_window(config);
 
-    if (!clamp_range(*reader, range_type, start, end)) co_return;
+    if (!clamp_range(*reader, window.range_type, window.start, window.end))
+        co_return;
 
     if (query && !index_path.empty() &&
-        range_type == internal::RangeType::ByteRange) {
+        window.range_type == internal::RangeType::ByteRange) {
         auto pruning = prune_to_spans(index_path, file_path, *query);
         auto pruned_spans = co_await pruning;
         if (!pruned_spans.has_value()) {
@@ -364,9 +385,7 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
         if (pruned_spans->spans) {
             const auto& spans = *pruned_spans->spans;
 
-            auto ranges = candidate_ranges(
-                spans, pruned->candidates,
-                [](const trace::index::gzip::ChunkSpan&) { return true; });
+            auto ranges = candidate_ranges(spans, pruned->candidates, window);
 
             auto gen = yield_lines_from_ranges(reader, std::move(ranges),
                                                config.buffer_size, *query,
@@ -385,16 +404,16 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
     auto stream =
         reader->stream(internal::StreamConfig()
                            .stream_type(internal::StreamType::MultiLines)
-                           .range_type(range_type)
-                           .from(start)
-                           .to(end)
+                           .range_type(window.range_type)
+                           .from(window.start)
+                           .to(window.end)
                            .buffer_size(config.buffer_size));
     if (!stream.has_value()) {
         co_yield dstd::Result<Line>(stream.error());
         co_return;
     }
 
-    auto gen = yield_lines_from_stream(std::move(*stream), start,
+    auto gen = yield_lines_from_stream(std::move(*stream), window.start,
                                        query ? &*query : nullptr,
                                        chunk_prune_only, &prefilter);
     for (;;) {
@@ -406,6 +425,11 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_indexed(
     }
 }
 
+// The end of `line`, which starts at byte `start` of the text.
+std::size_t end_of(const Line& line, std::size_t start) {
+    return start + line.content.size() + (line.is_open ? 0 : 1);
+}
+
 coro::AsyncGenerator<dstd::Result<Line>> read_lines_gz(
     dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
     bool chunk_prune_only = false) {
@@ -413,8 +437,7 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_gz(
     std::size_t end = config.has_line_range() ? config.end_line : 0;
     const bool byte_range = config.has_byte_range();
     // Offsets are into the uncompressed stream, as everywhere else. A line
-    // starting before the range is a partial and is dropped; one starting
-    // inside it is emitted whole, so the range completes its last line.
+    // belongs to the range that it ends in, as in a read with an index.
     std::size_t byte_pos = 0;
 
     auto gen =
@@ -427,12 +450,11 @@ coro::AsyncGenerator<dstd::Result<Line>> read_lines_gz(
             co_return;
         }
         const Line& line = **next;
-        const std::size_t line_start = byte_pos;
-        byte_pos += line.content.size() + 1;
+        byte_pos = end_of(line, byte_pos);
 
         if (byte_range) {
-            if (line_start < config.start_byte) continue;
-            if (config.end_byte > 0 && line_start >= config.end_byte) break;
+            if (byte_pos <= config.start_byte) continue;
+            if (config.end_byte > 0 && byte_pos > config.end_byte) break;
         }
         if (chunk_prune_only || !query ||
             line_matches_query(*query, line.content)) {
@@ -447,12 +469,12 @@ namespace internal {
 
 coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
     dstd::SharedPtr<internal::Reader> reader, dstd::Path index_path,
-    dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query,
-    bool extend_to_line_boundary) {
+    dstd::Path file_path, ReadConfig config, dstd::Optional<Query> query) {
     trace::index::plan::Prefilter prefilter = prefilter_of(query);
-    auto [range_type, start, end] = read_window(config);
+    auto window = read_window(config);
 
-    if (!clamp_range(*reader, range_type, start, end)) co_return;
+    if (!clamp_range(*reader, window.range_type, window.start, window.end))
+        co_return;
 
     if (query && !index_path.empty() && !config.skip_pruning) {
         auto pruning = prune_to_spans(index_path, file_path, *query);
@@ -467,17 +489,8 @@ coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
         if (pruned_spans->spans) {
             const auto& spans = *pruned_spans->spans;
 
-            // Intersect with the caller's window (byte or line) so
-            // chunk-level parallel work items stay disjoint.
-            auto ranges = candidate_ranges(
-                spans, pruned->candidates,
-                [&](const trace::index::gzip::ChunkSpan& ckpt) {
-                    if (range_type == internal::RangeType::ByteRange)
-                        return ckpt.uc_offset + ckpt.uc_size > start &&
-                               ckpt.uc_offset < end;
-                    return ckpt.last_line_num >= start &&
-                           ckpt.first_line_num <= end;
-                });
+            // Chunk-level parallel work items stay disjoint.
+            auto ranges = candidate_ranges(spans, pruned->candidates, window);
 
             if (ranges.empty()) {
                 co_return;
@@ -496,20 +509,7 @@ coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_chunks_indexed(
         }
     }
 
-    auto stream_type = (range_type == internal::RangeType::ByteRange)
-                           ? internal::StreamType::MultiLinesBytes
-                           : internal::StreamType::MultiLines;
-    auto stream =
-        reader->stream(internal::StreamConfig()
-                           .stream_type(stream_type)
-                           .range_type(range_type)
-                           .from(start)
-                           .to(end)
-                           .buffer_size(config.buffer_size)
-                           .extend_to_line_boundary(
-                               extend_to_line_boundary &&
-                               range_type == internal::RangeType::ByteRange));
-
+    auto stream = open_range(*reader, window, config.buffer_size);
     auto gen = yield_chunks_from_stream(std::move(stream), &prefilter);
     for (;;) {
         auto chunk = co_await gen.next();
@@ -665,6 +665,10 @@ TraceReader::make_indexed_reader() {
 
 internal::StreamType TraceReader::resolve_raw_stream_type(
     const ReadConfig& config) const {
+    // The other types give the whole pieces that hold a line range.
+    if (config.has_line_range())
+        return config.multi_line ? internal::StreamType::MultiLines
+                                 : internal::StreamType::LineBytes;
     if (!config.line_aligned) return internal::StreamType::Bytes;
     if (config.multi_line) return internal::StreamType::MultiLinesBytes;
     return internal::StreamType::LineBytes;
@@ -1018,8 +1022,8 @@ TraceReader::read_raw(ReadConfig config) {
             co_yield Chunk(chunk);
         }
     } else if (format_ == common::ArchiveFormat::Gzip) {
-        auto gen =
-            fileio::lines::sources::async_streaming_gz_lines(config_.file_path);
+        auto gen = fileio::lines::sources::async_streaming_gz_lines(
+            config_.file_path, config.start_line, config.end_line);
         std::size_t byte_pos = 0;
         for (;;) {
             auto next = co_await gen.next();
@@ -1029,13 +1033,12 @@ TraceReader::read_raw(ReadConfig config) {
                 co_return;
             }
             const auto& line = **next;
-            std::size_t line_end = byte_pos + line.content.size() + 1;
-            if (config.end_byte > 0 && byte_pos >= config.end_byte) break;
-            if (line_end > config.start_byte) {
+            byte_pos = end_of(line, byte_pos);
+            if (config.end_byte > 0 && byte_pos > config.end_byte) break;
+            if (byte_pos > config.start_byte) {
                 co_yield Chunk(dstd::Span<const char>(line.content.data(),
                                                       line.content.size()));
             }
-            byte_pos = line_end;
         }
     }
 }

@@ -28,24 +28,40 @@ constexpr std::size_t META_HEADER_BYTES = 5;
 // Thread-local contexts and shared dictionaries outlive any query pool, so
 // every block they take, including the workspace a context sizes on first use,
 // is charged to the general pool.
-ZSTD_customMem general_pool_mem() noexcept {
-    return {[](void* pool, std::size_t size) -> void* {
-                return memory::detail::try_allocate_at(
-                    size, alignof(std::max_align_t),
-                    *static_cast<memory::Pool*>(pool), nullptr);
-            },
-            [](void*, void* p) { memory::detail::c_free(p); },
+ZSTD_customMem general_pool_mem(ZSTD_allocFunction allocate) noexcept {
+    return {allocate, [](void*, void* p) { memory::detail::c_free(p); },
             &memory::detail::Manager::get().general()};
 }
 
+// Null when refused: what cannot be compressed is stored raw.
+void* encoder_block(void* pool, std::size_t size) {
+    return memory::detail::try_allocate_at(size, alignof(std::max_align_t),
+                                           *static_cast<memory::Pool*>(pool),
+                                           nullptr);
+}
+
+// Never null: a stored page has no other way to be read.
+void* decoder_block(void* pool, std::size_t size) {
+    return memory::detail::allocate_at(size, alignof(std::max_align_t),
+                                       *static_cast<memory::Pool*>(pool),
+                                       nullptr);
+}
+
 struct CompressContext {
-    ZSTD_CCtx* ctx = ZSTD_createCCtx_advanced(general_pool_mem());
+    ZSTD_CCtx* ctx = nullptr;
     dstd::Vector<std::uint8_t> scratch;
+
+    /// Null when the memory for it is refused now; the next call asks again.
+    ZSTD_CCtx* get() {
+        if (ctx == nullptr)
+            ctx = ZSTD_createCCtx_advanced(general_pool_mem(encoder_block));
+        return ctx;
+    }
     ~CompressContext() { ZSTD_freeCCtx(ctx); }
 };
 
 struct DecompressContext {
-    ZSTD_DCtx* ctx = ZSTD_createDCtx_advanced(general_pool_mem());
+    ZSTD_DCtx* ctx = ZSTD_createDCtx_advanced(general_pool_mem(decoder_block));
     ~DecompressContext() { ZSTD_freeDCtx(ctx); }
 };
 
@@ -117,6 +133,8 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_extent(
         EXTENT_HEADER_BYTES + count * EXTENT_TABLE_ENTRY_BYTES;
     dstd::Vector<std::uint8_t> out(table + raw_size, std::uint8_t{0});
     thread_local CompressContext context;
+    ZSTD_CCtx* const ctx =
+        codec_wanted == PageCodec::Zstd ? context.get() : nullptr;
     std::size_t stored = table;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t begin = starts[i];
@@ -126,16 +144,15 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_extent(
         const std::uint32_t length = end - begin;
         PageCodec codec = PageCodec::None;
         std::uint32_t page_bytes = length;
-        if (codec_wanted == PageCodec::Zstd && context.ctx != nullptr) {
+        if (ctx != nullptr) {
             const std::size_t bound = ZSTD_compressBound(length);
             if (context.scratch.size() < bound) context.scratch.resize(bound);
             const std::size_t compressed =
                 dict != nullptr
                     ? ZSTD_compress_usingCDict(
-                          context.ctx, context.scratch.data(),
-                          context.scratch.size(), data + begin, length,
-                          dict->cdict())
-                    : ZSTD_compressCCtx(context.ctx, context.scratch.data(),
+                          ctx, context.scratch.data(), context.scratch.size(),
+                          data + begin, length, dict->cdict())
+                    : ZSTD_compressCCtx(ctx, context.scratch.data(),
                                         context.scratch.size(), data + begin,
                                         length, PAGE_ZSTD_LEVEL);
             if (ZSTD_isError(compressed) == 0 &&
@@ -305,7 +322,6 @@ dstd::Expected<void, dstd::Error> ExtentPages::decode_page(
         }
         case PageCodec::Zstd: {
             thread_local DecompressContext context;
-            if (context.ctx == nullptr) return parse_error();
             const std::size_t got = ZSTD_decompressDCtx(
                 context.ctx, out, page.raw_size, src, page.stored_size);
             if (ZSTD_isError(got) != 0 || got != page.raw_size) {
@@ -315,7 +331,7 @@ dstd::Expected<void, dstd::Error> ExtentPages::decode_page(
         }
         case PageCodec::ZstdDict: {
             thread_local DecompressContext context;
-            if (context.ctx == nullptr || dict == nullptr) return parse_error();
+            if (dict == nullptr) return parse_error();
             const std::size_t got =
                 ZSTD_decompress_usingDDict(context.ctx, out, page.raw_size, src,
                                            page.stored_size, dict->ddict());
@@ -332,7 +348,8 @@ dstd::Expected<dstd::SharedPtr<const PageDict>, dstd::Error>
 PageDict::for_encode(dstd::ByteView bytes, const DictRef& ref) {
     ZSTD_CDict* cdict = ZSTD_createCDict_advanced(
         bytes.data(), bytes.size(), ZSTD_dlm_byCopy, ZSTD_dct_auto,
-        ZSTD_getCParams(PAGE_ZSTD_LEVEL, 0, bytes.size()), general_pool_mem());
+        ZSTD_getCParams(PAGE_ZSTD_LEVEL, 0, bytes.size()),
+        general_pool_mem(encoder_block));
     if (cdict == nullptr) return parse_error();
     return dstd::make_shared<const PageDict>(Key{}, ref, cdict, nullptr);
 }
@@ -343,9 +360,9 @@ PageDict::for_decode(dstd::ByteView bytes, const DictRef& ref) {
         crc32(0, bytes_of(bytes), bytes.size()) != ref.crc) {
         return parse_error();
     }
-    ZSTD_DDict* ddict =
-        ZSTD_createDDict_advanced(bytes.data(), bytes.size(), ZSTD_dlm_byCopy,
-                                  ZSTD_dct_auto, general_pool_mem());
+    ZSTD_DDict* ddict = ZSTD_createDDict_advanced(
+        bytes.data(), bytes.size(), ZSTD_dlm_byCopy, ZSTD_dct_auto,
+        general_pool_mem(decoder_block));
     if (ddict == nullptr) return parse_error();
     return dstd::make_shared<const PageDict>(Key{}, ref, nullptr, ddict);
 }
@@ -375,13 +392,13 @@ bool compress_meta(dstd::ByteView raw, int level,
     const std::size_t length = raw.size();
     out.clear();
     thread_local CompressContext context;
-    if (context.ctx == nullptr || length <= META_HEADER_BYTES ||
-        length > EXTENT_MAX_RAW_BYTES) {
+    if (length <= META_HEADER_BYTES || length > EXTENT_MAX_RAW_BYTES)
         return false;
-    }
+    ZSTD_CCtx* const ctx = context.get();
+    if (ctx == nullptr) return false;
     out.resize(META_HEADER_BYTES + ZSTD_compressBound(length));
     const std::size_t compressed =
-        ZSTD_compressCCtx(context.ctx, out.data() + META_HEADER_BYTES,
+        ZSTD_compressCCtx(ctx, out.data() + META_HEADER_BYTES,
                           out.size() - META_HEADER_BYTES, data, length, level);
     if (ZSTD_isError(compressed) != 0 ||
         META_HEADER_BYTES + compressed > length - length / 8) {
@@ -416,7 +433,6 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> decode_meta(
             const std::uint32_t length = dstd::read_u32_le(src + 1);
             if (length > EXTENT_MAX_RAW_BYTES) return parse_error();
             thread_local DecompressContext context;
-            if (context.ctx == nullptr) return parse_error();
             dstd::Vector<std::uint8_t> out(length);
             const std::size_t got = ZSTD_decompressDCtx(
                 context.ctx, out.data(), length, src + META_HEADER_BYTES,

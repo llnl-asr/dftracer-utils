@@ -120,7 +120,8 @@ class StreamConfig {
     std::size_t end() const { return end_; }
 
     /**
-     * @brief Set end position.
+     * @brief Set end position. In a line range 0 is the end of the file, and
+     * only that reaches a last line that no newline ends.
      */
     StreamConfig& to(std::size_t e) {
         end_ = e;

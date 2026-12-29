@@ -807,9 +807,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     if (relief.charge) relief.charge->relieve_with(&relief);
                     // The first failed write ends the last writes of the file.
                     auto failed = [&](const dstd::Result<void>& put) {
-                        if (!put)
-                            write_job.error_message =
-                                dstd::String(put.error().message());
+                        if (!put) write_job.fail(put.error());
                         return !put;
                     };
                     bool goes_on = true;
@@ -848,9 +846,9 @@ static coro::CoroTask<void> parse_and_write_worker(
                         *build, write_job, ticket.charge().get());
                 });
                 if (filled) {
-                    write_job.error_message = co_await group.add(
-                        std::move(*build), idx, pf.logical_path);
-                    write_job.success = write_job.error_message.empty();
+                    auto added = co_await group.add(std::move(*build), idx,
+                                                    pf.logical_path);
+                    if (!added.has_value()) write_job.fail(added.error());
                 }
                 if (!write_job.success) {
                     (*results_ptr)[idx].success = false;

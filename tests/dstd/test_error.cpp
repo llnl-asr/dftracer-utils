@@ -6,6 +6,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 
 #include <cstdint>
 #include <utility>
@@ -182,6 +184,32 @@ TEST_CASE("an empty format has no message and a format with holes allocates") {
         CHECK(root().live() > base);
     }
     CHECK(root().live() == base);
+}
+
+TEST_CASE("errors with no room for their text" * doctest::skip()) {
+    fresh_process::announce();
+    // Longer than any free block the thread may still hold.
+    const dstd::String text(std::size_t{256} << 10, 'x');
+    const FallibleRefused refused(std::size_t{16} << 20);
+    REQUIRE(refused.holds());
+    dstd::Error stated{TestError::NotFound, text};
+    const dstd::Error filled =
+        dstd::Error::from_format<"value {}">(TestError::Parse, text);
+    CHECK(stated.message() == "NOT_FOUND");
+    CHECK(dstd::StringView(stated.c_str()) == "NOT_FOUND");
+    CHECK(filled.message() == "PARSE");
+    CHECK(dstd::StringView(filled.c_str()) == "PARSE");
+    CHECK(dstd::Error(stated).message() == "NOT_FOUND");
+
+    dstd::ErrorAttachment unused{[](dstd::ErrorAttachment*) noexcept {}};
+    CHECK_FALSE(stated.attach(&unused));
+    CHECK(dstd::Error(TestError::Parse, "").message().empty());
+}
+
+TEST_CASE("an error whose text cannot be stored names its condition") {
+    const auto child =
+        fresh_process::run("errors with no room for their text", 60000);
+    CHECK_MESSAGE(child.ok(), child.output);
 }
 
 TEST_CASE("an attachment goes with the last copy of its error") {

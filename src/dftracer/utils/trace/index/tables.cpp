@@ -458,10 +458,19 @@ dftracer::utils::store::NamespaceSpec plugin_spec(dstd::StringView name,
 
 dstd::Result<dstd::Vector<gzip::GzipMemberRecord>> members(
     const Snapshot& snapshot, const FileRef& file) {
-    return read_chunks<gzip::GzipMemberRecord>(
+    auto out = read_chunks<gzip::GzipMemberRecord>(
         snapshot, file, Ext::Members, store::layout::members::MEMBER,
         ready(snapshot, file, Ext::Members),
         store::internal::decoding::decode_gzip_member);
+    if (!out) return out;
+    // The record of an empty member has the flag of a line left open before it,
+    // and the member after it opens inside that line too.
+    bool is_open = false;
+    for (auto& member : *out) {
+        member.opens_mid_line = member.opens_mid_line || is_open;
+        is_open = member.uc_size == 0 && member.opens_mid_line;
+    }
+    return out;
 }
 
 dstd::Result<dstd::Vector<gzip::ChunkSpan>> spans(const Snapshot& snapshot,
@@ -485,11 +494,36 @@ dstd::Result<dstd::Optional<dstd::String>> restart_window(
 
 dstd::Result<dstd::Optional<store::FileMetadataResult>> file_metadata(
     const Snapshot& snapshot, const FileRef& file) {
-    return get_decoded(
+    auto meta = get_decoded(
         snapshot, file, read_ns(Ext::Members),
         file_key(store::layout::members::METADATA), [](dstd::StringView body) {
             return store::internal::decoding::decode_metadata_record(body);
         });
+    if (!meta || !*meta || (*meta)->has_open_line ||
+        !(*meta)->has_mid_line_chunk)
+        return meta;
+    // An older build says that an empty last member closes the line before it.
+    // The first empty member after an open line has the flag.
+    for (std::uint64_t next = (*meta)->next_member_idx; next > 0; --next) {
+        const auto member = get_decoded(
+            snapshot, file, read_ns(Ext::Members),
+            granule_key(store::layout::members::MEMBER, next - 1),
+            [&](dstd::StringView body) {
+                return store::internal::decoding::decode_gzip_member(
+                    static_cast<std::uint32_t>(next - 1), body);
+            });
+        if (!member) return member.error();
+        if (!*member) break;
+        (*meta)->has_open_line =
+            (*member)->uc_size == 0 && (*member)->opens_mid_line;
+        if ((*member)->uc_size > 0 || (*meta)->has_open_line) return meta;
+    }
+    // No number leads to the last member.
+    const auto listed = members(snapshot, file);
+    if (!listed) return listed.error();
+    (*meta)->has_open_line = !listed->empty() && listed->back().uc_size == 0 &&
+                             listed->back().opens_mid_line;
+    return meta;
 }
 
 dstd::Result<dstd::Vector<schemas::dft::ChunkStatisticsResult>> chunk_stats(

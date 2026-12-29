@@ -24,13 +24,12 @@ namespace dftracer::utils::trace::index::plan {
 
 using trace::index::store::IndexExtension;
 
-/// One granule's value counts; the map is decompressed on first use.
+/// One granule's value counts, which @ref FileIndexData::values decompresses on
+/// first use. Damaged ones hold neither bytes nor values.
 struct GranuleCounts {
     std::uint64_t observed = 0;
-    dstd::Vector<std::uint8_t> compressed;
+    mutable dstd::Vector<std::uint8_t> compressed;
     mutable dstd::Optional<dstd::StringViewMap<std::uint64_t>> values;
-
-    const dstd::StringViewMap<std::uint64_t>* get() const;
 };
 
 /// Whether a dftracer path is a field every record carries at its top level
@@ -95,6 +94,10 @@ struct FileIndexData {
 
     const Zones& zones(dstd::StringView path);
     const Counts& counts(dstd::StringView path);
+    /// The values of `granule`, one of @ref counts; nullptr when they are
+    /// damaged, so they prove nothing of the granule.
+    const dstd::StringViewMap<std::uint64_t>* values(
+        const GranuleCounts& granule);
     const Blooms& blooms(dstd::StringView path);
 
     using PathStat = trace::index::store::PathStat;
@@ -168,6 +171,9 @@ struct FileIndexData {
     /// dimension `name`.
     bool fills_events(dstd::StringView name);
     bool current(IndexExtension ext);
+    /// Warns once for the file. Not an @ref error, which would end a query that
+    /// can still read every row.
+    void note_damaged_counts();
 
     /// Whether a record may hold `key` or a path below it.
     bool may_hold(dstd::StringView key);
@@ -199,6 +205,7 @@ struct FileIndexData {
                          IndexExtension ext, Fill fill);
 
     dstd::HashMap<std::uint16_t, bool> current_;
+    bool noted_damaged_counts_ = false;
     // Their entries are held while a later look adds others, so they stay put.
     dstd::Map<dstd::String, dstd::Optional<PathStat>> path_stats_;
     dstd::Map<dstd::String, dstd::Optional<dstd::String>> evidence_names_;

@@ -1376,12 +1376,24 @@ TEST_SUITE("IndexBuildMemory") {
             auto build = dftu_utils_test::index_take(
                 opened.build("file", SourceStat{1, 2, 3}));
             build::ParsedIndexJob job;
+            job.success = false;
             job.error_message = "the first error";
             CHECK_FALSE(build::fill_index_job(build, job, &charge));
             CHECK_FALSE(job.success);
             CHECK(job.error_message == "the first error");
         }
         charge.measure(nullptr);
+    }
+
+    TEST_CASE("a write that failed with no text fails its file") {
+        dftu_utils_test::TestEnvironment env(10);
+        auto opened = dftu_utils_test::open_test_index(env.dir() / "idx");
+        auto build = dftu_utils_test::index_take(
+            opened.build("file", SourceStat{1, 2, 3}));
+        build::ParsedIndexJob job;
+        job.success = false;
+        CHECK_FALSE(build::fill_index_job(build, job));
+        CHECK_FALSE(job.success);
     }
 
     TEST_CASE("a file past its cap at its last write is not published") {

@@ -87,7 +87,9 @@ class TraceReader {
    public:
     explicit TraceReader(TraceReaderConfig config);
 
-    /// Read lines with optional query filtering and chunk pruning.
+    /// Read lines with optional query filtering and chunk pruning. A byte range
+    /// gives the lines that end in it. The number of a line is its number in
+    /// the file only in a read by lines.
     ///
     /// The four read generators below yield a failure as an error item and end
     /// after it: a query that does not parse (duql code Parse), an index that

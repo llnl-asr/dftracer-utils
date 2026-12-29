@@ -18,6 +18,10 @@ namespace dftracer::utils::fileio::compress {
 // One-shot (whole-buffer) gzip codec over libdeflate. libdeflate has no
 // streaming API; a single gzip member is the unit of work.
 
+/// No deflate stream expands past this many output bytes for an input byte, so
+/// a member that claims more is damaged or forged.
+inline constexpr std::size_t MAX_DEFLATE_RATIO = 1032;
+
 struct DecompressResult {
     std::size_t out_bytes;
     std::size_t in_bytes;  ///< input consumed (this member's compressed length)

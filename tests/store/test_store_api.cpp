@@ -27,6 +27,8 @@
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 #include <store/test_support.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -185,6 +187,30 @@ void write_one_without_markers(const dftu_utils_test::ScopedTestDir& dir) {
 }  // namespace
 
 TEST_SUITE("store api") {
+    TEST_CASE("a stored page with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        dftu_utils_test::ScopedTestDir dir("store_api_scarce");
+        const dstd::String value = padded("page", 20000);
+        const ScopeKey scope = scope_of("/a");
+        {
+            Store writer = open_store(dir);
+            const Namespace ns = register_ns(writer, spec_of("dftu.test.page"));
+            put_all(writer, ns, scope, {{"k", value}});
+            REQUIRE(run(writer.close()).has_value());
+        }
+        const FallibleRefused refused(std::size_t{64} << 20);
+        REQUIRE(refused.holds());
+        Store store = open_store(dir);
+        const Namespace ns = register_ns(store, spec_of("dftu.test.page"));
+        check_get(store, ns, scope, "k", value);
+    }
+
+    TEST_CASE("a store opens and reads a page in the fatal room") {
+        const auto child =
+            fresh_process::run("a stored page with no fallible room", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
+    }
+
     TEST_CASE("two opens of one directory share one state") {
         dftu_utils_test::ScopedTestDir dir("store_api_shared");
         Store first = open_store(dir);

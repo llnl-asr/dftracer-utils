@@ -68,6 +68,7 @@ set(TRACE_TEST_SOURCES
     views/test_fold_ondemand.cpp
     views/test_pipeline_plan.cpp
     views/test_view_fatal.cpp
+    views/test_view_scarce_memory.cpp
     views/test_stream_early_out.cpp
     views/test_agg_transform_memory.cpp
     views/test_vectorized_fold.cpp
@@ -116,6 +117,7 @@ set(TRACE_TEST_SOURCES
     reader/test_reader_fatal.cpp
     reader/test_large_gzip_members.cpp
     reader/test_gzip_restart_points.cpp
+    reader/test_read_errors.cpp
     reader/test_sigill_regression.cpp
     reader/test_indexed_file_reader.cpp
     reader/test_async_indexed_file_line_generator.cpp

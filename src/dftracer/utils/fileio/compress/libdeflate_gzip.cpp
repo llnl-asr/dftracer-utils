@@ -20,10 +20,10 @@ namespace {
 // libdeflate selects its crc32, adler32 and inflate kernels (and reads the CPU
 // features) on first use by writing unsynchronized globals. Resolve them once,
 // under a function-local static, so concurrent codecs only read them.
-libdeflate_options tracked_options() {
+libdeflate_options tracked_options(void* (*malloc_func)(std::size_t)) {
     libdeflate_options options{};
     options.sizeof_options = sizeof(options);
-    options.malloc_func = dftracer::utils::memory::detail::c_malloc;
+    options.malloc_func = malloc_func;
     options.free_func = dftracer::utils::memory::detail::c_free;
     return options;
 }
@@ -53,7 +53,8 @@ std::uint32_t gzip_crc32(std::uint32_t crc, const void* data, std::size_t len) {
 
 GzipMemberDecompressor::GzipMemberDecompressor()
     : d_((resolve_dispatch(), [] {
-          const libdeflate_options options = tracked_options();
+          const libdeflate_options options =
+              tracked_options(memory::detail::c_malloc_required);
           return libdeflate_alloc_decompressor_ex(&options);
       }())) {}
 
@@ -122,7 +123,8 @@ GzipMemberDecompressor::decompress_member(const void* comp,
 
 GzipMemberCompressor::GzipMemberCompressor(int level)
     : c_((resolve_dispatch(), [level] {
-          const libdeflate_options options = tracked_options();
+          const libdeflate_options options =
+              tracked_options(memory::detail::c_malloc);
           return libdeflate_alloc_compressor_ex(level, &options);
       }())) {}
 

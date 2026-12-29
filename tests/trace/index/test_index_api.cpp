@@ -793,6 +793,107 @@ TEST_CASE("a committed FileBuild is visible whole and only after the commit") {
     }
 }
 
+// The metadata of a file whose members are `sizes` long, each with its number
+// and whether its record says that it opens inside a line. The metadata says
+// that no line is open, as an older build did.
+struct StoredMembers {
+    struct Member {
+        std::uint64_t idx;
+        std::uint64_t size;
+        bool opens_mid_line;
+        bool is_damaged = false;
+    };
+    trace::index::Snapshot snapshot;
+    FileRef file;
+
+    StoredMembers(dstd::Span<const Member> members, std::uint64_t next)
+        : StoredMembers(make(members, next)) {}
+
+    bool is_open() const {
+        const auto meta = take(trace::index::file_metadata(snapshot, file));
+        REQUIRE(meta.has_value());
+        return meta->has_open_line;
+    }
+
+   private:
+    StoredMembers(dstd::Pair<trace::index::Snapshot, FileRef> made)
+        : snapshot(std::move(made.first)), file(std::move(made.second)) {}
+
+    static dstd::Pair<trace::index::Snapshot, FileRef> make(
+        dstd::Span<const Member> members, std::uint64_t next) {
+        const auto root = dftu_utils_test::make_unique_test_path("open_line");
+        const auto index = take(trace::index::Index::open(
+            trace::index::normalize_index_root(root / ".dftindex")));
+        auto build = take(index.build("t.pfw.gz", {}));
+        std::uint64_t at = 0;
+        for (const Member& m : members) {
+            trace::index::gzip::GzipMemberRecord member;
+            member.member_idx = m.idx;
+            member.uc_offset = at;
+            member.uc_size = m.size;
+            member.opens_mid_line = m.opens_mid_line;
+            if (m.is_damaged)
+                member.kind =
+                    static_cast<trace::index::gzip::GzipRecordKind>(99);
+            trace::index::put_gzip_member(build, member);
+            at += m.size;
+        }
+        trace::index::put_file_metadata(build, 4096, members.size(), at, false,
+                                        false, next, true);
+        build.finish(MEMBERS, 0);
+        dftu_utils_test::commit_test_build(build);
+        auto snapshot = take(index.snapshot());
+        auto file = take(snapshot.file("t.pfw.gz"));
+        REQUIRE(file.has_value());
+        return {std::move(snapshot), std::move(*file)};
+    }
+};
+
+TEST_CASE("the metadata of an older build tells of a line left open") {
+    using Member = StoredMembers::Member;
+    struct Case {
+        dstd::Vector<Member> members;
+        std::uint64_t next;
+        bool is_open;
+    };
+    const Case cases[] = {
+        {{{0, 9, false}, {1, 9, true}}, 2, false},
+        {{{0, 9, false}, {1, 0, true}}, 2, true},
+        // Only the first empty member has the flag.
+        {{{0, 9, true}, {1, 0, true}, {2, 0, false}, {3, 0, false}}, 4, true},
+        {{{0, 9, true}, {1, 0, false}, {2, 0, false}}, 3, false},
+        // The numbers have a hole, or no number is known to come next.
+        {{{0, 9, false}, {1, 0, true}, {5, 0, false}}, 6, true},
+        {{{0, 9, true}, {1, 9, false}, {5, 0, false}}, 6, false},
+        {{{0, 9, false}, {1, 0, true}}, 0, true},
+        {{{0, 9, false}, {1, 0, true}}, 7, true},
+        {{{0, 9, true}, {1, 9, true}}, 0, false},
+    };
+    for (std::size_t i = 0; i < std::size(cases); ++i) {
+        CAPTURE(i);
+        const StoredMembers stored(cases[i].members, cases[i].next);
+        CHECK(stored.is_open() == cases[i].is_open);
+    }
+}
+
+TEST_CASE("the metadata of a file reads only its last members") {
+    using Member = StoredMembers::Member;
+    // A read of the damaged record would fail.
+    const Member closed[] = {{0, 9, true, true}, {1, 9, true}};
+    const Member open[] = {
+        {0, 9, false}, {1, 9, true, true}, {2, 0, true}, {3, 0, false}};
+    const StoredMembers of_closed(closed, 2);
+    CHECK_FALSE(
+        trace::index::members(of_closed.snapshot, of_closed.file).has_value());
+    CHECK_FALSE(of_closed.is_open());
+    CHECK(StoredMembers(open, 4).is_open());
+    // A damaged record that it needs is an error.
+    const Member last[] = {{0, 9, false}, {1, 0, true, true}};
+    const StoredMembers of_last(last, 2);
+    CHECK_FALSE(trace::index::file_metadata(of_last.snapshot, of_last.file)
+                    .has_value());
+}
+
 TEST_CASE("a FileBuild that is never committed leaves no trace") {
     OpenIndex fixture;
     auto& opened = fixture.opened;
@@ -921,17 +1022,10 @@ TEST_CASE("a FileGroup publishes a repeated path in order and counts files") {
     put_members(broken, 1);
     trace::index::put_chunk_statistics(broken, 0, {});
 
-    CHECK(dftu_utils_test::ok(
-              run_task(group.add(std::move(first), 0, key(plain))))
-              .empty());
-    CHECK(dftu_utils_test::ok(
-              run_task(group.add(std::move(second), 1, key(dotted))))
-              .empty());
-    CHECK(dftu_utils_test::ok(
-              run_task(group.add(std::move(third), 2, key(other))))
-              .empty());
-    CHECK(dftu_utils_test::ok(run_task(group.add(std::move(broken), 3, bad)))
-              .empty());
+    dftu_utils_test::ok(run_task(group.add(std::move(first), 0, key(plain))));
+    dftu_utils_test::ok(run_task(group.add(std::move(second), 1, key(dotted))));
+    dftu_utils_test::ok(run_task(group.add(std::move(third), 2, key(other))));
+    dftu_utils_test::ok(run_task(group.add(std::move(broken), 3, bad)));
     auto result = dftu_utils_test::ok(run_task(group.commit()));
 
     REQUIRE(result.failures.size() == 1);

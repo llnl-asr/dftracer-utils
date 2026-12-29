@@ -51,7 +51,7 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_plain_lines(
     }
     if (!carry.empty() &&
         is_line_in_range(line.line_number + 1, start_line, end_line)) {
-        co_yield dstd::Result<Line>(Line(carry, line.line_number + 1));
+        co_yield dstd::Result<Line>(Line(carry, line.line_number + 1, true));
     }
 }
 

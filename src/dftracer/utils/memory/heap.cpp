@@ -661,6 +661,10 @@ void* c_malloc(std::size_t size) noexcept {
     return try_allocate(size, alignof(std::max_align_t));
 }
 
+void* c_malloc_required(std::size_t size) noexcept {
+    return allocate(size, alignof(std::max_align_t));
+}
+
 void c_free(void* p) noexcept {
     if (p != nullptr) deallocate(p);
 }

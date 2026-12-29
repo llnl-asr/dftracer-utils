@@ -64,11 +64,19 @@ struct ParsedIndexJob : FileFolds {
     dstd::Path file_path;
     /// The members, windows and metadata are in the build already.
     bool members_written = false;
+    /// False once a write failed. One before fill_index_job() fails the job
+    /// there.
     bool success = true;
     /// Write only the bloom fold's tier; see IndexBuildBatchConfig::tier_only.
     bool tier_only = false;
-    /// An error that a write before fill_index_job() met fails the job there.
+    /// The text of the first failure, for a person: never the status.
     dstd::String error_message;
+
+    /// Keeps @p error as the failure of the job.
+    void fail(const dstd::Error& error) {
+        success = false;
+        error_message = dstd::String(error.message());
+    }
 };
 
 struct BatchWriterMetrics {
@@ -126,28 +134,27 @@ inline dstd::Result<void> fill_file_build(trace::index::FileBuild& build,
 /// to commit with the other builds of its group. The folds go once the build
 /// holds their data and `charge`, the file's meter or null, found the file
 /// within its budget with all of them held. The caller keeps the file's
-/// ticket until the build is staged. Returns false, with `job.error_message`
-/// set, when a write failed, also one before this, or the file is past its
-/// budget, and the build must not be committed.
+/// ticket until the build is staged. Returns `job.success`: false when a write
+/// failed, also one before this, or the file is past its budget, and the build
+/// must not be committed.
 inline bool fill_index_job(trace::index::FileBuild& build, ParsedIndexJob& job,
                            trace::index::FileCharge* charge = nullptr) {
-    dstd::String failure = job.error_message;
     auto filled =
-        failure.empty() ? fill_file_build(build, job) : dstd::Result<void>{};
+        job.success ? fill_file_build(build, job) : dstd::Result<void>{};
 #if DFTRACER_UTILS_TEST_PROBES
     if (const std::uint64_t n = g_final_stray_bytes.load(); n && job.intern)
         job.intern->get_or_insert(
             dstd::String(static_cast<std::size_t>(n), 's'));
 #endif
     // The last edge before the publish, while all of the file's state lives.
-    if (failure.empty() && filled && charge != nullptr) {
+    if (job.success && filled && charge != nullptr) {
         filled = charge->settle(0, "the final write");
         if (!filled) {
             charge->trim_idle();
             filled = charge->settle(0, "the final write");
         }
     }
-    if (!filled) failure = dstd::String(filled.error().message());
+    if (!filled) job.fail(filled.error());
     job.artifacts = {};
     job.bloom_fold.reset();
     job.rowset_fold.reset();
@@ -155,12 +162,10 @@ inline bool fill_index_job(trace::index::FileBuild& build, ParsedIndexJob& job,
     job.agg_fold.reset();
     job.plugin_builders.reset();
     job.intern.reset();
-    if (failure.empty()) return true;
-    job.success = false;
-    job.error_message = failure;
+    if (job.success) return true;
     DFTRACER_UTILS_LOG_ERROR(
         "Failed to write index for {}: {}; file dropped from index",
-        job.file_path, failure);
+        job.file_path, job.error_message);
     return false;
 }
 

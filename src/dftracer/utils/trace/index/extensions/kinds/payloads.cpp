@@ -143,9 +143,10 @@ dstd::Optional<CountsGranule> decode_counts(dstd::StringView bytes) {
     counts.observed = cursor.u64();
     if (cursor.u8() != 0) {
         const auto blob = cursor.blob_view();
+        if (blob.empty()) return dstd::nullopt;
         counts.compressed.emplace(blob.begin(), blob.end());
     }
-    if (cursor.failed()) return dstd::nullopt;
+    if (cursor.failed() || !cursor.eof()) return dstd::nullopt;
     return counts;
 }
 

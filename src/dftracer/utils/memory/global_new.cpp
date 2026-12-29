@@ -36,11 +36,6 @@ Pool& new_pool() {
     return memory::detail::allocate_at(size, align, new_pool(), site);
 }
 
-[[gnu::always_inline]] inline void* try_get(std::size_t size, std::size_t align,
-                                            void* site) noexcept {
-    return memory::detail::try_allocate_at(size, align, new_pool(), site);
-}
-
 // Runs after the shared libraries are initialized and before the executable's
 // static constructors, so the exit check runs before the libraries' static
 // destructors and after the executable's.
@@ -65,21 +60,24 @@ void* operator new[](std::size_t size, std::align_val_t align) {
     return get(size, static_cast<std::size_t>(align),
                __builtin_return_address(0));
 }
+// The nothrow forms end the process too: only third-party code calls them here,
+// and simdjson reports a refusal as bad JSON or an empty text. Code of ours
+// that has another way calls memory::detail::try_allocate.
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-    return try_get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
 }
 void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
-    return try_get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
 }
 void* operator new(std::size_t size, std::align_val_t align,
                    const std::nothrow_t&) noexcept {
-    return try_get(size, static_cast<std::size_t>(align),
-                   __builtin_return_address(0));
+    return get(size, static_cast<std::size_t>(align),
+               __builtin_return_address(0));
 }
 void* operator new[](std::size_t size, std::align_val_t align,
                      const std::nothrow_t&) noexcept {
-    return try_get(size, static_cast<std::size_t>(align),
-                   __builtin_return_address(0));
+    return get(size, static_cast<std::size_t>(align),
+               __builtin_return_address(0));
 }
 
 void operator delete(void* p) noexcept { memory::detail::deallocate(p); }

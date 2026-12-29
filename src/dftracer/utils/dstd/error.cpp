@@ -34,6 +34,9 @@ const StaticMessage* as_static(const void* context) noexcept {
         reinterpret_cast<std::uintptr_t>(context) & ~STATIC_TAG);
 }
 
+// Marks an error whose text had no memory. The condition gives its message.
+constexpr StaticMessage LOST_MESSAGE{0, ""};
+
 }  // namespace
 
 Error::Error() noexcept
@@ -75,6 +78,7 @@ StringView Error::message() const noexcept {
     if (context_ == nullptr) return {};
     if (is_static(context_)) {
         const StaticMessage* text = as_static(context_);
+        if (text == &LOST_MESSAGE) return condition_name(condition());
         return {text->text, text->length};
     }
     return {reinterpret_cast<const char*>(context_ + 1), context_->length};
@@ -95,7 +99,8 @@ ErrorAttachment* Error::attachment() const noexcept {
 
 const char* Error::c_str() const noexcept {
     if (context_ == nullptr) return "";
-    if (is_static(context_)) return as_static(context_)->text;
+    // A condition name is a literal, so it ends with a NUL too.
+    if (is_static(context_)) return message().data();
     return reinterpret_cast<const char*>(context_ + 1);
 }
 
@@ -108,20 +113,10 @@ String Error::format() const {
 }
 
 Error::Context* Error::make_context(StringView message) noexcept {
-    if (message.size() >
-        std::numeric_limits<std::size_t>::max() - sizeof(Context) - 1)
-        return nullptr;
-    const std::size_t size = sizeof(Context) + message.size() + 1;
-    void* block = memory::detail::try_allocate(size, alignof(Context));
-    if (block == nullptr) return nullptr;
-    auto* context = ::new (block) Context;
-    context->refs.store(1, std::memory_order_relaxed);
-    context->length = message.size();
-    context->capacity = message.size();
-    context->attachment = nullptr;
-    std::memcpy(reinterpret_cast<char*>(block) + sizeof(Context),
-                message.data(), message.size());
-    reinterpret_cast<char*>(block)[sizeof(Context) + message.size()] = '\0';
+    Context* const context = make_context_buffer(message.size());
+    if (context == nullptr) return lost_message();
+    std::memcpy(context_text(context), message.data(), message.size());
+    finish_context(context, message.size());
     return context;
 }
 
@@ -156,6 +151,10 @@ Error::Context* Error::make_static_context(
                   "the low pointer bit must be free for the static tag");
     return reinterpret_cast<Context*>(
         reinterpret_cast<std::uintptr_t>(message) | STATIC_TAG);
+}
+
+Error::Context* Error::lost_message() noexcept {
+    return make_static_context(&LOST_MESSAGE);
 }
 
 void Error::retain_context(Context* context) noexcept {

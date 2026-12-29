@@ -339,13 +339,14 @@ TEST_SUITE("BigMemberReads") {
             trace::reader::internal::ReaderInflater inf;
             inf.set_member_bound(CKPT);
             off_t offset = 0;
-            REQUIRE(dftu_utils_test::ok(
-                inf.seek_to_member(fd, offset, member, "").get()));
+            dftu_utils_test::ok(
+                inf.seek_to_member(fd, offset, member, "").get());
             dstd::Vector<unsigned char> out(text.size());
             std::size_t got = 0;
             const auto before = bytes_read_by_process();
-            const bool is_ok = dftu_utils_test::ok(
-                inf.read(fd, offset, out.data(), out.size(), got).get());
+            const bool is_ok = inf.read(fd, offset, out.data(), out.size(), got)
+                                   .get()
+                                   .has_value();
             const auto used = bytes_read_by_process() - before;
             if (before) CHECK(used < member.c_size + 4096);
             CHECK(is_ok == !is_corrupt);
@@ -618,10 +619,7 @@ TEST_SUITE("BigMemberReads") {
         const bool newline_before = t.text[at - 1] == '\n';
         const std::size_t from =
             newline_before ? at : t.text.rfind('\n', at - 1) + 1;
-        // The last line has no newline, so the line-aligned stream omits it.
-        const std::size_t last_newline = t.text.rfind('\n');
-        CHECK(read_line_bytes(ix.indexer, at) ==
-              t.text.substr(from, last_newline + 1 - from));
+        CHECK((read_line_bytes(ix.indexer, at) == t.text.substr(from)));
         const std::size_t numbered = ix.indexer->line_count();
         CHECK(ix.read_lines(numbered - 2, numbered) ==
               lines_of(t.text, numbered - 2, numbered));

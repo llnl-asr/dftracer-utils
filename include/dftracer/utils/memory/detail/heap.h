@@ -167,9 +167,13 @@ void return_thread_credit() noexcept;
  * @brief malloc and free for a C library that takes allocation hooks, such as
  * zlib-ng, zstd and libdeflate, so its memory is tracked like ours.
  *
- * c_malloc returns null when the memory is not available. c_free takes null.
+ * c_malloc returns null when the memory is not available, for a caller that has
+ * another way, such as a compressor whose data can stay as it is.
+ * c_malloc_required is allocate(), for a state that a read has no other way
+ * than, such as a decompressor. c_free takes a block of both, or null.
  */
 void* c_malloc(std::size_t size) noexcept;
+void* c_malloc_required(std::size_t size) noexcept;
 void c_free(void* p) noexcept;
 
 }  // namespace dftracer::utils::memory::detail

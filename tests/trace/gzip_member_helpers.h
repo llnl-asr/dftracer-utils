@@ -152,13 +152,13 @@ dftracer::utils::coro::CoroTask<bool> inflate_into(
     Sink& sink) {
     off_t offset = 0;
     auto initialize_result = co_await inf.initialize(fd, offset);
-    if (!initialize_result) co_return false;
+    if (!initialize_result.has_value()) co_return false;
     dftracer::utils::dstd::Vector<unsigned char> buf(1 << 20);
     while (true) {
         std::size_t n = 0;
         auto read_result =
             co_await inf.read(fd, offset, buf.data(), buf.size(), n);
-        if (!read_result) co_return false;
+        if (!read_result.has_value()) co_return false;
         if (n == 0) break;
         sink(buf.data(), n);
     }

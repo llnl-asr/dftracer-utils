@@ -186,7 +186,7 @@ coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_async(
     }
 
     auto read = co_await stream_cache_.get()->read_async(buffer, buffer_size);
-    if (!read.has_value()) co_return read.error();
+    if (!read.has_value()) co_return drop_stream(read.error());
     const std::size_t result = *read;
     DFTRACER_UTILS_LOG_DEBUG("GzipReader::read - returned {} bytes", result);
 
@@ -204,6 +204,11 @@ dstd::Result<void> GzipReader::use_stream(StreamType type, RangeType range,
     if (!new_stream.has_value()) return new_stream.error();
     stream_cache_.update(std::move(*new_stream), type, gz_path_, from, to);
     return {};
+}
+
+dstd::Error GzipReader::drop_stream(dstd::Error error) {
+    stream_cache_.clear();
+    return error;
 }
 
 coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_line_bytes_async(
@@ -224,7 +229,7 @@ coro::CoroTask<dstd::Result<std::size_t>> GzipReader::read_line_bytes_async(
     if (!cached.has_value()) co_return cached.error();
 
     auto read = co_await stream_cache_.get()->read_async(buffer, buffer_size);
-    if (!read.has_value()) co_return read.error();
+    if (!read.has_value()) co_return drop_stream(read.error());
     const std::size_t result = *read;
 
     // Update position for next potential read
@@ -255,7 +260,7 @@ coro::CoroTask<dstd::Result<dstd::String>> GzipReader::read_lines_async(
     while (!stream_cache_.get()->done()) {
         auto read = co_await stream_cache_.get()->read_async(buffer.data(),
                                                              buffer.size());
-        if (!read.has_value()) co_return read.error();
+        if (!read.has_value()) co_return drop_stream(read.error());
         const std::size_t bytes_read = *read;
         if (bytes_read == 0) break;
 
@@ -352,18 +357,25 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
         1;  // Track what line number start_bytes corresponds to
 
     if (range_type == RangeType::LineRange) {
-        // Convert line numbers to byte offsets using the member table
-        auto valid = validate_line_range(start, end, indexer_->line_count());
+        // Convert line numbers to byte offsets using the member table. The
+        // index gives no number to a last line that no newline ends, so only
+        // a range with no end reaches it.
+        const bool has_no_end = end == 0;
+        const std::size_t line_count = indexer_->line_count();
+        auto valid = has_no_end
+                         ? validate_line_range(start, start, line_count + 1)
+                         : validate_line_range(start, end, line_count);
         if (!valid.has_value()) return valid.error();
 
         // Members carry the same line bookkeeping as the old recovery
         // points, and their starts are decodable without a dictionary.
         auto members = indexer_->members();
 
-        std::size_t last_overlap_end = 0;
-        bool found_overlap = false;
+        std::size_t last_overlap_end = has_no_end ? indexer_->max_bytes() : 0;
+        bool found_overlap = has_no_end;
         for (const auto &member : members) {
-            if (member.first_line_num <= end && member.last_line_num >= start) {
+            if (!has_no_end && member.first_line_num <= end &&
+                member.last_line_num >= start) {
                 last_overlap_end = member.uc_offset + member.uc_size;
                 found_overlap = true;
             }
@@ -377,24 +389,17 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
                 "No member covers lines {}-{}, using full file: end_bytes={}",
                 start, end, end_bytes);
         } else {
-            // Members are line-aligned (each written member is a whole-line
-            // batch), so a member's uc_offset is the first byte of its
-            // first_line_num. Begin decoding at the member containing `start`
-            // and label the first decoded line as that member's first line;
-            // LineStream then drops [first_line_num, start) and serves
-            // [start, end]. Decoding from the containing member avoids
-            // re-inflating earlier members.
-            // A restart piece starts inside a line unless the byte before it is
-            // a newline, and then owns its lines from the next one on (the
-            // line it opens is `first_line_num`). It qualifies when the first
-            // line it owns whole is at or before `start`. One with no window
-            // does not.
+            // Decode from the last member that owns `start` whole, so earlier
+            // ones are not inflated again; LineStream drops the lines before
+            // `start`. A restart piece that opens inside a line owns its lines
+            // from the next one on, and one with no window cannot tell.
             bool found_start = false;
             std::size_t at = members.size();
             while (at > 0 && !found_start) {
                 --at;
                 const auto &member = members[at];
-                if (member.first_line_num > start) continue;
+                if (member.uc_size == 0 || member.first_line_num > start)
+                    continue;
                 std::size_t first_owned = member.first_line_num;
                 if (member.kind ==
                     trace::index::gzip::GzipRecordKind::Restart) {
@@ -403,6 +408,9 @@ dstd::Result<dstd::UniquePtr<ReaderStream>> GzipReader::stream(
                     if (window.empty()) continue;
                     if (window.back() != '\n') ++first_owned;
                     if (first_owned > start) continue;
+                } else if (member.opens_mid_line && first_owned == start) {
+                    // The line starts in an earlier member.
+                    continue;
                 }
                 start_bytes = member.uc_offset;
                 actual_start_line = first_owned;

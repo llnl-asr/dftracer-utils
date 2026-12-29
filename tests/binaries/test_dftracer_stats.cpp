@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -336,6 +337,55 @@ TEST_SUITE("DFTracerStats") {
         CHECK(snapshot(dstd::String(env.dir().str())) == before);
         for (const auto& [path, size] : before)
             CHECK(path.find("-cache") == dstd::String::npos);
+    }
+
+    TEST_CASE("a chunk without counts sends the name report to a scan") {
+        const auto binary = find_stats_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_stats");
+        dftu_utils_test::TestEnvironment env(0);
+        dstd::Map<dstd::String, std::uint64_t> names;
+        const auto member = [&](int events, auto name_of) {
+            dstd::String text;
+            for (int i = 0; i < events; ++i) {
+                const dstd::String name = name_of(i);
+                ++names[name];
+                dstd::fmt_append<
+                    "{\"id\":{},\"pid\":1,\"tid\":1,\"name\":\"{}\","
+                    "\"cat\":\"POSIX\",\"ph\":1,\"ts\":{},\"dur\":5}\n">(
+                    text, i, name, 1000 + i);
+            }
+            return gzip_member_helpers::gzip_member(text);
+        };
+        auto bytes = member(300, [](int) { return dstd::String("read"); });
+        // So many names that their counts pass the size cap of a chunk.
+        const dstd::String ids = gzip_member_helpers::hex_lines(100000, 1);
+        const std::size_t line_size = ids.find('\n') + 1;
+        const std::size_t id_start = ids.find(':') + 2;
+        const auto many = member(600, [&](int i) {
+            return dstd::String(dstd::StringView(ids).substr(
+                static_cast<std::size_t>(i) * line_size + id_start, 64));
+        });
+        bytes.insert(bytes.end(), many.begin(), many.end());
+        const dstd::Path trace = env.dir() / "t.pfw.gz";
+        dftu_utils_test::ok(dstd::fs::write_file(
+            trace, dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
+                                    bytes.size())));
+        trace::index::IndexerOptions options;
+        options.checkpoint_size = 4096;
+        dftu_utils_test::ok(
+            dftu_utils_test::ok(trace::index::Indexer::open(
+                                    {dftu_utils_test::cli_arg(trace)}, options))
+                .build());
+
+        const auto result = dftu_utils_test::run_tool_result(
+            binary,
+            {dftu_utils_test::cli_arg(trace), "--no-auto-index", "--report",
+             "names"},
+            dftu_utils_test::Capture::Stdout);
+        CHECK(result.exit_code == 0);
+        const auto counted = parse_counts(result.text);
+        CHECK(counted.size() == names.size());
+        CHECK((counted == names));
     }
 
     TEST_CASE("the detailed report counts only the selected events") {

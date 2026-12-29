@@ -17,7 +17,8 @@ std::atomic<std::uint64_t> CHECKSUM_STREAMS{0};
 
 void track_allocations(zng_stream& zs) noexcept {
     zs.zalloc = [](void*, unsigned items, unsigned size) -> void* {
-        return memory::detail::c_malloc(static_cast<std::size_t>(items) * size);
+        return memory::detail::c_malloc_required(
+            static_cast<std::size_t>(items) * size);
     };
     zs.zfree = [](void*, void* p) { memory::detail::c_free(p); };
     zs.opaque = nullptr;

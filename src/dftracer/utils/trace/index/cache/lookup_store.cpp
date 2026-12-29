@@ -58,9 +58,9 @@ dstd::Optional<std::uint64_t> lookup_signature(
     add(dstd::to_string(plan.record_schema->params_hash()));
     PlanSnapshots snaps;
     for (const auto* f : files_by_path(plan)) {
-        const trace::index::Snapshot* opened = snaps.open(*f);
-        if (!opened) return dstd::nullopt;
-        const trace::index::Snapshot& snapshot = *opened;
+        const auto opened = snaps.open(*f);
+        if (!opened.has_value() || *opened == nullptr) return dstd::nullopt;
+        const trace::index::Snapshot& snapshot = **opened;
         const dstd::String logical = fileio::get_logical_path(f->file_path);
         common::InputFileStat now;
         dftracer::utils::common::stat_input(f->file_path, now);

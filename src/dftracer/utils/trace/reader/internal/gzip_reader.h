@@ -59,6 +59,10 @@ class GzipReader : public Reader {
     dstd::String format_name() const override;
 
    private:
+    /// Gives @p error back. The stream that failed is lost: its position is
+    /// not that of its last bytes.
+    dstd::Error drop_stream(dstd::Error error);
+
     dstd::Result<void> use_stream(StreamType type, RangeType range,
                                   std::size_t from, std::size_t to);
 

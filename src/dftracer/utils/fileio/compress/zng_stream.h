@@ -12,8 +12,8 @@ namespace dftracer::utils::fileio::compress {
 /// or gzip format) makes zlib-ng verify the checksum itself, and the open is
 /// counted in zlib_checksum_streams_opened(), a raw stream is not. The first
 /// call also runs zlib-ng's one-time CPU-feature init before concurrent use.
-/// The stream allocates through memory::detail::c_malloc, so its state is
-/// tracked.
+/// The stream allocates through memory::detail::c_malloc_required, so its state
+/// is tracked and never refused.
 std::int32_t open_inflate_stream(zng_stream& zs, int window_bits);
 
 /// Runs zng_inflate, zng_inflateReset or zng_inflateEnd on a stream from

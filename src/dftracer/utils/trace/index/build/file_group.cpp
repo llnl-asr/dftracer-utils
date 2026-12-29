@@ -7,8 +7,9 @@
 
 namespace dftracer::utils::trace::index::build {
 
-coro::CoroTask<dstd::String> FileGroup::add(FileBuild build, std::size_t tag,
-                                            dstd::String path) {
+coro::CoroTask<dstd::Result<void>> FileGroup::add(FileBuild build,
+                                                  std::size_t tag,
+                                                  dstd::String path) {
     bool repeated = false;
     for (const Entry& entry : entries_)
         repeated = repeated || entry.path == path;
@@ -16,10 +17,10 @@ coro::CoroTask<dstd::String> FileGroup::add(FileBuild build, std::size_t tag,
     auto held = co_await claim(build);
     auto staged = co_await held->stage();
     held.reset();
-    if (!staged) co_return dstd::String(staged.error().message());
+    if (!staged) co_return staged.error();
     builds_.push_back(std::move(build));
     entries_.push_back(Entry{tag, std::move(path)});
-    co_return dstd::String();
+    co_return dstd::Result<void>{};
 }
 
 coro::CoroTask<void> FileGroup::publish() {

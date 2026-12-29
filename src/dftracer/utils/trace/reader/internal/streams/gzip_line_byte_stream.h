@@ -64,15 +64,25 @@ class GzipLineByteStream : public GzipStream {
 
     coro::CoroTask<dstd::Result<std::size_t>> find_line_start(
         std::size_t target_start) {
+        if ((open_at_earlier_piece_ || extend_to_line_boundary_) &&
+            member_.opens_mid_line)
+            mid_line_start_ = true;
+
         // Unless asked for the line under the target, a piece that starts
         // inside a line owns its lines from the first newline on: the caller
         // counts lines from there, or the piece before finishes the line.
         if (mid_line_start_ && !open_at_earlier_piece_) {
-            const std::size_t first = co_await first_line_start_after_anchor();
+            std::size_t past = 0;
+            auto searched = co_await first_line_start_after_anchor(past);
+            if (!searched.has_value()) co_return searched.error();
+            const std::size_t first = *searched;
+            // A restart decodes the whole piece again.
+            if (target_start < first && inflater_.unread(past)) co_return first;
             auto restarted = co_await restart_compression();
             if (!restarted.has_value()) co_return restarted.error();
             if (target_start < first) {
-                if (first > seek_anchor_offset()) co_await skip(first);
+                auto skipped = co_await skip(first);
+                if (!skipped.has_value()) co_return skipped.error();
                 co_return first;
             }
         }
@@ -91,15 +101,12 @@ class GzipLineByteStream : public GzipStream {
             bool found = false;
             while (current_pos < target_start) {
                 std::size_t got = 0;
-                const bool read_ok = co_await inflater_.read(
+                auto read = co_await inflater_.read(
                     fd_.native_handle(), file_offset_,
                     reinterpret_cast<unsigned char *>(buffer_.data()),
                     std::min(buffer_.size(), target_start - current_pos), got);
-                if (!read_ok) {
-                    co_return reader_error<ReaderErrorType::CompressionError,
-                                           "gzip decode failed mid-stream at "
-                                           "position {}">(current_pos);
-                }
+                if (!read.has_value())
+                    co_return inflate_error(read.error(), current_pos);
                 if (got == 0) break;
                 for (std::size_t i = got; i > 0; --i) {
                     if (buffer_[i - 1] == '\n') {
@@ -119,15 +126,14 @@ class GzipLineByteStream : public GzipStream {
             }
             auto restarted = co_await restart_compression();
             if (!restarted.has_value()) co_return restarted.error();
-            mid_line_start_ = piece_starts_mid_line();
+            mid_line_start_ = member_.opens_mid_line || piece_starts_mid_line();
             actual_start = seek_anchor_offset();
         }
 
         auto restarted = co_await restart_compression();
         if (!restarted.has_value()) co_return restarted.error();
-        if (actual_start > seek_anchor_offset()) {
-            co_await skip(actual_start);
-        }
+        auto skipped = co_await skip(actual_start);
+        if (!skipped.has_value()) co_return skipped.error();
 
         co_return actual_start;
     }
@@ -135,22 +141,26 @@ class GzipLineByteStream : public GzipStream {
    private:
     /// Uncompressed offset just past the first newline of the piece the
     /// stream sits at, read from its start. The end of the file when there is
-    /// none. Leaves the stream past that data, so the caller restarts it.
-    coro::CoroTask<std::size_t> first_line_start_after_anchor() {
+    /// none. Leaves the stream `past` bytes after that offset.
+    coro::CoroTask<dstd::Result<std::size_t>> first_line_start_after_anchor(
+        std::size_t &past) {
         std::size_t pos = seek_anchor_offset();
         alignas(DFTRACER_UTILS_OPTIMAL_ALIGNMENT) unsigned char
             chunk[SEARCH_BUFFER_SIZE];
         while (pos < max_file_bytes_) {
             std::size_t got = 0;
-            const bool ok = co_await inflater_.read(
+            auto read = co_await inflater_.read(
                 fd_.native_handle(), file_offset_, chunk, sizeof(chunk), got);
-            if (!ok || got == 0) break;
+            if (!read.has_value()) co_return inflate_error(read.error(), pos);
+            if (got == 0) co_return ended_early(pos);
             const void *nl = std::memchr(chunk, '\n', got);
             if (nl) {
-                co_return pos +
+                const std::size_t used =
                     static_cast<std::size_t>(
                         static_cast<const unsigned char *>(nl) - chunk) +
                     1;
+                past = got - used;
+                co_return pos + used;
             }
             pos += got;
         }
@@ -179,12 +189,15 @@ class GzipLineByteStream : public GzipStream {
                         max_file_bytes_ - current_position_);
                     std::size_t to_read = std::min(buffer_.size() - total, cap);
                     std::size_t got = 0;
-                    bool ok = co_await inflater_.read(
+                    auto read = co_await inflater_.read(
                         fd_.native_handle(), file_offset_,
                         reinterpret_cast<unsigned char *>(buffer_.data() +
                                                           total),
                         to_read, got);
-                    if (!ok || got == 0) break;
+                    if (!read.has_value())
+                        co_return inflate_error(read.error(),
+                                                current_position_);
+                    if (got == 0) co_return ended_early(current_position_);
                     current_position_ += got;
                     for (std::size_t i = total; i < total + got; ++i) {
                         if (buffer_[i] == '\n') {
@@ -194,13 +207,12 @@ class GzipLineByteStream : public GzipStream {
                     }
                     total += got;
                 }
+                // The last line of the file may have no newline.
+                if (emit == 0) emit = total;
                 partial_line_buffer_.clear();
                 is_finished_ = true;
-                if (emit > 0) {
-                    bytes_returned_ += emit;
-                    co_return emit;
-                }
-                co_return std::size_t{0};
+                bytes_returned_ += emit;
+                co_return emit;
             }
             is_finished_ = true;
             co_return std::size_t{0};
@@ -224,20 +236,17 @@ class GzipLineByteStream : public GzipStream {
 
         std::size_t bytes_read = 0;
         if (bytes_to_read > 0) {
-            bool status =
+            auto read =
                 co_await inflater_.read(fd_.native_handle(), file_offset_,
                                         reinterpret_cast<unsigned char *>(
                                             buffer_.data() + partial_size),
                                         bytes_to_read, bytes_read);
 
-            // A decode failure must not pass for clean EOF (which would
-            // silently drop the rest of the file).
-            if (!status) {
-                co_return reader_error<ReaderErrorType::CompressionError,
-                                       "gzip decode failed mid-stream at "
-                                       "position {}">(current_position_);
-            }
+            if (!read.has_value())
+                co_return inflate_error(read.error(), current_position_);
             if (bytes_read == 0) {
+                if (current_position_ < max_file_bytes_)
+                    co_return ended_early(current_position_);
                 is_finished_ = true;
                 co_return std::size_t{0};
             }

@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -22,10 +23,13 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/prune_candidates.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -207,7 +211,7 @@ TEST_SUITE("summaries") {
             const auto stored = kinds::decode_counts(payload);
             REQUIRE(stored.has_value());
             REQUIRE(stored->compressed.has_value());
-            const auto map = CountsBuilder::decompress(
+            const auto map = *CountsBuilder::decompress(
                 stored->compressed->data(), stored->compressed->size());
 
             auto listed = leaf(ExtensionOp::NotIn, {});
@@ -235,6 +239,130 @@ TEST_SUITE("summaries") {
         REQUIRE(b->add(Series::flat(TypeId::Float64, &two, 1)));
         CHECK(!may(counts, TypeId::Float64,
                    leaf(ExtensionOp::Ne, double_value(2.0)), payload_of(*b)));
+    }
+
+    TEST_CASE("counts with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        const std::int64_t ints[] = {10, 20, 30};
+        const CountsSummary counts(4096, 0);
+        const auto payload =
+            granule_payload(counts, Series::flat_i64(ints, 3), true);
+        const FallibleRefused refused(std::size_t{16} << 20);
+        REQUIRE(refused.holds());
+        expect_may(counts, payload, ExtensionOp::Eq, int_value(30), true);
+        expect_may(counts, payload, ExtensionOp::Eq, int_value(31), false);
+    }
+
+    TEST_CASE("counts are read in the fatal room") {
+        const auto child =
+            fresh_process::run("counts with no fallible room", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
+    }
+
+    TEST_CASE("damaged counts prove nothing") {
+        const std::int64_t ints[] = {10, 20, 30};
+        const CountsSummary counts(4096, 0);
+        CountsBuilder builder;
+        builder.add_i64(ints);
+        const auto blob = builder.compress(4096);
+        REQUIRE(blob.has_value());
+        const auto absent_may_match = [&](dstd::StringView payload) {
+            return may(counts, TypeId::Int64,
+                       leaf(ExtensionOp::Eq, int_value(31)), payload);
+        };
+        const auto stored = [](dstd::Vector<std::uint8_t> bytes) {
+            return kinds::encode_counts({3, std::move(bytes)});
+        };
+        REQUIRE_FALSE(absent_may_match(stored(*blob)));
+
+        CHECK(absent_may_match(stored(*blob) + "x"));
+        CHECK(absent_may_match(stored({})));
+        for (const std::size_t size : {std::size_t{3}, std::size_t{4},
+                                       blob->size() / 2, blob->size() - 1}) {
+            CAPTURE(size);
+            CHECK(absent_may_match(
+                stored({blob->begin(), blob->begin() + size})));
+        }
+        auto longer = *blob;
+        longer.push_back(0);
+        CHECK(absent_may_match(stored(longer)));
+        auto flipped = *blob;
+        flipped[flipped.size() / 2] ^= 0xFF;
+        CHECK(absent_may_match(stored(flipped)));
+    }
+
+    TEST_CASE("the entries of counts are read whole or not at all") {
+        const std::int64_t ints[] = {10, 20, 30};
+        CountsBuilder builder;
+        builder.add_i64(ints);
+        const auto raw = builder.serialize();
+        const auto read = [](dstd::Span<const std::uint8_t> bytes) {
+            return CountsBuilder::deserialize(bytes.data(), bytes.size());
+        };
+        REQUIRE(read(raw).has_value());
+        CHECK(read(raw)->size() == 3);
+        for (std::size_t size = 0; size < raw.size(); ++size) {
+            CAPTURE(size);
+            CHECK_FALSE(read({raw.begin(), raw.begin() + size}).has_value());
+        }
+        auto longer = raw;
+        longer.push_back(0);
+        CHECK_FALSE(read(longer).has_value());
+        // Three entries, two of them for one key.
+        const auto twice = [&] {
+            auto bytes = raw;
+            constexpr std::size_t ENTRY_BYTES = 2 + 2 + 8;
+            std::copy_n(bytes.begin() + 4, ENTRY_BYTES,
+                        bytes.begin() + 4 + ENTRY_BYTES);
+            return bytes;
+        }();
+        CHECK_FALSE(read(twice).has_value());
+        CHECK(read(twice).error() == CountsError::Damaged);
+        // The writer stores no counts that count nothing.
+        const std::uint8_t none[] = {0, 0, 0, 0};
+        REQUIRE_FALSE(read(none).has_value());
+        CHECK(read(none).error() == CountsError::Damaged);
+    }
+
+    TEST_CASE("counts with a cut value are of no use but not damaged") {
+        const dstd::String cut(0xFFFF, 'a');
+        CountsBuilder builder;
+        builder.add_text(cut + "1");
+        builder.add_text(cut + "2");
+        builder.add_text("short");
+        const auto raw = builder.serialize();
+        const auto read = CountsBuilder::deserialize(raw.data(), raw.size());
+        REQUIRE_FALSE(read.has_value());
+        CHECK(read.error() == CountsError::CutValue);
+    }
+
+    TEST_CASE("a value too long for its length field leaves no counts") {
+        const dstd::String longest(0xFFFE, 'a');
+        CountsBuilder kept;
+        kept.add_text(longest);
+        CHECK(kept.compress(4096).has_value());
+        CountsBuilder dropped;
+        dropped.add_text(longest + "a");
+        CHECK_FALSE(dropped.compress(4096).has_value());
+    }
+
+    TEST_CASE("counts of a forged size under a limit" * doctest::skip()) {
+        fresh_process::announce();
+        const CountsSummary counts(4096, 0);
+        const std::int64_t ints[] = {10};
+        CountsBuilder builder;
+        builder.add_i64(ints);
+        auto blob = *builder.compress(4096);
+        std::fill_n(blob.begin(), 4, std::uint8_t{0xFF});
+        const auto payload = kinds::encode_counts({1, std::move(blob)});
+        const FallibleRefused limit(std::size_t{16} << 20);
+        expect_may(counts, payload, ExtensionOp::Eq, int_value(31), true);
+    }
+
+    TEST_CASE("a forged size of counts asks for no memory") {
+        const auto child =
+            fresh_process::run("counts of a forged size under a limit", 60000);
+        CHECK_MESSAGE(child.ok(), child.output);
     }
 
     TEST_CASE("a number leaf probes the text of a string path") {

@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -13,6 +14,7 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/runtime/io/io.h>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -20,6 +22,14 @@
 #include <cstring>
 
 namespace dftracer::utils::fileio::compress {
+
+/// The error of a read that gave `n` where the file has more bytes.
+inline dstd::Error read_failure(ssize_t n) {
+    if (n == 0)
+        return dstd::Error(common::ErrorCode::Io,
+                           "the file got shorter while it was read");
+    return dstd::internal::errno_error(static_cast<int>(-n), "read");
+}
 
 /// Yields each gzip member's decompressed bytes in order, as a string_view into
 /// a reused buffer valid until the next step. A member over `stream_above`
@@ -169,9 +179,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                 fd, comp.get() + tail, want, next_read);
             if (n <= 0) {
                 {
-                    co_yield dstd::Result<dstd::StringView>(common::make_error(
-                        common::ErrorCode::Io,
-                        "read error while decoding gzip member"));
+                    co_yield dstd::Result<dstd::StringView>(read_failure(n));
                     co_return;
                 }
             }
@@ -210,9 +218,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                     if (n <= 0) {
                         {
                             co_yield dstd::Result<dstd::StringView>(
-                                common::make_error(
-                                    common::ErrorCode::Io,
-                                    "read error while decoding gzip member"));
+                                read_failure(n));
                             co_return;
                         }
                     }

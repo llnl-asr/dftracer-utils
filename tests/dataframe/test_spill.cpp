@@ -615,7 +615,7 @@ TEST_SUITE("spill") {
 }
 
 // A plan of three rows in a process with a budget of 3 MiB and no runtime.
-LazyFrame first_plan() {
+static LazyFrame first_plan() {
     fresh_process::announce();
     const dstd::Vector<std::int64_t> rows{1, 2, 3};
     DataFrame frame;

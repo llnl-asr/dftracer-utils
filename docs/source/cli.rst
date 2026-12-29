@@ -994,9 +994,12 @@ dftracer_genesis_gen_dist
 - ``--memory-budget <bytes>``: Most memory the tool holds (default ``0``: ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the memory available to the process, which respects a cgroup limit). Accepts units such as ``64GB``; must be at least 64 MB when set. Calls beyond the budget are written to ``DFTRACER_UTILS_SPILL_DIR``.
   When it is unset, the tool takes the first of these that it finds:
 
-  1. the writable node-local disk mount with the most free space, never RAM-backed or network
-  2. a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local disk
-  3. the system temp directory or ``~/.cache/dftracer-utils/spill``, when not RAM-backed
+  1. the temp folder of the job (``FLUX_JOB_TMPDIR``, then ``TMPDIR`` unless it is ``/tmp``), when not RAM-backed
+  2. the writable node-local disk mount with the most free space, never RAM-backed or network
+  3. a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local disk
+  4. the system temp directory, when not RAM-backed
+  5. ``.dftracer-utils-spill`` in a working directory on a parallel or network file system
+  6. ``~/.cache/dftracer-utils/spill``, when not RAM-backed
 
   A RAM-backed directory is never used, so with none of these the run fails and names the variable
 

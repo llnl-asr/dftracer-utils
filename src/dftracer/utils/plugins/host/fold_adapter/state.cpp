@@ -38,19 +38,18 @@ dstd::Result<dstd::PathView> SpillDir::path() {
     return dir_->path().view();
 }
 
-void SpillDir::charge(std::uint64_t bytes) noexcept {
-    if (dir_) dir_->charge().add(bytes);
-}
-
 dstd::Result<void> StateAccum::write_run(dstd::StringView blob) {
     if (!dir_) dir_ = dstd::make_shared<SpillDir>();
     const auto dir = dir_->path();
     if (!dir) return dir.error();
     dstd::Path path = *dir / dstd::fmt<"run_{}.bin">(runs_.size());
+    if (auto taken = dir_->charge().admit(blob.size(), blob.size()); !taken)
+        return taken;
     const auto wrote = dstd::fs::write_file(path, blob);
-    if (!wrote)
+    if (!wrote) {
+        dir_->charge().release(blob.size());
         return common::spill_error("write a file in", *dir, wrote.error());
-    dir_->charge(blob.size());
+    }
     runs_.push_back({std::move(path), blob.size()});
     return {};
 }

@@ -4,15 +4,20 @@
 #include <dftracer/utils/common/scratch.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
+#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
+#include <working_directory.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -23,20 +28,6 @@ const int g_force_scratch = [] {
     setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
     return 0;
 }();
-
-class WorkingDirectory {
-   public:
-    explicit WorkingDirectory(const dstd::Path& path)
-        : before_(dstd::fs::current_path().value()) {
-        REQUIRE(::chdir(path.c_str()) == 0);
-    }
-    WorkingDirectory(const WorkingDirectory&) = delete;
-    WorkingDirectory& operator=(const WorkingDirectory&) = delete;
-    ~WorkingDirectory() { CHECK(::chdir(before_.c_str()) == 0); }
-
-   private:
-    dstd::Path before_;
-};
 }  // namespace
 
 TEST_CASE("filesystem_kind classifies the root filesystem") {
@@ -155,7 +146,7 @@ TEST_CASE("ScratchSession creates and cleans up its directory") {
 
 TEST_CASE("an off word for the scratch root turns scratch off") {
     const dftu_utils_test::ScopedTestDir dir("dftu_scratch_off");
-    const WorkingDirectory in_dir(dir.path());
+    const dftu_utils_test::WorkingDirectory in_dir(dir.path());
     for (const char* off : {"off", "none", "0", "false", "OFF"}) {
         CAPTURE(off);
         setenv("DFTRACER_UTILS_INDEX_SCRATCH", off, 1);
@@ -176,6 +167,69 @@ TEST_CASE("ScratchSession release keeps the directory") {
     }
     CHECK(dstd::fs::exists(dir).value());
     dstd::fs::remove_all(dir).discard();
+}
+
+TEST_CASE("a scratch session removes what dead processes of this host left") {
+    const dftu_utils_test::ScopedTestDir dir("dftu_scratch_sweep");
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dir.path().c_str(), 1);
+    const dstd::Path first = common::ScratchSession().dir();
+    REQUIRE_FALSE(first.empty());
+    // <user folder>/index_<host>_<pid>_<number>
+    const dstd::String own = dstd::fmt<"_{}_">(::getpid());
+    const dstd::StringView name = first.view().filename();
+    const std::size_t at = name.rfind(own);
+    REQUIRE(at != dstd::StringView::npos);
+    const dstd::StringView host = name.substr(0, at);
+    const dstd::PathView mine = first.view().parent();
+    const dstd::Path dead = mine / dstd::fmt<"{}_2147483646_0">(host);
+    const dstd::Path live = mine / dstd::fmt<"{}_{}_0">(host, ::getppid());
+    const dstd::Path other = mine / "index_otherhost_2147483646_0";
+    for (const dstd::Path* left : {&dead, &live, &other})
+        REQUIRE(dstd::fs::create_directories(*left / "sub").has_value());
+    CHECK(common::ScratchSession().valid());
+    CHECK_FALSE(dstd::fs::exists(dead).value());
+    CHECK(dstd::fs::exists(live).value());
+    CHECK(dstd::fs::exists(other).value());
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+}
+
+TEST_CASE("a dead build leaves its space to one that needs it") {
+    const dftu_utils_test::ScopedTestDir dir("dftu_scratch_full");
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dir.path().c_str(), 1);
+    const dstd::Path first = common::ScratchSession().dir();
+    const dstd::String own = dstd::fmt<"_{}_">(::getpid());
+    const dstd::StringView name = first.view().filename();
+    REQUIRE(name.rfind(own) != dstd::StringView::npos);
+    const dstd::Path dead =
+        first.view().parent() /
+        dstd::fmt<"{}_2147483646_0">(name.substr(0, name.rfind(own)));
+    REQUIRE(dstd::fs::create_directories(dead).has_value());
+    // More than any disk has free.
+    CHECK_FALSE(common::ScratchSession(std::uint64_t{1} << 62).valid());
+    CHECK_FALSE(dstd::fs::exists(dead).value());
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+}
+
+TEST_CASE("a scratch session is of the process and folder that made it") {
+    const dftu_utils_test::ScopedTestDir dir("dftu_scratch_fork");
+    const dftu_utils_test::WorkingDirectory in_dir(dir.path());
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "here", 1);
+    dstd::Optional<common::ScratchSession> session(std::in_place);
+    REQUIRE(session->valid());
+    CHECK(session->dir().view().is_absolute());
+    const dstd::Path made = session->dir();
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        session.reset();
+        ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(dstd::fs::exists(made).value());
+    session.reset();
+    CHECK_FALSE(dstd::fs::exists(made).value());
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
 }
 
 TEST_CASE("should_stage honors the never override") {

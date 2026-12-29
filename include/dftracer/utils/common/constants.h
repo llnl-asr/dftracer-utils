@@ -12,9 +12,15 @@ namespace dftracer::utils::common::constants {
 
 /// Finished tasks a runtime keeps for progress.
 inline constexpr std::size_t TASK_HISTORY_LIMIT = 1024;
-/// Directory that holds every spill file; when unset or empty, a writable
-/// node-local disk mount, else the system temp directory (spill_dir()).
+/// Directory that holds every spill file; when unset or empty, the temp
+/// directory of the job, else a writable node-local disk mount (spill_dir()).
 inline constexpr const char* SPILL_DIR_ENV = "DFTRACER_UTILS_SPILL_DIR";
+/// Where spill writes stop with an error: a share ("80%") of the space that was
+/// free when this process began to spill to the directory with no spill byte
+/// held in it, whoever takes it, a byte size ("500GB") for the live spill files
+/// of this process, or "none".
+inline constexpr const char* SPILL_LIMIT_ENV = "DFTRACER_UTILS_SPILL_LIMIT";
+inline constexpr const char* DEFAULT_SPILL_LIMIT = "80%";
 /// "off" or "0" stores spilled morsels raw, "on", "1" or "zstd" compresses each
 /// one with zstd level 1 (stored raw when that does not shrink it), and unset,
 /// "auto" or any other value compresses only when the spill file is on a

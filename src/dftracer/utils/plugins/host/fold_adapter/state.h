@@ -26,8 +26,8 @@ class SpillDir {
 
     /// The directory, created on first use, or the error of its creation.
     dstd::Result<dstd::PathView> path();
-    /// Charge `bytes` written to a file in the directory to the spill gauge.
-    void charge(std::uint64_t bytes) noexcept;
+    /// The charge of the directory, once path() has made it.
+    common::SpillCharge& charge() const noexcept { return dir_->charge(); }
 
    private:
     dstd::Optional<dftracer::utils::common::ScopedSpillSubdir> dir_;

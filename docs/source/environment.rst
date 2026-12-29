@@ -157,18 +157,33 @@ Memory and kernels
      - Default
      - Effect
    * - ``DFTRACER_UTILS_SPILL_DIR``
-     - a node-local disk
+     - the temp folder of the job, else a node-local disk
      - Directory for every spill file of a collect, sort, group-by, join,
-       window or plugin state. When it is unset the writable node-local disk
-       mount with the most free space is used (never RAM-backed or network),
-       else the system temp directory or ``~/.cache/dftracer-utils/spill``,
-       whichever is writable and not RAM-backed (a network file system
-       qualifies). A RAM-backed directory is never chosen: with nothing else
-       usable, or a set directory that cannot be created or written, the run
-       fails. Each query makes a ``dftu_lazy_<host>_<pid>_<random>``
+       window or plugin state. When it is unset the first of these that is
+       writable and not RAM-backed is used:
+
+       #. ``FLUX_JOB_TMPDIR``, then ``TMPDIR``.
+          ``TMPDIR`` does not count here when it is ``/tmp``, which many login shells set, or the folder that macOS sets itself.
+       #. The node-local disk mount with the most free space.
+       #. The system temp directory.
+       #. ``.dftracer-utils-spill`` in the working directory, when that is on a parallel or network file system.
+          It is removed at the end when it is empty.
+       #. ``~/.cache/dftracer-utils/spill``.
+
+       With none of them usable, or a set directory that cannot be created or
+       written, the run fails. Each query makes a ``dftu_lazy_<host>_<pid>_<random>``
        directory in it and removes it when it ends; the first query of a
        process also removes such directories of the same host left by processes that no
        longer exist. See :doc:`guides/runtime/memory-budget`.
+   * - ``DFTRACER_UTILS_SPILL_LIMIT``
+     - ``80%``
+     - Where spill writes stop with an error, before the disk is full.
+       A percentage is of the space that was free when the process began to spill.
+       It starts again from the free space of that moment when the process holds no spill files, so a notebook or a server goes on after other programs filled the disk.
+       The free space is read again while the process writes, so what other programs take counts too: at ``80%`` the last 20% stay free.
+       A byte size such as ``500GB`` is the most that the spill files of this process may hold at once.
+       ``none`` writes until the disk is full.
+       Any other value, and ``0``, is an error that names the variable.
    * - ``DFTRACER_UTILS_SPILL_COMPRESS``
      - ``auto``
      - ``on``, ``1`` or ``zstd`` compresses every spilled morsel with zstd
@@ -270,6 +285,7 @@ Memory and kernels
          It can trail the true peak by that much.
 
        Both ``heap_peak`` and ``used_peak`` are ``0`` on the system backend.
+       A line ``dftracer-utils memory: spill live=... written=...`` comes before it, with the bytes of the spill files at exit and of all that writes ever got room for, also those of a write that failed.
        The report works with the exit check on or off.
    * - ``DFTRACER_UTILS_STRING_PREDICATE``
      - ``auto``
@@ -383,7 +399,8 @@ Index storage and indexing
      - auto-detected best local mount
      - Forces the scratch staging root. A path is used directly (validated
        writable and roomy); ``off``, ``none``, ``0``, or ``false`` disables
-       scratch staging entirely.
+       scratch staging entirely. Each build uses a directory of its own there,
+       and a new one removes those that killed processes of the same host left.
    * - ``DFTRACER_UTILS_INDEX_STAGE``
      - stage only for network destinations
      - Controls when an index build stages to local scratch before publishing

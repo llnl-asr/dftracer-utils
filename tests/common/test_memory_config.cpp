@@ -97,6 +97,21 @@ TEST_CASE("a bad value is refused and names its variable") {
     }
 }
 
+TEST_CASE("child: configure with a bad spill limit" * doctest::skip()) {
+    fresh_process::announce();
+    const auto configured = common::configure_memory_from_env();
+    REQUIRE_FALSE(configured.has_value());
+    CHECK(configured.error().is_code(common::ErrorCode::InvalidArgument));
+    CHECK(configured.error().message().find(
+              common::constants::SPILL_LIMIT_ENV) != dstd::String::npos);
+}
+
+TEST_CASE("a bad spill limit is refused before the first spill") {
+    const dftu_utils_test::ScopedEnv var(common::constants::SPILL_LIMIT_ENV,
+                                         "lots");
+    CHECK(fresh_process::run("child: configure with a bad spill limit").ok());
+}
+
 TEST_CASE("memory statuses map to error codes") {
     static_assert(common::error_code_of(memory::Status::OverBudget) ==
                   dftracer::utils::common::ErrorCode::MemoryBudgetExceeded);

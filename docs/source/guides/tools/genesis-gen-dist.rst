@@ -101,19 +101,21 @@ The ``run`` and ``func`` records go to ``<output>.head`` while the runs are writ
 They are appended to the output when it closes.
 
 The temporary file goes to ``DFTRACER_UTILS_SPILL_DIR`` when it is set. When it
-is not, the tool picks the writable node-local disk mount with the most free
-space, never a RAM-backed or network one. When no mount root is writable by
+is not, the tool takes the temp folder of the job (``FLUX_JOB_TMPDIR``, then
+``TMPDIR`` unless it is ``/tmp``), else the writable node-local disk mount with
+the most free space, never a RAM-backed or network one. When no mount root is writable by
 you, it uses a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local
 disk.
-Then it tries the system temp directory or ``~/.cache/dftracer-utils/spill`` if
-that is not RAM-backed (a network file system qualifies).
+Then it tries the system temp directory, ``.dftracer-utils-spill`` in a working
+directory on a parallel or network file system and
+``~/.cache/dftracer-utils/spill``, each if it is not RAM-backed.
 
 It never spills to a RAM-backed directory, where the spilled data would stay in
 memory.
 When nothing else is writable, the first spill fails with an error that names
 ``DFTRACER_UTILS_SPILL_DIR``.
 A node without a local disk (most diskless HPC compute nodes) needs the
-variable set to a parallel file system.
+variable set to a parallel file system, or a run from a directory on one.
 The file is removed as soon as it is created, so nothing is left behind.
 
 .. code-block:: bash

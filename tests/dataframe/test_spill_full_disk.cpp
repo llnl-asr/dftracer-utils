@@ -9,13 +9,17 @@
 #include <dataframe/morsel_stream.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
-#include <dftracer/utils/dstd/file_probe.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
@@ -24,8 +28,11 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <disk_room.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
+#include <small_files.h>
+#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -36,6 +43,7 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftu_utils_test::DiskRoom;
 using dftu_utils_test::ok;
 
 namespace {
@@ -43,16 +51,6 @@ namespace {
 constexpr std::int64_t ROWS = 8'000;
 constexpr std::int64_t MORSEL = 200;
 constexpr std::uint64_t BUDGET = 32 << 10;
-
-// The writes of this guard's life take `bytes` in all.
-struct DiskRoom {
-    explicit DiskRoom(std::int64_t bytes) {
-        dstd::detail::set_disk_room(bytes);
-    }
-    ~DiskRoom() { dstd::detail::set_disk_room(-1); }
-    DiskRoom(const DiskRoom&) = delete;
-    DiskRoom& operator=(const DiskRoom&) = delete;
-};
 
 struct SpillDir {
     dstd::TempDir dir;
@@ -236,12 +234,238 @@ TEST_CASE("a full disk is the error of each step that spills") {
     }
 }
 
+TEST_CASE("the spill limit is the error of each step that spills") {
+    const DataFrame df = input();
+    const auto check = [](const dstd::Error& error, const SpillDir& dir) {
+        const dstd::String text(error.message());
+        INFO("error " << dstd::StringView(text));
+        CHECK(error.is(dstd::Condition::NoSpace));
+        CHECK(text.find("DFTRACER_UTILS_SPILL_LIMIT=4KB") !=
+              dstd::String::npos);
+        CHECK(text.find(dir.dir.path().str()) != dstd::String::npos);
+        CHECK(text.find(common::constants::SPILL_DIR_ENV) !=
+              dstd::String::npos);
+        CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
+    };
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        const SpillDir dir;
+        const LazyFrame plan = step.plan(df, BUDGET);
+        {
+            const dftu_utils_test::ScopedEnv limit(
+                common::constants::SPILL_LIMIT_ENV, "4KB");
+            const auto got = run(drain(plan));
+            REQUIRE_FALSE(got.has_value());
+            check(got.error(), dir);
+            const auto small = ok(run(drain(df.lazy().slice(0, 10))));
+            CHECK(sorted_rows(small).size() == 10);
+        }
+        CHECK(run(drain(plan)).has_value());
+    }
+    const SpillDir dir;
+    const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
+                                           "4KB");
+    const auto whole = run(scan(df, BUDGET).collect(MORSEL));
+    REQUIRE_FALSE(whole.has_value());
+    check(whole.error(), dir);
+}
+
+TEST_CASE("the spill limit stops an aggregation run and a copy of runs") {
+    const std::int64_t values[] = {1, 2, 3};
+    const Series keys = Series::flat_i64(values, 3);
+    const auto spilled = [&](AggSpiller& to) {
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        ok(agg_accumulate(*state, dstd::Vector<const Series*>{&keys},
+                          dstd::Vector<const Series*>{&keys}));
+        return to.maybe_spill(state);
+    };
+    const SpillDir dir;
+    std::uint64_t run_bytes = 0;
+    {
+        AggSpiller one(1);
+        CHECK(ok(spilled(one)));
+        for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
+            if (e.kind == dstd::fs::FileKind::File)
+                run_bytes = ok(dstd::fs::file_size(e.path));
+        REQUIRE(run_bytes > 0);
+    }
+    // The runs of more spillers than one keeps files of are copied.
+    constexpr std::uint64_t SPILLERS = 17;
+    const dftu_utils_test::ScopedEnv limit(
+        common::constants::SPILL_LIMIT_ENV,
+        dstd::fmt<"{}">(SPILLERS * run_bytes + run_bytes / 2));
+    dstd::Vector<AggSpiller> others;
+    for (std::uint64_t i = 0; i < SPILLERS; ++i) {
+        others.emplace_back(1);
+        CHECK(ok(spilled(others.back())));
+    }
+    {
+        AggSpiller past(1);
+        CHECK(spilled(past).error().is(dstd::Condition::NoSpace));
+    }
+    AggSpiller into(1);
+    for (std::uint64_t i = 0; i + 1 < SPILLERS; ++i) ok(into.adopt(others[i]));
+    const std::uint64_t held = common::spill_bytes().live;
+    CHECK(into.adopt(others.back()).error().is(dstd::Condition::NoSpace));
+    CHECK(common::spill_bytes().live == held);
+    CHECK(into.runs() == SPILLERS - 1);
+}
+
+TEST_CASE("a forked child leaves the run files of its parent") {
+    const SpillDir dir;
+    const auto runs = ok(spill::Dir::create());
+    const dstd::Path path = runs->run_path(runs->next_run());
+    dftu_utils_test::FileOut(path) << "0123456789";
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        runs->remove_run(path);
+        ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(dstd::fs::exists(path).value());
+    runs->remove_run(path);
+    CHECK_FALSE(dstd::fs::exists(path).value());
+}
+
+TEST_CASE("a copy of runs asks for its space part by part") {
+    const SpillDir dir;
+    const auto sub = ok(common::ScopedSpillSubdir::create("dftu_copy"));
+    const dstd::Path from = sub.path() / "from";
+    const dstd::Path to = sub.path() / "to";
+    const dstd::String bytes(200000, 'x');
+    dftu_utils_test::FileOut(from) << bytes;
+    dftu_utils_test::FileOut(to) << "0123456789";
+    REQUIRE(sub.charge().admit(10, 10).has_value());
+    const common::SpillBytes before = common::spill_bytes();
+    {
+        const dftu_utils_test::ScopedEnv limit(
+            common::constants::SPILL_LIMIT_ENV, "150000");
+        const auto limited =
+            ok(common::ScopedSpillSubdir::create("dftu_copy_limited"));
+        const dstd::Path small = limited.path() / "to";
+        dftu_utils_test::FileOut(small) << "0123456789";
+        const auto copied = spill::append_agg_runs(from, 200000, small, 10);
+        REQUIRE_FALSE(copied.has_value());
+        CHECK(copied.error().is(dstd::Condition::NoSpace));
+        CHECK(ok(dstd::fs::file_size(small)) == 10);
+        const common::SpillBytes after = common::spill_bytes();
+        // It wrote some parts and gave them back.
+        CHECK(after.written > before.written);
+        CHECK(after.written < before.written + 200000);
+        CHECK(after.live == before.live);
+    }
+    ok(spill::append_agg_runs(from, 200000, to, 10));
+    CHECK(common::spill_bytes().live == before.live + 200000);
+    CHECK(ok(dstd::fs::file_size(to)) == 200010);
+}
+
+TEST_CASE("a file size limit is an error and not the end of the process") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        const SpillDir dir;
+        const LazyFrame plan = step.plan(df, BUDGET);
+        const auto got = [&] {
+            const dftu_utils_test::SmallFiles small(512);
+            // A write past the limit ends the process, as in a tool.
+            ::signal(SIGXFSZ, SIG_DFL);
+            return run(drain(plan));
+        }();
+        REQUIRE_FALSE(got.has_value());
+        const dstd::String text(got.error().message());
+        INFO("error " << dstd::StringView(text));
+        CHECK(common::errorcode_of(got.error()) == common::ErrorCode::Io);
+        CHECK(text.find("File too large: the limit of this process is 512.0 B; "
+                        "raise it with ulimit -f") != dstd::String::npos);
+        CHECK(text.find(dir.dir.path().str()) != dstd::String::npos);
+        CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
+        CHECK(run(drain(plan)).has_value());
+    }
+}
+
 TEST_CASE("a full disk is the error of a collect past its budget") {
     const DataFrame df = input();
     const SpillDir dir;
     const LazyFrame plan = scan(df, BUDGET);
     CHECK(fill_disk(dir, [&] { return run(plan.collect(MORSEL)); }) > 1);
     CHECK(ok(run(plan.collect(MORSEL))).num_rows() == ROWS);
+}
+
+TEST_CASE("a collected frame holds its spill bytes until it is destroyed") {
+    const DataFrame df = input();
+    const SpillDir dir;
+    const LazyFrame plan = scan(df, BUDGET);
+    const auto live = [] { return common::spill_bytes().live; };
+    const std::uint64_t before = live();
+    std::uint64_t bytes = 0;
+    {
+        const DataFrame got = ok(run(plan.collect(MORSEL)));
+        bytes = live() - before;
+        REQUIRE(bytes > 0);
+    }
+    CHECK(live() == before);
+    // Each result takes 60% of the limit.
+    const dftu_utils_test::ScopedEnv limit(
+        common::constants::SPILL_LIMIT_ENV,
+        dstd::fmt<"{}">(before + bytes * 10 / 6));
+    {
+        const DataFrame first = ok(run(plan.collect(MORSEL)));
+        const std::uint64_t held = live();
+        const auto second = run(plan.collect(MORSEL));
+        REQUIRE_FALSE(second.has_value());
+        CHECK(second.error().is(dstd::Condition::NoSpace));
+        CHECK(live() == held);
+        CHECK(first.num_rows() == ROWS);
+    }
+    CHECK(ok(run(plan.collect(MORSEL))).num_rows() == ROWS);
+    CHECK(live() == before);
+}
+
+TEST_CASE("a failed part holds only what it wrote while an older one lives") {
+    // More than one mapping holds, so the part needs a mapping of its own.
+    constexpr std::int64_t MANY = 1 << 20;
+    const dstd::Vector<std::int64_t> values(MANY, 7);
+    const Series large[] = {Series::flat_i64(values.data(), MANY)};
+    const DataFrame df = input();
+    const SpillDir dir;
+    auto made = ok(common::SpillFile::create());
+    common::SpillFile& file = *made;
+    spill::PartFile parts(std::move(made));
+    const auto older = ok(parts.append(df.columns));
+    const std::uint64_t live = common::spill_bytes().live;
+    const std::uint64_t size = file.size();
+    {
+        const DiskRoom none(0);
+        CHECK_FALSE(parts.append(df.columns).has_value());
+    }
+    CHECK(common::spill_bytes().live == live);
+    CHECK(file.size() == size);
+    {
+        // It takes each write and cannot be mapped to read.
+        auto closed =
+            ok(dstd::File::open(dir.dir.path() / "write_only",
+                                {.access = dstd::Access::Write,
+                                 .creation = dstd::Creation::AlwaysNew}));
+        const int fd = file.file().native_handle();
+        const int saved = ::dup(fd);
+        REQUIRE(saved >= 0);
+        REQUIRE(::dup2(closed.native_handle(), fd) == fd);
+        const auto failed = parts.append(large);
+        REQUIRE(::dup2(saved, fd) == fd);
+        ::close(saved);
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(
+            dstd::StringView(failed.error().message()).find("map a file in") !=
+            dstd::StringView::npos);
+    }
+    CHECK(file.size() - size >= MANY * sizeof(std::int64_t));
+    CHECK(common::spill_bytes().live - live == file.size() - size);
+    const auto newer = ok(parts.append(large));
+    CHECK(newer[0].data<std::int64_t>()[MANY - 1] == 7);
+    for (std::int64_t i = 0; i < ROWS; ++i)
+        REQUIRE(older[5].string_at(i) == df.columns[5].string_at(i));
 }
 
 TEST_CASE("a failed write names the directory of its file after a change") {

@@ -1427,6 +1427,8 @@ Reporter set_reporter(Reporter reporter) noexcept {
     return g_reporter.exchange(reporter, std::memory_order_acq_rel);
 }
 
+void report_line(std::string_view line) noexcept { report(line); }
+
 Pool& current_pool() {
     return ManagerAccess::slot(Manager::get(), attrib_fast().scope);
 }

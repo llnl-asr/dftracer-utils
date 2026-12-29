@@ -3,7 +3,8 @@
 """Decide what a Packages run does, and print it as job outputs.
 
 ``run``: false when nothing is left to do.
-``tests``: run the long tests too. A release builds a commit that a night has proven.
+``tests``: run the long tests too. A release builds a commit that a full run has proven.
+``full``: false on a short night, which proves no release.
 ``upload``: publish the files.
 ``version``, ``native-version``, ``native-published``: what to build, and whether PyPI
 has the native package already.
@@ -30,7 +31,8 @@ LANES = {"Linux lane", "Mac lane"}
 DEVELOP = "refs/heads/develop"
 SHIPPED = (
     "CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE "
-    "THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build"
+    "THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build .github/workflows/wheel.yml "
+    ".github/workflows/python-publish.yaml"
 ).split()
 NOT_TEXT = [".", *(f":(exclude,glob){glob}" for glob in ("*.md", "docs/**/*.md", "docs/**/*.rst"))]
 
@@ -55,7 +57,15 @@ def published(project: str, version: str) -> str:
 
 def runs(event: str) -> list[dict]:
     path = f"actions/workflows/{WORKFLOW}/runs?event={event}&per_page=100"
-    return api(path, ".workflow_runs[] | {id, head_sha, status}")
+    return api(path, ".workflow_runs[] | {id, head_sha, status, display_title}")
+
+
+def title(run: int) -> str:
+    return api(f"actions/runs/{run}", ".display_title")[0]
+
+
+def is_short(name: str) -> bool:
+    return name.endswith("(short)")
 
 
 def lanes_passed(run: int) -> bool:
@@ -64,12 +74,16 @@ def lanes_passed(run: int) -> bool:
     return LANES <= {job["name"] for job in jobs if job["conclusion"] == "success"}
 
 
-def proven() -> bool:
-    """A run passed both lanes on HEAD, or on an ancestor with only docs text changed since."""
+def proven(short: bool = False) -> bool:
+    """A full run passed both lanes on HEAD, or on an ancestor with only docs text changed since.
+
+    With ``short`` a short night counts too.
+    """
     for run in [*runs("schedule"), *runs("workflow_dispatch")]:
         sha = run["head_sha"]
         if (
-            git_ok("merge-base", "--is-ancestor", sha, "HEAD")
+            (short or not is_short(run["display_title"]))
+            and git_ok("merge-base", "--is-ancestor", sha, "HEAD")
             and git_ok("diff", "--quiet", sha, "HEAD", "--", *NOT_TEXT)
             and lanes_passed(run["id"])
         ):
@@ -79,7 +93,7 @@ def proven() -> bool:
 
 
 def last_proven() -> str:
-    """The newest ancestor of HEAD that passed both lanes, or nothing."""
+    """The newest ancestor of HEAD that passed both lanes in any run, or nothing."""
     found = sorted([*runs("schedule"), *runs("workflow_dispatch")], key=lambda run: -run["id"])
     for run in found:
         if git_ok("merge-base", "--is-ancestor", run["head_sha"], "HEAD") and lanes_passed(
@@ -126,6 +140,7 @@ def native_version(own: str, release: bool) -> str:
 
 
 def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = print) -> dict:
+    full = not is_short(title(run))
     nothing = {"run": False}
     release = event == "release"
     own = script("version.sh")
@@ -133,7 +148,7 @@ def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = 
     if release:
         if not proven():
             raise SystemExit(
-                f"::error::No run passed both lanes on {sha}. Run: gh workflow run {WORKFLOW} "
+                f"::error::No full run passed both lanes on {sha}. Run: gh workflow run {WORKFLOW} "
                 "--ref develop, then rerun this job."
             )
         if not valgrind_passed():
@@ -149,12 +164,18 @@ def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = 
         tests, upload = False, True
     else:
         older = [
-            other["id"]
+            other
             for other in [*runs("schedule"), *runs("workflow_dispatch")]
             if other["head_sha"] == sha and other["status"] != "completed" and other["id"] < run
         ]
+        if older and full and all(is_short(other["display_title"]) for other in older):
+            # sweep.py starts this run again when the short night has ended.
+            raise SystemExit(
+                f"::error::The short night {older[0]['id']} still tests this commit. Rerun this "
+                "job when it has ended."
+            )
         if older:
-            say(f"Run {older[0]} tests this commit already.")
+            say(f"Run {older[0]['id']} tests this commit already.")
             return nothing
         upload = False
         if ref != DEVELOP:
@@ -168,7 +189,7 @@ def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = 
         else:
             upload = True
         # An upload that failed leaves a proven commit to publish.
-        tests = event != "schedule" or not proven()
+        tests = event != "schedule" or not proven(short=not full)
         if not tests and not upload:
             return nothing
 
@@ -181,6 +202,7 @@ def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = 
     return {
         "run": True,
         "tests": tests,
+        "full": full,
         "upload": upload,
         "version": own,
         "native-version": native,

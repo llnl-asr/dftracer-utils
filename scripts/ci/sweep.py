@@ -259,7 +259,7 @@ class GitHub:
     """What a sweep reads and does."""
 
     RUN = (
-        "{id, path, event, status, conclusion, run_attempt, head_branch, head_sha, "
+        "{id, path, event, status, conclusion, run_attempt, head_branch, head_sha, display_title, "
         "created_at, updated_at, repo: (.head_repository.full_name // null)}"
     )
 
@@ -444,7 +444,9 @@ class Sweep:
 
     def owner(self, run: dict, runs: list[dict]) -> int:
         """The one night of this commit that may go on: two would upload two builds of a version."""
-        twins = [r for r in runs if is_night(r) and r["head_sha"] == run["head_sha"]]
+        # A short night proves less than a full run, so neither stands in for the other.
+        same = ("head_sha", "display_title")
+        twins = [r for r in runs if is_night(r) and all(r[key] == run[key] for key in same)]
         worked = [r for r in twins if r["conclusion"] != "success" or self.passed(r, "Web UI")]
         if len(worked) < 2:
             return run["id"]

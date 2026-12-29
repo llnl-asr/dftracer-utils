@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
@@ -179,6 +180,15 @@ coro::CoroTask<void> take_credit(ThreadPoolExecutor* exec,
     co_return;
 }
 #endif
+
+// Whether `done` gives true within 10 seconds.
+template <typename Done>
+bool soon(Done done) {
+    const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+    while (!done() && dstd::steady_now() < limit)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+}
 
 }  // namespace
 
@@ -417,5 +427,61 @@ TEST_SUITE("DynamicWorkers") {
         REQUIRE(setter.done());
         dftu_utils_test::ok(waiter.wait());
         CHECK(waiter.done());
+    }
+
+    TEST_CASE("a worker told to exit still gives its permit up when it waits") {
+        Runtime rt(1);
+        REQUIRE(rt.threads() == 1);
+        auto* exec = static_cast<ThreadPoolExecutor*>(rt.executor());
+        std::atomic<bool> started{false};
+        std::atomic<bool> told{false};
+        std::atomic<int> done{0};
+        auto waits = [&]() -> coro::CoroTask<void> {
+            started.store(true);
+            while (!told.load()) std::this_thread::yield();
+            dftu_utils_test::ok(rt.submit(bump(&done)).wait());
+            co_return;
+        };
+        auto outer = rt.submit(waits());
+        while (!started.load()) std::this_thread::yield();
+        dstd::Thread retire([&] { exec->retire_worker(); });
+        while (exec->live_workers() != 0) std::this_thread::yield();
+        CHECK(exec->add_worker());
+        told.store(true);
+
+        CHECK(soon([&] { return outer.done(); }));
+        // A second permit lets a stuck pool end, so the test fails, not hangs.
+        if (!outer.done()) exec->set_threads(2, dstd::nullopt);
+        retire.join();
+        dftu_utils_test::ok(outer.wait());
+        CHECK(done.load() == 1);
+    }
+
+    TEST_CASE("a pool whose stand-in worker retires still runs new work") {
+        dstd::Promise<void> gate;
+        Runtime rt(1);
+        REQUIRE(rt.threads() == 1);
+        auto* exec = static_cast<ThreadPoolExecutor*>(rt.executor());
+        auto waits = [&]() -> coro::CoroTask<void> {
+            coro::BlockingRegion block;
+            gate.get_future().wait();
+            co_return;
+        };
+        auto outer = rt.submit(waits());
+        CHECK(soon([&] { return exec->live_workers() == 2; }));
+        std::atomic<bool> retired{false};
+        dstd::Thread retire([&] {
+            exec->retire_worker();
+            retired.store(true);
+        });
+        CHECK(soon([&] { return retired.load(); }));
+
+        std::atomic<int> done{0};
+        auto inner = rt.submit(bump(&done));
+        CHECK(soon([&] { return inner.done(); }));
+        gate.set_value();
+        retire.join();
+        dftu_utils_test::ok(outer.wait());
+        if (inner.done()) dftu_utils_test::ok(inner.wait());
     }
 }

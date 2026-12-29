@@ -3,16 +3,23 @@
 // must hand it on in morsels that fit the memory budget, and the rows must be
 // the ones an unlimited run gives.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/nested_cells.h>
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/grace_join.h>
+#include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazy/frame_op.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -30,6 +37,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <numeric>
 
 using namespace dftracer::utils;
 
@@ -54,6 +63,22 @@ coro::CoroTask<dstd::Result<void>> stream_status(LazyFrame lf,
         if (!*df) co_return df->error();
     }
     co_return dstd::Result<void>();
+}
+
+Series list_i64(dstd::Span<const dstd::Vector<std::int64_t>> rows) {
+    dstd::Vector<std::int32_t> offsets{0};
+    dstd::Vector<std::int64_t> values;
+    for (const dstd::Vector<std::int64_t>& row : rows) {
+        values.insert(values.end(), row.begin(), row.end());
+        offsets.push_back(static_cast<std::int32_t>(values.size()));
+    }
+    return Series::list(
+        offsets, Series::flat_i64(values.data(),
+                                  static_cast<std::int64_t>(values.size())));
+}
+
+std::size_t share_bytes(std::uint64_t budget) {
+    return static_cast<std::size_t>(budget / share::OUTPUT);
 }
 
 std::int64_t most_rows(dstd::Span<const DataFrame> parts) {
@@ -221,6 +246,481 @@ TEST_SUITE("output morsels") {
         CHECK(most_rows(cut) < 2000);
         CHECK(cut.size() > 40);
         expect_same_rows(joined(cut), joined(whole));
+    }
+
+    TEST_CASE("explode counts the wide cells that it repeats") {
+        // Row 5 alone makes 2000 rows that each repeat a list of 400 values,
+        // and rows 8 to 39 repeat a list too, one of them much wider.
+        constexpr std::size_t ROWS = 40;
+        using List = dstd::Vector<std::int64_t>;
+        dstd::Vector<std::int64_t> id;
+        dstd::Vector<List> xs(ROWS), ys(ROWS);
+        for (std::size_t i = 0; i < ROWS; ++i) {
+            id.push_back(static_cast<std::int64_t>(i));
+            const std::size_t values = i == 5 ? 2000 : i < 8 ? i % 3 : 30;
+            const std::size_t repeated = i == 5 ? 400 : i == 20 ? 5000 : 10;
+            for (std::size_t j = 0; j < values; ++j)
+                xs[i].push_back(static_cast<std::int64_t>(i * 10000 + j));
+            for (std::size_t j = 0; j < repeated; ++j)
+                ys[i].push_back(static_cast<std::int64_t>(i + j));
+        }
+        dstd::Vector<bool> valid(ROWS, true);
+        valid[4] = false;
+        const auto bits = test_types::bits_of(valid);
+        const auto frame_of_list = [&](Series list) {
+            test_types::set_validity(list.handle(), bits.data(), list.length());
+            return test_types::frame({"id", "xs", "ys"}, test_types::i64s(id),
+                                     std::move(list), list_i64(ys));
+        };
+        constexpr std::uint64_t BUDGET = 1 << 20;
+        const auto check = [&](const DataFrame& df, auto&& op) {
+            const DataFrame whole = joined(morsels(op(df.lazy())));
+            const auto cut = morsels(op(df.lazy().memory_budget(BUDGET)));
+            REQUIRE(whole.num_rows() > 2900);
+            for (const DataFrame& p : cut)
+                CHECK(spill::columns_bytes(p.columns) <= share_bytes(BUDGET));
+            const DataFrame got = joined(cut);
+            REQUIRE(got.num_rows() == whole.num_rows());
+            REQUIRE(got.names == whole.names);
+            for (std::size_t c = 0; c < whole.columns.size(); ++c)
+                CHECK(test_types::nested_texts(got.columns[c]) ==
+                      test_types::nested_texts(whole.columns[c]));
+        };
+        const auto explode = [](const LazyFrame& f) { return f.explode("xs"); };
+        const auto unnest = [](const LazyFrame& f) { return f.unnest("xs"); };
+        const auto keep = [](const LazyFrame& f) {
+            return f.unnest("xs", true);
+        };
+        for (const bool is_large : {false, true}) {
+            CAPTURE(is_large);
+            const DataFrame df = frame_of_list(
+                is_large ? test_types::make_large_list_i64(xs) : list_i64(xs));
+            check(df, explode);
+            check(df, unnest);
+            check(df, keep);
+        }
+    }
+
+    TEST_CASE("explode sizes each value of a list, not the mean") {
+        // Wide texts come first, and a dictionary holds one text for them all.
+        constexpr std::size_t VALUES = 4000;
+        constexpr std::uint64_t BUDGET = 1 << 20;
+        const dstd::String wide(4096, 'w');
+        dstd::Vector<dstd::String> texts(VALUES, "s");
+        for (std::size_t i = 0; i < 100; ++i) texts[i] = wide;
+        const std::int32_t offs[] = {0, 3, static_cast<std::int32_t>(VALUES)};
+        const auto check = [&](Series values) {
+            const DataFrame df = test_types::frame(
+                {"xs"}, Series::list(offs, std::move(values)));
+            const auto cut =
+                morsels(df.lazy().memory_budget(BUDGET).explode("xs"));
+            for (const DataFrame& p : cut)
+                CHECK(spill::columns_bytes(p.columns) <= share_bytes(BUDGET));
+            expect_same_rows(joined(cut),
+                             joined(morsels(df.lazy().explode("xs"))));
+        };
+        SUBCASE("wide values first") { check(Series::strings(texts)); }
+        SUBCASE("a dictionary of one wide text") {
+            const dstd::Vector<std::int32_t> codes(VALUES, 0);
+            const dstd::Vector<dstd::String> entry{wide};
+            check(
+                dictionary_from_codes(codes, Series::strings(entry), nullptr));
+        }
+    }
+
+    TEST_CASE("explode splits a row in every layout of its list") {
+        // Each morsel: a list from offset 2 on, an empty one, a null one that
+        // spans 3000 values, and a list of 3000 that leaves in parts last.
+        constexpr std::int64_t WIDE = 3000;
+        constexpr std::uint64_t BUDGET = 64 << 10;
+        dstd::Vector<std::int64_t> items(
+            static_cast<std::size_t>(5 + 2 * WIDE));
+        std::iota(items.begin(), items.end(), 0);
+        const std::int32_t offs[] = {2, 5, 5,
+                                     static_cast<std::int32_t>(5 + WIDE),
+                                     static_cast<std::int32_t>(5 + 2 * WIDE)};
+        const std::uint8_t valid = 0b1011;
+        const auto lists = [&] {
+            return test_types::with_nulls(
+                Series::list(offs, test_types::i64s(items)), valid);
+        };
+        const DataFrame one =
+            test_types::frame({"id", "xs", "hidden"},
+                              test_types::i64s({0, 1, 2, 3}), lists(), lists());
+        const auto plain = [](DataFrame f) { return f; };
+        const auto check = [&](auto&& layout) {
+            const DataFrame* twice[] = {&one, &one};
+            const DataFrame df = layout(dftu_utils_test::ok(concat(twice)));
+            const LazyFrame plan = df.lazy().select({"id", "xs"});
+            const DataFrame want =
+                joined(morsels(df.lazy().select({"id", "xs"}).explode("xs")));
+            REQUIRE(want.num_rows() >= 2 * WIDE);
+            for (const std::int64_t rows : {1, 3, 1000000}) {
+                CAPTURE(rows);
+                const auto cut =
+                    morsels(plan.memory_budget(BUDGET).explode("xs"), rows);
+                CHECK(most_rows(cut) <= 512);
+                expect_same_rows(joined(cut), want);
+            }
+            const DataFrame top = test_types::run(
+                plan.memory_budget(BUDGET).explode("xs").head(10).collect());
+            expect_same_rows(top, want.head(10));
+        };
+        SUBCASE("flat") { check(plain); }
+        SUBCASE("chunked") {
+            check([&](const DataFrame&) {
+                DataFrame out = one.share();
+                for (Series& c : out.columns) {
+                    dstd::Vector<dstd::SharedPtr<dftu_series>> parts(
+                        2, dstd::make_shared<dftu_series>(*c.handle()));
+                    c = Series{make_chunked(std::move(parts))};
+                }
+                return out;
+            });
+        }
+        SUBCASE("one constant list") {
+            check([&](const DataFrame&) {
+                const std::int32_t all[] = {0, static_cast<std::int32_t>(WIDE)};
+                dftu_series repeated(
+                    *Series::list(all, test_types::i64s(items)).handle());
+                repeated.encoding = Encoding::Constant;
+                repeated.length = 3;
+                const Series column{new dftu_series(repeated)};
+                return test_types::frame({"id", "xs", "hidden"},
+                                         test_types::i64s({0, 1, 2}),
+                                         column.share(), column.share());
+            });
+        }
+        SUBCASE("a selection") {
+            check([](const DataFrame& f) {
+                DataFrame out = f.share();
+                const dstd::Vector<bool> all(
+                    static_cast<std::size_t>(f.num_rows()), true);
+                for (Series& c : out.columns)
+                    c = c.filter(test_types::bool_column(all));
+                CHECK(out.columns[1].encoding() == Encoding::Selection);
+                return out;
+            });
+        }
+    }
+
+    TEST_CASE("unnest counts the null fields of the empty lists it keeps") {
+        constexpr std::size_t ROWS = 4096, FIELDS = 64;
+        dstd::Vector<dstd::String> names;
+        dstd::Vector<Series> fields;
+        for (std::size_t f = 0; f < FIELDS; ++f) {
+            names.push_back(dstd::fmt<"f{}">(f));
+            fields.push_back(test_types::i64s({1}));
+        }
+        const dstd::Vector<std::int32_t> offs(ROWS + 1, 0);
+        const DataFrame df = test_types::frame(
+            {"xs"},
+            Series::list(offs, Series::structs(names, std::move(fields))));
+        constexpr std::uint64_t BUDGET = 256 << 10;
+        const auto cut =
+            morsels(df.lazy().memory_budget(BUDGET).unnest("xs", true));
+        std::int64_t rows = 0;
+        for (const DataFrame& p : cut) {
+            CHECK(spill::columns_bytes(p.columns) <= share_bytes(BUDGET));
+            rows += p.num_rows();
+        }
+        CHECK(rows == ROWS);
+    }
+
+    TEST_CASE("explode counts the values that a null list spans") {
+        constexpr std::uint64_t BUDGET = 1 << 20;
+        const std::int32_t xs[] = {0, 1000}, ys[] = {0, 1000};
+        const auto values = [] {
+            return test_types::i64s(dstd::Vector<std::int64_t>(1000));
+        };
+        const std::uint8_t null = 0;
+        const Series hidden =
+            test_types::with_nulls(Series::list(ys, values()), null);
+        dstd::Vector<bool> all(1, true);
+        for (const bool is_picked : {false, true}) {
+            CAPTURE(is_picked);
+            const DataFrame df = test_types::frame(
+                {"xs", "ys"}, Series::list(xs, values()),
+                is_picked ? hidden.filter(test_types::bool_column(all))
+                          : hidden.share());
+            const auto cut =
+                morsels(df.lazy().memory_budget(BUDGET).explode("xs"));
+            for (const DataFrame& p : cut)
+                CHECK(spill::columns_bytes(p.columns) <= share_bytes(BUDGET));
+            CHECK(joined(cut).columns[1].null_count() == 1000);
+        }
+    }
+
+    TEST_CASE("explode copies few null lists that span many values at once") {
+        constexpr std::uint64_t BUDGET = 1 << 20;
+        constexpr std::int64_t ROWS = 200, SPANNED = 5000;
+        dstd::Vector<std::int32_t> offs;
+        for (std::int64_t r = 0; r <= ROWS; ++r)
+            offs.push_back(static_cast<std::int32_t>(r * SPANNED));
+        const dstd::Vector<std::uint8_t> null((ROWS + 7) / 8, 0);
+        const Series hidden = Series::list(
+            offs, test_types::i64s(dstd::Vector<std::int64_t>(ROWS * SPANNED)));
+        test_types::set_validity(hidden.handle(), null.data(), ROWS);
+        const DataFrame df = test_types::frame({"xs"}, hidden.share());
+        const auto cut = morsels(df.lazy().memory_budget(BUDGET).explode("xs"));
+        CHECK(most_rows(cut) * SPANNED * 8 <=
+              static_cast<std::int64_t>(share_bytes(BUDGET)));
+        const DataFrame got = joined(cut);
+        CHECK(got.num_rows() == ROWS);
+        CHECK(got.columns[0].null_count() == ROWS);
+    }
+
+    TEST_CASE("a null row of a repeated text takes no text bytes") {
+        constexpr std::size_t LONG = 1 << 20;
+        const dstd::String text[] = {dstd::String(LONG, 'x')};
+        dftu_series repeated(*Series::strings(text).handle());
+        repeated.encoding = Encoding::Constant;
+        repeated.length = 2;
+        repeated.validity =
+            test_types::with_nulls(test_types::i64s({0, 0}), std::uint8_t{0b10})
+                .handle()
+                ->validity;
+        repeated.null_count = 1;
+        dstd::Vector<dstd::SharedPtr<dftu_series>> parts(
+            2, dstd::make_shared<dftu_series>(repeated));
+        const Series column{make_chunked(std::move(parts))};
+        RowBytes bytes(dstd::Span<const Series>(&column, 1), 4);
+        for (const std::size_t r : {0, 2}) CHECK(bytes[r] < 100);
+        for (const std::size_t r : {1, 3}) CHECK(bytes[r] >= LONG);
+    }
+
+    TEST_CASE("a null text counts the bytes that a gather of it copies") {
+        constexpr std::size_t LONG = 1 << 20;
+        const dstd::String text[] = {dstd::String(LONG, 'x')};
+        const dstd::Vector<bool> all(1, true);
+        const Series column = test_types::with_nulls(Series::strings(text), 0)
+                                  .filter(test_types::bool_column(all));
+        REQUIRE(column.encoding() == Encoding::Selection);
+        RowBytes bytes(dstd::Span<const Series>(&column, 1), 1);
+        CHECK(bytes[0] >= LONG);
+    }
+
+    TEST_CASE("explode reads a repeated null list with no offsets") {
+        const std::int32_t offs[] = {0, 1};
+        dftu_series repeated(
+            *Series::list(offs, test_types::i64s({7})).handle());
+        repeated.encoding = Encoding::Constant;
+        repeated.offsets = BufferView();
+        const std::uint8_t null = 0;
+        test_types::set_validity(&repeated, &null, 1);
+        const DataFrame df = test_types::frame(
+            {"xs"}, Series{new dftu_series(std::move(repeated))});
+        const DataFrame got =
+            joined(morsels(df.lazy().memory_budget(1 << 20).explode("xs")));
+        CHECK(got.num_rows() == 1);
+        CHECK(got.columns[0].null_count() == 1);
+    }
+
+    TEST_CASE("an empty list leaves with no copy of the values near it") {
+        constexpr std::int32_t MANY = 4 << 20;
+        const std::int32_t few[] = {0, 0, 1}, many[] = {0, MANY, MANY + 1};
+        const auto wide = [&] {
+            return Series::list(
+                many,
+                test_types::i64s(dstd::Vector<std::int64_t>(MANY + 1, 7)));
+        };
+        const auto check = [](const DataFrame& df) {
+            const auto rows_of = [&](const LazyFrame& plan) {
+                dstd::Vector<DataFrame> cut;
+                const std::size_t peak =
+                    dftu_utils_test::peak_of([&] { cut = morsels(plan); });
+                CHECK(peak < std::size_t{MANY} * sizeof(std::int64_t) / 4);
+                return joined(cut);
+            };
+            const LazyFrame plan = df.lazy().memory_budget(1 << 20);
+            const DataFrame got = rows_of(plan.unnest("xs"));
+            REQUIRE(got.num_rows() == 1);
+            CHECK(read_i64(got.columns[0], 0) == 7);
+            if (df.columns.size() > 1) return;
+            const DataFrame exploded = rows_of(plan.explode("xs"));
+            REQUIRE(exploded.num_rows() == 2);
+            CHECK(exploded.columns[0].is_null(0));
+            CHECK(read_i64(exploded.columns[0], 1) == 7);
+            CHECK(rows_of(plan.unnest("xs", true)).num_rows() == 2);
+        };
+        SUBCASE("a null list over many values") {
+            check(test_types::frame({"xs"},
+                                    test_types::with_nulls(wide(), 0b10)));
+        }
+        SUBCASE("beside a list of many values") {
+            check(test_types::frame({"xs", "ys"},
+                                    Series::list(few, test_types::i64s({7})),
+                                    wide()));
+        }
+        SUBCASE("a null of a selection") {
+            const dstd::Vector<bool> all(2, true);
+            const Series chosen = Series::list(few, test_types::i64s({7}))
+                                      .filter(test_types::bool_column(all));
+            const DataFrame df = test_types::frame(
+                {"xs", "ys"}, test_types::with_nulls(chosen.share(), 0b10),
+                wide());
+            REQUIRE(df.columns[0].encoding() == Encoding::Selection);
+            check(df);
+        }
+    }
+
+    TEST_CASE("a null struct counts the width of its fields") {
+        constexpr std::size_t WIDTH = 64 << 10;
+        const auto null_constant = [](const Series& c) {
+            dftu_series out(*c.handle());
+            out.encoding = Encoding::Constant;
+            const std::uint8_t null = 0;
+            test_types::set_validity(&out, &null, 1);
+            return Series{new dftu_series(std::move(out))};
+        };
+        const dstd::Vector<dstd::String> one(1, dstd::String(WIDTH, 'x'));
+        const Series wide = test_types::make_fixed_size_binary(one, WIDTH);
+        const auto check = [&](const Series& column) {
+            RowBytes bytes(dstd::Span<const Series>(&column, 1), 1);
+            CHECK(bytes[0] >= WIDTH);
+        };
+        SUBCASE("a null field") {
+            check(test_types::one_field("w", null_constant(wide)));
+        }
+        SUBCASE("a null struct") {
+            check(null_constant(test_types::one_field("w", wide.share())));
+        }
+        SUBCASE("a null code of repeated structs") {
+            dftu_series codes(
+                *test_types::with_nulls(test_types::i64s({0}), 0).handle());
+            codes.type = TypeId::Struct;
+            codes.encoding = Encoding::Selection;
+            Series base =
+                null_constant(test_types::one_field("w", wide.share()));
+            codes.nested.push_back(
+                {adopt_series(base.release()), dstd::String()});
+            check(Series{new dftu_series(std::move(codes))});
+        }
+        SUBCASE("a null struct in a struct") {
+            check(test_types::one_field(
+                "s", null_constant(test_types::one_field("w", wide.share()))));
+        }
+    }
+
+    TEST_CASE("sizing a repeated wide list copies no column of it") {
+        constexpr std::int64_t ROWS = 1024, WIDTH = 4096;
+        const dstd::Vector<dstd::Vector<std::int64_t>> one(
+            1, dstd::Vector<std::int64_t>(WIDTH, 7));
+        dftu_series repeated(
+            *test_types::make_fixed_size_list_i64(one).handle());
+        repeated.encoding = Encoding::Constant;
+        repeated.length = ROWS;
+        const Series column{new dftu_series(std::move(repeated))};
+        RowBytes bytes;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            bytes = RowBytes(dstd::Span<const Series>(&column, 1), ROWS);
+            CHECK(bytes[ROWS - 1] == bytes[0]);
+        });
+        CHECK(peak < 4 << 20);
+        CHECK(bytes[0] >= WIDTH * sizeof(std::int64_t));
+        CHECK(dftu_utils_test::peak_of([&] {
+                  CHECK(column.data_type().fields.size() == 1);
+              }) < 4 << 20);
+    }
+
+    TEST_CASE("a repeated struct names its fields") {
+        dftu_series repeated(
+            *test_types::one_field("w", test_types::i64s({7})).handle());
+        repeated.encoding = Encoding::Constant;
+        repeated.length = 3;
+        const Series column{new dftu_series(std::move(repeated))};
+        const DataType type = column.data_type();
+        REQUIRE(type.fields.size() == 1);
+        CHECK(type.fields[0].name == "w");
+        REQUIRE(column.num_children() == 1);
+        CHECK(column.field_name(0) == "w");
+        CHECK(read_i64(column.child(0), 2) == 7);
+        CHECK(type == column.materialize().data_type());
+    }
+
+    TEST_CASE("a row has the same size in each window of rows") {
+        constexpr std::int64_t ROWS = 2 * RowBytes::WINDOW + 100;
+        const auto width = [](std::int64_t r) {
+            return static_cast<std::size_t>(r % 7 + r / RowBytes::WINDOW * 10);
+        };
+        dstd::Vector<dstd::String> text;
+        for (std::int64_t r = 0; r < ROWS; ++r)
+            text.emplace_back(width(r), 'x');
+        const Series column = Series::strings(text);
+        RowBytes bytes(dstd::Span<const Series>(&column, 1), ROWS);
+        const std::size_t none = bytes[0];
+        std::int64_t wrong = 0;
+        for (std::int64_t r = 0; r < ROWS; ++r)
+            wrong += bytes[r] != none + width(r);
+        CHECK(wrong == 0);
+        for (const std::int64_t r : {ROWS - 1, std::int64_t{5}})
+            CHECK(bytes[r] == none + width(r));
+    }
+
+    TEST_CASE("a null text view takes no text bytes") {
+        dftu_series views;
+        views.type = TypeId::String;
+        views.encoding = Encoding::View;
+        views.length = 1;
+        views.data = new_buffer(16);
+        std::memset(writable(views.data), 0x80, 16);
+        const std::uint8_t null = 0;
+        test_types::set_validity(&views, &null, 1);
+        const Series column{new dftu_series(std::move(views))};
+        RowBytes bytes(dstd::Span<const Series>(&column, 1), 1);
+        CHECK(bytes[0] < 100);
+    }
+
+    TEST_CASE("sizing many rows lists few of them at once") {
+        constexpr std::int64_t ROWS = 1 << 24;
+        const dstd::String text[] = {dstd::String(100, 'x')};
+        dftu_series repeated(*Series::strings(text).handle());
+        repeated.encoding = Encoding::Constant;
+        repeated.length = ROWS;
+        const Series columns[] = {test_types::i64s({1}),
+                                  Series{new dftu_series(std::move(repeated))}};
+        for (const Series& column : columns)
+            CHECK(dftu_utils_test::peak_of([&] {
+                      RowBytes bytes(dstd::Span<const Series>(&column, 1),
+                                     ROWS);
+                      CHECK(bytes[ROWS / 2] == bytes[0]);
+                      CHECK(bytes[0] >=
+                            (column.type() == TypeId::String ? 100 : 8));
+                  }) < 1 << 20);
+    }
+
+    TEST_CASE("a row hint of zero still explodes") {
+        const std::int32_t offs[] = {0, 0, 2};
+        const DataFrame df = test_types::frame(
+            {"xs"}, Series::list(offs, test_types::i64s({1, 2})));
+        auto cursor = dftu_utils_test::ok(
+            df.lazy().memory_budget(1 << 20).explode("xs").open_cursor());
+        std::int64_t rows = 0;
+        while (true) {
+            auto next = cursor->next(0);
+            const auto m = dftu_utils_test::ok(
+                default_runtime().submit(std::move(next)).get());
+            if (!m) break;
+            rows += m->rows;
+        }
+        CHECK(rows == 3);
+    }
+
+    TEST_CASE("a list whose values alone pass the share leaves in parts") {
+        constexpr std::int64_t VALUES = 100000;
+        dstd::Vector<std::int64_t> items(static_cast<std::size_t>(VALUES));
+        for (std::size_t i = 0; i < items.size(); ++i)
+            items[i] = static_cast<std::int64_t>(i);
+        const std::int32_t offs[] = {0, static_cast<std::int32_t>(VALUES)};
+        const DataFrame df = test_types::frame(
+            {"xs"}, Series::list(offs, Series::flat_i64(items.data(), VALUES)));
+        const auto cut =
+            morsels(df.lazy().memory_budget(256 << 10).explode("xs"));
+        CHECK(most_rows(cut) < 5000);
+        const Series got = joined(cut).columns[0].materialize();
+        REQUIRE(got.length() == VALUES);
+        for (std::int64_t i = 0; i < VALUES; ++i)
+            REQUIRE(got.data<std::int64_t>()[i] == i);
     }
 
     TEST_CASE("unpivot of many value columns leaves in morsels of the share") {

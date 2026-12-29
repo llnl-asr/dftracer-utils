@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
@@ -83,6 +84,9 @@ DataType Series::data_type() const {
         !handle_->nested.empty())
         return Series{new dftu_series(*handle_->nested.front().series)}
             .data_type();
+    // The one row of a CONSTANT, so that no other is made for its children.
+    if (e == Encoding::Constant)
+        return Series{new dftu_series(constant_row(*handle_))}.data_type();
     DataType dt;
     dt.id = type();
     dt.set_time_unit(static_cast<TimeUnit>(dftu_series_time_unit(handle_)));

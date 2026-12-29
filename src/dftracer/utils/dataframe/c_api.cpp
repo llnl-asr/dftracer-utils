@@ -680,24 +680,6 @@ bool is_single_child_container(TypeId t) {
 
 namespace {
 
-// The FLAT column that holds `col`'s nested type: `col` itself, its first
-// chunk, or the base of a SELECTION or DICTIONARY.
-const dftu_series* type_source(const dftu_series* col) {
-    while (col->encoding != Encoding::Flat) {
-        const dftu_series* next =
-            col->is_chunked()
-                ? (col->nested.empty() ? nullptr
-                                       : col->nested.front().series.get())
-            : col->encoding == Encoding::Selection ||
-                    col->encoding == Encoding::Dictionary
-                ? col->child().get()
-                : nullptr;
-        if (!next) return col;
-        col = next;
-    }
-    return col;
-}
-
 // Whether the rows of the FLAT list-like `c` use all of its child's rows, in
 // order, so the children of such chunks line up as one values column.
 bool uses_whole_child(const dftu_series& c) {
@@ -720,6 +702,11 @@ bool uses_whole_child(const dftu_series& c) {
     return lo == 0 && hi == ch->length;
 }
 
+// The fields of a FLAT or CONSTANT struct, none for another type.
+std::size_t struct_fields(const dftu_series& c) {
+    return c.type == TypeId::Struct ? c.nested.size() : 0;
+}
+
 dftu_series* child_of_materialized(const dftu_series* col, std::int32_t i) {
     dftu_series* flat = dftu_series_materialize(col);
     if (!flat) return nullptr;
@@ -731,9 +718,9 @@ dftu_series* child_of_materialized(const dftu_series* col, std::int32_t i) {
 }  // namespace
 
 std::int32_t dftu_series_num_children(const dftu_series* col) {
-    const dftu_series* src = type_source(col);
+    const dftu_series* src = dftracer::utils::dataframe::type_source(col);
     if (is_single_child_container(src->type)) return src->child() ? 1 : 0;
-    return static_cast<std::int32_t>(src->num_fields());
+    return static_cast<std::int32_t>(struct_fields(*src));
 }
 
 dftu_series* dftu_series_child(const dftu_series* col, std::int32_t i) {
@@ -773,8 +760,8 @@ dftu_series* dftu_series_child(const dftu_series* col, std::int32_t i) {
 const char* dftu_series_field_name(const dftu_series* col, std::int32_t i,
                                    std::size_t* len) {
     if (!col || col->type != TypeId::Struct) return nullptr;
-    const dftu_series* src = type_source(col);
-    if (i < 0 || static_cast<std::size_t>(i) >= src->num_fields())
+    const dftu_series* src = dftracer::utils::dataframe::type_source(col);
+    if (i < 0 || static_cast<std::size_t>(i) >= struct_fields(*src))
         return nullptr;
     const String& name = src->nested[static_cast<std::size_t>(i)].name;
     if (len) *len = name.size();

@@ -5,11 +5,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dataframe/frame_values.h>
+#include <dataframe/morsel_stream.h>
+#include <dataframe/nested_cells.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/map.h>
@@ -111,9 +114,43 @@ DataFrame row_numbered_eager(const DataFrame& df) {
             {w})));
 }
 
-// make_nested with the list first and its type left out of the schema.
+dstd::Vector<DataFrame> list_of(DataFrame a, DataFrame b) {
+    dstd::Vector<DataFrame> out;
+    out.push_back(std::move(a));
+    out.push_back(std::move(b));
+    return out;
+}
+
+// One morsel for each frame, also when it has no rows.
+class MorselsCursor : public Cursor {
+   public:
+    explicit MorselsCursor(dstd::Span<const DataFrame> frames) {
+        for (const DataFrame& f : frames) frames_.push_back(f.share());
+    }
+    dftracer::utils::coro::CoroTask<MorselResult> next(std::int64_t) override {
+        if (at_ == frames_.size()) co_return dstd::nullopt;
+        Morsel m;
+        m.rows = frames_[at_].num_rows();
+        m.columns = std::move(frames_[at_++].columns);
+        co_return dstd::Optional<Morsel>(std::move(m));
+    }
+
+   private:
+    dstd::Vector<DataFrame> frames_;
+    std::size_t at_ = 0;
+};
+
+// The first `rows` rows of make_nested in one morsel, or the given ones, with
+// the list first and its type left out of the schema.
 class UnknownListSource : public Source {
    public:
+    explicit UnknownListSource(std::int64_t rows = 3) {
+        const DataFrame df = make_nested().head(rows);
+        frames_.push_back(test_types::frame(
+            {"tk", "pid"}, df.columns[1].share(), df.columns[0].share()));
+    }
+    explicit UnknownListSource(dstd::Vector<DataFrame> frames)
+        : frames_(std::move(frames)) {}
     dftracer::utils::dataframe::Schema schema() const override {
         dftracer::utils::dataframe::Schema out;
         out.fields = {
@@ -122,16 +159,14 @@ class UnknownListSource : public Source {
         return out;
     }
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
-        return rows_.scan(req);
+        ScanResult out;
+        out.cursor = dstd::make_unique<MorselsCursor>(frames_);
+        out.filters.assign(req.filters.size(), Pushed::No);
+        return out;
     }
 
    private:
-    static DataFrame swapped() {
-        const DataFrame df = make_nested();
-        return test_types::frame({"tk", "pid"}, df.columns[1].share(),
-                                 df.columns[0].share());
-    }
-    InMemorySource rows_{swapped()};
+    dstd::Vector<DataFrame> frames_;
 };
 
 int g_keep_alive_destroyed = 0;
@@ -168,6 +203,77 @@ TEST_SUITE("lazy frame ops") {
         REQUIRE_FALSE(got.has_value());
         CHECK(got.error().message().find("lists no column name") !=
               dstd::String::npos);
+    }
+
+    TEST_CASE("an unnest of unknown type names the fields of no rows") {
+        for (const std::uint64_t budget : {0, 1 << 20}) {
+            CAPTURE(budget);
+            LazyFrame none =
+                LazyFrame::scan(dstd::make_shared<UnknownListSource>(0));
+            if (budget > 0) none = none.memory_budget(budget);
+            const DataFrame out = run(none.unnest("tk").collect());
+            CHECK(out.num_rows() == 0);
+            CHECK(dstd::to_strings(out.names) ==
+                  dstd::Vector<dstd::String>{"value", "count", "pid"});
+        }
+    }
+
+    TEST_CASE("unnest gives null fields for a null struct") {
+        const std::int32_t offs[] = {0, 3};
+        const std::uint8_t valid = 0b101;
+        const DataFrame df = test_types::frame(
+            {"tk"},
+            Series::list(
+                offs, test_types::with_nulls(
+                          test_types::one_field("a", i64s({5, 7, 9})), valid)));
+        const dstd::Vector<I> want{5, NI, 9};
+        CHECK(i64_col(dftu_utils_test::ok(df.unnest("tk")), "a") == want);
+        CHECK(i64_col(run(scan(df.share()).unnest("tk").collect()), "a") ==
+              want);
+        // A budget of a few bytes lets each value leave alone.
+        const auto parts = test_types::morsels(
+            scan(df.share()).memory_budget(64).unnest("tk"));
+        REQUIRE(parts.size() == 3);
+        for (std::size_t i = 0; i < parts.size(); ++i)
+            CHECK(i64_col(parts[i], "a") == dstd::Vector<I>{want[i]});
+    }
+
+    TEST_CASE("unnest reads the structs of a dictionary") {
+        const std::int32_t offs[] = {0, 3};
+        const dstd::Vector<std::int32_t> codes{1, 0, 1};
+        Series structs = dictionary_from_codes(
+            codes, test_types::one_field("a", i64s({5, 7})), nullptr);
+        structs.handle()->type = TypeId::Struct;
+        const DataFrame df =
+            test_types::frame({"tk"}, Series::list(offs, std::move(structs)));
+        const dstd::Vector<I> want{7, 5, 7};
+        CHECK(i64_col(dftu_utils_test::ok(df.unnest("tk")), "a") == want);
+        const auto parts = test_types::morsels(
+            scan(df.share()).memory_budget(64).unnest("tk"));
+        REQUIRE(parts.size() == 3);
+        for (std::size_t i = 0; i < parts.size(); ++i)
+            CHECK(i64_col(parts[i], "a") == dstd::Vector<I>{want[i]});
+    }
+
+    TEST_CASE("an unnest names each batch by its own fields") {
+        const auto batch = [](dstd::StringView field, std::int64_t value) {
+            const std::int32_t offs[] = {0, 1};
+            return test_types::frame(
+                {"tk", "pid"},
+                Series::list(offs, test_types::one_field(field, i64s({value}))),
+                i64s({0}));
+        };
+        for (const std::uint64_t budget : {0, 1 << 20}) {
+            CAPTURE(budget);
+            LazyFrame plan =
+                LazyFrame::scan(dstd::make_shared<UnknownListSource>(
+                    list_of(batch("a", 1), batch("b", 2))));
+            if (budget > 0) plan = plan.memory_budget(budget);
+            const auto parts = test_types::morsels(plan.unnest("tk"));
+            REQUIRE(parts.size() == 2);
+            CHECK(i64_col(parts[0], "a") == dstd::Vector<I>{1});
+            CHECK(i64_col(parts[1], "b") == dstd::Vector<I>{2});
+        }
     }
 
     TEST_CASE("unnest: schema names the struct fields, streams per morsel") {

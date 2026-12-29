@@ -541,13 +541,17 @@ inline std::int64_t rows_within(std::uint64_t byte_share,
 class MorselFeed {
    public:
     // True when a row is left to take; reads the next morsel when the last
-    // one is used up. The error is the one the input ended its read with.
-    coro::CoroTask<dstd::Result<bool>> fill(Cursor& in, std::int64_t max_rows) {
+    // one is used up. The error is the one the input ended its read with. With
+    // `should_stop_at_empty` also true for a morsel of no rows, which still
+    // says the types of its columns.
+    coro::CoroTask<dstd::Result<bool>> fill(Cursor& in, std::int64_t max_rows,
+                                            bool should_stop_at_empty = false) {
         while (!cur_ || pos_ >= cur_->rows) {
             auto next = in.next(max_rows);
             cur_ = co_await std::move(next).or_fail();
             pos_ = 0;
             if (!cur_) co_return false;
+            if (should_stop_at_empty && cur_->rows == 0) break;
         }
         co_return true;
     }
@@ -560,6 +564,13 @@ class MorselFeed {
     dstd::Result<Morsel> try_take(std::int64_t n) {
         auto out = try_peek(n);
         if (out) skip(out->rows);
+        return out;
+    }
+
+    // The whole morsel as it came, when no row of it is taken yet.
+    Morsel take_whole() {
+        Morsel out = std::move(*cur_);
+        cur_.reset();
         return out;
     }
 

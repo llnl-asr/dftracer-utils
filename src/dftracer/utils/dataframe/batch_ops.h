@@ -456,18 +456,29 @@ dstd::Result<DataFrame> unpivot(const DataFrame& b,
                                 dstd::Span<const dstd::String> id_vars,
                                 dstd::Span<const dstd::String> value_vars);
 
+/// The values [first, last) of the list in row `row`. A null or empty list has
+/// none, and leaves as it does from the whole column.
+struct ListPart {
+    std::int64_t row = 0;
+    std::int64_t first = 0;
+    std::int64_t last = 0;
+};
+
 /// Expand a List column: every element of each row's list becomes its own row,
 /// with the other columns repeated per element. An empty or null list yields
 /// one row whose exploded value is null (polars semantics). A NotFound error if
 /// `column` is absent; an InvalidArgument error if it is not a List column.
-dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column);
+/// With `part`, only the rows of those values.
+dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
+                                dstd::Optional<ListPart> part = {});
 
 /// UNNEST a List column: as explode, but an empty or null list drops the row
 /// unless `keep_empty` (then one null-exploded row), and a List<Struct>
 /// column is replaced by one column per struct field, named by the field.
 /// Errors as @ref explode, and InvalidArgument for a field name with a NUL.
 dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
-                               bool keep_empty);
+                               bool keep_empty,
+                               dstd::Optional<ListPart> part = {});
 
 /// One-hot encode `column`: replace it in place with one Int8 column per
 /// distinct non-null value (sorted ascending for a stable column order), named

@@ -336,6 +336,18 @@ inline dftu_series* as_half(dftu_series* out) {
     return half;
 }
 
+/// The column that holds the type of `col` with its fields or child: `col`
+/// itself, its first chunk, or the base of a SELECTION or DICTIONARY. It is
+/// FLAT or CONSTANT, or a VIEW of texts.
+inline const dftu_series* type_source(const dftu_series* col) {
+    while (col->is_chunked() || col->encoding == Encoding::Selection ||
+           col->encoding == Encoding::Dictionary) {
+        if (col->nested.empty()) break;
+        col = col->nested.front().series.get();
+    }
+    return col;
+}
+
 }  // namespace dataframe
 }  // namespace utils
 }  // namespace dftracer

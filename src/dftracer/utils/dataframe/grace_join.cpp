@@ -774,15 +774,14 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::assign_groups(
     auto add = [&](DataFrame f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
         auto room =
-            join_room(static_cast<std::size_t>(n) * sizeof(std::size_t) +
+            join_room(static_cast<std::size_t>(std::min(n, RowBytes::WINDOW)) *
+                          sizeof(std::size_t) +
                       flat_key_bytes(f, right_key_));
         if (!room) return room.error();
-        const dstd::Vector<std::size_t> bytes =
-            gathered_row_bytes(f.columns, n);
+        RowBytes bytes(f.columns, n);
         RowKeys keys(flat_keys(f, right_key_));
         for (std::int64_t r = 0; r < n; ++r)
-            if (const auto hash = keys.hash(r))
-                c.groups.add(*hash, bytes[static_cast<std::size_t>(r)]);
+            if (const auto hash = keys.hash(r)) c.groups.add(*hash, bytes[r]);
         return {};
     };
     auto reading = for_each_morsel(open_run(), right_names_, max_rows, add);

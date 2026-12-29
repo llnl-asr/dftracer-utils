@@ -69,7 +69,8 @@ void register_viz_api(Router& router, TraceIndex& index) {
         RouteDoc{
             "Globally-idle time gaps and multi-run detection.",
             "Visualization",
-            {{"ts_normalize", "Normalize to global min (default on)", false,
+            {{"file", "Limit to one trace file", false, ""},
+             {"ts_normalize", "Normalize to the minimum (default on)", false,
               "1"}},
             R"({"gaps":[{"begin":50000,"end":900000}],"multi_run":true})"});
 
@@ -77,7 +78,7 @@ void register_viz_api(Router& router, TraceIndex& index) {
         "/api/viz/columns", bind_index<handle_viz_columns>(index),
         RouteDoc{"Groupable columns present in the trace.",
                  "Visualization",
-                 {},
+                 {{"file", "Limit to one trace file", false, ""}},
                  R"({"columns":["cat","name","mhost","fhash"],"ready":true})"});
 
     router.get(
@@ -151,7 +152,7 @@ void register_viz_api(Router& router, TraceIndex& index) {
         "/api/viz/layers", bind_index<handle_viz_layers>(index),
         RouteDoc{"Operation-name to category map; declared vs I/O files.",
                  "Visualization",
-                 {},
+                 {{"file", "Count the files of one trace file", false, ""}},
                  R"({"layers":{"read":"POSIX","write":"POSIX"},)"
                  R"("total_files":2,"io_files":2})"});
 }

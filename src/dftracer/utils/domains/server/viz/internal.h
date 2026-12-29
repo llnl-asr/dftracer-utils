@@ -136,6 +136,38 @@ inline bool parse_event_scalars(json::Value& root, EventScalars& out) {
     return !json::detail::ValueAccess::broken(root);
 }
 
+// What a record adds to the I/O counts. A record of no I/O category is not
+// counted, and only one with "read" or "write" in its name moves bytes.
+struct IoRecord {
+    bool counted = false;
+    double read = 0;
+    double write = 0;
+};
+
+inline IoRecord io_of(simdjson::dom::element root) {
+    const auto text = [&root](dstd::StringView key) {
+        dstd::StringView out;
+        if (root[key].get_string().get(out)) out = {};
+        return out;
+    };
+    const dstd::StringView cat = text("cat");
+    IoRecord io{.counted = cat == "POSIX" || cat == "STDIO" || cat == "IO"};
+    if (!io.counted) return io;
+    const auto ret = root["args"]["ret"];
+    const double bytes =
+        ret.error() ? 0 : json::json_number(ret.value_unsafe());
+    if (!(bytes > 0)) return io;
+    const dstd::StringView name = text("name");
+    if (name.find("write") != dstd::StringView::npos)
+        io.write = bytes;
+    else if (name.find("read") != dstd::StringView::npos)
+        io.read = bytes;
+    return io;
+}
+
+// The group value of "fhash", which `hold` keeps when it is not text of `root`.
+dstd::StringView file_hash_of(simdjson::dom::element root, dstd::String& hold);
+
 // Parse `event` then extract its scalars. Uses a thread-local document, so the
 // borrowed name/cat are valid only until the next parse on this thread.
 inline bool parse_event_scalars(dstd::StringView event, EventScalars& out) {

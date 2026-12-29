@@ -98,7 +98,7 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
 }
 
 export function fetchInfo(signal?: AbortSignal): Promise<InfoResponse> {
-  return getJson<InfoResponse>("/api/info", signal);
+  return getJson<InfoResponse>(`/api/info?${withFile(new URLSearchParams()).toString()}`, signal);
 }
 
 export function fetchProcTree(signal?: AbortSignal): Promise<{ nodes: ProcTreeNode[] }> {
@@ -320,5 +320,8 @@ export interface ProvGraphResponse {
   };
 }
 export function fetchProvGraph(signal?: AbortSignal): Promise<ProvGraphResponse> {
-  return getJson<ProvGraphResponse>("/api/prov/graph", signal);
+  return getJson<ProvGraphResponse>(
+    `/api/prov/graph?${withFile(new URLSearchParams()).toString()}`,
+    signal,
+  );
 }

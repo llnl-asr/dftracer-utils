@@ -503,24 +503,15 @@ inline void fold_counter(dstd::StringView event, double begin, double bucket_us,
 
     EventScalars s;
     if (!parse_event_scalars(root, s) || !s.has_ts) return;
-    if (s.cat != "POSIX" && s.cat != "STDIO" && s.cat != "IO") return;
+    const IoRecord io = io_of(root);
+    if (!io.counted) return;
 
     long col = static_cast<long>((s.ts - begin) / bucket_us);
     if (col < 0 || col >= static_cast<long>(buckets)) return;
 
     acc.ops[col] += 1.0;
-
-    double bytes = 0;
-    auto args = root["args"];
-    if (!args.error() && args.is_object()) {
-        auto ret = args["ret"];
-        if (!ret.error()) bytes = json_number(ret.value_unsafe());
-    }
-    if (bytes <= 0) return;
-    if (s.name.find("write") != dstd::StringView::npos)
-        acc.write_bytes[col] += bytes;
-    else if (s.name.find("read") != dstd::StringView::npos)
-        acc.read_bytes[col] += bytes;
+    acc.write_bytes[col] += io.write;
+    acc.read_bytes[col] += io.read;
 }
 
 // --- Real ph=2 counters as aggregated density blocks ----------------------

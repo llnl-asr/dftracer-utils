@@ -71,6 +71,10 @@ The label is the name role, else a field named ``name``, else the first string f
 An empty string marks a role that the schema does not bind.
 For a path schema, bounds come from the time role's zone map converted to microseconds, ending at the latest time plus the longest duration.
 
+**Query Parameters:**
+
+- ``file`` (string): Limit ``file_count``, ``time_range`` and ``files`` to this one trace file. Default: all files.
+
 **Response:**
 
 .. code-block:: json
@@ -192,7 +196,7 @@ Returns events binned and aggregated for rendering in trace viewers.
 - ``end`` (double): Time window end, normalized if ``ts_normalize=1``. Required.
 - ``summary`` (integer): Summary level; ``1`` gives full detail and higher values aggregate shorter events. Required.
 - ``file`` (string): Specific trace file to query. Defaults to all files.
-- ``ts_normalize`` (integer): Set to ``1`` by default to normalize timestamps relative to global minimum, or ``0`` to use raw timestamps.
+- ``ts_normalize`` (integer): Set to ``1`` by default to normalize timestamps relative to the minimum timestamp, or ``0`` to use raw timestamps.
 - ``limit`` (integer): Maximum events to return. Defaults to ``0`` for unlimited.
 - ``pid`` (integer): Process ID filter.
 - ``tid`` (integer): Thread ID filter.
@@ -230,7 +234,8 @@ Returns events binned and aggregated for rendering in trace viewers.
 
 **Timestamp Normalization:**
 
-When ``ts_normalize=1`` (default), the client sends ``begin`` and ``end`` values relative to the global minimum timestamp.
+When ``ts_normalize=1`` (default), the client sends ``begin`` and ``end`` values relative to the minimum timestamp.
+With ``file``, that is the first time of that file, else the first time of all files.
 The server de-normalizes query bounds for the scan and normalizes response timestamps.
 ``global_min_timestamp_us`` is included in ``metadata`` for client-side denormalization.
 
@@ -311,7 +316,8 @@ A process with no ``end`` record ends at its last event.
 
 **Query Parameters:**
 
-- ``ts_normalize`` (integer): Normalize timestamps to the global minimum. Defaults to ``1``.
+- ``ts_normalize`` (integer): Normalize timestamps to the minimum. Defaults to ``1``.
+- ``file`` (string): Limit to the processes that start in this trace file, and count ``outside`` in this file only.
 
 .. code-block:: bash
 
@@ -375,6 +381,7 @@ GET /api/viz/columns
 Return the complete set of groupable columns in the trace (top-level scalar fields plus ``args`` keys) for the lane-grouping UI.
 Columns are read from the index's path catalog, with a summary scan as fallback for older indexes.
 ``ready`` is ``false`` while that fallback scan is still running.
+Pass ``file`` for the columns of one trace file.
 
 .. code-block:: bash
 
@@ -499,6 +506,7 @@ GET /api/viz/layers
 ~~~~~~~~~~~~~~~~~~~
 
 Return whole-trace reference data: the operation-name to category ``layers`` map, plus ``total_files`` declared via ``FH`` metadata and ``io_files`` touched by an I/O event.
+Pass ``file`` to count the files of one trace file; ``layers`` always covers the whole trace.
 
 .. code-block:: bash
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { createEffect, createSignal } from "solid-js";
-import { fetchVizCounters, fetchVizDensity, SINGLE_FILE } from "../data/api";
+import { fetchVizCounters, fetchVizDensity } from "../data/api";
 import { createLatest } from "../data/latest";
 import type { DensityBlock, VizDensityResponse } from "../data/types";
 import { groupKeyColumn, type Gap } from "../timeline/timeline";
@@ -40,7 +40,6 @@ export function createTimelineData(deps: TimelineDataDeps) {
   // returns events that started before the window but extend into it, without
   // scanning back to the start of the trace.
   let maxDurSeen = 0;
-  let didAutoFit = false;
   let lastRange: [number, number] | null = null;
 
   function ensureData(begin: number, end: number, force = false) {
@@ -107,27 +106,6 @@ export function createTimelineData(deps: TimelineDataDeps) {
     timeline?.setData(res.events, res.density, res.metadata.group_names, res.metadata.event_groups);
     lanes.refreshColumnOptions();
 
-    // Single-file view: the file's data may be a tiny sliver of the global
-    // (multi-node) span, so fit the viewport to it on first load.
-    if (SINGLE_FILE && !didAutoFit) {
-      let lo = Infinity;
-      let hi = -Infinity;
-      for (const e of res.events) {
-        const t = Number(e.ts);
-        if (Number.isFinite(t)) {
-          lo = Math.min(lo, t);
-          hi = Math.max(hi, t + (Number(e.dur) || 0));
-        }
-      }
-      for (const b of res.density) {
-        lo = Math.min(lo, b.ts);
-        hi = Math.max(hi, b.ts + (Number(b.dur) || 0));
-      }
-      if (Number.isFinite(lo) && hi > lo && hi - lo < shell.span.total * 0.9) {
-        didAutoFit = true;
-        timeline?.focusRange(lo, hi);
-      }
-    }
     // The server reports the longest event it scanned (including ones folded
     // into density blocks), so lookback converges even when big enclosing
     // events never come back as individual slices.

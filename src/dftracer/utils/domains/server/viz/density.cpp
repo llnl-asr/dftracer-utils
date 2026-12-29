@@ -21,7 +21,7 @@ using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::views;
 using dftracer::utils::json::json_number;
 
-static dstd::Result<duql::Query> parsed_query(dstd::StringView text) {
+dstd::Result<duql::Query> parsed_query(dstd::StringView text) {
     auto parsed = duql::Query::from_string(text);
     if (!parsed)
         return common::make_error(duql::DuqlErrc::Parse,
@@ -623,7 +623,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
                     co_return HttpResponse::ok(serve_density_from_summary(
                         *s, *level, params, begin, end, original_begin,
                         original_end, threshold, global_min > 0,
-                        index.native_to_us(index.global_min_timestamp_us()),
+                        index.native_to_us(win->shown_min),
                         index.time_metric()));
                 }
             }
@@ -1158,8 +1158,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
 
     dstd::String body = serialize_density_body(
         big, dens, original_begin, original_end, eff_threshold, limit,
-        truncated, global_min > 0,
-        index.native_to_us(index.global_min_timestamp_us()), max_dur,
+        truncated, global_min > 0, index.native_to_us(win->shown_min), max_dur,
         index.time_metric(), &big_depth,
         group_names.empty() ? nullptr : &group_names, event_groups);
     co_return cached_ok(req, index, cache_key, std::move(body));

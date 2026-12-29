@@ -1208,8 +1208,9 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     // Changed with the meaning of the stored values, so no copy of an older
     // server is used. Such copies group files by the arg hash, name a window's
     // by hash, put near values in one lane, keep call tree times in the unit
-    // of the trace or keep rows with equal totals in no fixed order.
-    w.str("fhash=path,lane=value,calltree=us,ties=key");
+    // of the trace, keep rows with equal totals in no fixed order or count a
+    // file's view from the first time of all files.
+    w.str("fhash=path,lane=value,calltree=us,ties=key,origin=file");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);
@@ -1516,6 +1517,21 @@ dstd::SharedPtr<const TraceIndex::FileChunkMeta> TraceIndex::chunk_meta(
     return chunk_meta_
         .try_emplace(dstd::String(file.path.str()), std::move(meta))
         .first->second;
+}
+
+trace::index::gzip::TimeBounds TraceIndex::shown_range(
+    const QueryParams& params) const {
+    trace::index::gzip::TimeBounds out;
+    if (const auto file = params.get("file"); file.empty()) {
+        out.min_timestamp_us = global_min_ts_;
+        out.max_timestamp_us = global_max_ts_;
+    } else if (const FileInfo* info = find_file(file)) {
+        out.min_timestamp_us = info->min_timestamp_us;
+        out.max_timestamp_us = info->max_timestamp_us;
+    }
+    out.valid = out.max_timestamp_us > 0 &&
+                out.min_timestamp_us <= out.max_timestamp_us;
+    return out;
 }
 
 dstd::Vector<const TraceIndex::FileInfo*> TraceIndex::indexed_files() const {

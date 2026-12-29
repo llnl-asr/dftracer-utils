@@ -135,15 +135,34 @@ class PartFile {
     PartFile(const PartFile&) = delete;
     PartFile& operator=(const PartFile&) = delete;
     /// Flat values, dictionary codes and the views of much repeated text are
-    /// windows over a mapped region of the file. The last window to be released
-    /// unmaps it. A view column of one repeated text has that text in the file
-    /// once. Constants, the values behind codes and other views and nested
-    /// columns stay shared in memory.
-    /// A common::spill_error() on a write or mapping failure.
+    /// windows over a mapped segment of the file, which small parts share. The
+    /// last window to be released unmaps it. A view column of one repeated text
+    /// has that text in the file once. Constants, the values behind codes and
+    /// other views and nested columns stay shared in memory. A
+    /// common::spill_error() on a write or mapping failure. Call it from one
+    /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 
+    /// Mapped bytes of the file from `at` on.
+    struct Segment {
+        Segment(void* map, std::size_t size, std::uint64_t from)
+            : addr(map), bytes(size), at(from) {}
+        Segment(const Segment&) = delete;
+        Segment& operator=(const Segment&) = delete;
+        ~Segment();
+        void* addr;
+        std::size_t bytes;
+        std::uint64_t at;
+    };
+
    private:
+    /// Maps the written bytes from `base` to `end`, and room for later parts
+    /// where the file may grow to it.
+    dstd::Result<dstd::SharedPtr<const Segment>> map_segment(std::uint64_t base,
+                                                             std::uint64_t end);
+
     dstd::UniquePtr<common::SpillFile> file_;
+    dstd::SharedPtr<const Segment> segment_;
 };
 
 /// A self-cleaning spill directory holding one query's spill runs.

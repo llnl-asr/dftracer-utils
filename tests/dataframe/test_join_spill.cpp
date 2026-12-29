@@ -913,6 +913,44 @@ TEST_SUITE("join spill") {
         }
     }
 
+    TEST_CASE("small parts of a collect lie side by side on disk") {
+        constexpr std::int64_t PARTS = 2000;
+        constexpr std::int64_t ROWS = 601;
+        constexpr std::size_t PART_BYTES = (ROWS + 7) * sizeof(std::int64_t);
+        // The small parts on each side of the large one pass a shared mapping
+        // of 4 MiB.
+        constexpr std::int64_t LARGE_AT = PARTS / 2;
+        constexpr std::int64_t LARGE_ROWS = std::int64_t{5} << 17;
+        const auto before = test_types::spill_slot_bytes();
+        auto held = dstd::make_unique<exec::PartHolder>(1);
+        std::int64_t next = 0;
+        for (std::int64_t i = 0; i < PARTS; ++i) {
+            const std::int64_t rows = i == LARGE_AT ? LARGE_ROWS : ROWS;
+            dftu_utils_test::ok(
+                held->add(test_types::frame({"v"}, row_numbers(rows, next))));
+            next += rows;
+        }
+        const auto bytes = test_types::spill_slot_bytes() - before;
+        CHECK(bytes >= (PARTS - 1) * PART_BYTES);
+        CHECK(bytes <= PARTS * PART_BYTES + LARGE_ROWS * 8);
+        auto parts = held->take();
+        held.reset();
+        const auto& first = parts[0].columns[0].handle()->data;
+        const auto& second = parts[1].columns[0].handle()->data;
+        CHECK(second.data() - first.data() == PART_BYTES);
+        // A filter shares a column whose block is about as large as the rows.
+        CHECK(first.block().size() == PART_BYTES);
+        const auto got =
+            dftu_utils_test::ok(exec::join_parts_now(std::move(parts)));
+        REQUIRE(got.num_rows() == next);
+        const Series flat = got.columns[0].materialize();
+        const auto* values =
+            static_cast<const std::int64_t*>(dftu_series_data(flat.handle()));
+        std::int64_t wrong = 0;
+        for (std::int64_t i = 0; i < next; ++i) wrong += values[i] != i;
+        CHECK(wrong == 0);
+    }
+
     TEST_CASE("a join that spills gives its right keys one number type") {
         constexpr std::int64_t ROWS = 1024;
         dstd::Vector<DataFrame> parts;

@@ -86,8 +86,8 @@ TEST_SUITE("Watchdog") {
         Watchdog dog(10ms, 20ms, 0ms, 0ms);
         std::atomic<bool> fired{false};
         dog.set_timeout_callback([&](dstd::StringView) { fired.store(true); });
-        dog.start();
         dog.mark_execution_start();
+        dog.start();
         CHECK(wait_for(fired));
         dog.stop();
     }
@@ -96,8 +96,8 @@ TEST_SUITE("Watchdog") {
         Watchdog dog(10ms, 0ms, 0ms, 0ms);
         std::atomic<bool> fired{false};
         dog.set_timeout_callback([&](dstd::StringView) { fired.store(true); });
-        dog.start();
         dog.mark_execution_start();
+        dog.start();
         std::this_thread::sleep_for(100ms);
         dog.stop();
         CHECK_FALSE(fired.load());

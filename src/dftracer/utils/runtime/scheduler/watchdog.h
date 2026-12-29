@@ -121,7 +121,8 @@ class Watchdog {
     void stop();
 
     /**
-     * Mark the start of pipeline execution
+     * Mark the start of pipeline execution. Call it before start(): the
+     * watchdog thread reads the time without a lock.
      */
     void mark_execution_start();
 

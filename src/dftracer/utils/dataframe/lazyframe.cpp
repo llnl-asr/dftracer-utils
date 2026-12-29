@@ -34,6 +34,7 @@
 #include <dftracer/utils/dataframe/internal/native_transform.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>  // find_node
+#include <dftracer/utils/dataframe/internal/null_row.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/internal/run_counters.h>
@@ -1291,38 +1292,6 @@ MorselResult frame_op(Morsel&& m, dstd::Span<const dstd::SharedString> names,
     return out;
 }
 
-// Unnests a List column per morsel (streaming): DataFrame::unnest, with the
-// flattened names reported for a plan whose schema could not say them.
-class UnnestCursor : public MapCursor<UnnestCursor> {
-    friend class MapCursor<UnnestCursor>;
-
-   public:
-    UnnestCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
-                 dstd::String column, bool keep_empty)
-        : MapCursor<UnnestCursor>(std::move(in)),
-          sch_(std::move(sch)),
-          column_(std::move(column)),
-          keep_empty_(keep_empty) {}
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return out_names_;
-    }
-
-   private:
-    MorselResult apply(Morsel m) {
-        DataFrame f = frame_of(std::move(m.columns), sch_names_);
-        auto r = f.unnest(column_, keep_empty_);
-        if (!r) return r.error();
-        out_names_ = dstd::to_strings(r->names);
-        return morsel_of(std::move(*r));
-    }
-    dstd::Vector<dstd::String> sch_;
-    dstd::Vector<dstd::SharedString> sch_names_ =
-        dstd::make_shared_strings(sch_);
-    dstd::String column_;
-    bool keep_empty_;
-    dstd::Optional<dstd::Vector<dstd::String>> out_names_;
-};
-
 // A streaming wide/long reshape that takes as many input rows at a time as
 // make the output share. `Derived::rows_to_take(max_rows)` counts them and
 // `Derived::reshape(frame)` reshapes the taken rows.
@@ -1371,93 +1340,193 @@ class ReshapeCursor : public EndingCursor {
     MorselFeed feed_;
 };
 
-// Explodes a List column per morsel (streaming), taking as many input rows at
-// a time as make the output share.
+// Explodes or unnests a List column per morsel (streaming). Under a budget it
+// takes as many input rows at a time as make the output share, and a row whose
+// list alone makes more leaves in parts. An unnest reports the flattened names,
+// for a plan whose schema could not say them.
 class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
     friend class ReshapeCursor<ExplodeCursor>;
 
    public:
+    enum class Kind : std::uint8_t { Explode, Unnest, UnnestKeepEmpty };
+
     ExplodeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
-                  dstd::String column, std::uint64_t budget)
+                  dstd::String column, Kind kind, std::uint64_t budget)
         : ReshapeCursor<ExplodeCursor>(std::move(in), std::move(sch), budget),
           column_(std::move(column)),
-          ci_(column_index_of(sch_, column_)) {}
+          ci_(column_index_of(sch_, column_)),
+          kind_(kind) {}
+
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return out_names_;
+    }
 
    protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (row_values_ > 0) co_return next_part();
+        auto fill_task = feed_.fill(*in_, max_rows, true);
+        const auto filled = co_await std::move(fill_task).or_fail();
+        if (!filled) co_return dstd::nullopt;
+        if (feed_.position() == 0) size_rows();
+        if (!lists_) co_return expand(feed_.take_whole(), {});
+        const std::int64_t rows = rows_to_take(max_rows);
+        if (rows == 0 && feed_.remaining() > 0) {
+            row_values_ = values_in(list_cell(*lists_, feed_.position()));
+            value_at_ = 0;
+            co_return next_part();
+        }
+        auto taken = feed_.try_take(rows);
+        if (!taken) co_return taken.error();
+        co_return expand(std::move(*taken), {});
+    }
+
     void close() override {
+        forget_sizes();
         ReshapeCursor<ExplodeCursor>::close();
-        pieces_.reset();
     }
 
    private:
-    dstd::Result<DataFrame> reshape(DataFrame f) { return f.explode(column_); }
+    dstd::Result<DataFrame> reshape(DataFrame f) {
+        return reshape(std::move(f), {});
+    }
 
-    // The leading input rows whose lists make at most the output share: the
-    // list lengths are the offsets, so the count is exact, and one row with a
-    // longer list is still taken alone.
-    std::int64_t rows_to_take(std::int64_t max_rows) const {
-        const std::int64_t left = feed_.remaining();
-        if (!has_cap(budget_)) return left;
+    dstd::Result<DataFrame> reshape(DataFrame f,
+                                    dstd::Optional<ListPart> part) {
+        if (kind_ == Kind::Explode) return explode(f, column_, part);
+        auto out = unnest(f, column_, kind_ == Kind::UnnestKeepEmpty, part);
+        if (out) out_names_ = dstd::to_strings(out->names);
+        return out;
+    }
+
+    MorselResult expand(Morsel m, dstd::Optional<ListPart> part) {
+        return frame_op(std::move(m), sch_names_, [&](DataFrame f) {
+            return reshape(std::move(f), part);
+        });
+    }
+
+    // The next values of the row at hand that make the output share, gathered
+    // from the morsel, so the row itself is never copied.
+    MorselResult next_part() {
+        const std::int64_t row = feed_.position();
+        std::int64_t end = 0;
+        // An empty list is one part of no values.
+        if (row_values_ > 0) {
+            std::uint64_t room = output_room();
+            const std::int64_t fit =
+                values_that_fit(row, list_cell(*lists_, row), value_at_, room);
+            end = value_at_ + std::max<std::int64_t>(fit, 1);
+        }
+        const ListPart part{row, std::exchange(value_at_, end), end};
         const Morsel& m = feed_.current();
-        if (ci_ < 0) return left;
+        Morsel shared;
+        shared.rows = m.rows;
+        for (const Series& c : m.columns) shared.columns.push_back(c.share());
+        MorselResult out = expand(std::move(shared), part);
+        if (end == row_values_) {
+            row_values_ = 0;
+            feed_.skip(1);
+        }
+        return out;
+    }
+
+    // Reads how to size the rows of a morsel, once, at its first take.
+    void size_rows() {
+        forget_sizes();
+        const Morsel& m = feed_.current();
+        if (!has_cap(budget_) || ci_ < 0 || m.rows == 0) return;
         const auto ci = static_cast<std::size_t>(ci_);
         const Series& lst = m.columns[ci];
-        if (lst.type() != TypeId::List) return left;
+        // The kernel names the error for a column of another type.
+        if (lst.type() != TypeId::List && lst.type() != TypeId::LargeList)
+            return;
+        lists_ = lst.handle();
+        const auto& child = type_source(lists_)->child();
+        null_bytes_ = child ? null_row_bytes(*child) : 0;
+        other_bytes_ = RowBytes(m.columns, m.rows, ci);
+    }
+
+    void forget_sizes() {
+        other_bytes_ = RowBytes();
+        value_fit_.reset();
+        lists_ = nullptr;
+        sized_ = nullptr;
+        values_ = Series();
+    }
+
+    static std::int64_t values_in(const ListCell& list) {
+        return list.values.hi - list.values.lo;
+    }
+
+    // The room for the cells of one morsel, which are gathered and then made
+    // FLAT, so they stand twice.
+    std::uint64_t output_room() const { return output_share(budget_) / 2; }
+
+    const RowsThatFit& value_fit(const dftu_series& child) {
+        // The lists of a morsel share one child, or one for each chunk.
+        if (sized_ != &child) {
+            sized_ = &child;
+            values_ = Series{new dftu_series(child)};
+            value_fit_.emplace(dstd::Span<const Series>(&values_, 1));
+        }
+        return *value_fit_;
+    }
+
+    // How many values of `list`, in `row` and from `first` on, make output
+    // rows that fit `room`, which gives up their bytes.
+    std::int64_t values_that_fit(std::int64_t row, const ListCell& list,
+                                 std::int64_t first, std::uint64_t& room) {
+        return value_fit(*list.child)
+            .count(list.values.lo + first, list.values.hi,
+                   other_bytes_[row] + sizeof(std::int64_t), room);
+    }
+
+    // The leading rows, at most `max_rows`, whose output fits the share, or 0
+    // when the first row alone makes more, so it leaves in parts.
+    std::int64_t rows_to_take(std::int64_t max_rows) {
+        const std::int64_t left = feed_.remaining();
+        const std::int64_t most =
+            std::min(left, std::max<std::int64_t>(max_rows, 1));
         const std::int64_t at = feed_.position();
-        // The pieces are made once per morsel, at its first take: a SELECTION
-        // or DICTIONARY list is materialized for them.
-        if (at == 0 || !pieces_) {
-            auto made = nested_pieces(lst);
-            if (!made) return left;
-            pieces_ = std::move(*made);
+        std::uint64_t room = output_room();
+        for (std::int64_t k = 0; k < most; ++k) {
+            const ListCell list = list_cell(*lists_, at + k);
+            const std::int64_t values = values_in(list);
+            if (values == 0) {
+                // An empty list leaves one row too, with a null value.
+                const std::uint64_t need =
+                    other_bytes_[at + k] + null_bytes_ + sizeof(std::int64_t);
+                const auto [lo, hi] = list.under_null;
+                if (need > room) return k;
+                room -= need;
+                if (lo < hi && value_fit(*list.child)
+                                       .count(lo, hi, sizeof(std::int64_t),
+                                              room) < hi - lo)
+                    return k;
+            } else if (values_that_fit(at + k, list, 0, room) < values) {
+                return k;
+            }
         }
-        const dstd::Optional<dstd::Vector<NestedPiece>>& pieces = pieces_;
-        auto values_of_row = [&](std::int64_t row) {
-            std::int64_t local = 0;
-            const ValueRange r = piece_at(*pieces, row, local).values_of(local);
-            return r.hi - r.lo;
-        };
-        std::int64_t all_values = 0;
-        for (const NestedPiece& p : *pieces)
-            if (p.length() > 0)
-                all_values +=
-                    p.values_of(p.length() - 1).hi - p.values_of(0).lo;
-        // The list column is left out of the others, so its elements are
-        // counted once, through the child.
-        dstd::Vector<Series> child_only;
-        for (const NestedPiece& p : *pieces)
-            child_only.push_back(Series{new dftu_series(p.child(0))});
-        dstd::Vector<Series> others_only;
-        for (std::size_t c = 0; c < m.columns.size(); ++c)
-            if (c != ci) others_only.push_back(m.columns[c].share());
-        const std::uint64_t others =
-            spill::columns_bytes(others_only) /
-            static_cast<std::uint64_t>(std::max<std::int64_t>(m.rows, 1));
-        const std::uint64_t elem =
-            spill::columns_bytes(child_only) /
-            static_cast<std::uint64_t>(std::max<std::int64_t>(all_values, 1));
-        // The exploded rows are built as index vectors, then gathered.
-        const std::uint64_t row_bytes = 2 * (others + elem) + 16;
-        const std::int64_t cap =
-            rows_within(output_share(budget_), row_bytes,
-                        std::numeric_limits<std::int64_t>::max());
-        // The leading rows whose values fit the cap, at least one and at most
-        // max_rows; the scan stops at the first row past either.
-        const std::int64_t most = std::min(left, max_rows);
-        if (most <= 0) return most;
-        std::int64_t k = 0;
-        for (std::int64_t sum = 0; k < most; ++k) {
-            sum += values_of_row(at + k);
-            if (sum > cap) break;
-        }
-        return std::max<std::int64_t>(k, 1);
+        return most;
     }
 
     dstd::String column_;
+    dstd::Optional<dstd::Vector<dstd::String>> out_names_;
+    // For the current morsel: its list column, null with no budget, the bytes
+    // of the other cells by row, and those of a null value.
+    const dftu_series* lists_ = nullptr;
+    RowBytes other_bytes_;
+    std::uint64_t null_bytes_ = 0;
+    // The child that `value_fit_` sizes, which `values_` shares.
+    const dftu_series* sized_ = nullptr;
+    Series values_;
+    dstd::Optional<RowsThatFit> value_fit_;
+    // The values of the row that leaves in parts, 0 for none, and the first
+    // one still to leave.
+    std::int64_t row_values_ = 0;
+    std::int64_t value_at_ = 0;
     int ci_;  // the list column's place in sch_, or -1 for one only the data
               // names
-    // The list column's pieces for the current morsel (see rows_to_take).
-    mutable dstd::Optional<dstd::Vector<NestedPiece>> pieces_;
+    Kind kind_;
 };
 
 // Reshapes wide->long per morsel (streaming), taking as many input rows at a
@@ -6601,7 +6670,8 @@ CursorResult make_cursor(
             },
             [&](const ExplodeOp& o) -> CursorResult {
                 return dstd::make_unique<ExplodeCursor>(
-                    std::move(in), own_sch(), o.column, budget);
+                    std::move(in), own_sch(), o.column,
+                    ExplodeCursor::Kind::Explode, budget);
             },
             [&](const UnpivotOp& o) -> CursorResult {
                 return dstd::make_unique<UnpivotCursor>(
@@ -6674,8 +6744,11 @@ CursorResult make_cursor(
                                                     o.tap);
             },
             [&](const UnnestOp& o) -> CursorResult {
-                return dstd::make_unique<UnnestCursor>(std::move(in), own_sch(),
-                                                       o.column, o.keep_empty);
+                return dstd::make_unique<ExplodeCursor>(
+                    std::move(in), own_sch(), o.column,
+                    o.keep_empty ? ExplodeCursor::Kind::UnnestKeepEmpty
+                                 : ExplodeCursor::Kind::Unnest,
+                    budget);
             },
             [&](const FrameOp& o) -> CursorResult {
                 if (o.name == GROUP_TRANSFORM_OP)

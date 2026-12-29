@@ -5,6 +5,8 @@
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -17,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -116,9 +119,62 @@ dstd::Result<void> match_offsets(DataFrame& frame,
 std::size_t gathered_bytes(dstd::Span<const Series> columns,
                            dstd::Span<const std::int64_t> picks);
 
-/// The same for each of the `rows` rows of `columns`.
-dstd::Vector<std::size_t> gathered_row_bytes(dstd::Span<const Series> columns,
-                                             std::int64_t rows);
+/// The bytes of each of the `rows` rows of some columns once gathered FLAT. It
+/// sizes a window of rows at a time, so read them in order. The columns must
+/// outlive it.
+class RowBytes {
+   public:
+    /// The most rows it lists at a time.
+    static constexpr std::int64_t WINDOW = 1 << 15;
+
+    RowBytes() = default;
+    /// All the columns but the one at `left_out`, if any.
+    RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
+             dstd::Optional<std::size_t> left_out = {});
+    std::size_t operator[](std::int64_t row) {
+        if (!size_rows_) return fixed_;
+        const auto sized = static_cast<std::int64_t>(window_.size());
+        if (row < first_ || row >= first_ + sized) move_to(row);
+        return window_[static_cast<std::size_t>(row - first_)];
+    }
+
+   private:
+    void move_to(std::int64_t row);
+
+    std::int64_t rows_ = 0;
+    std::size_t fixed_ = 0;
+    // Set when the bytes of a row depend on its values: those of the rows from
+    // the first one on.
+    dstd::Function<void(std::int64_t, dstd::Span<std::size_t>)> size_rows_;
+    std::int64_t first_ = 0;
+    dstd::Vector<std::size_t> window_;
+};
+
+/// Counts leading rows of some columns that fit a room once gathered FLAT. The
+/// columns must outlive it.
+class RowsThatFit {
+   public:
+    explicit RowsThatFit(dstd::Span<const Series> columns);
+
+    /// How many leading rows of [first, last) fit `room` bytes with `extra`
+    /// bytes more each. Their bytes leave `room`.
+    std::int64_t count(std::int64_t first, std::int64_t last,
+                       std::uint64_t extra, std::uint64_t& room) const {
+        if (varying_) return varying_(first, last, extra, room);
+        const std::uint64_t each = dstd::bits::add_sat(fixed_, extra);
+        auto rows = static_cast<std::uint64_t>(last - first);
+        if (dstd::bits::mul_sat(rows, each) > room) rows = room / each;
+        room -= rows * each;
+        return static_cast<std::int64_t>(rows);
+    }
+
+   private:
+    std::uint64_t fixed_ = 0;
+    // Set when the bytes of a row depend on its values.
+    dstd::Function<std::int64_t(std::int64_t, std::int64_t, std::uint64_t,
+                                std::uint64_t&)>
+        varying_;
+};
 
 /// The size of the right rows a join gathers, once FLAT.
 struct RowSpread {

@@ -139,6 +139,10 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "window - a frame of wide rows*")
   elseif(bin_exec STREQUAL "test_governor")
     set(peak_cases "the rows a refused unique spools*" "one budget covers*")
+  elseif(bin_exec STREQUAL "test_output_morsels")
+    set(peak_cases "an empty list leaves with no copy*"
+                   "sizing a repeated wide list*"
+                   "sizing many rows*")
   elseif(bin_exec STREQUAL "test_lazy_finished_steps")
     set(peak_cases "unique and head_by drop their keys*")
   endif()

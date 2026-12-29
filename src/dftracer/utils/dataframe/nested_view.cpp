@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
 
@@ -14,6 +15,26 @@ bool is_list_like(TypeId t) {
            t == TypeId::FixedSizeList || t == TypeId::Map;
 }
 
+// The values of row `i` of a list-like leaf in its child.
+ValueRange list_values(const dftu_series& leaf, std::int64_t i) noexcept {
+    switch (leaf.type) {
+        case TypeId::FixedSizeList: {
+            const std::int64_t n = leaf.fixed_size();
+            return {i * n, (i + 1) * n};
+        }
+        case TypeId::LargeList: {
+            const auto* o =
+                reinterpret_cast<const std::int64_t*>(leaf.offsets.data());
+            return {o[i], o[i + 1]};
+        }
+        default: {
+            const auto* o =
+                reinterpret_cast<const std::int32_t*>(leaf.offsets.data());
+            return {o[i], o[i + 1]};
+        }
+    }
+}
+
 }  // namespace
 
 bool NestedPiece::is_null(std::int64_t i) const noexcept {
@@ -21,22 +42,7 @@ bool NestedPiece::is_null(std::int64_t i) const noexcept {
 }
 
 ValueRange NestedPiece::values_of(std::int64_t i) const noexcept {
-    switch (col_->type) {
-        case TypeId::FixedSizeList: {
-            const std::int64_t n = col_->fixed_size();
-            return {i * n, (i + 1) * n};
-        }
-        case TypeId::LargeList: {
-            const auto* o =
-                reinterpret_cast<const std::int64_t*>(col_->offsets.data());
-            return {o[i], o[i + 1]};
-        }
-        default: {
-            const auto* o =
-                reinterpret_cast<const std::int32_t*>(col_->offsets.data());
-            return {o[i], o[i + 1]};
-        }
-    }
+    return list_values(*col_, i);
 }
 
 std::int64_t NestedPiece::num_children() const noexcept {
@@ -139,6 +145,18 @@ dstd::Result<NestedPiece> nested_row(const dftu_series& col, std::int64_t i,
 dstd::Result<NestedPiece> nested_row(const Series& col, std::int64_t i,
                                      std::int64_t& local) {
     return nested_row(*col.handle(), i, local);
+}
+
+ListCell list_cell(const dftu_series& col, std::int64_t i) noexcept {
+    const dftu_series* c = &col;
+    if (!find_row(c, i)) return {};
+    const bool is_constant = c->encoding == Encoding::Constant;
+    const bool is_null = cell_is_null(c, i);
+    // A null row of a CONSTANT gathers with no values.
+    if (is_constant && is_null) return {};
+    const ValueRange values = list_values(*c, is_constant ? 0 : i);
+    if (is_null) return {c->child().get(), {}, values};
+    return {c->child().get(), values, {}};
 }
 
 const NestedPiece& piece_at(dstd::Span<const NestedPiece> pieces,

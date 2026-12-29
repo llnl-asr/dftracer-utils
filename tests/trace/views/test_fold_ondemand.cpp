@@ -25,6 +25,7 @@
 #include <dftracer/utils/trace/views/typed_rows.h>
 #include <doctest/doctest.h>
 #include <duql/filter_corpus.h>
+#include <testing_runtime.h>
 #include <trace/views/fold_shapes.h>
 
 #include <cstdint>
@@ -53,7 +54,9 @@ String nested(std::size_t depth, bool object) {
     return text;
 }
 
-constexpr std::size_t SMALL_STACK = 512 * 1024;
+// The checks of a sanitizer make each frame many times larger.
+constexpr std::size_t SMALL_STACK =
+    (dftu_utils_test::SLOW_BUILD ? 4096 : 512) * std::size_t{1024};
 
 struct DeepRead {
     bool parsed = false;

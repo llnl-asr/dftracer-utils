@@ -259,21 +259,27 @@ constexpr std::int64_t PROBE_GRAIN = std::int64_t{1} << 15;
 constexpr std::size_t VIEW_BYTES = 16;
 constexpr std::size_t VARYING_CELL_BYTES = 8 + VIEW_BYTES + 1;
 
-std::size_t null_cell_bytes(const Series& c) {
+std::size_t null_cell_bytes(const dftu_series& c) {
     const bool fills =
-        c.type() == TypeId::Struct || c.type() == TypeId::FixedSizeList;
-    return fills ? null_row_bytes(c.data_type()) : 0;
+        c.type == TypeId::Struct || c.type == TypeId::FixedSizeList;
+    return fills ? null_row_bytes(c) : 0;
 }
 
-// The value bytes of row `r` of `c`, in any layout, once gathered FLAT. None
-// for a null that `c` does not hold as a FLAT row.
+// The value bytes of row `r` of `c`, in any layout, once gathered FLAT, with
+// those that a null row spans. None for a null that gathers from no row.
 dstd::Optional<std::size_t> cell_bytes(const dftu_series& c, std::int64_t r) {
     using Bytes = dstd::Optional<std::size_t>;
+    const dftu_series* held = &c;
+    if (!find_row(held, r)) return dstd::nullopt;
+    if (held->encoding == Encoding::Constant && cell_is_null(held, r))
+        return dstd::nullopt;
     auto child_bytes = [](const dftu_series& child, std::int64_t i) {
+        if (const auto width = byte_width(child.type, child.fixed_size()))
+            return *width;
         if (const auto bytes = cell_bytes(child, i)) return *bytes;
-        return null_cell_bytes(Series{dftu_series_share(&child)});
+        return null_cell_bytes(child);
     };
-    return at_cell(&c, r, [&](const Series& leaf, std::int64_t i) -> Bytes {
+    return at_cell(held, r, [&](const Series& leaf, std::int64_t i) -> Bytes {
         const dftu_series& h = *leaf.handle();
         if (const auto width = byte_width(h.type, h.fixed_size()))
             return *width;
@@ -330,7 +336,7 @@ struct RowSizer {
             text.emplace_back(c);
             return;
         }
-        others.push_back({&h, null_cell_bytes(c)});
+        others.push_back({&h, null_cell_bytes(h)});
         nulls += others.back().null_bytes;
     }
     bool varies() const { return !text.empty() || !others.empty(); }
@@ -339,9 +345,28 @@ struct RowSizer {
     std::size_t at(std::int64_t r) const {
         if (r < 0) return fixed + nulls;
         std::size_t total = fixed;
-        for (const KeyView& k : text) total += k.bytes(r).size();
+        // A null view may hold anything, and no gather reads it.
+        for (const KeyView& k : text)
+            if (k.kind != KeyView::StrView || !k.is_null(r))
+                total += k.bytes(r).size();
         for (const Other& o : others)
             total += cell_bytes(*o.column, r).value_or(o.null_bytes);
+        return total;
+    }
+    // The rows [first, last), or nothing when that takes a look at each one.
+    dstd::Optional<std::size_t> run_bytes(std::int64_t first,
+                                          std::int64_t last) const {
+        if (!others.empty()) return dstd::nullopt;
+        std::size_t total = fixed * static_cast<std::size_t>(last - first);
+        if (first == last) return total;
+        for (const KeyView& k : text) {
+            // Text cells with offsets lie one after the other.
+            if (k.kind != KeyView::Str32 && k.kind != KeyView::Str64)
+                return dstd::nullopt;
+            const dstd::StringView tail = k.bytes(last - 1);
+            total += static_cast<std::size_t>(tail.data() + tail.size() -
+                                              k.bytes(first).data());
+        }
         return total;
     }
     std::size_t sum(dstd::Span<const std::int64_t> rows) const {
@@ -806,17 +831,58 @@ std::size_t gathered_bytes(dstd::Span<const Series> columns,
     return sizer.sum(picks);
 }
 
-dstd::Vector<std::size_t> gathered_row_bytes(dstd::Span<const Series> columns,
-                                             std::int64_t rows) {
+RowBytes::RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
+                   dstd::Optional<std::size_t> left_out)
+    : rows_(rows) {
+    RowSizer sizer;
+    for (std::size_t c = 0; c < columns.size(); ++c)
+        if (c != left_out) sizer.add(columns[c]);
+    fixed_ = sizer.fixed;
+    if (!sizer.varies()) return;
+    size_rows_ = [sizer = std::move(sizer)](std::int64_t first,
+                                            dstd::Span<std::size_t> out) {
+        constexpr std::int64_t GRAIN = 1 << 12;
+        parallel_for(static_cast<std::int64_t>(out.size()), GRAIN,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t r = b; r < e; ++r)
+                             out[static_cast<std::size_t>(r)] =
+                                 sizer.at(first + r);
+                     });
+    };
+}
+
+void RowBytes::move_to(std::int64_t row) {
+    first_ = row;
+    window_.resize(static_cast<std::size_t>(std::min(WINDOW, rows_ - row)));
+    size_rows_(row, window_);
+}
+
+RowsThatFit::RowsThatFit(dstd::Span<const Series> columns) {
     RowSizer sizer;
     for (const Series& c : columns) sizer.add(c);
-    dstd::Vector<std::size_t> out(static_cast<std::size_t>(rows), sizer.fixed);
-    if (sizer.varies())
-        parallel_for(rows, PROBE_GRAIN, [&](std::int64_t b, std::int64_t e) {
-            for (std::int64_t r = b; r < e; ++r)
-                out[static_cast<std::size_t>(r)] = sizer.at(r);
-        });
-    return out;
+    fixed_ = sizer.fixed;
+    if (!sizer.varies()) return;
+    varying_ = [sizer = std::move(sizer)](std::int64_t first, std::int64_t last,
+                                          std::uint64_t extra,
+                                          std::uint64_t& room) -> std::int64_t {
+        if (const auto all = sizer.run_bytes(first, last)) {
+            const std::uint64_t need = dstd::bits::add_sat<std::uint64_t>(
+                *all, dstd::bits::mul_sat<std::uint64_t>(
+                          extra, static_cast<std::uint64_t>(last - first)));
+            if (need <= room) {
+                room -= need;
+                return last - first;
+            }
+        }
+        std::int64_t r = first;
+        for (; r < last; ++r) {
+            const std::uint64_t need =
+                dstd::bits::add_sat<std::uint64_t>(sizer.at(r), extra);
+            if (need > room) break;
+            room -= need;
+        }
+        return r - first;
+    };
 }
 
 std::uint64_t join_probe_pauses() {

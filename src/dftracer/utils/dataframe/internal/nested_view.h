@@ -84,6 +84,18 @@ dstd::Result<NestedPiece> nested_row(const dftu_series& col, std::int64_t i,
 dstd::Result<NestedPiece> nested_row(const Series& col, std::int64_t i,
                                      std::int64_t& local);
 
+/// One row of a list-like column: its values in the child that holds them, or
+/// none for a null row. Borrowed from the column.
+struct ListCell {
+    const dftu_series* child = nullptr;
+    ValueRange values;
+    /// The values that a null row spans, which a gather of the row copies.
+    ValueRange under_null;
+};
+
+/// Row @p i of the list-like column @p col in any layout, with no copy.
+ListCell list_cell(const dftu_series& col, std::int64_t i) noexcept;
+
 /// The piece holding row @p i of the whole column; @p local gets the row
 /// inside it. @p pieces are in row order and hold row @p i.
 const NestedPiece& piece_at(dstd::Span<const NestedPiece> pieces,

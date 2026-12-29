@@ -298,7 +298,7 @@ class RightFeed {
 
     void add_proto(Series c) {
         null_row_ = dstd::bits::add_sat<std::uint64_t>(
-            null_row_, null_row_bytes(c.data_type()));
+            null_row_, null_row_bytes(*c.handle()));
         proto_.push_back(std::move(c));
     }
 
@@ -659,8 +659,7 @@ class OrderedJoin : public EndingCursor {
             const std::size_t k = cols[at];
             const Series& like =
                 g.segs.empty() ? feed_.proto()[at] : g.segs.front()->cols[k];
-            std::size_t col =
-                mul_sat(null_row_bytes(like.data_type()), g.nulls);
+            std::size_t col = mul_sat(null_row_bytes(*like.handle()), g.nulls);
             if (is_bytes_type(like.type())) {
                 dstd::Vector<ColumnReader> text;
                 text.reserve(g.segs.size());

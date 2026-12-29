@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reshape.h>      // dictionary_of
@@ -4296,43 +4297,65 @@ namespace {
 dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                                      dstd::StringView column, bool keep_empty,
                                      bool flatten_struct,
+                                     dstd::Optional<ListPart> part,
                                      dstd::StringView who) {
     std::int64_t ci = index_of(b, column);
     if (ci < 0) return not_found<"{}: no column named {}">(who, column);
-    Series lst = flat_copy(b.columns[static_cast<std::size_t>(ci)]);
-    if (lst.type() == TypeId::LargeList) {
-        lst = Series{narrow_large_list(lst.handle())};
-        if (!lst.valid())
-            return invalid_argument<"{}: {} has more than 2^31 list items">(
-                who, column);
-    }
-    if (lst.type() != TypeId::List)
+    const Series& lists = b.columns[static_cast<std::size_t>(ci)];
+    if (lists.type() != TypeId::List && lists.type() != TypeId::LargeList)
         return invalid_argument<"{}: {} is not a List column">(who, column);
-
-    const std::int64_t n = lst.length();
-    const std::int32_t* offs = lst.offsets();
-    Series child = lst.child(0);
-    const bool has_nulls = lst.null_count() > 0;
 
     dstd::Vector<std::int64_t> rep_idx;
     dstd::Vector<std::int64_t> child_idx;
-    for (std::int64_t i = 0; i < n; ++i) {
-        std::int32_t s = offs[i];
-        std::int32_t e = offs[i + 1];
-        // A null list may still span child items, which are not its values.
-        if (e == s || (has_nulls && lst.is_null(i))) {
-            if (!keep_empty) continue;
-            rep_idx.push_back(i);
+    Series child;
+    if (part) {
+        const ListCell cell = list_cell(*lists.handle(), part->row);
+        // A null row of an encoded list has no child, which leaves the type.
+        child = Series{new dftu_series(
+            cell.child ? *cell.child : *type_source(lists.handle())->child())};
+        const auto count = static_cast<std::size_t>(part->last - part->first);
+        rep_idx.assign(count, part->row);
+        child_idx.resize(count);
+        std::iota(child_idx.begin(), child_idx.end(),
+                  cell.values.lo + part->first);
+        if (keep_empty && cell.values.lo == cell.values.hi) {
+            rep_idx.push_back(part->row);
             child_idx.push_back(-1);
-        } else {
-            for (std::int32_t j = s; j < e; ++j) {
+        }
+    } else {
+        Series lst = flat_copy(lists);
+        if (lst.type() == TypeId::LargeList) {
+            lst = Series{narrow_large_list(lst.handle())};
+            if (!lst.valid())
+                return invalid_argument<"{}: {} has more than 2^31 list items">(
+                    who, column);
+        }
+        const std::int64_t n = lst.length();
+        const std::int32_t* offs = lst.offsets();
+        child = lst.child(0);
+        const bool has_nulls = lst.null_count() > 0;
+        for (std::int64_t i = 0; i < n; ++i) {
+            std::int32_t s = offs[i];
+            std::int32_t e = offs[i + 1];
+            // A null list may still span child items, which are not its values.
+            if (e == s || (has_nulls && lst.is_null(i))) {
+                if (!keep_empty) continue;
                 rep_idx.push_back(i);
-                child_idx.push_back(j);
+                child_idx.push_back(-1);
+            } else {
+                for (std::int32_t j = s; j < e; ++j) {
+                    rep_idx.push_back(i);
+                    child_idx.push_back(j);
+                }
             }
         }
     }
 
     const bool flatten = flatten_struct && child.type() == TypeId::Struct;
+    // A null struct has no fields, whatever its columns hold under it.
+    if (flatten && child.null_count() > 0)
+        for (std::int64_t& at : child_idx)
+            if (at >= 0 && child.is_null(at)) at = -1;
     DataFrame out;
     out.names.reserve(b.names.size());
     out.columns.reserve(b.columns.size());
@@ -4341,9 +4364,11 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
             out.names.push_back(b.names[k]);
             out.columns.push_back(b.columns[k].take(rep_idx));
         } else if (flatten) {
-            const std::int64_t nf = child.num_children();
+            // The structs first: an encoded child is made FLAT to read a field.
+            const Series picked = child.take(child_idx).materialize();
+            const std::int64_t nf = picked.num_children();
             for (std::int64_t f = 0; f < nf; ++f) {
-                dstd::String name = child.field_name(f);
+                dstd::String name = picked.field_name(f);
                 // A column name is read back as a C string, which ends at a
                 // NUL.
                 if (std::memchr(name.data(), 0, name.size()) != nullptr)
@@ -4351,7 +4376,7 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                         "{}: a field of {} holds a NUL byte in its name, which "
                         "a column name cannot hold">(who, column);
                 out.names.emplace_back(std::move(name));
-                out.columns.push_back(child.child(f).take(child_idx));
+                out.columns.push_back(picked.child(f));
             }
         } else {
             out.names.push_back(b.names[k]);
@@ -4364,14 +4389,16 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
 }  // namespace
 
 static dstd::Result<DataFrame> explode_raw(const DataFrame& b,
-                                           dstd::StringView column) {
-    return explode_impl(b, column, true, false, "explode");
+                                           dstd::StringView column,
+                                           dstd::Optional<ListPart> part) {
+    return explode_impl(b, column, true, false, part, "explode");
 }
 
 static dstd::Result<DataFrame> unnest_raw(const DataFrame& b,
                                           dstd::StringView column,
-                                          bool keep_empty) {
-    return explode_impl(b, column, keep_empty, true, "unnest");
+                                          bool keep_empty,
+                                          dstd::Optional<ListPart> part) {
+    return explode_impl(b, column, keep_empty, true, part, "unnest");
 }
 
 static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
@@ -4965,15 +4992,16 @@ dstd::Result<DataFrame> unpivot(const DataFrame& b,
     return out;
 }
 
-dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column) {
-    dstd::Result<DataFrame> out = explode_raw(b, column);
+dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
+                                dstd::Optional<ListPart> part) {
+    dstd::Result<DataFrame> out = explode_raw(b, column, part);
     if (out) index_keep<"explode">(b, *out);
     return out;
 }
 
 dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
-                               bool keep_empty) {
-    dstd::Result<DataFrame> out = unnest_raw(b, column, keep_empty);
+                               bool keep_empty, dstd::Optional<ListPart> part) {
+    dstd::Result<DataFrame> out = unnest_raw(b, column, keep_empty, part);
     if (out) index_keep<"unnest">(b, *out);
     return out;
 }

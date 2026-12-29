@@ -67,7 +67,8 @@ if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
                                      test_group_dynamic.cpp
                                      test_spill_full_disk.cpp
-                                     test_spool_gather.cpp)
+                                     test_spool_gather.cpp
+                                     test_eager_budget.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})
@@ -145,6 +146,11 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "sizing many rows*")
   elseif(bin_exec STREQUAL "test_lazy_finished_steps")
     set(peak_cases "unique and head_by drop their keys*")
+  elseif(bin_exec STREQUAL "test_eager_budget")
+    set(peak_cases "a join with many matches*" "a join lets its hash table*"
+                   "an explode of uneven lists*" "a sample of a*"
+                   "a sample stops when*"
+                   "an unpivot of uneven text*" "the dummies of*long*")
   endif()
   # Too slow under a sanitizer for one time limit.
   set(split_spill OFF)

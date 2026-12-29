@@ -316,14 +316,16 @@ class GroupByOp final : public exec::SinkOp {
 
 /// The group-by of whole columns, run by a GroupByOp on this thread, which
 /// writes its groups to disk when the hard cap has no room for them. The groups
-/// then come in no set order. Each key and value is a column of the same rows,
-/// and a null value is one that `computed` supplies, a window of rows at a
-/// time.
+/// then come in no set order. With a `budget` it writes them past that many
+/// bytes, and they come in the order the rows first show them. Each key and
+/// value is a column of the same rows, and a null value is one that `computed`
+/// supplies, a window of rows at a time.
 dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
                                       dstd::Span<const Series* const> values,
                                       dstd::Vector<AggSpec> specs,
                                       dstd::Span<const dstd::String> key_names,
-                                      const AggComputed* computed = nullptr);
+                                      const AggComputed* computed = nullptr,
+                                      std::uint64_t budget = 0);
 
 /// How many times group_columns() ran since the process started. For tests: a
 /// group-by that a hard cap refuses in memory raises it.

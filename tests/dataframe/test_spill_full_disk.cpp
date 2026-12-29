@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/disk_room.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
 #include <dftracer/utils/common/constants.h>
@@ -43,25 +44,16 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using dftu_utils_test::check_full;
 using dftu_utils_test::DiskRoom;
 using dftu_utils_test::ok;
+using dftu_utils_test::SpillDir;
 
 namespace {
 
 constexpr std::int64_t ROWS = 8'000;
 constexpr std::int64_t MORSEL = 200;
 constexpr std::uint64_t BUDGET = 32 << 10;
-
-struct SpillDir {
-    dstd::TempDir dir;
-    dftu_utils_test::ScopedEnv var;
-    SpillDir()
-        : dir(dftu_utils_test::make_temp_dir("dftu_full_disk_",
-                                             dstd::fs::temp_directory())),
-          var(common::constants::SPILL_DIR_ENV, dir.path()) {}
-    SpillDir(const SpillDir&) = delete;
-    SpillDir& operator=(const SpillDir&) = delete;
-};
 
 DataFrame input() {
     dstd::Vector<std::int64_t> ts;
@@ -187,15 +179,6 @@ coro::CoroTask<dstd::Result<Morsels>> drain(LazyFrame plan,
 template <class T>
 dstd::Result<T> run(coro::CoroTask<dstd::Result<T>> task) {
     return default_runtime().submit(std::move(task)).get();
-}
-
-void check_full(const dstd::Error& error, const SpillDir& dir) {
-    const dstd::String text(error.message());
-    INFO("error " << dstd::StringView(text));
-    CHECK(error.is(dstd::Condition::NoSpace));
-    CHECK(text.find("No space left on device") != dstd::String::npos);
-    CHECK(text.find(dir.dir.path().str()) != dstd::String::npos);
-    CHECK(text.find(common::constants::SPILL_DIR_ENV) != dstd::String::npos);
 }
 
 // Gives `read` a little more room until it works, and returns how often the

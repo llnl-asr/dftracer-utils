@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/memory_budget.h>
+#include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>        // streaming group-by state
@@ -498,6 +499,16 @@ inline std::uint64_t within_hard_cap(std::uint64_t budget) {
     const std::uint64_t cap = memory::explicit_hard_cap();
     if (cap == 0) return budget;
     return has_cap(budget) ? std::min(budget, cap) : cap;
+}
+
+// The bytes past which the result of an op that runs now goes to disk. A call
+// with no budget of its own can be the first to need the settings of the
+// environment.
+inline dstd::Result<std::uint64_t> eager_budget(std::uint64_t budget) {
+    if (auto known = common::configure_memory_from_env(); !known)
+        return known.error();
+    if (budget == memory::NO_SPILL_BUDGET) return budget;
+    return within_hard_cap(memory::resolve_spill_budget(budget));
 }
 
 // The budget of a group by that runs again and spills, after a run in memory

@@ -321,8 +321,9 @@ struct DataFrame {
                                         const Series& col) const;
 
     /// Group rows by column `key` and compute each aggregate. The groups come
-    /// in first-seen order. When an explicit hard cap has no room for them,
-    /// they go through part files on disk, and then come in no set order. The
+    /// in first-seen order, also when they pass the memory budget of the
+    /// process and go through part files on disk. When an explicit hard cap has
+    /// no room for them they go there too, and then come in no set order. The
     /// errors of `dataframe::group_by` (a NotFound error for an unknown column
     /// or op).
     dstd::Result<DataFrame> group_by(dstd::StringView key,

@@ -212,7 +212,7 @@ class GroupByDynamicCursor : public EndingCursor {
                     ask(room, dstd::bits::mul_sat<std::size_t>(
                                   2, spill::columns_bytes(windows.columns)));
                 if (!asked) return asked;
-                auto sorted = windows.sort_by(columns_.back(), false);
+                auto sorted = sort_in_memory(windows, 0, false, true);
                 if (!sorted) return sorted.error();
                 windows = std::move(*sorted);
             }

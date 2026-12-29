@@ -496,6 +496,14 @@ inline coro::CoroTask<dstd::Result<DataFrame>> run_frame_op(
                 g[3].winlist.items, static_cast<std::size_t>(g[3].winlist.n)));
         if (!win) co_return dstd::Unexpected(std::move(win.error()));
         out = std::move(*win);
+    } else if (name == COMPARE_AGG_OP) {
+        // A plan with a budget has its own operator.
+        dstd::Result<DataFrame> compared =
+            compare_agg(dataframe_handle_view(handles[0]),
+                        dataframe_handle_view(handles[1]), args.i64_at(2),
+                        memory::NO_SPILL_BUDGET);
+        if (!compared) co_return dstd::Unexpected(std::move(compared.error()));
+        out = std::move(*compared);
     } else {
         tz::clear_failure();
         dftu_dataframe* result = dftu_op_run_frame(

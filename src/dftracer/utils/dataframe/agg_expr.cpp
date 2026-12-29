@@ -38,6 +38,9 @@ namespace {
 dstd::Result<Series> computed_key(const Expr& key,
                                   dstd::Span<const Series* const> inputs) {
     constexpr std::int64_t WINDOW = std::int64_t{1} << 16;
+    if (std::any_of(inputs.begin(), inputs.end(), is_missing))
+        return common::make_error(common::ErrorCode::InvalidArgument,
+                                  "group_by: a key or an input is not there");
     const std::int64_t n = inputs.empty() ? 0 : inputs[0]->length();
     if (memory::explicit_hard_cap() == 0) return eval(key, inputs);
     dstd::Result<ExprWindows> windows =
@@ -207,18 +210,18 @@ dstd::Result<DataFrame> group_agg_expr(
     // count still work). Only genuinely computed values run through the numeric
     // evaluator, and the group-by evaluates them a row window at a time, so no
     // full-length computed column is held.
-    dstd::Vector<Series> value_cols(value_roots.size());
+    dstd::Vector<const Series*> values(value_roots.size(), nullptr);
     dstd::Vector<Expr> roots(value_roots.size() + raw_cols.size());
     for (std::size_t i = 0; i < value_roots.size(); ++i) {
         const std::int32_t ci = expr_col_index(value_roots[i]);
         if (ci >= 0)
-            value_cols[i] = inputs[static_cast<std::size_t>(ci)]->share();
+            values[i] = inputs[static_cast<std::size_t>(ci)];
         else
             roots[i] = value_roots[i];
     }
     // raw_col indices are 0-based within raw_cols; offset them past the
-    // value_cols outputs once both column counts are known.
-    const std::int32_t raw_base = static_cast<std::int32_t>(value_cols.size());
+    // values once both column counts are known.
+    const std::int32_t raw_base = static_cast<std::int32_t>(values.size());
     for (AggSpec& cs : col_specs) {
         if (agg_uses_raw_value(cs.op) ||
             (cs.op == AggOp::Udaf && cs.value_col >= 0))
@@ -226,10 +229,6 @@ dstd::Result<DataFrame> group_agg_expr(
         for (std::int32_t& a : cs.args) a += raw_base;
     }
 
-    dstd::Vector<const Series*> values;
-    values.reserve(value_cols.size() + raw_cols.size());
-    for (const Series& c : value_cols)
-        values.push_back(c.valid() ? &c : nullptr);
     for (std::int32_t ci : raw_cols)
         values.push_back(inputs[static_cast<std::size_t>(ci)]);
 
@@ -238,19 +237,19 @@ dstd::Result<DataFrame> group_agg_expr(
     // through the evaluator.
     dstd::Vector<Series> key_cols;
     key_cols.reserve(keys.size());
+    dstd::Vector<const Series*> key_ptrs;
+    key_ptrs.reserve(keys.size());
     for (const Expr& key : keys) {
         const std::int32_t ki = expr_col_index(key);
         if (ki >= 0) {
-            key_cols.push_back(inputs[static_cast<std::size_t>(ki)]->share());
+            key_ptrs.push_back(inputs[static_cast<std::size_t>(ki)]);
             continue;
         }
         dstd::Result<Series> k = computed_key(key, inputs);
         if (!k) return k.error();
         key_cols.push_back(std::move(*k));
+        key_ptrs.push_back(&key_cols.back());
     }
-    dstd::Vector<const Series*> key_ptrs;
-    key_ptrs.reserve(key_cols.size());
-    for (const Series& c : key_cols) key_ptrs.push_back(&c);
     if (!keys.empty() && std::none_of(roots.begin(), roots.end(),
                                       [](const Expr& e) { return e.valid(); }))
         return group_agg(key_ptrs, values, std::move(col_specs), key_names);

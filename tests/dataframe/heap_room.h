@@ -5,14 +5,18 @@
 #include <dataframe/cap_guard.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 
 #include <cstddef>
 
 // The bytes on the heap before a cap is set. The first runtime of the process
 // comes first: it sets the memory configuration, which would drop a cap, and
-// counts its threads into the room that a cap keeps back.
+// counts its threads into the room that a cap keeps back. A worker that has not
+// run yet takes its first memory later, so each one must be idle.
 inline std::size_t heap_base() {
-    dftracer::utils::default_runtime();
+    static_cast<dftracer::utils::ThreadPoolExecutor*>(
+        dftracer::utils::default_runtime().executor())
+        ->quiesce();
     dftracer::utils::memory::detail::trim(
         dftracer::utils::memory::detail::Mode::All);
     return dftracer::utils::memory::detail::backed_total();

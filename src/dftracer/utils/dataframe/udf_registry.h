@@ -32,6 +32,9 @@ class UdfRecord : public FunctionRecord<dftu_udf_desc> {
     bool is_null_aware() const noexcept {
         return (desc().flags & DFTU_FN_NULL_AWARE) != 0;
     }
+    bool is_volatile() const noexcept {
+        return (desc().flags & DFTU_FN_VOLATILE) != 0;
+    }
 };
 
 /// A UDF bound to the argument types of one call site. exec of it may run on

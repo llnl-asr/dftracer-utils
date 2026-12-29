@@ -254,19 +254,27 @@ bool expr_as_not(const Expr& e, Expr* a) {
 }
 
 namespace {
-bool node_references(const dftracer::utils::dstd::SharedPtr<const ExprNode>& n,
-                     std::int32_t index) {
+// Whether `is` holds for a node of the tree under `n`.
+template <class Is>
+bool any_node(const dstd::SharedPtr<const ExprNode>& n, const Is& is) {
     if (!n) return false;
-    if (n->kind == ExprKind::Col) return n->i == index;
+    if (is(*n)) return true;
     for (const auto& arg : n->args)
-        if (node_references(arg, index)) return true;
-    return node_references(n->a, index) || node_references(n->b, index) ||
-           node_references(n->c, index);
+        if (any_node(arg, is)) return true;
+    return any_node(n->a, is) || any_node(n->b, is) || any_node(n->c, is);
 }
 }  // namespace
 
 bool expr_references(const Expr& e, std::int32_t index) {
-    return node_references(e.node(), index);
+    return any_node(e.node(), [&](const ExprNode& n) {
+        return n.kind == ExprKind::Col && n.i == index;
+    });
+}
+
+bool expr_is_volatile(const Expr& e) {
+    return any_node(e.node(), [](const ExprNode& n) {
+        return n.udf && n.udf->is_volatile();
+    });
 }
 
 namespace {

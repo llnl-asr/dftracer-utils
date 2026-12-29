@@ -209,8 +209,26 @@ std::size_t agg_text_bytes(const AggState& st,
     return total;
 }
 
+std::size_t agg_item_bytes(const AggState& st) {
+    std::size_t total = 0;
+    if (st.has_lst)
+        for (const ListItems& items : st.lst) {
+            total += cap_bytes(items);
+            for (const auto& [by, repr] : items)
+                total += heap_bytes(repr.capacity());
+        }
+    if (st.has_set)
+        for (const AggState::StringSet& gset : st.sets) {
+            total += gset.bucket_count() * sizeof(void*);
+            for (const dstd::String& v : gset)
+                total += HASH_NODE_BYTES + sizeof(dstd::String) +
+                         heap_bytes(v.capacity());
+        }
+    return total;
+}
+
 std::size_t agg_approx_bytes(const AggState& st) {
-    std::size_t total = agg_cell_bytes(st);
+    std::size_t total = agg_cell_bytes(st) + agg_item_bytes(st);
     for (std::size_t k = 0; k < st.nkeys; ++k)
         if (st.key_is_bytes[k])
             for (const dstd::String& v : st.skey_cols[k])
@@ -237,25 +255,12 @@ std::size_t agg_approx_bytes(const AggState& st) {
             for (const auto& [h, v] : m)
                 total += MAP_NODE_BYTES + sizeof(std::uint64_t) +
                          sizeof(dstd::String) + heap_bytes(v.capacity());
-    if (st.has_lst)
-        for (const ListItems& items : st.lst) {
-            total += cap_bytes(items);
-            for (const auto& [by, repr] : items)
-                total += heap_bytes(repr.capacity());
-        }
     if (st.has_ss)
         for (const SpaceSavingMap& m : st.ss_counters)
             for (const auto& [v, c] : m)
                 total += MAP_NODE_BYTES + sizeof(dstd::String) +
                          sizeof(std::uint64_t) + heap_bytes(v.capacity());
     if (st.has_udaf) total += st.udaf_bytes();
-    if (st.has_set)
-        for (const AggState::StringSet& gset : st.sets) {
-            total += gset.bucket_count() * sizeof(void*);
-            for (const dstd::String& v : gset)
-                total += HASH_NODE_BYTES + sizeof(dstd::String) +
-                         heap_bytes(v.capacity());
-        }
     if (st.has_occ)
         for (const AggState::OccDeltas& d : st.occ_deltas)
             total += d.bucket_count() * sizeof(void*) +

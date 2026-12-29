@@ -39,6 +39,9 @@ struct Computed {
     bool any() const { return windows.has_value(); }
 };
 
+/// Whether the caller of a group-by gave no column here.
+inline bool is_missing(const Series* c) { return c == nullptr || !c->valid(); }
+
 /// The roots of `c`, none for a null `c`.
 dstd::Result<Computed> compile_computed(const AggComputed* c);
 

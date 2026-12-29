@@ -154,3 +154,53 @@ def test_a_plan_with_no_limit_keeps_the_plans_inside_it_in_memory(tmp_path):
         [sys.executable, "-I", "-c", script], capture_output=True, text=True, env=env, check=False
     )
     assert done.stdout == "rows 400000\n", done.stderr[-2000:]
+
+
+@pytest.mark.parametrize("step", ["join", "group_by"])
+def test_the_budget_of_the_process_is_the_budget_of_a_frame_in_memory(step, tmp_path):
+    good = tmp_path / "spill"
+    good.mkdir()
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    script = textwrap.dedent(
+        """
+        import hashlib
+        import sys
+        import pyarrow as pa
+        from dftracer.utils import DataFrame
+
+        def frame(n, keys):
+            k = [(x * 7919) % keys for x in range(n)]
+            return DataFrame.from_arrow(
+                pa.table({"i": k, "s": ["name-%d" % x for x in k], "f": [x * 1.5 for x in range(n)]})
+            )
+
+        try:
+            if sys.argv[1] == "join":
+                out = frame(6_000, 300).join(frame(6_000, 300), on="i")
+            else:
+                out = frame(30_000, 30_000).group_by("s").agg({"f": "sum", "i": "median"})
+            print(out.num_rows, hashlib.sha256(repr(out.to_arrow().to_pydict()).encode()).hexdigest())
+        except Exception as e:
+            print(type(e).__name__, e)
+        """
+    )
+
+    base = {k: v for k, v in os.environ.items() if k != "DFTRACER_UTILS_MEM_BUDGET"}
+
+    def run(spill_dir, **env):
+        return subprocess.run(
+            [sys.executable, "-I", "-c", script, step],
+            capture_output=True,
+            text=True,
+            env=base | {"DFTRACER_UTILS_SPILL_DIR": str(spill_dir)} | env,
+            check=True,
+        ).stdout
+
+    bad = blocker / "sub"
+    want = run(bad)
+    assert want.split()[0] == {"join": "120000", "group_by": "30000"}[step]
+    # Past 1 MiB the op needs the directory that cannot be made.
+    assert str(bad) in run(bad, DFTRACER_UTILS_MEM_BUDGET="1MiB")
+    assert run(good, DFTRACER_UTILS_MEM_BUDGET="1MiB") == want
+    assert list(good.iterdir()) == []

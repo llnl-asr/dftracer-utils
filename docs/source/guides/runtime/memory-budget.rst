@@ -123,6 +123,40 @@ Set the variable on a fast local disk. On an HPC node ``/tmp`` is often a
 tmpfs held in RAM, so spilling there only moves the data from one part of
 memory to another and gives no relief.
 
+Operations on a frame in memory
+-------------------------------
+
+An operation on a ``DataFrame`` runs at once and has no budget setting of its own.
+It follows the budget of the process: ``DFTRACER_UTILS_MEM_BUDGET``, else about one third of available memory.
+The rows, their order and their types are the same as with no budget.
+
+.. code-block:: bash
+
+   export DFTRACER_UTILS_MEM_BUDGET=2GiB
+   export DFTRACER_UTILS_SPILL_DIR=/local/scratch
+
+These operations write to disk past the budget:
+
+- ``join``, ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
+  The pieces past the budget go to a spill file like those of a ``collect``.
+- ``group_by`` with at least one key writes its groups to disk when a sample of the rows shows that they pass the budget.
+  A group-by of many rows with few groups stays in memory.
+  When a few hundred rows or their groups already take more than a quarter of the budget, it goes to disk with no sample.
+- ``sort_by`` and ``sort_by_multi`` sort on disk.
+
+These stay in memory whatever the budget:
+
+- A nested column (list, struct, map) of a result, and the output of ``gap_fill``.
+- The output of one input row of an ``explode`` or ``unnest``, such as one list that is longer than the budget, until it is whole.
+  Then it can go to disk.
+- A ``join`` with ``lookup`` or ``nest``.
+- A ``group_by`` with ``col("v").arg_max()`` or ``col("v").arg_min()``, the position of a value in its group, or with a user-defined aggregate that must see the rows in turn.
+  ``col("name").argmax(by)`` and ``col("name").argmin(by)`` follow the budget.
+- A ``group_by`` that aggregates the result of a volatile user-defined function, because a sample would call the function again for some rows.
+- ``pivot``, ``group_by_dynamic`` and a reduction with no key.
+
+A sum or mean of floats that goes through disk adds the rows in other groups of rows, so its last digits can differ.
+
 Which ops stream under a budget
 -------------------------------
 
@@ -212,10 +246,11 @@ An op that makes more rows than it reads hands them on in morsels that fit a qua
 These ops are:
 
 - ``join``: a left morsel that matches many right rows, and the unmatched right rows of a right or outer join.
-- ``explode``, ``unpivot`` and ``to_dummies``.
+- ``explode``, ``unnest``, ``unpivot`` and ``to_dummies``.
 - The results of ``take``, ``group_by_dynamic`` and a ``group_by`` with aggregates that name their own columns.
 
-One input row whose list or matches alone are larger than that share still comes out whole.
+The rows of one long list, or the matches of one left row, can lie in several morsels.
+One output row larger than that share still comes out whole.
 ``unpivot`` lists each slice of its input by value column, so the order of its rows follows the morsels.
 With a budget the slices are smaller.
 So the rows of one value column come out in input order but interleaved with the other columns differently.
@@ -258,8 +293,8 @@ They come out in morsels of a quarter of the budget.
 The pairs of one point that lies in more ranges than fit that share are cut into several morsels.
 A plan with no budget runs under the automatic one.
 When a plan's columns are only known after it runs (a ``pivot``, a ``to_dummies``), both plans are collected and the eager op runs.
-A range that is open at a point is held in memory whatever the budget.
-So ``interval`` over ranges that all contain one point needs that many rows.
+When the open ranges pass the budget, their rows go to disk.
+So ``interval`` over ranges that all contain one point stays near the budget too, but it reads those rows again for each batch of points.
 
 Some ops do not follow the budget.
 The registry frame ops (``gap_fill``, and a window with no budget) take their input as one frame.

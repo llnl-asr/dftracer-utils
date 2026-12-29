@@ -17,6 +17,8 @@ pa = pytest.importorskip("pyarrow")
 import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, col  # noqa: E402
 
+pytestmark = pytest.mark.wheel
+
 
 def _table():
     return pa.table(

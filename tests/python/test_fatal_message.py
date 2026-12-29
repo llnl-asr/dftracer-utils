@@ -12,6 +12,8 @@ import pytest
 
 pytest.importorskip("dftracer.utils.dftracer_utils_ext")
 
+pytestmark = pytest.mark.wheel
+
 _INNER = """
 import os
 import resource

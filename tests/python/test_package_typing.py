@@ -21,6 +21,8 @@ import pytest
 
 from . import typing_common as tc
 
+pytestmark = pytest.mark.wheel
+
 _ROOT = Path(__file__).resolve().parents[2]
 _PACKAGE = _ROOT / "python" / "dftracer"
 _MAX_IGNORE_COMMENTS = 9

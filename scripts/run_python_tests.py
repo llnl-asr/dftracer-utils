@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Run the Python tests: all but the serial ones in parallel, then the serial ones alone.
 
-Every argument but ``--mixed`` goes to pytest. With ``--mixed`` one run holds all tests,
-so a test that disturbs the next one still shows. The exit code is the first bad one, and
-a step that finds no test fails. ``-m`` is refused, as it would replace the split.
+Every argument but ``--mixed`` and ``--wheel`` goes to pytest. With ``--mixed`` one run holds
+all tests, so a test that disturbs the next one still shows. ``--wheel`` keeps only the tests
+marked ``wheel``. The exit code is the first bad one, and a step that finds no test fails.
+``-m`` is refused, as it would replace the split.
 
 The parallel run has a worker for each core, up to ``DFTRACER_UTILS_TEST_WORKERS`` (4).
 """
@@ -17,7 +18,7 @@ import sys
 
 WORKERS = os.environ.get("DFTRACER_UTILS_TEST_WORKERS") or "4"
 PARALLEL = ["-n", "auto", "--maxprocesses", WORKERS, "--dist", "loadfile"]
-SPLIT = [["-m", "not serial", *PARALLEL], ["-m", "serial", "-n", "0"]]
+SPLIT = [("not serial", PARALLEL), ("serial", ["-n", "0"])]
 
 
 def main(args: list[str]) -> int:
@@ -26,12 +27,13 @@ def main(args: list[str]) -> int:
     # pytest-xdist takes 0 as no limit.
     if not WORKERS.isdecimal() or int(WORKERS) < 1:
         sys.exit(f"DFTRACER_UTILS_TEST_WORKERS must be 1 or more, not {WORKERS!r}")
-    mixed = "--mixed" in args
-    rest = [arg for arg in args if arg != "--mixed"]
-    codes = [
-        subprocess.run([sys.executable, "-m", "pytest", *step, *rest], check=False).returncode
-        for step in ([PARALLEL] if mixed else SPLIT)
-    ]
+    rest = [arg for arg in args if arg not in ("--mixed", "--wheel")]
+    codes = []
+    for mark, how in [("", PARALLEL)] if "--mixed" in args else SPLIT:
+        marks = [mark] * bool(mark) + ["wheel"] * ("--wheel" in args)
+        step = ["-m", " and ".join(marks)] if marks else []
+        command = [sys.executable, "-m", "pytest", *step, *how, *rest]
+        codes.append(subprocess.run(command, check=False).returncode)
     return next((code for code in codes if code), 0)
 
 

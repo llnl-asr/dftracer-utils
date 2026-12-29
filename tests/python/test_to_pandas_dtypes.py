@@ -10,6 +10,8 @@ import pytest
 
 from dftracer.utils import DataFrame, Series
 
+pytestmark = pytest.mark.wheel
+
 
 def _round(df):
     return DataFrame.from_pandas(df).to_pandas()

@@ -20,7 +20,7 @@ from .jit_common import requires_cxx
 
 pa = pytest.importorskip("pyarrow")
 
-pytestmark = requires_cxx
+pytestmark = [requires_cxx, pytest.mark.wheel]
 
 _FILES = 6
 _PER_FILE = 40

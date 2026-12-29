@@ -15,6 +15,8 @@ import dftracer.utils as d
 from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils._series import Series
 
+pytestmark = pytest.mark.wheel
+
 
 def test_series_subclasses_the_native_series_with_no_instance_dict():
     s = Series([1, 2, 3])

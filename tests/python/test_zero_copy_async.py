@@ -8,6 +8,8 @@ import pytest
 
 import dftracer.utils as dft
 
+pytestmark = pytest.mark.wheel
+
 
 def _addr(frame: "dft.DataFrame", name: str) -> int:
     arr = frame[name].to_numpy()

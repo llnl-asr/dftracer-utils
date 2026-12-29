@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/containment.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>  // shared cell helpers
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series, BufferView
 #include <dftracer/utils/dataframe/internal/column_read.h>  // read_u64
@@ -338,13 +339,6 @@ static bool keeps_little(const BufferView& data, std::int64_t count,
     return static_cast<double>(data.block().size()) <= times * kept;
 }
 
-// Whether `v` is in a block this library allocated. A borrowed block keeps
-// its whole source alive, such as every column of an imported Arrow batch,
-// which its own size does not show.
-static bool owned(const BufferView& v) {
-    return !v.block() || v.block().kind() == memory::Block::Kind::Owned;
-}
-
 // How many data and validity buffers of the columns under `h` sit in the
 // block of `v` (offsets and blobs are not counted). A copy of a handle
 // copies its own buffers but shares the columns under it, so each of these
@@ -434,7 +428,7 @@ static dstd::Vector<bool> view_columns(const DataFrame& b, const dftu_series& m,
         is_flat[i] =
             quarter ? keeps_little(h.data, count, rows) &&
                           keeps_little(h.validity, count, rows)
-                    : owned(h.data) && owned(h.validity) &&
+                    : is_owned(h.data) && is_owned(h.validity) &&
                           keeps_little(h.data, count, rows, HELD_TIMES) &&
                           keeps_little(h.validity, count, rows, HELD_TIMES) &&
                           held_elsewhere(h.data, b, m, held) &&

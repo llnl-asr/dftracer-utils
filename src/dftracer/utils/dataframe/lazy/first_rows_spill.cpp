@@ -100,7 +100,7 @@ class FirstRowsSpill {
           already_(std::move(already)),
           spool_(budget / share::SPOOL),
           dir_(std::move(dir)),
-          parts_(spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT)) {}
+          parts_(spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT, budget)) {}
 
     dstd::Result<void> add(Morsel&& m, dstd::Vector<dstd::String> keys) {
         const std::int64_t n = m.rows;
@@ -126,11 +126,14 @@ class FirstRowsSpill {
         next_id_ += n;
         auto added = spool_.add(std::move(m.columns), n);
         if (!added) return added;
-        if (has_cap(budget_) && gov_.check(held_ + spool_.memory_bytes(),
-                                           spool_.memory_bytes()) != 0) {
+        if (!has_cap(budget_)) return {};
+        std::uint64_t held = held_;
+        for (const auto& part : parts_) held += part->memory_bytes();
+        if (gov_.check(held + spool_.memory_bytes(), spool_.memory_bytes()) !=
+            0) {
             auto spilled = spool_.spill();
             if (!spilled) return spilled.error();
-            gov_.spilled(held_ + spool_.memory_bytes(), spool_.memory_bytes());
+            gov_.spilled(held + spool_.memory_bytes(), spool_.memory_bytes());
         }
         return {};
     }
@@ -311,7 +314,8 @@ class FirstRowsSpill {
         if (depth < UNIQUE_SPILL_MAX_DEPTH &&
             rows->total_bytes() > budget_ / share::SMALL &&
             rows->rows() > UNIQUE_SPILL_MIN_LEAF_ROWS) {
-            auto sub = spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT);
+            auto sub =
+                spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT, budget_);
             for (;;) {
                 auto task = reader->next(DEFAULT_BATCH_SIZE);
                 auto m = co_await std::move(task).or_fail();

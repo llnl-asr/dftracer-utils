@@ -196,6 +196,15 @@ Asked run_asked(const Plan& plan, dstd::StringView tail, bool typed = true) {
     return r;
 }
 
+// The state of `r` went to disk on the request, and the rows are the same.
+void check_gave_back(const Asked& r) {
+    CHECK(r.before > 0);
+    CHECK(r.status == memory::Status::Pending);
+    CHECK(r.after == 0);
+    CHECK(r.plain.num_rows() > 0);
+    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+}
+
 LazyFrame window_of(const LazyFrame& plan,
                     dstd::Vector<dftu_window_spec> specs) {
     const char* part[] = {"p"};
@@ -498,11 +507,54 @@ TEST_CASE("a request posted to a join's build side turns it to grace") {
     const Asked r = run_asked(
         [&](LazyFrame right) { return left.lazy().join(right, {"k"}); },
         "query/join");
-    CHECK(r.before > 0);
-    CHECK(r.status == memory::Status::Pending);
-    CHECK(r.after == 0);
-    CHECK(r.plain.num_rows() > 0);
-    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+    check_gave_back(r);
+}
+
+namespace {
+// Over the budget of these tests, so a join splits it on disk before its left
+// rows come.
+LazyFrame large_right() {
+    constexpr std::int64_t RIGHTS = 512 * 1024;
+    return LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+        RIGHTS / ROWS, ROWS, std::initializer_list<dstd::StringView>{"k", "r"},
+        [](std::int64_t, std::int64_t row) { return row; },
+        [](std::int64_t) {}));
+}
+}  // namespace
+
+TEST_CASE("a request makes a join on disk write the rows that wait") {
+    Budget budget(BUDGET);
+    const LazyFrame right = large_right();
+    const Asked r = run_asked(
+        [&](LazyFrame left) { return left.join(right, {"k"}); }, "query/join");
+    check_gave_back(r);
+}
+
+TEST_CASE("a join on disk reserves only the rows that wait") {
+    Budget budget(16 * BUDGET);
+    constexpr std::int64_t LEFTS = 32;
+    constexpr std::int64_t LEFT_ROWS = 256;
+    dstd::Vector<std::size_t> reserved;
+    // One key, so one part gets every row: a morsel waits, and the next one
+    // makes a write with it.
+    const LazyFrame left =
+        LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+            LEFTS, LEFT_ROWS, std::initializer_list<dstd::StringView>{"k", "l"},
+            [](std::int64_t c, std::int64_t row) { return c == 0 ? 0 : row; },
+            [&](std::int64_t) {
+                const auto pools = pools_named("query/join");
+                REQUIRE(pools.size() == 1);
+                reserved.push_back(pools.front().reserved);
+            }));
+    const DataFrame out = dftu_utils_test::ok(dftu_utils_test::run_here(
+        left.memory_budget(BUDGET).join(large_right(), {"k"}).collect()));
+    CHECK(out.num_rows() == LEFTS * LEFT_ROWS);
+    REQUIRE(reserved.size() == LEFTS);
+    // The right side is written before the left rows come.
+    CHECK(reserved.front() == 0);
+    CHECK(std::ranges::max(reserved) > 0);
+    CHECK(std::count(reserved.begin() + 1, reserved.end(), std::size_t{0}) >=
+          LEFTS / 4);
 }
 
 namespace {

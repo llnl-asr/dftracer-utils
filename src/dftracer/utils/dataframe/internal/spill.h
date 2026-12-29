@@ -332,17 +332,47 @@ class AggRunReader {
     bool valid_ = false;
 };
 
+/// The columns of `pieces`, at least one, each joined into one FLAT column, or
+/// none when there is no room for the `bytes` they take or they cannot be
+/// joined. The pieces have the types of the first.
+dstd::Optional<dstd::Vector<Series>> join_flat(
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes);
+
+/// Whether the columns of `a` and `b` have the same types, one by one.
+bool same_types(dstd::Span<const Series> a, dstd::Span<const Series> b);
+
+/// What a column of a small piece takes to hold besides its buffers.
+inline constexpr std::size_t PIECE_COLUMN_BYTES = 512;
+
+/// The size that small morsels of a spool on RunFiles are written at.
+inline constexpr std::uint64_t SPOOL_WRITE_BYTES = std::uint64_t{64} << 10;
+/// SPOOL_WRITE_BYTES, or what a test sets in its place.
+std::uint64_t spool_write_bytes() noexcept;
+
+class Spool;
+
 /// Up to `max_files` run files that any number of spools write to in turn. The
 /// spools hold at most `memory` bytes among them before they go to disk. They
 /// share the handle and the buffers of each file, so only one task at a time
 /// may use them, and the first reader ends the writes to its file.
+///
+/// With the `budget` of the operation, the small morsels of a spool that went
+/// to disk wait in memory until they make one write of SPOOL_WRITE_BYTES, or of
+/// less when those of all `spools` would pass an eighth of the budget. The
+/// first reader writes what still waits. Without a budget nothing waits.
 class RunFiles {
    public:
     RunFiles(dstd::SharedPtr<Dir> dir, std::size_t max_files,
-             std::uint64_t memory);
+             std::uint64_t memory, std::uint64_t budget = 0,
+             std::size_t spools = 1);
     ~RunFiles();
     RunFiles(const RunFiles&) = delete;
     RunFiles& operator=(const RunFiles&) = delete;
+
+    /// The memory of the morsels that wait, of every spool.
+    std::uint64_t waiting_bytes() const noexcept { return waiting_bytes_; }
+    /// Writes them. No reader may be open.
+    dstd::Result<void> write_waiting();
 
    private:
     friend class Spool;
@@ -355,10 +385,17 @@ class RunFiles {
     // The file that the next spool writes to.
     dstd::Result<std::size_t> take();
     dstd::Result<dstd::SharedPtr<Reader>> reader(std::size_t file);
+    // Joins the morsels that wait, which frees all but their buffers, and
+    // writes them when that leaves less than half of the room.
+    dstd::Result<void> make_room();
 
     dstd::SharedPtr<Dir> dir_;
     std::size_t max_files_;
     std::uint64_t memory_;
+    std::uint64_t most_waiting_bytes_;
+    std::uint64_t write_bytes_;
+    std::uint64_t waiting_bytes_ = 0;
+    dstd::Vector<Spool*> waiting_;  // those with morsels that wait
     std::uint64_t held_ = 0;
     std::size_t taken_ = 0;
     dstd::Vector<File> files_;
@@ -367,6 +404,12 @@ class RunFiles {
 #if DFTRACER_UTILS_TEST_PROBES
 inline std::atomic<std::int64_t> g_spool_row_limit{0};
 inline std::atomic<std::uint64_t> g_spool_split_count{0};
+/// The morsels that all writers have written.
+inline std::atomic<std::uint64_t> g_spill_write_count{0};
+/// The rows that the joins of waiting morsels have copied.
+inline std::atomic<std::uint64_t> g_spool_joined_rows{0};
+/// Stands for SPOOL_WRITE_BYTES when it is not 0.
+inline std::atomic<std::uint64_t> g_spool_write_bytes{0};
 #endif
 
 /// A replayable copy of a morsel stream: keeps morsels in memory up to `budget`
@@ -394,7 +437,8 @@ class Spool {
     enum class Reverse { Blocks, Pieces };
     /// Replay the last block first. By default the rows of each block stay
     /// in order. Use Reverse::Pieces to walk backwards through the rows of
-    /// each piece. The same rules as reader().
+    /// each piece. The same rules as reader(). Reverse::Blocks is fatal on
+    /// RunFiles with a budget, which join blocks.
     dstd::Result<dstd::UniquePtr<Cursor>> reverse_reader(
         Reverse order = Reverse::Blocks);
     /// Move the morsels held in memory to disk, and every later one with them,
@@ -404,7 +448,9 @@ class Spool {
     /// Let every morsel and the run file go. No reader may be left, and no
     /// call may follow but this one.
     void drop() noexcept;
-    std::uint64_t memory_bytes() const noexcept { return bytes_; }
+    std::uint64_t memory_bytes() const noexcept {
+        return bytes_ + waiting_bytes_;
+    }
     /// The bytes that @ref spill would free: none after a reader.
     std::uint64_t spillable_bytes() const noexcept {
         return read_ ? 0 : bytes_;
@@ -417,8 +463,21 @@ class Spool {
     std::int64_t rows() const noexcept { return rows_; }
 
    private:
+    friend class RunFiles;
     dstd::Result<void> write(Writer& writer, dstd::Span<const Series> columns,
                              std::int64_t rows);
+    // Keeps a small morsel until there is enough for one write.
+    dstd::Result<void> gather(Writer& writer, dstd::Vector<Series> columns,
+                              std::int64_t rows);
+    // Joins the last of the morsels that wait: each that has at most `times`
+    // the rows of those after it.
+    void join_last(std::int64_t times);
+    // Makes one of those from `first` on when there is room for the copy.
+    void join_from(std::size_t first);
+    // Writes the morsels that wait as one, or as they are with no room for it.
+    dstd::Result<void> write_waiting();
+    void forget_waiting() noexcept;
+    void set_waiting_bytes(std::size_t bytes) noexcept;
     dstd::Result<void> open_run();
     dstd::Result<void> close_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
@@ -438,15 +497,18 @@ class Spool {
     dstd::UniquePtr<Writer> writer_;
     dstd::UniquePtr<Spool> prefix_;
     dstd::SharedPtr<RunFiles> files_;
-    std::size_t file_ = 0;  // its place in `files_`
+    std::size_t file_ = 0;          // its place in `files_`
+    dstd::Vector<Morsel> waiting_;  // on their way to the file
+    std::size_t waiting_bytes_ = 0;
 };
 
 /// `count` spools for the parts of a hash split, which hold no row in memory.
 /// Their run is one file, removed with the last of them, so a split opens one
 /// file however many parts it has. As for RunFiles, every write comes before
-/// the first read.
+/// the first read, and with a `budget` small morsels are written together.
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(dstd::SharedPtr<Dir> dir,
-                                                      std::size_t count);
+                                                      std::size_t count,
+                                                      std::uint64_t budget = 0);
 
 }  // namespace dftracer::utils::dataframe::spill
 

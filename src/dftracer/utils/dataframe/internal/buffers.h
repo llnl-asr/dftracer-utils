@@ -30,6 +30,13 @@ inline BufferView try_new_buffer(std::size_t bytes) {
     return block ? BufferView(std::move(block)) : BufferView();
 }
 
+/// Whether `view` is empty or in a block this library allocated. A borrowed
+/// block keeps its whole source alive, such as every column of an imported
+/// Arrow batch, which its own size does not show.
+inline bool is_owned(const BufferView& view) noexcept {
+    return !view.block() || view.block().kind() == memory::Block::Kind::Owned;
+}
+
 /// The bytes of `view` for writing while the column that holds it is being
 /// built. The view must be the only reference to an owned block, so no
 /// reader sees the bytes change. Debug builds assert.

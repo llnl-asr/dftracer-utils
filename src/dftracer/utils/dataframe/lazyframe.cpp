@@ -2813,6 +2813,9 @@ struct SpooledFrames {
     dstd::Vector<dstd::Pair<std::size_t, std::int64_t>> runs;
 };
 
+// 0 when the size is not known before the plan runs.
+std::uint64_t resident_frame_bytes(const LazyFrame& plan);
+
 class JoinCursor : public EndingCursor {
    public:
     JoinCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
@@ -3072,7 +3075,7 @@ class JoinCursor : public EndingCursor {
         auto made = GraceJoin::make(
             std::move(left_names), std::move(right_names), left_on_, right_on_,
             how_, suffix_, ordered_ ? share::chained_sort(budget_) : budget_,
-            nulls_equal_);
+            nulls_equal_, resident_frame_bytes(*other_));
         if (!made) return made.error();
         grace_ = std::move(*made);
         return {};
@@ -3089,8 +3092,23 @@ class JoinCursor : public EndingCursor {
             auto added = add_aligned(std::move(p), *shape);
             if (!added) return added;
         }
-        governor_.spilled(0);
-        return {};
+        return write_waiting();
+    }
+
+    // Reserves the memory of the pieces that wait for a write, and writes them
+    // when it is refused or asked for.
+    dstd::Result<void> charge_waiting() {
+        const std::uint64_t bytes = grace_->waiting_bytes();
+        // The parts can have written most of it by themselves.
+        if (bytes < governor_.reserved() / 2) governor_.spilled(bytes);
+        if (governor_.check(bytes) == 0) return {};
+        return write_waiting();
+    }
+
+    dstd::Result<void> write_waiting() {
+        auto wrote = grace_->write_waiting();
+        if (wrote) governor_.spilled(0);
+        return wrote;
     }
 
     dstd::Result<void> add_aligned(DataFrame f, const DataFrame& shape) {
@@ -3119,6 +3137,7 @@ class JoinCursor : public EndingCursor {
                     add_aligned(DataFrame{frames.shapes.kinds[run.first].names,
                                           std::move(m->columns)},
                                 *shape);
+                if (added) added = charge_waiting();
                 if (!added) co_return added;
             }
         }
@@ -3168,6 +3187,7 @@ class JoinCursor : public EndingCursor {
             if (grace_ || !spooled.runs.empty()) {
                 auto added = grace_ ? add_right(std::move(*df))
                                     : spooled.add(std::move(*df));
+                if (added && grace_) added = charge_waiting();
                 if (!added) co_return added;
                 continue;
             }
@@ -3193,9 +3213,11 @@ class JoinCursor : public EndingCursor {
         }
         if (!spooled.runs.empty()) {
             auto splitting = split_spooled(spooled, max_rows);
-            co_return co_await std::move(splitting);
+            auto split = co_await std::move(splitting);
+            if (!split) co_return split;
         }
-        if (grace_) co_return dstd::Result<void>{};
+        // No more right rows come, and the left side needs the memory.
+        if (grace_) co_return write_waiting();
         dstd::Optional<JoinIndex> index;
         if (spill && !parts.empty()) {
             const auto peak =
@@ -3550,10 +3572,10 @@ class JoinCursor : public EndingCursor {
                 for (const Series& c : left.columns)
                     templates_.push_back(c.share());
             auto added = grace_->add_left(left);
+            if (added) added = charge_waiting();
             if (!added) co_return added.error();
         }
         if (!started_) {
-            started_ = true;
             if (templates_.empty()) {
                 auto made = null_templates();
                 if (!made) co_return made.error();
@@ -3563,7 +3585,10 @@ class JoinCursor : public EndingCursor {
             }
             dstd::Vector<Series> shared;
             for (const Series& t : templates_) shared.push_back(t.share());
+            auto wrote = write_waiting();
+            if (!wrote) co_return wrote.error();
             grace_->start(std::move(shared));
+            started_ = true;
         }
         if (ordered_) {
             auto sorting = next_sorted(max_rows);
@@ -4450,6 +4475,15 @@ bool resident_join(const JoinOp& j) {
     const DataFrame* right = src ? src->as_frame() : nullptr;
     return j.how != JoinHow::Cross && right != nullptr &&
            !has_rest(right->names);
+}
+
+std::uint64_t resident_frame_bytes(const LazyFrame& plan) {
+    const dstd::SharedPtr<const Source>& src =
+        detail::PlanAccess::source_ptr(plan);
+    const DataFrame* frame = src && detail::PlanAccess::ops(plan).empty()
+                                 ? src->as_frame()
+                                 : nullptr;
+    return frame ? spill::columns_bytes(frame->columns) : 0;
 }
 
 }  // namespace

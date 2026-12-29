@@ -81,6 +81,7 @@ class FakeGitHub:
             "run_attempt": attempt,
             "head_branch": branch,
             "head_sha": f"sha{number}",
+            "display_title": "Packages",
             "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "updated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repo": HOME,
@@ -357,6 +358,21 @@ def test_the_run_that_uploaded_last_keeps_the_version(github):
     broken = uploaded("Upload to PyPI", conclusion="failure", log="HTTP 503")
     github.night([dict(broken)])
     github.night([dict(broken)], head_sha="sha1")
+    assert do(github)[0] == [("restart", 2)]
+
+
+def test_a_full_run_goes_on_after_a_short_night_published_the_commit(github):
+    github.night([uploaded("Upload to PyPI")], display_title="Packages (short)")
+    github.night([lost()], head_sha="sha1")
+    assert do(github)[0] == [("restart", 2)]
+
+
+def test_a_full_run_that_met_a_short_night_starts_after_it(github):
+    github.night([job(conclusion=None)], display_title="Packages (short)")
+    plan = job("Plan the run", log="##[error]The short night 1 still tests this commit.")
+    github.add([plan], "python-publish.yaml", "workflow_dispatch", "develop", head_sha="sha1")
+    assert do(github)[0] == []
+    github.end(1, "success")
     assert do(github)[0] == [("restart", 2)]
 
 

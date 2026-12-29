@@ -1,9 +1,14 @@
 name: Linux tests
 
 # Every test on Linux but Valgrind: each night (python-publish.yaml) and with `ci:full`.
+# A short night leaves out the coverage.
 # The caller uploads the web UI as the artifact web-dist first.
 on:
   workflow_call:
+    inputs:
+      coverage:
+        type: boolean
+        default: true
 
 jobs:
   abi-manifest:
@@ -73,6 +78,7 @@ jobs:
       mixed: true
 
   coverage:
+    if: inputs.coverage
     permissions:
       contents: read
       actions: write
@@ -85,7 +91,7 @@ jobs:
 
   coverage-finish:
     needs: coverage
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.coverage }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

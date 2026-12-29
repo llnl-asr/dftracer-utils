@@ -1,13 +1,19 @@
 name: Packages
+# The scripts know a short night by the end of this title.
+run-name: Packages ${{ github.event.release.tag_name || github.event.schedule == '17 22 * * 0,2,4,6' && '(short)' || '' }}
 
 # The night and the release: one run builds, tests and publishes. Linux files go out when the
 # Linux lane is green, the macOS files and the sdists follow in the same run and version.
+# A short night has no coverage and runs all Python tests on fewer wheels. Only a full run proves a release.
+# A release runs all Python tests only on 3.12, whose job builds the native package that all wheels need.
 on:
   release:
     types: [published]
   schedule:
-    - cron: "17 22 * * *"
-  # On develop the same as a night. On another branch it uploads nothing.
+    - cron: "17 22 * * 1,3,5"
+    # The short nights, also in run-name.
+    - cron: "17 22 * * 0,2,4,6"
+  # On develop the same as a full night. On another branch it uploads nothing.
   workflow_dispatch:
 
 permissions:
@@ -29,6 +35,7 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       tests: ${{ steps.plan.outputs.tests }}
+      full: ${{ steps.plan.outputs.full }}
       upload: ${{ steps.plan.outputs.upload }}
       version: ${{ steps.plan.outputs.version }}
       native-version: ${{ steps.plan.outputs.native-version }}
@@ -92,6 +99,8 @@ jobs:
       actions: write
     uses: ./.github/workflows/linux-tests.yml
     secrets: inherit
+    with:
+      coverage: ${{ needs.check.outputs.full == 'true' }}
 
   test-macos:
     needs: [check, web]
@@ -114,6 +123,7 @@ jobs:
     with:
       os: ubuntu-22.04
       publish: true
+      all-tests: ${{ github.event_name == 'release' && '["312"]' || needs.check.outputs.full != 'true' && '["310","312","315"]' || '' }}
       version: ${{ needs.check.outputs.version }}
       native-version: ${{ needs.check.outputs.native-version }}
       native-published: ${{ needs.check.outputs.native-published == 'true' }}
@@ -128,6 +138,7 @@ jobs:
     with:
       os: ubuntu-22.04-arm
       publish: true
+      all-tests: ${{ github.event_name == 'release' && '["312"]' || needs.check.outputs.full != 'true' && '["310","315"]' || '' }}
       version: ${{ needs.check.outputs.version }}
       native-version: ${{ needs.check.outputs.native-version }}
       native-published: ${{ needs.check.outputs.native-published == 'true' }}
@@ -142,6 +153,7 @@ jobs:
     with:
       os: macos-15
       publish: true
+      all-tests: ${{ github.event_name == 'release' && '["312"]' || needs.check.outputs.full != 'true' && '["310","315"]' || '' }}
       version: ${{ needs.check.outputs.version }}
       native-version: ${{ needs.check.outputs.native-version }}
       native-published: ${{ needs.check.outputs.native-published == 'true' }}
@@ -482,6 +494,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      FULL: ${{ needs.check.outputs.full }}
+      UPLOAD: ${{ needs.check.outputs.upload }}
+      VERSION: ${{ needs.check.outputs.version }}
       GREEN: ${{ needs.linux-lane.result == 'success' && needs.mac-lane.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     steps:
       - uses: actions/checkout@v7.0.1

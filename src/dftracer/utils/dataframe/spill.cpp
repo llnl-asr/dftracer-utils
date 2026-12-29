@@ -40,6 +40,7 @@
 #include <dftracer/utils/memory/pool.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <zstd.h>
 
@@ -618,15 +619,25 @@ namespace {
 
 constexpr std::size_t REGION_ALIGN = 64;
 
-struct Mapping : dftracer::utils::dstd::HeapObject {
-    void* addr;
-    std::size_t bytes;
+// Small parts share a mapping of this size, since a process has a limited
+// number of mappings (65530 on Linux).
+constexpr std::size_t SEGMENT_BYTES = std::size_t{4} << 20;
+
+struct SegmentUse : dftracer::utils::dstd::HeapObject {
+    dstd::SharedPtr<const PartFile::Segment> segment;
 };
 
-void unmap(void* context) {
-    auto* m = static_cast<Mapping*>(context);
-    ::munmap(m->addr, m->bytes);
-    delete m;
+void release_use(void* context) { delete static_cast<SegmentUse*>(context); }
+
+// The end of a segment of SEGMENT_BYTES at `from`, at least `end` and past it
+// no further than the largest file the process may make.
+std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
+    std::uint64_t whole = from + SEGMENT_BYTES;
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_FSIZE, &limit) != 0) return end;
+    if (limit.rlim_cur != RLIM_INFINITY)
+        whole = std::min(whole, static_cast<std::uint64_t>(limit.rlim_cur));
+    return std::max(end, whole);
 }
 
 struct Piece {
@@ -713,11 +724,47 @@ dstd::Result<dstd::UniquePtr<PartFile>> PartFile::create() {
 
 PartFile::~PartFile() = default;
 
+PartFile::Segment::~Segment() { ::munmap(addr, bytes); }
+
+dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
+    std::uint64_t base, std::uint64_t end) {
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    const std::uint64_t page =
+        page_size > 0 ? static_cast<std::uint64_t>(page_size) : 4096;
+    const std::uint64_t from = base / page * page;
+    coro::BlockingRegion blocking;
+    // What a mapping shows of pages the file gets later is unspecified, so the
+    // file has its size first. The end is a hole until parts are written.
+    std::uint64_t to = segment_end(from, end);
+    auto resized = file_->file().resize(to);
+    if (!resized && to != end) {
+        to = end;
+        resized = file_->file().resize(to);
+    }
+    if (!resized)
+        return common::spill_error("extend a file in", file_->dir(),
+                                   resized.error());
+    auto bytes = static_cast<std::size_t>(to - from);
+    const auto map_it = [&] {
+        return ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
+                      file_->file().native_handle(), static_cast<off_t>(from));
+    };
+    void* map = map_it();
+    if (map == MAP_FAILED && to != end) {
+        bytes = static_cast<std::size_t>(end - from);
+        map = map_it();
+    }
+    if (map == MAP_FAILED)
+        return common::spill_error("map a file in", file_->dir(),
+                                   dstd::internal::errno_error(errno, "mmap"));
+    return dstd::SharedPtr<const Segment>(
+        dstd::make_shared<Segment>(map, bytes, from));
+}
+
 dstd::Result<dstd::Vector<Series>> PartFile::append(
     dstd::Span<const Series> cols) {
     dstd::Vector<ColumnPlan> plans(cols.size());
     std::size_t at = 0;
-    bool has_one_text = false;
     const auto place = [&at](Piece& p, const void* src, std::size_t bytes) {
         p.src = src;
         p.bytes = bytes;
@@ -732,7 +779,6 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
             continue;
         if (is_one_text(c)) {
             cp.flat = views_of_one_text(c);
-            has_one_text = true;
             const dftu_series& views = *cp.flat.handle();
             if (!views.blobs->empty())
                 place(cp.text, views.blobs->front().data(),
@@ -789,19 +835,14 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         place(cp.data, data, nbytes);
     }
 
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    const std::size_t page =
-        page_size > 0 ? static_cast<std::size_t>(page_size) : 4096;
-    // Padding each compact part to a whole page can exceed the file limit.
-    const std::size_t alignment = has_one_text ? REGION_ALIGN : page;
-    const std::size_t region_bytes = dstd::bits::align_up(at, alignment);
+    const std::size_t region_bytes = at;
     dstd::Vector<Series> out;
     out.reserve(cols.size());
     if (region_bytes == 0) {
         for (const Series& c : cols) out.push_back(c.share());
         return out;
     }
-    const std::uint64_t base = file_->reserve(region_bytes, alignment);
+    const std::uint64_t base = file_->reserve(region_bytes, REGION_ALIGN);
     {
         coro::BlockingRegion blocking;
         for (const ColumnPlan& cp : plans)
@@ -812,27 +853,19 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
                         file_->write_at(base + p->at, p->src, p->bytes);
                     if (!wrote) return wrote.error();
                 }
-        // The last bytes may be padding: extend so the mapped pages exist.
-        const auto resized = file_->file().resize(base + region_bytes);
-        if (!resized)
-            return common::spill_error("extend a file in", file_->dir(),
-                                       resized.error());
     }
-    const std::size_t prefix = has_one_text ? base % page : 0;
-    const std::size_t mapped_bytes = prefix + region_bytes;
-    void* map = ::mmap(nullptr, mapped_bytes, PROT_READ, MAP_SHARED,
-                       file_->file().native_handle(),
-                       static_cast<off_t>(base - prefix));
-    if (map == MAP_FAILED)
-        return common::spill_error("map a file in", file_->dir(),
-                                   dstd::internal::errno_error(errno, "mmap"));
-    Mapping* mapping = new Mapping{{}, map, mapped_bytes};
-    memory::BlockRef region =
-        memory::Block::borrow(map, mapped_bytes, unmap, mapping);
-    const BufferView whole(std::move(region));
+    const std::uint64_t end = base + region_bytes;
+    if (!segment_ || end > segment_->at + segment_->bytes) {
+        auto mapped = map_segment(base, end);
+        if (!mapped) return mapped.error();
+        segment_ = std::move(*mapped);
+    }
+    const BufferView region(memory::Block::borrow(
+        static_cast<std::uint8_t*>(segment_->addr) + (base - segment_->at),
+        region_bytes, release_use, new SegmentUse{{}, segment_}));
     const auto window = [&](const Piece& p) -> BufferView {
         if (p.bytes == 0) return new_buffer(0);
-        return whole.slice(prefix + p.at, p.bytes);
+        return region.slice(p.at, p.bytes);
     };
     for (std::size_t i = 0; i < cols.size(); ++i) {
         const ColumnPlan& cp = plans[i];

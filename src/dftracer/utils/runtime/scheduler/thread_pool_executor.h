@@ -122,7 +122,7 @@ class ThreadPoolExecutor final : public TaskExecutor {
     mutable std::mutex workers_mutex_;
     // Workers told to exit and not joined yet, and the tasks that the joined
     // ones ran. Under workers_mutex_.
-    dstd::Vector<const WorkerContext*> retiring_;
+    dstd::Vector<WorkerContext*> retiring_;
     std::uint64_t retired_resumes_ = 0;
     std::atomic<std::size_t> live_workers_{0};    // current live worker threads
     std::atomic<std::size_t> idle_workers_{0};    // currently parked in wait()
@@ -520,6 +520,11 @@ class ThreadPoolExecutor final : public TaskExecutor {
     /// A permit was just freed for a blocking handoff: wake a parked worker or
     /// spawn a replacement (up to max_live_) so the freed slot gets used.
     void ensure_running_worker();
+
+    /// Gives the permit of `worker` to another once it blocks past
+    /// BLOCK_HANDOFF_NS. Under workers_mutex_.
+    bool hand_off(WorkerContext& worker, std::int64_t now_ns) noexcept;
+
     /// Reclaims permits from workers blocking past BLOCK_HANDOFF_NS.
     void sysmon_loop();
     /// Spawn one worker if live < `cap`. Returns true if spawned. Takes

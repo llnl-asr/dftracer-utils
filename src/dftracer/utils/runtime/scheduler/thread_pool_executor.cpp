@@ -443,18 +443,30 @@ void ThreadPoolExecutor::retire_worker() {
         if (workers_.empty()) return;
         // Pull the target out of the vector under the lock, so wake/progress no
         // longer see it, then drive its exit outside the lock.
-        victim = std::move(workers_.back());
-        workers_.pop_back();
+        // An idle one first: the join waits for the task of a busy one.
+        const auto idle = std::find_if(
+            workers_.rbegin(), workers_.rend(), [](const auto& worker) {
+                return worker->is_idle.load(std::memory_order_seq_cst);
+            });
+        const auto at =
+            idle == workers_.rend() ? workers_.end() - 1 : idle.base() - 1;
+        victim = std::move(*at);
+        workers_.erase(at);
         retiring_.push_back(victim.get());
         live_workers_.fetch_sub(1, std::memory_order_acq_rel);
     }
     victim->retire.store(true, std::memory_order_release);
     wake_all_workers();  // wake it if parked so it observes retire
     if (victim->thread.joinable()) victim->thread.join();
-    std::lock_guard<std::mutex> lock(workers_mutex_);
-    std::erase(retiring_, victim.get());
-    retired_resumes_ += victim->resumes.load(std::memory_order_relaxed);
-    free_cores_.push_back(victim->core);
+    {
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        std::erase(retiring_, victim.get());
+        retired_resumes_ += victim->resumes.load(std::memory_order_relaxed);
+        free_cores_.push_back(victim->core);
+    }
+    // The victim can be the stand-in of a worker that blocks.
+    if (handed_off_workers_.load(std::memory_order_acquire) > 0)
+        ensure_running_worker();
     // victim (and its WorkerContext) is destroyed here, after the join.
 }
 
@@ -555,6 +567,28 @@ void ThreadPoolExecutor::exit_blocking() {
     permits_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+bool ThreadPoolExecutor::hand_off(WorkerContext& worker,
+                                  std::int64_t now_ns) noexcept {
+    if (worker.blk_state.load(std::memory_order_acquire) != BLK_SYSCALL ||
+        now_ns - worker.blocking_since_ns.load(std::memory_order_acquire) <
+            BLOCK_HANDOFF_NS) {
+        return false;
+    }
+    int expected = BLK_SYSCALL;
+    if (!worker.blk_state.compare_exchange_strong(expected, BLK_HANDED_OFF,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+        return false;
+    }
+    handed_off_workers_.fetch_add(1, std::memory_order_acq_rel);
+#if DFTRACER_UTILS_TEST_PROBES
+    handoffs_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    permits_.fetch_add(1, std::memory_order_acq_rel);
+    permits_.notify_one();
+    return true;
+}
+
 void ThreadPoolExecutor::sysmon_loop() {
     while (running_.load(std::memory_order_acquire)) {
         {
@@ -587,28 +621,9 @@ void ThreadPoolExecutor::sysmon_loop() {
         {
             std::unique_lock<std::mutex> wl(workers_mutex_, std::try_to_lock);
             if (wl.owns_lock()) {
-                for (auto& w : workers_) {
-                    if (w->blk_state.load(std::memory_order_acquire) !=
-                        BLK_SYSCALL)
-                        continue;
-                    if (now - w->blocking_since_ns.load(
-                                  std::memory_order_acquire) <
-                        BLOCK_HANDOFF_NS)
-                        continue;
-                    int expected = BLK_SYSCALL;
-                    if (w->blk_state.compare_exchange_strong(
-                            expected, BLK_HANDED_OFF, std::memory_order_acq_rel,
-                            std::memory_order_acquire)) {
-                        handed_off_workers_.fetch_add(
-                            1, std::memory_order_acq_rel);
-#if DFTRACER_UTILS_TEST_PROBES
-                        handoffs_.fetch_add(1, std::memory_order_relaxed);
-#endif
-                        permits_.fetch_add(1, std::memory_order_acq_rel);
-                        permits_.notify_one();
-                        ++handed;
-                    }
-                }
+                for (const auto& w : workers_) handed += hand_off(*w, now);
+                // A worker that was told to exit still ends its last task.
+                for (WorkerContext* w : retiring_) handed += hand_off(*w, now);
             }
         }
         // A replacement that could not start before is tried again here, as

@@ -365,6 +365,7 @@ export class Timeline {
 
   private dpr = 1;
   private cssW = 0;
+  private shownWidth = 1;
   private cssH = 0;
 
   private totalSpan = 1;
@@ -2197,8 +2198,9 @@ export class Timeline {
   }
 
   // Pixels actually drawn across; the server folds anything narrower than one.
+  // A hidden timeline has no width, but a request that still waits needs it.
   viewportWidth(): number {
-    return Math.max(1, this.canvas.width || Math.round(this.cssW * this.dpr));
+    return this.shownWidth;
   }
 
   // --- render loop -----------------------------------------------------------
@@ -2211,6 +2213,7 @@ export class Timeline {
     this.cssW = w;
     this.cssH = h;
     this.canvas.width = Math.round(w * this.dpr);
+    if (this.canvas.width > 0) this.shownWidth = this.canvas.width;
     this.canvas.height = Math.round(h * this.dpr);
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;

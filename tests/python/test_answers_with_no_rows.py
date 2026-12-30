@@ -138,6 +138,11 @@ DUQL_QUERIES = {
     "io_cat late": "select io_cat, args.r | FILTER",
     "distinct": "FILTER | distinct args.i, args.t",
     "window": "FILTER | window args.i sort args.a { p = lag(args.a), s = running_sum(args.i) }",
+    "folded window": "FILTER | window sort args.r { v = var(args.a), q = quantile(args.a, 0.5), "
+    "h = histogram(args.a) } | select args.r, v, q, h",
+    "folded window by key": "FILTER | window args.i sort ts { s = std(args.a), n = row_number() } "
+    "| select args.i, s, n",
+    "group by a length": "FILTER | group c = len(args.t) { count() } | select x = c + 1",
     "expand": "FILTER | select args.i, args.l | expand args.l as l",
     "made field": "FILTER | sort args.r | select args.r, acc_pat",
     "made field and list": "sort args.r | FILTER | select args.l, io_cat, acc_pat, args.a",

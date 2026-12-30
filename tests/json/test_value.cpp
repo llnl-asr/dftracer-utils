@@ -1039,3 +1039,149 @@ TEST_CASE("find takes the first member of a name an escape spells") {
     Value plain = root(doc, R"({"pid":7,"pid":42})");
     CHECK(field(plain, "pid").as_int() == 7);
 }
+
+TEST_CASE("find_path reaches nested members and array elements") {
+    Document doc;
+    Value v = root(doc, R"({"a":1,"io":{"mode":"r","size":[4,{"n":7}]}})");
+    CHECK(v.find_path("a")->as_int() == 1);
+    CHECK(v.find_path("io.mode")->as_string() == "r");
+    CHECK(v.find_path("io.size.0")->as_int() == 4);
+    CHECK(v.find_path("io.size.1.n")->as_int() == 7);
+    CHECK_FALSE(v.find_path("io.size.2").has_value());
+    CHECK_FALSE(v.find_path("io.size.00").has_value());
+    CHECK_FALSE(v.find_path("a.b").has_value());
+    CHECK_FALSE(v.find_path("").has_value());
+    CHECK_FALSE(v.is_malformed());
+
+    // The value it gives can be walked.
+    auto size = v.find_path("io.size");
+    REQUIRE(size.has_value());
+    int items = 0;
+    size->for_each_element([&](Value) { ++items; });
+    CHECK(items == 2);
+}
+
+TEST_CASE("find_path takes the shortest key that leads to a value") {
+    Document doc;
+    struct Case {
+        dstd::StringView line;
+        dstd::StringView path;
+        dstd::Optional<std::int64_t> want;
+    };
+    const Case cases[] = {
+        {R"({"a.b":1,"a":{"b":2}})", "a.b", 2},
+        {R"({"a":{"b":2},"a.b":1})", "a.b", 2},
+        {R"({"a.b":1,"a":{"c":2}})", "a.b", 1},
+        {R"({"a":{"c":2},"a.b":1})", "a.b", 1},
+        {R"({"a":3,"a.b":{"c":1},"a.b.c":4})", "a.b.c", 1},
+        {R"({"a.b.c":4,"a.b":{"d":1},"a":{}})", "a.b.c", 4},
+        {R"({"a":{"b.c":5,"b":{"c":6}}})", "a.b.c", 6},
+        {R"({"a":{"c":1},"a":{"b":2}})", "a.b", 2},
+        {R"({"a":1,"a":2})", "a", 1},
+        {R"({"":{"b":8}})", ".b", 8},
+        {R"({"\u0061":{"b":9}})", "a.b", 9},
+        {R"({"ab":{"b":1},"abc":2})", "a.b", dstd::nullopt},
+    };
+    for (const Case& c : cases) {
+        INFO(c.line);
+        Value v = root(doc, c.line);
+        for (int again = 0; again < 2; ++again) {
+            auto hit = v.find_path(c.path);
+            REQUIRE(hit.has_value() == c.want.has_value());
+            if (hit) CHECK(hit->as_int() == *c.want);
+        }
+        CHECK_FALSE(v.is_malformed());
+    }
+}
+
+TEST_CASE("find_path gives a container that a later pass found") {
+    Document doc;
+    Value flat = root(
+        doc, R"({"a.b":true,"a.c":2.5,"a.d":"s","a.e":-3,"a":{"z":1},"t":4})");
+    CHECK(flat.find_path("a.b")->as_bool() == true);
+    CHECK(flat.find_path("a.c")->as_double() == 2.5);
+    CHECK(flat.find_path("a.d")->as_string() == "s");
+    CHECK(flat.find_path("a.e")->as_int() == -3);
+    CHECK(flat.find_path("t")->as_int() == 4);
+    Value v = root(doc, R"({"x":{"a.b":{"n":1},"a":{"z":[1,2]},"t":3}})");
+    auto x = v.find("x");
+    REQUIRE(x.has_value());
+    auto hit = x->find_path("a.b");
+    REQUIRE(hit.has_value());
+    CHECK(field(*hit, "n").as_int() == 1);
+    CHECK_FALSE(x->find_path("t").has_value());
+    CHECK(v.find_path("x.t")->as_int() == 3);
+}
+
+TEST_CASE("is_malformed tells a bad read from an absent member") {
+    Document doc;
+    Value v = root(doc, R"({"a":1,"b":tru,"c":3})");
+    CHECK_FALSE(v.is_malformed());
+    CHECK_FALSE(v.find("d").has_value());
+    CHECK_FALSE(v.is_malformed());
+    CHECK_FALSE(field(v, "b").as_bool().has_value());
+    CHECK(v.is_malformed());
+    CHECK_FALSE(v.find_path("a").has_value());
+    CHECK_FALSE(root(doc, R"({"a":1})").is_malformed());
+}
+
+template <class V>
+concept TakesIndex = requires(V& v) { v[0]; };
+static_assert(!TakesIndex<Value>);
+
+TEST_CASE("a name in brackets chains through missing members") {
+    Document doc;
+    Value v = root(
+        doc, R"({"io":{"size":4,"a.b":5,"none":null},"tags":["x"],"n":1})");
+    CHECK(v["io"]["size"].as_int() == 4);
+    CHECK(v["io"]["a.b"].as_int() == 5);
+    CHECK(v["tags"].find_path("0")->as_string() == "x");
+    CHECK(v["io"]["none"].type() == Value::Type::Null);
+    CHECK(v["io"]["none"].raw() == "null");
+
+    Value missing = v["x"]["y"]["z"];
+    CHECK(missing.type() == Value::Type::Null);
+    CHECK(missing.raw().empty());
+    CHECK_FALSE(missing.as_int().has_value());
+    CHECK_FALSE(missing.as_double().has_value());
+    CHECK_FALSE(missing.as_string().has_value());
+    CHECK_FALSE(missing.as_bool().has_value());
+    CHECK_FALSE(missing.find("a").has_value());
+    CHECK_FALSE(missing.find_first("a").has_value());
+    CHECK_FALSE(missing.find_path("a").has_value());
+    int visited = 0;
+    missing.for_each_member([&](dstd::StringView, Value) { ++visited; });
+    missing.for_each_element([&](Value) { ++visited; });
+    CHECK(visited == 0);
+    CHECK_FALSE(missing.is_malformed());
+    CHECK(v["n"]["size"].raw().empty());
+    CHECK(v["n"].as_int() == 1);
+
+    Value bad = root(doc, R"({"a":tru})");
+    CHECK_FALSE(bad["a"].as_bool().has_value());
+    CHECK(bad["b"].is_malformed());
+}
+
+TEST_CASE("find_path of a child leaves the walk around it whole") {
+    Document doc;
+    Value v = root(
+        doc, R"({"p":{"a.b":{"n":1},"a":{"c":0}},"q":{"a":[1,2],"a.0.x":9},)"
+             R"("r":{"a":[{"k":1},2],"a.0.x":8},"s":5})");
+    dstd::String seen;
+    v.for_each_member([&](dstd::StringView name, Value member) {
+        seen += name;
+        if (name == "p") {
+            auto hit = member.find_path("a.b.n");
+            REQUIRE(hit.has_value());
+            CHECK(hit->as_int() == 1);
+        } else if (name == "q" || name == "r") {
+            auto hit = member.find_path("a.0.x");
+            REQUIRE(hit.has_value());
+            CHECK(hit->as_int() == (name == "q" ? 9 : 8));
+        } else {
+            CHECK(member.as_int() == 5);
+        }
+    });
+    CHECK(seen == "pqrs");
+    CHECK_FALSE(v.is_malformed());
+}

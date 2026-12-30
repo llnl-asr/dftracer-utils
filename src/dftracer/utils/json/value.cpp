@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/utf8.h>
+#include <dftracer/utils/json/path_index.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <simdjson.h>
@@ -499,7 +500,8 @@ void ValueAccess::mark_broken(const Value& v) {
 }
 
 bool ValueAccess::event(const Value& v, EventView& out) {
-    if (!v.owner_ || !v.start_ || !usable(*v.owner_)) return false;
+    if (!v.owner_ || !v.start_ || *v.start_ == '\0' || !usable(*v.owner_))
+        return false;
     DocumentState& st = *v.owner_;
     out.strings = &st.strings;
     if (v.root_) {
@@ -627,6 +629,8 @@ Value::Type Value::type() {
             return Type::Bool;
         case 'n':
             return Type::Null;
+        case '\0':
+            return Type::Null;
         default:
             break;
     }
@@ -650,6 +654,7 @@ Value::Type Value::type() {
 }
 
 dstd::StringView Value::raw() {
+    if (*start_ == '\0') return {};
     return detail::value_extent(dstd::StringView(
         start_, static_cast<std::size_t>(owner_->end() - start_)));
 }
@@ -771,6 +776,78 @@ void Value::walk_elements(Fn&& fn) {
         if (!fn(Access::make(owner_, item, false))) return;
     }
 }
+
+Value Value::operator[](dstd::StringView key) {
+    if (auto member = find(key)) return std::move(*member);
+    // Text that starts no value, so every read stops at its first byte.
+    Value missing;
+    std::memset(missing.storage_, 0, STORAGE_SIZE);
+    missing.owner_ = owner_;
+    missing.start_ = "";
+    missing.state_ = SPENT;
+    return missing;
+}
+
+dstd::Optional<Value> Value::find_path(dstd::StringView path) {
+    if (*start_ == '[') {
+        const std::size_t dot = path.find('.');
+        std::size_t want = 0;
+        if (!detail::read_digit_key(path.substr(0, dot), want))
+            return dstd::nullopt;
+        dstd::Optional<Value> hit;
+        for_each_element_while([&](Value item) {
+            if (want-- > 0) return true;
+            hit = dot == dstd::StringView::npos
+                      ? dstd::Optional<Value>(std::move(item))
+                      : item.find_path(path.substr(dot + 1));
+            return false;
+        });
+        return hit;
+    }
+    if (*start_ != '{' || !fresh_for_read()) return dstd::nullopt;
+    simdjson::ondemand::object object;
+    if (!note(*owner_, Access::inner(*this).get_object().get(object)))
+        return dstd::nullopt;
+    state_ = SPENT;
+    // One pass for each key length the object holds, the shortest first. A
+    // pass that ends without a value has seen the next length, and the member
+    // of the whole path: a scalar reads as well after the parser passed it.
+    dstd::Optional<Value> flat;
+    constexpr std::size_t NONE = dstd::StringView::npos;
+    std::size_t size = std::min(path.find('.'), path.size());
+    while (size != NONE) {
+        std::size_t next = NONE;
+        for (auto field_result : object) {
+            simdjson::ondemand::field field;
+            if (!note(*owner_, std::move(field_result).get(field)))
+                return dstd::nullopt;
+            const auto name = detail::read_key(field, owner_->strings);
+            if (!name || name->size() < size || !path.starts_with(*name))
+                continue;
+            const bool whole = name->size() == path.size();
+            if (!whole && path[name->size()] != '.') continue;
+            if (name->size() > size) {
+                next = std::min(next, name->size());
+                if (whole && !flat)
+                    flat = Access::make(owner_, field.value(), false);
+                continue;
+            }
+            Value member = Access::make(owner_, field.value(), false);
+            if (whole) return member;
+            if (auto hit = member.find_path(path.substr(size + 1))) return hit;
+            if (!usable(*owner_)) return dstd::nullopt;
+        }
+        size = next;
+        if (size == path.size() && *flat->start_ != '{' && *flat->start_ != '[')
+            return flat;
+        bool has_members = false;
+        if (size != NONE && !note(*owner_, object.reset().get(has_members)))
+            return dstd::nullopt;
+    }
+    return dstd::nullopt;
+}
+
+bool Value::is_malformed() const { return owner_->broken; }
 
 dstd::Optional<std::int64_t> Value::as_int() {
     const char c = *start_;

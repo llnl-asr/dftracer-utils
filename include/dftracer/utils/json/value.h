@@ -84,6 +84,25 @@ class Value {
     /// it is @ref find.
     dstd::Optional<Value> find_first(dstd::StringView key);
 
+    /// The member that @ref find gives, or a missing value when there is none,
+    /// so that calls chain: `v["io"]["size"].as_int()`. Every read of a missing
+    /// value is empty, @ref type of it is Null and @ref raw is no text; ask
+    /// @ref find to tell it from a null. `key` is one name, dots included.
+    /// @ref find_path reads a path, and an array element by its index.
+    Value operator[](dstd::StringView key);
+    /// @cond INTERNAL
+    Value operator[](std::size_t index) = delete;
+    /// @endcond
+
+    /// The value that the keys of `path` reach below this one, or empty when
+    /// they reach none. `path` splits at each dot, and a key of the text may
+    /// hold dots itself: in `io.size` the member `io` wins over `io.size`, and
+    /// the first member of a name that leads to a value wins over a later one.
+    /// Keys are compared with the decoded names. A decimal key such as `0` is
+    /// the index of an array element. It reads this value as
+    /// @ref for_each_member does, so a child value is read once.
+    dstd::Optional<Value> find_path(dstd::StringView path);
+
     /// Calls `fn` with each member name and value of an object, in order.
     /// Does nothing when this is not an object, or for a child value after
     /// @ref find or an earlier visit. The root value restarts instead, so
@@ -134,6 +153,11 @@ class Value {
     /// @ref Document::parse.
     dstd::StringView raw();
 
+    /// Whether a read of this line, by this value or another one, came to text
+    /// that is not valid JSON. Ask it after the reads, because
+    /// @ref Document::parse does not check the parts that nobody reads.
+    bool is_malformed() const;
+
    private:
     friend class Document;
     friend struct detail::ValueAccess;
@@ -179,14 +203,15 @@ class Document {
     /// only what you read: a bad atom, number or string escape, or a missing
     /// value, in a part that no read reaches does not make the line fail, and
     /// a full check would cost a second pass over every line. A read that does
-    /// reach such a part marks the line broken: that read and every later read
-    /// of the line comes back empty, except @ref Value::type, @ref Value::raw
-    /// and @ref Value::as_string, which only look at the text.
+    /// reach such a part makes @ref Value::is_malformed true: that read and
+    /// every later read of the line comes back empty, except @ref Value::type,
+    /// @ref Value::raw and @ref Value::as_string, which only look at the text.
     /// @ref Value::for_each_member and @ref Value::for_each_element visit
     /// nothing, and
     /// @ref dftracer::utils::duql::Query::matches returns false whatever the
-    /// filter says, `not` and `or` included. A broken line is a dropped line.
-    /// A key that is simply absent is not an error. A new parse clears it.
+    /// filter says, `not` and `or` included. A malformed line is a dropped
+    /// line. A key that is simply absent is not an error. A new parse clears
+    /// it.
     ///
     /// Parsing again invalidates every Value and every string view from the
     /// previous parse.

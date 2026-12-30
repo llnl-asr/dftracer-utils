@@ -65,6 +65,8 @@ TITLE_OVERRIDES: dict[str, str] = {
     "plugins.scalar": "Scalars",
     "logger": "Logging",
     "json": "JSON",
+    "yaml": "YAML",
+    "domains.analysis.provenance": "Provenance graph",
     "hash": "Hashing",
     "coro": "Coroutine Primitives",
     "arrow": "Arrow interchange",
@@ -368,7 +370,7 @@ def parse_namespace_functions(xml_dir: Path) -> list[APIItem]:
 MIN_MODULE_SIZE = 3
 
 # Namespaces that keep their own page below MIN_MODULE_SIZE.
-KEEP_SMALL_MODULES = {"json"}
+KEEP_SMALL_MODULES = {"json", "yaml"}
 
 
 def discover_modules(items: list[APIItem]) -> list[Module]:

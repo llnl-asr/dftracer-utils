@@ -29,7 +29,7 @@ file(
   COMPRESSION GZip)
 foreach(variant ${VARIANTS})
   foreach(program filter_consumer_${variant} bundle_consumer_${variant}
-                  arrow_consumer_${variant})
+                  formats_consumer_${variant} arrow_consumer_${variant})
     if(NOT EXISTS "${WORK_DIR}/${program}")
       message(FATAL_ERROR "the installed packages gave no ${program}")
     endif()

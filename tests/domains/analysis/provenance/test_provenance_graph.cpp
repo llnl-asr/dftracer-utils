@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <dftracer/utils/domains/analysis/provenance/provenance_graph.h>
+#include <dftracer/utils/domains/analysis/provenance/constant_query.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 

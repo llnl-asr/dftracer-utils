@@ -13,7 +13,6 @@
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_scanner.h>
 #include <dftracer/utils/trace/table/table_decode.h>
@@ -679,8 +678,7 @@ class RowParser {
             }
             part.valid.push_back(1);
         });
-        if (!why && json::detail::ValueAccess::broken(v))
-            why = "not valid JSON";
+        if (!why && v.is_malformed()) why = "not valid JSON";
         if (why) return fail(row, why, name);
         part.counts.push_back(count);
         columns_[pos].valid[row] = 1;
@@ -767,7 +765,7 @@ class RowParser {
             ok = read_cell(col, pos, row, v);
         });
         if (!ok) return false;
-        if (json::detail::ValueAccess::broken(*args))
+        if (args->is_malformed())
             return last == nfields
                        ? fail(row, "not valid JSON")
                        : fail(row, "not valid JSON after the field",

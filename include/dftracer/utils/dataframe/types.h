@@ -189,6 +189,11 @@ class TypeParams {
         return may_be_untyped(id) && bits_.text.untyped;
     }
 
+    /// See DataType::is_number. Not part of the type (see same()).
+    bool is_number(TypeId id) const noexcept {
+        return id == TypeId::Unknown && bits_.text.number;
+    }
+
     void set_time_unit(TypeId id, TimeUnit unit) noexcept {
         if (temporal(id))
             bits_.time.unit = static_cast<std::int32_t>(unit) ^ MICRO;
@@ -211,6 +216,9 @@ class TypeParams {
     }
     void set_untyped(TypeId id, bool on) noexcept {
         if (may_be_untyped(id)) bits_.text.untyped = on;
+    }
+    void set_number(TypeId id, bool on) noexcept {
+        if (id == TypeId::Unknown) bits_.text.number = on;
     }
 
     /// The same parameters as `other` for type `id`.
@@ -260,6 +268,7 @@ class TypeParams {
         bool json;
         bool view_of_plain;
         bool untyped;
+        bool number;
     };
     union Bits {
         TimeBits time;
@@ -310,6 +319,10 @@ struct DataType {
     /// a trace field that a block of records does not hold. An expression
     /// reads such a column in the type of what it meets.
     bool is_untyped() const noexcept { return params.is_untyped(id); }
+    /// Unknown in a plan: the whole column is Float64, but a block of it can
+    /// hold only integers, and so can the rows that a filter leaves. A source
+    /// that says it has no column of an open type beyond its schema.
+    bool is_number() const noexcept { return params.is_number(id); }
 
     /// Each setter is ignored for a type that has no such parameter.
     DataType& set_time_unit(TimeUnit unit) noexcept {
@@ -334,6 +347,10 @@ struct DataType {
     }
     DataType& set_untyped(bool on) noexcept {
         params.set_untyped(id, on);
+        return *this;
+    }
+    DataType& set_number(bool on) noexcept {
+        params.set_number(id, on);
         return *this;
     }
 

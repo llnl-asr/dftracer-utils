@@ -176,8 +176,9 @@ class JoinedColumn {
     /// last part, only when some had values: a later one with values decides
     /// where nulls did not.
     dstd::Result<void> check(bool is_last = true) const;
-    /// Whether a part has another type than the joined column.
-    bool varies() const { return varies_; }
+    /// Whether a part has another type than the joined column, or none where
+    /// another part has one.
+    bool varies() const { return varies_ || (has_untyped_ && is_typed()); }
     /// Whether a part with values has another type than the joined column.
     bool meets() const;
     /// No rows of the joined column; invalid before a part.
@@ -187,6 +188,9 @@ class JoinedColumn {
     dstd::Result<Series> cells(const Series& part) const;
 
    private:
+    // Whether a part gives the joined column a type of its own.
+    bool is_typed() const;
+
     dstd::String name_;
     dstd::SharedPtr<ColumnJoin> join_;
     // The types of the first part and of the first one with values.
@@ -194,6 +198,10 @@ class JoinedColumn {
     TypeId clash_ = TypeId::Unknown;
     bool varies_ = false;
     bool valued_vary_ = false;
+    // A part has the untyped flag, values with no flag or nulls with none.
+    bool has_untyped_ = false;
+    bool has_typed_values_ = false;
+    bool has_typed_nulls_ = false;
     Series like_;
 };
 

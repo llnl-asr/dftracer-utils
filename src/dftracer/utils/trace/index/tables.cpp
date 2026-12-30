@@ -41,10 +41,17 @@ ColumnType merge_column_type(ColumnType a, ColumnType b) {
     };
     const auto is_number = [&](ColumnType t) {
         return is_integer(t) || t == ColumnType::Float64 ||
+               t == ColumnType::Number || t == ColumnType::OpenNumber;
+    };
+    // The nulls beside a Uint64 are not told.
+    const auto has_no_null = [](ColumnType t) {
+        return t == ColumnType::Int64 || t == ColumnType::Float64 ||
                t == ColumnType::Number;
     };
     if (!is_number(a) || !is_number(b)) return ColumnType::Json;
-    if (!is_integer(a) || !is_integer(b)) return ColumnType::Number;
+    if (!is_integer(a) || !is_integer(b))
+        return has_no_null(a) && has_no_null(b) ? ColumnType::Number
+                                                : ColumnType::OpenNumber;
     return a == ColumnType::Uint64 || b == ColumnType::Uint64
                ? ColumnType::Uint64
                : ColumnType::Integer;
@@ -59,6 +66,7 @@ const char* column_type_name(ColumnType t) {
             return "uint64";
         case ColumnType::Float64:
         case ColumnType::Number:
+        case ColumnType::OpenNumber:
             return "float64";
         case ColumnType::String:
             return "string";

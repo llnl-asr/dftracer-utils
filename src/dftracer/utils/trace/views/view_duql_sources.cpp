@@ -169,7 +169,7 @@ class MapRows final : public detail::StreamedRows<MapRows> {
             dstd::SharedPtr<FrameFn> shape,
             dstd::Vector<dstd::String> projection,
             dstd::Vector<dstd::String> declared)
-        : StreamedRows(dataframe::lazy_internal::stream_typed(inner),
+        : StreamedRows(dataframe::lazy_internal::stream_typed(inner, 0, false),
                        std::move(projection)),
           map_(std::move(map)),
           shape_(std::move(shape)),

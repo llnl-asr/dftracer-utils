@@ -114,6 +114,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     coro::CoroTask<
         dstd::Result<dstd::SharedPtr<const dftracer::utils::dataframe::Source>>>
     with_types() const override;
+    bool can_learn_types() const override;
     /// A column named at the scan that no index typed yet.
     bool named_in_rest(dstd::StringView name) const override;
     /// The columns the indexes of the files list, built first when a file has
@@ -206,6 +207,14 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     no_rows() const override;
 
    private:
+    struct KnownSchema : dftracer::utils::dataframe::Schema {
+        KnownSchema() = default;
+        KnownSchema(dftracer::utils::dataframe::Schema s)
+            : Schema(std::move(s)) {}
+        /// Whether it lists each column that a row can have.
+        bool lists_all = true;
+    };
+
     /// The session every member of a batch shares: their files and scan
     /// settings, with the smallest budget and no member's own shape. The scan
     /// ends early once `cancelled` returns true.
@@ -220,14 +229,14 @@ class ViewSource : public dftracer::utils::dataframe::Source {
                  dstd::Span<const ViewSource* const> members,
                  dstd::Span<const std::uint8_t> skip);
 
-    dstd::Result<dftracer::utils::dataframe::Schema> compute_schema(
+    dstd::Result<KnownSchema> compute_schema(
         detail::scan::ColumnsFrom from) const;
     /// The columns of a row query, from the index and not from its rows.
-    dstd::Result<dftracer::utils::dataframe::Schema> event_schema(
+    dstd::Result<KnownSchema> event_schema(
         detail::scan::ColumnsFrom from) const;
     /// compute_schema, or none when only the result itself tells the columns.
-    dstd::Result<dstd::Optional<dftracer::utils::dataframe::Schema>>
-    planned_schema(detail::scan::ColumnsFrom from) const;
+    dstd::Result<dstd::Optional<KnownSchema>> planned_schema(
+        detail::scan::ColumnsFrom from) const;
     /// The answer of a row query whose scan kept no row.
     dstd::Result<dftracer::utils::dataframe::DataFrame> frame_without_rows()
         const;
@@ -239,8 +248,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     dstd::Result<dftracer::utils::dataframe::DataFrame> typed_if_empty(
         dftracer::utils::dataframe::DataFrame rows) const;
     /// schema_, computed first when it is not. A failure is not kept.
-    dstd::Result<dstd::SharedPtr<const dftracer::utils::dataframe::Schema>>
-    read_schema() const;
+    dstd::Result<dstd::SharedPtr<const KnownSchema>> read_schema() const;
 
     /// apply_aggregation, with `fixed_keys` grouping an event field such as
     /// pid by the trace aggregation's own key.
@@ -321,10 +329,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     // query, the buffered result otherwise) is computed once.
     mutable std::mutex schema_mu_;
     /// Set under schema_mu_, and read without it.
-    mutable detail::LockedSharedPtr<const dftracer::utils::dataframe::Schema>
-        schema_;
-    /// Whether schema_ lists each column that a row can have. Set before it.
-    mutable bool lists_all_ = true;
+    mutable detail::LockedSharedPtr<const KnownSchema> schema_;
 };
 
 namespace detail {

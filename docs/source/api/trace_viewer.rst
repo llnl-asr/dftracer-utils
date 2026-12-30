@@ -419,7 +419,8 @@ A plan with only selects, renames and a limit, and a step that comes after a lim
 In some cases the types stay unknown:
 
 - a ``uint64`` column, because a negative integer in it makes it ``float64``
-- a column of integers and floats, because a filter can leave only the integers
+- a column of integers and floats behind a filter, because the filter can leave only the integers
+- a column of integers and floats in a plan that selects no columns, when another field of the trace has a type of this list
 - a number column with a null, because the catalog also counts an integer past 64 bits as a null
 - a list column
 - a file with no place for its catalog
@@ -427,12 +428,13 @@ In some cases the types stay unknown:
 
 The step then reads every row of its input first, and keeps the rows in the memory budget or on disk.
 A computed column of a duql query, such as ``len(args.v)``, does not wait for them: it reads each block in the type that the values there have.
-The schema of a plan gives no type for a column of the first four kinds.
-A join is different for numbers: it compares each one by its own value, also an integer past 2^53 beside floats.
+The schema of a plan gives no type for a column of the first five kinds, and never one for a column of integers and floats.
+After a limit, the rows that it leaves decide the types, so a list beside a number can show there.
+A join finds equal numbers as pandas does: a ``float64`` key equals each integer that rounds to it, also past 2^53.
 
 A block that holds only nulls of a column does not decide its type.
 A list column follows the same rule for its items.
-``stream()`` does not join the blocks.
+``stream()`` does not join the blocks, but the Arrow stream of a plan, such as ``pa.table(lf)``, does.
 Once the schema gives the type of the column, a block of a plan with no such step has that type, except where the type cannot hold a value of the block exactly.
 Without it, each block has the type of its own values, such as ``int64`` in a ``uint64`` column.
 Equal keys are found by value, so 1 and 1.0 are one group.

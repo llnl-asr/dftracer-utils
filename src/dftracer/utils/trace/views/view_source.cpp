@@ -1404,14 +1404,13 @@ static dataframe::Schema schema_of(const dataframe::DataFrame& frame) {
     return s;
 }
 
-dstd::Result<dstd::SharedPtr<const dataframe::Schema>> ViewSource::read_schema()
-    const {
+dstd::Result<dstd::SharedPtr<const ViewSource::KnownSchema>>
+ViewSource::read_schema() const {
     std::lock_guard<std::mutex> lock(schema_mu_);
     if (auto held = schema_.get()) return held;
     auto computed = compute_schema(detail::scan::ColumnsFrom::Scan);
     if (!computed) return computed.error();
-    auto held =
-        dstd::make_shared<const dataframe::Schema>(std::move(*computed));
+    auto held = dstd::make_shared<const KnownSchema>(std::move(*computed));
     schema_.set(held);
     return held;
 }
@@ -1433,16 +1432,22 @@ dstd::Result<void> ViewSource::load_schema() const {
 bool ViewSource::has_open_columns() const {
     if (!can_stream_rows()) return false;
     const auto read = read_schema();
-    return !read || !lists_all_ ||
+    return !read || !(*read)->lists_all ||
            std::ranges::any_of((*read)->fields, [](const dataframe::Field& f) {
                return f.type.id == dataframe::TypeId::Unknown;
            });
 }
 
+bool ViewSource::can_learn_types() const {
+    // Every catalog is read once the schema lists all the columns.
+    const auto held = schema_.get();
+    return can_stream_rows() && !(held && held->lists_all);
+}
+
 coro::CoroTask<dstd::Result<dstd::SharedPtr<const dataframe::Source>>>
 ViewSource::with_types() const {
     using Typed = dstd::SharedPtr<const dataframe::Source>;
-    if (!can_stream_rows()) co_return Typed{};
+    if (!can_learn_types()) co_return Typed{};
     auto learning = detail::scan::learn_catalog(plan_);
     auto learned = co_await std::move(learning);
     if (!learned) {
@@ -1512,7 +1517,6 @@ dstd::SharedPtr<const dataframe::Source> ViewSource::with_memory_budget(
     // A scan that indexes a file can change what a new look at its columns
     // gives, and a plan resolved its names by this one.
     next->schema_ = schema_;
-    next->lists_all_ = lists_all_;
     next->buf_ = buf_;
     return next;
 }
@@ -1541,9 +1545,9 @@ dataframe::Schema fixed_schema(
 
 }  // namespace
 
-dstd::Result<dataframe::Schema> ViewSource::event_schema(
+dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
     detail::scan::ColumnsFrom from) const {
-    dataframe::Schema s;
+    KnownSchema s;
     // row_column_type() reports TypeId::Unknown for a flattened arg
     // column, since it is data-dependent and the function has no index
     // access; fill those in from the same harvest columns()/schema() use,
@@ -1598,6 +1602,14 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
                            : dataframe::scalar(dataframe::TypeId::Unknown);
         return item;
     };
+    // A list and an object have only the paths of their items.
+    const auto has_items = [&](dstd::StringView key) {
+        return std::ranges::any_of(harvested, [&](const auto& entry) {
+            const dstd::StringView path = entry.first;
+            return path.size() > key.size() && path.starts_with(key) &&
+                   path[key.size()] == '.';
+        });
+    };
     auto resolve = [&](dstd::StringView name) {
         const dataframe::TypeId id = detail::row_column_type(name, by_path);
         if (id != dataframe::TypeId::Unknown) return dataframe::scalar(id);
@@ -1610,14 +1622,14 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
         if (!is_whole &&
             !(by_path && detail::plan_record_schema(*plan_).field_at(key)))
             return dataframe::scalar(id);
-        if (it != harvested.end()) return it->second;
-        // A list and an object have only the paths of their items.
-        const bool is_absent =
-            detail::row_key_source(name, by_path).kind ==
-                detail::RowKeySource::Kind::Arg &&
-            std::ranges::none_of(harvested, [&](const auto& entry) {
-                return dstd::StringView(entry.first).starts_with(key + ".");
-            });
+        if (it != harvested.end()) {
+            dataframe::DataType type = it->second;
+            if (type.is_number() && has_items(key)) type.set_number(false);
+            return type;
+        }
+        const bool is_absent = detail::row_key_source(name, by_path).kind ==
+                                   detail::RowKeySource::Kind::Arg &&
+                               !has_items(key);
         return is_absent ? dataframe::scalar(dataframe::TypeId::Int64)
                                .set_untyped(true)
                          : dataframe::scalar(id);
@@ -1682,12 +1694,22 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
         }
     }
     if (harvest_failure) return *harvest_failure;
-    if (!after_scan) lists_all_ = is_whole;
+    s.lists_all = is_whole;
+    // Without a select, a list comes beside the columns of the schema.
+    const auto can_be_list = [](const auto& entry) {
+        const auto& [path, type] = entry;
+        return (type.id == dataframe::TypeId::Unknown && !type.is_number()) ||
+               std::ranges::adjacent_find(path, [](char a, char b) {
+                   return a == '.' && dstd::is_ascii_digit(b);
+               }) != path.end();
+    };
+    if (plan_->select.empty() && std::ranges::any_of(harvested, can_be_list))
+        for (dataframe::Field& f : s.fields) f.type.set_number(false);
     return s;
 }
 
-dstd::Result<dstd::Optional<dataframe::Schema>> ViewSource::planned_schema(
-    detail::scan::ColumnsFrom from) const {
+dstd::Result<dstd::Optional<ViewSource::KnownSchema>>
+ViewSource::planned_schema(detail::scan::ColumnsFrom from) const {
     using T = dataframe::TypeId;
     switch (output_) {
         case TraceOutput::Events:
@@ -1741,7 +1763,7 @@ dstd::Result<dstd::Optional<dataframe::Schema>> ViewSource::planned_schema(
     return dstd::nullopt;
 }
 
-dstd::Result<dataframe::Schema> ViewSource::compute_schema(
+dstd::Result<ViewSource::KnownSchema> ViewSource::compute_schema(
     detail::scan::ColumnsFrom from) const {
     auto planned = planned_schema(from);
     if (!planned) return planned.error();

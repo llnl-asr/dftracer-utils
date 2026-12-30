@@ -47,8 +47,6 @@ void Applier::columns_from_view(bool records) {
         if (detail::is_own_token(f.name) && schema_.args_fallback &&
             !common::has_args_prefix(field))
             type = dataframe::scalar(root_first_type(field));
-        else if (type.id == dataframe::TypeId::Unknown)
-            type = dataframe::scalar(observed(field));
         // A scan reads a boolean as 1 or 0.
         if (type.id == dataframe::TypeId::Bool)
             type = dataframe::scalar(dataframe::TypeId::Int64);

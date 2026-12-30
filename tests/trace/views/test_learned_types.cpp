@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace;
@@ -35,14 +36,14 @@ namespace {
 
 constexpr std::uint64_t ROWS = 400;
 
-// `args.v` is an integer, but a double in the last of ROWS rows.
-dstd::String body_of(std::uint64_t rows) {
+// `args.v` is an integer, but `last` in the last of ROWS rows.
+dstd::String body_of(std::uint64_t rows, dstd::StringView last = "0.5") {
     dstd::String body = "[\n";
     for (std::uint64_t i = 0; i < rows; ++i)
         dstd::fmt_append<
             "{\"ph\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":"
             "1,\"dur\":5,\"ts\":{},\"args\":{\"r\":{},\"v\":{}}}\n">(
-            body, i, i, i + 1 == ROWS ? "0.5" : "7");
+            body, i, i, i + 1 == ROWS ? last : "7");
     return body;
 }
 
@@ -71,9 +72,10 @@ TypeId type_of(const dataframe::DataFrame& f, dstd::StringView name) {
 }
 
 struct Trace {
+    dstd::StringView last = "0.5";
     TestEnvironment env{10};
     dstd::Path gz = trace_index_helpers::write_multimember_gz(
-        env.dir(), "t.pfw", body_of(ROWS), 4096);
+        env.dir(), "t.pfw", body_of(ROWS, last), 4096);
     dstd::Path index = dstd::PathView(env.dir()) / "idx";
     dstd::SharedPtr<views::detail::ViewPlan> plan = counted(gz, index);
 };
@@ -122,6 +124,62 @@ TEST_CASE("a stream that is dropped before its first row reads nothing") {
     CHECK(taken(t.plan) == 0);
 }
 
+TEST_CASE("a cursor reads the types at its first pull") {
+    Trace t;
+    const auto cursor =
+        dftu_utils_test::ok(fields(t.plan).sort_by("args.v").open_cursor());
+    CHECK(taken(t.plan) == 0);
+    std::int64_t rows = 0;
+    for (;;) {
+        const auto m = test_view_common::run(cursor->next(64));
+        if (!m) break;
+        rows += m->rows;
+        CHECK(m->columns.back().type() == TypeId::Float64);
+    }
+    CHECK(rows == ROWS);
+    CHECK(taken(t.plan) == 2 * ROWS);
+}
+
+TEST_CASE("a slice with no end is no limit") {
+    Trace t;
+    const auto out = test_view_common::run(
+        fields(t.plan)
+            .slice(1, std::numeric_limits<std::int64_t>::max())
+            .sort_by("args.v")
+            .collect());
+    CHECK(out.num_rows() == ROWS - 1);
+    CHECK(taken(t.plan) == 2 * ROWS);
+}
+
+TEST_CASE("a side that a limit leaves out is asked for no type") {
+    Trace left, right;
+    const auto out = test_view_common::run(fields(left.plan)
+                                               .concat(fields(right.plan))
+                                               .head(1)
+                                               .sort_by("args.v")
+                                               .collect());
+    CHECK(out.num_rows() == 1);
+    CHECK(taken(right.plan) == 0);
+}
+
+TEST_CASE("an analyzed plan reads the types that its run reads") {
+    const std::int64_t row[] = {0};
+    dataframe::DataFrame keys;
+    keys.names =
+        dstd::make_shared_strings(dstd::Vector<dstd::String>{"r", "k", "w"});
+    for (int c = 0; c < 3; ++c)
+        keys.columns.push_back(dataframe::Series::flat_i64(row, 1));
+    const auto plan = [&](const Trace& t) {
+        return keys.lazy()
+            .pivot("r", "k", "w")
+            .join(fields(t.plan).sort_by("args.v"), {"r"}, {"args.r"});
+    };
+    Trace ran, analyzed;
+    test_view_common::run(plan(ran).collect());
+    test_view_common::run(plan(analyzed).explain_analyze());
+    CHECK(taken(analyzed.plan) == taken(ran.plan));
+}
+
 TEST_CASE("a read-only index keeps the types in the plan") {
     Trace t;
     dftu_utils_test::ok(
@@ -165,6 +223,20 @@ TEST_CASE("a pinned file has the types of the rows before its pin") {
     CHECK(out.num_rows() == ROWS / 2);
     CHECK(type_of(out, "args.v") == TypeId::Int64);
     CHECK(taken(t.plan) < 2 * ROWS);
+}
+
+TEST_CASE("a value past the pin changes no value before it") {
+    for (const dstd::StringView last : {"\"x\"", "9223372036854775808"}) {
+        CAPTURE(last);
+        Trace t{last};
+        test_view_common::run(fields(t.plan).collect());
+        const auto pinned = dstd::make_shared<views::detail::ViewPlan>(*t.plan);
+        pinned->files.front().pinned_c_end = 1;
+        pinned->files.front().pinned_uc_end = body_of(ROWS / 2).size();
+        const auto out = test_view_common::run(fields(pinned).collect());
+        CHECK(out.num_rows() == ROWS / 2);
+        CHECK(type_of(out, "args.v") == TypeId::Int64);
+    }
 }
 
 TEST_CASE("a cancelled read of the types ends the query and keeps nothing") {

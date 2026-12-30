@@ -246,6 +246,15 @@ bool metadata_rows(const ViewPlan& plan) {
            (!plan_by_path(plan) && reads_metadata(plan));
 }
 
+bool reads_each_record(const ViewPlan& plan) {
+    if (plan.query || plan.time_range || plan.offset || plan.limit ||
+        plan.phase != Phase::Any)
+        return false;
+    const dstd::String& data = plan_record_schema(plan).data;
+    return plan.all_records || data.empty() ||
+           data == dftracer::utils::trace::index::NO_METADATA;
+}
+
 bool is_cancelled(const ViewPlan& plan) {
     return plan.cancelled && (*plan.cancelled)();
 }

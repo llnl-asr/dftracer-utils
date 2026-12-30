@@ -946,6 +946,7 @@ class TransformSource final : public dataframe::Source {
     bool has_open_columns() const override {
         return inner_->has_open_columns();
     }
+    bool can_learn_types() const override { return inner_->can_learn_types(); }
     coro::CoroTask<dstd::Result<dstd::SharedPtr<const dataframe::Source>>>
     with_types() const override {
         auto learning = inner_->with_types();

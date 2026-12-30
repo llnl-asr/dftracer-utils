@@ -704,7 +704,7 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     def rename(self, names: Sequence[str] | Mapping[str, str]) -> LazyFrame:
         """Rename columns: a ``{old: new}`` mapping (pandas / polars), which
         also reaches the columns a trace scan adds per batch, or a full
-        positional name list."""
+        positional name list, one name for each column of :meth:`schema`."""
         if isinstance(names, Mapping):
             current = _ext.LazyFrame.schema(self)
             if current and self._schema_complete():

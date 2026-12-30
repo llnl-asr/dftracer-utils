@@ -802,6 +802,8 @@ dstd::Result<FileTypes> file_types(
     const trace::index::Snapshot& snapshot,
     const dstd::Optional<trace::index::FileRef>& file, ColumnsFrom from) {
     FileTypes out;
+    const bool is_past_pin = file && is_file_past_pin(f, *file);
+    if (is_past_pin && from == ColumnsFrom::Pinned) return out;
     auto listed = for_each_catalog_path(
         scanned, f, snapshot, file,
         [&](dstd::StringView path, const trace::index::store::PathStat& stat) {
@@ -818,7 +820,10 @@ dstd::Result<FileTypes> file_types(
             if (type == ColumnType::Float64 &&
                 (is_open || has(PathType::Bool) || has(PathType::Int) ||
                  has(PathType::Uint)))
-                type = ColumnType::Number;
+                // An empty list makes the type of the path Mixed.
+                type = is_open || stat.type >= PathType::Mixed
+                           ? ColumnType::OpenNumber
+                           : ColumnType::Number;
             // A path of only nulls can be an item of a list too.
             if (type == ColumnType::Unknown &&
                 (stat.type >= PathType::Mixed || from == ColumnsFrom::Scan))
@@ -828,7 +833,7 @@ dstd::Result<FileTypes> file_types(
         },
         from);
     if (!listed.has_value()) return listed.error();
-    out.is_whole = *listed && !(file && is_file_past_pin(f, *file));
+    out.is_whole = *listed && !is_past_pin;
     return out;
 }
 
@@ -1367,8 +1372,8 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
         return resolved.error();
     const bool by_path = detail::plan_by_path(plan);
     const auto& schema = detail::plan_record_schema(plan);
-    auto harvested =
-        by_path ? harvest_path_types(plan) : harvest_column_types(plan);
+    auto harvested = by_path ? harvest_path_types(plan, ColumnsFrom::Pinned)
+                             : harvest_column_types(plan, ColumnsFrom::Pinned);
     if (!harvested) return harvested.error();
     ColTypeMap& m = *harvested;
     if (by_path) overlay_declared(m, schema);
@@ -1407,6 +1412,7 @@ dstd::Result<ColumnTypes> column_types(const ScanPlan& plan, ColumnsFrom from) {
     ColumnTypes out;
     out.is_whole = harvested->is_whole && !detail::metadata_rows(*plan);
     out.reserve(harvested->size());
+    const bool has_all_rows = out.is_whole && detail::reads_each_record(*plan);
     for (auto& [name, t] : *harvested) {
         dataframe::DataType type =
             dataframe::scalar(dataframe::TypeId::Unknown);
@@ -1426,8 +1432,11 @@ dstd::Result<ColumnTypes> column_types(const ScanPlan& plan, ColumnsFrom from) {
                     type.id = dataframe::TypeId::Uint64;
                 break;
             case CT::Number:
+            case CT::OpenNumber:
                 if (from == ColumnsFrom::Notes)
                     type.id = dataframe::TypeId::Float64;
+                else
+                    type.set_number(t == CT::Number && has_all_rows);
                 break;
             case CT::Float64:
                 type.id = dataframe::TypeId::Float64;

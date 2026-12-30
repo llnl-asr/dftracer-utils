@@ -147,6 +147,9 @@ dstd::Result<dstd::Optional<duql::Query>> effective_query(const ViewPlan& plan);
 // Whether `plan`'s rows include metadata records: phase("metadata") or
 // duql's `all`.
 bool metadata_rows(const ViewPlan& plan);
+// Whether `plan` has no filter or limit: its rows are all the records, or all
+// but the metadata ones.
+bool reads_each_record(const ViewPlan& plan);
 
 // Makes `plan` the one whose rows a saved view of it holds: whole records, with
 // the metadata ones when the schema leaves out no others, so that one view

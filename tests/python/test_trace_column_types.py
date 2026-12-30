@@ -625,3 +625,166 @@ def test_a_null_count_with_no_select_has_the_columns_of_its_schema(tmp_path, sca
         TraceViewer(path).collect()
     asked = TraceViewer(path).lazy().with_column("c", col("args.v") + 1).null_count()
     assert asked.collect().columns == asked.columns
+
+
+@each_state
+@pytest.mark.parametrize("extra", [-1, 1, 3])
+def test_a_rename_by_list_needs_a_name_for_each_column_of_the_schema(tmp_path, extra, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1], [0.5]])
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).lazy()
+    names = [f"c{i}" for i in range(len(lazy.columns) + extra)]
+    with pytest.raises(ValueError, match="name count must match columns"):
+        lazy.rename(names).sort("c0").collect()
+
+
+@each_state
+def test_nulls_after_the_last_value_keep_the_type_of_the_field(tmp_path, scanned):
+    lazy = plan(write(tmp_path / "t.pfw.gz", [[7], [None]]), scanned)
+    with pytest.raises(Exception, match="got int64"):
+        lazy.tail(1).with_column("n", col("v").str.len_bytes()).collect()
+
+
+@each_state
+@each_budget
+def test_numbers_beside_a_list_join_as_floats(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[[5]], [1], [2.5]])
+    right = dftu.DataFrame({"v": [1.0, 2.5], "n": [10, 20]}).lazy()
+    got = plan(path, scanned, budget).join(right, on="v").sort("n").collect()
+    assert cells(got, "v") == ([1.0, 2.5], FLOAT)
+    assert got["r"].to_list() == [1, 2]
+
+
+SIGNS = [[-1], [SIGN]], [-1.0, float(SIGN)], FLOAT
+LONG = [[1], [10**30]], [1, str(10**30)], TEXT
+
+
+@each_state
+@pytest.mark.parametrize("blocks, want, dtype", [SIGNS, LONG], ids=["signs", "long"])
+def test_a_fold_of_duql_has_one_type_for_its_field(tmp_path, blocks, want, dtype, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    keys = TraceViewer(path).duql("group args.v { d = count_distinct(name) }").collect()
+    assert (sorted(keys["args.v"].to_list(), key=str), keys["args.v"].dtype) == (
+        sorted(want, key=str),
+        dtype,
+    )
+    items = TraceViewer(path).duql("group { v = collect(args.v) }").collect()["v"].to_list()[0]
+    assert sorted(map(str, items)) == sorted(
+        json.dumps(v) if dtype == TEXT else str(v) for v in want
+    )
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "asof", "interval"])
+@pytest.mark.parametrize(
+    "blocks, want, dtype", [SIGNS, LONG, FIELDS["numbers"]], ids=["signs", "long", "numbers"]
+)
+def test_the_right_side_of_a_join_has_one_type(tmp_path, how, blocks, want, dtype, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    # The source takes the select, so the plan of this side has no step.
+    right = TraceViewer(path).lazy().select("args.r", "args.v")
+    left = dftu.DataFrame({"p": [0, 1]}).lazy()
+    left = left if budget is None else left.memory_budget(budget)
+    if how == "asof":
+        got = left.rename({"p": "args.r"}).asof(right, on="args.r")
+    elif how == "interval":
+        ends = right.with_column("hi", col("args.r") + 0)
+        got = left.interval(ends, point="p", lo="args.r", hi="hi")
+    else:
+        got = left.join(right, left_on="p", right_on="args.r", how=how)
+    got = got.sort("args.v").collect()["args.v"]
+    assert (sorted(got.to_list(), key=str), got.dtype) == (sorted(want, key=str), dtype)
+
+
+@each_state
+def test_the_arrow_stream_of_a_plan_has_one_type(tmp_path, scanned):
+    pa = pytest.importorskip("pyarrow")
+    table = pa.table(plan(write(tmp_path / "t.pfw.gz", [[1], [0.5]]), scanned))
+    assert table.schema.field("v").type == pa.float64()
+    assert sorted(table["v"].to_pylist()) == [0.5, 1.0]
+
+
+@each_state
+def test_an_index_stays_on_a_plan_whose_types_the_scan_tells(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[3], [0.5]])
+    if scanned:
+        TraceViewer(path).collect()
+    counts = TraceViewer(path).lazy().sort("args.v").null_count().set_index("ts")
+    assert counts.sort("dur").collect().index_names() == ["ts"]
+
+
+STEPS_OF_NUMBERS = {
+    "a computed column": (
+        lambda z: z.with_column("w", col("v") * 2).filter(col("w") > 1),
+        ([float(PAST), 3.0], FLOAT),
+    ),
+    "a filter in the scan": (lambda z: z.filter(col("r") < 1).sort("v"), ([PAST], INT)),
+    "a filter on another column": (
+        lambda z: z.with_column("w", col("r") + 1).filter(col("w") < 2).sort("v"),
+        ([PAST], INT),
+    ),
+    "a limit": (lambda z: z.head(1).sort("v"), ([PAST], INT)),
+}
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("step", STEPS_OF_NUMBERS)
+def test_integers_beside_floats_are_floats_while_all_rows_are_there(
+    tmp_path, step, budget, scanned
+):
+    path = write(tmp_path / "t.pfw.gz", [[PAST], [0.5], [3]])
+    take, want = STEPS_OF_NUMBERS[step]
+    assert cells(take(plan(path, scanned, budget)).sort("r").collect(), "v") == want
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("other", [[], [5], {}, {"k": 5}], ids=str)
+def test_integers_beside_floats_and_an_object_are_one_column(tmp_path, other, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[other], [1], [2.5]])
+    lazy = plan(path, scanned, budget).with_column("w", col("r") + 1).filter(col("w") > 1)
+    got = lazy.sort("r").collect()
+    assert cells(got, "v") == ([1.0, 2.5], FLOAT)
+
+
+@pytest.mark.parametrize("select", [True, False], ids=["select", "all"])
+def test_integers_beside_floats_are_not_kept_for_their_type(tmp_path, monkeypatch, select):
+    blocks = [list(range(20_000)), [i + 0.5 for i in range(20_000)]]
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    TraceViewer(path).collect()
+    lazy = TraceViewer(path).lazy()
+    if select:
+        lazy = lazy.select("args.v", "ts")
+    monkeypatch.setenv("DFTRACER_UTILS_SPILL_DIR", str(tmp_path / "t.pfw.gz" / "sub"))
+    lazy = lazy.memory_budget(1 << 16).with_column("w", col("args.v") * 2)
+    got = lazy.filter(col("w") < 2).collect()
+    assert cells(got.sort("ts"), "args.v") == ([0.0, 0.5], FLOAT)
+
+
+@each_state
+@pytest.mark.parametrize("files", [1, 2])
+@pytest.mark.parametrize(
+    "blocks, want, dtype",
+    [([[1], [None], [0.5]], [None, 0.5, 1.0], FLOAT), ([[1, 10**30], [0.5]], None, TEXT)],
+    ids=["null", "long"],
+)
+def test_a_null_or_a_long_integer_beside_floats(tmp_path, blocks, want, dtype, files, scanned):
+    if files == 1:
+        paths = [write(tmp_path / "a.pfw.gz", blocks)]
+    else:
+        paths = [write(tmp_path / f"{i}.pfw.gz", [block]) for i, block in enumerate(blocks)]
+    if scanned:
+        for path in paths:
+            TraceViewer(path).collect()
+    lazy = TraceViewer(paths).lazy().select("args.v").with_column("w", col("args.v").is_null())
+    got = lazy.sort("args.v").collect()["args.v"]
+    assert got.dtype == dtype
+    if want is not None:
+        assert sorted(got.to_list(), key=str) == sorted(want, key=str)

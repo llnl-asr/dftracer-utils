@@ -149,16 +149,8 @@ static bool all_files_fresh(const ViewPlan& plan) {
 }
 
 bool export_bootstrap_eligible(const ViewPlan& plan) {
-    if (plan.query || plan.time_range || plan.offset || plan.limit ||
-        plan.phase != Phase::Any || !plan.select.empty() ||
-        plan.files.empty() || plan.cancelled)
-        return false;
-    // The pass writes every line, or every line but the metadata records.
-    const dstd::String& data = plan_record_schema(plan).data;
-    if (!plan.all_records && !data.empty() &&
-        data != dftracer::utils::trace::index::NO_METADATA)
-        return false;
-    return all_files_fresh(plan);
+    return reads_each_record(plan) && plan.select.empty() &&
+           !plan.files.empty() && !plan.cancelled && all_files_fresh(plan);
 }
 
 // Appends the selected paths of one NDJSON event to `out` as a flat JSON object

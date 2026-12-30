@@ -3423,6 +3423,10 @@ bool JoinedColumn::add(const Series& part) {
     }
     const bool is_first_other = !varies_ && type != first_;
     varies_ |= is_first_other;
+    const bool is_untyped = part.handle()->params.is_untyped(type.id);
+    has_untyped_ |= is_untyped;
+    has_typed_values_ |= !is_untyped && has_values(part);
+    has_typed_nulls_ |= !is_untyped && !has_values(part);
     if (has_values(part)) {
         if (valued_.id == TypeId::Unknown)
             valued_ = std::move(type);
@@ -3454,10 +3458,18 @@ bool JoinedColumn::meets() const {
                             valued_ != like_.data_type());
 }
 
+bool JoinedColumn::is_typed() const {
+    // Nulls beside weak lists have no type (see untyped_as).
+    return has_typed_values_ ||
+           (has_typed_nulls_ && like_.type() != TypeId::List);
+}
+
 dstd::Result<Series> JoinedColumn::cells(const Series& part) const {
-    if (!varies_) return part.share();
+    if (!varies()) return part.share();
     if (part.length() == 0) return like_.share();
-    auto out = join_->cells(part);
+    auto out = varies_ ? join_->cells(part) : part.share();
+    if (out && is_typed())
+        out->handle()->params.set_untyped(out->type(), false);
     if (out || !out.error().is(dstd::Condition::InvalidArgument)) return out;
     return invalid_argument<
         "column '{}' cannot join its parts, cast it to one type: {}">(

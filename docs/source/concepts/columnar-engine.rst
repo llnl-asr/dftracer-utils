@@ -186,6 +186,7 @@ When a failure occurs, ``get_next`` returns ``EIO`` and records the message in `
 A non-``None`` ``requested_schema`` is rejected.
 
 The first batch of a ``LazyFrame`` stream fixes its schema.
+A plan with a column whose type only its rows tell reads all of them before that batch, so each batch has the same type.
 When every query source declares its columns, subsequent batches must share that exact schema.
 A batch with mismatched columns terminates the stream with ``EIO``.
 Use ``collect()`` when columns vary across declared sources.

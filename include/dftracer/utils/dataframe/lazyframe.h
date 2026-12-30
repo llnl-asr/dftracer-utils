@@ -477,6 +477,9 @@ class Source {
     /// nothing to learn. An error ends the query.
     virtual coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>>
     with_types() const;
+    /// Whether with_types() can have something to learn. A cursor over a plan
+    /// that asks no such source opens before its first pull.
+    virtual bool can_learn_types() const { return false; }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.
@@ -595,6 +598,7 @@ class LazyFrame {
     LazyFrame select(dstd::Vector<dstd::String> names) const;
     LazyFrame filter(Expr predicate) const;
     LazyFrame with_column(dstd::String name, Expr expr) const;
+    /// `names` has one new name for each column that @ref schema lists.
     LazyFrame rename(dstd::Vector<dstd::String> names) const;
     /// Removes the named columns, including those a streaming source adds per
     /// morsel. A name no column carries is ignored.
@@ -958,7 +962,9 @@ class LazyFrame {
 
     /// The plan's cursor chain, undrained, so a caller can read each morsel's
     /// ordering before stream() materializes it away. One-shot, as stream().
-    /// The error is the one stream() would end with first.
+    /// The error is the one stream() would end with first. A plan that has
+    /// to learn the types of its source first opens at the first pull, which
+    /// gives the error then.
     dstd::Result<dstd::UniquePtr<Cursor>> open_cursor() const;
 
     /// Run the pipeline and materialize the surviving rows. `batch_size` is

@@ -51,6 +51,9 @@ enum class ColumnsFrom {
     /// What the scans of the plan noted (detail::ScannedCatalog::is_partial).
     /// It starts no scan.
     Notes,
+    /// The catalogs that are there, but none that counts records past the pin
+    /// of its file. It starts no scan.
+    Pinned,
 };
 dstd::Result<dstd::Vector<dstd::String>> columns(
     const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan);

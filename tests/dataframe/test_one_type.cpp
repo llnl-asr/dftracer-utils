@@ -19,6 +19,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -94,6 +95,44 @@ struct OpenParts : test_types::PartsSource {
         : PartsSource(parts, 1) {}
     bool undeclared_columns() const override { return true; }
 };
+
+// Counts how often a plan over it asks for its columns and for their types.
+struct AskedSource : test_types::UntypedSource {
+    AskedSource(dstd::Span<const DataFrame> parts, bool is_open)
+        : UntypedSource(parts, 1), is_open(is_open) {}
+    bool has_open_columns() const override {
+        ++opens;
+        return is_open;
+    }
+    bool can_learn_types() const override { return true; }
+    coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>> with_types()
+        const override {
+        ++reads;
+        co_return dstd::SharedPtr<const Source>();
+    }
+
+    bool is_open;
+    mutable std::atomic<int> opens{0};
+    mutable std::atomic<int> reads{0};
+};
+
+// A plan that reads `source` in 1 << DOUBLINGS places.
+constexpr int DOUBLINGS = 10;
+LazyFrame doubled(dstd::SharedPtr<const Source> source) {
+    LazyFrame plan = LazyFrame::scan(std::move(source));
+    for (int i = 0; i < DOUBLINGS; ++i) plan = plan.concat(plan);
+    return plan;
+}
+
+// 7 and a text, a block each.
+dstd::Vector<DataFrame> number_and_text() {
+    const std::int64_t seven[] = {7};
+    dstd::Vector<DataFrame> parts;
+    parts.push_back(frame({"v"}, Series::flat_i64(seven, 1)));
+    parts.push_back(frame(
+        {"v"}, Series::strings(dstd::Vector<dstd::String>{dstd::String("x")})));
+    return parts;
+}
 
 }  // namespace
 
@@ -205,4 +244,37 @@ TEST_CASE("a fill of an undeclared field has the type of all its blocks") {
     CHECK(x.data<double>()[3] == 0.5);
     // The last block does not have the field.
     CHECK(x.data<double>()[4] == 0.25);
+}
+
+TEST_CASE("a group state of a plan with no step reads blocks of one type") {
+    // As floats the first two are one key.
+    const std::int64_t whole[] = {std::int64_t{1} << 53,
+                                  (std::int64_t{1} << 53) + 1};
+    const double half[] = {0.5};
+    dstd::Vector<DataFrame> parts;
+    parts.push_back(frame({"v"}, Series::flat_i64(whole, 2)));
+    parts.push_back(frame({"v"}, Series::flat_f64(half, 1)));
+    const LazyFrame plan =
+        LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(parts, 1));
+    const auto state = ok(default_runtime()
+                              .submit(plan.collect_group_state(
+                                  {"v"}, {GroupAgg{Agg::Count, "v", "n"}}))
+                              .get());
+    const DataFrame out = agg_finalize(*state, dstd::Vector<dstd::String>{"v"});
+    CHECK(out.num_rows() == 2);
+    CHECK(out.columns.front().type() == TypeId::Float64);
+}
+
+TEST_CASE("a plan that reads a source in many places asks it once") {
+    const auto open = dstd::make_shared<AskedSource>(number_and_text(), true);
+    const DataFrame out = ok(
+        default_runtime().submit(doubled(open).sort_by("v").collect()).get());
+    CHECK(out.num_rows() == 2 << DOUBLINGS);
+    CHECK(open->reads.load() == 1);
+
+    const auto closed =
+        dstd::make_shared<AskedSource>(number_and_text(), false);
+    const auto rows = doubled(closed).stream();
+    CHECK(closed->opens.load() < 1 << DOUBLINGS);
+    CHECK(closed->reads.load() == 0);
 }

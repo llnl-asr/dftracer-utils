@@ -328,7 +328,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(writer.write_raw(large));
             REQUIRE(cap_wait::until(
                 [&] { return root.live() < before + large.size() / 2; }));
-            const CapGuard cap(cap_for(memory::detail::backed_total() / 2));
+            const CapGuard cap(full_cap());
             refused = writer.write_raw(small);
         }
         REQUIRE(!refused);

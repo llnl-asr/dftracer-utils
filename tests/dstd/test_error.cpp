@@ -268,6 +268,9 @@ TEST_CASE("a short error with no memory left at all" * doctest::skip()) {
     dstd::Error stated;
     {
         memory::Config config;
+        // With no budget each configure() can read the limits of the machine,
+        // which takes memory.
+        config.budget = std::size_t{1} << 20;
         config.hard_cap = std::size_t{1} << 20;
         memory::configure(config);
         const FreeBlocks taken;

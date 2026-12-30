@@ -2,7 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_TIME_METRIC_EVENT_H
 #define DFTRACER_UTILS_TRACE_TIME_METRIC_EVENT_H
 
-#include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/event.h>
@@ -23,11 +23,10 @@ inline bool extract_time_metric(const DFTracerEvent& event, TimeMetric& out) {
     return true;
 }
 
-/// The trace's native time unit, from the leading CM time_metric in the first
-/// gzip member (US when absent/unreadable). Used to normalize ts/dur to a
-/// target unit without decoding the whole trace. No descriptor or memory left
-/// is an error.
-dstd::Result<TimeMetric> read_time_metric(dstd::CStringView trace_path);
+/// The trace's native time unit, from the CM time_metric in the first 256 lines
+/// of a gzip or plain file (US when absent/unreadable). No descriptor or memory
+/// left is an error.
+dstd::Result<TimeMetric> read_time_metric(dstd::PathView trace_path);
 
 }  // namespace dftracer::utils::trace
 

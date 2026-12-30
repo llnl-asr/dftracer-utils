@@ -42,7 +42,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/metadata_collector_utility.h>
-#include <dftracer/utils/trace/reader/trace_reader.h>
+#include <dftracer/utils/trace/time_metric_event.h>
 
 #include <algorithm>
 #include <charconv>
@@ -1131,11 +1131,7 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
     // One time unit per trace: resolve it once from the first file's CM.
     const auto readable = indexed_files();
     if (!readable.empty()) {
-        trace::reader::TraceReaderConfig cfg;
-        cfg.file_path = readable.front()->path;
-        cfg.index_dir = index_dir_;
-        trace::reader::TraceReader reader(cfg);
-        auto metric = co_await reader.read_time_metric();
+        const auto metric = trace::read_time_metric(readable.front()->path);
         if (metric)
             time_metric_ = *metric;
         else

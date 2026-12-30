@@ -202,6 +202,48 @@ TEST_SUITE("trace-config") {
         }
     }
 
+    TEST_CASE("the time metric of plain, one-member and many-member traces") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        dstd::String body =
+            R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,)"
+            R"("ph":4,"args":{"name":"time_metric","value":"NS"}})"
+            "\n";
+        // Text that barely compresses, so the one member passes 1 MiB.
+        std::uint64_t noise = 1;
+        for (int i = 0; i < 60000; ++i) {
+            noise = noise * 6364136223846793005ULL + 1442695040888963407ULL;
+            body += R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)" +
+                    dstd::to_string(noise) + R"(,"dur":)" +
+                    dstd::to_string(noise >> 7) + R"(,"ph":1})" + "\n";
+        }
+        const dstd::Path plain = env.dir() / "plain.pfw";
+        dftu_utils_test::FileOut(plain) << body;
+        const dstd::Path one = env.dir() / "one.pfw.gz";
+        REQUIRE(compress_file_to_gzip(plain, one));
+        REQUIRE(ok(dstd::fs::file_size(one)) > (1u << 20));
+        const dstd::Path many = env.dir() / "many.pfw.gz";
+        REQUIRE(compress_file_to_gzip_multimember(plain, many, 4096));
+        for (const auto& path : {plain, one, many}) {
+            CAPTURE(path);
+            CHECK(ok(View::from_file(path).time_metric()) == TimeMetric::Ns);
+        }
+        REQUIRE(dstd::fs::resize_file(one, 1u << 19));
+        CHECK(ok(read_time_metric(one)) == TimeMetric::Ns);
+        const dstd::Path escaped = make_gz(
+            env, R"({"name":"CM","ph":4,"args":{"name":"time\u005fmetric",)"
+                 R"("value":"NS"}})"
+                 "\n");
+        CHECK(ok(read_time_metric(escaped)) == TimeMetric::Ns);
+        CHECK(ok(read_time_metric(dstd::Path(env.dir()))) == TimeMetric::Us);
+
+        dstd::String late;
+        for (int i = 0; i < 17; ++i)
+            late += R"({"name":")" + dstd::String(1u << 20, 'x') + "\"}\n";
+        dftu_utils_test::FileOut(plain) << late << body;
+        CHECK(ok(read_time_metric(plain)) == TimeMetric::Ns);
+    }
+
     TEST_CASE("the time metric and the end event under each comma layout") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());

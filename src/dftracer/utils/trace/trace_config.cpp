@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/line.h>
 #include <dftracer/utils/trace/event.h>
+#include <dftracer/utils/trace/internal/head_lines.h>
 #include <dftracer/utils/trace/time_metric_event.h>
 #include <dftracer/utils/trace/trace_config.h>
 #include <simdjson.h>
@@ -18,6 +22,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 namespace dftracer::utils::trace {
 
@@ -72,44 +77,6 @@ bool decompress_last_member(std::FILE* in, std::int64_t fsize,
     }
 }
 
-// Decompress the file's first gzip member (the header, where CM lives). Reads a
-// bounded prefix, finds the member's end at the next gzip magic (or EOF for a
-// small single-member file), and decompresses it. Best-effort: fails (caller
-// defaults to US) for a single-member file larger than the prefix.
-bool decompress_first_member(std::FILE* in, std::int64_t fsize,
-                             dstd::Vector<std::uint8_t>& out) {
-    const std::size_t cap =
-        std::min<std::size_t>(INITIAL_TAIL, static_cast<std::size_t>(fsize));
-    dstd::Vector<unsigned char> buf(cap);
-    const std::size_t got = read_at(in, 0, buf.data(), cap);
-    if (got < 18 || buf[0] != 0x1f || buf[1] != 0x8b || buf[2] != 0x08)
-        return false;
-
-    std::size_t end = got;  // member end: next magic, else EOF (if fully read)
-    for (std::size_t i = 18; i + 3 <= got; ++i) {
-        if (buf[i] == 0x1f && buf[i + 1] == 0x8b && buf[i + 2] == 0x08) {
-            end = i;
-            break;
-        }
-    }
-    if (end == got && got != static_cast<std::size_t>(fsize))
-        return false;  // single member bigger than our prefix
-    if (end < 8) return false;
-    const std::uint32_t isize =
-        static_cast<std::uint32_t>(buf[end - 4]) |
-        (static_cast<std::uint32_t>(buf[end - 3]) << 8) |
-        (static_cast<std::uint32_t>(buf[end - 2]) << 16) |
-        (static_cast<std::uint32_t>(buf[end - 1]) << 24);
-
-    fileio::compress::GzipMemberDecompressor dec;
-    auto r = dec.decompress_member(buf.data(), end, isize);
-    if (r && r->size() == isize) {
-        out = std::move(*r);
-        return true;
-    }
-    return false;
-}
-
 // Null for a file that does not open; no descriptor or memory left is an error.
 dstd::Result<dstd::ScopedFile> open_trace(dstd::CStringView path) {
     dstd::ScopedFile in(std::fopen(path.c_str(), "rb"));
@@ -120,65 +87,48 @@ dstd::Result<dstd::ScopedFile> open_trace(dstd::CStringView path) {
     return in;
 }
 
-}  // namespace
-
-dstd::Result<TimeMetric> read_time_metric(dstd::CStringView trace_path) {
-    const auto opened = open_trace(trace_path);
-    if (!opened) return opened.error();
-    const dstd::ScopedFile& in = *opened;
-    if (!in) return TimeMetric::Us;
-    const std::int64_t fsize = file_size(in.get());
-    if (fsize < 18) return TimeMetric::Us;
-
-    dstd::Vector<std::uint8_t> uc;
-    if (!decompress_first_member(in.get(), fsize, uc)) return TimeMetric::Us;
-
-    simdjson::dom::parser parser;
-    std::size_t pos = 0, lines = 0;
-    while (pos < uc.size() && lines < 256) {
-        std::size_t nl = pos;
-        while (nl < uc.size() && uc[nl] != '\n') ++nl;
-        dstd::StringView line(reinterpret_cast<const char*>(uc.data() + pos),
-                              nl - pos);
-        // Only pay the parse for a candidate line.
-        dstd::StringView record;
-        if (line.find("time_metric") != dstd::StringView::npos &&
-            json::trim_and_validate_with_comma(line, record)) {
-            simdjson::padded_string padded(record);
-            simdjson::dom::element doc;
-            if (!parser.parse(padded).get(doc) ||
-                !json::parse_refused(parser, record).get(doc)) {
-                auto args = doc["args"];
-                if (!args.error()) {
-                    dstd::StringView nm, val;
-                    if (!args["name"].get_string().get(nm) &&
-                        nm == "time_metric" &&
-                        !args["value"].get_string().get(val))
-                        return parse_time_metric(val);
-                }
-            }
-        }
-        pos = nl + 1;
-        ++lines;
-    }
-    return TimeMetric::Us;
-}
-
-dstd::Optional<TraceConfig> parse_end_event(dstd::StringView line) {
-    static constexpr dstd::StringView END_MARK = "\"name\":\"end\"";
+// The views of `ev` hold until the next call on this thread.
+bool parse_event(dstd::StringView line, DFTracerEvent& ev) {
     dstd::StringView record;
-    if (line.find(END_MARK) == dstd::StringView::npos ||
-        !json::trim_and_validate_with_comma(line, record))
-        return dstd::nullopt;
+    if (!json::trim_and_validate_with_comma(line, record)) return false;
     thread_local simdjson::dom::parser parser;
     dstd::String padded(record);
     padded.resize(record.size() + simdjson::SIMDJSON_PADDING);
     auto doc = parser.parse(padded.data(), record.size(), false);
     if (doc.error()) doc = json::parse_refused(parser, record);
-    if (doc.error()) return dstd::nullopt;
+    return !doc.error() &&
+           DFTracerEvent::parse(json::JsonValue(doc.value_unsafe()), ev);
+}
+
+}  // namespace
+
+dstd::Result<TimeMetric> read_time_metric(dstd::PathView trace_path) {
+    TimeMetric metric = TimeMetric::Us;
+    const auto file = dstd::File::open(trace_path, {});
+    if (!file) {
+        if (dstd::is_out_of_resources(file.error())) return file.error();
+        return metric;
+    }
+    std::size_t lines = 0;
+    auto read = internal::for_each_head_line(
+        *file, trace_path.str(),
+        [&](dstd::StringView line) {
+            DFTracerEvent ev;
+            if (parse_event(line, ev) && extract_time_metric(ev, metric))
+                return false;
+            return ++lines < 256;
+        },
+        std::numeric_limits<std::size_t>::max());
+    if (!read && dstd::is_out_of_resources(read.error())) return read.error();
+    return metric;
+}
+
+dstd::Optional<TraceConfig> parse_end_event(dstd::StringView line) {
+    static constexpr dstd::StringView END_MARK = "\"name\":\"end\"";
     DFTracerEvent ev;
-    JsonValue jv(doc.value_unsafe());
-    if (!DFTracerEvent::parse(jv, ev) || ev.name != "end") return dstd::nullopt;
+    if (line.find(END_MARK) == dstd::StringView::npos ||
+        !parse_event(line, ev) || ev.name != "end")
+        return dstd::nullopt;
     return TraceConfig{ev.pid, std::move(ev.args)};
 }
 

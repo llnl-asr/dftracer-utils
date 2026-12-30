@@ -942,48 +942,6 @@ TEST_SUITE("TraceReader") {
         dstd::fs::remove(gz.gz_file).discard();
     }
 
-    TEST_CASE("The time metric is read from a line the DOM parser refuses") {
-        for (int k = 0; k < REFUSED_KINDS; ++k) {
-            INFO("kind: ", k);
-            auto test_file =
-                make_unique_test_path("trace_reader_refused_metric.pfw");
-            {
-                dstd::String out =
-                    R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,"ph":4,"args":{"name":"time_metric","value":"NS",)" +
-                    refused_member(k) + "}}\n";
-                out +=
-                    R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"ph":1,"args":{"ret":1}})"
-                    "\n";
-                dstd::fs::write_file(dstd::PathView(test_file), out).discard();
-            }
-            auto gz_file = gzip_fixture(test_file);
-            TraceReader reader({.file_path = gz_file});
-            CHECK(dftu_utils_test::ok(reader.read_time_metric().get()) ==
-                  trace::TimeMetric::Ns);
-            dstd::fs::remove(gz_file).discard();
-        }
-    }
-
-    TEST_CASE("The time metric is read from a comma-separated trace") {
-        const dstd::String cm =
-            R"({"name":"CM","cat":"dftracer","pid":1,"tid":1,"ts":1,"ph":4,"args":{"name":"time_metric","value":"NS"}})";
-        const dstd::String read =
-            R"({"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1000,"dur":10,"ph":1,"args":{"ret":1}})";
-        for (const bool lead : {false, true}) {
-            INFO("lead: ", lead);
-            auto test_file =
-                make_unique_test_path("trace_reader_comma_metric.pfw");
-            const dstd::String out = lead ? "[\n" + cm + "\n," + read + "\n]\n"
-                                          : "[\n" + cm + ",\n" + read + "\n]\n";
-            dstd::fs::write_file(dstd::PathView(test_file), out).discard();
-            auto gz_file = gzip_fixture(test_file);
-            TraceReader reader({.file_path = gz_file});
-            CHECK(dftu_utils_test::ok(reader.read_time_metric().get()) ==
-                  trace::TimeMetric::Ns);
-            dstd::fs::remove(gz_file).discard();
-        }
-    }
-
     TEST_CASE("Query with AND narrows results") {
         DftTrace dft(100);
         auto reader = dft.plain_reader();

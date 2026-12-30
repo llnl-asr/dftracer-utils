@@ -10406,12 +10406,7 @@ class BatchReplay final : public Cursor {
             if (bytes <= room) {
                 room -= bytes;
             } else {
-                if (!files) {
-                    auto dir = spill::Dir::create();
-                    if (!dir) co_return dir.error();
-                    files = dstd::make_shared<spill::RunFiles>(std::move(*dir),
-                                                               1, 0);
-                }
+                if (!files) files = dstd::make_shared<spill::RunFiles>(1, 0);
                 // Only the columns go to disk. The ids and column names
                 // stay with the offset of this part in the shared file.
                 part.disk = dstd::make_unique<spill::Spool>(0, files);

@@ -12,7 +12,6 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -104,8 +103,7 @@ class GraceJoin {
               dstd::Vector<dstd::String> left_on,
               dstd::Vector<dstd::String> right_on, JoinHow how,
               dstd::String suffix, std::uint64_t budget, bool nulls_equal,
-              std::uint64_t right_bytes, dstd::SharedPtr<spill::Dir> dir,
-              dstd::Vector<std::size_t> left_key,
+              std::uint64_t right_bytes, dstd::Vector<std::size_t> left_key,
               dstd::Vector<std::size_t> right_key);
 
     dstd::Result<void> add_right(const DataFrame& right);
@@ -248,7 +246,6 @@ class GraceJoin {
     std::uint64_t budget_;
     bool nulls_equal_ = false;
     std::uint64_t right_bytes_ = 0;
-    dstd::SharedPtr<spill::Dir> dir_;
     Parts top_;
     dstd::Deque<Work> queue_;
     dstd::Optional<Current> cur_;

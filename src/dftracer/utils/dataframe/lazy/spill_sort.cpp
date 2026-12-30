@@ -684,8 +684,7 @@ class SortMergeCursor : public EndingCursor {
         merger_.reset();
         single_.reset();
         empty_.reset();
-        dir_.reset();
-        run_bytes_ = dstd::Vector<std::uint64_t>();
+        runs_ = dstd::Vector<dstd::SharedPtr<common::SpillFile>>();
         gov_.spilled(0);
     }
 
@@ -719,14 +718,6 @@ class SortMergeCursor : public EndingCursor {
             buf.columns.push_back(std::move(*joined));
         }
         return buf;
-    }
-
-    dstd::Result<void> ensure_dir() {
-        if (dir_) return {};
-        auto dir = spill::Dir::create();
-        if (!dir) return dir.error();
-        dir_ = std::move(*dir);
-        return {};
     }
 
     // Under the hard cap, whether the room can sort the held rows with the
@@ -811,8 +802,6 @@ class SortMergeCursor : public EndingCursor {
 
     dstd::Result<void> spill_run(dstd::Vector<dstd::Vector<Series>>& pending,
                                  int id, std::int64_t chunk) {
-        auto dir_ok = ensure_dir();
-        if (!dir_ok) return dir_ok;
         auto room = run_room(pending);
         if (!room) return room.error();
         auto concatenated = concat_pending(pending);
@@ -823,7 +812,7 @@ class SortMergeCursor : public EndingCursor {
         DataFrame sorted = std::move(*sorted_rows);
         // The heap counts the sorted run now. Each write asks its own room.
         room->release();
-        auto opened = spill::Writer::open(dir_->run_path(id));
+        auto opened = spill::Writer::create();
         if (!opened) return opened.error();
         spill::Writer w = std::move(*opened);
         const std::int64_t total = sorted.num_rows();
@@ -847,14 +836,9 @@ class SortMergeCursor : public EndingCursor {
 
     dstd::Result<void> close_run(spill::Writer& w, int id) {
         const auto at = static_cast<std::size_t>(id);
-        if (run_bytes_.size() <= at) run_bytes_.resize(at + 1);
-        run_bytes_[at] = w.bytes();
+        if (runs_.size() <= at) runs_.resize(at + 1);
+        runs_[at] = w.file();
         return w.close();
-    }
-
-    dstd::Result<dstd::UniquePtr<spill::Reader>> open_run(int id) const {
-        return spill::Reader::open(
-            {dir_->run_path(id), run_bytes_[static_cast<std::size_t>(id)]});
     }
 
     // Opens the first of `ids`, as many as this process can open now.
@@ -864,7 +848,8 @@ class SortMergeCursor : public EndingCursor {
         dstd::Vector<dstd::UniquePtr<Cursor>> runs;
         runs.reserve(files.count());
         for (int id : ids.first(files.count())) {
-            auto reader = open_run(id);
+            auto reader =
+                spill::Reader::open(runs_[static_cast<std::size_t>(id)]);
             if (!reader) return reader.error();
             runs.push_back(std::move(*reader));
         }
@@ -1018,7 +1003,7 @@ class SortMergeCursor : public EndingCursor {
             auto opening = merger.open(max_rows);
             auto opened = co_await std::move(opening);
             if (!opened) co_return opened.error();
-            auto writer = spill::Writer::open(dir_->run_path(out_id));
+            auto writer = spill::Writer::create();
             if (!writer) co_return writer.error();
             spill::Writer w = std::move(*writer);
             for (;;) {
@@ -1034,7 +1019,7 @@ class SortMergeCursor : public EndingCursor {
             auto closed = close_run(w, out_id);
             if (!closed) co_return closed.error();
         }
-        for (int id : ids) dir_->remove_run(dir_->run_path(id));
+        for (int id : ids) runs_[static_cast<std::size_t>(id)].reset();
         co_return ids.size();
     }
 
@@ -1169,7 +1154,7 @@ class SortMergeCursor : public EndingCursor {
                 at += *taken;
                 merged.push_back(run_id++);
             }
-            run_bytes_ = dstd::Vector<std::uint64_t>();
+            runs_ = dstd::Vector<dstd::SharedPtr<common::SpillFile>>();
         }
         if (runs.size() == 1) {
             single_ = std::move(runs.front());
@@ -1185,8 +1170,8 @@ class SortMergeCursor : public EndingCursor {
         co_return dstd::Result<void>{};
     }
 
-    // The bytes written to each run, by its id.
-    dstd::Vector<std::uint64_t> run_bytes_;
+    // The file of each run, by its id. The final merge takes them over.
+    dstd::Vector<dstd::SharedPtr<common::SpillFile>> runs_;
     std::uint64_t run_morsel_bytes_ = 0;
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;
@@ -1206,7 +1191,6 @@ class SortMergeCursor : public EndingCursor {
     dstd::Vector<bool> nulls_last_;
     std::uint64_t budget_;
     dstd::Vector<int> key_idx_;
-    dstd::SharedPtr<spill::Dir> dir_;
     dstd::Optional<RunMerger> merger_;
     dstd::UniquePtr<Cursor> single_;
     dstd::Optional<Morsel> empty_;

@@ -367,7 +367,6 @@ GraceJoin::GraceJoin(dstd::Vector<dstd::String> left_names,
                      dstd::Vector<dstd::String> right_on, JoinHow how,
                      dstd::String suffix, std::uint64_t budget,
                      bool nulls_equal, std::uint64_t right_bytes,
-                     dstd::SharedPtr<spill::Dir> dir,
                      dstd::Vector<std::size_t> left_key,
                      dstd::Vector<std::size_t> right_key)
     : left_names_(shared_names(left_names)),
@@ -380,8 +379,7 @@ GraceJoin::GraceJoin(dstd::Vector<dstd::String> left_names,
       suffix_(std::move(suffix)),
       budget_(budget),
       nulls_equal_(nulls_equal),
-      right_bytes_(right_bytes),
-      dir_(std::move(dir)) {}
+      right_bytes_(right_bytes) {}
 
 dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
     dstd::Vector<dstd::String> left_names,
@@ -402,21 +400,18 @@ dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
         if (!at) return at.error();
         right_key.push_back(*at);
     }
-    auto dir = spill::Dir::create();
-    if (!dir) return dir.error();
     return dstd::make_unique<GraceJoin>(
         std::move(left_names), std::move(right_names), std::move(left_on),
         std::move(right_on), how, std::move(suffix), budget, nulls_equal,
-        right_bytes, std::move(*dir), std::move(left_key),
-        std::move(right_key));
+        right_bytes, std::move(left_key), std::move(right_key));
 }
 
 GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
     // One file for all parts, so a join opens one however many it has. The
     // first morsel of each side stays in memory.
     const auto files = dstd::make_shared<spill::RunFiles>(
-        dir_, std::size_t{1}, std::numeric_limits<std::uint64_t>::max(),
-        budget_, 2 * n);
+        std::size_t{1}, std::numeric_limits<std::uint64_t>::max(), budget_,
+        2 * n);
     Parts out;
     out.reserve(n);
     for (std::size_t i = 0; i < n; ++i)
@@ -799,7 +794,7 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
     Current& c = *cur_;
     const std::size_t groups = c.groups.count();
     const std::size_t count = std::min(groups, most_parts(budget_));
-    auto out = spill::make_part_spools(dir_, count, budget_);
+    auto out = spill::make_part_spools(count, budget_);
     auto write = [&](const DataFrame& f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
         auto room = join_room(static_cast<std::size_t>(n) * PICK_BYTES +

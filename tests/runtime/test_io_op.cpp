@@ -57,6 +57,14 @@ using runtime::io::BlockingFn;
 using runtime::io::IoOp;
 using runtime::io::IoOpKind;
 
+// A folder on a local disk, or an empty path.
+dstd::Path local_disk() {
+    const auto& roots = common::local_spill_roots();
+    for (const dstd::Path& root : roots)
+        if (dstd::fs::create_directories(root).has_value()) return root;
+    return {};
+}
+
 class TempFile {
    public:
     TempFile() : TempFile(dstd::fs::temp_directory()) {}
@@ -490,7 +498,7 @@ TEST_CASE("io op: a user backend from the options runs the operations") {
 TEST_CASE("io op: a cached read on a worker ends inside its flush") {
     // Not the temp directory, which can be tmpfs: a read there goes to a kernel
     // worker.
-    const dstd::Path& disk = common::local_spill_root();
+    const dstd::Path disk = local_disk();
     if (disk.empty()) {
         MESSAGE("skipped: needs a local disk");
         return;
@@ -1080,7 +1088,7 @@ TEST_CASE("io op: a sequential read that fails in part repeats no bytes") {
         return;
     }
     // Not the temp directory, which can be tmpfs: it moves the position.
-    const dstd::Path& disk = common::local_spill_root();
+    const dstd::Path disk = local_disk();
     if (disk.empty()) {
         MESSAGE("skipped: needs a local disk");
         return;
@@ -1151,7 +1159,7 @@ TEST_CASE("io op: sequential direct reads reach the end of the file") {
         MESSAGE("skipped: needs the io_uring backend");
         return;
     }
-    const dstd::Path& disk = common::local_spill_root();
+    const dstd::Path disk = local_disk();
     if (disk.empty()) {
         MESSAGE("skipped: needs a local disk");
         return;
@@ -1860,7 +1868,7 @@ namespace {
 // Where a file system keeps extended attributes: a local disk when there is
 // one, because tmpfs lacks user attributes before Linux 6.6.
 dstd::String attribute_folder() {
-    const dstd::Path& disk = common::local_spill_root();
+    const dstd::Path disk = local_disk();
     return dstd::String(disk.empty() ? dstd::fs::temp_directory().c_str()
                                      : disk.c_str());
 }

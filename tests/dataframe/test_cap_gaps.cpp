@@ -1564,9 +1564,7 @@ TEST_CASE(
         offsets, Series::flat(TypeId::Bool, bits.data(), WIDTH, nullptr)));
     columns.front().handle()->encoding = Encoding::Constant;
     columns.front().handle()->length = ROWS;
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    auto writer = spill::Writer::open((*dir)->run_path(0));
+    auto writer = spill::Writer::create();
     REQUIRE(writer);
     constexpr std::size_t ROOM = std::size_t{16} << 20;
     auto pool = memory::detail::current_pool().child(
@@ -1588,19 +1586,17 @@ TEST_CASE("a spill read asks room for its buffers and decoded columns") {
                                       dstd::String(VALUE_BYTES, 'v'));
     dstd::Vector<Series> columns;
     columns.push_back(Series::strings(values));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
+    dstd::SharedPtr<common::SpillFile> file;
     {
-        auto writer = spill::Writer::open(path);
+        auto writer = spill::Writer::create();
         REQUIRE(writer);
         REQUIRE(writer->write(columns, ROWS));
         REQUIRE(writer->close());
+        file = writer->file();
     }
     columns.clear();
     values.clear();
-    auto reader = spill::Reader::open(
-        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
+    auto reader = spill::Reader::open(file);
     REQUIRE(reader);
     constexpr std::size_t ROOM = std::size_t{8} << 20;
     auto pool = memory::detail::current_pool().child(
@@ -1620,11 +1616,9 @@ TEST_CASE("a wider spill page fits in the room of the buffer it replaces") {
     // the buffer of the first page is gone.
     constexpr std::size_t FIRST = std::size_t{8} << 20;
     constexpr std::size_t SECOND = std::size_t{12} << 20;
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
+    dstd::SharedPtr<common::SpillFile> file;
     {
-        auto writer = spill::Writer::open(path);
+        auto writer = spill::Writer::create();
         REQUIRE(writer);
         for (const std::size_t bytes : {FIRST, SECOND}) {
             dstd::Vector<dstd::String> value(1, dstd::String(bytes, 'v'));
@@ -1633,9 +1627,9 @@ TEST_CASE("a wider spill page fits in the room of the buffer it replaces") {
             REQUIRE(writer->write(columns, 1));
         }
         REQUIRE(writer->close());
+        file = writer->file();
     }
-    auto reader = spill::Reader::open(
-        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
+    auto reader = spill::Reader::open(file);
     REQUIRE(reader);
     {
         auto first = dftu_utils_test::run_here((*reader)->next(0));
@@ -1671,22 +1665,21 @@ TEST_CASE("a compressed spill read asks room for its larger step") {
     }
     dstd::Vector<Series> columns;
     columns.push_back(Series::strings(values));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
+    dstd::SharedPtr<common::SpillFile> file;
     std::size_t raw = 0;
     std::size_t stored = 0;
     {
         auto writer = [&] {
             const dftu_utils_test::ScopedEnv compress(
                 common::constants::SPILL_COMPRESS_ENV, "on");
-            return spill::Writer::open(path);
+            return spill::Writer::create();
         }();
         REQUIRE(writer);
         for (int k = 0; k < 2; ++k) REQUIRE(writer->write(columns, ROWS));
         raw = writer->max_raw_bytes();
         stored = writer->max_compressed_bytes();
         REQUIRE(writer->close());
+        file = writer->file();
     }
     columns.clear();
     values.clear();
@@ -1697,8 +1690,7 @@ TEST_CASE("a compressed spill read asks room for its larger step") {
     REQUIRE(pool);
     const CapGuard cap(heap_base() + (std::size_t{512} << 20));
     memory::detail::Scope scope{*pool};
-    auto reader = spill::Reader::open(
-        {path, dftu_utils_test::ok(dstd::fs::file_size(path))});
+    auto reader = spill::Reader::open(file);
     REQUIRE(reader);
     // The rows of the next morsel with `left` bytes free in the pool, or -1 on
     // a refusal, which leaves the reader in place.
@@ -1729,13 +1721,10 @@ TEST_CASE("a compressed spill read asks room for its decompressor") {
     const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
     dstd::Vector<Series> columns;
     columns.push_back(Series::flat_i64(ones.data(), ROWS));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
     auto writer = [&] {
         const dftu_utils_test::ScopedEnv compress(
             common::constants::SPILL_COMPRESS_ENV, "on");
-        return spill::Writer::open(path);
+        return spill::Writer::create();
     }();
     REQUIRE(writer);
     REQUIRE(writer->write(columns, ROWS));
@@ -1752,7 +1741,7 @@ TEST_CASE("a compressed spill read asks room for its decompressor") {
     const auto read_beside = [&](std::size_t left) {
         const memory::Reservation held = pool->try_reserve(1024 * KIB - left);
         REQUIRE(held);
-        auto reader = spill::Reader::open({path, writer->bytes()});
+        auto reader = spill::Reader::open(writer->file());
         REQUIRE(reader);
         return dftu_utils_test::run_here((*reader)->next(0));
     };
@@ -1852,12 +1841,10 @@ TEST_CASE("a spill writer writes plain bytes when the default cap is full") {
     const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
     dstd::Vector<Series> columns;
     columns.push_back(Series::flat_i64(ones.data(), ROWS));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
     auto writer = [&] {
         const dftu_utils_test::ScopedEnv compress(
             common::constants::SPILL_COMPRESS_ENV, "on");
-        return spill::Writer::open((*dir)->run_path(0));
+        return spill::Writer::create();
     }();
     REQUIRE(writer);
     REQUIRE(writer->write(columns, ROWS));
@@ -1877,19 +1864,16 @@ TEST_CASE("a compressed read goes on when the default cap is full") {
     const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
     dstd::Vector<Series> columns;
     columns.push_back(Series::flat_i64(ones.data(), ROWS));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
     auto writer = [&] {
         const dftu_utils_test::ScopedEnv compress(
             common::constants::SPILL_COMPRESS_ENV, "on");
-        return spill::Writer::open(path);
+        return spill::Writer::create();
     }();
     REQUIRE(writer);
     for (int k = 0; k < 2; ++k) REQUIRE(writer->write(columns, ROWS));
     REQUIRE(writer->max_compressed_bytes() > 0);
     REQUIRE(writer->close());
-    auto reader = spill::Reader::open({path, writer->bytes()});
+    auto reader = spill::Reader::open(writer->file());
     REQUIRE(reader);
     REQUIRE(dftu_utils_test::run_here((*reader)->next(0)));
     {
@@ -1911,16 +1895,13 @@ TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
     const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
     dstd::Vector<Series> columns;
     columns.push_back(Series::flat_i64(ones.data(), ROWS));
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
     auto writer = [&] {
         const dftu_utils_test::ScopedEnv compress(
             common::constants::SPILL_COMPRESS_ENV, "on");
-        return spill::Writer::open(path);
+        return spill::Writer::create();
     }();
     REQUIRE(writer);
-    std::uint64_t bytes = 0;
+    const auto file = writer->file();
     {
         auto pool = memory::detail::current_pool().child(
             "writer", memory::PoolKind::Scratch, memory::Limits{1024 * KIB});
@@ -1935,11 +1916,10 @@ TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
         REQUIRE(writer->write(columns, ROWS));
         CHECK(writer->max_compressed_bytes() > 0);
         REQUIRE(writer->close());
-        bytes = writer->bytes();
         // Its write buffer is in the pool, so it goes first.
         const spill::Writer gone = std::move(*writer);
     }
-    auto reader = spill::Reader::open({path, bytes});
+    auto reader = spill::Reader::open(file);
     REQUIRE(reader);
     for (int k = 0; k < 2; ++k) {
         auto read = dftu_utils_test::run_here((*reader)->next(0));
@@ -2067,14 +2047,12 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
     const auto added = agg_accumulate(*state, dstd::Vector<const Series*>{&k},
                                       dstd::Vector<const Series*>{&v});
     REQUIRE(added.has_value());
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
-    const dstd::Path path = (*dir)->run_path(0);
-    const auto run = spill::write_agg_run(*state, path, 0);
+    const dstd::SharedPtr<common::SpillFile> file =
+        dstd::to_shared_ptr(dftu_utils_test::ok(
+            common::SpillFile::create(common::SpillFile::Name::Kept)));
+    const auto run = spill::write_agg_run(*state, *file);
     REQUIRE(run);
-    auto opened = spill::open_whole_run(path, run->end);
-    REQUIRE(opened);
-    const auto file = dstd::make_shared<const dstd::File>(std::move(*opened));
+    const auto in = dftu_utils_test::ok(common::SpillFile::Reader::open(file));
     const std::size_t fixed = agg_empty_bytes(specs) + agg_group_bytes(specs);
     // Whether the run opens under a pool of `room`.
     const auto open_under = [&](std::size_t room) {
@@ -2083,7 +2061,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         REQUIRE(pool);
         const CapGuard cap(heap_base() + (std::size_t{64} << 20));
         memory::detail::Scope scope{*pool};
-        auto reader = spill::AggRunReader::open(file, path, *run, fixed);
+        auto reader = spill::AggRunReader::open(in, *run, fixed);
         if (!reader) {
             CHECK(reader.error().condition() == dstd::Condition::OutOfMemory);
             return false;
@@ -2106,14 +2084,14 @@ TEST_CASE("an aggregate run is refused with no room for its write buffer") {
     REQUIRE(agg_accumulate(*state, dstd::Vector<const Series*>{&k},
                            dstd::Vector<const Series*>{&k})
                 .has_value());
-    auto dir = spill::Dir::create();
-    REQUIRE(dir);
+    const auto file = dftu_utils_test::ok(
+        common::SpillFile::create(common::SpillFile::Name::Kept));
     auto pool = memory::detail::current_pool().child(
         "writer", memory::PoolKind::Scratch, memory::Limits{4096});
     REQUIRE(pool);
     const CapGuard cap(heap_base() + (std::size_t{64} << 20));
     memory::detail::Scope scope{*pool};
-    const auto run = spill::write_agg_run(*state, (*dir)->run_path(0), 0);
+    const auto run = spill::write_agg_run(*state, *file);
     REQUIRE_FALSE(run);
     CHECK(run.error().condition() == dstd::Condition::OutOfMemory);
 }

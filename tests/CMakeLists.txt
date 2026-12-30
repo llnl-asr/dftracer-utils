@@ -632,6 +632,7 @@ set(TEST_CPP_SOURCES
     runtime/test_async_semaphore.cpp
     common/test_external_sort.cpp
     common/test_spill_dir.cpp
+    common/test_spill_file.cpp
     common/test_str_format.cpp
     common/test_hw_concurrency.cpp
     common/test_cpu_limits.cpp

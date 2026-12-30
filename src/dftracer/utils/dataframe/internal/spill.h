@@ -2,15 +2,11 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_SPILL_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_SPILL_H
 
-#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/agg.h>        // AggState, AggStatePtr
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
-#include <dftracer/utils/dstd/cstring_view.h>
-#include <dftracer/utils/dstd/file.h>
-#include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -100,29 +96,11 @@ using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
                              BufferExtents& seen);
 
-/// Opens the run file at `path`. Access::Read opens an existing file and
-/// Access::Write makes a new file or empties the one there. Access::ReadWrite
-/// opens an existing file to add to it. Append is a fatal error. The error of
-/// the open is a common::spill_error().
-dstd::Result<dstd::File> open_run_file(dstd::PathView path,
-                                       dstd::Access access);
-
-/// Opens the run file at `path` to read the `written` bytes that went to it. An
-/// Io error when the file holds fewer.
-dstd::Result<dstd::File> open_whole_run(dstd::PathView path,
-                                        std::uint64_t written);
-
-/// Fills `out` from `offset` of `file`, open at `path`, and returns the bytes
-/// read, fewer only at the end of the file. The error of a failed read.
-dstd::Result<std::size_t> read_full(const dstd::File& file, dstd::PathView path,
-                                    std::uint64_t offset,
-                                    dstd::Span<std::uint8_t> out);
-
 /// Give the private codes of a spill, or its views, the encoding and the shared
 /// values of `original`.
 void restore_shared(dftu_series& codes, const dftu_series& original);
 
-/// One collect's spill file. The file is unlinked as soon as it is created, so
+/// One collect's spill file. It is unlinked as soon as it is created, so
 /// nothing stays in the spill directory; the open descriptor and the mappings
 /// keep its data. Each spilled part is mapped read-only.
 class PartFile {
@@ -143,8 +121,8 @@ class PartFile {
     /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 
-    /// Mapped bytes of the file from `at` on. A mapping keeps the whole file on
-    /// the disk, so it holds the charge of the file too.
+    /// Mapped bytes of a part of the file from `at` on. A mapping keeps the
+    /// whole part on the disk, so it holds the charge of that part too.
     struct Segment {
         Segment(void* map, std::size_t size, std::uint64_t from,
                 dstd::SharedPtr<const common::SpillCharge> held)
@@ -159,68 +137,48 @@ class PartFile {
     };
 
    private:
-    /// Maps the written bytes from `base` to `end`, and room for later parts
-    /// where the file may grow to it.
-    dstd::Result<dstd::SharedPtr<const Segment>> map_segment(std::uint64_t base,
-                                                             std::uint64_t end);
+    /// Maps the written bytes from `base` to `end` of `part`, and room for
+    /// later ones where the file may grow to it.
+    dstd::Result<dstd::SharedPtr<const Segment>> map_segment(
+        const dstd::SharedPtr<const common::SpillPart>& part,
+        std::uint64_t base, std::uint64_t end);
 
     dstd::UniquePtr<common::SpillFile> file_;
     dstd::SharedPtr<const Segment> segment_;
+    /// The part of the file that `segment_` maps.
+    dstd::SharedPtr<const common::SpillPart> mapped_part_;
 };
 
-/// A self-cleaning spill directory holding one query's spill runs.
-class Dir {
-   public:
-    /// The Io error of the spill directory when it cannot be made.
-    static dstd::Result<dstd::SharedPtr<Dir>> create();
-    /// Use @ref create.
-    explicit Dir(common::ScopedSpillSubdir dir);
-    ~Dir();
-    Dir(const Dir&) = delete;
-    Dir& operator=(const Dir&) = delete;
-    dstd::PathView path() const noexcept { return dir_.path().view(); }
-    /// Path of run file `id` within this directory.
-    dstd::Path run_path(int id) const;
-    /// A run id no other caller of this directory has taken. Thread-safe.
-    int next_run();
-    common::SpillCharge& charge() const noexcept { return dir_.charge(); }
-    /// Delete the file `path` in this directory and release its bytes from
-    /// the charge.
-    void remove_run(dstd::PathView path) const noexcept;
-
-   private:
-    common::ScopedSpillSubdir dir_;
-    std::atomic<int> runs_{0};
-};
-
-/// Appends morsels (columns + row count) to one run file, charging the bytes
-/// to the ScopedSpillSubdir that holds it.
+/// Appends morsels (columns + row count) to a spill file of its own.
 class Writer {
    public:
-    /// A common::spill_error() when `path` cannot be opened, as for the other
-    /// calls when the file cannot be written.
-    static dstd::Result<Writer> open(dstd::CStringView path);
-    Writer(Writer&&) noexcept;
-    Writer& operator=(Writer&&) noexcept;
-    ~Writer();
+    /// Makes the file. A common::spill_error() when that fails, as for the
+    /// other calls when the file cannot be written.
+    static dstd::Result<Writer> create();
     dstd::Result<void> write(dstd::Span<const Series> cols, std::int64_t rows);
     dstd::Result<void> close();
+    /// The file, for a @ref Reader of what is written so far.
+    const dstd::SharedPtr<common::SpillFile>& file() const noexcept {
+        return file_;
+    }
     std::size_t max_raw_bytes() const noexcept { return max_raw_; }
     std::size_t max_compressed_bytes() const noexcept {
         return max_compressed_;
     }
     /// The bytes written so far: where the next morsel starts.
-    std::uint64_t bytes() const noexcept { return written_; }
+    std::uint64_t bytes() const noexcept { return file_->size(); }
 
    private:
-    Writer(dstd::File file, dstd::Path path);
-    dstd::File file_;
-    dstd::Path path_;
-    dstd::SharedPtr<common::SpillCharge> charge_;
-    std::uint64_t written_ = 0;
+    explicit Writer(dstd::SharedPtr<common::SpillFile> file)
+        : file_(std::move(file)) {}
+    // For the next morsel, by the folder of the last one.
+    void choose_compression();
+
+    dstd::SharedPtr<common::SpillFile> file_;
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;
     dstd::String blob_;
+    dstd::Path folder_;  // that is_compressed_ is for
     bool is_compressed_ = false;
 };
 
@@ -249,26 +207,24 @@ dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
 /// come back exactly as written.
 class Reader : public Cursor {
    public:
-    /// An Io error when the file cannot be opened or holds fewer bytes than
-    /// went to it. A writer may still add to it: the reader ends at run.bytes.
+    /// Reads what `file` holds now, while a writer may still add to it. An Io
+    /// error when the file cannot be opened or something cut it.
     static dstd::Result<dstd::UniquePtr<Reader>> open(
-        const common::RunFile& run);
+        dstd::SharedPtr<const common::SpillFile> file);
     /// Use @ref open.
-    Reader(dstd::File file, common::RunFile run);
+    explicit Reader(common::SpillFile::Reader in);
     ~Reader() override;
     /// The next morsel, no morsel at the end, or an Io error for a short read
     /// or a Parse one for a corrupt run.
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override;
     /// Moves to `pos`, the start of a morsel (a value of Writer::bytes()), so
-    /// the next call of next() reads that morsel. An Io error when the file
-    /// cannot seek.
+    /// the next call of next() reads that morsel. An Io error past the end.
     dstd::Result<void> seek(std::uint64_t pos);
     /// Frees the read buffer, which the next call of next() makes again.
     void drop_buffer() noexcept;
 
    private:
-    dstd::File file_;
-    common::RunFile run_;
+    common::SpillFile::Reader in_;
     std::uint64_t pos_ = 0;
     dstd::UniquePtr<char[]> raw_;
     std::size_t raw_cap_ = 0;
@@ -281,40 +237,35 @@ struct AggRun {
     std::uint64_t end = 0;
 };
 
-/// Writes the groups of `state` as one run at byte `at` of the file at `path`,
-/// each as its agg_extract_group() + agg_serialize() blob behind a u32 length.
-/// 0 makes the file, and any other `at` is the end of the run before. A
-/// common::spill_error() if the file cannot be opened or written. A run that
-/// fails leaves the file as long as it was.
-dstd::Result<AggRun> write_agg_run(AggState& state, dstd::PathView path,
-                                   std::uint64_t at);
+/// Appends the groups of `state` to `file` as one run, each as its
+/// agg_extract_group() + agg_serialize() blob behind a u32 length, and closes
+/// the file. A common::spill_error() if it cannot be written, which leaves it
+/// as long as it was.
+dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file);
 
-/// Copies the `bytes` of the aggregation run file `from` to byte `at`, the end,
-/// of the one at `to`. A copy that fails leaves `to` as long as it was.
-dstd::Result<void> append_agg_runs(dstd::PathView from, std::uint64_t bytes,
-                                   dstd::PathView to, std::uint64_t at);
+/// Appends all runs of `from` to `to` and closes it. A copy that fails leaves
+/// `to` as long as it was.
+dstd::Result<void> append_agg_runs(
+    dstd::SharedPtr<const common::SpillFile> from, common::SpillFile& to);
 
 /// Streams one run's single-group states back in key order.
 class AggRunReader {
    public:
-    /// Reads the first group of `run` in `file`, open at `path`. The readers of
-    /// one file share its handle. `group_fixed` is as for the constructor. An
-    /// Io error for a short read, a Parse one for a corrupt run, and under the
-    /// hard cap an OutOfMemory one when the pool has no room for a group's
-    /// state.
+    /// Reads the first group of `run` in `file`. The readers of one file share
+    /// its handle when they come from copies of one `file`. `group_fixed` is as
+    /// for the constructor. An Io error for a short read, a Parse one for a
+    /// corrupt run, and under the hard cap an OutOfMemory one when the pool has
+    /// no room for a group's state.
     static dstd::Result<dstd::UniquePtr<AggRunReader>> open(
-        dstd::SharedPtr<const dstd::File> file, dstd::PathView path,
-        const AggRun& run, std::size_t group_fixed);
+        common::SpillFile::Reader file, const AggRun& run,
+        std::size_t group_fixed);
     /// Use @ref open. `group_fixed` is the bytes a state of one group holds
     /// before its values, add_sat(agg_empty_bytes, agg_group_bytes) of its
     /// specs.
-    AggRunReader(dstd::SharedPtr<const dstd::File> file, dstd::PathView path,
-                 const AggRun& run, std::size_t group_fixed);
-    // in_ points at buffer_ of this object, so it never moves.
+    AggRunReader(common::SpillFile::Reader file, const AggRun& run,
+                 std::size_t group_fixed);
     AggRunReader(const AggRunReader&) = delete;
     AggRunReader& operator=(const AggRunReader&) = delete;
-    AggRunReader(AggRunReader&&) = delete;
-    AggRunReader& operator=(AggRunReader&&) = delete;
     bool valid() const { return valid_; }
     const AggState& state() const { return *cur_; }
     /// Reads the next group; the errors of @ref open.
@@ -325,12 +276,17 @@ class AggRunReader {
     static constexpr std::size_t READ_BUFFER_BYTES = 4096;
 
    private:
-    dstd::SharedPtr<const dstd::File> file_;
-    dstd::Path path_;
+    // Fills `out` from pos_, which the run must hold.
+    dstd::Result<void> read(dstd::Span<std::uint8_t> out);
+
+    common::SpillFile::Reader in_;
+    std::uint64_t pos_ = 0;
     std::uint64_t end_ = 0;
     std::size_t group_fixed_ = 0;
+    // The bytes from pos_ on are at [first_, held_) of the buffer.
+    std::size_t first_ = 0;
+    std::size_t held_ = 0;
     std::uint8_t buffer_[READ_BUFFER_BYTES];
-    dstd::FileReader in_;
     AggStatePtr cur_;
     bool valid_ = false;
 };
@@ -365,10 +321,8 @@ class Spool;
 /// first reader writes what still waits. Without a budget nothing waits.
 class RunFiles {
    public:
-    RunFiles(dstd::SharedPtr<Dir> dir, std::size_t max_files,
-             std::uint64_t memory, std::uint64_t budget = 0,
-             std::size_t spools = 1);
-    ~RunFiles();
+    RunFiles(std::size_t max_files, std::uint64_t memory,
+             std::uint64_t budget = 0, std::size_t spools = 1);
     RunFiles(const RunFiles&) = delete;
     RunFiles& operator=(const RunFiles&) = delete;
 
@@ -380,10 +334,9 @@ class RunFiles {
    private:
     friend class Spool;
     struct File {
-        dstd::Path path;
-        dstd::UniquePtr<Writer> writer;
+        dstd::SharedPtr<common::SpillFile> file;
+        dstd::UniquePtr<Writer> writer;  // until the first reader
         dstd::SharedPtr<Reader> reader;
-        std::uint64_t bytes = 0;  // once the writer is gone
     };
     // The file that the next spool writes to.
     dstd::Result<std::size_t> take();
@@ -392,7 +345,6 @@ class RunFiles {
     // writes them when that leaves less than half of the room.
     dstd::Result<void> make_room();
 
-    dstd::SharedPtr<Dir> dir_;
     std::size_t max_files_;
     std::uint64_t memory_;
     std::uint64_t most_waiting_bytes_;
@@ -421,9 +373,7 @@ inline std::atomic<std::uint64_t> g_spool_write_bytes{0};
 /// regardless of how expensive the source is to reproduce.
 class Spool {
    public:
-    /// With `dir`, the run file lives in that shared directory under its own
-    /// run id, so many spools can share one directory.
-    explicit Spool(std::uint64_t budget, dstd::SharedPtr<Dir> dir = nullptr);
+    explicit Spool(std::uint64_t budget) : budget_(budget) {}
     /// The overflow goes to one of `files`.
     Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files);
     ~Spool() { drop(); }
@@ -495,13 +445,12 @@ class Spool {
     dstd::Vector<Morsel> mem_;
     dstd::Vector<std::uint64_t> offsets_;  // where each spilled morsel starts
     dstd::Vector<dstd::Pair<std::size_t, std::size_t>> splits_;
-    dstd::SharedPtr<Dir> dir_;
-    common::RunFile run_;  // its bytes are set when it is closed
-    dstd::UniquePtr<Writer> writer_;
+    dstd::SharedPtr<common::SpillFile> run_;
+    dstd::UniquePtr<Writer> writer_;       // until the first reader
     dstd::UniquePtr<Spool> prefix_;
     dstd::SharedPtr<RunFiles> files_;
-    std::size_t file_ = 0;          // its place in `files_`
-    dstd::Vector<Morsel> waiting_;  // on their way to the file
+    std::size_t file_ = 0;                 // its place in `files_`
+    dstd::Vector<Morsel> waiting_;         // on their way to the file
     std::size_t waiting_bytes_ = 0;
 };
 
@@ -509,8 +458,7 @@ class Spool {
 /// Their run is one file, removed with the last of them, so a split opens one
 /// file however many parts it has. As for RunFiles, every write comes before
 /// the first read, and with a `budget` small morsels are written together.
-dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(dstd::SharedPtr<Dir> dir,
-                                                      std::size_t count,
+dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(std::size_t count,
                                                       std::uint64_t budget = 0);
 
 }  // namespace dftracer::utils::dataframe::spill

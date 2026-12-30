@@ -42,6 +42,9 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <spill_folders.h>
+#endif
 #include <trace/index/agg_rows_helpers.h>
 #include <trace/index/build_batch_helpers.h>
 #include <trace/index/trace_index_helpers.h>
@@ -1818,6 +1821,18 @@ TEST_SUITE("AggPartialsStore") {
         CHECK(schemas::dft::agg::g_agg_slot_runs.load() > runs);
         CHECK(schemas::dft::agg::g_agg_merged_keys.load() > merged);
         CHECK_FALSE(held.empty());
+        check_spilled_rows(spilled, held);
+    }
+
+    TEST_CASE("runs go on in the next spill folder when one is full") {
+        dftu_utils_test::TestEnvironment env(10);
+        const Rows held = fold_rows(env.dir(), "held", 0, false);
+        dftu_utils_test::SpillFolders folders;
+        folders.first.room = 1000;
+        const Rows spilled = fold_rows(env.dir(), "spilled", 1, false);
+        CHECK(folders.first.refused > 0);
+        CHECK(folders.first.writes > folders.first.refused);
+        CHECK(folders.second.writes > 0);
         check_spilled_rows(spilled, held);
     }
 

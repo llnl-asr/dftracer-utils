@@ -4,91 +4,191 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::common {
 
-/// One temp file in spill_dir(), unlinked at creation so a crash leaves
-/// nothing behind. append() and read() may be called from many threads; the
-/// bytes are in native endianness and never leave the machine. Its size is
-/// charged to the "spill" external slot until it and every holder of charge()
-/// are gone.
-class SpillFile {
-   public:
-    /// The @ref spill_error of a file that cannot be created.
-    static dstd::Result<dstd::UniquePtr<SpillFile>> create();
+class ScopedSpillSubdir;
 
-    SpillFile(const SpillFile&) = delete;
-    SpillFile& operator=(const SpillFile&) = delete;
+namespace detail {
+struct SpillDirs;
+struct SpillTry;
+}  // namespace detail
 
-    /// The bytes from `from` to `end` of the file, which reserve() took. Those
-    /// of the caller start at `at`, after the padding.
-    struct Room {
-        std::uint64_t from = 0;
-        std::uint64_t at = 0;
-        std::uint64_t end = 0;
-    };
+/// The bytes of a @ref SpillFile in one spill directory. On destruction the
+/// file goes, and its charge unless something else holds that.
+struct SpillPart {
+    ~SpillPart();
 
-    /// Writes `n` bytes at a fresh offset and returns it. The @ref spill_error
-    /// of a failed write, NoSpace on a full disk or past the @ref SpillLimit.
-    /// A failed write gives its room back with @ref give_back.
-    dstd::Result<std::uint64_t> append(const void* data, std::size_t n);
-
-    /// Takes `bytes` at an offset that is a multiple of `align` without
-    /// writing, for a caller that writes it with write_at() and maps it.
-    /// NoSpace past the @ref SpillLimit.
-    dstd::Result<Room> reserve(std::size_t bytes, std::size_t align = 1);
-
-    /// Takes back `room`, which the caller could not fill, and its charge. When
-    /// other room was taken behind it, it stays in the file and charged. Its
-    /// offsets are not the caller's any more.
-    void give_back(const Room& room) noexcept;
-
-    /// Writes `n` bytes at `offset`, one taken by reserve(). Fails as append().
-    dstd::Result<void> write_at(std::uint64_t offset, const void* data,
-                                std::size_t n);
-
-    /// The open file, for a caller that resizes or maps it.
-    const dstd::File& file() const noexcept { return file_; }
-
-    /// The charge of the file, for a mapping that keeps its blocks on the disk
-    /// after the file is closed.
-    dstd::SharedPtr<const SpillCharge> charge() const noexcept {
-        return charge_;
-    }
-
-    /// The directory the file was made in.
-    dstd::PathView dir() const noexcept { return dir_.view(); }
-
-    /// Reads exactly `n` bytes at `offset`. IO error on a short read.
-    dstd::Result<void> read(std::uint64_t offset, void* out,
-                            std::size_t n) const;
-
-    std::uint64_t size() const noexcept {
-        return end_.load(std::memory_order_relaxed);
-    }
+    dstd::Path dir;
+    /// The offset of its first byte in the spill file.
+    std::uint64_t base = 0;
+    // Before `home`, whose directory goes first: the charge holds the spill
+    // directory, which goes only when it is empty.
+    dstd::SharedPtr<SpillCharge> charge;
+    /// The directory of `path`, null for a file with no name.
+    dstd::SharedPtr<ScopedSpillSubdir> home;
+    /// The name of a kept file, else empty.
+    dstd::Path path;
+    /// The one handle of a file with no name, and the one that writes a kept
+    /// file, which is closed once no more goes to the part.
+    dstd::File file;
 
    private:
+    friend class SpillFile;
+    std::uint64_t size_ = 0;
+    // The handle that all readers of a kept file share while one is open. The
+    // last reader resets it, else it keeps memory of that reader's pool.
+    mutable std::mutex reading_mu_;
+    mutable dstd::WeakPtr<const dstd::File> reading_;
+};
+
+/// One temp file in the directories of spill_dir(), gone with the object. When
+/// a block finds no room in one directory, it and those after it go to the
+/// next: a list of parts under one range of offsets. The bytes are in native
+/// endianness. The size is charged to the "spill" external slot.
+///
+/// append() and read() may be called from many threads, and appends run one at
+/// a time, so a worker that shares a file enters a coro::BlockingRegion first.
+/// In a forked child each call fails with ForkedHandle and nothing is removed.
+class SpillFile {
     struct Key {};
 
    public:
-    SpillFile(Key, dstd::Path dir)
-        : dir_(std::move(dir)), charge_(dstd::make_shared<SpillCharge>(dir_)) {}
+    enum class Name : std::uint8_t {
+        /// Unlinked at creation, so a crash leaves nothing behind. Each part
+        /// keeps a handle open.
+        None,
+        /// Named in a directory of this process. After close() a handle is
+        /// open only while a @ref Reader or a read() uses it, so there can be
+        /// more of these than the process may open.
+        Kept,
+    };
+
+    /// The error of a file that cannot be created in any spill directory.
+    static dstd::Result<dstd::UniquePtr<SpillFile>> create(
+        Name name = Name::None);
+    /// Use @ref create.
+    SpillFile(Key, Name name, dstd::SharedPtr<const detail::SpillDirs> dirs);
+    SpillFile(const SpillFile&) = delete;
+    SpillFile& operator=(const SpillFile&) = delete;
+
+    /// Writes `blocks` side by side in one part and returns the offset of the
+    /// first byte, whose place in that part is a multiple of `align`. An error
+    /// leaves the file as it was: NoSpace when no directory has room or past
+    /// the bytes of a @ref SpillLimit, Io for a failed write or a block past
+    /// the file size limit of the process.
+    dstd::Result<std::uint64_t> append_blocks(
+        dstd::Span<const dstd::ByteView> blocks, std::size_t align = 1);
+    /// @ref append_blocks of one block.
+    dstd::Result<std::uint64_t> append(const void* data, std::size_t n);
+
+    /// Reads exactly `n` bytes at `offset`, also over the border of two parts.
+    /// Io error past the end, or when a kept file was cut.
+    dstd::Result<void> read(std::uint64_t offset, void* out,
+                            std::size_t n) const;
+
+    /// Drops the bytes from `to` on, an earlier size(), and their charge. For
+    /// a file that no other thread writes and with no reader of those bytes.
+    /// Clears the error that close() keeps, so `to` is no later than the last
+    /// close() that worked.
+    void rewind(std::uint64_t to) noexcept;
+
+    /// Closes the handle that writes a kept file. The error is that of bytes
+    /// which did not all reach the disk: nothing written since the last close()
+    /// may be used then, and each close() fails until a rewind(). The next
+    /// append_blocks() opens the file again.
+    dstd::Result<void> close();
+
+    std::uint64_t size() const noexcept {
+        return size_.load(std::memory_order_relaxed);
+    }
+
+    /// Where a byte of the file is, for a caller that maps it.
+    struct Place {
+        dstd::SharedPtr<const SpillPart> part;
+        std::uint64_t at = 0;
+    };
+    /// The place of `offset`, or for size() the end of the last part. Not in a
+    /// forked child, where append_blocks() has told that already.
+    Place place(std::uint64_t offset) const;
+
+    class Reader;
 
    private:
-    bool take_from_end(const Room& room) noexcept;
+    // A part and the handle to read its first `size` bytes, held open.
+    struct Pin {
+        dstd::SharedPtr<const SpillPart> part;
+        dstd::SharedPtr<const dstd::File> kept;
+        std::uint64_t size = 0;
+    };
+    struct Failure;
 
-    dstd::Path dir_;
-    dstd::SharedPtr<SpillCharge> charge_;
-    dstd::File file_;
-    std::atomic<std::uint64_t> end_{0};
+    bool is_maker() const noexcept { return maker_ == ::getpid(); }
+    // Needs mu_.
+    const dstd::SharedPtr<SpillPart>& part_of(std::uint64_t offset) const;
+    dstd::Result<void> pin(Pin& held, std::uint64_t offset) const;
+    dstd::Result<void> read_pinned(Pin& held, std::uint64_t offset, void* out,
+                                   std::size_t n) const;
+    static void cut(SpillPart& part) noexcept;
+    // The others need write_mu_.
+    dstd::Result<dstd::SharedPtr<SpillPart>> make_part(dstd::PathView dir);
+    dstd::Result<dstd::SharedPtr<SpillPart>> next_part(
+        dstd::Vector<detail::SpillTry>& tried);
+    dstd::Optional<Failure> write(SpillPart& part, std::uint64_t at,
+                                  dstd::Span<const dstd::ByteView> blocks,
+                                  std::uint64_t n);
+    dstd::Result<void> publish(dstd::SharedPtr<SpillPart> part,
+                               std::uint64_t to);
+    dstd::Result<void> close_part(SpillPart& part);
+
+    const Name name_;
+    const pid_t maker_ = ::getpid();
+    const dstd::SharedPtr<const detail::SpillDirs> dirs_;
+    // One append, rewind or close at a time, until its bytes are on the disk.
+    std::mutex write_mu_;
+    dstd::Optional<dstd::Error> close_error_;  // needs write_mu_
+    // For the list of parts and their sizes. Never held while bytes move. A
+    // writer also holds write_mu_, so it reads them without this one.
+    mutable std::mutex mu_;
+    // Never empty once create() is done.
+    dstd::Vector<dstd::SharedPtr<SpillPart>> parts_;
+    std::atomic<std::uint64_t> size_{0};
+};
+
+/// Reads a @ref SpillFile up to the end it had when the reader was made, while
+/// others may still append. It holds the part it read last, so a kept file is
+/// not opened for each read, and at most one handle. Copies and the readers of
+/// one file share the handle of a part. For one thread.
+class SpillFile::Reader {
+   public:
+    /// A reader with the first part open. The errors of SpillFile::read().
+    static dstd::Result<Reader> open(dstd::SharedPtr<const SpillFile> file);
+
+    std::uint64_t end() const noexcept { return end_; }
+    /// SpillFile::read() of bytes below end().
+    dstd::Result<void> read(std::uint64_t offset, void* out, std::size_t n);
+
+   private:
+    explicit Reader(dstd::SharedPtr<const SpillFile> file)
+        : file_(std::move(file)), end_(file_->size()) {}
+
+    dstd::SharedPtr<const SpillFile> file_;
+    std::uint64_t end_;
+    Pin pin_;
 };
 
 }  // namespace dftracer::utils::common

@@ -103,7 +103,8 @@ They are appended to the output when it closes.
 The temporary file goes to ``DFTRACER_UTILS_SPILL_DIR`` when it is set. When it
 is not, the tool takes the temp folder of the job (``FLUX_JOB_TMPDIR``, then
 ``TMPDIR`` unless it is ``/tmp``), else the writable node-local disk mount with
-the most free space, never a RAM-backed or network one. When no mount root is writable by
+the most free space, never a RAM-backed or network one. When that is full, the rest
+goes to the next one; see :doc:`../runtime/memory-budget`. When no mount root is writable by
 you, it uses a per-user directory under ``/var/tmp`` or ``~/.cache`` on a local
 disk.
 Then it tries the system temp directory, ``.dftracer-utils-spill`` in a working

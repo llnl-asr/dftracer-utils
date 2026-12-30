@@ -223,7 +223,7 @@ TEST_CASE("a fork child can use a process table held by another thread") {
          }},
         {"spill",
          [] {
-             common::local_spill_root();
+             common::local_spill_roots();
              return true;
          }},
         {"environment", [] { return get_schema("fork_test").has_value(); }},

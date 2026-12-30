@@ -22,6 +22,9 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <spill_folders.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1226,6 +1229,27 @@ TEST_CASE("a share that keeps nothing in memory gives the same output") {
     CHECK(big.spilled_bytes == 0);
     CHECK(big.sort_runs == 0);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a group whose spill folder gets full goes on in the next one") {
+    dftu_utils_test::ScopedTestDir d("genesis_two_folders");
+    matrix_run(d, 2, busy_trace());
+    auto disc = discover_dir(d);
+    REQUIRE(disc.groups.size() == 1);
+    dftu_utils_test::SpillFolders folders;
+    const auto want = process(disc.groups[0], TINY_SHARE);
+    REQUIRE(want.runs.size() == 1);
+    REQUIRE(want.sort_runs > 1);
+    CHECK(folders.second.writes == 0);
+    folders.first.room = static_cast<std::int64_t>(want.spilled_bytes / 3);
+    const auto got = process(disc.groups[0], TINY_SHARE);
+    CHECK(got.skips.empty());
+    REQUIRE(got.runs.size() == 1);
+    CHECK(got.runs[0].lines() == want.runs[0].lines());
+    CHECK(folders.first.refused > 0);
+    CHECK(folders.second.writes > 0);
+}
+#endif
 
 namespace {
 

@@ -1079,13 +1079,10 @@ class LargePartition : public SpilledPartition {
     // Takes the next rows of the partition.
     dstd::Result<void> add(const Morsel& m) override {
         if (m.rows <= 0) return {};
-        if (!dir_) {
+        if (rows_ == 0) {
             // A refused reservation cannot be waited for, and there is
             // nothing here to spill.
             gov_.check(budget_ / share::SPILL_STATE, 0);
-            auto dir = spill::Dir::create();
-            if (!dir) return dir.error();
-            dir_ = std::move(*dir);
             auto files = run_files();
             for (const std::size_t c : used_)
                 columns_[c] = dstd::make_unique<spill::Spool>(block_, files);
@@ -1211,12 +1208,12 @@ class LargePartition : public SpilledPartition {
     static constexpr std::uint64_t BLOCK_COPIES = 3;
 
     dstd::UniquePtr<spill::Spool> spool() const {
-        return dstd::make_unique<spill::Spool>(block_, dir_);
+        return dstd::make_unique<spill::Spool>(block_);
     }
     // The files of the columns, or of the results.
     dstd::SharedPtr<spill::RunFiles> run_files() const {
-        return dstd::make_shared<spill::RunFiles>(
-            dir_, MAX_FILES, blocks_, budget_, sch_.size() + specs_.size());
+        return dstd::make_shared<spill::RunFiles>(MAX_FILES, blocks_, budget_,
+                                                  sch_.size() + specs_.size());
     }
     // The columns that the functions `which` read, with the order columns.
     dstd::Vector<std::size_t> columns_of(
@@ -2207,7 +2204,6 @@ class LargePartition : public SpilledPartition {
     std::uint64_t blocks_;            // of the blocks of all results
     std::uint64_t block_;             // of one block of a spool
     Governor gov_{"window partition"};
-    dstd::SharedPtr<spill::Dir> dir_;
     dstd::Vector<std::size_t> used_;  // columns a function reads, rising
     dstd::Vector<std::size_t> rest_;  // the others
     dstd::Vector<dstd::UniquePtr<spill::Spool>> columns_;  // of used_

@@ -158,30 +158,36 @@ Memory and kernels
      - Effect
    * - ``DFTRACER_UTILS_SPILL_DIR``
      - the temp folder of the job, else a node-local disk
-     - Directory for every spill file of a collect, sort, group-by, join,
-       window or plugin state. When it is unset the first of these that is
-       writable and not RAM-backed is used:
+     - Directories for every spill file of a collect, sort, group-by, join,
+       window or plugin state, with ``:`` between them, such as
+       ``/l/ssd/me:/p/lustre1/me/tmp``.
+       They are used in order: when one is full, new data goes to the next one.
+       One that cannot be created or written is passed over with a warning.
+       An empty part is skipped, and a directory with a ``:`` in its name cannot be used.
+       When it is unset, or names no directory at all, those of these that are writable and not RAM-backed are used in the same way:
 
        #. ``FLUX_JOB_TMPDIR``, then ``TMPDIR``.
           ``TMPDIR`` does not count here when it is ``/tmp``, which many login shells set, or the folder that macOS sets itself.
-       #. The node-local disk mount with the most free space.
+       #. The node-local disk mounts, the one with the most free space first.
        #. The system temp directory.
        #. ``.dftracer-utils-spill`` in the working directory, when that is on a parallel or network file system.
           It is removed at the end when it is empty.
        #. ``~/.cache/dftracer-utils/spill``.
 
-       With none of them usable, or a set directory that cannot be created or
-       written, the run fails. Each query makes a ``dftu_lazy_<host>_<pid>_<random>``
-       directory in it and removes it when it ends; the first query of a
+       With none of them usable, or none of those that you set, the run fails with an error that names each set directory and its cause.
+       It also fails when all are full. A process keeps the files that it opens again in a
+       ``dftu_spill_<host>_<pid>_<random>`` directory in each one that it uses, removes each file when
+       its query lets it go and the directory with the last of them. The first query of a
        process also removes such directories of the same host left by processes that no
        longer exist. See :doc:`guides/runtime/memory-budget`.
    * - ``DFTRACER_UTILS_SPILL_LIMIT``
      - ``80%``
-     - Where spill writes stop with an error, before the disk is full.
-       A percentage is of the space that was free when the process began to spill.
+     - Where spill writes stop, before the disk is full.
+       A percentage is of the space that was free on a disk when the process began to spill there.
+       Past it the data goes to the next directory of ``DFTRACER_UTILS_SPILL_DIR`` on another disk, and with none left the run fails.
        It starts again from the free space of that moment when the process holds no spill files, so a notebook or a server goes on after other programs filled the disk.
        The free space is read again while the process writes, so what other programs take counts too: at ``80%`` the last 20% stay free.
-       A byte size such as ``500GB`` is the most that the spill files of this process may hold at once.
+       A byte size such as ``500GB`` is the most that the spill files of this process may hold at once in all directories, and the run fails past it.
        ``none`` writes until the disk is full.
        Any other value, and ``0``, is an error that names the variable.
    * - ``DFTRACER_UTILS_SPILL_COMPRESS``
@@ -190,8 +196,9 @@ Memory and kernels
        level 1 (a morsel that does not shrink, or one whose compressor does not
        fit in the hard memory cap, is stored raw); ``off`` or ``0``
        stores them raw. ``auto``, unset or any other value compresses only
-       when the spill file is on a network file system, where the bytes
-       written cost more than the compression.
+       what goes to a directory on a network file system, where the bytes
+       written cost more than the compression. When a file goes on in another
+       directory, the choice changes after the first morsel there.
    * - ``DFTRACER_UTILS_TZDIR``
      - unset
      - Directories, separated as in ``PATH`` (``:``, and ``;`` on Windows), searched for time zone files (TZif)

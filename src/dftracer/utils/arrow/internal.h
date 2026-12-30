@@ -29,6 +29,9 @@ dstd::Result<void> to_arrow(const dataframe::Series& col, ArrowSchema* schema,
 /// child for one.
 dataframe::Series for_export(const dataframe::Series& col);
 
+/// Whether `schema` is a column of JSON text, the `arrow.json` extension.
+bool is_json_extension(const ArrowSchema& schema);
+
 /// Whether two schemas describe the same Arrow type at every node: formats,
 /// field names, children and dictionaries, and the metadata of each child (the
 /// JSON extension). The metadata of the roots is not compared.

@@ -64,7 +64,7 @@ struct WideSource : Source {
     }
 
     struct Blocks : Cursor {
-        explicit Blocks(std::int64_t blocks) : left(blocks) {}
+        explicit Blocks(std::int64_t count) : left(count) {}
 
         coro::CoroTask<MorselResult> next(std::int64_t) override {
             if (left == 0) co_return MorselResult(dstd::nullopt);
@@ -101,11 +101,12 @@ struct OpenParts : test_types::PartsSource {
 // how often it is read. Its types are in `typed`, which it gives once for each
 // of the first `faults` asks that fail.
 struct AskedSource : test_types::UntypedSource {
-    AskedSource(dstd::Span<const DataFrame> parts, bool is_open, int faults = 0)
+    AskedSource(dstd::Span<const DataFrame> parts, bool has_open,
+                int fault_count = 0)
         : UntypedSource(parts, parts.front().columns.size()),
-          is_open(is_open),
-          faults(faults) {
-        if (is_open) typed = dstd::make_shared<AskedSource>(parts, false);
+          is_open(has_open),
+          faults(fault_count) {
+        if (has_open) typed = dstd::make_shared<AskedSource>(parts, false);
     }
     bool has_open_columns() const override {
         ++opens;

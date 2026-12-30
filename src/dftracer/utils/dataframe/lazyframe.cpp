@@ -9386,6 +9386,15 @@ bool is_limit(const LazyOp& op) {
     return s && s->len < std::int64_t{1} << 62;
 }
 
+}  // namespace
+
+bool lazy_internal::has_limit(const LazyFrame& lf) {
+    return std::ranges::any_of(detail::PlanAccess::ops(lf),
+                               [](const auto& op) { return is_limit(*op); });
+}
+
+namespace {
+
 // An op over all the columns that its plan declares. It names none of them, so
 // it reads none that its source has beyond them.
 template <class Op>
@@ -9402,12 +9411,11 @@ class BlockTypes {
           // The scan can name a column that its source does not list.
           is_open_(source.has_open_columns() || has_unknown(known_)),
           has_rest_(has_rest) {
-        const auto varies = [](const auto& op) {
-            const auto* c = std::get_if<ConcatOp>(&op->node);
-            return c && can_vary(c->other);
-        };
         can_open_ = (is_kept || !std::ranges::all_of(ops, passes)) &&
-                    (is_open_ || has_rest_ || std::ranges::any_of(ops, varies));
+                    (is_open_ || has_rest_ ||
+                     std::ranges::any_of(ops, [](const auto& op) {
+                         return adds_varying(*op);
+                     }));
         is_open_ = is_open_ && can_open_;
     }
 
@@ -9470,8 +9478,8 @@ class BlockTypes {
         if (const auto* s = std::get_if<SelectOp>(&op.node))
             is_open_ = is_open_ || (has_rest_ && !has_all(s->names));
         if (rest_rule(op, {}) == RestRule::Omits) has_rest_ = false;
+        is_open_ = is_open_ || adds_varying(op);
         if (const auto* c = std::get_if<ConcatOp>(&op.node)) {
-            is_open_ = is_open_ || can_vary(c->other);
             has_rest_ = has_rest_ || rest_partner(op) != nullptr;
             const Schema other = c->other.output_schema();
             for (Field& f : known_.fields) {
@@ -9496,6 +9504,13 @@ class BlockTypes {
         return reads_open_source(side) ||
                (detail::PlanAccess::source(side).undeclared_columns() &&
                 has_unknown(side.output_schema()));
+    }
+    // Whether `op` adds rows or columns of a side that can vary. A join that
+    // spills gives those of each partition in a type of their own.
+    static bool adds_varying(const LazyOp& op) {
+        const auto* c = std::get_if<ConcatOp>(&op.node);
+        const auto* j = std::get_if<JoinOp>(&op.node);
+        return (c && can_vary(c->other)) || (j && can_vary(j->other));
     }
     bool has_all(dstd::Span<const dstd::String> names) const {
         return std::ranges::all_of(names, [&](dstd::StringView n) {
@@ -10946,10 +10961,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_when_ready(
     if (typed) empty = lf;
     PlanParts parts =
         optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf));
-    parts.one_type =
-        one_type ||
-        (typed && std::ranges::any_of(
-                      parts.ops, [](const auto& op) { return is_limit(*op); }));
+    parts.one_type = one_type;
     auto frames =
         stream_plan(std::move(parts), PlanAccess::memory_budget(lf), batch_size,
                     PlanAccess::run_counters(lf), std::move(empty), false,
@@ -11119,14 +11131,13 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
 
 namespace {
 
-dstd::Result<CursorChain> open_chain(const LazyFrame& lf, RowPick after,
-                                     bool one_type) {
+dstd::Result<CursorChain> open_chain(const LazyFrame& lf, RowPick after) {
     PlanParts plan = optimize_parts(detail::PlanAccess::source_ptr(lf),
                                     detail::PlanAccess::ops(lf), after);
     return lower_cursor_chain(
         std::move(plan.source), std::move(plan.ops),
         memory::resolve_spill_budget(detail::PlanAccess::memory_budget(lf)),
-        detail::PlanAccess::run_counters(lf), nullptr, false, after, one_type);
+        detail::PlanAccess::run_counters(lf), nullptr, false, after);
 }
 
 dstd::UniquePtr<Cursor> without_rest_column(CursorChain& chain) {
@@ -11142,10 +11153,8 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_side(
     memory::Pool& run) {
     if (auto kept = ready_to_run(other); !kept)
         return failed_stream(kept.error());
-    PlanParts plan = optimize_parts(detail::PlanAccess::source_ptr(other),
-                                    detail::PlanAccess::ops(other), pick);
-    plan.one_type = true;
-    return stream_plan(std::move(plan),
+    return stream_plan(optimize_parts(detail::PlanAccess::source_ptr(other),
+                                      detail::PlanAccess::ops(other), pick),
                        detail::PlanAccess::memory_budget(other), rows,
                        detail::PlanAccess::run_counters(other), other, false,
                        nullptr, pick, nullptr, &run);
@@ -11154,7 +11163,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_side(
 CursorResult concat_side(const LazyFrame& other, bool rest, RowPick pick,
                          memory::Pool& run, bool typed) {
     memory::detail::Scope scope{run};
-    auto opened = open_chain(other, pick, typed);
+    auto opened = open_chain(other, pick);
     if (!opened) return opened.error();
     CursorChain chain = std::move(*opened);
     // A concat reads on into a side that is one too, where it can see it.

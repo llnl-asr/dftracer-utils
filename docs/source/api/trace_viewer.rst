@@ -434,7 +434,9 @@ A join finds equal numbers as pandas does: a ``float64`` key equals each integer
 
 A block that holds only nulls of a column does not decide its type.
 A list column follows the same rule for its items.
-``stream()`` does not join the blocks, but the Arrow stream of a plan, such as ``pa.table(lf)``, does.
+``stream()`` does not join the blocks.
+The Arrow stream of a plan, such as ``pa.table(lf)``, joins them when the plan selects its columns.
+A plan that can return undeclared columns keeps the types of its first block instead, also with a limit, and :ref:`puts each value of another type in _extra <arrow-extra>`.
 Once the schema gives the type of the column, a block of a plan with no such step has that type, except where the type cannot hold a value of the block exactly.
 Without it, each block has the type of its own values, such as ``int64`` in a ``uint64`` column.
 Equal keys are found by value, so 1 and 1.0 are one group.

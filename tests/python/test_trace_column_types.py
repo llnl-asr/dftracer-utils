@@ -876,3 +876,124 @@ def test_blocks_of_two_files_are_read_as_those_of_one(tmp_path, blocks):
                     out = str(error).replace(str(tmp_path), "")
                 got[cut, scanned] = out
         assert all(out == got["one", False] for out in got.values()), (name, got)
+
+
+def write_events(paths, files):
+    """One gzip member for each block of (root fields, args), a file a list of blocks."""
+    ts = 0
+    for path, blocks in zip(paths, files, strict=True):
+        with path.open("wb") as out:
+            for block in blocks:
+                lines = []
+                for root, args in block:
+                    event = {"name": "n", "ph": "X", "ts": ts, "dur": 1, **root, "args": args}
+                    lines.append(json.dumps(event) + "\n")
+                    ts += 1
+                out.write(gzip.compress("".join(lines).encode()))
+    return [str(p) for p in paths]
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("files", [1, 2])
+@pytest.mark.parametrize("arg_first", [False, True], ids=["root first", "arg first"])
+@pytest.mark.parametrize(
+    "root, arg, dtype",
+    [
+        ("aaa", 7, INT),
+        (0.5, PAST, INT),
+        (0.5, True, INT),
+        (7, "x", TEXT),
+        (7, 0.5, FLOAT),
+        ([1], 7, INT),
+        ({"a": 1}, 7, INT),
+        ("aaa", BIG, UINT),
+    ],
+)
+def test_a_root_field_gives_no_type_to_an_arg_of_its_name(
+    tmp_path, root, arg, dtype, arg_first, files, budget, scanned
+):
+    rows = [({"v": root}, {}), ({}, {"v": arg})]
+    want = [None, arg]
+    if arg_first:
+        rows, want = rows[::-1], want[::-1]
+    blocks = [[row] for row in rows]
+    paths = write_events(
+        [tmp_path / f"{i}.pfw.gz" for i in range(files)],
+        [blocks] if files == 1 else [[b] for b in blocks],
+    )
+    if scanned:
+        TraceViewer(paths).collect()
+        assert TraceViewer(paths).schema["args.v"] in (dtype, DType.UNKNOWN)
+    lazy = TraceViewer(paths).lazy().select("ts", "args.v").sort("ts")
+    lazy = lazy if budget is None else lazy.memory_budget(budget)
+    assert cells(lazy.collect(), "args.v") == (want, dtype)
+    if dtype in (INT, UINT) and arg != BIG:
+        more = lazy.with_column("w", col("args.v") + 1).collect()
+        assert more["w"].to_list() == [None if v is None else v + 1 for v in want]
+
+
+@each_state
+@pytest.mark.parametrize("name", ["v", "ts"])
+def test_an_arg_with_the_name_of_a_base_column_has_the_same_type(tmp_path, name, scanned):
+    path = str(tmp_path / "t.pfw.gz")
+    write_events([tmp_path / "t.pfw.gz"], [[[({}, {name: [5]})], [({}, {name: 1})]]])
+    if scanned:
+        TraceViewer(path).collect()
+    view = TraceViewer(path)
+    assert view.schema[f"args.{name}"] == DType.UNKNOWN
+    assert view.lazy().select(f"args.{name}").schema[f"args.{name}"] == DType.UNKNOWN
+    got = view.lazy().select(f"args.{name}").collect()[f"args.{name}"].to_list()
+    assert sorted(got, key=str) == [1, None]
+
+
+def arrow_values(table):
+    """args.v of each row by args.r, from its column or, when it came late, from _extra."""
+    names = ["args.r", "args.v", "_extra"]
+    columns = [
+        table[n].to_pylist() if n in table.column_names else [None] * len(table) for n in names
+    ]
+    rows = []
+    for at, value, extra in zip(*columns, strict=True):
+        late = json.loads(extra or "{}")
+        assert value is None or "args.v" not in late
+        rows.append((at, late.get("args.v", value)))
+    return [value for _, value in sorted(rows)]
+
+
+@each_state
+@pytest.mark.parametrize("late", ["hello", 'a "text" longer than a view', 5, 0.5, PAST])
+def test_a_late_column_of_the_arrow_stream_keeps_its_values(tmp_path, late, scanned):
+    pa = pytest.importorskip("pyarrow")
+    path = write(tmp_path / "t.pfw.gz", [[MISSING], [late]])
+    if scanned:
+        TraceViewer(path).collect()
+    assert arrow_values(pa.table(TraceViewer(path).lazy())) == [None, late]
+
+
+@each_state
+@pytest.mark.parametrize("step", ["all", "head", "slice"])
+def test_a_limit_keeps_the_rounding_out_of_an_open_arrow_stream(tmp_path, step, scanned):
+    pa = pytest.importorskip("pyarrow")
+    path = write(tmp_path / "t.pfw.gz", [[PAST], [0.5]])
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).lazy()
+    table = pa.table({"all": lazy, "head": lazy.head(2), "slice": lazy.slice(0, 2)}[step])
+    assert arrow_values(table) == [PAST, 0.5]
+
+
+@each_state
+@pytest.mark.parametrize("null_first", [False, True])
+def test_null_lists_of_arrow_beside_lists_of_a_trace_give_way_to_a_number(
+    tmp_path, null_first, scanned
+):
+    pa = pytest.importorskip("pyarrow")
+    path = write(tmp_path / "t.pfw.gz", [[[5]]])
+    if scanned:
+        TraceViewer(path).collect()
+    nulls = pa.table({"args.v": pa.array([None], pa.list_(pa.int64()))})
+    parts = [TraceViewer(path).lazy().select("args.v"), dftu.DataFrame.from_arrow(nulls).lazy()]
+    lists = dftu.concat(parts[::-1] if null_first else parts).collect()
+    got = lists.concat(dftu.DataFrame({"args.v": [9]}), how="diagonal")
+    assert cells(got, "args.v") == ([None, None, 9], INT)

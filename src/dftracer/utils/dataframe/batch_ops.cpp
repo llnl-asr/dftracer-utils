@@ -194,10 +194,10 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
     dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
     chunks.reserve(parts.size());
     const auto add = [&](dstd::SharedPtr<dftu_series> chunk) {
-        if (!is_untyped && chunk->params.is_untyped(chunk->type)) {
+        if (chunk->params.is_untyped(chunk->type) != is_untyped) {
             // Another column can hold this chunk too.
             chunk = adopt_series(new dftu_series(*chunk));
-            chunk->params.set_untyped(chunk->type, false);
+            chunk->params.set_untyped(chunk->type, is_untyped);
         }
         chunks.push_back(std::move(chunk));
     };
@@ -211,7 +211,7 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
             add(adopt_series(h));
         }
     }
-    if (chunks.empty()) return std::move(parts.front());
+    if (chunks.empty()) add(adopt_series(parts.front().release()));
     if (chunks.size() == 1) return Series{new dftu_series(*chunks.front())};
     return Series{make_chunked(std::move(chunks))};
 }

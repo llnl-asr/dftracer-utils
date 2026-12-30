@@ -169,8 +169,11 @@ class MapRows final : public detail::StreamedRows<MapRows> {
             dstd::SharedPtr<FrameFn> shape,
             dstd::Vector<dstd::String> projection,
             dstd::Vector<dstd::String> declared)
-        : StreamedRows(dataframe::lazy_internal::stream_typed(inner, 0, false),
-                       std::move(projection)),
+        // The types of the rows behind a limit are not learned before they run.
+        : StreamedRows(
+              dataframe::lazy_internal::stream_typed(
+                  inner, 0, dataframe::lazy_internal::has_limit(inner)),
+              std::move(projection)),
           map_(std::move(map)),
           shape_(std::move(shape)),
           declared_(std::move(declared)) {}

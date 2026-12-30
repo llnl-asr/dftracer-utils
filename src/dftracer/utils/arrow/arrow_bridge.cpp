@@ -772,6 +772,16 @@ dstd::Result<void> check_names(const dftu_series& col) {
 
 namespace detail {
 
+bool is_json_extension(const ArrowSchema& schema) {
+    ArrowStringView name{nullptr, 0};
+    return schema.metadata != nullptr &&
+           ArrowMetadataGetValue(schema.metadata,
+                                 ArrowCharView("ARROW:extension:name"),
+                                 &name) == NANOARROW_OK &&
+           dstd::StringView(name.data, static_cast<std::size_t>(
+                                           name.size_bytes)) == JSON_EXTENSION;
+}
+
 bool same_schema(const ArrowSchema& a, const ArrowSchema& b) {
     return same_schema_node(a, b, true);
 }
@@ -1244,12 +1254,7 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
     if (view.type == NANOARROW_TYPE_NA)
         return Series::nulls(TypeId::String, arr->length);
     Series out = import_flat(schema, arr, owner);
-    if (view.extension_name.data != nullptr &&
-        dstd::StringView(
-            view.extension_name.data,
-            static_cast<std::size_t>(view.extension_name.size_bytes)) ==
-            JSON_EXTENSION &&
-        out.type() == TypeId::String)
+    if (detail::is_json_extension(*schema) && out.type() == TypeId::String)
         return out.as_json();
     return out;
 }

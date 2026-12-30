@@ -881,6 +881,9 @@ dstd::Optional<DataFrame> frame_of_no_rows(const Schema& schema);
 // Whether a source that `plan` reads, at any level, has open columns.
 bool reads_open_source(const LazyFrame& plan);
 
+// Whether a step of `plan` ends its input after some rows.
+bool has_limit(const LazyFrame& plan);
+
 // The frames of `plan`, and one of no rows with its columns and types when it
 // gives none and they are known. A reader that keeps rows or keys of a frame
 // takes `one_type`: each column then has one type in all of them.

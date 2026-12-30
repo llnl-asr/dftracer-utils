@@ -40,6 +40,13 @@ Series u64s(dstd::Vector<std::uint64_t> v) {
     return make_fixed<std::uint64_t>(TypeId::Uint64, v);
 }
 
+Parts parts_of(const Series& a, const Series& b) {
+    Parts out;
+    out.push_back(a.share());
+    out.push_back(b.share());
+    return out;
+}
+
 Series json_cells(const Text& cells) {
     return Series::strings(cells).as_json();
 }
@@ -538,4 +545,28 @@ TEST_CASE("nulls with no type take the type of the column they are chunks of") {
     // The column that gave its chunks keeps its own mark.
     CHECK(column.slice(0, 1).data_type().is_untyped());
     CHECK(held.data_type().is_untyped());
+}
+
+TEST_CASE("null lists with no mark take that of the lists beside them") {
+    for (const bool has_rows : {true, false}) {
+        for (const bool is_first : {false, true}) {
+            CAPTURE(has_rows);
+            CAPTURE(is_first);
+            const Series lists = weak_lists(
+                has_rows ? list_of({0, 1}, i64s({5})) : list_of({0}, i64s({})));
+            const Series nulls = has_rows
+                                     ? with_nulls(list_of({0, 0}, i64s({})), 0)
+                                     : list_of({0}, i64s({}));
+            const Series column = ok(chunked_column(
+                is_first ? parts_of(nulls, lists) : parts_of(lists, nulls)));
+            REQUIRE(column.length() == (has_rows ? 2 : 0));
+            CHECK(is_weak_list(column));
+            for (std::int32_t i = 0;
+                 i < dftu_series_chunk_count(column.handle()); ++i)
+                CHECK(is_weak_list(
+                    Series{dftu_series_chunk(column.handle(), i)}));
+            // The column that gave its chunk keeps its own mark.
+            CHECK_FALSE(is_weak_list(nulls));
+        }
+    }
 }

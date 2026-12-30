@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#include <dftracer/utils/arrow/array_view.h>
+#include <dftracer/utils/arrow/internal.h>
 #include <dftracer/utils/arrow/schema_reconcile.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -14,29 +16,6 @@
 namespace dftracer::utils::arrow {
 
 namespace {
-
-// Unknown formats fall back to NA so we can still emit a safe null column.
-ArrowType type_from_format(const ArrowSchema *s) {
-    if (!s || !s->format) return NANOARROW_TYPE_NA;
-    const dstd::StringView f = s->format;
-    if (f == "n") return NANOARROW_TYPE_NA;
-    if (f == "b") return NANOARROW_TYPE_BOOL;
-    if (f == "c") return NANOARROW_TYPE_INT8;
-    if (f == "s") return NANOARROW_TYPE_INT16;
-    if (f == "i") return NANOARROW_TYPE_INT32;
-    if (f == "l") return NANOARROW_TYPE_INT64;
-    if (f == "C") return NANOARROW_TYPE_UINT8;
-    if (f == "S") return NANOARROW_TYPE_UINT16;
-    if (f == "I") return NANOARROW_TYPE_UINT32;
-    if (f == "L") return NANOARROW_TYPE_UINT64;
-    if (f == "f") return NANOARROW_TYPE_FLOAT;
-    if (f == "g") return NANOARROW_TYPE_DOUBLE;
-    if (f == "u") return NANOARROW_TYPE_STRING;
-    if (f == "z") return NANOARROW_TYPE_BINARY;
-    if (f == "U") return NANOARROW_TYPE_LARGE_STRING;
-    if (f == "Z") return NANOARROW_TYPE_LARGE_BINARY;
-    return NANOARROW_TYPE_NA;
-}
 
 // A null parent appends empty (valid) rows to its children, whose dictionary
 // codes are 0; an empty dictionary under such rows gets one null entry so each
@@ -97,58 +76,123 @@ void json_escape(dstd::StringView in, dstd::String &out) {
     }
 }
 
-// `view` is prepared once per column (init + SetArray) by the caller; a null
-// view signals a column that failed to bind and always emits JSON null.
-void append_json_scalar(const ArrowArrayView *view, ArrowType t,
-                        std::int64_t row, dstd::String &out) {
-    if (!view || ArrowArrayViewIsNull(view, row)) {
+// Appends `text` quoted.
+void append_json_text(dstd::StringView text, dstd::String &out) {
+    out.push_back('"');
+    json_escape(text, out);
+    out.push_back('"');
+}
+
+// The exact text of a decimal, which no JSON number keeps.
+bool append_json_decimal(const ArrowArrayView *view, const ArrowSchema *schema,
+                         std::int64_t row, dstd::String &out) {
+    ArrowSchemaView type;
+    if (ArrowSchemaViewInit(&type, schema, nullptr) != NANOARROW_OK)
+        return false;
+    ArrowDecimal value;
+    ArrowDecimalInit(&value, type.decimal_bitwidth, type.decimal_precision,
+                     type.decimal_scale);
+    ArrowArrayViewGetDecimalUnsafe(view, row, &value);
+    nanoarrow::UniqueBuffer text;
+    if (ArrowDecimalAppendStringToBuffer(&value, text.get()) != NANOARROW_OK)
+        return false;
+    append_json_text(
+        dstd::StringView(reinterpret_cast<const char *>(text->data),
+                         static_cast<std::size_t>(text->size_bytes)),
+        out);
+    return true;
+}
+
+// Appends row `row` of `view`, a column of `schema`, as JSON; false for a value
+// with no JSON form. A time is the count that it is stored as.
+bool append_json_value(const ArrowArrayView *view, const ArrowSchema *schema,
+                       std::int64_t row, dstd::String &out) {
+    if (ArrowArrayViewIsNull(view, row)) {
         out.append("null");
-        return;
+        return true;
     }
-    switch (t) {
+    if (view->dictionary != nullptr) {
+        const std::int64_t code = ArrowArrayViewGetIntUnsafe(view, row);
+        return code >= 0 && code < view->dictionary->length &&
+               append_json_value(view->dictionary, schema->dictionary, code,
+                                 out);
+    }
+    const auto append_items = [&](std::int64_t from, std::int64_t to) {
+        out.push_back('[');
+        for (std::int64_t i = from; i < to; ++i) {
+            if (i > from) out.push_back(',');
+            if (!append_json_value(view->children[0], schema->children[0], i,
+                                   out))
+                return false;
+        }
+        out.push_back(']');
+        return true;
+    };
+    switch (view->storage_type) {
         case NANOARROW_TYPE_BOOL:
             out.append(ArrowArrayViewGetIntUnsafe(view, row) ? "true"
                                                              : "false");
-            break;
+            return true;
         case NANOARROW_TYPE_INT8:
         case NANOARROW_TYPE_INT16:
         case NANOARROW_TYPE_INT32:
-        case NANOARROW_TYPE_INT64: {
-            char buf[32];
-            const auto text =
-                dstd::fmt_to<"{}">(buf, sizeof(buf),
-                                   static_cast<std::int64_t>(
-                                       ArrowArrayViewGetIntUnsafe(view, row)));
-            out.append(buf, text.size);
-            break;
-        }
+        case NANOARROW_TYPE_INT64:
+            dstd::fmt_append<"{}">(out, ArrowArrayViewGetIntUnsafe(view, row));
+            return true;
         case NANOARROW_TYPE_UINT8:
         case NANOARROW_TYPE_UINT16:
         case NANOARROW_TYPE_UINT32:
-        case NANOARROW_TYPE_UINT64: {
-            char buf[32];
-            const auto text =
-                dstd::fmt_to<"{}">(buf, sizeof(buf),
-                                   static_cast<std::uint64_t>(
-                                       ArrowArrayViewGetUIntUnsafe(view, row)));
-            out.append(buf, text.size);
-            break;
-        }
+        case NANOARROW_TYPE_UINT64:
+            dstd::fmt_append<"{}">(out, ArrowArrayViewGetUIntUnsafe(view, row));
+            return true;
+        case NANOARROW_TYPE_HALF_FLOAT:
         case NANOARROW_TYPE_FLOAT:
         case NANOARROW_TYPE_DOUBLE:
             out.append(
                 json::double_text(ArrowArrayViewGetDoubleUnsafe(view, row)));
-            break;
+            return true;
         case NANOARROW_TYPE_STRING:
-        case NANOARROW_TYPE_LARGE_STRING: {
-            auto sv = ArrowArrayViewGetStringUnsafe(view, row);
-            out.push_back('"');
-            json_escape(dstd::StringView(sv.data, sv.size_bytes), out);
-            out.push_back('"');
-            break;
+        case NANOARROW_TYPE_LARGE_STRING:
+        case NANOARROW_TYPE_STRING_VIEW: {
+            const auto cell = ArrowArrayViewGetStringUnsafe(view, row);
+            const dstd::StringView text(
+                cell.data, static_cast<std::size_t>(cell.size_bytes));
+            if (detail::is_json_extension(*schema))
+                out.append(text);
+            else
+                append_json_text(text, out);
+            return true;
         }
+        case NANOARROW_TYPE_DECIMAL128:
+        case NANOARROW_TYPE_DECIMAL256:
+            return append_json_decimal(view, schema, row, out);
+        case NANOARROW_TYPE_LIST:
+        case NANOARROW_TYPE_LARGE_LIST:
+        case NANOARROW_TYPE_MAP: {
+            const std::int64_t at = view->offset + row;
+            return append_items(ArrowArrayViewListChildOffset(view, at),
+                                ArrowArrayViewListChildOffset(view, at + 1));
+        }
+        case NANOARROW_TYPE_FIXED_SIZE_LIST: {
+            const std::int64_t size = view->layout.child_size_elements;
+            const std::int64_t at = (view->offset + row) * size;
+            return append_items(at, at + size);
+        }
+        case NANOARROW_TYPE_STRUCT:
+            out.push_back('{');
+            for (std::int64_t c = 0; c < view->n_children; ++c) {
+                if (c > 0) out.push_back(',');
+                const char *name = schema->children[c]->name;
+                append_json_text(name ? name : "", out);
+                out.push_back(':');
+                if (!append_json_value(view->children[c], schema->children[c],
+                                       view->offset + row, out))
+                    return false;
+            }
+            out.push_back('}');
+            return true;
         default:
-            out.append("null");
+            return false;
     }
 }
 
@@ -247,15 +291,19 @@ int SchemaReconciler::copy_schema(ArrowSchema *out) const {
 }
 
 int SchemaReconciler::reconcile(const ArrowSchema *in_schema,
-                                ArrowArray *in_array, ArrowArray *out) const {
+                                ArrowArray *in_array,
+                                ArrowArray *result) const {
     if (!finalized_) {
         last_error_ = "reconcile called before finalize";
         return -1;
     }
-    if (!in_schema || !in_array || !out) return -1;
+    if (!in_schema || !in_array || !result) return -1;
 
     std::int64_t num_rows = in_array->length;
 
+    // Freed on an error.
+    nanoarrow::UniqueArray built;
+    ArrowArray *out = built.get();
     // Initialize out as a struct matching the locked schema. This allocates
     // children of the right types; we'll populate them below.
     ArrowError err;
@@ -340,27 +388,15 @@ int SchemaReconciler::reconcile(const ArrowSchema *in_schema,
             return -1;
         }
         // Bind one ArrowArrayView per unknown column once, then index by row.
-        // A column that fails to init/bind is marked invalid (emits null).
-        struct UnknownColumn {
-            ArrowArrayView view;
-            ArrowType type = NANOARROW_TYPE_NA;
-            bool valid = false;
-        };
-        dstd::Vector<UnknownColumn> unknown_views(unknown_in.size());
+        dstd::Vector<nanoarrow::UniqueArrayView> views(unknown_in.size());
         for (std::size_t k = 0; k < unknown_in.size(); ++k) {
-            std::int64_t u = unknown_in[k];
-            const ArrowSchema *cs = in_schema->children[u];
-            const ArrowArray *ca = in_array->children[u];
-            if (!cs || !ca || !cs->name) continue;
-            UnknownColumn &uc = unknown_views[k];
-            uc.type = type_from_format(cs);
-            ArrowArrayViewInitFromType(&uc.view, uc.type);
-            ArrowError verr;
-            ArrowErrorInit(&verr);
-            if (ArrowArrayViewSetArray(&uc.view, ca, &verr) == NANOARROW_OK) {
-                uc.valid = true;
-            } else {
-                ArrowArrayViewReset(&uc.view);
+            ArrowSchema *cs = in_schema->children[unknown_in[k]];
+            if (init_array_view(*views[k].get(), cs,
+                                in_array->children[unknown_in[k]]) !=
+                NANOARROW_OK) {
+                last_error_ = dstd::fmt<"cannot read the column '{}' for {}">(
+                    cs->name, EXTRA_COLUMN_NAME);
+                return -1;
             }
         }
 
@@ -368,34 +404,27 @@ int SchemaReconciler::reconcile(const ArrowSchema *in_schema,
         for (std::int64_t row = 0; row < num_rows; ++row) {
             buf.clear();
             buf.push_back('{');
-            bool first = true;
             for (std::size_t k = 0; k < unknown_in.size(); ++k) {
-                std::int64_t u = unknown_in[k];
-                const ArrowSchema *cs = in_schema->children[u];
-                const ArrowArray *ca = in_array->children[u];
-                if (!cs || !ca || !cs->name) continue;
-                if (!first) buf.push_back(',');
-                first = false;
-                buf.push_back('"');
-                json_escape(cs->name, buf);
-                buf.append("\":");
-                const UnknownColumn &uc = unknown_views[k];
-                append_json_scalar(uc.valid ? &uc.view : nullptr, uc.type, row,
-                                   buf);
+                const ArrowSchema *cs = in_schema->children[unknown_in[k]];
+                if (k > 0) buf.push_back(',');
+                append_json_text(cs->name, buf);
+                buf.push_back(':');
+                if (!append_json_value(views[k].get(), cs, row, buf)) {
+                    last_error_ = dstd::fmt<
+                        "the column '{}' came after the first batch or changed "
+                        "its type, and its values of the Arrow format '{}' "
+                        "have no JSON form for {}; cast it first">(
+                        cs->name, cs->format, EXTRA_COLUMN_NAME);
+                    return -1;
+                }
             }
             buf.push_back('}');
             ArrowStringView sv{buf.data(),
                                static_cast<std::int64_t>(buf.size())};
             if (ArrowArrayAppendString(extra_slot, sv) != NANOARROW_OK) {
                 last_error_ = "failed to append _extra row";
-                for (auto &uc : unknown_views) {
-                    if (uc.valid) ArrowArrayViewReset(&uc.view);
-                }
                 return -1;
             }
-        }
-        for (auto &uc : unknown_views) {
-            if (uc.valid) ArrowArrayViewReset(&uc.view);
         }
         if (ArrowArrayFinishBuildingDefault(extra_slot, &err) != NANOARROW_OK) {
             last_error_ = "failed to finish _extra column";
@@ -405,6 +434,7 @@ int SchemaReconciler::reconcile(const ArrowSchema *in_schema,
 
     out->length = num_rows;
     out->null_count = 0;
+    ArrowArrayMove(out, result);
     return 0;
 }
 

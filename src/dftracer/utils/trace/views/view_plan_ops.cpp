@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
@@ -726,8 +727,8 @@ void add_stats(PathStats& into, const PathStats& from) {
     into.is_whole = into.is_whole && from.is_whole;
 }
 
-// The type of each column of `stats`.
-ColTypeMap typed(PathStats stats, ColumnsFrom from) {
+// The type of each path of `stats`, whose holders of other paths it marks.
+ColTypeMap typed(PathStats& stats, ColumnsFrom from) {
     using trace::index::store::ColumnType;
     using trace::index::store::PathType;
     // An object or a list with items has only the paths of those.
@@ -860,7 +861,7 @@ dstd::Result<ColTypeMap> harvest_path_types(
         if (!listed.has_value()) return listed.error();
         merged.is_whole = merged.is_whole && *listed;
     }
-    return typed(std::move(merged), from);
+    return typed(merged, from);
 }
 
 // Union the column types of the view's own files, reading each distinct index
@@ -898,13 +899,6 @@ dstd::Result<ColTypeMap> harvest_column_types(
             PathStat{PathType::Int,
                      std::uint8_t{1U << static_cast<unsigned>(PathType::Int)}});
 
-    // A root value and its args twin of another kind share a name, so the data
-    // decides its type.
-    dstd::StringViewSet twins;
-    const auto is_json = [](const PathStat& stat) {
-        return trace::index::store::column_type(stat) ==
-               trace::index::store::ColumnType::Json;
-    };
     if (!roots.empty()) {
         const auto n = static_cast<std::int64_t>(roots.size());
         std::mutex failure_mu;
@@ -932,30 +926,17 @@ dstd::Result<ColTypeMap> harvest_column_types(
                             fail(found.error());
                             return local;
                         }
-                        // An arg has its listed name, a root value its own.
-                        PathStats one, root;
                         auto listed = for_each_column_path(
                             scanned.get(), *f, *snapshot, *found, from,
                             [&](dstd::StringView path, const PathStat& stat) {
-                                const bool arg =
-                                    path.starts_with(common::ARGS_PREFIX);
-                                if (!arg) root.emplace(path, stat);
                                 trace::index::extensions::add_path_stat(
-                                    one,
-                                    arg ? detail::listed_arg_name(path) : path,
-                                    stat);
+                                    local, path, stat);
                             });
                         if (!listed.has_value()) {
                             fail(listed.error());
                             return local;
                         }
-                        one.is_whole = *listed;
-                        for (const auto& [name, stat] : root)
-                            if (is_json(one.at(name)) && !is_json(stat)) {
-                                std::lock_guard<std::mutex> lock(failure_mu);
-                                twins.insert(name);
-                            }
-                        add_stats(local, one);
+                        local.is_whole = local.is_whole && *listed;
                     }
                 }
                 return local;
@@ -968,9 +949,19 @@ dstd::Result<ColTypeMap> harvest_column_types(
         if (!reduced) return reduced.error();
         add_stats(merged, *reduced);
     }
-    ColTypeMap out = typed(std::move(merged), from);
-    for (const dstd::String& name : twins)
-        out.insert_or_assign(name, trace::index::store::ColumnType::Unknown);
+    // A column reads an arg and not the root value of the same name, so that
+    // value types only a name that no arg has.
+    ColTypeMap out;
+    for (const auto& [path, type] : typed(merged, from)) {
+        if (path.starts_with(common::ARGS_PREFIX)) {
+            out.insert_or_assign(detail::listed_arg_name(path), type);
+            continue;
+        }
+        const auto arg = dstd::fmt<"{}{}">(common::ARGS_PREFIX, path);
+        if (detail::listed_arg_name(arg) == arg || !merged.contains(arg))
+            out.emplace(path, type);
+    }
+    out.is_whole = merged.is_whole;
     return out;
 }
 
@@ -1385,8 +1376,6 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
                    : t == CT::List || t == CT::Unknown ? Form::None
                                                        : Form::Number;
         if (form == Form::None) continue;
-        // A dftracer catalog names args bare, so a top-level field of the
-        // same name merges in; only the args column is JSON.
         out->emplace(by_path ? detail::column_name_of(name)
                              : detail::listed_column_name(name),
                      form);

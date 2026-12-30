@@ -1,13 +1,15 @@
 # DFTracer trace viewer (web UI)
 
 A self-contained Perfetto-style timeline for `dftracer_server`. SolidJS + Canvas,
-bundled by Vite into a single `dist/index.html` (all JS/CSS inlined) that the C++
+bundled by Vite into self-contained pages (all JS/CSS inlined) that the C++
 build embeds into the `dftracer_server` binary.
 
 ## Develop
 
+Needs Node 22 (22.13 or newer), 24 or 26 and newer.
+
 ```bash
-npm install
+npm ci
 npm run dev        # dev server on :5173, proxies /api to a server on :8080
 ```
 
@@ -16,13 +18,14 @@ Run a backend in another terminal: `dftracer_server -p 8080 <trace-dir>`.
 ## Build the embedded bundle
 
 ```bash
-npm run build      # writes dist/index.html (single file)
+npm run build      # writes dist/index.html and dist/api.html, one file each
 ```
 
-`dist/index.html` is committed so the C++/cluster build never needs Node. After
-changing the UI, rebuild it and commit the result. From CMake you can instead run
-the `web-ui` target, or configure with `-DDFTRACER_UTILS_BUILD_WEB_UI=ON` to
-rebuild it automatically during the server build (requires npm).
+`dist/` is not tracked. The C++ build embeds the pages it finds there, or a
+placeholder when there are none, so it never needs Node. From CMake you can
+instead run the `web-ui` target, or configure with
+`-DDFTRACER_UTILS_BUILD_WEB_UI=ON` to build the pages during the server build
+(requires npm).
 
 ## Backend endpoints used
 

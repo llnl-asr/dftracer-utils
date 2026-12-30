@@ -9,8 +9,7 @@ export function DisplayMenu(props: { shell: Shell; display: Display; data: Timel
     <span class="menu-wrap">
       <button
         type="button"
-        class="ghost"
-        classList={{ active: props.display.showDisplayMenu() }}
+        class={["ghost", { active: props.display.showDisplayMenu() }]}
         onClick={() => props.display.setShowDisplayMenu((v) => !v)}
       >
         Display &#9662;

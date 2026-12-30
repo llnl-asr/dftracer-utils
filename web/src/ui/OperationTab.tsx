@@ -14,14 +14,14 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
       </Show>
       <Show when={props.analysis.flame.tree()}>
         {(_flame) => {
-          const metricOf = (n: { self: number; total: number }) =>
-            props.analysis.bottomTab() === "bottomup" ? n.self : n.total;
-          const grand = createMemo(() =>
-            Math.max(
+          const metric = () => (props.analysis.bottomTab() === "bottomup" ? "self" : "total");
+          const grand = createMemo(() => {
+            const key = metric();
+            return Math.max(
               1,
-              props.analysis.flame.fns().reduce((s2, n) => s2 + metricOf(n), 0),
-            ),
-          );
+              props.analysis.flame.fns().reduce((s2, n) => s2 + n[key], 0),
+            );
+          });
           return (
             <table class="kv stats analyze-table op-table">
               <thead>
@@ -42,11 +42,11 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
               <tbody>
                 <For each={props.analysis.flame.fns()}>
                   {(n) => {
-                    const pct = (metricOf(n) / grand()) * 100;
+                    const pct = () => (n[metric()] / grand()) * 100;
                     const col = colorFor(n.name);
                     return (
                       <tr
-                        classList={{
+                        class={{
                           "row-click": true,
                           active: props.analysis.distKey() === n.name,
                         }}
@@ -59,8 +59,8 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
                         <td class="num">{formatTime(n.self)}</td>
                         <td class="num">{formatTime(n.total)}</td>
                         <td class="bar-col op-share">
-                          <span class="bar" style={{ width: `${pct}%`, background: col }} />
-                          <span class="op-pct">{pct.toFixed(0)}%</span>
+                          <span class="bar" style={{ width: `${pct()}%`, background: col }} />
+                          <span class="op-pct">{pct().toFixed(0)}%</span>
                         </td>
                       </tr>
                     );

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { onCleanup, onMount, Show } from "solid-js";
+import { onSettled, Show } from "solid-js";
 import { ApiExplorer } from "./api/ApiExplorer";
 import { ProvenanceView } from "./prov/ProvenanceView";
 import { createViewer } from "./state/viewer";
@@ -25,11 +25,11 @@ export default function App() {
   let counters!: HTMLCanvasElement;
   let flame!: HTMLCanvasElement;
 
-  onMount(() => {
+  onSettled(() => {
     v.mount({ timeline, minimap, counters, flame });
     void v.boot();
+    return v.dispose;
   });
-  onCleanup(v.dispose);
 
   return (
     <div class="app">

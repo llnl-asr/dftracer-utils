@@ -24,10 +24,12 @@ export function createPanelFlame(
   const [tree, setTree] = createSignal<FlameNode | null>(null);
   const [hover, setHover] = createSignal<FlameHover | null>(null);
 
-  createEffect(() => {
-    const t = tree();
-    if (bottomTab() === "calltree") flame?.setTree(t);
-  });
+  createEffect(
+    () => ({ tree: tree(), shown: bottomTab() === "calltree" }),
+    ({ tree, shown }) => {
+      if (shown) flame?.setTree(tree);
+    },
+  );
 
   function load() {
     if (shell.span.total <= 0) return;
@@ -49,8 +51,7 @@ export function createPanelFlame(
   // the previous list stays visible while a new one computes.
   const [fnsRaw, setFnsRaw] = createSignal<FnRow[]>([]);
   let fnsGen = 0;
-  createEffect(() => {
-    const t = tree();
+  createEffect(tree, (t) => {
     const gen = ++fnsGen;
     if (!t) {
       setFnsRaw([]);

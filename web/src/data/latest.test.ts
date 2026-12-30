@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createRoot } from "solid-js";
+import { createRoot, flush } from "solid-js";
 import { describe, expect, it } from "vitest";
 import { createLatest } from "./latest";
 
@@ -112,6 +112,7 @@ describe("createLatest", () => {
     const latest = make();
     void latest.run(pending().request, () => {});
     latest.stop();
+    flush();
     expect(latest.loading()).toBe(false);
   });
 });

@@ -51,10 +51,9 @@ export function createNames(shell: Shell) {
       .then((r) => {
         const entries = Object.entries(r.names);
         if (!entries.length) return;
-        const m = new Map(type === "file" ? fileByHash() : hostByHash());
-        for (const [h, n] of entries) m.set(h, n);
-        if (type === "file") setFileByHash(m);
-        else setHostByHash(m);
+        const add = (known: Map<string, string>) => new Map([...known, ...entries]);
+        if (type === "file") setFileByHash(add);
+        else setHostByHash(add);
       })
       .catch(() => {
         for (const h of fresh) resolvePending.delete(type + ":" + h);

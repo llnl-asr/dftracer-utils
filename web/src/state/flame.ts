@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createSignal } from "solid-js";
+import { createSignal, flush } from "solid-js";
 import { fetchCallTree } from "../data/api";
 import { createLatest } from "../data/latest";
 import type { FlameNode } from "../data/types";
@@ -43,6 +43,7 @@ export function createFlame(shell: Shell, query: Query) {
 
   function toggleByProcess() {
     setByProcess(!byProcess());
+    flush(); // loadFlame reads the choice
     loadFlame();
   }
 

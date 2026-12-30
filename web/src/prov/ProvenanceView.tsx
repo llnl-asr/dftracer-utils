@@ -14,10 +14,10 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  flush,
   For,
-  on,
   onCleanup,
-  onMount,
+  onSettled,
   Show,
 } from "solid-js";
 import { fetchProvGraph, type ProvGraphResponse } from "../data/api";
@@ -656,11 +656,13 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
   }
 
   function swapIoEdges() {
+    flush(); // the caller has just set the mode
     const d = data();
     if (!cy || !d) return;
+    const edges = ioEdges(d, ioMode());
     cy.batch(() => {
       cy!.remove('edge[kind="io"], edge[kind="ioagg"]');
-      cy!.add(ioEdges(d, ioMode()));
+      cy!.add(edges);
     });
   }
 
@@ -685,7 +687,11 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
 
   function applyTypeFilter() {
     if (!cy) return;
+    flush(); // the caller has just set a filter
     const h = hidden();
+    const shownOps = ops();
+    const filesShown = showFiles();
+    const mountsShown = filesShown && showMounts();
     const scope = viewScope();
     const out = (n: cytoscape.NodeSingular) => scope !== null && !scope.has(n.id());
     cy.batch(() => {
@@ -694,7 +700,7 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
       });
       // only the active mode's I/O edges exist; per-op toggles in "separate"
       cy!.edges('[kind="io"]').forEach((e) => {
-        e.toggleClass("gone", !ops().has(e.data("op")));
+        e.toggleClass("gone", !shownOps.has(e.data("op")));
       });
       cy!.nodes('[kind="file"]').forEach((n) => {
         const visibleIo = n
@@ -704,11 +710,11 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
           .incomers('edge[rel="stored_in"]')
           .sources()
           .filter((m) => !m.hasClass("gone")).length;
-        n.toggleClass("gone", out(n) || !showFiles() || (!visibleIo && !viaEntity));
+        n.toggleClass("gone", out(n) || !filesShown || (!visibleIo && !viaEntity));
       });
       cy!.nodes('[kind="mount"]').forEach((n) => {
         const any = n.incomers("node").filter((m) => !m.hasClass("gone")).length;
-        n.toggleClass("gone", out(n) || !showMounts() || !showFiles() || !any);
+        n.toggleClass("gone", out(n) || !mountsShown || !any);
       });
       cy!.nodes('[kind="activity"]').forEach((n) => {
         const any = n
@@ -766,10 +772,11 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
     });
   }
 
-  onMount(async () => {
+  async function load() {
     try {
       const d = await fetchProvGraph(ctrl.signal);
       setData(d);
+      flush(); // build reads what the graph gives, such as the colors
       if (d.entities.length || d.activities.length) {
         build(d);
         applyTypeFilter(); // apply the default I/O-op filter (hides open/stat)
@@ -777,14 +784,13 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
     } catch (e) {
       if (!ctrl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
     }
-  });
+  }
+  onSettled(() => void load());
   // Re-read the theme tokens when the app's dark/light mode flips.
   createEffect(
-    on(
-      () => props.mode,
-      () => cy?.style(style()),
-      { defer: true },
-    ),
+    () => props.mode,
+    () => void cy?.style(style()),
+    { defer: true },
   );
 
   return (
@@ -811,7 +817,7 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
                   <dt>activities</dt>
                   <dd>{d().stats.activities}</dd>
                   <dt>dangling</dt>
-                  <dd classList={{ bad: d().stats.dangling_hashes > 0 }}>
+                  <dd class={{ bad: d().stats.dangling_hashes > 0 }}>
                     {d().stats.dangling_hashes}
                   </dd>
                   <dt>isolated</dt>
@@ -825,7 +831,7 @@ export function ProvenanceView(props: { mode: "dark" | "light" }) {
                     <dd>{d().stats.io_attributed}</dd>
                   </Show>
                   <dt>truncated</dt>
-                  <dd classList={{ bad: d().stats.truncated_activities > 0 }}>
+                  <dd class={{ bad: d().stats.truncated_activities > 0 }}>
                     {d().stats.truncated_activities}
                   </dd>
                 </dl>

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, Errored, For, Loading, Show } from "solid-js";
 import { apiRequest } from "../data/api";
 
 interface OApiParam {
@@ -43,7 +43,7 @@ function groupByTag(spec: OpenApi): [string, { path: string; op: OApiOp }[]][] {
 // Interactive, palette-matched API reference: renders the server's OpenAPI spec
 // as endpoints with editable query knobs and a live Send against this server.
 export function ApiExplorer() {
-  const [spec] = createResource(loadSpec);
+  const spec = createMemo(loadSpec);
   return (
     <div class="api-view">
       <div class="api-view-head">
@@ -52,25 +52,22 @@ export function ApiExplorer() {
           openapi.json
         </a>
       </div>
-      <Show
-        when={spec()}
-        fallback={
-          <Show when={spec.error} fallback={<div class="api-loading">loading spec ...</div>}>
-            <div class="api-error">
-              Could not load the API spec: {String((spec.error as Error).message)}
-            </div>
-          </Show>
-        }
+      <Errored
+        fallback={(err) => (
+          <div class="api-error">Could not load the API spec: {(err() as Error).message}</div>
+        )}
       >
-        <For each={groupByTag(spec()!)}>
-          {([tag, eps]) => (
-            <>
-              <h3 class="api-group">{tag}</h3>
-              <For each={eps}>{(ep) => <Endpoint path={ep.path} op={ep.op} />}</For>
-            </>
-          )}
-        </For>
-      </Show>
+        <Loading fallback={<div class="api-loading">loading spec ...</div>}>
+          <For each={groupByTag(spec())}>
+            {([tag, eps]) => (
+              <>
+                <h3 class="api-group">{tag}</h3>
+                <For each={eps}>{(ep) => <Endpoint path={ep.path} op={ep.op} />}</For>
+              </>
+            )}
+          </For>
+        </Loading>
+      </Errored>
     </div>
   );
 }
@@ -150,7 +147,7 @@ function Endpoint(props: { path: string; op: OApiOp }) {
       <Show when={resp()}>
         {(r) => (
           <div class="api-resp">
-            <span class="api-status" classList={{ ok: r().status >= 200 && r().status < 300 }}>
+            <span class={["api-status", { ok: r().status >= 200 && r().status < 300 }]}>
               {r().status || "error"}
             </span>
             <pre>{r().body}</pre>

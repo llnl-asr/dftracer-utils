@@ -10,7 +10,7 @@ export function DistPanel(props: { analysis: Analysis }) {
       <div class="dist-panel">
         <div class="dist-head">
           <span>Duration distribution: {props.analysis.distKey()}</span>
-          <button class="ghost sm" onClick={props.analysis.closeDist}>
+          <button class="ghost sm" onClick={() => props.analysis.closeDist()}>
             x
           </button>
         </div>

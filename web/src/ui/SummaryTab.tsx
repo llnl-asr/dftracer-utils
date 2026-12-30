@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { For, Show } from "solid-js";
+import { For, Show, untrack } from "solid-js";
 import { distPredicate } from "../state/analysis-scope";
 import { colorFor } from "../timeline/color";
 import { formatTime } from "../timeline/format";
@@ -58,21 +58,25 @@ export function SummaryTab(props: { tips: Tips; analysis: Analysis; names: Names
               <tbody>
                 <For each={rows()}>
                   {(n) => {
-                    const label = props.names.analyzeLabel(props.analysis.analyzeTab(), n.name);
-                    const clickable = distPredicate(props.analysis.analyzeTab(), n.name) !== null;
-                    const pct = (n.total / grand()) * 100;
+                    // The tab changes before its rows arrive, so a row keeps the tab it was made for.
+                    const tab = untrack(props.analysis.analyzeTab);
+                    const label = untrack(() => props.names.analyzeLabel(tab, n.name));
+                    const clickable = distPredicate(tab, n.name) !== null;
+                    const pct = () => (n.total / grand()) * 100;
                     const col = colorFor(n.name);
                     return (
                       <tr
-                        classList={{
+                        class={{
                           "row-click": clickable,
                           active: props.analysis.distKey() === n.name,
                         }}
                         onClick={() => props.analysis.loadDist(n.name)}
                       >
                         <td
-                          class="analyze-name op-name"
-                          classList={{ path: props.analysis.analyzeTab() === "file" }}
+                          class={[
+                            "analyze-name op-name",
+                            { path: props.analysis.analyzeTab() === "file" },
+                          ]}
                           title={label}
                           style={{ color: isName() ? col : undefined }}
                         >
@@ -88,8 +92,8 @@ export function SummaryTab(props: { tips: Tips; analysis: Analysis; names: Names
                         <td class="num">{n.coverage ? formatTime(n.coverage) : "-"}</td>
                         <td class="num">{formatTime(n.total)}</td>
                         <td class="bar-col op-share">
-                          <span class="bar" style={{ width: `${pct}%`, background: col }} />
-                          <span class="op-pct">{pct.toFixed(0)}%</span>
+                          <span class="bar" style={{ width: `${pct()}%`, background: col }} />
+                          <span class="op-pct">{pct().toFixed(0)}%</span>
                         </td>
                       </tr>
                     );

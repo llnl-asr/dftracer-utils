@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createMemo, createSignal } from "solid-js";
+import { createMemo, createSignal, flush } from "solid-js";
 import { fetchHistogram, fetchUntimed, fetchViz, fetchVizStats } from "../data/api";
 import { createLatest } from "../data/latest";
 import type { HistogramResponse, SelectionStats, TraceEvent, UntimedResponse } from "../data/types";
@@ -186,12 +186,14 @@ export function createAnalysis(deps: AnalysisDeps) {
     }
     scope.setAnScope({ t0, t1, lanes, names });
     setSidebarOpen(true);
+    flush(); // reloadBottom reads the scope
     reloadBottom();
   }
 
   function clearSelection() {
     if (scope.anScope() === null) return;
     scope.setAnScope(null);
+    flush(); // reloadBottom reads the scope
     shell.timeline()?.clearSelection();
     if (sidebarOpen()) reloadBottom();
   }

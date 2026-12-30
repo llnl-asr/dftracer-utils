@@ -563,7 +563,8 @@ that changes more than whitespace or file names.
 Web UI
 ~~~~~~
 
-The trace viewer web UI lives in ``web/`` (SolidJS + Vite).
+The trace viewer web UI lives in ``web/`` (SolidJS 2 + Vite) and needs Node
+22 (22.13 or newer), 24 or 26 and newer.
 It is built into two self-contained pages that are embedded into
 ``dftracer_server`` at compile time.
 They are ``dist/index.html`` (the timeline viewer at ``/``) and

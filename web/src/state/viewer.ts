@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createEffect } from "solid-js";
+import { createEffect, flush } from "solid-js";
 import { fetchInfo, fetchLayers, fetchProcTree, fetchVizBreaks } from "../data/api";
 import { CONFIG } from "../data/config";
 import { setSchema } from "../data/fields";
@@ -60,6 +60,10 @@ export function createViewer() {
   const data = createTimelineData({ shell, query, names, lanes, legend });
   const kpis = createKpis(shell.span);
 
+  // Push counter picks / display mode into the lane layout as they change.
+  createEffect(counters.selectedCounters, (names) => shell.timeline()?.setCounterSelection(names));
+  createEffect(counters.counterMode, (mode) => shell.timeline()?.setCounterMode(mode));
+
   // The requests behind the status bar's spinner; Cancel also stops the
   // background ones.
   const busyRequests = [
@@ -89,6 +93,7 @@ export function createViewer() {
 
   function showView(v: View) {
     shell.setView(v);
+    flush(); // loadFlame reads the view
     if (v === "flamegraph" || v === "sandwich") flame.loadFlame();
   }
 
@@ -108,7 +113,6 @@ export function createViewer() {
     }
   }
 
-  // Call from onMount: the effects made here need its owner.
   function mount(canvases: ViewerCanvases) {
     const timeline = new Timeline(canvases.timeline, {
       onRangeChange: (b, e) => data.ensureData(b, e),
@@ -149,9 +153,6 @@ export function createViewer() {
     shell.attachTimeline(timeline);
     timeline.attachMinimap(canvases.minimap);
     timeline.attachCounters(canvases.counters);
-    // Push counter picks / display mode into the lane layout as they change.
-    createEffect(() => timeline.setCounterSelection(counters.selectedCounters()));
-    createEffect(() => timeline.setCounterMode(counters.counterMode()));
     flame.attach(canvases.flame);
     window.addEventListener("keydown", onGlobalKey);
     if (CONFIG.vscode) {

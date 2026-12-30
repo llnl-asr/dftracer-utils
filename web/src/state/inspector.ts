@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal } from "solid-js";
 import { fetchCallTree, fetchHistogram } from "../data/api";
 import { isAggregated } from "../data/aggregated";
 import { textClause } from "../data/fields";
@@ -66,18 +66,18 @@ export function createInspector(shell: Shell, query: Query, theme: () => ThemeMo
   const [inspSwHover, setInspSwHover] = createSignal<FlameHover | null>(null);
   let callersFg: Flamegraph | undefined;
   let calleesFg: Flamegraph | undefined;
-  const callersRoot = () => {
+  const callersRoot = createMemo(() => {
     const t = inspSwTree();
     const n = inspSwName();
     return t && n ? callersTree([t], n) : null;
-  };
-  const calleesRoot = () => {
+  });
+  const calleesRoot = createMemo(() => {
     const t = inspSwTree();
     const n = inspSwName();
     return t && n ? calleesTree([t], n) : null;
-  };
-  createEffect(() => callersFg?.setTree(callersRoot()));
-  createEffect(() => calleesFg?.setTree(calleesRoot()));
+  });
+  createEffect(callersRoot, (tree) => callersFg?.setTree(tree));
+  createEffect(calleesRoot, (tree) => calleesFg?.setTree(tree));
 
   // Cached per query, shared by every selection's sandwich to avoid refetching.
   let treeDuql: string | null = null;

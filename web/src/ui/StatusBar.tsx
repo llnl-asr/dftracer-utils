@@ -16,7 +16,11 @@ export function StatusBar(props: {
     <footer class="status">
       <Show when={props.busy()}>
         <span class="spin">loading...</span>
-        <button class="cancel-btn" onClick={props.cancelAll} title="Cancel in-flight requests">
+        <button
+          class="cancel-btn"
+          onClick={() => props.cancelAll()}
+          title="Cancel in-flight requests"
+        >
           Cancel
         </button>
       </Show>
@@ -39,7 +43,7 @@ export function StatusBar(props: {
                 <button
                   class="ghost sm"
                   title="Events recorded with ts 0 cannot be placed on the timeline"
-                  onClick={props.analysis.showUntimed}
+                  onClick={() => props.analysis.showUntimed()}
                 >
                   {n().toLocaleString()} records without time
                 </button>

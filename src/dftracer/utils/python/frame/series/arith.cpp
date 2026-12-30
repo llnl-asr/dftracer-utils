@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/kernels/prims.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>
@@ -301,8 +302,8 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
             is_integral_or_bool(b->type()) && !float_result && has_negative(*b))
             return negative_power_error();
         Series out = kernel(*a, [&] {
-            return op == ExtraOp::FloorDiv ? dataframe::floordiv_or_zero(*a, *b)
-                   : op == ExtraOp::Mod    ? dataframe::mod_or_zero(*a, *b)
+            return op == ExtraOp::FloorDiv ? a->floordiv(*b)
+                   : op == ExtraOp::Mod    ? a->mod(*b)
                                            : dataframe::pow(*a, *b);
         });
         return make_arith_series(named_like(std::move(out), *a, *b), a->type(),
@@ -318,10 +319,9 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
             return negative_power_error();
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv
-                       ? dataframe::floordiv_or_zero_scalar(*a, v, rev)
-                   : op == ExtraOp::Mod
-                       ? dataframe::mod_or_zero_scalar(*a, v, rev)
-                       : dataframe::pow_scalar(*a, v, rev);
+                       ? dataframe::floordiv_scalar(*a, v, rev)
+                   : op == ExtraOp::Mod ? dataframe::mod_scalar(*a, v, rev)
+                                        : dataframe::pow_scalar(*a, v, rev);
         });
         return make_arith_series(named_like(std::move(out), *a), a->type(),
                                  out_type);
@@ -727,6 +727,13 @@ PyObject* Series_nb_power(PyObject* a, PyObject* b, PyObject* modulus) {
     return binary(a, b, Bin::Pow);
 }
 
+bool refuses_two_kinds_of_time(TypeId a, TypeId b) {
+    if (!dataframe::two_kinds_of_time(a, b)) return false;
+    PyErr_SetString(core::g_dft_value_error,
+                    dataframe::no_ordering("compare", a, b).c_str());
+    return true;
+}
+
 // `self <op> other` as a Bool mask: against a Series row by row, against a
 // number or a string with the scalar kernel.
 PyObject* Series_richcompare(PyObject* self, PyObject* other, int op) {
@@ -765,6 +772,7 @@ PyObject* Series_richcompare(PyObject* self, PyObject* other, int op) {
                             "objects");
             return nullptr;
         }
+        if (refuses_two_kinds_of_time(a->type(), b->type())) return nullptr;
         Series out = kernel(*a, [&] {
             return Series{
                 dftu_series_compare_series(a->handle(), b->handle(), code)};

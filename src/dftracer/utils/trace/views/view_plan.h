@@ -158,10 +158,10 @@ struct ViewPlan {
     /// Bucket alignment origin (in the post-time_scale unit): bucket i spans
     /// [origin + i*width, origin + (i+1)*width). 0 = absolute (aligned to 0).
     std::uint64_t bucket_origin_us = 0;
-    /// When set, align buckets to the trace's minimum timestamp (read cheaply
-    /// from the index zone maps, no scan) instead of 0 or a fixed origin; the
-    /// executor resolves it into bucket_origin_us before the fold.
+    /// Align buckets to the trace minimum before the fold.
     bool bucket_origin_min = false;
+    // An explicit origin, even 0, folds producer records as rows.
+    bool has_bucket_origin = false;
     /// Optional tolerance on the occupancy interval union, microseconds; event
     /// endpoints snap to this grid to bound memory at a small over-estimate.
     /// 0 = exact union (default).

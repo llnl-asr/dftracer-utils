@@ -100,8 +100,13 @@ bool py_str_view(PyObject* o, dftracer::utils::dstd::StringView* out) {
 // The is_in value list as a Series: all strs (String); otherwise numbers,
 // where a bool is 0 or 1. Ints alone are Int64, or Uint64 when one is above
 // the int64 range; a float among them makes Float64. An empty list is an
-// empty Int64, which matches nothing.
+// empty Int64, which matches nothing. A Series is taken as it is.
 bool py_values_series(PyObject* list, dataframe::Series* out) {
+    if (const dataframe::Series* column =
+            dftracer::utils::python::frame::unwrap_vec_column(list)) {
+        *out = column->share();
+        return true;
+    }
     dftracer::utils::python::core::FastSeq items;
     if (!items.open(list, "is_in values must be a sequence")) return false;
     const auto n = static_cast<std::size_t>(items.size());

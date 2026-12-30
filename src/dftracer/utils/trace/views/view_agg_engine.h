@@ -43,6 +43,12 @@ dstd::Result<dftracer::utils::dataframe::DataFrame> finalize_engine_result(
 coro::CoroTask<dstd::Result<dftracer::utils::dataframe::DataFrame>>
 finalize_scan_result(dftracer::utils::dataframe::AggState& state,
                      const ViewPlan& plan);
+/// Aggregate the scan itself, without using cached aggregates.
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
+    const ViewPlan& plan);
+
+/// Whether a rollup must count producer calls separately from trace rows.
+bool counts_producer_calls(const ViewPlan& plan);
 
 /// Whether an aggregation of `plan` reads every event overlapping its window
 /// (a windowed occupancy aggregate) rather than those starting in it.
@@ -114,13 +120,13 @@ struct AggInputSpec {
     dstd::Vector<Transform> transforms;
     bool transform_wants_resolver = false;
 
-    /// Time-bucket floor over the base ts column into the hidden
-    /// BUCKET_KEY_COL; empty `bucket_ts_src` means no bucket.
-    dstd::String bucket_ts_src;
-    double bucket_scale = 1.0;
-    double bucket_interval = 0.0;
-    std::int64_t bucket_w = 0;
-    std::int64_t bucket_origin = 0;
+    struct TimeBucket {
+        dstd::String src_col;
+        double scale = 1.0;
+        std::int64_t width = 0;
+        std::int64_t origin = 0;
+    };
+    TimeBucket bucket;
 
     /// Unrounded ts/dur/te rescale (agg_fold.h field_scaled), each into its
     /// hidden SCALED_* column; an empty source name skips that field.

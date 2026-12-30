@@ -6,9 +6,13 @@ column; and a numpy integer column read directly has no null to fill."""
 import pandas as pd
 import pytest
 
-from dftracer.utils import DataFrame, col
+from dftracer.utils import DataFrame, DType, col
 
-from .common import skip_below_pandas3
+from .common import eval_null_by_zero, skip_below_pandas3
+
+
+def _numpy_frame(rows):
+    return DataFrame.from_pandas(pd.DataFrame(rows))
 
 
 def _cells(values):
@@ -16,7 +20,7 @@ def _cells(values):
 
 
 def _same_as_pandas(theirs, expr, same_type=True):
-    want = theirs.eval(expr, engine="python")
+    want = eval_null_by_zero(theirs, expr)
     got = DataFrame.from_pandas(theirs).eval(expr)
     assert _cells(got.to_list()) == _cells(want.tolist()), expr
     if same_type:
@@ -128,8 +132,10 @@ def _zeros():
 )
 def test_fillna_fills_the_nulls_a_division_by_zero_made(expr):
     skip_below_pandas3()
-    # pandas holds a numpy integer % by 0 as NaN in float64, and so does the eval.
-    _same_as_pandas(_zeros(), expr)
+    # pandas holds a numpy integer % by 0 as NaN in float64; here the integer
+    # type stays.
+    _same_as_pandas(_zeros(), expr, same_type=False)
+    assert DataFrame.from_pandas(_zeros()).eval(expr).dtype == DType.INT64
 
 
 @pytest.mark.parametrize(
@@ -183,7 +189,7 @@ def _last_column(text, frame, ours):
     name = text.splitlines()[-1].split("=")[0].strip()
     if ours:
         return DataFrame.from_pandas(frame).eval(text)[name].to_list()
-    return frame.eval(text, engine="python")[name].tolist()
+    return eval_null_by_zero(frame, text)[name].tolist()
 
 
 @pytest.mark.parametrize(
@@ -400,11 +406,14 @@ def test_a_nan_in_a_float_column_compares_false_in_a_mask_condition_assigned(tex
         "ii // 2",
     ],
 )
-def test_a_zero_divisor_of_numpy_integers_gives_the_float64_pandas_gives(expr):
+def test_a_zero_divisor_of_numpy_integers_keeps_the_type_pandas_gives_by_another(expr):
     skip_below_pandas3()
-    # inf or NaN by a zero row, an integer type when no row is zero; a nullable
-    # integer column gives 0 there.
-    _same_as_pandas(_kinds(), expr)
+    # The type does not depend on the rows: it is the one pandas gives when no
+    # divisor is 0.
+    _same_as_pandas(_kinds(), expr, same_type=False)
+    ones = _kinds().replace({"uz": {0: 1}, "iz": {0: 1}, "nz": {0: 1}, "ii": {0: 1}, "ni": {0: 1}})
+    kept = ones.eval(expr.replace(" 0", " 1"), engine="python").dtype
+    assert DataFrame.from_pandas(_kinds()).eval(expr).dtype.name.lower() == str(kept).lower()
 
 
 @pytest.mark.parametrize(
@@ -417,7 +426,7 @@ def test_a_zero_divisor_of_numpy_integers_gives_the_float64_pandas_gives(expr):
         "a = ni // nz\nb = a + 1",
     ],
 )
-def test_a_zero_divisor_of_numpy_integers_gives_the_float64_pandas_gives_assigned(text):
+def test_a_zero_divisor_of_numpy_integers_gives_the_missing_rows_of_pandas_assigned(text):
     theirs = _kinds()
     assert _cells(_last_column(text, theirs, True)) == _cells(_last_column(text, theirs, False))
 
@@ -438,7 +447,7 @@ def test_numpy_integers_with_no_zero_divisor_keep_their_integer_type():
 def _plain():
     # The same data as _kinds, but built with from_dict: no pandas dtype, so
     # the engine rules hold (a null stays null, an integer pair with a zero
-    # divisor gives 0).
+    # divisor gives null).
     return DataFrame(
         {
             "x": [3, 1, 2],
@@ -484,10 +493,10 @@ def _last_of(frame, text):
         ("x.mask(f > 1)", [3, None, None]),
         ("(f > 1) | c", [None, True, True]),
         ("~(f > 1)", [True, None, False]),
-        ("ii // iz", [0, 3, 0]),
-        ("ii % iz", [0, 0, 0]),
-        ("x // z", [0, 1, 1]),
-        ("a = x // z\nb = a.fillna(0.5)", [0, 1, 1]),
+        ("ii // iz", [None, 3, None]),
+        ("ii % iz", [None, 0, None]),
+        ("x // z", [None, 1, 1]),
+        ("a = x // z\nb = a.fillna(7)", [7, 1, 1]),
         ("x.where(x > 1, 0) > 0", [True, False, True]),
     ],
 )
@@ -510,7 +519,7 @@ def _marked():
 
 
 def _run_both(theirs, text, frame=None):
-    want = theirs.eval(text, engine="python")
+    want = eval_null_by_zero(theirs, text)
     if isinstance(want, pd.DataFrame):
         want = want[text.splitlines()[-1].split("=")[0].strip()]
     got = _last_of(DataFrame.from_pandas(theirs) if frame is None else frame, text)
@@ -542,7 +551,6 @@ def test_a_kind_survives_an_assignment_to_its_own_name(text):
     [
         # E4: a remainder of NumPy integers beyond 2**53 is exact.
         "x % z",
-        "x // z",
         "x % z > 0",
         "(x % z).fillna(7)",
         "x // 0",
@@ -562,6 +570,9 @@ def test_a_remainder_of_numpy_integers_beyond_2_to_53_is_exact(text, x, z, dtype
     skip_below_pandas3()
     theirs = pd.DataFrame({"x": pd.Series(x, dtype=dtype), "z": pd.Series(z, dtype=dtype)})
     _run_both(theirs, text)
+    # pandas rounds the quotient to float64 when a row is by zero.
+    exact = [None if b == 0 else a // b for a, b in zip(x, z)]
+    assert DataFrame.from_pandas(theirs).eval("x // z").to_list() == exact
 
 
 @pytest.mark.parametrize(
@@ -689,7 +700,7 @@ def test_a_nullable_mark_survives_a_frame_op():
 def test_a_frame_made_with_from_dict_keeps_engine_rules_after_a_frame_op():
     frame = DataFrame({"x": [3, 1, 2, 4], "d": [0, 2, 0, 1]})
     for out in (frame.select("x", "d"), frame.head(3), frame.lazy().collect()):
-        assert _last_of(out, "x // d")[:3] == [0, 0, 0]
+        assert _last_of(out, "x // d")[:3] == [None, 0, None]
 
 
 def _numpy_pair():
@@ -827,6 +838,9 @@ def test_a_numpy_mark_goes_through_every_op_that_keeps_the_column(op, text):
     if "n" not in want.columns:
         # The op left n out (or renamed it): the mask reads another column.
         text = text.replace("n", "m" if "m" in want.columns else "d")
+    if op in ("assign-x-where", "setitem-x-where") and "//" in text:
+        # Our x stays an integer column with a null, where pandas makes it float64.
+        want["x"] = want["x"].astype("Int64")
     if op == "eval-lines":
         # The first eval gives one frame; its marks are read by the second.
         assert set(got.columns) >= {"x", "d", "n", "y", "z"}
@@ -837,8 +851,11 @@ def test_a_second_eval_reads_the_marks_of_the_first():
     theirs, frame = _numpy_pair()
     first = frame.eval(_LINES)
     mine = theirs.eval(_LINES, engine="python")
-    for text in ("x // d", "x % d", "7 // d", "z > 1", "z // d"):
+    for text in ("x // d", "x % d", "7 // d", "z > 1"):
         _run_both(mine, text, first)
+    # z is a float column, whose zero divisor is inf as in pandas.
+    want = mine.eval("z // d", engine="python").tolist()
+    assert _cells(_last_of(first, "z // d")) == _cells(want)
 
 
 # -- round 32: marks of new, joined and rewritten columns --
@@ -936,7 +953,7 @@ def test_a_column_assigned_a_column_of_a_marked_frame_takes_the_kind_of_that_col
         mine, ref = frame.assign(d=frame["y"] + 0), theirs.assign(d=theirs["y"] + 0)
     else:
         mine, ref = frame.with_column("d", frame["y"]), theirs.assign(d=theirs["y"])
-    assert _norm(mine.eval(text).tolist()) == _norm(ref.eval(text, engine="python").tolist())
+    assert _norm(mine.eval(text).tolist()) == _norm(eval_null_by_zero(ref, text).tolist())
 
 
 def test_a_column_rewritten_with_a_value_that_is_no_column_keeps_its_numeric_kind():
@@ -945,20 +962,49 @@ def test_a_column_rewritten_with_a_value_that_is_no_column_keeps_its_numeric_kin
     mine = frame.assign(d=frame["d"] + 1)
     ref = theirs.assign(d=theirs["d"] + 1)
     for text in ("x // d", "x % d"):
-        assert _norm(mine.eval(text).tolist()) == _norm(ref.eval(text, engine="python").tolist())
+        assert _norm(mine.eval(text).tolist()) == _norm(eval_null_by_zero(ref, text).tolist())
 
 
-def test_a_number_floor_divided_by_an_integer_column_is_int64_unless_a_divisor_is_zero():
-    # E12: the docstring says what the engine gives for a frame from from_dict.
-    whole = DataFrame.from_dict({"d": [2, 3]}).eval("7 // d")
-    assert whole.dtype.name.lower() == "int64"
-    assert whole.tolist() == [3, 2]
-    zero = DataFrame.from_dict({"d": [2, 0]}).eval("7 // d")
-    assert zero.dtype.name.lower() == "float64"
-    assert zero.tolist() == [3.0, None]
-    doc = " ".join(DataFrame.eval.__doc__.split())
-    assert "``7 // y``, is ``Int64`` when no divisor is 0" in doc
-    assert "``Float64`` with a null where a divisor is 0" in doc
+@pytest.mark.parametrize("make", [DataFrame.from_dict, _numpy_frame])
+def test_a_floor_division_keeps_the_integer_type_whatever_the_rows_hold(make):
+    big = 2**53 + 3
+    rows = {"x": [big, 5], "y": [1, 0], "z": [2, 0], "u": [3, 3]}
+    for frame in (make(rows), make({**rows, "y": [1, 1], "z": [2, 1]})):
+        last = frame["y"].to_list()[1] or None
+        for text, want in {
+            "7 // y": [7, last and 7],
+            "x // y": [big, last and 5],
+            "(x // y) % 2": [1, last and 1],
+            "(7 // y) // 0": [None, None],
+            "(7 // y) // z": [3, last and 7],
+            "(7 // y) % z + 1": [2, last and 1],
+            "(x // y) // u": [big // 3, last and 1],
+            f"{big} // y": [big, last and big],
+            "a = x // y\nb = a % 2": [1, last and 1],
+            "a = 7 // y\nb = a.fillna(4)": [7, last and 7 or 4],
+            "(7 // y).where(x > 0, 1)": [7, last and 7],
+        }.items():
+            got = frame.eval(text)
+            got = got["b"] if isinstance(got, DataFrame) else got
+            assert got.to_list() == want, text
+            assert got.dtype == DType.INT64, text
+
+
+def test_a_fraction_fills_the_null_of_a_zero_divisor():
+    frame = _numpy_frame({"y": [1, 0]})
+    for text in ("a = 7 // y\nb = a.fillna(0.5)", "b = (7 // y).fillna(0.5)"):
+        assert frame.eval(text)["b"].to_list() == [7.0, 0.5]
+    assert frame.eval("a = 7 // y").eval("a.fillna(0.5)").to_list() == [7.0, 0.5]
+
+
+def test_a_null_a_zero_divisor_made_reads_as_the_column_it_came_from():
+    # pandas reads a NaN of a numpy column as False; a frame made elsewhere
+    # keeps the null, in one line and over two evals.
+    rows = {"x": [3, 5], "y": [0, 1]}
+    for frame, missing in ((DataFrame.from_dict(rows), None), (_numpy_frame(rows), False)):
+        assert frame.eval("(x // y) > 1").to_list() == [missing, True]
+        assert frame.eval("(7 // y) > 1").to_list() == [missing, True]
+        assert frame.eval("a = x // y").eval("a > 1").to_list() == [missing, True]
 
 
 _E13 = "d.where(z < 3) > 0"
@@ -1010,3 +1056,88 @@ def test_a_scalar_assigned_to_a_column_takes_the_kind_of_no_column_with_equal_va
     else:
         mine = frame.with_column("d", frame["y"] * 0)
     assert _norm(mine.eval(_E13).tolist()) == [0.0, "NA"]
+
+
+@pytest.mark.parametrize("text", ["(x // y).fillna(0.5)", "(x % y).fillna(0.5)"])
+def test_a_fraction_that_fills_no_row_keeps_the_exact_integers(text):
+    big = 2**53 + 3
+    divisor = 1 if "//" in text else 2**60
+    frame = _numpy_frame({"x": [big, 7], "y": [divisor, divisor]})
+    assert frame.eval(text).to_list() == [big, 7]
+    assert frame.eval(text).dtype == DType.INT64
+    lines = text.replace("(", "a = ", 1).replace(").", "\nb = a.")
+    assert frame.eval(lines)["b"].to_list() == [big, 7]
+    marked = _numpy_frame({"x": [big, 7], "y": [divisor, 0]}).eval("a = " + text.split(")")[0][1:])
+    assert marked.eval("a.fillna(0.5)").to_list() == [float(big), 0.5]
+    assert marked.query("y > 0").eval("a.fillna(0.5)").to_list() == [big]
+
+
+_NULL_MADE = ["x // y", "x % y", "(x // y) + 1", "x.shift(1)", "x.where(x > 7)", "x.diff()"]
+
+
+def _one_and_two_lines(frame, value, call):
+    """The answer of ``call`` on ``value`` in one line, and with ``value``
+    assigned by an earlier line or an earlier eval."""
+    found = []
+    for run in (
+        lambda: frame.eval(f"b = ({value}).{call}"),
+        lambda: frame.eval(f"a = {value}\nb = a.{call}"),
+        lambda: frame.eval(f"a = {value}").eval(f"b = a.{call}"),
+    ):
+        try:
+            b = run()["b"]
+            found.append((b.to_list(), b.dtype))
+        except TypeError as e:
+            found.append(str(e))
+    return found
+
+
+@pytest.mark.parametrize("value", _NULL_MADE)
+@pytest.mark.parametrize("call", ["fillna(0.5)", "clip(0.5, 2.5)", "where(y > 1, 0.5)"])
+def test_a_fraction_beside_a_null_made_in_the_line_or_before_it_agrees(value, call):
+    rows = {"x": [7, 9, 8], "y": [0, 2, 1]}
+    held = _one_and_two_lines(DataFrame.from_dict(rows), value, call)
+    assert held[0] in [f"Invalid value '{v}' for dtype 'Int64'" for v in (0.5, 2.5)]
+    assert held == [held[0]] * 3
+    nullable = DataFrame.from_pandas(pd.DataFrame(rows, dtype="Int64"))
+    assert _one_and_two_lines(nullable, value, call) == held
+    found = _one_and_two_lines(_numpy_frame(rows), value, call)
+    assert found == [found[0]] * 3
+    assert found[0][1] == DType.FLOAT64
+
+
+@pytest.mark.parametrize("call", ["clip(0.5, 2.5)", "where(x > 7, 0.5)"])
+def test_a_line_made_from_a_nullable_column_with_no_null_stays_nullable(call):
+    theirs = pd.DataFrame({"x": [7, 9]}, dtype="Int64")
+    with pytest.raises(TypeError) as want:
+        theirs.eval(f"a = abs(x)\nb = a.{call}", engine="python")
+    for found in _one_and_two_lines(DataFrame.from_pandas(theirs), "abs(x)", call):
+        assert found == str(want.value)
+
+
+def test_a_fraction_that_fills_no_row_of_a_from_dict_frame_keeps_the_integers():
+    frame = DataFrame.from_dict({"x": [7, 9], "y": [1, 2]})
+    for b, dtype in _one_and_two_lines(frame, "x // y", "fillna(0.5)"):
+        assert (b, dtype) == ([7, 4], DType.INT64)
+
+
+def test_an_arrow_integer_column_with_no_null_raises_nothing_for_a_fraction():
+    pa = pytest.importorskip("pyarrow")
+    theirs = pd.DataFrame({"x": pd.array([7, 9], dtype=pd.ArrowDtype(pa.int64()))})
+    ours = DataFrame.from_pandas(theirs)
+    text = "x.shift(1).fillna(0.5)"
+    assert ours.eval(text).to_list() == theirs.eval(text, engine="python").tolist() == [0, 7]
+    for text in ("x.clip(0.5, 2.5)", "abs(x).clip(0.5, 2.5)"):
+        assert ours.eval(text).to_list() == [2.5, 2.5]
+        lines = f"a = {text.split('.clip')[0]}\nb = a.clip(0.5, 2.5)"
+        assert ours.eval(lines)["b"].to_list() == [2.5, 2.5]
+    assert ours.eval("a = abs(x)").eval("a.clip(0.5, 2.5)").to_list() == [2.5, 2.5]
+
+
+@pytest.mark.parametrize("text", ["x.shift(1).clip(1, 8).clip(2, 7)", "(x // y).fillna(3)"])
+def test_a_whole_value_keeps_the_type_beside_a_null_made_in_the_line(text):
+    frame = DataFrame.from_dict({"x": [7, 9], "y": [0, 2]})
+    assert frame.eval(text).dtype == DType.INT64
+    head, tail = text.split(").", 1)
+    lines = f"a = {head.lstrip('(')}{')' if 'shift' in head else ''}\nb = a.{tail}"
+    assert frame.eval(lines)["b"].to_list() == frame.eval(text).to_list()

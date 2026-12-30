@@ -256,9 +256,11 @@ inputs and builds Vectorscan 5.4.12 as a static library:
 
 - ``ragel`` from ``PATH``, or Ragel 6.10, which CMake downloads and builds at
   configure time.
-- Boost headers 1.61 or later from the system, or the Boost 1.86 release,
-  which CMake downloads through CPM.
-- Vectorscan 5.4.12, which CMake downloads through CPM.
+- Boost headers 1.61 or later from the system (1.92 or later on macOS, because
+  an older one gives wrong regex answers with a new libc++), or the Boost 1.92
+  release, which CMake downloads through CPM.
+- Vectorscan 5.4.12, which CMake downloads through CPM and patches: a search it
+  uses for speed skips bytes that matter (``cmake/patches/``).
 
 Ragel and Boost are needed at build time only; nothing new ships at run time.
 A Linux x86_64 build uses Vectorscan's fat runtime, which picks SSE4.2, AVX2
@@ -267,6 +269,8 @@ or AVX-512 at run time.
 For an offline build, fill ``CPM_SOURCE_CACHE`` (``.cpmsource/``) ahead of
 time. The Ragel, Boost and Vectorscan sources join the other vendored
 dependencies there. With the option ``OFF``, none of them is needed.
+A filled cache serves each checkout: the folder of a patched source is named
+after its version and the text of its patch, not after a path.
 
 Running Tests
 -------------

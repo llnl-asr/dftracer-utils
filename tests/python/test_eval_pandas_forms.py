@@ -4,14 +4,17 @@
 ``query`` with the same syntax as ``eval``. Each case is checked against pandas."""
 
 import math
+import operator
 import os
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from dftracer.utils import DataFrame, DType, Series
+from dftracer.utils import DataFrame, DType, Series, col
 from dftracer.utils.errors import DFTUtilsTranspileError
+
+from .common import eval_null_by_zero
 
 # pandas 2 reads np.ndim as a size on @np and keeps NaN where pandas 3 gives NA.
 _IS_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
@@ -822,19 +825,19 @@ def test_not_of_the_int64_limits_is_exact():
 
 
 @pytest.mark.parametrize("expr", ["x // 0", "x % 0", "x // (2 - 2)", "x % (3 - 3)"])
-def test_an_integer_by_a_constant_zero_is_zero_as_pandas(expr):
+def test_an_integer_by_a_constant_zero_is_null(expr):
     data = {"x": [5, -5, 0, None]}
     theirs = pd.DataFrame({"x": pd.array(data["x"], dtype="Int64")})
-    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    want = [None if v is pd.NA else v for v in eval_null_by_zero(theirs, expr).tolist()]
     assert _values(DataFrame.from_dict(data).eval(expr)) == want
 
 
 @pytest.mark.parametrize("expr", ["x // y", "x % y", "y % x"])
-def test_an_int64_column_by_a_column_zero_is_zero_as_pandas(expr):
+def test_an_int64_column_by_a_column_is_as_pandas_and_null_by_a_zero(expr):
     lo = int(np.iinfo(np.int64).min)
     data = {"x": [5, -5, 0, None, 7, 9, lo], "y": [0, 0, 0, 0, None, -4, -1]}
     theirs = pd.DataFrame({k: pd.array(v, dtype="Int64") for k, v in data.items()})
-    want = [None if v is pd.NA else v for v in theirs.eval(expr, engine="python").tolist()]
+    want = [None if v is pd.NA else v for v in eval_null_by_zero(theirs, expr).tolist()]
     got = DataFrame.from_dict(data).eval(expr)
     assert got.dtype == DType.INT64
     assert _values(got) == want
@@ -857,7 +860,7 @@ PAIRS = [
 @pytest.mark.parametrize(
     "expr", ["x // y", "x % y", "x // (y * 1)", "(x * 1) % y", "x % (y + 0)", "(x + 0) // (y - 0)"]
 )
-def test_an_integer_pair_by_a_zero_row_is_zero_as_pandas(left, right, expr):
+def test_an_integer_pair_is_as_pandas_and_null_by_a_zero_row(left, right, expr):
     signed = not left.startswith("u") and not right.startswith("u")
     x = [7, -7, 7, -7, 5, 0] if signed else [7, 9, 7, 9, 5, 0]
     y = [0, 0, -2, 2, 0, 3] if signed else [0, 0, 2, 3, 0, 3]
@@ -868,7 +871,7 @@ def test_an_integer_pair_by_a_zero_row_is_zero_as_pandas(left, right, expr):
             "y": pd.array(y, dtype=right.capitalize().replace("Ui", "UI")),
         }
     )
-    want = theirs.eval(expr, engine="python")
+    want = eval_null_by_zero(theirs, expr)
     got = ours.eval(expr)
     assert _values(got) == [None if v is pd.NA else v for v in want.tolist()]
     assert got.dtype.name.lower() == str(want.dtype).lower()
@@ -891,12 +894,12 @@ def test_an_integer_pair_by_a_zero_row_is_zero_as_pandas(left, right, expr):
     ],
 )
 def test_a_signed_and_uint64_result_is_float_by_a_zero_as_pandas(expr):
-    # numpy turns an Int64 and a UInt64 into Float64, where a zero divisor
-    # gives inf and NA, not the integer 0.
+    # numpy turns an Int64 and a UInt64 into Float64: that float by a zero is
+    # inf or NA, as in pandas, and two whole numbers by a zero are null.
     x, y = [5, -5], [2, 3]
     ours = DataFrame.from_dict({"x": np.array(x, dtype="int64"), "y": np.array(y, dtype="uint64")})
     theirs = pd.DataFrame({"x": pd.array(x, dtype="Int64"), "y": pd.array(y, dtype="UInt64")})
-    want = theirs.eval(expr, engine="python")
+    want = eval_null_by_zero(theirs, expr)
     got = ours.eval(expr)
     assert _values(got) == [None if v is pd.NA else v for v in want.tolist()]
     assert got.dtype.name.lower() == str(want.dtype).lower()
@@ -904,7 +907,7 @@ def test_a_signed_and_uint64_result_is_float_by_a_zero_as_pandas(expr):
 
 def test_a_chain_of_floor_divisions_by_subexpressions_stays_small():
     frame = DataFrame.from_dict({"x": [5, 6, 7], "y": [1, 1, 0]})
-    assert _values(frame.eval("x" + " // (y * 1)" * 40)) == [5, 6, 0]
+    assert _values(frame.eval("x" + " // (y * 1)" * 40)) == [5, 6, None]
 
 
 @pytest.mark.parametrize("expr", ["x.str // y", "y // x.str", "x.str % y"])
@@ -919,8 +922,8 @@ def test_the_str_accessor_on_text_in_arithmetic_raises_as_pandas(expr):
 @pytest.mark.parametrize("dtype", ["int8", "int32", "int64", "uint8", "uint64"])
 @pytest.mark.parametrize("expr", ["5 // y", "5 % y", "0 // y", "7 // (y * 1)", "3 % (y + 0)"])
 def test_an_integer_constant_by_an_integer_column_keeps_its_type(dtype, expr):
-    # pandas picks Float64 when a divisor row is 0, and so does the eval, with
-    # a null there; with no 0 divisor the integer type stays.
+    # pandas picks Float64 when a divisor row is 0; here the integer type stays,
+    # with a null there.
     pd_dtype = dtype.capitalize().replace("Ui", "UI")
     for y in ([4, 2, 3, 1, 1], [0, 2, 3, 0, 1]):
         ours = DataFrame.from_dict({"y": np.array(y, dtype=dtype)})
@@ -929,13 +932,8 @@ def test_an_integer_constant_by_an_integer_column_keeps_its_type(dtype, expr):
         got = ours.eval(expr)
         values = [None if v is pd.NA or d == 0 else v for v, d in zip(want.tolist(), y)]
         assert _values(got) == values
-        if 0 not in y:
-            assert got.dtype.name.lower() == str(want.dtype).lower()
-        if 0 in y:
-            assert got.dtype == DType.FLOAT64
-        else:
-            kept = theirs.eval(expr.replace("y", "(y + 9)")).dtype.name.lower()
-            assert got.dtype.name.lower() == kept
+        kept = theirs.eval(expr.replace("y", "(y + 9)")).dtype.name.lower()
+        assert got.dtype.name.lower() == kept
 
 
 @pytest.mark.parametrize("expr", ["x.str // y", "x // y.str", "x.str % y"])
@@ -955,15 +953,27 @@ def test_a_chain_of_floor_divisions_stays_small():
 
 
 @pytest.mark.parametrize("expr", ["x // y", "x % y"])
-def test_an_int64_by_a_uint64_zero_goes_float_as_pandas(expr):
+def test_an_int64_by_a_uint64_zero_is_a_null_in_the_float_type_of_pandas(expr):
     frame = DataFrame.from_dict({"x": [5, 2], "y": np.array([0, 1], dtype=np.uint64)})
     assert frame["y"].dtype == DType.UINT64
     theirs = pd.DataFrame(
         {"x": pd.array([5, 2], dtype="Int64"), "y": pd.array([0, 1], dtype="UInt64")}
     )
-    want = [None if v is pd.NA or v != v else v for v in theirs.eval(expr).tolist()]
-    got = [None if v is None or v != v else v for v in _values(frame.eval(expr))]
-    assert got == want
+    want = eval_null_by_zero(theirs, expr)
+    got = frame.eval(expr)
+    assert _values(got) == [None if v is pd.NA else v for v in want.tolist()] == [None, want[1]]
+    assert got.dtype == DType.FLOAT64
+    for pair in (("x", "y"), ("y", "x")):
+        text = expr.replace("x", "l").replace("y", "r")
+        swapped = DataFrame({"l": frame[pair[0]], "r": frame[pair[1]] * 0})
+        op = operator.floordiv if "//" in expr else operator.mod
+        for out in (
+            swapped.eval(text),
+            op(swapped["l"], swapped["r"]),
+            op(col("l"), col("r")).apply(swapped),
+            swapped.lazy().with_column("o", op(col("l"), col("r"))).collect()["o"],
+        ):
+            assert (out.to_list(), out.dtype) == ([None, None], DType.FLOAT64)
 
 
 def test_not_of_a_number_in_a_python_function_is_refused():
@@ -2208,8 +2218,10 @@ def test_a_nan_from_integer_columns_is_na_as_pandas(expr, x, y):
     )
     want = theirs.eval(expr, engine="python")
     got = ours.eval(expr)
-    assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
-    assert got.dtype.name.lower() == str(want.dtype).lower()
+    assert _na_or_nan(got.to_list()) == _na_or_nan(list(eval_null_by_zero(theirs, expr).array))
+    # pandas widens the integer type for a zero divisor.
+    kept = y[0] if expr == "0 // y" else str(want.dtype).lower()
+    assert got.dtype.name.lower() == kept
 
 
 @pytest.mark.parametrize(
@@ -2242,7 +2254,7 @@ def test_a_nan_from_integer_columns_is_na_as_pandas(expr, x, y):
 )
 def test_a_method_keeps_the_integer_type_as_pandas(expr):
     # pandas keeps a nullable integer through these methods, a whole float
-    # fill included, so a zero divisor gives 0 and not NA.
+    # fill included, so the type of a division stays Int64.
     theirs = pd.DataFrame(
         {
             "x": pd.array([5, None, -7, 0], dtype="Int64"),
@@ -2250,7 +2262,7 @@ def test_a_method_keeps_the_integer_type_as_pandas(expr):
             "u": pd.array([5, None, 7, 0], dtype="UInt64"),
         }
     )
-    want = theirs.eval(expr, engine="python")
+    want = eval_null_by_zero(theirs, expr)
     got = DataFrame.from_pandas(theirs).eval(expr)
     assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
     assert got.dtype.name.lower() == str(want.dtype).lower()
@@ -2268,7 +2280,7 @@ def test_a_negated_unsigned_column_wraps_as_pandas(expr):
             "f": pd.array([0.0, None, 1.5, -2.0], dtype="Float64"),
         }
     )
-    want = theirs.eval(expr, engine="python")
+    want = eval_null_by_zero(theirs, expr)
     got = DataFrame.from_pandas(theirs).eval(expr)
     assert _na_or_nan(got.to_list()) == _na_or_nan(list(want.array))
     assert got.dtype.name.lower() == str(want.dtype).lower()

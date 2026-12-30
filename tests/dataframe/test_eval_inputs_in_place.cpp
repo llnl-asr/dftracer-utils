@@ -224,6 +224,22 @@ TEST_SUITE("eval inputs in place") {
         compare(in, flat, false);
     }
 
+    TEST_CASE(
+        "a plain column of only nulls takes the type its expression names") {
+        const std::int64_t values[] = {1, 2};
+        const Series none = Series::nulls(TypeId::Int64, 2);
+        const Series some = Series::flat_i64(values, 2);
+        const Series* in[] = {&none, &some};
+        const Expr named[] = {expr_col(0, TypeId::String),
+                              expr_col(1, TypeId::String), expr_col(0)};
+        const dstd::Vector<Series> got =
+            dftu_utils_test::eval_many_ok(named, in);
+        CHECK(got[0].type() == TypeId::String);
+        CHECK(got[0].null_count() == 2);
+        CHECK(got[1].type() == TypeId::Int64);
+        CHECK(got[2].type() == TypeId::Int64);
+    }
+
     TEST_CASE("a gather of no rows from a chunked column is empty and typed") {
         constexpr std::int64_t M = 40;
         const Bounds b{0, 13, M};

@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List
 
 import pytest
 
-from dftracer.utils import DataFrame, col
+from dftracer.utils import DataFrame, col, collect_all
 
 pl = pytest.importorskip("polars")
 
@@ -236,3 +236,170 @@ def test_lazy_computed_value_matches_eager() -> None:
     want = _ours().group_by("k").agg(expr)
     assert got.columns == want.columns == ["k", "r"]
     assert got.sort_by("k").to_dict() == want.sort_by("k").to_dict()
+
+
+ROWS = 3000
+WIDE = DataFrame(
+    {
+        "k": [i * 7919 % 41 for i in range(ROWS)],
+        "i": [i * 31 % 1000 - 500 for i in range(ROWS)],
+        "j": [i % 4 for i in range(ROWS)],
+        "x": [i * 37 % 256 / 8.0 for i in range(ROWS)],
+        "t": [f"Word-{i % 97}" for i in range(ROWS)],
+    }
+)
+
+VALUES: Dict[str, Callable[[], Any]] = {
+    "plain": lambda: col("i") * 3 + 1,
+    "text": lambda: col("t").str.upper(),
+    "floordiv": lambda: col("i") // col("j"),
+    "mod_number": lambda: col("i") % 7,
+    "power": lambda: col("x") ** 2,
+    "nested": lambda: (col("i") % 7) * 2 + col("j"),
+    "running": lambda: col("i").cum_sum(),
+    "math": lambda: col("x").sqrt(),
+}
+
+AGGREGATES: Dict[str, Callable[[Any], Any]] = {
+    "sum": lambda e: e.sum(),
+    "max": lambda e: e.max(),
+    "count": lambda e: e.count(),
+    "median": lambda e: e.median(),
+    "first": lambda e: e.first(),
+    "n_unique": lambda e: e.n_unique(),
+    "set_union": lambda e: e.set_union(),
+    "typed_union": lambda e: e.set_union(typed=True),
+    "sample": lambda e: e.sample(3),
+    "approx_topk": lambda e: e.approx_topk(ROWS),
+    "list_sorted": lambda e: e.list_sorted(col("i")),
+    "topk_by_computed": lambda e: col("i").topk(e, 2),
+    "argmax": lambda e: e.argmax(col("i") % 13),
+    "arg_max": lambda e: e.arg_max(),
+}
+OF_NUMBERS = ("sum", "max", "median", "topk_by_computed", "arg_max")
+
+
+def _near(got: list[Any], want: list[Any]) -> bool:
+    return len(got) == len(want) and all(
+        g is w if g is None or w is None else math.isclose(g, w, rel_tol=1e-12)
+        for g, w in zip(got, want)
+    )
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "value"),
+    [(a, v) for a in AGGREGATES for v in VALUES if v != "text" or a not in OF_NUMBERS],
+)
+def test_an_aggregate_of_a_computed_value_equals_that_of_a_column(
+    aggregate: str, value: str
+) -> None:
+    computed = AGGREGATES[aggregate](VALUES[value]()).alias("out")
+    made = WIDE.with_columns(made=VALUES[value]())
+    bare = AGGREGATES[aggregate](col("made")).alias("out")
+    for keys in (["k"], ["k", "j"], []):
+        want = made.group_by(keys).agg(bare)
+        plan = WIDE.lazy().group_by(keys).agg(computed)
+        routes = {
+            "eager": WIDE.group_by(keys).agg(computed),
+            "collect(0)": plan.collect(0),
+            "collect(64)": plan.collect(64),
+            "spill": plan.memory_budget(65536).collect(256),
+            "async": plan.collect_async(1024).get(),
+            "collect_all": collect_all([plan])[0],
+        }
+        for route, got in routes.items():
+            assert got.columns == [*keys, "out"], (route, keys)
+            assert got["out"].dtype == want["out"].dtype, (route, keys)
+            rows = [got, want] if not keys else [got.sort_by_multi(keys), want.sort_by_multi(keys)]
+            a, b = (r.to_dict() for r in rows)
+            if want["out"].dtype.is_float:
+                assert _near(a.pop("out"), b.pop("out")), (route, keys)
+            assert a == b, (route, keys)
+
+
+@pytest.mark.parametrize("value", [v for v in VALUES if v != "text"])
+def test_an_aggregate_of_a_computed_value_goes_over_its_group(value: str) -> None:
+    computed = VALUES[value]()
+    if value == "running":
+        made = WIDE.with_columns(made=col("i").cum_sum().over("k"))
+    else:
+        made = WIDE.with_columns(made=computed)
+    want = made.with_columns(out=col("made").sum().over("k"))["out"].to_list()
+    over = computed.sum().over("k")
+    assert WIDE.with_columns(out=over)["out"].to_list() == pytest.approx(want, rel=1e-12)
+    got = WIDE.lazy().with_column("out", over).collect()["out"].to_list()
+    assert got == pytest.approx(want, rel=1e-12)
+
+
+def test_the_second_column_of_a_column_op_runs_within_the_group() -> None:
+    over = (col("i") // col("j").cum_sum()).sum().over("k")
+    made = WIDE.with_columns(run=col("j").cum_sum().over("k"))
+    want = made.with_columns(out=(col("i") // col("run")).sum().over("k"))["out"].to_list()
+    assert WIDE.with_columns(out=over)["out"].to_list() == want
+    assert WIDE.lazy().with_column("out", over).collect()["out"].to_list() == want
+
+
+def test_an_aggregate_of_a_text_function_goes_over_its_group() -> None:
+    for value in (col("t").str.count("[0-9]"), col("t").str.capitalize().str.len_bytes()):
+        want = WIDE.with_columns(made=value).with_columns(out=col("made").sum().over("k"))
+        over = value.sum().over("k")
+        assert WIDE.with_columns(out=over)["out"].to_list() == want["out"].to_list()
+        got = WIDE.lazy().with_column("out", over).collect()["out"].to_list()
+        assert got == want["out"].to_list()
+
+
+def test_a_computed_value_keeps_its_name_beside_other_aggregates() -> None:
+    frame = WIDE.with_columns(__dftu_value_0__=col("i"))
+    aggs = [
+        (col("i") // 3).sum(),
+        col("__dftu_value_0__").max().alias("most"),
+        ((col("i") % 5).max() - (col("i") % 5).min()).alias("spread"),
+        col("i").min(),
+    ]
+    got = frame.group_by("k").agg(*aggs)
+    want = frame.lazy().group_by("k").agg(*aggs).collect()
+    assert got.columns == want.columns
+    assert got.sort_by("k").to_dict() == want.sort_by("k").to_dict()
+
+
+def test_a_pandas_groupby_takes_an_aggregate_of_a_column_op() -> None:
+    frame = DataFrame({"k": [1, None, 1, 2], "i": [7, 8, 9, 10], "j": [2, 1, 0, 3]})
+    aggs = {"s": (col("i") // col("j")).sum(), "u": (col("i") % 4).set_union()}
+    got = frame.groupby("k").agg(**aggs)
+    assert got.index_names() == ["k"]
+    assert got.reset_index().to_dict() == {"k": [1, 2], "s": [3, 3], "u": ["1\x1e3", "2"]}
+    rows = frame.groupby("k", dropna=False).agg(**aggs).reset_index()
+    assert sorted(rows["s"].to_list()) == [3, 3, 8]
+    labelled = frame.set_index("j").groupby("k").agg(top=(col("i") % 4).max())
+    assert labelled.reset_index()["top"].to_list() == [3, 2]
+
+
+ROW_BY_ROW: Dict[str, Callable[[Any], Any]] = {
+    "cbrt": lambda e: e.cbrt(),
+    "log10": lambda e: e.log10(),
+    "log1p": lambda e: e.log1p(),
+    "expm1": lambda e: (e / 100).expm1(),
+    "sin": lambda e: e.sin(),
+    "erf": lambda e: e.erf(),
+}
+
+
+@pytest.mark.parametrize("name", ROW_BY_ROW)
+def test_a_row_by_row_function_works_inside_and_around_an_aggregate(name: str) -> None:
+    f = ROW_BY_ROW[name]
+    whole = col("i").abs() + 1
+    want = WIDE.with_columns(made=f(whole)).with_columns(out=col("made").mean().over("k"))
+    over = f(whole).mean().over("k")
+    around = f(whole.sum() + 0).alias("out")
+    sums = WIDE.group_by("k").agg(whole.sum().alias("s")).sort_by("k")
+    rooted = f(col("s")).apply(sums).to_list()
+    for frame in (
+        WIDE.with_columns(out=over),
+        WIDE.lazy().with_column("out", over).collect(),
+    ):
+        assert frame["out"].to_list() == pytest.approx(want["out"].to_list(), rel=1e-12)
+    for got in (
+        WIDE.group_by("k").agg(around),
+        WIDE.lazy().group_by("k").agg(around).collect(64),
+    ):
+        assert got.sort_by("k")["out"].to_list() == pytest.approx(rooted, rel=1e-12)

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/lazy/frame_op.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
@@ -58,11 +59,15 @@ PyObject* op_info(PyObject*, PyObject* args) {
             kind = "lazy";
             break;
     }
-    return Py_BuildValue("{s:s,s:s,s:I,s:s}", "name", op->name, "kind", kind,
-                         "arity", dftu_op_arity(op->sig), "signature",
-                         dftu_op_signature(op->sig));
+    return Py_BuildValue(
+        "{s:s,s:s,s:I,s:s,s:O}", "name", op->name, "kind", kind, "arity",
+        dftu_op_arity(op->sig), "signature", dftu_op_signature(op->sig),
+        "elementwise",
+        dataframe::lazy_internal::column_op_elementwise(op->name) ? Py_True
+                                                                  : Py_False);
 }
 
+using series_detail::refuses_two_kinds_of_time;
 using series_detail::scalar_to_py;  // numbers, str, and the refusal TypeError
 
 // The option number `a` as the operand `v` of the option token `tok`, the
@@ -213,6 +218,11 @@ PyObject* op_run(PyObject*, PyObject* args) {
         return nullptr;
     }
 
+    if (n_series == 2 &&
+        (DFTU_OP_SIG_ARG(op->sig, 2) == DFTU_TOK_CMP ||
+         dstd::StringView(name) == "dftu.series.is_in") &&
+        refuses_two_kinds_of_time(in[0]->type, in[1]->type))
+        return nullptr;
     if (dftu_op_kind_of(op->sig) == DFTU_OP_KIND_SERIES) {
         dftu_series* out = dftu_op_run(op, in, n_series, &arg);
         if (!out) {
@@ -237,7 +247,9 @@ PyMethodDef ops_methods[] = {
     {"op_list", op_list, METH_NOARGS,
      "op_list(): the names of every registered op."},
     {"op_info", op_info, METH_VARARGS,
-     "op_info(name): {name, kind, arity, signature} for a registered op."},
+     "op_info(name): {name, kind, arity, signature, "
+     "elementwise} for a registered op; elementwise is whether each row of "
+     "a column op reads only its own row."},
     {"op_run", op_run, METH_VARARGS,
      "op_run(name, *args): run a registered op; columns are Series, other "
      "operands follow the op's signature. Returns a Series or a scalar."},

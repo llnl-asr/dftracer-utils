@@ -1456,6 +1456,49 @@ def test_sink_refuses_a_folder_with_a_part_that_it_does_not_write(
     assert len(viewer.head(5).sink(str(out))["files"]) == 1
 
 
+def test_two_time_ranges_keep_only_the_intersection(terminal_client, three_traces):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    view = DaskTraceViewer(*three_traces, client=terminal_client)
+    first = dftu_utils.trace.TraceViewer(*three_traces).select("ts").collect()["ts"].min()
+    plan = view.time_range(0, first).time_range(first, first + 1000)
+    assert plan.group_by("name").agg("count").collect().num_rows == 0
+
+
+@pytest.mark.parametrize("terminal", ["collect", "materialize"])
+def test_worker_only_bucket_origin(terminal_client, tmp_path, monkeypatch, terminal):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    path = tmp_path / "worker.pfw.gz"
+    with gzip.open(path, "wt") as out:
+        out.write(json.dumps({"ph": "X", "ts": 123, "dur": 8, "name": "r", "cat": "A"}) + "\n")
+    view = DaskTraceViewer([str(path)], str(tmp_path / "index"), client=terminal_client)
+    plan = view.time_bucket(100, "min").group_by().agg("busy")
+    gather = terminal_client.gather
+
+    def gather_then_hide(*args, **kwargs):
+        parts = gather(*args, **kwargs)
+        path.unlink(missing_ok=True)
+        return parts
+
+    monkeypatch.setattr(terminal_client, "gather", gather_then_hide)
+    if terminal == "collect":
+        assert plan.collect().to_dict() == {
+            "time_bucket": ["123"],
+            "busy": [8],
+            "busy_cell_us": [0],
+        }
+    else:
+        plan.materialize()
+
+
+def test_flamegraph_shards_share_the_bucket_origin(terminal_client, three_traces):
+    from dftracer.utils.dask import DaskTraceViewer
+
+    view = DaskTraceViewer(*three_traces, client=terminal_client)
+    assert view.time_bucket(100, "min").flamegraph().to_dict() == view.flamegraph().to_dict()
+
+
 def test_buckets_from_the_first_event_start_at_that_of_all_files(terminal_client, three_traces):
     from dftracer.utils.dask import DaskTraceViewer
 

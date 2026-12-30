@@ -612,6 +612,8 @@ STR_CASES = [
     ("pad_end", "S", (4, "*"), {}),
     ("zfill", "S", (4,), {}),
     ("count_matches", "S", ("a",), {}),
+    ("count_matches", "S", (r"\w",), {}),
+    ("count_matches", "S", ("a.",), {"literal": True}),
     ("extract", "S", ("(a)", 1), {}),
     ("join", "S", ("-",), {}),
     ("encode", "S", ("hex",), {}),

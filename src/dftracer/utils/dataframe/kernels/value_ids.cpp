@@ -1276,8 +1276,8 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
 
 bool key_range(const dftu_series& h, std::int64_t n, std::size_t most_width,
                KeyRange& out) {
-    if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
-        !parallel_backend_installed() || most_width < 2)
+    if (n <= 0 || n > std::numeric_limits<std::int32_t>::max() ||
+        most_width < 2)
         return false;
     // A span under `limit` takes span + 2 ids, the null id last.
     const std::int64_t limit =

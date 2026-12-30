@@ -18,6 +18,7 @@ namespace dftracer::utils::dataframe::strsimd {
 ///   Lower: bad = upper, aux = lower      Upper: bad = lower, aux = upper
 ///   Title: bad = breaks Python istitle given the previous byte, aux = letter
 ///   Eq:    bad = the byte equals `eq`
+/// In every kind but Eq a byte of @ref is_aside is bad too.
 enum class BitKind : int {
     Alnum = 0,
     Alpha = 1,
@@ -28,6 +29,17 @@ enum class BitKind : int {
     Title = 6,
     Eq = 7
 };
+
+inline constexpr std::uint8_t FIRST_NON_ASCII = 0x80;
+
+/// Whether the ASCII rules of `kind` cannot judge the byte `c`, so that a row
+/// whose first bad byte it is needs the rules of all languages: a byte outside
+/// ASCII and, for Space, the separators U+001C to U+001F, which str.isspace
+/// takes and bytes.isspace does not.
+constexpr bool is_aside(BitKind kind, std::uint8_t c) {
+    return c >= FIRST_NON_ASCII ||
+           (kind == BitKind::Space && c >= 0x1C && c <= 0x1F);
+}
 
 /// The length-preserving ASCII case maps of a byte buffer. Title reads the
 /// previous byte (the first byte has none): a caller fixes each row's first
@@ -62,17 +74,20 @@ constexpr std::int64_t PRED_ROWS_MIN_AVG = 24;
 /// Rows [r0, r1) of a flat String (int32 offsets) or LargeString (int64
 /// offsets) column whose bytes start at data + lo: sets bit i of `res` when row
 /// i is non-empty, holds no bad byte and, for Lower, Upper and Title, holds a
-/// cased byte. `kind` is any BitKind but Eq. A caller splits rows into ranges
-/// that start on a multiple of 8 so ranges write distinct bytes of `res`.
+/// cased byte, and bit i of `aside` when the row may need the rules of all
+/// languages (@ref is_aside); its bit of `res` is then clear. `kind` is any
+/// BitKind but Eq. A caller splits rows into ranges that start on a multiple of
+/// 8 so ranges write distinct bytes of `res` and `aside`.
 void class_rows(BitKind kind, const std::uint8_t* data, const std::int32_t* off,
                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                std::uint8_t* res);
+                std::uint8_t* res, std::uint8_t* aside);
 void class_rows(BitKind kind, const std::uint8_t* data, const std::int64_t* off,
                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                std::uint8_t* res);
+                std::uint8_t* res, std::uint8_t* aside);
 
 /// out[i] = the case map of in[i] for i in [0, n); `in` and `out` may alias.
-void case_map(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
+/// True when every byte is ASCII.
+bool case_map(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
               std::size_t n);
 
 /// Name of the Highway target the dispatcher chose (for the benchmark).
@@ -87,8 +102,9 @@ void char_counts(const std::uint8_t* data, const std::int32_t* off,
                  std::int64_t n, std::int64_t* out);
 
 /// out[i] = in[i] + add when in[i] is in [lo, hi], else in[i], for i in
-/// [0, n): an ASCII case fold that keeps byte lengths.
-void ascii_fold(const std::uint8_t* in, std::uint8_t* out, std::size_t n,
+/// [0, n): an ASCII case fold that keeps byte lengths. True when every byte is
+/// ASCII.
+bool ascii_fold(const std::uint8_t* in, std::uint8_t* out, std::size_t n,
                 std::uint8_t lo, std::uint8_t hi, int add);
 
 /// Run the byte-at-a-time reference instead of the vector kernels. Read once

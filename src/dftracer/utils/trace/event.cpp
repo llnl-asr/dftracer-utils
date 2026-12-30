@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/args_map.h>
 #include <dftracer/utils/trace/event.h>
+#include <dftracer/utils/trace/internal/key_owners.h>
 
 #include <cmath>
 #include <cstdint>
@@ -13,12 +15,12 @@ namespace dftracer::utils::trace::detail {
 
 namespace {
 
-// A value at a key, with the sizes of the member names on its path.
+// A value at a key, with the sizes of the names on its path; an object or a
+// list with no member has no value.
 struct Waiting {
     dstd::String key;
     dstd::Vector<std::uint32_t> trail;
-    bool container = false;
-    ArgsValue value;
+    dstd::Optional<ArgsValue> value;
 };
 
 // A member name with a dot read before the values wait: its key is the `size`
@@ -50,6 +52,7 @@ struct Pending {
     dstd::String key;
     dstd::Vector<Link> chain;
     dstd::Vector<std::uint32_t> scratch;
+    internal::KeyOwners owners;
 };
 
 Pending& pending() {
@@ -60,16 +63,6 @@ Pending& pending() {
 // Whether `b` is `a`, a dot and more.
 bool extends(dstd::StringView a, dstd::StringView b) {
     return b.size() > a.size() && b[a.size()] == '.' && b.starts_with(a);
-}
-
-// Whether a path walk reaches the value of `a` before that of `b`: at the
-// first member they differ in, `a` has the shorter name.
-bool walked_first(dstd::Span<const std::uint32_t> a,
-                  dstd::Span<const std::uint32_t> b) {
-    const std::size_t n = a.size() < b.size() ? a.size() : b.size();
-    for (std::size_t i = 0; i < n; ++i)
-        if (a[i] != b[i]) return a[i] < b[i];
-    return false;
 }
 
 enum class Sibling { Other, Same, Clash };
@@ -87,23 +80,12 @@ Sibling sibling(const FlatArgs::Note& n, std::size_t start,
 }
 
 void put(Pending& p, dstd::StringView key,
-         dstd::Span<const std::uint32_t> trail, bool container,
-         ArgsValue&& value) {
-    for (std::size_t i = 0; i < p.used; ++i) {
-        Waiting& w = p.waiting[i];
-        if (dstd::StringView(w.key) != key) continue;
-        if (walked_first(trail, w.trail)) {
-            w.trail.assign(trail.begin(), trail.end());
-            w.container = container;
-            w.value = std::move(value);
-        }
-        return;
-    }
+         dstd::Span<const std::uint32_t> trail,
+         dstd::Optional<ArgsValue>&& value) {
     if (p.used == p.waiting.size()) p.waiting.emplace_back();
     Waiting& w = p.waiting[p.used++];
     w.key.assign(key.data(), key.size());
     w.trail.assign(trail.begin(), trail.end());
-    w.container = container;
     w.value = std::move(value);
 }
 
@@ -195,21 +177,14 @@ void FlatArgs::name_sizes(dstd::StringView key,
     }
 }
 
-// Put a value read before the values wait at `key`, and the objects and
-// lists above it.
-void FlatArgs::put_plain(dstd::StringView key, bool container,
-                         ArgsValue&& value) const {
+// Put a value read before the values wait at `key`.
+void FlatArgs::put_plain(dstd::StringView key,
+                         dstd::Optional<ArgsValue>&& value) const {
     Pending& p = pending();
     name_sizes(key, p.scratch);
-    const dstd::Span<const std::uint32_t> trail(p.scratch.data(),
-                                                p.scratch.size());
-    std::size_t end = 0;
-    for (std::size_t i = 0; i + 1 < trail.size(); ++i) {
-        end += trail[i];
-        put(p, key.substr(0, end), trail.first(i + 1), true, ArgsValue{});
-        ++end;
-    }
-    put(p, key, trail, container, std::move(value));
+    put(p, key,
+        dstd::Span<const std::uint32_t>(p.scratch.data(), p.scratch.size()),
+        std::move(value));
 }
 
 void FlatArgs::engage() {
@@ -243,23 +218,15 @@ void FlatArgs::engage() {
         }
     }
     p.used = 0;
-    args_->drain([&](dstd::StringView k, ArgsValue& v) {
-        put_plain(k, false, std::move(v));
-    });
+    args_->drain(
+        [&](dstd::StringView k, ArgsValue& v) { put_plain(k, std::move(v)); });
     for (std::size_t i = 0; i < p.empty_count; ++i)
-        put_plain(p.empties[i], true, ArgsValue{});
+        put_plain(p.empties[i], dstd::nullopt);
     args_->set_valid(true);
-    // The path of the member read now, from its notes, and the objects and
-    // lists on it.
+    // The path of the member read now, from its notes.
     p.trail.clear();
-    for (std::size_t i = 0; i < p.chain.size(); ++i) {
-        p.trail.push_back(
-            static_cast<std::uint32_t>(p.chain[i].size - p.chain[i].start));
-        if (i + 1 < p.chain.size())
-            put(p, dstd::StringView(p.key).substr(0, p.chain[i].size),
-                dstd::Span<const std::uint32_t>(p.trail.data(), p.trail.size()),
-                true, ArgsValue{});
-    }
+    for (const Link& link : p.chain)
+        p.trail.push_back(static_cast<std::uint32_t>(link.size - link.start));
 }
 
 void FlatArgs::push(std::size_t size) {
@@ -268,10 +235,10 @@ void FlatArgs::push(std::size_t size) {
 
 void FlatArgs::pop() { pending().trail.pop_back(); }
 
-void FlatArgs::add(dstd::StringView key, bool container, ArgsValue&& value) {
+void FlatArgs::add(dstd::StringView key, dstd::Optional<ArgsValue>&& value) {
     Pending& p = pending();
     put(p, key, dstd::Span<const std::uint32_t>(p.trail.data(), p.trail.size()),
-        container, std::move(value));
+        std::move(value));
 }
 
 void FlatArgs::note_empty(dstd::StringView key) {
@@ -284,9 +251,21 @@ void FlatArgs::note_empty(dstd::StringView key) {
 void FlatArgs::settle() {
     Pending& p = pending();
     if (slow_) {
-        for (std::size_t i = 0; i < p.used; ++i)
-            if (!p.waiting[i].container)
-                args_->insert(p.waiting[i].key, std::move(p.waiting[i].value));
+        p.owners.clear();
+        for (std::size_t i = 0; i < p.used; ++i) {
+            p.owners.add(p.waiting[i].key);
+            std::size_t end = 0;
+            for (const std::uint32_t size : p.waiting[i].trail) {
+                p.owners.step(end + size);
+                end += size + 1;
+            }
+        }
+        for (const std::size_t i : p.owners.settle())
+            p.waiting[i].value.reset();
+        for (std::size_t i = 0; i < p.used; ++i) {
+            Waiting& w = p.waiting[i];
+            if (w.value) args_->insert(w.key, std::move(*w.value));
+        }
         p.used = 0;
         slow_ = false;
     }

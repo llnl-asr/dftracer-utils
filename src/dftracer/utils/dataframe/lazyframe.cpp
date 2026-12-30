@@ -557,9 +557,11 @@ class SelectCursor : public MapCursor<SelectCursor> {
 };
 
 // A cursor over one input that keeps its columns in place.
-class OverCursor : public Cursor {
+class OverCursor : public PrefetchCursor {
    public:
     explicit OverCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+
+    void prefetch() override { start_scan(*in_); }
 
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
         return in_->narrow(predicate);
@@ -710,7 +712,8 @@ class AlignCursor : public MapCursor<AlignCursor> {
             m.ordering == Ordering::ByColumn ? Ordering::Unordered : m.ordering;
         const dstd::Vector<std::uint32_t>& ids = m.name_ids();
         out.columns.reserve(fields_.size() + (rest_ ? 1 : 0));
-        dstd::Vector<char> used(ids.size(), 0);
+        // The place of each column in `out`, for a second field of its name.
+        dstd::Vector<dstd::Optional<std::size_t>> used(ids.size());
         for (std::size_t f = 0; f < fields_.size(); ++f) {
             std::size_t at = ids.size();
             for (std::size_t c = 0; c < ids.size(); ++c)
@@ -725,8 +728,9 @@ class AlignCursor : public MapCursor<AlignCursor> {
                     out.ordered_column = static_cast<std::int32_t>(f);
                     out.ordered_descending = m.ordered_descending;
                 }
-                used[at] = 1;
-                out.columns.push_back(std::move(m.columns[at]));
+                out.columns.push_back(used[at] ? out.columns[*used[at]].share()
+                                               : std::move(m.columns[at]));
+                used[at] = f;
                 continue;
             }
             auto column = open_null_column(fields_[f], m.rows, "scan",
@@ -2772,7 +2776,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_side(
 
 // The right side's rest column while it passes through a join, apart from
 // the left one's.
-constexpr dstd::StringView RIGHT_REST_COLUMN = "__rest_right";
+constexpr dstd::StringView RIGHT_REST_COLUMN = "\xFF[rest_right]";
 
 // Whether `plan` was built and, under a hard cap, has room to start: a run's
 // first blocks ask for no room, and each size of them backs a page of the page
@@ -3241,6 +3245,7 @@ class JoinCursor : public EndingCursor {
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
+        PrefetchCursor::start_scan(*in_);
         if (how_ == JoinHow::Cross && has_cap(budget_)) {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
@@ -6645,12 +6650,7 @@ dstd::Result<dstd::Optional<DataFrame>> try_fuse_map(
     return dstd::Optional<DataFrame>(std::move(out));
 }
 
-// A plan inside another one, which runs under the budget of the outer plan
-// unless it sets its own.
-LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
-    if (detail::PlanAccess::memory_budget(inner) != 0) return inner;
-    return inner.memory_budget(budget);
-}
+using detail::within_budget;
 
 // Build the cursor for one op over `in`, resolving names against `sch` (the
 // op's input schema).
@@ -8876,9 +8876,11 @@ dstd::StringView rest_before(const CursorChain& chain) {
 // narrow() or reclaim(): each task is awaited through coro::settle, so an
 // error becomes an error result (or nothing done, for the advisory calls) and a
 // stop ends the caller as stopped.
-class GuardCursor final : public Cursor {
+class GuardCursor final : public PrefetchCursor {
    public:
     explicit GuardCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+
+    void prefetch() override { start_scan(*in_); }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         auto task = in_->next(max_rows);
@@ -9590,6 +9592,10 @@ class JoinTypesCursor final : public EndingCursor {
           use_(use),
           holder_("column types", budget) {
         for (const dstd::String& name : names) joined_.emplace_back(name);
+    }
+
+    void prefetch() override {
+        if (in_) start_scan(*in_);
     }
 
     std::uint64_t resident_bytes() const override { return holder_.bytes(); }
@@ -12762,6 +12768,13 @@ std::uint64_t plan_fingerprint(const LazyFrame& lf) {
 void visit_plan(const LazyFrame& lf,
                 dstd::FunctionRef<void(const LazyFrame&, int depth)> f) {
     visit_plan_at(lf, f, 0);
+}
+
+// A plan inside another one, which runs under the budget of the outer plan
+// unless it sets its own.
+LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
+    if (detail::PlanAccess::memory_budget(inner) != 0) return inner;
+    return inner.memory_budget(budget);
 }
 
 LazyFrame reads_within(LazyFrame inner, std::uint64_t budget) {

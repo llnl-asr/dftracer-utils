@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 
 using namespace dftracer::utils;
@@ -926,6 +927,105 @@ TEST_SUITE("output morsels") {
             CHECK_MESSAGE(dftu_op_kind_of(op->sig) == DFTU_OP_KIND_SERIES,
                           name);
         }
+    }
+
+    TEST_CASE("each column op is elementwise or reads the whole column") {
+        // The ops whose result row depends on more than its own row, or that
+        // change the rows. str_translate reads its table from two columns.
+        const dstd::StringView whole[] = {"argsort",
+                                          "bfill",
+                                          "bottom_k",
+                                          "cum_count",
+                                          "cum_prod",
+                                          "cummax",
+                                          "cummin",
+                                          "cumsum",
+                                          "cut",
+                                          "dictionary_encode",
+                                          "diff",
+                                          "drop_nans",
+                                          "drop_nulls",
+                                          "duplicated",
+                                          "ewm_mean",
+                                          "ewm_std",
+                                          "ffill",
+                                          "filter",
+                                          "filter_gt",
+                                          "head",
+                                          "interpolate",
+                                          "is_duplicated",
+                                          "is_in",
+                                          "is_unique",
+                                          "line_filter",
+                                          "pct_change",
+                                          "qcut",
+                                          "rank",
+                                          "reverse",
+                                          "rolling",
+                                          "rolling_median",
+                                          "rolling_quantile",
+                                          "rolling_std",
+                                          "rolling_var",
+                                          "sample",
+                                          "search_sorted",
+                                          "shift",
+                                          "slice",
+                                          "sort",
+                                          "str_translate",
+                                          "tail",
+                                          "take",
+                                          "top_k",
+                                          "tz_localize",
+                                          "unique"};
+        for (std::uint32_t i = 0; i < dftu_op_count(); ++i) {
+            const dftu_op_desc* op = dftu_op_at(i);
+            const dstd::StringView name = op->name;
+            if (dftu_op_kind_of(op->sig) != DFTU_OP_KIND_SERIES ||
+                DFTU_OP_SIG_ARG(op->sig, 0) != DFTU_TOK_SERIES)
+                continue;
+            const dstd::StringView leaf = name.substr(name.rfind('.') + 1);
+            const bool listed = std::find(std::begin(whole), std::end(whole),
+                                          leaf) != std::end(whole);
+            CHECK_MESSAGE(lazy_internal::column_op_elementwise(name) != listed,
+                          name);
+        }
+    }
+
+    TEST_CASE("an elementwise op of one column gives a row from its row") {
+        const double f[6] = {0.5, -2.0, 0.0, 7.25, 1.0, -0.25};
+        const std::int64_t v[6] = {3, -1, 0, 1 << 20, 5, 7};
+        const std::uint8_t valid[1] = {0x37};
+        dstd::Vector<Series> inputs;
+        inputs.push_back(Series::flat_f64(f, 6, valid));
+        inputs.push_back(Series::flat_i64(v, 6, valid));
+        inputs.push_back(
+            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                {"a B", "", " ff", "10", "Zz", "c"})));
+        int ran = 0;
+        for (const dstd::StringView name :
+             lazy_internal::ELEMENTWISE_COLUMN_OPS) {
+            const dftu_op_desc* op = dftu_op_find(dstd::String(name).c_str());
+            REQUIRE_MESSAGE(op, name);
+            if (DFTU_OP_SIG_ARG(op->sig, 1) != DFTU_TOK_NONE) continue;
+            const auto run = [&](const Series& in) {
+                const dftu_series* one[1] = {in.handle()};
+                return Series{dftu_op_run(op, one, 1, nullptr)};
+            };
+            for (const Series& in : inputs) {
+                const Series all = run(in);
+                if (!all.valid()) continue;
+                ++ran;
+                REQUIRE_MESSAGE(all.length() == 6, name);
+                const Series low = run(in.slice(0, 2));
+                const Series high = run(in.slice(2, 4));
+                INFO(name);
+                expect_same_rows(joined(dftu_utils_test::span_of<DataFrame>(
+                                     {test_types::frame({"r"}, low.share()),
+                                      test_types::frame({"r"}, high.share())})),
+                                 test_types::frame({"r"}, all.share()));
+            }
+        }
+        CHECK(ran >= 90);
     }
 
     TEST_CASE("a frame op over an input with no rows gets typed columns") {

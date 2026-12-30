@@ -79,6 +79,7 @@ function(configure_sanitizers)
   if(DFTRACER_UTILS_ENABLE_UBSAN)
     message(STATUS "Enabling UndefinedBehaviorSanitizer")
     list(APPEND SANITIZER_FLAGS "-fsanitize=undefined"
+         "-fno-sanitize-recover=undefined"
          "-fno-omit-frame-pointer")
     list(APPEND SANITIZER_LINK_FLAGS "-fsanitize=undefined")
     # The vptr check calls a good object bad when no file handle is left for

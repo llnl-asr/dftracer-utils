@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/column_name.h>
+#include <dftracer/utils/dataframe/batch_ops.h>  // has_value
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/rest_column.h>
@@ -22,9 +23,11 @@
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
+#include <dftracer/utils/trace/views/view_scan.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -44,12 +47,16 @@ void Applier::columns_from_view(bool records) {
     for (const auto& f : view_schema().fields) {
         dataframe::DataType type = f.type;
         const dstd::StringView field = detail::window_inner(f.name);
-        if (detail::is_own_token(f.name) && schema_.args_fallback &&
-            !common::has_args_prefix(field))
+        if (detail::is_list_mark(f.name))
+            type = dataframe::scalar(detail::row_column_type(f.name));
+        else if (detail::is_own_token(f.name) && schema_.args_fallback &&
+                 !common::has_args_prefix(field))
             type = dataframe::scalar(root_first_type(field));
         // A scan reads a boolean as 1 or 0.
         if (type.id == dataframe::TypeId::Bool)
             type = dataframe::scalar(dataframe::TypeId::Int64);
+        if (type.id == dataframe::TypeId::Unknown)
+            type = item_type(field).value_or(type);
         cols_.push_back(
             {dstd::String(f.name), std::move(type), is_json(field), records});
     }
@@ -58,12 +65,23 @@ void Applier::columns_from_view(bool records) {
         const auto i = field_index(a);
         if (i && cols_[*i].type.fields.empty() &&
             (cols_[*i].type.id == dataframe::TypeId::List ||
-             cols_[*i].type.id == dataframe::TypeId::Unknown)) {
+             cols_[*i].type.id == dataframe::TypeId::Unknown ||
+             is_typed_by_root(cols_[*i].name))) {
             auto [token, type] = list_type(tree(), a, schema_.args_fallback);
             cols_[*i].type = std::move(type);
             cols_[*i].json = token.starts_with(JSON_LIST);
         }
     }
+}
+
+dstd::Optional<dataframe::DataType> Applier::item_type(dstd::StringView field) {
+    if (!field.ends_with(']')) return dstd::nullopt;
+    const auto [token, list] = list_type(
+        tree(), field.substr(0, field.rfind('[')), schema_.args_fallback);
+    const dataframe::DataType& type = list.fields.front().type;
+    if (token.starts_with(JSON_LIST) || type.id == dataframe::TypeId::Struct)
+        return dstd::nullopt;
+    return type;
 }
 
 dstd::Optional<dataframe::query::VectorColumn> Applier::scan_column(
@@ -81,6 +99,13 @@ dstd::Optional<dataframe::query::VectorColumn> Applier::scan_column(
     if (t == dataframe::TypeId::Unknown) return dstd::nullopt;
     return dataframe::query::VectorColumn{dstd::String(base),
                                           dataframe::scalar(t), is_json(base)};
+}
+
+bool Applier::is_typed_by_root(dstd::StringView column) {
+    return schema_.args_fallback && common::has_args_prefix(column) &&
+           observed(common::strip_args_prefix(column)) !=
+               dataframe::TypeId::Unknown &&
+           index_types_->find(dotted(column)) == index_types_->end();
 }
 
 dataframe::TypeId Applier::root_first_type(dstd::StringView f) {
@@ -104,41 +129,28 @@ bool Applier::can_root_hold(dstd::StringView f) {
 }
 
 bool Applier::indexed(dstd::StringView f, bool args) {
-    const dstd::String d = dotted(f);
-    for (const auto& leaf : tree()) {
-        if (args && is_container(leaf)) continue;
-        for (const dstd::String& p :
-             {d, args && schema_.args_fallback ? "args." + d : dstd::String()})
-            if (!p.empty() && (leaf.path == p || (leaf.path.size() > p.size() &&
-                                                  leaf.path.starts_with(p) &&
-                                                  leaf.path[p.size()] == '.')))
-                return true;
-    }
-    return false;
+    return lists_field(tree(), f, args, schema_.args_fallback);
 }
 
 void Applier::leave_scan(dstd::StringView stage) {
     if (!scan_) return;
     // A closed pipeline reads only its fields; otherwise every column
     // stays and the fields add what the scan does not give yet.
-    dstd::Vector<dstd::String> read = names();
-    dstd::Vector<dstd::String> only;
+    ScanReads read(schema_);
+    ScanReads only(schema_);
+    read.add(names());
     bool narrow = closed_;
     const bool by_path = schema_.decoder == trace::index::Decoder::Path;
     const auto has = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
         return std::find(v.begin(), v.end(), n) != v.end();
     };
-    // Of two reads of one column the first stays: both give its value.
-    const auto add = [&](dstd::Vector<dstd::String>& v, dstd::String f) {
-        const auto name = detail::canonical_row_column_name(f, by_path);
-        if (std::none_of(v.begin(), v.end(), [&](dstd::StringView x) {
-                return detail::canonical_row_column_name(x, by_path) == name;
-            }))
-            v.push_back(std::move(f));
-    };
     // Reads only list-skipping aggregates take, and the reads others take.
     dstd::Vector<dstd::String> scalar;
     dstd::Vector<dstd::String> whole;
+    // Reads by name of fields that no catalog lists, which may hold lists.
+    dstd::Vector<dstd::String> unlisted;
+    // An object that no catalog lists.
+    dstd::Optional<dstd::StringView> open_object;
     for (const auto& f : fields_) {
         const dstd::String arg = dstd::fmt<"args.{}">(f);
         const bool is_object = has(objects_, f);
@@ -150,16 +162,21 @@ void Applier::leave_scan(dstd::StringView stage) {
             const dstd::String r = index(f)           ? f
                                    : can_root_hold(f) ? detail::own_token(f)
                                                       : arg;
-            add(only, r);
-            add(read, r);
+            only.add(r);
+            read.add(r);
             continue;
         }
         // A field the index does not list may still be in the events.
         const bool is_listed = indexed(f);
         narrow = narrow && is_listed;
+        if (is_object) {
+            if (!is_listed) open_object = f;
+            only.add(detail::list_mark_token(f));
+            read.add(detail::list_mark_token(f));
+        }
         if (is_bare && !is_listed) {
-            if (!closed_) add(read, arg);
-            if (is_object) add(read, detail::member_token(f, f));
+            if (!closed_) read.add(arg);
+            if (is_object) read.add(detail::member_token(f, f));
         }
         for (auto& r : scan_reads(tree(), f, is_array(f), arrays_,
                                   schema_.args_fallback, is_object)) {
@@ -170,42 +187,53 @@ void Applier::leave_scan(dstd::StringView stage) {
             else if (is_bare && can_root_hold(f))
                 r = is_object ? detail::member_token(f, path)
                               : detail::own_token(path);
-            add(only, r);
-            add(read, std::move(r));
+            if (!is_listed && !is_object && !is_array(f)) unlisted.push_back(r);
+            only.add(r);
+            read.add(std::move(r));
         }
     }
-    if (narrow && !only.empty()) read = std::move(only);
+    if (narrow && !only.names().empty()) read = std::move(only);
+    if (pivots_) read.add(pivot_list_marks());
     // A read the scan does not give yet needs a column, also when a narrow
     // read leaves out as many columns as it adds.
     const bool grows =
-        std::any_of(read.begin(), read.end(),
+        std::any_of(read.names().begin(), read.names().end(),
                     [&](dstd::StringView r) { return !index(r).has_value(); });
     std::erase_if(scalar, [&](dstd::StringView r) { return has(whole, r); });
-    if (!narrow && grows && name_paths(read, scalar)) {
-        lines.push_back("scan names: " + joined(read));
-    } else if (grows || (narrow && read.size() < cols_.size())) {
-        for (auto& r : read) {
+    if (!narrow && grows && name_paths(read.names(), scalar)) {
+        lines.push_back("scan names: " + joined(read.names()));
+    } else if (grows || (narrow && read.names().size() < cols_.size())) {
+        // A select drops the members that it does not name.
+        if (open_object)
+            if (auto asked = ask_catalog(*open_object); !asked)
+                tree_error_ = asked.error();
+        dstd::Vector<dstd::String> select = std::move(read).take();
+        for (auto& r : select) {
             if (index(detail::canonical_row_column_name(r, by_path))) continue;
-            const bool is_scalar = has(scalar, r);
+            const bool may_hold_lists =
+                has(unlisted, r) && !has(scalar, detail::window_inner(r));
             if (!detail::is_own_token(r)) r = detail::own_token(r);
-            // A field the catalog does not list may hold lists.
-            if (!is_scalar && !indexed(detail::window_inner(r)))
-                r = detail::value_or_list_token(r, by_path);
+            if (may_hold_lists) r = detail::value_or_list_token(r, by_path);
         }
-        lines.push_back("scan select: " + joined(read));
-        v_ = v_.select(std::move(read));
+        lines.push_back("scan select: " + joined(select));
+        v_ = v_.select(std::move(select));
         columns_from_view(true);
     }
     for (const auto& c : cols_) {
         const dstd::StringView field = detail::window_inner(c.name);
-        if (detail::is_own_token(c.name) && schema_.args_fallback &&
-            detail::member_object(c.name).empty() &&
+        if (detail::is_own_token(c.name) && !detail::is_list_mark(c.name) &&
+            schema_.args_fallback && detail::member_object(c.name).empty() &&
             !common::has_args_prefix(field) &&
             detail::column_name_of(detail::arg_key_of(field)) == field &&
             !index(dstd::fmt<"args.{}">(field)))
             only_hidden_.emplace_back(field);
     }
     scan_ = false;
+    has_scan_rows_ = !closed_ && !scan_selected_;
+    reads_fields_ = std::any_of(cols_.begin(), cols_.end(), [&](const auto& c) {
+        return detail::row_column_type(c.name, by_path) ==
+               dataframe::TypeId::Unknown;
+    });
     blocker_ = stage;
     lines.push_back("scan order: file, then line");
     v_ = ctx_.order(v_);
@@ -221,8 +249,13 @@ bool Applier::name_paths(dstd::Span<const dstd::String> read,
         // The scan names a column by its flat key, so `a[0]` comes as `a.0`.
         const bool is_own = detail::is_own_token(read[i]);
         const dstd::StringView field = detail::window_inner(read[i]);
+        if (detail::is_list_mark(read[i])) {
+            named.push_back(dataframe::Field{
+                read[i], dataframe::scalar(detail::row_column_type(read[i])),
+                true});
+            continue;
+        }
         if (field != detail::select_source_field(field) ||
-            field.starts_with(detail::list_token("", "").substr(0, 2)) ||
             detail::column_name_of(detail::arg_key_of(field)) != field)
             return false;
         named.push_back(
@@ -233,6 +266,9 @@ bool Applier::name_paths(dstd::Span<const dstd::String> read,
         if (std::find(scalar.begin(), scalar.end(), field) != scalar.end())
             scalar_reads.push_back(
                 detail::canonical_row_column_name(read[i], by_path));
+        // Beside plain values a list reads null.
+        else if (named.back().type.id != dataframe::TypeId::Unknown)
+            scalar.emplace_back(field);
     }
     scalar_reads_ = std::move(scalar_reads);
     v_ = detail::with_named_columns(v_, std::move(named), std::move(scalar));
@@ -285,11 +321,13 @@ dstd::Vector<dataframe::query::VectorColumn> Applier::term_columns() const {
     return cols;
 }
 
-dstd::Vector<dstd::String> Applier::hidden_reads(dstd::StringView name) const {
+dstd::Vector<dstd::String> Applier::hidden_reads(
+    dstd::StringView name,
+    dstd::Span<const dataframe::query::VectorColumn> cols) const {
     dstd::Set<dstd::String> out;
     if (!schema_.args_fallback || !common::has_args_prefix(name)) return {};
     const dstd::StringView field = common::strip_args_prefix(name);
-    for (const auto& c : cols_) {
+    for (const auto& c : cols) {
         const dstd::StringView object = detail::member_object(c.name);
         if (c.name == detail::own_token(field))
             out.insert(c.name);
@@ -343,6 +381,66 @@ bool Applier::has_column_for(dstd::StringView base) const {
            (schema_.args_fallback && reads(dstd::fmt<"args.{}">(base)));
 }
 
+namespace {
+
+// Whether the value or an error of `t` depends on the types of what it reads,
+// which must then be the same in every batch.
+bool needs_types(const duql::Term& t) {
+    bool out = false;
+    duql::for_each_term(t, [&](const duql::Term& x) {
+        if (const auto* b = std::get_if<duql::TBinary>(&x.node))
+            out |= b->op == duql::TermOp::Coalesce;
+        out |= std::holds_alternative<duql::TList>(x.node);
+        const auto* c = std::get_if<duql::TCall>(&x.node);
+        if (!c) return;
+        switch (c->fn) {
+            case duql::Fn::Coalesce:
+            case duql::Fn::If:
+            case duql::Fn::Case:
+            case duql::Fn::Min:
+            case duql::Fn::Max:
+            case duql::Fn::Slice:
+            case duql::Fn::Flatten:
+            case duql::Fn::Values:
+            case duql::Fn::Sort:
+            case duql::Fn::Unique:
+                out = true;
+                break;
+            default:
+                break;
+        }
+    });
+    return out;
+}
+
+}  // namespace
+
+Status Applier::end_scan(dstd::StringView stage) {
+    leave_scan(stage);
+    return has_scan_rows_ || reads_fields_ ? ask_catalog(stage) : Status{};
+}
+
+dstd::Vector<duql::PipelineStage> Applier::readers_after(
+    dstd::Span<const duql::PipelineStage> stages) const {
+    const auto last = std::find_if(stages.begin(), stages.end(), sets_columns);
+    const bool is_set = last != stages.end();
+    dstd::Vector<duql::PipelineStage> out(stages.begin(),
+                                          is_set ? last + 1 : last);
+    if (!is_set)
+        out.insert(out.end(), joined_.later.begin(), joined_.later.end());
+    return out;
+}
+
+Status Applier::ask_catalog(dstd::StringView reader) {
+    if (!ctx_.lacks_types) return {};
+    const auto file =
+        detail::scan::file_without_catalog(detail::scan_plan_of(v_));
+    if (!file) return file.error();
+    if (!*file) return {};
+    *ctx_.lacks_types = true;
+    return refuse<"no catalog tells the columns that '{}' reads">(reader);
+}
+
 dstd::Result<dataframe::Expr> Applier::compile(const duql::TermRef& t,
                                                dstd::StringView text,
                                                bool condition) {
@@ -361,7 +459,11 @@ dstd::Result<dataframe::Expr> Applier::compile(const duql::TermRef& t,
                 *missing, joined(visible_names()));
     }
     const bool fb = schema_.args_fallback;
-    if (untyped(*t)) return per_batch(t, text, condition);
+    if (untyped(*t)) {
+        if (needs_types(*t))
+            if (auto listed = ask_catalog(text); !listed) return listed.error();
+        return per_batch(t, text, condition);
+    }
     const auto cols = term_columns();
     auto e = condition ? dataframe::query::vectorize_condition(*t, cols, fb)
                        : dataframe::query::vectorize(*t, cols, fb);
@@ -369,25 +471,37 @@ dstd::Result<dataframe::Expr> Applier::compile(const duql::TermRef& t,
     return std::move(*e);
 }
 
-bool Applier::untyped(const duql::Term& t) const {
-    bool out = false;
-    const auto cols = term_columns();
-    duql::for_each_term_field(t, [&](const duql::TField& f) {
-        if (f.root != duql::FieldRoot::Record) return;
-        for (const auto& c : cols)
-            if (c.type.id == dataframe::TypeId::Unknown && !c.json &&
-                (c.name == dstd::String(f.base) ||
-                 (schema_.args_fallback &&
-                  c.name == dstd::String("args." + f.base)) ||
-                 (f.base.size() > c.name.size() && f.base.starts_with(c.name) &&
-                  (f.base[c.name.size()] == '.' ||
-                   f.base[c.name.size()] == '['))))
-                out = true;
-    });
-    return out;
+namespace {
+
+// Whether only a batch tells the type `t`, or the type of its items.
+bool is_open(const dataframe::DataType& t) {
+    if (t.id == dataframe::TypeId::Unknown) return true;
+    return std::any_of(t.fields.begin(), t.fields.end(),
+                       [](const auto& f) { return is_open(f.type); });
 }
 
-namespace {
+bool is_open(const dataframe::query::VectorColumn& c) {
+    return !c.json && !c.no_value && is_open(c.type);
+}
+
+// Whether nothing tells the type of `c`: a step that has no value to go by
+// gives nulls with that mark, or of Bool, which no scan reads.
+bool is_guess(const dataframe::Series& c) {
+    const dataframe::DataType type = c.data_type();
+    return c.length() > 0 &&
+           (type.is_untyped() || type.id == dataframe::TypeId::Bool) &&
+           !dataframe::has_value(c);
+}
+
+// Whether the lists of `c` hold no item, so its item type is a guess.
+bool has_no_items(const dataframe::Series& c) {
+    const dataframe::Series rows = c.is_flat() ? c.share() : c.materialize();
+    const auto n = static_cast<std::size_t>(rows.length());
+    if (rows.type() == dataframe::TypeId::List)
+        return rows.offsets()[0] == rows.offsets()[n];
+    return rows.type() == dataframe::TypeId::LargeList &&
+           rows.offsets64()[0] == rows.offsets64()[n];
+}
 
 // `cols` with the types that the columns of one batch have where the plan
 // knows none.
@@ -395,28 +509,60 @@ dstd::Vector<dataframe::query::VectorColumn> typed_by(
     dstd::Span<const dataframe::query::VectorColumn> cols,
     dstd::Span<const dataframe::Series> batch) {
     dstd::Vector<dataframe::query::VectorColumn> out(cols.begin(), cols.end());
-    for (std::size_t i = 0; i < out.size(); ++i)
-        if (out[i].type.id == dataframe::TypeId::Unknown)
-            out[i].type = batch[i].data_type();
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (!is_open(out[i])) continue;
+        out[i].no_value = is_guess(batch[i]);
+        if (out[i].no_value) continue;
+        out[i].type = batch[i].data_type();
+        if (has_no_items(batch[i]))
+            out[i].type.fields.front().type =
+                dataframe::scalar(dataframe::TypeId::Unknown);
+    }
     return out;
 }
 
 }  // namespace
 
+bool Applier::untyped(const duql::Term& t) const {
+    bool out = false;
+    auto cols = term_columns();
+    std::erase_if(cols, [](const auto& c) { return !is_open(c); });
+    if (cols.empty()) return false;
+    duql::for_each_term(t, [&](const duql::Term& x) {
+        for (const auto& c : cols) out |= dataframe::query::holds(c, x);
+    });
+    duql::for_each_term_field(t, [&](const duql::TField& f) {
+        if (f.root != duql::FieldRoot::Record) return;
+        for (const auto& c : cols)
+            if (c.name == dstd::String(f.base) ||
+                (schema_.args_fallback &&
+                 c.name == dstd::String("args." + f.base)) ||
+                (f.base.size() > c.name.size() && f.base.starts_with(c.name) &&
+                 (f.base[c.name.size()] == '.' ||
+                  f.base[c.name.size()] == '[')))
+                out = true;
+    });
+    return out;
+}
+
 dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
                                                  dstd::StringView text,
                                                  bool condition) {
-    const dstd::String name = "__duql_t_" + dstd::to_string(typed_++);
+    const dstd::String name = dstd::fmt<"[duql]t_{}">(typed_++);
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back(
         {name, dataframe::scalar(condition ? dataframe::TypeId::Bool
                                            : dataframe::TypeId::Unknown)});
     next.back().term = t.get();
+    struct PerTypes {
+        // Of the columns, Unknown for one that nothing types.
+        dstd::Vector<dataframe::DataType> types;
+        dataframe::Expr expr;
+        bool is_null;
+    };
     struct Cache {
         std::mutex mu;
-        dstd::Vector<
-            dstd::Pair<dstd::Vector<dataframe::DataType>, dataframe::Expr>>
-            exprs;
+        dstd::Vector<PerTypes> exprs;
     };
     map_rows(
         [t, text = dstd::String(text), condition, name, cols = term_columns(),
@@ -427,11 +573,13 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
             dstd::Vector<dataframe::DataType> types;
             for (const auto& c : typed) types.push_back(c.type);
             dataframe::Expr e;
+            bool is_null = false;
             {
                 std::lock_guard<std::mutex> lock(cache->mu);
-                auto it = std::ranges::find_if(
-                    cache->exprs,
-                    [&](const auto& built) { return built.first == types; });
+                auto it = std::ranges::find_if(cache->exprs,
+                                               [&](const PerTypes& built) {
+                                                   return built.types == types;
+                                               });
                 if (it == cache->exprs.end()) {
                     auto built =
                         condition ? dataframe::query::vectorize_condition(
@@ -441,17 +589,21 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
                         return common::make_error<"{} in '{}'">(
                             common::ErrorCode::InvalidArgument,
                             built.error().message(), text);
-                    cache->exprs.emplace_back(std::move(types),
-                                              std::move(*built));
+                    cache->exprs.push_back(
+                        {std::move(types), std::move(*built),
+                         dataframe::query::is_null_term(*t, typed, fb)});
                     it = std::prev(cache->exprs.end());
                 }
-                e = it->second;
+                e = it->expr;
+                is_null = it->is_null;
             }
             // Series*>
             dstd::Vector<const dataframe::Series*> inputs;
             for (const auto& c : f.columns) inputs.push_back(&c);
             auto out = dataframe::eval(e, inputs);
             if (!out) return out.error();
+            if (is_null && out->type() == dataframe::TypeId::Int64)
+                *out = dataframe::untyped_nulls(f.num_rows());
             f.names.emplace_back(name);
             f.columns.push_back(std::move(*out));
             return f;
@@ -600,6 +752,20 @@ dstd::String object_prefix(
     return args_fallback && !has(prefix) ? "args." + prefix : prefix;
 }
 
+// Of `args`, the columns under an object, those of the rows where `list`, the
+// list mark of its path or the column of the lists there, is not null read
+// null.
+void skip_lists(const dataframe::Expr& list,
+                dstd::Span<const dataframe::DataType> types,
+                dstd::Span<dataframe::Expr> args) {
+    const dataframe::Expr no_list = dataframe::expr_is_null(list);
+    for (std::size_t k = 0; k < args.size(); ++k)
+        if (!dataframe::is_nested(types[k].id))
+            args[k] = dataframe::expr_select(
+                no_list, args[k],
+                dataframe::expr_lit_null(dataframe::TypeId::Unknown));
+}
+
 }  // namespace
 
 Status Applier::object_fields(const duql::TField& f, dstd::StringView text,
@@ -620,8 +786,17 @@ Status Applier::object_fields(const duql::TField& f, dstd::StringView text,
         return {};
     }
     const auto cols = term_columns();
-    return keys_under(cols, object_prefix(cols, f.base, schema_.args_fallback),
-                      text, values, false, keys, args, types);
+    auto list = index(detail::list_mark_token(f.base));
+    if (!list) list = field_index(f.base);
+    const bool has_lists =
+        list && (detail::is_list_mark(cols_[*list].name) ||
+                 cols_[*list].type.id == dataframe::TypeId::List ||
+                 cols_[*list].type.id == dataframe::TypeId::LargeList);
+    auto done =
+        keys_under(cols, object_prefix(cols, f.base, schema_.args_fallback),
+                   text, values, has_lists, keys, args, types);
+    if (done && has_lists) skip_lists(col(cols_[*list].name), types, args);
+    return done;
 }
 
 namespace {
@@ -724,6 +899,32 @@ dstd::Result<dataframe::DataFrame> run_udf_batch(
         });
 }
 
+// `rows` nulls for the call `t`, of the type it gives for each input when it
+// has one.
+dataframe::Series null_call(const duql::Term& t, std::int64_t rows) {
+    const auto* c = std::get_if<duql::TCall>(&t.node);
+    if (!c || (c->fn != duql::Fn::Split && c->fn != duql::Fn::Keys))
+        return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
+    return null_cell(
+               dataframe::list_of(dataframe::scalar(dataframe::TypeId::String)))
+        .take(dstd::Vector<std::int64_t>(static_cast<std::size_t>(rows), 0));
+}
+
+// The call `t` over one batch. The type of a result with no value is a guess,
+// which the batches that have one must not meet.
+dataframe::Series batch_call(const duql::Term& t,
+                             dstd::Span<const dataframe::Series> values,
+                             dstd::Span<const dstd::String> keys,
+                             const dstd::Optional<dataframe::DataType>& type,
+                             std::int64_t rows) {
+    if (type) {
+        dataframe::Series out =
+            dataframe::query::call_column(t, values, keys, *type, rows);
+        if (rows == 0 || dataframe::has_value(out)) return out;
+    }
+    return null_call(t, rows);
+}
+
 // keys() or values() of the object `f` over the columns of one batch `f`
 // whose fields no plan typed: its struct column, else the columns under it.
 // The batch may hold columns under the object that the plan does not list.
@@ -748,35 +949,35 @@ dstd::Result<dataframe::DataFrame> batch_object_call(
     });
     // A list flattens its items under the same path as an object its
     // members, so a row that holds a list reads no keys.
-    const auto ls = std::find_if(have.begin(), have.end(), [&](const auto& c) {
-        return (c.type.id == dataframe::TypeId::List ||
-                c.type.id == dataframe::TypeId::LargeList) &&
-               (c.name == base || (args_fallback && c.name == in_args));
-    });
+    const std::int64_t mark = f.column_index(detail::list_mark_token(base));
+    const auto ls =
+        mark >= 0 ? have.begin() + mark
+                  : std::find_if(have.begin(), have.end(), [&](const auto& c) {
+                        return (c.type.id == dataframe::TypeId::List ||
+                                c.type.id == dataframe::TypeId::LargeList) &&
+                               (c.name == base ||
+                                (args_fallback && c.name == in_args));
+                    });
+    const std::int64_t off_lists =
+        ls == have.end() || f.num_rows() == 0
+            ? -1
+            : f.columns[ls - have.begin()].null_count();
+    const bool has_lists = off_lists >= 0 && off_lists < f.num_rows();
     const dstd::String prefix = object_prefix(have, base, args_fallback);
-    const bool has_members = detail::is_own_token(prefix);
-    const bool all_lists = !has_members && ls != have.end() &&
-                           f.columns[ls - have.begin()].null_count() == 0;
     if (st != have.end()) {
         for (const auto& x : st->type.fields) keys.emplace_back(x.name);
         args.push_back(
             dataframe::expr_col(static_cast<std::int32_t>(st - have.begin())));
         types.push_back(st->type);
-    } else if (!all_lists) {
-        if (auto done = keys_under(have, prefix, text, values, ls != have.end(),
-                                   keys, args, types);
+    } else if (off_lists != 0) {
+        if (auto done = keys_under(have, prefix, text, values, has_lists, keys,
+                                   args, types);
             !done)
             return done.error();
-        if (!has_members && ls != have.end()) {
-            const dataframe::Expr no_list =
-                dataframe::expr_is_null(dataframe::expr_col(
-                    static_cast<std::int32_t>(ls - have.begin())));
-            for (std::size_t k = 0; k < args.size(); ++k)
-                if (!dataframe::is_nested(types[k].id))
-                    args[k] = dataframe::expr_select(
-                        no_list, args[k],
-                        dataframe::expr_lit_null(types[k].id));
-        }
+        if (has_lists)
+            skip_lists(dataframe::expr_col(
+                           static_cast<std::int32_t>(ls - have.begin())),
+                       types, args);
     }
     auto called = dataframe::query::call_type(term, types);
     if (!called)
@@ -787,9 +988,7 @@ dstd::Result<dataframe::DataFrame> batch_object_call(
         std::move(f), name, args,
         [&](dstd::Vector<dataframe::Series>& got,
             std::int64_t rows) -> dstd::Result<dataframe::Series> {
-            if (!type)
-                return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
-            return dataframe::query::call_column(term, got, keys, *type, rows);
+            return batch_call(term, got, keys, type, rows);
         });
 }
 
@@ -831,10 +1030,9 @@ Status Applier::udf_call(const duql::TermRef& t, const duql::Term* term) {
         auto inferred = dataframe::infer_type(args.back(), types());
         if (!inferred) return inferred.error();
         arg_types.push_back(std::move(*inferred));
-        per_batch.push_back(arg_types.back().id == dataframe::TypeId::Unknown &&
-                            untyped(*a));
+        per_batch.push_back(is_open(arg_types.back()) && untyped(*a));
     }
-    const dstd::String name = "__duql_c_" + dstd::to_string(calls_++);
+    const dstd::String name = dstd::fmt<"[duql]c_{}">(calls_++);
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back({name, dataframe::scalar(dataframe::TypeId::Unknown)});
     next.back().call = &c;
@@ -923,6 +1121,10 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                                        keys, args, arg_types);
                      !done)
                 return done;
+            else if (c->fn == duql::Fn::Values &&
+                     std::any_of(arg_types.begin(), arg_types.end(),
+                                 [](const auto& a) { return is_open(a); }))
+                object = f;
         }
     } else {
         for (const auto* a : operands) {
@@ -939,20 +1141,20 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
             }
         }
     }
-    const dstd::String name = "__duql_c_" + dstd::to_string(calls_++);
+    const dstd::String name = dstd::fmt<"[duql]c_{}">(calls_++);
     auto mark = [&](dataframe::query::VectorColumn& col) {
         col.call = c;
         col.index = ix;
         col.list = ls;
     };
     if (object) {
-        // The first scan of a source types no field: each batch reads the
-        // object's keys from its own columns, as a typed plan reads them.
+        // A field has no type yet, as in the first scan of a source: each batch
+        // reads the object's keys from its own columns, as a typed plan does.
         dstd::Vector<dataframe::query::VectorColumn> next = cols_;
         next.push_back({name, dataframe::scalar(dataframe::TypeId::Unknown)});
         mark(next.back());
         map_rows(
-            [term, object, values = c->fn == duql::Fn::Values,
+            [t, term, object, values = c->fn == duql::Fn::Values,
              fb = schema_.args_fallback, text, name](
                 dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
                 return batch_object_call(*term, *object, values, fb, text, name,
@@ -965,15 +1167,14 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     // own operand columns, as a plan that declared them so would.
     dstd::Vector<bool> per_batch(operands.size(), false);
     for (std::size_t i = 0; i < operands.size() && i < arg_types.size(); ++i)
-        per_batch[i] = arg_types[i].id == dataframe::TypeId::Unknown &&
-                       untyped(*operands[i]);
+        per_batch[i] = is_open(arg_types[i]) && untyped(*operands[i]);
     if (std::find(per_batch.begin(), per_batch.end(), true) !=
         per_batch.end()) {
         dstd::Vector<dataframe::query::VectorColumn> next = cols_;
         next.push_back({name, dataframe::scalar(dataframe::TypeId::Unknown)});
         mark(next.back());
         map_rows(
-            [term, args, keys, arg_types, per_batch, text, name](
+            [t, term, args, keys, arg_types, per_batch, text, name](
                 dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
                 // Series*>
                 dstd::Vector<const dataframe::Series*> inputs;
@@ -984,20 +1185,27 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                     auto value = dataframe::eval(args[i], inputs);
                     if (!value) return value.error();
                     values.push_back(std::move(*value));
-                    if (per_batch[i]) types[i] = values.back().data_type();
+                    // An item with no value here takes the type of the others.
+                    if (per_batch[i])
+                        types[i] =
+                            std::holds_alternative<duql::TList>(term->node) &&
+                                    is_guess(values.back())
+                                ? dataframe::scalar(dataframe::TypeId::Unknown)
+                                : values.back().data_type();
                 }
+                const std::int64_t rows = f.num_rows();
                 auto called = dataframe::query::call_type(*term, types);
                 if (!called)
                     return common::make_error<"'{}': {}">(
                         common::ErrorCode::InvalidArgument, text,
                         called.error().message());
                 dstd::Optional<dataframe::DataType> type = *called;
-                const std::int64_t rows = f.num_rows();
+                if (std::holds_alternative<duql::TIndex>(term->node) &&
+                    has_no_items(values[0]))
+                    type.reset();
                 f.names.emplace_back(name);
-                f.columns.push_back(type ? dataframe::query::call_column(
-                                               *term, values, keys, *type, rows)
-                                         : dataframe::Series::nulls(
-                                               dataframe::TypeId::Bool, rows));
+                f.columns.push_back(
+                    batch_call(*term, values, keys, type, rows));
                 return f;
             },
             std::move(next), dstd::fmt<"call {} per batch = {}">(name, text));
@@ -1012,6 +1220,7 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
             !done)
             return done;
         cols_.back().type = dataframe::scalar(dataframe::TypeId::Unknown);
+        cols_.back().no_value = true;
         mark(cols_.back());
         return {};
     }
@@ -1033,13 +1242,6 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     return {};
 }
 
-Status Applier::ready(const dstd::SharedPtr<const detail::BuildStep>& step) {
-    if (!step) return {};
-    auto ran = step->run(dstd::nullopt);
-    if (!ran) return ran.error();
-    return {};
-}
-
 template <class Node>
 void Applier::map_query_column(
     const duql::TermRef& t, const Node* node,
@@ -1054,7 +1256,8 @@ void Applier::map_query_column(
         [t, node, run, in = std::move(in), name, step = step_,
          fb = schema_.args_fallback](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            if (auto bound = ready(step); !bound) return bound.error();
+            if (auto bound = detail::bind_lookups(step); !bound)
+                return bound.error();
             const auto typed = typed_by(in, f.columns);
             return with_computed(
                 std::move(f), name,
@@ -1084,7 +1287,7 @@ Status Applier::quantifier(const duql::TermRef& t, const duql::Term* term) {
             return refuse<
                 "'{}' reads '{}', whose elements mix types; only a scan "
                 "filter evaluates it">(duql::term_text(*term), f->base);
-    const dstd::String name = "__duql_q_" + dstd::to_string(quants_++);
+    const dstd::String name = "[duql]q_" + dstd::to_string(quants_++);
     dstd::Vector<dataframe::query::VectorColumn> in = term_columns();
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back(
@@ -1113,7 +1316,7 @@ dstd::Result<dstd::Vector<dstd::String>> Applier::key_columns(
         const duql::TermRef key(t, l.keys[k].get());
         auto column =
             source({"", key, duql::term_text(*key)},
-                   dstd::fmt<"__duql_lk{}_{}">(id, dstd::to_string(k)));
+                   dstd::fmt<"[duql]lk{}_{}">(id, dstd::to_string(k)));
         if (!column) return column.error();
         out.push_back(std::move(*column));
     }
@@ -1182,14 +1385,14 @@ Status Applier::join_lookup(const duql::TermRef& t, const duql::Term* term) {
     const auto* l = &std::get<duql::TLookup>(term->node);
     const dstd::Vector<dstd::String> before = names();
     const dstd::String id = dstd::to_string(lookups_++);
-    const dstd::String name = "__duql_l_" + id;
+    const dstd::String name = "[duql]l_" + id;
     auto keys = key_columns(t, *l, id);
     if (!keys) return keys.error();
     const dstd::Vector<dstd::String> left = std::move(*keys);
     dstd::Vector<dstd::String> right;
     bool memory = false;
     const bool in = l->kind == duql::LookupKind::In;
-    const dstd::String matched = "__duql_lm_" + id;
+    const dstd::String matched = "[duql]lm_" + id;
     auto joined_lazy =
         joined_side(*l, right, memory, in ? matched : dstd::String());
     if (!joined_lazy) return joined_lazy.error();
@@ -1313,7 +1516,7 @@ Status Applier::lookup(const duql::TermRef& t, const duql::Term* term) {
         else if (!cols.empty())
             type = side_type(l->side, cols.front().name);
     }
-    const dstd::String name = "__duql_l_" + dstd::to_string(lookups_++);
+    const dstd::String name = "[duql]l_" + dstd::to_string(lookups_++);
     dstd::Vector<dataframe::query::VectorColumn> in = term_columns();
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back({name, type, false, false, nullptr, l});
@@ -1360,7 +1563,7 @@ Status Applier::key_parts(dstd::Span<const duql::PipelineItem> keys,
                           dstd::Vector<dstd::String>& part,
                           dstd::String& text) {
     for (std::size_t k = 0; k < keys.size(); ++k) {
-        auto column = source(keys[k], dstd::fmt<"__duql_part_{}">(k));
+        auto column = source(keys[k], dstd::fmt<"[duql]part_{}">(k));
         if (!column) return column.error();
         part.push_back(std::move(*column));
         if (!text.empty()) text += ", ";
@@ -1388,7 +1591,7 @@ Status Applier::project(dstd::Span<const duql::PipelineItem> items) {
     dstd::Vector<dstd::String> sources;
     dstd::Vector<dstd::String> final_names;
     for (std::size_t i = 0; i < items.size(); ++i) {
-        const dstd::String tmp = "__duql_" + dstd::to_string(i);
+        const dstd::String tmp = "[duql]" + dstd::to_string(i);
         auto found = source(items[i], tmp);
         if (!found) return found.error();
         dstd::String from = std::move(*found);
@@ -1492,18 +1695,8 @@ Status Applier::stage(const duql::PipelineDistinct& d) {
     // The rows are compared on the columns they show and on the fields that
     // later stages name, up to one that sets the columns anew. The first row
     // keeps the other hidden columns, which a pivot can have as keys.
-    const auto sets_columns = [](const duql::PipelineStage& stage) {
-        const auto* distinct = std::get_if<duql::PipelineDistinct>(&stage);
-        return std::holds_alternative<duql::PipelineSelect>(stage) ||
-               std::holds_alternative<duql::PipelineGroup>(stage) ||
-               std::holds_alternative<duql::PipelinePivot>(stage) ||
-               std::holds_alternative<duql::PipelineCallTree>(stage) ||
-               (distinct && !distinct->items.empty());
-    };
-    const auto last = std::find_if(later_.begin(), later_.end(), sets_columns);
     const Reads read = referenced_fields(
-        dstd::Span<const duql::PipelineStage>(
-            later_.begin(), last == later_.end() ? last : last + 1),
+        readers_after(later_),
         [&](const duql::PipelineStage& stage) {
             const auto* l = std::get_if<duql::PipelineLookup>(&stage);
             return l ? lookup_columns(ctx_, *l, schema_.args_fallback)
@@ -1544,7 +1737,7 @@ dstd::Result<Applier::SortColumns> Applier::sort_columns(
         const auto& key = keys[k];
         dstd::String name = dstd::String(key.key.name);
         if (!index(name)) {
-            name = dstd::fmt<"__duql_sort_{}">(k);
+            name = dstd::fmt<"[duql]sort_{}">(k);
             auto compiled = compile(key.key.term, dstd::String(key.key.text));
             if (!compiled) return compiled.error();
             if (auto done =
@@ -1553,7 +1746,7 @@ dstd::Result<Applier::SortColumns> Applier::sort_columns(
                 return done.error();
         }
         if (key.nulls_first) {
-            dstd::String flag = dstd::fmt<"__duql_nulls_{}">(k);
+            dstd::String flag = dstd::fmt<"[duql]nulls_{}">(k);
             if (auto done =
                     with_column(flag, dataframe::expr_is_null(col(name)),
                                 dstd::fmt<"{} is null">(key.key.text));
@@ -1606,7 +1799,7 @@ Status Applier::stage(const duql::PipelineTakeBy& t) {
         if (auto done = sort(t.order); !done) return done;
     dstd::Vector<dstd::String> keys;
     for (std::size_t k = 0; k < t.keys.size(); ++k) {
-        auto column = source(t.keys[k], dstd::fmt<"__duql_by_{}">(k));
+        auto column = source(t.keys[k], dstd::fmt<"[duql]by_{}">(k));
         if (!column) return column.error();
         keys.push_back(std::move(*column));
     }

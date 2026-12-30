@@ -160,6 +160,70 @@ def test_pivot_matches_python(tv, frame, values):
         assert got[f"n.{v}"] == [int(counts[k]) if k in counts else None for k in keys]
 
 
+KEPT = "group tid { g0 = count(), w = max(dur) } | pivot tid in [0, 45] { g = sum(w) }"
+
+
+def test_a_label_names_a_pivot_column_beside_a_kept_one(tv, frame):
+    top = int(frame[frame["tid"] == 0]["dur"].max())
+    again = KEPT + " | pivot g0 in [45 as zz] { g = max(g.0) }"
+    assert _table(tv, again) == {"g.45": [None], "zz": [top]}
+    assert _table(tv, again + " | select zz") == {"zz": [top]}
+
+
+def test_a_pivot_keeps_a_column_that_has_the_name_of_an_aggregate(tv):
+    got = _table(
+        tv,
+        "group name, tid { n = count(), m = min(tid) } | select name, n, m, tid"
+        " | pivot tid in [0, 1 as one] { n = sum(m), k = count() }",
+    )
+    assert list(got) == ["name", "n", "n.0", "n_one", "k.0", "k_one"]
+
+
+@pytest.mark.parametrize(
+    "program, twin",
+    [
+        ("select name, tid, dur | pivot tid in [0, 0] { n = sum(dur) }", "n.0"),
+        ("select name, tid, dur | pivot tid in [0 as a, 1 as a] { n = sum(dur) }", "a"),
+        ("select name, tid, dur | pivot tid in [0 as name] { n = sum(dur) }", "name"),
+        (KEPT + " | pivot g0 in [45] { g = max(g.0) }", "g.45"),
+        (KEPT + " | pivot g0 { g = max(g.0) }", "g.45"),
+    ],
+)
+def test_two_pivot_columns_with_one_name_are_an_error(tv, program, twin):
+    with pytest.raises(dftu.errors.DFTUtilsValueError, match=f"two columns named '{twin}'"):
+        tv.duql(program).collect()
+
+
+def _pivot(tmp_path, rows, program):
+    path = tmp_path / "t.pfw.gz"
+    with gzip.open(path, "wt") as out:
+        for i, args in enumerate(rows):
+            event = {"name": "n", "cat": "c", "ph": "X", "pid": 1, "tid": 1, "ts": i, "dur": 1}
+            out.write(json.dumps(event | {"args": args}) + "\n")
+    return dftu.trace.TraceViewer(str(path)).duql(program).collect().to_arrow().to_pydict()
+
+
+def test_a_pivot_tells_null_from_the_text_null(tmp_path):
+    rows = [{"k": "null", "z": 0}, {"k": "null", "z": 1}, {"k": None, "z": 0}]
+    values = 'select k = args.k | pivot k in [null as missing, "null" as text] { a = count() }'
+    assert _pivot(tmp_path, rows, values) == {"missing": [1], "text": [2]}
+    kept = "select k = args.k, z = args.z | pivot z in [0, 1] { a = count() }"
+    assert _pivot(tmp_path, rows, kept) == {"k": ["null", None], "a.0": [1, 1], "a.1": [1, None]}
+    with pytest.raises(dftu.errors.DFTUtilsValueError, match="two columns named 'a.null'"):
+        _pivot(tmp_path, rows, "select k = args.k | pivot k { a = count() }")
+
+
+def test_a_pivot_keeps_a_column_that_has_a_name_of_the_plan(tmp_path):
+    rows = [{"k": "a", "__duql_pivot_0": 5}, {"k": "b", "__duql_pivot_0": 5}]
+    got = _pivot(
+        tmp_path,
+        rows,
+        "select k = args.k, args.__duql_pivot_0, __duql_pivot = 6"
+        ' | pivot k in ["a", "b"] { a = count() }',
+    )
+    assert got == {"__duql_pivot_0": [5], "__duql_pivot": [6], "a.a": [1], "a.b": [1]}
+
+
 def test_open_pivot_is_the_last_stage(tv):
     with pytest.raises(dftu.errors.DFTUtilsValueError, match="in"):
         tv.duql("pivot metric { n = count() } | take 1")

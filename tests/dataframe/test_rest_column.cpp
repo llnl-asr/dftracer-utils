@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>
+#include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -378,10 +379,13 @@ TEST_SUITE("rest column") {
 
     TEST_CASE("a select that names the rest column keeps it") {
         check_same(
-            run(rest_scan().select({"b", "a", "__rest"}).sort_by("a")),
+            run(rest_scan()
+                    .select({"b", "a", dstd::String(REST_COLUMN)})
+                    .sort_by("a")),
             run(declared_scan().select({"b", "a", "x", "y"}).sort_by("a")));
-        CHECK(rest_scan().select({"b", "a", "__rest"}).schema() ==
-              Names{"b", "a"});
+        CHECK(rest_scan()
+                  .select({"b", "a", dstd::String(REST_COLUMN)})
+                  .schema() == Names{"b", "a"});
     }
 
     TEST_CASE("a derived column keeps its position for later ops") {
@@ -760,5 +764,15 @@ TEST_SUITE("rest column") {
                    run(source(morsels()).unique()));
         // A subset keys on the subset.
         CHECK(run(indexed.drop_duplicates({"b"})).num_rows() == 2);
+    }
+
+    TEST_CASE("a column that a schema names twice is one column of its rows") {
+        const LazyFrame twice =
+            LazyFrame::scan(dstd::make_shared<RightSource>(
+                                plain_parts(), Names{"a", "b", "a"}))
+                .with_column("c", col(0) + col(2));
+        const DataFrame out = run(twice.sort_by("b"));
+        CHECK(column(out, "b") == dstd::Vector<dstd::String>{"5", "6", "7"});
+        CHECK(column(out, "c") == dstd::Vector<dstd::String>{"4", "2", "6"});
     }
 }

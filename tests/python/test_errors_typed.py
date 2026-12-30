@@ -9,6 +9,7 @@ import pytest
 
 import dftracer.utils as dft
 from dftracer.utils import dftracer_utils_ext as ext
+from dftracer.utils import duql
 from dftracer.utils.errors import (
     DFTUtilsDuqlError,
     DFTUtilsError,
@@ -61,6 +62,38 @@ def test_eager_and_lazy_unknown_column_agree():
 def test_duql_parse_error_raises_duql_class():
     with pytest.raises(DFTUtilsDuqlError):
         ext.DataFrame.query(_frame(), "(((")
+
+
+@pytest.mark.parametrize(
+    "program, message",
+    [
+        ('where name == "\u00e9\U0001f600" and \u00e9', "Unexpected character '\u00e9'"),
+        ("where \u20ac", "Unexpected character '\u20ac'"),
+        ('where name == "\u00e9', "Unterminated string literal"),
+        ('derive t = format_time(as_time(1, "s"), "%\u00e9")', "directive '%\u00e9'"),
+    ],
+)
+def test_a_program_error_shows_letters_past_ascii(program, message):
+    with pytest.raises(DFTUtilsError) as raised:
+        dft.trace.TraceViewer("t.pfw.gz").duql(program).collect()
+    assert message in str(raised.value)
+    assert program in str(raised.value)
+
+
+def test_the_mark_of_a_program_error_counts_letters():
+    with pytest.raises(DFTUtilsError) as raised:
+        dft.trace.TraceViewer("t.pfw.gz").duql('where name == "\u00e9\u20ac" and !').collect()
+    line, mark = str(raised.value).split("\n")[1:3]
+    assert line[len(mark) - 1] == "!"
+
+
+def test_an_error_shows_bytes_that_are_no_text(tmp_path):
+    macros = tmp_path / "m.duql"
+    macros.write_bytes(b'def f(x) = x == "\xe9" \xff;\n')
+    with pytest.raises(DFTUtilsError) as raised:
+        duql.load_path(str(macros))
+    assert "Unexpected character '\\xff'" in str(raised.value)
+    assert 'x == "\\xe9" \\xff' in str(raised.value)
 
 
 def test_missing_gz_path_raises_indexer_class(tmp_path):

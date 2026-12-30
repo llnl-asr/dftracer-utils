@@ -120,6 +120,113 @@ TEST_CASE("a null in the first key and one in the second stay two groups") {
     CHECK(dftu_utils_test::ok(g.finish({"a", "b"})).num_rows() == 2);
 }
 
+TEST_CASE("extremes order bools before numbers and numbers before text") {
+    dataframe::query::FoldAgg lo;
+    lo.in = lo.by = 1;
+    lo.op = dataframe::query::FoldOp::Argmin;
+    lo.type = dataframe::scalar(dataframe::TypeId::Unknown);
+    auto hi = lo;
+    hi.op = dataframe::query::FoldOp::Argmax;
+    dataframe::query::GroupFold g({dataframe::scalar(dataframe::TypeId::Int64)},
+                                  {lo, hi});
+    dftu_utils_test::ok(
+        g.add(batch(ints({0, 0, 0, 1, 1}),
+                    strs({"-3", "true", "\"0\"", "1", "false"}).as_json())));
+    const auto out = dftu_utils_test::ok(g.finish({"k", "lo", "hi"}));
+    REQUIRE(out.num_rows() == 2);
+    CHECK(out.columns[1].string_at(0) == "true");
+    CHECK(out.columns[1].string_at(1) == "false");
+    CHECK(out.columns[2].string_at(0) == "\"0\"");
+    CHECK(out.columns[2].string_at(1) == "1");
+}
+
+TEST_CASE("an extreme without a winner keeps the input type") {
+    dataframe::query::FoldAgg lo;
+    lo.in = lo.by = 1;
+    lo.op = dataframe::query::FoldOp::Argmin;
+    lo.type = dataframe::scalar(dataframe::TypeId::Unknown);
+    dataframe::query::GroupFold g({dataframe::scalar(dataframe::TypeId::Int64)},
+                                  {lo});
+    const auto type = dataframe::TypeId::Float64;
+    dftu_utils_test::ok(
+        g.add(batch(ints({0}), dataframe::Series::nulls(type, 1))));
+    const auto out = dftu_utils_test::ok(g.finish({"k", "lo"}));
+    REQUIRE(out.num_rows() == 1);
+    CHECK(out.columns[1].type() == type);
+    CHECK(out.columns[1].is_null(0));
+}
+
+TEST_CASE("an incompatible arg_min result names its column") {
+    dataframe::query::FoldAgg lo;
+    lo.in = 1;
+    lo.by = 0;
+    lo.op = dataframe::query::FoldOp::Argmin;
+    lo.type = dataframe::scalar(dataframe::TypeId::Unknown);
+    dataframe::query::GroupFold g({dataframe::scalar(dataframe::TypeId::Int64)},
+                                  {lo});
+    dftu_utils_test::ok(g.add(batch(ints({0}), ints({1}))));
+    const std::int32_t offsets[] = {0, 1};
+    dftu_utils_test::ok(
+        g.add(batch(ints({1}), dataframe::Series::list(offsets, ints({2})))));
+    const auto out = g.finish({"k", "chosen"});
+    REQUIRE_FALSE(out.has_value());
+    CHECK(out.error().message().find("'chosen'") != dstd::StringView::npos);
+}
+
+TEST_CASE("wide text extremes compare the whole value") {
+    dataframe::query::FoldAgg lo;
+    lo.in = lo.by = 1;
+    lo.op = dataframe::query::FoldOp::Argmin;
+    const auto type = dataframe::TypeId::LargeString;
+    lo.type = dataframe::scalar(type);
+    dataframe::query::GroupFold g({dataframe::scalar(dataframe::TypeId::Int64)},
+                                  {lo});
+    dftu_utils_test::ok(
+        g.add(batch(ints({0, 0}), strs({"z", "a"}).cast(type))));
+    const auto out = dftu_utils_test::ok(g.finish({"k", "lo"}));
+    REQUIRE(out.columns[1].type() == type);
+    CHECK(out.columns[1].string_at(0) == "a");
+}
+
+TEST_CASE("extremes skip NaN and leave an all-NaN group null") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double values[] = {nan, nan, 3.5, -1.5, nan};
+    dataframe::query::FoldAgg lo;
+    lo.in = lo.by = 1;
+    lo.op = dataframe::query::FoldOp::Argmin;
+    lo.type = dataframe::scalar(dataframe::TypeId::Float64);
+    auto hi = lo;
+    hi.op = dataframe::query::FoldOp::Argmax;
+    dataframe::query::GroupFold g({dataframe::scalar(dataframe::TypeId::Int64)},
+                                  {lo, hi});
+    dftu_utils_test::ok(g.add(
+        batch(ints({0, 1, 0, 0, 0}), dataframe::Series::flat_f64(values, 5))));
+    const auto out = dftu_utils_test::ok(g.finish({"k", "lo", "hi"}));
+    REQUIRE(out.num_rows() == 2);
+    CHECK(out.columns[1].data<double>()[0] == -1.5);
+    CHECK(out.columns[2].data<double>()[0] == 3.5);
+    CHECK(out.columns[1].is_null(1));
+    CHECK(out.columns[2].is_null(1));
+}
+
+TEST_CASE("arg_max skips NaN and compares an integer with a double exactly") {
+    dataframe::query::FoldAgg hi;
+    hi.in = 0;
+    hi.by = 1;
+    hi.op = dataframe::query::FoldOp::Argmax;
+    hi.type = dataframe::scalar(dataframe::TypeId::Int64);
+    dataframe::query::GroupFold g({}, {hi});
+    constexpr std::int64_t edge = std::int64_t{1} << 53;
+    const double by[] = {std::numeric_limits<double>::quiet_NaN(),
+                         static_cast<double>(edge)};
+    dftu_utils_test::ok(
+        g.add(batch(ints({1, 2}), dataframe::Series::flat_f64(by, 2))));
+    dftu_utils_test::ok(g.add(batch(ints({3}), ints({edge + 1}))));
+    const auto out = dftu_utils_test::ok(g.finish({"winner"}));
+    REQUIRE(out.num_rows() == 1);
+    CHECK(out.columns[0].data<std::int64_t>()[0] == 3);
+}
+
 TEST_CASE("a float key groups every NaN together and -0.0 with 0.0") {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double keys[] = {nan, -0.0, 0.0, -nan, 1.5, nan};

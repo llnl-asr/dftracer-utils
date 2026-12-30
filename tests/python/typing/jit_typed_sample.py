@@ -12,7 +12,7 @@ from typing import Callable, DefaultDict, Dict, List, Optional, Set, Tuple, Type
 
 from typing_extensions import assert_type
 
-from dftracer.utils import DataFrame, Expr, jit
+from dftracer.utils import Expr, jit
 from dftracer.utils.jit import (
     ApproxTopK,
     ArgMax,
@@ -255,7 +255,7 @@ class BatchFold:
     total = jit.sum()
 
     @jit.each_batch
-    def step(self, df: DataFrame) -> None:
+    def step(self, df: jit.Frame) -> None:
         self.total += df["dur"].sum()
 
 

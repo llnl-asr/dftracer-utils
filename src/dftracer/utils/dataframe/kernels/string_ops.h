@@ -28,12 +28,23 @@ Series str_pattern(const Series& v, const duql::CompiledPattern& p);
 Series str_regex_replace(const Series& v, const duql::CompiledPattern& p,
                          const duql::Substitution& sub);
 
-/// Whether `pattern` is a regex with at least `group` capture groups, as
-/// dftu_series_str_extract needs; the op returns no column for any other.
-bool str_extract_accepts(dstd::StringView pattern, std::int64_t group);
+/// Whether `pattern` is a regex for a column of type @p type with at least
+/// `group` capture groups, as dftu_series_str_extract needs; the op returns no
+/// column for any other.
+bool str_extract_accepts(TypeId type, dstd::StringView pattern,
+                         std::int64_t group);
+
+/// Whether `fill` is one character of a column of type @p type, as
+/// dftu_series_str_pad needs: one byte for a Binary column.
+bool str_pad_accepts(TypeId type, dstd::StringView fill);
+
+/// The ASCII maps of duql's lower(), upper() and trim(): `op` is AsciiLower,
+/// AsciiUpper or AsciiStrip. NULL for a column that is not a string.
+dftu_series* str_ascii_map(const dftu_series* v, StrMapOp op);
 
 /// Each row of a String column with @p piece before it (@p before) or after
-/// it; a null row stays null. Invalid for a column that is not a string.
+/// it; a null row stays null, and a Binary column stays Binary. Invalid for a
+/// column that is not a string.
 Series str_affix(const Series& v, dstd::StringView piece, bool before);
 
 }  // namespace dftracer::utils::dataframe

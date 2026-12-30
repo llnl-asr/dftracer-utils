@@ -416,3 +416,42 @@ TEST_CASE("a statistic of text is no number") {
               dstd::StringView::npos);
     }
 }
+
+TEST_CASE("integer sums test the final value against the result type") {
+    constexpr auto TOP = std::numeric_limits<std::int64_t>::max();
+    constexpr auto LOW = std::numeric_limits<std::int64_t>::min();
+    CHECK(dftu_utils_test::ok(i64({TOP, 1}).sum()).tag() ==
+          DFTU_SCALAR_TAG_NULL);
+    CHECK(dftu_utils_test::ok(i64({LOW, -1}).sum()).tag() ==
+          DFTU_SCALAR_TAG_NULL);
+    CHECK(dftu_utils_test::ok(i64({TOP, 1, -1}).sum()).i64() == TOP);
+    const std::uint64_t cells[] = {std::numeric_limits<std::uint64_t>::max(),
+                                   1};
+    const auto s = dataframe::Series::flat(dataframe::TypeId::Uint64, cells, 2);
+    CHECK(dftu_utils_test::ok(s.sum()).tag() == DFTU_SCALAR_TAG_NULL);
+}
+
+TEST_CASE("population shape needs spread but no sample correction") {
+    const auto pair = i64({1, 2});
+    CHECK(pair.skewness() == doctest::Approx(0.0));
+    CHECK(pair.kurtosis() == doctest::Approx(-2.0));
+    const auto same = i64({3, 3, 3, 3});
+    CHECK(std::isnan(same.skewness()));
+    CHECK(std::isnan(same.kurtosis()));
+}
+
+TEST_CASE("a chunk may overflow before the final sum fits") {
+    constexpr auto TOP = std::numeric_limits<std::int64_t>::max();
+    CHECK(dftu_utils_test::ok(twice(i64({TOP})).sum()).tag() ==
+          DFTU_SCALAR_TAG_NULL);
+    dstd::Vector<dataframe::Series> parts;
+    parts.push_back(i64({TOP, 1}));
+    parts.push_back(i64({-1}));
+    const auto restored =
+        dftu_utils_test::ok(dataframe::chunked_column(std::move(parts)));
+    CHECK(dftu_utils_test::ok(restored.sum()).i64() == TOP);
+    const std::int64_t ticks[] = {TOP, 1};
+    const auto duration =
+        dataframe::Series::flat(dataframe::TypeId::Duration, ticks, 2);
+    CHECK(dftu_utils_test::ok(duration.sum()).tag() == DFTU_SCALAR_TAG_NULL);
+}

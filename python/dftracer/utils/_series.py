@@ -319,6 +319,11 @@ _NORM_FORMS: dict[str, int] = {"NFC": 0, "NFKC": 1, "NFD": 2, "NFKD": 3}
 _WRAP_FLAG_BITS = (1, 2, 4, 8, 16)
 
 
+def any_case_regex(pat: str, regex: bool) -> str:
+    """The regex that finds ``pat``, a regex or a text, in any case."""
+    return "(?i)" + (pat if regex else re.escape(pat))
+
+
 def norm_form_code(form: str) -> int:
     code = _NORM_FORMS.get(form) if isinstance(form, str) else None
     if code is None:
@@ -907,9 +912,26 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         integer-truncating kernel is ``ops.series.div``."""
         return self / other
 
-    def add(self, other: _SeriesOrScalar) -> Series:
-        """``self + other``; ``other`` is a Series or a scalar."""
-        return self + other
+    def add(
+        self, other: _SeriesOrScalar | None, *, fill_value: int | float | None = None
+    ) -> Series:
+        """Add a Series or scalar. After label alignment, ``fill_value``
+        replaces a missing operand where the other operand is present."""
+        if other is None:
+            if fill_value is None:
+                raise TypeError("Series.add requires fill_value for a None operand")
+            return self + fill_value
+        if fill_value is None:
+            return self + other
+        if isinstance(other, float) and math.isnan(other):
+            return self + fill_value
+        if not isinstance(other, Series):
+            return self.fillna(fill_value) + other
+        left, right = self.align(other)
+        assert isinstance(right, Series)
+        return left.where(left.notna() | right.isna(), fill_value) + right.where(
+            right.notna() | left.isna(), fill_value
+        )
 
     def sub(self, other: _SeriesOrScalar) -> Series:
         """``self - other``; ``other`` is a Series or a scalar."""
@@ -2280,17 +2302,18 @@ class _StrAccessor(_ext.StrAccessor):
         """Whether each value contains ``pat``: a regex search by default (the
         pandas and Polars default), the substring kernel with ``regex=False``
         or ``literal=True``. ``na`` replaces a null result. ``flags`` has no
-        kernel."""
+        kernel. ``case=False`` ignores the case of the letters of all languages,
+        by one rule for both forms."""
         if literal is not None:
             regex = not literal
         if flags:
             raise NotImplementedError("contains(flags=...) has no kernel")
-        if regex:
-            out = self._s.str_search(pat if case else "(?i)" + pat)
-        elif case:
-            out = self._s.str_contains(pat)
+        if not case:
+            out = self._s.str_search(any_case_regex(pat, regex))
+        elif regex:
+            out = self._s.str_search(pat)
         else:
-            out = self._s.to_lowercase().str_contains(pat.lower())
+            out = self._s.str_contains(pat)
         return out if na is None else out.fill_null(na)
 
     def match(self, pat: str) -> Series[bool]:
@@ -2381,14 +2404,18 @@ class _StrAccessor(_ext.StrAccessor):
         return self._s.str_extract(pat, group)
 
     # polars
+    def count_matches(self, pat: str, *, literal: bool = False) -> Series[int]:
+        """The non-overlapping matches of the regex ``pat`` in each value (the
+        Polars default) or, with ``literal=True``, of the text ``pat``."""
+        return self._s.str_count(pat) if literal else self._s.str_count_matches(pat)
+
     def pad_start(self, width: int, fill: str = " ") -> Series[builtins.str]:
         return self._s.str_pad_start(width, fill)
 
     def pad_end(self, width: int, fill: str = " ") -> Series[builtins.str]:
         return self._s.str_pad_end(width, fill)
 
-    # pandas, the rest of the surface (ASCII; a byte outside ASCII is left as
-    # it is by the case forms and fails the character classes).
+    # pandas, the rest of the surface, over the letters of all languages.
     def capitalize(self) -> Series[builtins.str]:
         return self._s.str_case(0)
 
@@ -2401,6 +2428,10 @@ class _StrAccessor(_ext.StrAccessor):
 
     def swapcase(self) -> Series[builtins.str]:
         return self._s.str_case(2)
+
+    def casefold(self) -> Series[builtins.str]:
+        """The form to compare without case, as ``str.casefold``."""
+        return self._s.str_case(3)
 
     def isalnum(self) -> Series[bool]:
         return self._s.str_is(0)
@@ -2461,6 +2492,7 @@ class _StrAccessor(_ext.StrAccessor):
         return out
 
     def rindex(self, sub: str) -> Series[int]:
+        """As :meth:`rfind`, raising like :meth:`index`."""
         out = self._s.str_rfind(sub)
         if out.eq(-1).any():
             raise ValueError(f"rindex: substring {sub!r} not found in every row")
@@ -2536,8 +2568,6 @@ class _StrAccessor(_ext.StrAccessor):
         the row), then one per capture group, named as in ``pat`` or
         ``"0"``, ``"1"``, ...  Rows without a match are left out (pandas
         ``str.extractall`` with its index as columns)."""
-        import re
-
         from ._dataframe import DataFrame
 
         rx = re.compile(pat)
@@ -2545,16 +2575,21 @@ class _StrAccessor(_ext.StrAccessor):
             raise ValueError("extractall: the pattern has no capture group")
         names = {i: n for n, i in rx.groupindex.items()}
         labels = [names.get(g, str(g - 1)) for g in range(1, rx.groups + 1)]
-        found = DataFrame.from_dict({"m": self._s.str_findall(pat)})
-        rows = found.with_row_index("row").explode("m")
-        rows = rows[rows["m"].is_not_null()]
+
+        def pieces(group: int) -> DataFrame:
+            found = DataFrame.from_dict({"m": self._s.str_findall(pat, group)})
+            return found.with_row_index("row").explode("m")
+
+        rows = pieces(0)
+        hit = rows["m"].is_not_null()
+        rows = rows[hit]
         if len(rows) == 0:
             ints = {c: Series.from_list([], dtype=DType.INT64) for c in ["row", "match"]}
-            text = {c: Series.from_list([], dtype=DType.STRING) for c in labels}
+            text = {c: Series.from_list([], dtype=rows["m"].dtype) for c in labels}
             return DataFrame.from_dict({**ints, **text})
         rows = rows.assign(match=rows.groupby("row", as_index=False).cumcount()["cumcount"])
-        m = rows["m"]
-        groups = {c: _StrAccessor(m).extract(pat, g) for g, c in enumerate(labels, 1)}
+        # As pandas, an empty group is null.
+        groups = {c: pieces(g)[hit]["m"].str_extract("(?s).+", 0) for g, c in enumerate(labels, 1)}
         return DataFrame.from_dict({"row": rows["row"], "match": rows["match"], **groups})
 
     def partition(self, sep: str = " ", expand: bool = True) -> Series | DataFrame:
@@ -2587,8 +2622,8 @@ class _StrAccessor(_ext.StrAccessor):
         s = self._s
         if s.dtype == DType.LIST:
             return s.list_get(i)
-        nulls = Series.from_list([None] * len(s), dtype=DType.STRING)
         piece = s.str_slice_stop(i, _STR_END if i in (-1, _STR_END) else i + 1)
+        nulls = Series.from_list([None] * len(s), dtype=piece.dtype)
         return piece.where(s.str_len_chars().gt(-(i + 1) if i < 0 else i), nulls)
 
     def slice_replace(

@@ -1867,6 +1867,9 @@ dstd::Result<void> GzipIndexer::check_arguments(dstd::PathView gz_path,
             trace::index::store::IndexerErrorKind::InvalidArgument,
             "ckpt_size must be greater than 0");
     }
+#if DFTRACER_UTILS_TEST_PROBES
+    if (auto* probe = g_archive_checked_probe.load()) probe(gz_path);
+#endif
     return {};
 }
 
@@ -1881,7 +1884,9 @@ GzipIndexer::GzipIndexer(dstd::Path gz_path, dstd::Path idx_path,
       cached_max_bytes_(0),
       cached_line_count_(0),
       cached_checkpoint_size_(0) {
-    if (!check_arguments(gz_path_, ckpt_size_))
+    // Only the arguments are invariant. A file can disappear after the
+    // factory checked it. The build or rebuild check reports that error.
+    if (gz_path_.empty() || ckpt_size_ == 0)
         dstd::fatal("GzipIndexer: the arguments were not checked");
     open();
 }
@@ -1944,7 +1949,8 @@ GzipIndexer::try_build_async() const {
         if (!*stale) co_return dstd::Result<void>{};
     }
 
-    const std::time_t mtime = fileio::get_file_modification_time(gz_path_);
+    const auto mtime = dstd::fs::mtime_ns(gz_path_);
+    if (!mtime) co_return mtime.error();
     const auto hash = fileio::calculate_file_hash(gz_path_);
     if (!hash) co_return hash.error();
     const std::uint64_t bytes = fileio::file_size_bytes(gz_path_);
@@ -1964,12 +1970,11 @@ GzipIndexer::try_build_async() const {
     {
         auto opened = trace::index::Index::open(index_path_);
         auto build =
-            opened ? opened->build(
-                         logical,
-                         trace::index::SourceStat{
-                             static_cast<std::uint64_t>(mtime), bytes, *hash})
-                   : dstd::Expected<trace::index::FileBuild, dstd::Error>(
-                         dstd::Unexpected<dstd::Error>(opened.error()));
+            opened
+                ? opened->build(logical,
+                                trace::index::SourceStat{*mtime, bytes, *hash})
+                : dstd::Expected<trace::index::FileBuild, dstd::Error>(
+                      dstd::Unexpected<dstd::Error>(opened.error()));
         dstd::Expected<void, dstd::Error> committed = {};
         if (build) {
             persist_gzip_index_artifacts(*build, *artifacts);
@@ -2070,14 +2075,14 @@ dstd::Result<bool> GzipIndexer::need_rebuild() const {
         trace::index::SourceStat now;
         dftracer::utils::common::InputFileStat st;
         if (common::stat_input(gz_path_, st)) {
-            now.mtime = static_cast<std::uint64_t>(st.mtime);
+            now.mtime = static_cast<std::uint64_t>(st.mtime_ns);
             now.size = st.size;
         }
         if (snapshot.freshness(gz_path_logical_path_, now) !=
             trace::index::Freshness::Current) {
             return true;
         }
-        // The stat check misses a same-size rewrite within one mtime second.
+        // A writer can restore the old timestamp after a same-size rewrite.
         const auto stored_hash = trace::index::file_hash(snapshot, *file);
         if (!stored_hash) {
             return true;

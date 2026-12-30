@@ -695,7 +695,7 @@ static dstd::Result<bool> has_current_entry(
     common::InputFileStat now;
     return *held && common::stat_input(path, now) &&
            snapshot.freshness(
-               logical, {static_cast<std::uint64_t>(now.mtime), now.size}) ==
+               logical, {static_cast<std::uint64_t>(now.mtime_ns), now.size}) ==
                trace::index::Freshness::Current;
 }
 
@@ -934,7 +934,8 @@ dstd::Optional<int> ViewRun::probe_duql() {
     // duql types fields from the index catalog, so a missing index is built
     // before the query compiles. A distributed aggregation builds its shards'
     // indexes itself.
-    if (!no_auto_index && !aggregate && !counters && !fg_mode) {
+    if (!no_auto_index && !cli->explain && !aggregate && !counters &&
+        !fg_mode) {
         auto refreshed = cli::run_on_pool(
             "dftracer_view index", cli->runtime_args,
             [&](coro::Scope&) -> coro::CoroTask<dstd::Result<void>> {

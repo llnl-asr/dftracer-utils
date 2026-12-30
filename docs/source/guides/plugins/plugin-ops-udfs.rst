@@ -326,14 +326,16 @@ Python calls a UDAF from ``group_by(...).agg``.
      - Gives an ``Agg`` that takes ``.alias(...)`` or a keyword name.
        The output column is ``<name>_<column>`` by default.
    * - Each argument
-     - Must be a bare column.
+     - A column or a computed value, such as ``dft.col("dur") / 1000``.
    * - A wrong argument count
      - Raises ``TypeError``.
    * - A failure in the UDAF
      - Raises ``ValueError``.
-   * - ``LazyFrame.group_by`` and ``group_by_dynamic`` (lazy and eager)
-     - Take the same ``Agg``.
-       Their arguments must be bare columns, or they raise ``ValueError``.
+   * - ``LazyFrame.group_by``
+     - Takes the same ``Agg``.
+   * - ``group_by_dynamic`` (lazy and eager)
+     - Takes the same ``Agg``.
+       Its arguments must be bare columns, or it raises ``ValueError``.
 
 The group-by finds the UDAF by name when it runs, so the plugin must still be loaded then.
 

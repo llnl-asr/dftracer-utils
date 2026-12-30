@@ -5,7 +5,9 @@
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/utf8.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,6 +31,23 @@ constexpr std::int64_t floor_div(std::int64_t a, std::int64_t b) {
 
 constexpr std::int64_t floor_mod(std::int64_t a, std::int64_t b) {
     return a - floor_div(a, b) * b;
+}
+
+// The origin is the offset in [0, width).
+// An interval can end beyond INT64_MAX while its last bucket still fits.
+inline CalendarWide time_bucket_start(std::uint64_t time, std::int64_t width,
+                                      std::int64_t origin, double scale) {
+    if (scale == 1.0) {
+        const auto w = static_cast<std::uint64_t>(width);
+        const auto offset = static_cast<std::uint64_t>(origin);
+        if (time < offset) return static_cast<CalendarWide>(offset) - w;
+        return time - (time - offset) % w;
+    }
+    const double relative =
+        static_cast<double>(time) * scale - static_cast<double>(origin);
+    const double q = std::floor(relative / static_cast<double>(width));
+    if (!(q >= -0x1p63 && q < 0x1p64)) return CalendarWide{1} << 64;
+    return static_cast<CalendarWide>(q) * width + origin;
 }
 
 struct CivilDate {
@@ -256,7 +275,8 @@ inline dstd::StringView invalid_time_format(dstd::StringView fmt) {
             case '%':
                 break;
             default:
-                return fmt.substr(i - 1, 2);
+                return fmt.substr(i - 1,
+                                  1 + dstd::utf8_letter_size(fmt.substr(i)));
         }
     }
     return {};

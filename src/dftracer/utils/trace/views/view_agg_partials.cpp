@@ -442,8 +442,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     p.keys = std::move(*keys);
     const bool buckets = index_records || scan;
     if (buckets && plan.time_bucket_us > 0) {
-        if (plan.bucket_origin_us != 0 || plan.bucket_origin_min ||
-            plan.time_scale != 1.0)
+        if (plan.has_bucket_origin || plan.time_scale != 1.0)
             return declined("a shifted or scaled time bucket");
         // A path plan buckets on its time role, which the partials hold in
         // microseconds only when it maps to ts.
@@ -944,6 +943,13 @@ dstd::Result<dstd::Optional<AggQuery>> fold_query(const ViewPlan& plan,
 }
 
 }  // namespace
+
+bool counts_producer_calls(const ViewPlan& plan) {
+    if (plan.phase == Phase::Events || call_totals(plan) == CallTotals::None)
+        return false;
+    const auto query = fold_query(plan, PrepSource::Scan);
+    return query && query->has_value();
+}
 
 dstd::Result<ScanRules> scan_rules(const ViewPlan& plan) {
     auto query = trace_fold_query(plan);

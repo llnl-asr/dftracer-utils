@@ -152,6 +152,12 @@ PyObject* finish(const Row& row, Series&& out, const Series& source) {
     return make_series(named_like(std::move(out), source));
 }
 
+bool takes_regex(const Row& row) {
+    const dstd::StringView op = row.op;
+    return op == "dftu.series.str_matches" ||
+           op == "dftu.series.str_count_matches";
+}
+
 // A str argument as the C ABI takes it; the bytes belong to the Python object.
 struct StrArg {
     const char* data = nullptr;
@@ -289,11 +295,14 @@ PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
                 reinterpret_cast<dftu_series* (*)(const dftu_series*,
                                                   const char*, std::int32_t)>(
                     op);
-            return finish(
-                row,
-                kernel(*a,
-                       [&] { return Series{fn(a->handle(), s.data, s.size)}; }),
-                *a);
+            Series out = kernel(
+                *a, [&] { return Series{fn(a->handle(), s.data, s.size)}; });
+            if (!out.valid() && takes_regex(row) &&
+                frame::series_detail::raise_pattern_failure(
+                    *a,
+                    dstd::StringView(s.data, static_cast<std::size_t>(s.size))))
+                return nullptr;
+            return finish(row, std::move(out), *a);
         }
         case Args::Str2: {
             PyObject* first = nullptr;

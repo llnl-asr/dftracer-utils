@@ -14,6 +14,30 @@ namespace dftracer::utils::trace::views::detail {
 
 namespace {
 
+// The keys below `path` that the events hold in an object or a dotted name, and
+// not in a list.
+dstd::Set<dstd::String> keys_off_lists(
+    EventRows events, const dftracer::utils::dstd::StringIntern& intern,
+    dstd::StringView path) {
+    constexpr FoldEvent::Side SIDES[] = {FoldEvent::Side::Root,
+                                         FoldEvent::Side::Args,
+                                         FoldEvent::Side::ArgCapture};
+    const std::uint32_t at = intern.find(path);
+    dstd::Set<std::uint32_t> ids;
+    for (const FoldEvent& ev : events)
+        for (const auto side : SIDES)
+            if (!holds_list(ev, at, side))
+                for (const auto& [id, value] : values_of(ev, side))
+                    ids.insert(id);
+    dstd::Set<dstd::String> keys;
+    for (const std::uint32_t id : ids) {
+        const dstd::StringView key = intern.resolve(id);
+        if (key.starts_with(path) && key.substr(path.size()).starts_with("."))
+            keys.emplace(key.substr(0, key.find('.', path.size() + 1)));
+    }
+    return keys;
+}
+
 // The members of each object `named` has a member_token for, when an event
 // holds one of the objects at its root: those of the events' roots and those
 // that `f` shows under args.
@@ -44,13 +68,17 @@ void add_object_members(dataframe::DataFrame& f, EventRows events,
         const bool is_list =
             own >= 0 && f.columns[static_cast<std::size_t>(own)].type() ==
                             dataframe::TypeId::List;
+        const dstd::Set<dstd::String> keys =
+            is_list ? keys_off_lists(events, intern, path)
+                    : dstd::Set<dstd::String>();
         const auto add = [&](dstd::StringView key) {
             if (!key.starts_with(path) ||
                 !key.substr(path.size()).starts_with("."))
                 return;
             const dstd::StringView member =
                 key.substr(0, key.find('.', path.size() + 1));
-            if (!(is_list && duql::is_position_of(member, path)))
+            if (!is_list || !duql::is_position_of(member, path) ||
+                keys.contains(member))
                 reads.insert(member_token(object, column_name_of(key)));
         };
         for (const dstd::String& key : fields) add(key);
@@ -69,10 +97,7 @@ void add_object_members(dataframe::DataFrame& f, EventRows events,
     }
 }
 
-// The columns `spec.named` names over every column of `f`. A path no event
-// holds a value at reads the lists there, rebuilt from their items, as the
-// scan of a list path does. A `spec.scalar` path keeps the scan value, as a
-// group pushed into the scan reads it.
+// The columns `spec.named` names over every column of `f`.
 void add_named_columns(dataframe::DataFrame& f, EventRows events,
                        const dftracer::utils::dstd::StringIntern& intern,
                        const ColumnSpec& spec) {

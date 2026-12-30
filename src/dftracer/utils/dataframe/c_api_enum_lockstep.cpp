@@ -186,6 +186,10 @@ static_assert(code(StrMapOp::Rstrip) == DFTU_STR_MAP_RSTRIP);
 static_assert(code(StrMapOp::Capitalize) == DFTU_STR_MAP_CAPITALIZE);
 static_assert(code(StrMapOp::Title) == DFTU_STR_MAP_TITLE);
 static_assert(code(StrMapOp::Swapcase) == DFTU_STR_MAP_SWAPCASE);
+static_assert(code(StrMapOp::Casefold) == DFTU_STR_MAP_CASEFOLD);
+static_assert(code(StrMapOp::AsciiLower) == DFTU_STR_MAP_ASCII_LOWER);
+static_assert(code(StrMapOp::AsciiUpper) == DFTU_STR_MAP_ASCII_UPPER);
+static_assert(code(StrMapOp::AsciiStrip) == DFTU_STR_MAP_ASCII_STRIP);
 
 static_assert(code(StrFn::IsAlnum) == DFTU_STR_FN_ISALNUM);
 static_assert(code(StrFn::IsAlpha) == DFTU_STR_FN_ISALPHA);

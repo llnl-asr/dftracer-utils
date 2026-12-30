@@ -91,13 +91,14 @@ AggExprSpec agg_set_union(Expr value, dstd::String out = "set_union",
 /// the keys and values in one fused, CSE'd, pruned pass. Identical value
 /// expressions share a single evaluated column (and thus one accumulator). A
 /// bare column-ref key shares that input column directly (any type); a
-/// computed key routes through the numeric expr evaluator. The result is one
-/// key column per `key_names` (in order) plus one column per spec. A spec that
-/// needs a bare column reference or a `by` column and lacks it, a value
-/// expression that is not numeric, and any @ref eval or @ref group_agg error
-/// come back as an error result. When an explicit hard cap has no room for the
-/// groups, they go through part files on disk, and then come in no set order.
-/// With no key it stays in memory, and so does a computed key column.
+/// computed key routes through the numeric expr evaluator. Every op takes a
+/// computed value, in the type it evaluates to. The result is one key column
+/// per `key_names` (in order) plus one column per spec. A spec that needs a
+/// `by` column and lacks it, a value of a type its op does not take, and any
+/// @ref eval or @ref group_agg error come back as an error result. When an
+/// explicit hard cap has no room for the groups, they go through part files on
+/// disk, and then come in no set order. With no key it stays in memory, and so
+/// does a computed key column.
 dstd::Result<DataFrame> group_agg_expr(
     dstd::Span<const Expr> keys, dstd::Span<const AggExprSpec> specs,
     dstd::Span<const Series* const> inputs,

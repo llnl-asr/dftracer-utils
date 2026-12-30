@@ -237,9 +237,101 @@ TEST_CASE("vectorized expressions agree with the row evaluator") {
         "regex_replace(s, \"b\", \"$$\") == \"a$\"",
         "exists(i)",
         "i + 1 > 0 and f > 0",
+        "min(i, u) < 1.5",
+        "min(u, 2.5) == 2.5",
+        "round(u) > -1",
+        "round(u, -1) == 0",
+        "int(round(u)) > 0",
+        "case(i > 5, i, j > 2, f, 0) >= 0.5",
+        "max(i, u) == u",
+        "max(u, 1.5, i) > 1.5",
+        "min(u, i) == i",
+        "i ?? u == i",
+        "if(b, u, i) < 0",
+        "case(i > 5, i, j > 2, u, 0.5) == 0.5",
+        "6 in [i, 3]",
+        "3 in [i, 3]",
+        "3 not in [i, j]",
+        "2 between 1 and i",
+        "1 < 2",
     };
     const dataframe::DataFrame f = frame();
     check_forms(FORMS, f, N, [](std::int64_t r) {
+        return row(static_cast<std::size_t>(r));
+    });
+}
+
+TEST_CASE("lower, upper, trim and ilike change ASCII only in both evaluators") {
+    // "\u00c9T", "\u00e9t", "\u00a0x ", " x", "stra\u00dfe"
+    const dstd::StringView TEXT[] = {"\xC3\x89T", "\xC3\xA9t", "\xC2\xA0x ",
+                                     " x", "stra\303\237e"};
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"s"});
+    f.columns.push_back(dataframe::Series::strings(TEXT));
+    const char* const FORMS[] = {
+        "lower(s) == \"\xC3\x89t\"",     "lower(s) == \"\xC3\xA9t\"",
+        "upper(s) == \"\xC3\xA9T\"",     "upper(s) == \"STRASSE\"",
+        "upper(s) == \"STRA\303\237E\"", "trim(s) == \"x\"",
+        "trim(s) == \"\xC2\xA0x\"",      "s ilike \"\xC3\xA9T\"",
+        "s ilike \"\xC3\x89t\"",         "\"\xC3\xA9T\" in s",
+    };
+    check_forms(FORMS, f, 5, [&](std::int64_t r) {
+        ValueMap m;
+        m["s"] = Cell(dstd::String(TEXT[r]));
+        return m;
+    });
+    auto q = parse("lower(s) == \"\xC3\x89t\"");
+    REQUIRE(q.has_value());
+    const dataframe::Series mask =
+        dftu_utils_test::ok(dataframe::evaluate_mask(**q, f));
+    CHECK(column_truth(mask, 0) == Truth::Yes);
+    CHECK(column_truth(mask, 1) == Truth::No);
+}
+
+TEST_CASE("a choice between a signed column and a UInt64 one is an Int64") {
+    // Row 1 takes a value past int64, which no value of the other rows changes.
+    for (const char* text :
+         {"coalesce(u, i) > 0", "coalesce(u, i) == i", "if(b, i, u) > 0"}) {
+        INFO("query: ", dstd::String(text));
+        auto q = parse(text);
+        REQUIRE(q.has_value());
+        const dataframe::Series mask =
+            dftu_utils_test::ok(dataframe::evaluate_mask(**q, frame()));
+        for (std::int64_t r = 0; r < N; ++r)
+            CHECK(column_truth(mask, r) ==
+                  (r == 1 ? Truth::Unknown
+                          : evaluate_truth(**q,
+                                           row(static_cast<std::size_t>(r)))));
+    }
+}
+
+TEST_CASE("a UInt64 beside operands with no negative value stays one") {
+    dataframe::DataFrame f;
+    f.names = dstd::make_shared_strings({"u", "w"});
+    const std::uint64_t u[] = {U64_MAX, 1};
+    const std::uint32_t w[] = {2, 3};
+    f.columns.push_back(
+        dataframe::Series::flat(dataframe::TypeId::Uint64, u, 2));
+    f.columns.push_back(
+        dataframe::Series::flat(dataframe::TypeId::Uint32, w, 2));
+    static constexpr const char* FORMS[] = {
+        "if(w == 2, u, w) == u", "coalesce(u, w, 5) == u", "min(u, w, 5) == w",
+        "max(u, w, 5) == u", "case(w == 2, u, 7) > 7"};
+    check_forms(FORMS, f, 2, [&](std::int64_t r) {
+        ValueMap m;
+        m["u"] = Cell(u[r]);
+        m["w"] = Cell(static_cast<std::uint64_t>(w[r]));
+        return m;
+    });
+}
+
+TEST_CASE("a deep choice compiles in time that grows with its size") {
+    dstd::String deep = "i";
+    for (int k = 0; k < 30; ++k)
+        deep = dstd::fmt<"if(j > {}, i, max(min(u, {}), j) ?? {})">(k, deep, k);
+    const dstd::String text = dstd::fmt<"{} > 2">(deep);
+    const char* const forms[] = {text.c_str()};
+    check_forms(forms, frame(), N, [](std::int64_t r) {
         return row(static_cast<std::size_t>(r));
     });
 }
@@ -337,6 +429,8 @@ TEST_CASE("quantifiers over a list column agree with the row evaluator") {
         "any(l, . == 2) or s == \"c\"",
         "any(l, . > 1 and ^.s != \"e\")",
         "all(l) > 0",
+        "min(l, l) is null",
+        "max(l, l) is null",
     };
     check_forms(FORMS, f, 5, [&](std::int64_t r) {
         ValueMap m;

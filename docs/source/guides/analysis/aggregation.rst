@@ -131,6 +131,7 @@ Aggregate per time bucket
 Add ``time_bucket(interval_us)`` to get one row per group and time bucket.
 The width is in microseconds.
 An event goes into the bucket where it starts.
+For a schema with its own time field, buckets and ``time_range`` both require a nonnegative time that fits in microseconds, given as a number for numeric fields or an ISO-8601 timestamp for text fields.
 For the window model, see :doc:`../data/time-windows`.
 
 .. tab-set::

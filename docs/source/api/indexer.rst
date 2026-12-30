@@ -167,6 +167,12 @@ and merged into it. See :doc:`../guides/scale/distributed-index`.
 
 .. autofunction:: dftracer.utils.index.close_index_root
 
+   Finish all reads and writes on the root before you close it.
+   The process releases its index handle and the lookup, rollup and phase seed stores under that root.
+   Active readers can keep files open until they finish.
+   Without an explicit close, the process retains up to 64 index roots and 64 query cache folders for reuse.
+   Each store can hold several files.
+
 .. autofunction:: dftracer.utils.index.write_shard_set
 
 .. autofunction:: dftracer.utils.index.consolidate_shard_set

@@ -761,8 +761,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
     const std::size_t window_bytes =
         AGG_GROWTH_COPIES *
             (agg_group_bytes(lowered.specs) + WINDOW_INDEX_BYTES) +
-        agg_new(lowered.specs)->n_msk * MergeSketch::MAX_BINS *
-            sizeof(std::uint32_t);
+        agg_full_sketch_bytes(lowered.specs);
     return dstd::make_unique<GroupByDynamicCursor>(
         std::move(in), std::move(time_col), *time_at, std::move(value_idx),
         std::move(columns), std::move(aggs), window_bytes, every,

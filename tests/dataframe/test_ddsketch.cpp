@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <limits>
 
 using namespace dftracer::utils;
 
@@ -93,19 +94,176 @@ TEST_SUITE("DDSketch") {
         }
     }
 
-    TEST_CASE("DDSketch - Negative values treated as abs") {
+    TEST_CASE("DDSketch - Negative values rank by signed value") {
         DDSketch sketch;
-        // Add enough values to avoid gap interpolation artifacts
         for (int i = 0; i < 50; ++i) sketch.add(-5.0);
         for (int i = 0; i < 50; ++i) sketch.add(-10.0);
 
         CHECK(sketch.count() == 100);
-        // Negative values are treated as abs(), so sketch tracks 5 and 10
-        // min/max track original signed values
         CHECK(sketch.min() == -10.0);
         CHECK(sketch.max() == -5.0);
-        // Sketch bins use abs(), so quantiles reflect absolute values
+        CHECK(std::abs(sketch.quantile(0.5) + 10) <= 0.1);
+        CHECK(std::abs(sketch.quantile(0.51) + 5) <= 0.05);
         CHECK_FALSE(sketch.empty());
+    }
+
+    TEST_CASE("DDSketch - wide signed ranges survive merge and storage") {
+        DDSketch left, right;
+        left.add(1, 2);
+        left.add(1000);
+        CHECK(std::abs(left.quantile(0.5) - 1) <= 0.01);
+        right.add(-3, 3);
+        CHECK(std::abs(right.quantile(0.5) + 3) <= 0.03);
+        right.add(-1e16);
+        right.add(0);
+        left.merge(right);
+        const auto bytes = left.serialize();
+        auto back = DDSketch::deserialize(bytes.data(), bytes.size());
+        CHECK(back.count() == 8);
+        CHECK(back.min() == -1e16);
+        CHECK(back.max() == 1000);
+        CHECK(std::abs(back.quantile(0.125) + 1e16) <= 1e14);
+        CHECK(std::abs(back.quantile(0.5) + 3) <= 0.03);
+        CHECK(back.quantile(0.625) == 0);
+        CHECK(std::abs(back.quantile(0.75) - 1) <= 0.01);
+        const auto bins = back.bins();
+        REQUIRE(bins.size() == 5);
+        CHECK(bins[1].count == 3);
+        CHECK(bins[1].lower <= -3);
+        CHECK(bins[1].upper >= -3);
+        for (std::size_t i = 1; i < bins.size(); ++i)
+            CHECK(bins[i - 1].upper <= bins[i].lower);
+        auto copy = back;
+        back.add(-3);
+        CHECK(copy.serialize() == bytes);
+        copy.reset();
+        CHECK(copy.empty());
+        CHECK(copy.bins().empty());
+        CHECK(copy.memory_usage() == sizeof(DDSketch));
+        for (std::size_t n = 0; n < bytes.size(); ++n)
+            CHECK(DDSketch::deserialize(bytes.data(), n).empty());
+    }
+
+    TEST_CASE("DDSketch - small integers beside the int64 limits") {
+        for (double sign : {1.0, -1.0}) {
+            DDSketch sketch;
+            sketch.add(sign * 7);
+            sketch.add(sign * 7);
+            sketch.add(sign * std::ldexp(1.0, 63));
+            CHECK(std::abs(sketch.quantile(0.5) - sign * 7) <= 0.07);
+            const auto bins = sketch.bins();
+            REQUIRE(bins.size() == 2);
+            const auto& near = sign > 0 ? bins.front() : bins.back();
+            CHECK(near.lower <= sign * 7);
+            CHECK(near.upper >= sign * 7);
+        }
+    }
+
+    TEST_CASE("DDSketch - nonfinite inputs have no logarithmic key") {
+        const auto inf = std::numeric_limits<double>::infinity();
+        const double values[] = {-inf, inf, std::nan(""),
+                                 -inf, inf, std::nan(""),
+                                 -inf, inf, std::nan("")};
+        DDSketch one, bulk;
+        std::int32_t keys[9];
+        sketch_bucket_keys(values, 9, one.log_gamma(), keys);
+        for (int i = 0; i < 9; ++i) {
+            one.add(values[i]);
+            bulk.add_key(keys[i], values[i]);
+        }
+        CHECK(one.count() == 9);
+        CHECK(one.min() == -inf);
+        CHECK(one.max() == inf);
+        CHECK(one.quantile(0.5) == inf);
+        CHECK(one.serialize() == bulk.serialize());
+    }
+
+    TEST_CASE("DDSketch - saturated bins rank by stored weights") {
+        DDSketch s;
+        s.add(1, UINT32_MAX);
+        s.add(1, UINT32_MAX);
+        s.add(1000);
+        const auto bytes = s.serialize();
+        const auto back = DDSketch::deserialize(bytes.data(), bytes.size());
+        const DDSketch* sketches[] = {&s, &back};
+        for (const auto* x : sketches) {
+            CHECK(x->count() == 2ULL * UINT32_MAX + 1);
+            CHECK(x->quantile(0.5) == 1);
+        }
+    }
+
+    TEST_CASE("DDSketch - unit ranks past double precision") {
+        DDSketch s;
+        s.add(0);
+        for (int i = 0; i < 53; ++i) s.merge(s);
+        for (int i = 1; i <= 10; ++i) s.add(i);
+        CHECK(s.count() == (1ULL << 53) + 10);
+        CHECK(s.quantile(std::nextafter(1.0, 0.0)) ==
+              doctest::Approx(9.0).epsilon(0.01));
+        DDSketch small;
+        for (int i = 1; i <= 10; ++i) small.add(i);
+        CHECK(small.quantile(0.1) == 1.0);
+    }
+
+    TEST_CASE("DDSketch - nonfinite ranks survive merging and storage") {
+        const auto inf = std::numeric_limits<double>::infinity();
+        const auto nan = std::nan("");
+        DDSketch s, other;
+        s.add(nan);
+        CHECK(std::isnan(s.min()));
+        CHECK(std::isnan(s.max()));
+        CHECK(std::isnan(s.quantile(0.5)));
+        const auto all_nan = s.serialize();
+        auto recovered = DDSketch::deserialize(all_nan.data(), all_nan.size());
+        REQUIRE(recovered.count() == 1);
+        CHECK(std::isnan(recovered.min()));
+        CHECK(std::isnan(recovered.max()));
+        other.add(inf, 2);
+        other.add(1);
+        CHECK(other.quantile(0.5) == inf);
+        other.add(-inf, 2);
+        other.add(0);
+        s.merge(other);
+        const auto bytes = s.serialize();
+        const auto back = DDSketch::deserialize(bytes.data(), bytes.size());
+        CHECK(back.count() == 7);
+        CHECK(back.quantile(0.2) == -inf);
+        CHECK(back.quantile(0.4) == 0);
+        CHECK(back.quantile(0.5) == doctest::Approx(1).epsilon(0.01));
+        CHECK(back.quantile(0.8) == inf);
+        CHECK(std::isnan(back.quantile(1)));
+        CHECK(std::isnan(back.quantile(nan)));
+        const auto bins = back.bins();
+        REQUIRE(bins.size() == 5);
+        CHECK(bins[0].lower == -inf);
+        CHECK(bins[0].upper == -inf);
+        CHECK(bins[3].lower == inf);
+        CHECK(bins[3].upper == inf);
+        CHECK(std::isnan(bins[4].lower));
+        CHECK(std::isnan(bins[4].upper));
+    }
+
+    TEST_CASE("DDSketch - reserve changes no occupied range") {
+        DDSketch s;
+        const auto empty = s.serialize();
+        s.reserve_keys(0, 10);
+        CHECK(s.serialize() == empty);
+        s.add(1e30);
+        DDSketch one;
+        one.add(1e30);
+        CHECK(s.serialize() == one.serialize());
+        CHECK(s.quantile(0.5) == 1e30);
+        s.reserve_keys(3400, 3500);
+        CHECK(s.serialize() == one.serialize());
+        CHECK(std::isnan(s.quantile(std::nan(""))));
+    }
+
+    TEST_CASE("DDSketch - overflowing keys agree across a batch") {
+        double values[33];
+        std::int32_t keys[33];
+        for (double& v : values) v = 2;
+        sketch_bucket_keys(values, 33, 1e-12, keys);
+        for (auto key : keys) CHECK(key == INT32_MAX);
     }
 
     TEST_CASE("DDSketch - Weighted add") {
@@ -210,13 +368,53 @@ TEST_SUITE("DDSketch") {
         CHECK(std::isnan(sketch.quantile(0.5)));
     }
 
+    TEST_CASE("DDSketch - repeated values keep a sparse group small") {
+        DDSketch sketch;
+        for (int i = 0; i < 1000; ++i)
+            for (int j = 0; j < 10; ++j) sketch.add(std::pow(10.0, j));
+        CHECK(sketch.memory_usage() < 512);
+        const auto bins = sketch.bins();
+        REQUIRE(bins.size() == 10);
+        for (const auto& bin : bins) CHECK(bin.count == 1000);
+        sketch.add(1, 65000);
+        const auto grown = sketch.bins();
+        REQUIRE(grown.size() == 10);
+        CHECK(grown.front().count == 66000);
+        CHECK(sketch.count() == 75000);
+    }
+
+    TEST_CASE("DDSketch - sparse groups grow without changing their bins") {
+        DDSketch group;
+        for (int i = 9; i >= 0; --i) group.add(std::pow(10, i));
+        CHECK(group.memory_usage() < 512);
+        const auto bytes = group.serialize();
+        auto dense = DDSketch::deserialize(bytes.data(), bytes.size());
+        CHECK(dense.serialize() == bytes);
+        for (int i = 0; i < 40; ++i) {
+            group.add(i);
+            dense.add(i);
+            CHECK(group.serialize() == dense.serialize());
+        }
+        const auto before = group.count();
+        group.merge(group);
+        CHECK(group.count() == before * 2);
+        CHECK(group.quantile(0.5) == dense.quantile(0.5));
+    }
+
     TEST_CASE("DDSketch - Memory usage") {
         DDSketch sketch;
         std::size_t base = sketch.memory_usage();
         CHECK(base == sizeof(DDSketch));
 
         for (int i = 1; i <= 1000; ++i) sketch.add(static_cast<double>(i));
-        CHECK(sketch.memory_usage() == sizeof(DDSketch));
+        CHECK(sketch.memory_usage() > base);
+        CHECK(sketch.memory_usage() ==
+              base + sketch.store_bins() * sizeof(std::uint32_t));
+        const auto positive = sketch.memory_usage();
+        for (int i = 1; i <= 1000; ++i) sketch.add(-i);
+        CHECK(sketch.memory_usage() >= positive + (positive - base));
+        sketch.reset();
+        CHECK(sketch.memory_usage() == base);
     }
 
     TEST_CASE("DDSketch - a large store holds only the bins in use") {

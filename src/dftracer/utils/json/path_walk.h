@@ -57,6 +57,30 @@ inline bool plain_key(dstd::StringView path) {
     return true;
 }
 
+/// The keys of a path that a walk has reached a value at. The value a walk
+/// reaches first at a key owns it: another way to that key gives nothing, even
+/// when the path has no value below the first.
+class ReachedKeys {
+   public:
+    /// Whether the walk reaches a value at the first `i` keys for the first
+    /// time.
+    bool first(std::size_t i) {
+        const std::uint64_t bit = std::uint64_t{1} << (i & 63u);
+        std::uint64_t* word = &low_;
+        if (i >= 64) {
+            if (high_.size() < i / 64) high_.resize(i / 64);
+            word = &high_[i / 64 - 1];
+        }
+        const bool is_new = (*word & bit) == 0;
+        *word |= bit;
+        return is_new;
+    }
+
+   private:
+    std::uint64_t low_ = 0;
+    dstd::Vector<std::uint64_t> high_;
+};
+
 /// How a walk of on-demand values ends.
 enum class WalkStep : std::uint8_t { Found, Missing, Error };
 
@@ -70,8 +94,9 @@ struct PendingMember {
 /// Finds the value the keys of a joined path reach below an on-demand value,
 /// in the order JsonValue::at_column tries them: a shorter member name first,
 /// same-named members in line order, and a miss below a member backtracks to
-/// the next one. An array takes a key with no leading zero that fits in
-/// std::size_t as an index. `name(field)` gives a decoded member name, or
+/// the next one, except through a key it reached before (@ref ReachedKeys). A
+/// walk object walks once. An array takes a key with no leading zero that fits
+/// in std::size_t as an index. `name(field)` gives a decoded member name, or
 /// nothing on an error; `pending` is scratch the walk restores. With
 /// `raw_names`, no member name holds an escape and no key a quote, so the
 /// walk looks a member up by its raw text first.
@@ -93,6 +118,7 @@ class OnDemandPathWalk {
                      simdjson::ondemand::value& out,
                      simdjson::ondemand::object* start_object = nullptr,
                      bool* opened = nullptr) {
+        if (!reached_.first(i)) return WalkStep::Missing;
         if (i == keys_.size()) {
             out = node;
             return WalkStep::Found;
@@ -223,6 +249,7 @@ class OnDemandPathWalk {
     Name& name_;
     dstd::Vector<PendingMember>& pending_;
     bool raw_names_;
+    ReachedKeys reached_;
 };
 
 }  // namespace dftracer::utils::json::detail

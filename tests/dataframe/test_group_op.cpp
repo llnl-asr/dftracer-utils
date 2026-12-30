@@ -1217,6 +1217,79 @@ TEST_CASE("an expression group-by a hard cap refuses goes to disk") {
     CHECK(before.since().runs == 0);
 }
 
+TEST_CASE("each aggregate reads a computed value as it reads a column") {
+    const DataFrame in = make_wide_frame(200'000, 60'000);
+    // Column 7 is s, a text; 1 and 10 are the numbers i and r.
+    const Expr text = expr_str_map(StrMapOp::Upper, col(7));
+    const Expr number =
+        expr_binary(BinaryOp::Mul, col(1), lit(std::int64_t{3}));
+    const Expr by = expr_binary(BinaryOp::Sub, col(1), col(10));
+    dstd::Vector<const Series*> inputs;
+    for (const Series& c : in.columns) inputs.push_back(&c);
+    DataFrame made = in.share();
+    for (const Expr& e : {text, number, by}) {
+        made.names.push_back(dstd::SharedString{
+            dstd::String(dstd::fmt<"made{}">(made.columns.size()))});
+        made.columns.push_back(ok(eval(e, inputs)));
+    }
+    const auto specs = [](const Expr& t, const Expr& n, const Expr& b) {
+        const auto spec = [](AggOp op, const Expr& value, dstd::String out,
+                             double param = 0.0, Expr by_value = Expr{}) {
+            AggExprSpec s{op, value, std::move(out), param};
+            s.by = std::move(by_value);
+            return s;
+        };
+        return dstd::Vector<AggExprSpec>{
+            agg_min(col(10), "at"),
+            agg_set_union(t, "union"),
+            agg_set_union(n, "typed", true),
+            spec(AggOp::Distinct, t, "distinct", 1024),
+            spec(AggOp::Distinct, n, "distinct_n", 1024),
+            spec(AggOp::ListSorted, n, "sorted", 0, b),
+            spec(AggOp::TopK, n, "top", 2, b),
+            spec(AggOp::BottomK, t, "bottom", 2, b),
+            spec(AggOp::ApproxTopK, n, "heavy", 16),
+            spec(AggOp::Sample, n, "sample", 3),
+            spec(AggOp::ArgMax, t, "argmax", 0, b),
+            spec(AggOp::ArgMin, n, "argmin", 0, b)};
+    };
+    const dstd::Vector<AggExprSpec> computed = specs(text, number, by);
+    const dstd::Vector<AggExprSpec> bare = specs(col(11), col(12), col(13));
+    const auto check_rows = [](const DataFrame& got, const DataFrame& want) {
+        check_same(in_first_order(got), in_first_order(want));
+    };
+    struct Keys {
+        const char* name;
+        dstd::Vector<Expr> keys;
+    };
+    const Keys shapes[] = {
+        {"many groups", {col(0)}},
+        {"text key", {col(7)}},
+        {"few groups",
+         {expr_arith(ArithOp::Mod, col(0), lit(std::int64_t{7}))}},
+        {"no key", {}}};
+    for (const Keys& shape : shapes) {
+        INFO("keys: " << doctest::String(shape.name));
+        const dstd::Result<DataFrame> got = in.group_by(shape.keys, computed);
+        const dstd::String why = got ? dstd::String() : got.error().format();
+        INFO("error: " << doctest::String(why.data()));
+        REQUIRE(got.has_value());
+        check_rows(*got, ok(made.group_by(shape.keys, bare)));
+    }
+    const SpillDir dir;
+    const auto run = [&] { return in.group_by(shapes[0].keys, computed); };
+    const DataFrame want = ok(run());
+    for (const std::size_t room : {128, 96}) {
+        CAPTURE(room);
+        const dstd::Result<DataFrame> got = capped(room, run);
+        const dstd::String why = got ? dstd::String() : got.error().format();
+        INFO("error: " << doctest::String(why.data()));
+        CHECK(dir.empty());
+        if (got) check_rows(*got, want);
+        CHECK(got.has_value());
+    }
+}
+
 TEST_CASE("an expression group-by on disk keeps its wide float sums") {
     constexpr std::int64_t ROWS = 200'000;
     constexpr std::int64_t GROUPS = 50'000;
@@ -3441,4 +3514,48 @@ TEST_CASE("partitioned group-by admits the work to finish its columns") {
     const auto got = run();
     REQUIRE(memory::config().budget == budget);
     dftu_utils_test::expect_condition(got, dstd::Condition::OutOfMemory);
+}
+
+TEST_CASE("small positive sketches stay in memory under a hard cap") {
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Pct, "x", "q", 0.5)};
+    for (std::int64_t groups : {2000, 10000}) {
+        CAPTURE(groups);
+        const auto rows = 3 * groups;
+        dstd::Vector<std::int64_t> k(rows);
+        dstd::Vector<double> x(rows);
+        for (std::int64_t i = 0; i < rows; ++i) {
+            k[i] = i % groups;
+            x[i] = static_cast<double>(1 + i / groups);
+        }
+        const DataFrame in =
+            test_types::frame({"k", "x"}, Series::flat_i64(k.data(), rows),
+                              Series::flat_f64(x.data(), rows));
+        {
+            const CapGuard guard(heap_base() +
+                                 (groups == 2000 ? 64 : 256) * MIB);
+            const Counts before;
+            const auto out =
+                collected(scan(in, {groups}).group_by(by_k(), aggs), groups);
+            REQUIRE(out);
+            CHECK(out->num_rows() == groups);
+            CHECK(before.since().written == 0);
+        }
+        {
+            const CapGuard guard(heap_base() +
+                                 (groups == 2000 ? 64 : 256) * MIB);
+            const Counts before;
+            const auto plan = scan(in, {256, rows}).group_by(by_k(), aggs);
+            const auto out = default_runtime().submit(plan.collect()).get();
+            REQUIRE(out);
+            CHECK(out->num_rows() == groups);
+            CHECK(before.since().written == 0);
+        }
+        const CapGuard guard(heap_base() + 50 * MIB);
+        const bool old = ops::group_by_probe().no_disk.exchange(true);
+        const auto out = in.group_by(by_k(), aggs);
+        ops::group_by_probe().no_disk = old;
+        INFO((out ? dstd::String() : out.error().format()));
+        CHECK(out.has_value());
+        if (out) CHECK(out->num_rows() == groups);
+    }
 }

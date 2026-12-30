@@ -3,10 +3,23 @@
 Distributions, percentiles, and sketches
 =========================================
 
-Beyond counts and means: percentiles and histograms over
-trace durations (or any numeric field). Percentiles and histograms come from a
-DDSketch computed during the scan, so they are exact to a bounded relative
-accuracy without buffering every value.
+The scan builds a DDSketch for trace durations or any other numeric field.
+The sketch estimates percentiles and counts values in histogram buckets
+without keeping every value. It orders negative values before zero and
+positive values after zero.
+
+At the default accuracy, the estimate has at most 1% relative error for
+values in the covered range. Each sign has up to 2,304 buckets, enough for
+a ratio of about 10^20 between the largest and smallest magnitudes of
+that sign. Smaller magnitudes share the bucket nearest zero and can exceed
+the error bound. Zero has its own bucket.
+
+The sketch ranks negative infinity first and positive infinity after all
+finite numbers. Each infinity has a bucket with both bounds equal to that
+infinity. NaNs rank last and share a bucket with two NaN bounds. A NaN
+quantile level gives NaN. Estimates stay within the observed numeric range.
+A bucket count stops at 4,294,967,295. The sketch keeps the full input
+count and uses the stored bucket counts to rank values.
 
 Percentiles and histograms from a query
 ---------------------------------------
@@ -169,8 +182,8 @@ The sketches live in ``dftracer/utils/dataframe/`` (namespace
 incrementally or off a set of values.
 
 ``DDSketch`` is a relative-accuracy quantile sketch, mergeable across threads.
-Its percentile estimates are deterministic, do not depend on merge order and
-have a bounded relative error:
+Merge sketches that use the same accuracy. The order of the merges does
+not affect the estimates.
 
 .. code-block:: cpp
 

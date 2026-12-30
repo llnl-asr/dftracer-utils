@@ -136,7 +136,7 @@ So ``std``, ``var``, ``sumsq``, ``skew``, ``kurt``, percentiles and ``hist`` are
 The answer is the same from the index, from a scan with a filter or a time range, and with a time bucket.
 These aggregations run on frames, where a producer aggregate is one row and only its plain args have a value:
 
-* A time bucket with an origin or a time scale.
+* A time bucket with an explicit origin (including zero), with ``"min"`` or with a time scale.
 * A time scale with no bucket, when a metric reads ``ts``, ``dur`` or ``te``.
 * ``count:<field>``, such as ``count:dur``.
 * Any metric of ``ts`` except ``min`` and ``max``, such as ``mean:ts``, and any metric of ``te`` except ``max``.
@@ -173,7 +173,7 @@ These trace aggregations still run on frames, so a pre-aggregated record is one 
 
 * Percentiles and histograms.
 * A plan that decodes its records by path.
-* A time bucket with an origin or a time scale.
+* A time bucket with an explicit origin (including zero), with ``"min"`` or with a time scale.
 * A group key on an arg that the index build did not keep.
 
 Each other aggregation with no filter gives the same answer in each of these cases.
@@ -198,6 +198,7 @@ They merge across files and ranks the same way that the other aggregates do.
 ``concurrency`` is ``sum(dur) / busy``.
 This is Little's law, because ``sum(dur)`` is the integral of the count of active events over time.
 It is ``1.0`` when events never overlap.
+It is ``0.0`` when no event of the group has a duration, as are ``busy`` and ``utilization``.
 
 ``utilization`` is ``busy`` divided by the elapsed time.
 The elapsed time is the makespan of the group, ``max_end - min_ts``.

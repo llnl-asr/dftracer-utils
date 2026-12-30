@@ -290,7 +290,8 @@ dstd::Optional<dstd::Vector<std::uint64_t>> candidates_in(
     const auto& file = *found;
     common::InputFileStat stat;
     if (!common::stat_input(scan.path, stat)) return dstd::nullopt;
-    const SourceStat now{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
+    const SourceStat now{static_cast<std::uint64_t>(stat.mtime_ns), stat.size,
+                         0};
     if (snapshot.freshness(logical, now) != Freshness::Current)
         return dstd::nullopt;
 

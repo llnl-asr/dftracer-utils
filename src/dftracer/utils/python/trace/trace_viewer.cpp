@@ -1244,7 +1244,7 @@ PyMethodDef tv_methods[] = {
     {"phase", tv_phase, METH_O,
      "Select 'events', 'counters', 'aggregated', 'metadata', or 'any'."},
     {"time_range", tv_time_range, METH_VARARGS,
-     "Restrict to a [begin, end) timestamp window."},
+     "Intersect the timestamp window with [begin, end)."},
     {"time_bucket", DFTRACER_UTILS_PYCFUNCTION(tv_time_bucket),
      METH_VARARGS | METH_KEYWORDS,
      "time_bucket(interval_us, normalize_to=None); normalize_to is an int "
@@ -1288,7 +1288,7 @@ PyMethodDef tv_methods[] = {
     {"flamegraph_partial", DFTRACER_UTILS_PYCFUNCTION(tv_flamegraph_partial),
      METH_VARARGS | METH_KEYWORDS, "Plan of a one-row 'partial' frame."},
     {"aggregate_partial", tv_aggregate_partial, METH_NOARGS,
-     "Plan of a one-row 'partial' frame."},
+     "Plan a mergeable partial. Time buckets need a shared numeric origin."},
     {"_index_records", DFTRACER_UTILS_PYCFUNCTION(tv_index_records),
      METH_VARARGS | METH_KEYWORDS,
      "The aggregation index's record families as a tuple (runs now)."},

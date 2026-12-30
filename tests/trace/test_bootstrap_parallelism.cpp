@@ -11,6 +11,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/open_count.h>
 #include <dftracer/utils/store/writer.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_executor.h>
@@ -122,6 +123,30 @@ TEST_SUITE("BootstrapParallelism") {
         CHECK(total == FILES * EVENTS);
     }
 
+    TEST_CASE("two rejected files report a bootstrap error to the caller") {
+        dftu_utils_test::TestEnvironment env(10);
+        const dstd::Path files[] = {env.dir() / "a.pfw.gz",
+                                    env.dir() / "b.pfw.gz"};
+        for (const auto& path : files) {
+            dftu_utils_test::FileOut out(path);
+            out << "{\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1}\n";
+        }
+        configure_default_runtime({.threads = WORKERS, .eager = true});
+        auto& counters = trace::views::detail::bootstrap_counters();
+        counters.reset();
+        counters.hold_until.store(2);
+        const auto view = View::from_files(bootstrap_test::view_files_of(
+                                               files, env.dir() / "idx"))
+                              .group_by({GroupKey::name()})
+                              .agg({{AggOp::Count, "", "n"}});
+        const auto result = default_runtime().block_on(view.collect());
+        counters.hold_until.store(0);
+        CHECK(counters.max_in_flight.load() == 2);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().message().find("not gzip") !=
+              dstd::StringView::npos);
+    }
+
     TEST_CASE("a bootstrap hides older copies only of a file it rebuilds") {
         dftu_utils_test::TestEnvironment env(10);
         constexpr int FEW = 4;
@@ -168,5 +193,33 @@ TEST_SUITE("BootstrapParallelism") {
                   bootstrap_test::count_by_name(files, index_dir))
                   .size() == 7);
         CHECK_FALSE(memory::detail::Manager::get().leaked());
+    }
+
+    TEST_CASE("a timed schema keeps valid starts in the first pass") {
+        dftu_utils_test::ok_ref(trace::index::register_schema(R"(
+id: bootstrap_clock
+fields:
+  bootstrap_start: {type: int, role: time}
+)",
+                                                              "test"));
+        dftu_utils_test::TestEnvironment env(10);
+        const auto path = dftu_utils_test::write_gz_trace(
+            env.dir() / "timed.pfw.gz", R"({"bootstrap_start":-2}
+{"bootstrap_start":0}
+{"other":5}
+{"bootstrap_start":25}
+)");
+        auto view = View::from_file(path, env.dir() / "index")
+                        .record_schema("bootstrap_clock")
+                        .time_bucket(100, 0)
+                        .agg({{AggOp::Count, "", "n"}});
+        auto& counters = trace::views::detail::bootstrap_counters();
+        counters.reset();
+        for (int i = 0; i < 2; ++i) {
+            const auto frame = dftu_utils_test::ok(view.collect().get());
+            REQUIRE(frame.num_rows() == 1);
+            CHECK(test_view_common::bnum(frame, 0, "n") == 2);
+        }
+        CHECK(counters.max_in_flight.load() == 1);
     }
 }

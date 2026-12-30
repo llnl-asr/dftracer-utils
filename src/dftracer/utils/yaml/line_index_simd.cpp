@@ -10,25 +10,16 @@
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
 #include <hwy/targets.h>
+// After highway.h: defines per-target helpers.
+#include <dftracer/utils/dstd/mask_bits-inl.h>
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::yaml::detail {
 namespace HWY_NAMESPACE {
 
-using Tag = hwy::HWY_NAMESPACE::CappedTag<std::uint8_t, 64>;
+using dstd::HWY_NAMESPACE::mask_bits;
 
-inline std::uint64_t Bits(Tag d, hwy::HWY_NAMESPACE::Mask<Tag> m) {
-#if HWY_MAX_BYTES <= 64
-    return hwy::HWY_NAMESPACE::BitsFromMask(d, m);
-#else
-    std::uint8_t buf[16] = {};
-    hwy::HWY_NAMESPACE::StoreMaskBits(d, m, buf);
-    std::uint64_t bits = 0;
-    for (std::size_t i = 0; i < (hwy::HWY_NAMESPACE::Lanes(d) + 7) / 8; ++i)
-        bits |= static_cast<std::uint64_t>(buf[i]) << (8 * i);
-    return bits;
-#endif
-}
+using Tag = hwy::HWY_NAMESPACE::CappedTag<std::uint8_t, 64>;
 
 alignas(16) constexpr std::uint8_t LANE_BITS[16] = {
     1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
@@ -152,9 +143,9 @@ void LineMasks(dstd::StringView text, const MaskArrays& out) {
             const auto is_lf = hwy::HWY_NAMESPACE::Eq(v, lf);
             if constexpr (hwy::HWY_NAMESPACE::MaxLanes(Tag()) != 16 ||
                           HWY_TARGET == HWY_SCALAR) {
-                nlm |= Bits(d, is_lf) << k;
-                spm |= Bits(d, hwy::HWY_NAMESPACE::Eq(v, space)) << k;
-                colm |= Bits(d, hwy::HWY_NAMESPACE::Eq(v, colon)) << k;
+                nlm |= mask_bits(d, is_lf) << k;
+                spm |= mask_bits(d, hwy::HWY_NAMESPACE::Eq(v, space)) << k;
+                colm |= mask_bits(d, hwy::HWY_NAMESPACE::Eq(v, colon)) << k;
             }
             classes = hwy::HWY_NAMESPACE::Or(classes, byte_class(v));
             dels = hwy::HWY_NAMESPACE::Or(
@@ -167,10 +158,10 @@ void LineMasks(dstd::StringView text, const MaskArrays& out) {
             [[unlikely]] {
             for (std::size_t k = 0; k < 64; k += n) {
                 const auto v = hwy::HWY_NAMESPACE::LoadU(d, q + k);
-                spec |= Bits(d, hwy::HWY_NAMESPACE::Ne(
-                                    hwy::HWY_NAMESPACE::And(byte_class(v),
-                                                            special_bits),
-                                    hwy::HWY_NAMESPACE::Zero(d)))
+                spec |= mask_bits(d, hwy::HWY_NAMESPACE::Ne(
+                                         hwy::HWY_NAMESPACE::And(byte_class(v),
+                                                                 special_bits),
+                                         hwy::HWY_NAMESPACE::Zero(d)))
                         << k;
             }
         }
@@ -184,12 +175,12 @@ void LineMasks(dstd::StringView text, const MaskArrays& out) {
         if (has_rare) [[unlikely]] {
             for (std::size_t k = 0; k < 64; k += n) {
                 const auto v = hwy::HWY_NAMESPACE::LoadU(d, q + k);
-                crm |= Bits(d, hwy::HWY_NAMESPACE::Eq(v, cr)) << k;
-                ctl |= Bits(d, hwy::HWY_NAMESPACE::Or(
-                                   hwy::HWY_NAMESPACE::Lt(v, space),
-                                   hwy::HWY_NAMESPACE::Eq(v, del)))
+                crm |= mask_bits(d, hwy::HWY_NAMESPACE::Eq(v, cr)) << k;
+                ctl |= mask_bits(d, hwy::HWY_NAMESPACE::Or(
+                                        hwy::HWY_NAMESPACE::Lt(v, space),
+                                        hwy::HWY_NAMESPACE::Eq(v, del)))
                        << k;
-                hi |= Bits(d, hwy::HWY_NAMESPACE::Gt(v, del)) << k;
+                hi |= mask_bits(d, hwy::HWY_NAMESPACE::Gt(v, del)) << k;
             }
         }
         const std::uint64_t ends = spm | nlm | crm;

@@ -345,12 +345,7 @@ TEST_SUITE("View") {
                             {AggOp::Mean, "dur", "mean_dur"},
                         });
                 };
-                // Warm the on-disk index once so legacy and engine below see
-                // the same (already-built) index: bucket_origin_min reads its
-                // zone maps and falls back to origin 0 on a first-touch/missing
-                // index, so comparing a first-touch run against a second-touch
-                // run would compare two different origins, not the same
-                // formula.
+                // Give both readers the same zone maps.
                 dftu_utils_test::ok(
                     views::detail::scan::collect(build()).collect().get());
                 dataframe::DataFrame legacy = collect_groupmap_plan(build());

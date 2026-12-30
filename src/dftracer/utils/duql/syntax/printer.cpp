@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/detail/string_literal.h>
+#include <dftracer/utils/duql/syntax/parser.h>
 #include <dftracer/utils/duql/syntax/tree.h>
 #include <dftracer/utils/duql/term.h>
 
@@ -333,10 +334,26 @@ class Printer {
         if (const auto* p = std::get_if<PipelinePtr>(&d.body))
             inline_pipeline(**p);
         else
-            expr(std::get<ExprPtr>(d.body), Or);
+            body(*std::get<ExprPtr>(d.body));
     }
 
    private:
+    // An expression that starts with a stage word would read as a pipeline.
+    void body(const Expr& e) {
+        const std::size_t at = out.size();
+        expr(e, Or);
+        const auto end =
+            std::find_if_not(out.begin() + at, out.end(), [](char c) {
+                return dstd::is_ascii_alpha(c) || c == '_' ||
+                       dstd::is_ascii_digit(c);
+            });
+        if (!is_stage_word(dstd::StringView(out).substr(
+                at, static_cast<std::size_t>(end - out.begin()) - at)))
+            return;
+        out.insert(at, "(");
+        out += ')';
+    }
+
     void source(const From& f) {
         if (const auto* p = std::get_if<Param>(&f.name)) {
             out += '$';

@@ -29,7 +29,7 @@ struct FoundFile {
     std::uint64_t dev = 0;
     std::uint64_t ino = 0;
 
-    /// The mtime in whole seconds, which the index stores.
+    /// The mtime in whole seconds.
     std::uint64_t mtime_seconds() const noexcept {
         return mtime_ns / NANOS_PER_SECOND;
     }

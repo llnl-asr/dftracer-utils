@@ -327,8 +327,9 @@ def quantiles(qs: tuple[float, ...] = (0.5, 0.9, 0.95, 0.99)) -> Quantiles:
 
     Materializes a ``count`` int64 column plus one f64 column per quantile in
     ``qs`` (each in [0, 1]), named ``p<q*100>`` (``p50``, ``p90``, ``p99``, ..).
-    Quantiles are approximate (DDSketch, ~1% relative error). Top-level only:
-    it cannot be a product/record component."""
+    DDSketch estimates quantiles with 1% relative error within 2,304
+    buckets per sign. Smaller magnitudes share the bucket nearest zero.
+    Use this at the top level only, outside a product or record."""
     qs = tuple(float(q) for q in qs)
     if not qs:
         raise JitError("jit.quantiles needs at least one quantile")

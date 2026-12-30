@@ -84,14 +84,25 @@ std::int64_t count_nulls(const std::uint8_t* validity, std::int64_t n) {
     return n - valid;
 }
 
-// Gives `col` its own copy of the `n`-bit validity bitmap, when there is one.
+// Gives `col` its own copy of the `n`-bit validity bitmap. A column with no
+// nulls has no bitmap: the kernels then take the path with no row test.
 void copy_validity(dftu_series& col, const std::uint8_t* validity,
                    std::int64_t n) {
-    if (validity == nullptr) return;
+    col.null_count = count_nulls(validity, n);
+    if (col.null_count == 0) return;
     const auto vbytes = static_cast<std::size_t>(validity_bytes(n));
     col.validity = new_buffer(vbytes);
     std::memcpy(writable(col.validity), validity, vbytes);
+}
+
+// The same without a copy.
+void borrow_validity(dftu_series& col, const std::uint8_t* validity,
+                     std::int64_t n,
+                     const dftracer::utils::dstd::SharedPtr<void>& owner) {
     col.null_count = count_nulls(validity, n);
+    if (col.null_count == 0) return;
+    col.validity = borrow_buffer(
+        validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
 }
 
 }  // namespace
@@ -148,9 +159,7 @@ dftu_series* dftu_series_new_flat_borrowed(dftu_dtype type, const void* data,
     dftracer::utils::dstd::SharedPtr<void> owner =
         borrow_owner(release, release_ctx);
     col->data = borrow_buffer(base, bytes, owner, LENT);
-    col->validity = borrow_buffer(
-        validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
-    col->null_count = count_nulls(validity, n);
+    borrow_validity(*col, validity, n, owner);
     return col;
 }
 
@@ -201,12 +210,8 @@ dftu_series* dftu_series_new_string_view(
             static_cast<std::size_t>(sizes[k]), owner, LENT));
     col->blobs = std::move(blobs);
 
-    if (validity != nullptr) {
-        // Borrowed under the same owner as the views and the data buffers.
-        col->validity = borrow_buffer(
-            validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
-        col->null_count = count_nulls(validity, n);
-    }
+    // Under the same owner as the views and the data buffers.
+    borrow_validity(*col, validity, n, owner);
     return col;
 }
 
@@ -306,11 +311,7 @@ dftu_series* dftu_series_new_string_borrowed(
     if (data != nullptr)
         col->data = borrow_buffer(data, static_cast<std::size_t>(data_size),
                                   owner, LENT);
-    if (validity != nullptr) {
-        col->validity = borrow_buffer(
-            validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
-        col->null_count = count_nulls(validity, n);
-    }
+    borrow_validity(*col, validity, n, owner);
     return col;
 }
 
@@ -1006,6 +1007,7 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
     if (col->validity.block() && len > 0) {
         out->validity = window_bits(col->validity, offset, len, false);
         out->null_count = count_nulls(out->validity.data(), len);
+        if (out->null_count == 0) out->validity = {};
     }
     return out;
 }

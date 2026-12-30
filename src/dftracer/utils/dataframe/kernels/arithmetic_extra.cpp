@@ -18,8 +18,8 @@
 
 // floordiv, mod and pow (Python semantics: floor toward -inf, a remainder with
 // the divisor's sign; a zero divisor is null, or 0 in the _or_zero forms,
-// except that a float floor division by zero gives numpy's and pandas' inf or
-// NaN), ffill / bfill, and
+// except that a floor division by zero with a float operand gives numpy's and
+// pandas' inf or NaN), ffill / bfill, and
 // the String -> number parse cast. The result takes numpy's type (Int8 for
 // two Bool columns); the loop runs over Int64, Uint64, Float64 or Float32 (for
 // Float32 and Float16, as numpy's half loops compute in float) and the result
@@ -31,9 +31,9 @@ namespace {
 
 enum class ExtraOp { FloorDiv, Mod, Pow };
 
-// What an integer floor division or remainder by zero gives: null, or 0 as
-// pandas' nullable integer arrays give.
-enum class ZeroDivisor { Null, Zero };
+// What a floor division by zero gives: null, 0 as pandas' nullable integer
+// arrays give, or numpy's inf or NaN. A float remainder by zero is always null.
+enum class ZeroDivisor { Null, Zero, Ieee };
 
 dftu_series* alloc_flat(TypeId type, std::int64_t n) {
     auto* out = new dftu_series();
@@ -105,19 +105,63 @@ dftu_series* to(const dftu_series* v, TypeId t) {
     return out;
 }
 
-// The row loop over the cells of the loop type, `bv(i)` the divisor cell and
-// `b_null(i)` its null test (a scalar divisor is a constant); chunked in
-// parallel, the validity bitmap allocated up front (chunks are byte
-// aligned, so no two write one byte) and dropped again when nothing is
-// null.
-template <class T, class GetB, class NullB>
-void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
-               ExtraOp op, ZeroDivisor zero, bool may_null, GetB bv,
-               NullB b_null) {
-    const auto* pa = reinterpret_cast<const T*>(fa.data.data());
+// `x OP y`, false for a null.
+template <class T, ExtraOp OP>
+bool extra_cell(T x, T y, ZeroDivisor zero, T& out) {
+    if constexpr (OP == ExtraOp::Pow) {
+        if constexpr (std::is_same_v<T, std::int64_t>)
+            return pow_i(x, y, out);
+        else if constexpr (std::is_same_v<T, std::uint64_t>)
+            out = pow_u(x, y);
+        else
+            out = std::pow(x, y);
+        return true;
+    }
+    if (y == T{0}) {
+        if constexpr (std::is_floating_point_v<T> && OP == ExtraOp::FloorDiv)
+            if (zero == ZeroDivisor::Ieee) {
+                out = x / y;
+                return true;
+            }
+        // pandas' NaN of a float remainder is its missing value.
+        return zero == ZeroDivisor::Zero && std::is_integral_v<T>;
+    }
+    // A positive divisor floors as it truncates.
+    if constexpr (std::is_same_v<T, std::uint64_t>)
+        out = OP == ExtraOp::FloorDiv ? x / y : x % y;
+    else if constexpr (std::is_same_v<T, std::int64_t>)
+        out = OP == ExtraOp::FloorDiv ? floordiv_i(x, y) : mod_i(x, y);
+    else
+        out = OP == ExtraOp::FloorDiv ? float_floordiv(x, y) : float_mod(x, y);
+    return true;
+}
+
+// One operand of the loop: a column's cells, or one value for every row.
+template <class T>
+struct ColumnCells {
+    const dftu_series& column;
+    const T* cells;
+    explicit ColumnCells(const dftu_series& c)
+        : column(c), cells(reinterpret_cast<const T*>(c.data.data())) {}
+    T operator[](std::int64_t i) const { return cells[i]; }
+    bool is_null(std::int64_t i) const { return !own_valid(column, i); }
+};
+template <class T>
+struct OneValue {
+    T value;
+    T operator[](std::int64_t) const { return value; }
+    static bool is_null(std::int64_t) { return false; }
+};
+
+// The row loop, chunked in parallel, the validity bitmap allocated up front
+// (chunks are byte aligned, so no two write one byte) and dropped again when
+// nothing is null. Without MAY_NULL no row may be null.
+template <class T, ExtraOp OP, bool MAY_NULL, class A, class B>
+void run_extra(dftu_series& out, A a, B b, ZeroDivisor zero) {
+    const std::int64_t n = out.length;
     auto* po = reinterpret_cast<T*>(writable(out.data));
     std::uint8_t* valid = nullptr;
-    if (may_null) {
+    if constexpr (MAY_NULL) {
         out.validity = new_buffer(buffer_bytes(TypeId::Bool, n));
         std::memset(writable(out.validity), 0xff, out.validity.size());
         valid = writable(out.validity);
@@ -127,65 +171,19 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
         n, GRAIN, 0,
         [&](std::int64_t lo, std::int64_t hi) {
             std::int64_t k = 0;
-            auto null_at = [&](std::int64_t i) {
-                valid[i >> 3] &= static_cast<std::uint8_t>(~(1u << (i & 7)));
-                ++k;
-            };
-            // The cell already holds 0.
-            auto by_zero = [&](std::int64_t i) {
-                if (zero == ZeroDivisor::Null) null_at(i);
-            };
             for (std::int64_t i = lo; i < hi; ++i) {
-                po[i] = T{};
-                if (may_null && (!own_valid(fa, i) || b_null(i))) {
-                    null_at(i);
-                    continue;
-                }
-                const T x = pa[i];
-                const T y = bv(i);
-                if constexpr (std::is_same_v<T, std::uint64_t>) {
-                    // A positive divisor floors as it truncates.
-                    if (op == ExtraOp::Pow)
-                        po[i] = pow_u(x, y);
-                    else if (y == 0)
-                        by_zero(i);
-                    else
-                        po[i] = op == ExtraOp::FloorDiv ? x / y : x % y;
-                } else if constexpr (std::is_same_v<T, std::int64_t>) {
-                    switch (op) {
-                        case ExtraOp::FloorDiv:
-                            if (y == 0)
-                                by_zero(i);
-                            else
-                                po[i] = floordiv_i(x, y);
-                            break;
-                        case ExtraOp::Mod:
-                            if (y == 0)
-                                by_zero(i);
-                            else
-                                po[i] = mod_i(x, y);
-                            break;
-                        case ExtraOp::Pow:
-                            if (!pow_i(x, y, po[i])) null_at(i);
-                            break;
+                T cell{};
+                if constexpr (MAY_NULL) {
+                    if (a.is_null(i) || b.is_null(i) ||
+                        !extra_cell<T, OP>(a[i], b[i], zero, cell)) {
+                        valid[i >> 3] &=
+                            static_cast<std::uint8_t>(~(1u << (i & 7)));
+                        ++k;
                     }
                 } else {
-                    switch (op) {
-                        case ExtraOp::FloorDiv:
-                            po[i] = y == T{0} ? x / y : float_floordiv(x, y);
-                            break;
-                        case ExtraOp::Mod:
-                            // pandas' NaN here is its missing value.
-                            if (y == T{0})
-                                null_at(i);
-                            else
-                                po[i] = float_mod(x, y);
-                            break;
-                        case ExtraOp::Pow:
-                            po[i] = std::pow(x, y);
-                            break;
-                    }
+                    extra_cell<T, OP>(a[i], b[i], zero, cell);
                 }
+                po[i] = cell;
             }
             return k;
         },
@@ -194,30 +192,36 @@ void run_extra(const dftu_series& fa, dftu_series& out, std::int64_t n,
     if (nulls == 0) out.validity = {};
 }
 
-// The loop over two columns of the loop type `t` into a new column of `t`.
-dftu_series* extra_columns(const dftu_series& fa, const dftu_series& fb,
-                           TypeId t, ExtraOp op, ZeroDivisor zero) {
-    const std::int64_t n = fa.length;
-    dftu_series* out = alloc_flat(t, n);
-    // A divisor column may hold a zero anywhere, so the bitmap is always
-    // needed here (pow over Int64 may overflow too).
-    auto b_null = [&fb](std::int64_t i) { return !own_valid(fb, i); };
-    auto run = [&](auto tag) {
-        using T = decltype(tag);
-        const auto* pb = reinterpret_cast<const T*>(fb.data.data());
-        run_extra<T>(
-            fa, *out, n, op, zero, true, [pb](std::int64_t i) { return pb[i]; },
-            b_null);
+template <class T, class A, class B>
+void run_extra_op(dftu_series& out, A a, B b, ExtraOp op, ZeroDivisor zero,
+                  bool may_null) {
+    const auto run = [&]<ExtraOp OP>() {
+        if (may_null)
+            run_extra<T, OP, true>(out, a, b, zero);
+        else
+            run_extra<T, OP, false>(out, a, b, zero);
     };
+    switch (op) {
+        case ExtraOp::FloorDiv:
+            return run.template operator()<ExtraOp::FloorDiv>();
+        case ExtraOp::Mod:
+            return run.template operator()<ExtraOp::Mod>();
+        case ExtraOp::Pow:
+            return run.template operator()<ExtraOp::Pow>();
+    }
+}
+
+// `fn(T{})` for the cell type of the loop type `t`.
+template <class Fn>
+void with_loop_type(TypeId t, Fn fn) {
     if (t == TypeId::Int64)
-        run(std::int64_t{});
+        fn(std::int64_t{});
     else if (t == TypeId::Uint64)
-        run(std::uint64_t{});
+        fn(std::uint64_t{});
     else if (t == TypeId::Float64)
-        run(double{});
+        fn(double{});
     else
-        run(float{});
-    return out;
+        fn(float{});
 }
 
 // `out`, computed in a loop type, as `result`; frees `out`.
@@ -240,8 +244,20 @@ dftu_series* extra_binop(const dftu_series* a, const dftu_series* b, ExtraOp op,
     const TypeId t = loop_type(result);
     dftu_series* fa = to(a, t);
     dftu_series* fb = to(b, t);
-    dftu_series* out =
-        fa && fb ? extra_columns(*fa, *fb, t, op, zero) : nullptr;
+    dftu_series* out = nullptr;
+    if (fa && fb) {
+        // Two integers that meet as Float64 are still null by a zero.
+        if (is_float_id(a->type) || is_float_id(b->type))
+            zero = ZeroDivisor::Ieee;
+        out = alloc_flat(t, fa->length);
+        // A divisor column may hold a zero anywhere, so the bitmap is always
+        // needed here (pow over Int64 may overflow too).
+        with_loop_type(t, [&](auto tag) {
+            using T = decltype(tag);
+            run_extra_op<T>(*out, ColumnCells<T>(*fa), ColumnCells<T>(*fb), op,
+                            zero, true);
+        });
+    }
     if (fa) dftu_series_free(fa);
     if (fb) dftu_series_free(fb);
     return as_result(out, result);
@@ -277,39 +293,29 @@ dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
                                  : s.value.i;
     dftu_series* fa = to(a, t);
     if (!fa) return nullptr;
-    const std::int64_t n = a->length;
-    dftu_series* out = alloc_flat(t, n);
+    dftu_series* out = alloc_flat(t, a->length);
+    if (is_float_id(result)) zero = ZeroDivisor::Ieee;
     const bool has_nulls = static_cast<bool>(fa->validity.block());
-    auto fill = [&](auto y) {
-        using T = decltype(y);
-        if (reverse) {
-            // scalar op column: the column is the divisor, so the column form
-            // runs over a constant column.
-            auto* p = reinterpret_cast<T*>(writable(out->data));
-            for (std::int64_t i = 0; i < n; ++i) p[i] = y;
-            dftu_series* r = extra_columns(*out, *fa, t, op, zero);
-            dftu_series_free(out);
-            out = r;
-            return;
-        }
+    with_loop_type(t, [&](auto tag) {
+        using T = decltype(tag);
+        T y{};
+        if constexpr (std::is_same_v<T, std::int64_t>)
+            y = i64;
+        else if constexpr (std::is_same_v<T, std::uint64_t>)
+            y = u;
+        else
+            y = static_cast<T>(d);
+        const ColumnCells<T> column(*fa);
+        if (reverse)
+            return run_extra_op<T>(*out, OneValue<T>{y}, column, op, zero,
+                                   true);
         const bool may_null =
             has_nulls ||
-            (std::is_integral_v<T> && y == T{0} && op != ExtraOp::Pow &&
-             zero == ZeroDivisor::Null) ||
-            (std::is_same_v<T, std::int64_t> && op == ExtraOp::Pow) ||
-            (!std::is_integral_v<T> && y == T{0} && op == ExtraOp::Mod);
-        run_extra<T>(
-            *fa, *out, n, op, zero, may_null, [y](std::int64_t) { return y; },
-            [](std::int64_t) { return false; });
-    };
-    if (t == TypeId::Int64)
-        fill(i64);
-    else if (t == TypeId::Uint64)
-        fill(u);
-    else if (t == TypeId::Float64)
-        fill(d);
-    else
-        fill(static_cast<float>(d));
+            (op == ExtraOp::Pow
+                 ? std::is_same_v<T, std::int64_t>
+                 : y == T{0} && (std::is_integral_v<T> || op == ExtraOp::Mod));
+        run_extra_op<T>(*out, column, OneValue<T>{y}, op, zero, may_null);
+    });
     dftu_series_free(fa);
     return as_result(out, result);
 }

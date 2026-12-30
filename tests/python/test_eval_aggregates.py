@@ -573,3 +573,84 @@ def test_text_made_by_an_earlier_line_keeps_its_kind() -> None:
 def test_text_of_a_frame_made_here_keeps_a_null() -> None:
     frame = DataFrame({"op": ["read", "read", "write"]})
     assert frame.eval("op.shift() != op").to_list() == [None, False, True]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "x.min() // -1",
+        "-x.min()",
+        "x.min() * -1",
+        "x.min() - 1",
+        "x.max() + 1",
+        "x.max() * 2",
+        "x.min() ** 2",
+        "x.min() // 2",
+        "x.min() % 7",
+        "x + (x.min() // -1)",
+        "x + -x.min()",
+    ],
+)
+@pytest.mark.parametrize("dtype", ["int8", "int16", "int32", "int64", "uint8", "uint64"])
+def test_a_whole_aggregate_keeps_the_width_of_its_column(expr, dtype):
+    held = np.iinfo(dtype)
+    if held.min == 0 and "-" in expr.replace("- 1", ""):
+        pytest.skip("NumPy refuses a negative number next to an unsigned one")
+    theirs = pd.DataFrame({"x": np.array([held.min, held.max, 1], dtype)})
+    ours = DataFrame.from_pandas(theirs)
+    with np.errstate(over="ignore"):
+        want = _answer(theirs.eval(expr, engine="python"))
+        whole = _answer(ours.eval(expr))
+    assert whole == want
+
+
+def test_the_least_int64_folds_as_the_engine_computes_it():
+    least = -(2**63)
+    ours = DataFrame({"x": [least, 5]})
+    for text in ("x.min() // -1", "-x.min()", "x.min() * -1", "abs(x.min())"):
+        assert ours.eval(text) == least, text
+    assert ours.eval("x.min() - 1") == 2**63 - 1
+
+
+@pytest.mark.parametrize("op", ["+", "-", "*", "/", "//", "%", "**"])
+def test_aggregates_of_uint64_and_int64_fold_as_float64(op):
+    theirs = pd.DataFrame(
+        {
+            "x": np.array([2**63 + 1, 5], "uint64"),
+            "y": np.array([2, 3], "int64"),
+            "n": np.array([4, 2], "int8"),
+        }
+    )
+    ours = DataFrame.from_pandas(theirs)
+    for text in (
+        f"x.max() {op} y.max()",
+        f"y.min() {op} x.min()",
+        f"x.min() {op} -y.max()",
+        f"x.max() {op} n.min()",
+        f"(x.max() {op} y.min()) + 1",
+    ):
+        want = _answer(theirs.eval(text, engine="python"))
+        assert _answer(ours.eval(text)) == want, text
+    assert ours.eval("x.max() % (y.min() - 2)") is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "i + (u.min() // z.min())",
+        "i * (u.min() % z.min())",
+        "i + ((u.min() // z.min()) + 1)",
+        "i + -(u.min() // z.min())",
+    ],
+)
+def test_a_missing_aggregate_has_the_type_of_one_that_is_there(text):
+    def ours(least):
+        return DataFrame.from_pandas(
+            pd.DataFrame({"u": np.array([5, 6], "uint64"), "i": [1, 2], "z": [least, 9]})
+        )
+
+    assert ours(3).eval(text).dtype == DType.FLOAT64
+    missing = ours(0).eval(text)
+    assert missing.dtype == DType.FLOAT64
+    assert missing.to_list() == [None, None]
+    assert ours(0).eval(text.replace("u.min()", "i.min()")).dtype == DType.INT64

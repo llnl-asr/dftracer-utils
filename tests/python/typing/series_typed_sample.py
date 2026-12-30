@@ -74,7 +74,7 @@ assert_type(bools | bools, "Series[bool]")
 assert_type(~bools, "Series[bool]")
 
 # Reductions.
-assert_type(ints.sum(), int)
+assert_type(ints.sum(), Optional[int])
 assert_type(bools.sum(), int)
 assert_type(floats.sum(), float)
 assert_type(ints.mean(), "Optional[float]")

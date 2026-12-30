@@ -178,7 +178,9 @@ def test_tz_localize_and_tz_convert_agree_across_series_and_expr():
 def test_the_new_series_str_methods_match_pandas():
     s = _str_series()
     p = pd.Series(STRINGS)
-    assert s.str.count_matches("a").to_list() == _lists(p.str.count("a").astype("float"))
+    for pat in ("a", "[a-c]", r"\w+", ""):
+        assert s.str.count(pat).to_list() == _lists(p.str.count(pat).astype("float"))
+        assert s.str.count_matches(pat).to_list() == _lists(p.str.count(pat).astype("float"))
     assert s.str.strip_chars_start().to_list() == _lists(p.str.lstrip())
     assert s.str.strip_chars_end().to_list() == _lists(p.str.rstrip())
     assert s.str.strip_prefix("a").to_list() == _lists(p.str.removeprefix("a"))
@@ -186,6 +188,8 @@ def test_the_new_series_str_methods_match_pandas():
     assert s.str.to_titlecase().to_list() == _lists(p.str.title())
     for name, args in (
         ("count_matches", ("a",)),
+        ("count_matches", ("[a-c]",)),
+        ("count", ("[a-c]",)),
         ("strip_chars_start", ()),
         ("strip_chars_end", ()),
         ("strip_prefix", ("a",)),
@@ -206,7 +210,9 @@ def test_the_new_methods_match_polars():
     pl = pytest.importorskip("polars")
     s = _str_series()
     p = pl.Series("x", STRINGS)
-    assert s.str.count_matches("a").to_list() == p.str.count_matches("a", literal=True).to_list()
+    for pat, literal in (("a", False), ("[a-c]", False), (r"\w+", False), ("a.", True)):
+        want = p.str.count_matches(pat, literal=literal).to_list()
+        assert s.str.count_matches(pat, literal=literal).to_list() == want
     assert s.str.strip_chars_start().to_list() == p.str.strip_chars_start().to_list()
     assert s.str.strip_chars_end().to_list() == p.str.strip_chars_end().to_list()
     assert s.str.strip_prefix("a").to_list() == p.str.strip_prefix("a").to_list()

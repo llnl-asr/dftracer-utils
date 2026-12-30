@@ -183,6 +183,22 @@ TEST_CASE("agg_regroup coarsens (k1,k2)->k1 matching a direct k1 group_agg") {
     CHECK(got.column("hist").length() == want.column("hist").length());
 }
 
+TEST_CASE("agg_regroup keeps the scale of a decimal key") {
+    const dstd::Vector<std::int64_t> cents{150, 150, 275};
+    const dstd::Vector<std::int64_t> k2{0, 1, 0};
+    const dstd::Vector<std::int64_t> v{1, 2, 3};
+    const Series price = make_decimal128(cents, 10, 2);
+    const Series other = Series::flat_i64(k2.data(), 3);
+    const Series value = Series::flat_i64(v.data(), 3);
+    const dstd::Vector<const Series*> keys{&price, &other};
+    const dstd::Vector<const Series*> values{&value};
+    auto fine = dftu_utils_test::ok(dataframe::group_agg_state(
+        keys, values, {AggSpec{AggOp::Sum, 0, "sum"}}));
+    const DataFrame got = coarsened_to_k1(*fine);
+    REQUIRE(got.num_rows() == 2);
+    CHECK(got.column("k1").data_type() == price.data_type());
+}
+
 TEST_CASE("agg_regroup preserves occupancy busy/active exactly") {
     // ts/dur events across two keys; coarsen to one key and compare busy/active
     // against a direct single-key occupancy aggregation.
@@ -408,6 +424,58 @@ TEST_CASE("AggState dyn: serialize/deserialize round-trips the side-table") {
               doctest::Approx(want.column("sum_x").data<double>()[r]));
         CHECK(got.column("count_y").data<std::int64_t>()[r] ==
               want.column("count_y").data<std::int64_t>()[r]);
+    }
+}
+
+TEST_CASE("agg_deserialize refuses a corrupt zero-only sketch") {
+    const std::int64_t zero = 0;
+    const auto k = Series::flat_i64(&zero, 1);
+    const Series* col[] = {&k};
+    auto st = dftu_utils_test::ok(
+        group_agg_state(col, col, {AggSpec{AggOp::Pct, 0, "q", 0.5}}));
+    auto blob = agg_serialize(*st);
+    REQUIRE(agg_deserialize(blob));
+    DDSketch s;
+    s.add(0);
+    const auto bytes = s.serialize();
+    const auto at =
+        blob.find(reinterpret_cast<const char*>(bytes.data()), 0, bytes.size());
+    REQUIRE(at != dstd::String::npos);
+    std::fill_n(blob.data() + at, bytes.size(), 0);
+    CHECK_FALSE(agg_deserialize(blob));
+}
+
+TEST_CASE("group estimates cover signed sketch growth and spill bytes") {
+    dstd::Vector<std::int64_t> keys(64, 1);
+    dstd::Vector<double> values;
+    for (int i = 0; i < 16; ++i) {
+        const double edge = i == 0 ? 1e15 : std::ldexp(1.0, i);
+        for (double x : {-edge, -1.0, 1.0, edge}) values.push_back(x);
+    }
+    const Series k = Series::flat_i64(keys.data(), 64);
+    const Series v = Series::flat_f64(values.data(), 64);
+    const Series* key[] = {&k};
+    const Series* value[] = {&v};
+    const AggDynInput dyn[] = {{"x", &v}};
+    auto state =
+        agg_new({AggSpec{AggOp::Pct, 0, "q", 0.5}}, {{AggOp::Pct, 0.5, "q_"}});
+    dftu_utils_test::ok(agg_accumulate(*state, key, value, dyn, 0, 4));
+    const auto live = agg_approx_bytes(*state);
+    const auto growth = agg_sketch_growth_bytes(*state);
+    const auto blob = agg_serialize(*state, true);
+    CHECK(blob.size() <= live + agg_sketch_spill_bytes(*state));
+    auto back = dftu_utils_test::ok(agg_deserialize(blob, true));
+    dftu_utils_test::ok(agg_accumulate(*state, key, value, dyn, 4, 64));
+    const auto grown = agg_approx_bytes(*state);
+    CHECK(grown > live);
+    CHECK(grown <= live + growth);
+    CHECK(agg_sketch_growth_bytes(*state) < growth);
+    const auto dense = agg_finalize(*state, "k");
+    const auto sparse = agg_finalize(*back, "k");
+    for (const auto name : {"q", "q_x"}) {
+        CHECK(std::abs(dense.column(name).data<double>()[0] + 1) <= 0.01);
+        CHECK(dense.column(name).data<double>()[0] ==
+              sparse.column(name).data<double>()[0]);
     }
 }
 
@@ -4765,4 +4833,22 @@ TEST_CASE("agg_merge_many reads each typed set under one element type") {
     CHECK(got.type() == TypeId::Uint64);
     REQUIRE(got.length() == 2);
     CHECK(got.data<std::uint64_t>()[1] == past[0]);
+}
+
+TEST_CASE("dynamic population moments distinguish empty and constant groups") {
+    DynSample s;
+    const std::uint8_t valid = 3;
+    const Series x = Series::flat_f64(s.y.data(), 4, &valid);
+    auto st = dataframe::agg_new(
+        {AggSpec{AggOp::Count, -1, "n"}},
+        {{AggOp::Skew, 0.0, "skew_"}, {AggOp::Kurt, 0.0, "kurt_"}});
+    dftu_utils_test::ok(agg_accumulate(
+        *st, s.keys, {}, dstd::Vector<AggDynInput>{{"x", &x}, {"k", &s.sk}}));
+    DataFrame r = sorted_frame(*st, "k");
+    CHECK(r.column("skew_x").data<double>()[0] == doctest::Approx(0.0));
+    CHECK(r.column("kurt_x").data<double>()[0] == doctest::Approx(-2.0));
+    CHECK(r.column("skew_x").is_null(1));
+    CHECK(r.column("kurt_x").is_null(1));
+    CHECK(std::isnan(r.column("skew_k").data<double>()[0]));
+    CHECK(std::isnan(r.column("kurt_k").data<double>()[0]));
 }

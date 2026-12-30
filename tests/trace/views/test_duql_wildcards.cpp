@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -130,6 +131,31 @@ TEST_SUITE("DuqlWildcards") {
         dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
         const auto f = frame(view_of(gz).duql("select args.*"));
         CHECK(names(f) == dstd::Vector<dstd::String>{"args.1", "args."});
+    }
+
+    TEST_CASE("a pattern without args matches no member of another object") {
+        dftu_utils_test::ok_ref(
+            dftracer::utils::trace::index::register_schema(R"(id: wild_other
+fields:
+  wild_job: {type: string}
+  begin: {type: int, role: time, unit: us}
+source: |
+  def args_fallback = true
+)",
+                                                           "test"));
+        TestEnvironment env(10);
+        const dstd::Path plain = env.dir() / "other.ndjson";
+        {
+            dftu_utils_test::FileOut out(plain);
+            out << R"({"wild_job":"a","begin":1,"args":{"x":{"a":1}},)"
+                << R"("ctx":{"x":{"b":2}}})" << "\n";
+        }
+        const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
+        dftu_utils_test::compress_file_to_gzip(plain.str(), gz);
+        const View v = view_of(gz);
+        CHECK(names(frame(v.duql("select ctx.x.*"))) ==
+              dstd::Vector<dstd::String>{"ctx.x.b"});
+        same(v, "select x.*", "select x.a");
     }
 
     TEST_CASE("any and all over a pattern are the OR and AND of the matches") {

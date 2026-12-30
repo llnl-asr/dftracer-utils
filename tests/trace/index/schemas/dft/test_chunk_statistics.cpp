@@ -26,6 +26,20 @@ void check_extent(const ChunkStatistics& s, std::uint64_t min_ts,
 }  // namespace
 
 TEST_SUITE("ChunkStatistics") {
+    TEST_CASE("ChunkStatistics - heap bytes follow each sketch") {
+        ChunkStatistics stats;
+        auto& named = stats.name_duration_sketches["read"];
+        for (auto* s : {&stats.duration_sketch, &named,
+                        &stats.cat_duration_sketches["io"],
+                        &stats.pid_duration_sketches["1"]}) {
+            const auto before = stats.heap_bytes();
+            const auto empty = s->memory_usage();
+            for (int i = 1; i <= 1000; ++i) s->add(i);
+            CHECK(stats.heap_bytes() > before);
+            CHECK(stats.heap_bytes() - before == s->memory_usage() - empty);
+        }
+    }
+
     TEST_CASE("ChunkStatistics - Single event update") {
         ChunkStatistics stats;
 

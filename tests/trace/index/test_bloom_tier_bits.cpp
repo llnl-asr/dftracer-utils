@@ -91,8 +91,8 @@ struct NamespaceDigest {
     std::uint64_t digest;
 };
 
-// The namespaces the build wrote before the per-chunk work moved to the
-// workers, spilled or not.
+// The duration statistics include all bins for durations from 1 to 5000.
+// Their digest is shared by each set of extensions.
 constexpr NamespaceDigest RECORDED[] = {
     {"dftu.idx.bloom", 2406604629403807320ULL},
     {"dftu.idx.core.catalog", 8059830897800173334ULL},
@@ -101,7 +101,7 @@ constexpr NamespaceDigest RECORDED[] = {
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
     {"dftu.idx.counts", 2734916555875407879ULL},
     {"dftu.idx.dft.metadata", 15766857473205461316ULL},
-    {"dftu.idx.dft.stats", 12061437783408348937ULL},
+    {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.postings", 5796048014993083346ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
 };
@@ -259,7 +259,7 @@ constexpr NamespaceDigest RECORDED_ZONEMAP[] = {
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
     {"dftu.idx.dft.metadata", 15766857473205461316ULL},
-    {"dftu.idx.dft.stats", 12061437783408348937ULL},
+    {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
 };
 constexpr NamespaceDigest RECORDED_ZONEMAP_COUNTS[] = {
@@ -269,7 +269,7 @@ constexpr NamespaceDigest RECORDED_ZONEMAP_COUNTS[] = {
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
     {"dftu.idx.counts", 2734916555875407879ULL},
     {"dftu.idx.dft.metadata", 15766857473205461316ULL},
-    {"dftu.idx.dft.stats", 12061437783408348937ULL},
+    {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
 };
 

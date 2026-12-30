@@ -322,4 +322,7 @@ DFTU_SERIES_OP(dftu.series.drop_nans, dftu_series_drop_nans, SERIES, SERIES, NON
 DFTU_SERIES_OP(dftu.series.na_mask, dftu_series_na_mask, SERIES, SERIES, NONE, NONE)
 DFTU_SERIES_OP(dftu.series.notna_mask, dftu_series_notna_mask, SERIES, SERIES, NONE, NONE)
 
+/* str_count for a regex. */
+DFTU_SERIES_OP(dftu.series.str_count_matches, dftu_series_str_count_matches, SERIES, SERIES, STR, NONE)
+
 #undef DFTU_SERIES_OP

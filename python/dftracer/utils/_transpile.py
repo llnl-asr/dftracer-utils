@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import ast
 import builtins
+import datetime
 import enum
+import functools
 import io
 import itertools
 import keyword
@@ -51,6 +53,7 @@ from ._convert import missing as is_missing_value
 from ._enums import DType, numpy_result_type
 from ._eval import ARITH_SYMBOL, COMPARE_NAME, ENGINE_ARITH_SYMBOL
 from ._expr import Cast, Expr, Lit, Select, col, lit
+from ._jit_errors import names_in_scope
 from ._series import Series
 from .errors import DFTUtilsTranspileError
 
@@ -163,6 +166,7 @@ _IntType = Union[DType, Literal["weak"], None]
 
 # The methods whose result keeps the integer type of the value and of their
 # fill or bound arguments, as pandas keeps it on a nullable integer column.
+_UNSIGNED = frozenset({DType.UINT8, DType.UINT16, DType.UINT32, DType.UINT64})
 _INT_METHODS = frozenset({"fillna", "abs", "clip", "where", "mask", "round"})
 
 
@@ -205,6 +209,7 @@ class _Lowering:
         nan_cols: Sequence[str] = (),
         numpy_cols: Sequence[str] = (),
         str_cols: Sequence[str] = (),
+        arrow_cols: Sequence[str] = (),
         evaluate: Callable[[Expr], Series] | None = None,
         has_values: bool = True,
     ) -> None:
@@ -212,6 +217,8 @@ class _Lowering:
         # The value of an expression on the eval frame, which an aggregate reduces.
         self.evaluate = evaluate
         self.reduced: dict[int, int | float | str | None] = {}
+        # The NumPy type of each integer in ``reduced``.
+        self.reduced_types: dict[int, DType] = {}
         # Whether the text may hold an aggregate, an order method or a value of
         # `math`; without one, no node needs a test for them.
         self.has_values = has_values
@@ -219,9 +226,9 @@ class _Lowering:
         self.aggregates: set[int] = set()
         if func is None and has_values:
             _note_aggregates(node, self.aggregates)
-        # Columns pandas holds as a numpy number dtype, so an integer has no
-        # null and a zero divisor makes inf or NaN. A column of a frame made
-        # elsewhere is in no set: it keeps the plain integer rules.
+        # Columns pandas holds as a numpy number dtype, so a null in one reads
+        # as a NaN. A column of a frame made elsewhere is in no set: its null
+        # stays a null.
         self.numpy_cols = frozenset(numpy_cols)
         # Text columns of the ``str`` dtype: a test of a missing text is False.
         self.str_cols = frozenset(str_cols)
@@ -229,11 +236,14 @@ class _Lowering:
         # columns that hold a NaN: a comparison reads the first as NA and the
         # second as False.
         self.nullable_cols = frozenset(nullable_cols)
+        # The ones of an Arrow type, into which pandas casts a value.
+        self.arrow_cols = frozenset(arrow_cols)
         self.nan_cols = frozenset(nan_cols)
         # Columns an earlier line made with a null in a numpy integer column,
         # which pandas holds as float64 with a NaN.
         self.null_cols = frozenset(null_cols)
         self.null_calls: dict[int, bool] = {}
+        self.null_owners: dict[int, bool] = {}
         # Whether a Bool expression holds on a row of the eval frame: pandas
         # keeps a numpy integer column whose `where` replaces no row.
         self.any_row = any_row
@@ -252,6 +262,9 @@ class _Lowering:
         self.kinds: dict[str, str] = dict(kinds or {})
         self.shown: dict[str, str] = dict(shown or {})
         self.node = node
+        # The value of each assignment, and of each argument of an inlined call,
+        # under the branches that reach it.
+        self.assigned: list[Expr] = []
         self.uses_null = False
         self.columns = list(columns) if columns is not None else None
         self.depth = depth
@@ -282,10 +295,7 @@ class _Lowering:
         if func is None:  # a source string (transpile_expr): only the names it is given
             self.consts: dict[str, Any] = _Consts(consts or {})
         else:
-            import inspect
-
-            cv = inspect.getclosurevars(func)
-            self.consts = {**cv.globals, **cv.nonlocals}
+            self.consts = names_in_scope(func)
 
     # -- entry -----------------------------------------------------------------
     def lower(self) -> Expr:
@@ -316,16 +326,22 @@ class _Lowering:
                 if len(s.targets) != 1 or not isinstance(s.targets[0], ast.Name):
                     raise DFTUtilsTranspileError("only `name = value` assignments")
                 self.local_int[s.targets[0].id] = self.int_type(s.value)
-                self.locals[s.targets[0].id] = self.expr(s.value)
+                value = self.expr(s.value)
+                self.locals[s.targets[0].id] = value
+                self.assigned.append(value)
                 continue
             if isinstance(s, ast.If):
                 cond = self.expr(s.test)
                 saved = dict(self.locals)
+                start = len(self.assigned)
                 then = self.block(s.body)
+                middle = len(self.assigned)
                 self.locals = dict(saved)
                 rest = stmts[i + 1 :]
                 otherwise = self.block(s.orelse + rest) if s.orelse else self.block(rest)
                 self.locals = saved
+                self.guard(start, middle, cond, True)
+                self.guard(middle, len(self.assigned), cond, False)
                 if then is None or otherwise is None:
                     raise DFTUtilsTranspileError("every branch of an `if` must return")
                 return Select(cond, then, otherwise)
@@ -333,6 +349,13 @@ class _Lowering:
                 continue
             raise DFTUtilsTranspileError(f"statement {type(s).__name__} has no engine form")
         return None
+
+    def guard(self, start: int, stop: int, cond: Expr, taken: bool) -> None:
+        """Put ``assigned[start:stop]`` under the branch where ``cond`` is ``taken``."""
+        for at in range(start, stop):
+            held = self.assigned[at]
+            arms = (held, lit(0)) if taken else (lit(0), held)
+            self.assigned[at] = Select(cond, *arms)
 
     # -- expressions -----------------------------------------------------------
     def expr(self, n: ast.expr) -> Expr:
@@ -396,7 +419,12 @@ class _Lowering:
                 return self._bool_null()
             return self.compare(n)
         if isinstance(n, ast.IfExp):
-            return Select(self.expr(n.test), self.expr(n.body), self.expr(n.orelse))
+            cond, start = self.expr(n.test), len(self.assigned)
+            body, middle = self.expr(n.body), len(self.assigned)
+            orelse = self.expr(n.orelse)
+            self.guard(start, middle, cond, True)
+            self.guard(middle, len(self.assigned), cond, False)
+            return Select(cond, body, orelse)
         if isinstance(n, ast.Call):
             return self.call(n)
         raise DFTUtilsTranspileError(f"expression {type(n).__name__} has no engine form")
@@ -413,7 +441,17 @@ class _Lowering:
             raise DFTUtilsTranspileError(
                 f"{'and' if is_and else 'or'} with a constant takes only Bool values"
             )
-        parts = [self.bool_part(v) for v, flag in zip(n.values, flags) if flag is None]
+        parts: list[Expr] = []
+        for i, (v, flag) in enumerate(zip(n.values, flags)):
+            if flag is None:
+                start = len(self.assigned)
+                part = self.bool_part(v)
+                if parts and start < len(self.assigned):
+                    left = functools.reduce(operator.and_ if is_and else operator.or_, parts)
+                    self.guard(start, len(self.assigned), left, is_and)
+                if (not is_and) in flags[:i]:  # Python stops at this constant
+                    del self.assigned[start:]
+                parts.append(part)
         if not parts:
             raise DFTUtilsTranspileError(f"{'and' if is_and else 'or'} of two constants")
         if any(f is not None for f in flags) and any(
@@ -481,6 +519,8 @@ class _Lowering:
         left = cast("Expr | int | float", self.scalar_or_expr(n.left))
         right = cast("Expr | int | float", self.scalar_or_expr(n.right))
         if not isinstance(left, Expr) and not isinstance(right, Expr):
+            if self.missing(n) is _Missing.NA:  # an aggregate by zero
+                return Cast(int(self.missing_type(n)), self._null())
             raise DFTUtilsTranspileError("arithmetic on two constants")
         op = ENGINE_ARITH_SYMBOL.get(type(n.op))
         if op is not None:
@@ -493,64 +533,9 @@ class _Lowering:
                     "/": operator.truediv,
                 }[op](left, right),
             )
-        if (
-            self.pandas
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and self.numpy_made(n)
-            and self.null_call(n)
-        ):
-            return self.zero_divisor(n, left, right)
-        if (
-            self.pandas
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and isinstance(left, Expr)
-            and isinstance(right, int)
-            and right == 0
-            and self.is_int(n.left)
-        ):
-            return left * 0  # pandas gives 0 for a nullable integer // 0 or % 0
-        if (
-            self.pandas
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and isinstance(left, Expr)
-            and isinstance(right, Expr)
-            and self.numpy_made(n.left)
-            and self.numpy_int(n.left)
-            and self.nullable_made(n.right)
-            and self.is_int(n.right)
-            and (self.any_row is None or self.any_row(_cmp(right, "eq", 0).fill_null(False)))
-        ):
-            # A numpy integer by a nullable one with a zero row is Float64 in
-            # pandas, inf (NA for a %) on that row, as with two numpy ones.
-            return self.zero_divisor(n, left, right)
-        if (
-            self.pandas
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and isinstance(left, Expr)
-            and isinstance(right, Expr)
-            and self.is_int(n.left)
-            and self.is_int(n.right)
-        ):
-            # pandas' nullable integers give 0 by a zero row.
-            name = "floordiv_or_zero" if isinstance(n.op, ast.FloorDiv) else "mod_or_zero"
-            return left._series_arith(name, right)
-        if (
-            self.pandas
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and isinstance(left, int)
-            and isinstance(right, Expr)
-            and self.is_int(n.right)
-        ):
-            # pandas gives the integer type when no divisor row is 0, else
-            # Float64 with inf or NA. The engine fixes the type before it reads
-            # a row, so this is always the integer type, NA by a zero divisor.
-            name = "floordiv" if isinstance(n.op, ast.FloorDiv) else "mod"
-            out = right._series_arith(name, left, True)
-            # A zero divisor row makes a NaN, so pandas holds a float64.
-            return out.cast("float64") if self.null_call(n) else out
         if isinstance(n.op, (ast.FloorDiv, ast.Mod)):
             # The engine floors as Python does: toward -inf, 1.0 // 0.1 is 9.0.
-            # A zero divisor is null here, which the callers above refine.
+            # A whole number by zero is null.
             name = "floordiv" if isinstance(n.op, ast.FloorDiv) else "mod"
             if isinstance(left, Expr):
                 return left._series_arith(name, right)
@@ -644,7 +629,7 @@ class _Lowering:
         v = self.constant(n)
         if v is not None:
             return "weak" if isinstance(v, int) else None
-        if isinstance(n, (ast.Call, ast.BinOp)) and self.null_call(n):
+        if isinstance(n, ast.Call) and self.null_call(n):
             return None
         if isinstance(n, ast.Name):
             if n.id in self.locals:
@@ -684,11 +669,11 @@ class _Lowering:
             kept = self.int_type(owner)
             if n.func.attr == "round":
                 return kept
-            if self.keeps_every_row(n, kept):
-                return kept
             # The condition of `where` and `mask` is no value of the result.
             first = 1 if n.func.attr in ("where", "mask") else 0
             given = [*n.args[first:], *(k.value for k in n.keywords if k.arg != "cond")]
+            if all(self.fits_type(kept, a) for a in given) or self.keeps_every_row(n, kept):
+                return kept
             # A nullable column keeps its type for a number or an integer
             # value, or raises when a row cannot hold it.
             nullable = self.int_owner(owner) is not None
@@ -760,16 +745,78 @@ class _Lowering:
             return out if isinstance(out, (int, float)) else None
         return None
 
-    def int_owner(self, owner: ast.expr) -> DType | None:
+    def fits_type(self, t: _IntType, value: ast.expr | None) -> bool:
+        """Whether ``value`` is a whole number constant that the integer type
+        ``t`` holds, so it leaves the type of a column, nullable or not. None is
+        no value."""
+        if value is None:
+            return True
+        v = self.raw_number(value)
+        if v is None or not isinstance(t, DType) or t.int_range is None:
+            return False
+        # -0.0 keeps its sign, and a float past 2**53 can stand for another integer.
+        if isinstance(v, float) and (not v.is_integer() or v == 0 or abs(v) > 2**53):
+            return False
+        return t.int_range[0] <= v <= t.int_range[1]
+
+    def int_owner(self, owner: ast.expr, *values: ast.expr | None) -> DType | None:
         """The integer type of ``owner`` in eval text when it reads a column
-        that holds a null, so pandas holds it as a nullable type; else None, as
-        pandas widens a numpy integer column instead."""
+        that holds a null or makes one from columns that are not NumPy ones,
+        so pandas holds it as a nullable type; else None, as
+        pandas widens a numpy integer column instead. Given the ``values`` that
+        go into ``owner``, a null it makes counts only when the type does not
+        hold one of them."""
         t = self.int_type(owner)
         if not self.pandas or not isinstance(t, DType) or t.int_range is None:
             return None
-        if not self.reads_masked(owner):
+        if self.reads_masked(owner):
+            return t
+        if values and all(self.fits_type(t, v) for v in values):
             return None
-        return t
+        return t if self.holds_made_null(owner) else None
+
+    def holds_made_null(self, owner: ast.expr) -> bool:
+        """Whether a zero divisor or a call such as ``shift`` makes a null in
+        ``owner``, which does not read NumPy columns alone: it is held as the
+        column an earlier line would make. pandas casts the value to the type of
+        an Arrow column instead, so one makes none."""
+        # These give a null only for a null, so nested ones share one look.
+        while isinstance(owner, ast.Call) and isinstance(owner.func, ast.Attribute):
+            if owner.func.attr not in ("abs", "clip", "round"):
+                break
+            owner = owner.func.value
+        key = id(owner)
+        if key in self.null_owners:
+            return self.null_owners[key]
+        self.null_owners[key] = False
+        if (
+            self.any_row is None
+            or self.numpy_made(owner)
+            or self.reads_column_of(owner, self.arrow_cols)
+            or not (self.divides(owner) or self.calls_for_null(owner))
+        ):
+            return False
+        before = len(self.checks)
+        try:
+            self.null_owners[key] = self.any_row(self.expr(owner).is_null())
+        finally:
+            del self.checks[before:]
+        return self.null_owners[key]
+
+    def calls_for_null(self, owner: ast.expr) -> bool:
+        """Whether ``owner`` holds a call that can make a null of present values."""
+        for n in self.null_nodes(owner):
+            if not isinstance(n, ast.Call):
+                continue
+            if not isinstance(n.func, ast.Attribute) or n.func.attr not in _INT_METHODS:
+                name = n.func.id if isinstance(n.func, ast.Name) else ""
+                if name not in ("abs", "round", "len"):
+                    return True
+            elif n.func.attr in ("where", "mask"):
+                other = _argument(n, "other", 1)
+                if other is None or self.raw_number(other) is None:
+                    return True
+        return False
 
     def reads_masked(self, n: ast.AST) -> bool:
         """Whether ``n`` reads a column that holds a null, other than as the
@@ -911,15 +958,15 @@ class _Lowering:
         writes a NaN as a null, and raises only when a row it replaces holds a
         value the type cannot hold: +inf an OverflowError, a fraction or a
         value past the range a TypeError. None for any other pair."""
-        t = self.int_owner(owner)
         if (
-            t is None
-            or t.int_range is None
-            or self.raw_number(other) is not None
+            self.raw_number(other) is not None
             or self.bool_value(other) is not None
             or self.int_type(other) is not None
             or self.kind(other) != "num"
         ):
+            return None
+        t = self.int_owner(owner)
+        if t is None or t.int_range is None:
             return None
         lo, hi = t.int_range
         value = self.expr(other)
@@ -948,41 +995,12 @@ class _Lowering:
         )
         return Cast(int(t), value.where(fits, self._null().cast("float64")))
 
-    def zero_divisor(
-        self, n: ast.BinOp, left: Expr | int | float, right: Expr | int | float
-    ) -> Expr:
-        """``//`` or ``%`` of numpy integers with a zero divisor row, as pandas
-        gives it: float64, where that row is inf (NaN for 0 // 0) or NaN, and
-        every other row is the exact integer result. The engine floors a float
-        as pandas does, and a float % 0 is null, the NaN; ``//`` joins the
-        float rows of the zero divisors to the integer rest."""
-        floor = isinstance(n.op, ast.FloorDiv)
-        name = "floordiv" if floor else "mod"
-        if isinstance(left, Expr):
-            whole = left._series_arith(name, right).cast("float64")
-            if isinstance(right, Expr):
-                zero = _cmp(right, "eq", 0)
-                divisor: Expr | float = right.cast("float64")
-            else:
-                zero, divisor = None, float(right)
-            if not floor:
-                return whole
-            made = left.cast("float64")._series_arith(name, divisor)
-            return made if zero is None else made.where(zero, whole)
-        assert isinstance(right, Expr)
-        whole = right._series_arith(name, left, True).cast("float64")
-        if not floor:
-            return whole
-        made = right.cast("float64")._series_arith(name, float(left), True)
-        return made.where(_cmp(right, "eq", 0), whole)
-
     def null_call(self, n: ast.AST) -> bool:
-        """Whether ``n`` makes a null in a numpy column: a ``shift`` or ``diff``, a
-        ``where`` or ``mask`` with no other value (or a missing one) that
-        replaces a row of the frame, or a ``%`` or ``//`` of a constant by a numpy integer column
-        with a zero row. Pandas holds such a result as float64 with a NaN, so
-        it is float64 here, in every later step. A frame that cannot be read
-        counts as a row."""
+        """Whether ``n`` makes a null in a numpy column: a ``shift`` or ``diff``, or
+        a ``where`` or ``mask`` with no other value (or a missing one) that
+        replaces a row of the frame. Pandas holds such a result as float64 with
+        a NaN, so it is float64 here, in every later step. A frame that cannot
+        be read counts as a row."""
         if not self.pandas:
             return False
         key = id(n)
@@ -1030,29 +1048,6 @@ class _Lowering:
             test = self.expr(cond)
             replaced = test.fill_null(True) if n.func.attr == "mask" else (~test).fill_null(True)
             return self.any_row(replaced)
-        if (
-            isinstance(n, ast.BinOp)
-            and isinstance(n.op, (ast.FloorDiv, ast.Mod))
-            and isinstance(self.constant(n.left), int)
-            and isinstance(self.int_type(n.right), DType)
-            and self.int_owner(n.right) is None
-        ):
-            if self.any_row is None:
-                return True
-            return self.any_row(_cmp(self.expr(n.right), "eq", 0).fill_null(False))
-        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.FloorDiv, ast.Mod)):
-            # Two numpy integers with a zero divisor row: pandas holds float64,
-            # inf or NaN on that row. A constant zero divisor is always one.
-            if not self.numpy_made(n) or not self.numpy_int(n.left):
-                return False
-            zero = self.constant(n.right)
-            if type(zero) is int and zero == 0:
-                return True
-            if not self.numpy_int(n.right):
-                return False
-            if self.any_row is None:
-                return True
-            return self.any_row(_cmp(self.expr(n.right), "eq", 0).fill_null(False))
         return False
 
     @staticmethod
@@ -1087,8 +1082,7 @@ class _Lowering:
             todo.extend(ast.iter_child_nodes(n))
 
     def makes_null(self, owner: ast.AST) -> bool:
-        """Whether ``owner`` holds a call or an operator for which
-        :meth:`null_call` is true."""
+        """Whether ``owner`` holds a call for which :meth:`null_call` is true."""
         return any(self.null_call(n) for n in self.null_nodes(owner))
 
     def reads_null(self, owner: ast.AST) -> bool:
@@ -1158,16 +1152,26 @@ class _Lowering:
         column, other than as a part of a split text."""
         return self.reads_column_of(owner, self.nullable_cols | self.masked_ints, splits=False)
 
+    def divides(self, owner: ast.AST) -> bool:
+        """Whether a ``//`` or ``%`` can make a null in ``owner``."""
+        return any(
+            isinstance(n, ast.BinOp) and isinstance(n.op, (ast.FloorDiv, ast.Mod))
+            for n in self.null_nodes(owner)
+        )
+
     def nan_value(self, owner: ast.AST) -> bool:
         """Whether a null of ``owner`` is a NaN in pandas: it makes one in a
-        numpy integer column, reads one made so, or reads a numpy float column
+        numpy integer column (a zero divisor does so too, though the type stays
+        an integer here), reads one made so, or reads a numpy float column
         that holds one or ``str`` or ``object`` text, and reads no nullable
         column, as that makes an NA. A part of a split text has a NaN for each
         kind of text."""
         if self.na_value(owner):
             return False
-        return self.reads_null(owner) or self.reads_column_of(
-            owner, self.nan_cols | self.nullable_cols
+        return (
+            (self.divides(owner) and self.numpy_made(owner))
+            or self.reads_null(owner)
+            or self.reads_column_of(owner, self.nan_cols | self.nullable_cols)
         )
 
     def numpy_int(self, owner: ast.expr) -> bool:
@@ -1189,12 +1193,12 @@ class _Lowering:
         decision reads the frame. None for any other pair, so the engine
         widens."""
         if (
-            not self.numpy_int(owner)
-            or self.any_row is None
+            self.any_row is None
             or self.raw_number(other) is not None
             or self.bool_value(other) is not None
             or self.int_type(other) is not None
             or self.kind(other) != "num"
+            or not self.numpy_int(owner)
         ):
             return None
         t = cast(DType, self.int_type(owner))
@@ -1226,7 +1230,7 @@ class _Lowering:
         t = self.int_type(owner)
         if not self.pandas or not isinstance(t, DType) or t.int_range is None:
             return None
-        if self.int_owner(owner) is not None or self.bool_value(value) is not None:
+        if self.bool_value(value) is not None or self.int_owner(owner, value) is not None:
             return None
         v = self.raw_number(value)
         if v is None or (isinstance(v, float) and not v.is_integer()):
@@ -1318,6 +1322,10 @@ class _Lowering:
             v = self.consts[n.id]
             if isinstance(v, (int, float, str)) and not isinstance(v, bool):
                 return v
+        if isinstance(n, ast.Name):
+            held = self.locals.get(n.id, self.bound.get(n.id))
+            if isinstance(held, Lit) and type(held.value) in (int, float):
+                return cast("int | float", held.value)
         made = self.call_value(n) if self.has_values else None
         if made is not None:
             return None if isinstance(made, (bool, _Missing)) else made
@@ -1327,12 +1335,25 @@ class _Lowering:
                 raise TypeError("the numpy boolean negative, the `-` operator, is not supported")
             v = int(flag) if flag is not None else self.constant(n.operand)
             if isinstance(v, (int, float)):
-                return -v if isinstance(n.op, ast.USub) else v
+                if isinstance(n.op, ast.UAdd):
+                    return v
+                return self.wrapped(-v, n.operand)
+        if self.pandas and isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            v = self.constant(n.args[0]) if n.func.id == "abs" and len(n.args) == 1 else None
+            if isinstance(v, (int, float)):
+                return self.wrapped(abs(v), n.args[0])
         if isinstance(n, ast.BinOp) and type(n.op) in _FOLD:
             a = self.constant(n.left)
             b = self.constant(n.right) if isinstance(a, (int, float)) else None
             if self.has_values and self.reads_aggregate(n) and isinstance(b, (int, float)):
-                return _numpy_fold(type(n.op), cast("int | float", a), b)
+                t = self.fold_type(n)
+                for side, v in ((n.left, a), (n.right, b)):
+                    if isinstance(v, int) and self.fold_type(side) == "weak":
+                        _refuse_wide(v, t)
+                by_zero = b == 0 and isinstance(n.op, (ast.FloorDiv, ast.Mod))
+                if not by_zero and self.meets_as_float(n):
+                    a, b = float(cast("int | float", a)), float(b)  # as NumPy meets them
+                return _numpy_fold(type(n.op), cast("int | float", a), b, t)
             try:
                 return _fold(_FOLD[type(n.op)], a, b)
             except ZeroDivisionError:
@@ -1357,6 +1378,48 @@ class _Lowering:
                 return ~v
             self.refuse_float_invert(v)
         return None
+
+    def fold_type(self, n: ast.expr) -> _IntType:
+        """The NumPy integer type of the constant ``n``: an aggregate's own,
+        ``"weak"`` for a plain int, None for a float."""
+        if not self.reads_aggregate(n):
+            return "weak" if isinstance(self.constant(n), int) else None
+        if _is_aggregate(n):
+            return self.reduced_types.get(id(n)) if self.call_value(n) is not None else None
+        if isinstance(n, ast.BinOp):
+            if isinstance(n.op, ast.Div):
+                return None
+            return _int_join(self.fold_type(n.left), self.fold_type(n.right))
+        if isinstance(n, ast.UnaryOp):
+            return self.fold_type(n.operand)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "abs":
+            return self.fold_type(n.args[0])
+        return None
+
+    def meets_as_float(self, n: ast.AST) -> bool:
+        """Whether ``n`` takes two integer aggregates that meet as float64."""
+        if not isinstance(n, ast.BinOp) or self.fold_type(n) is not None:
+            return False
+        return all(isinstance(self.fold_type(s), DType) for s in (n.left, n.right))
+
+    def missing_type(self, n: ast.BinOp) -> DType:
+        """The type of ``n``, a missing value made of aggregates."""
+        t = self.fold_type(n)
+        if isinstance(t, DType):
+            return t
+        real = any(
+            self.meets_as_float(m)
+            or (isinstance(m, ast.BinOp) and isinstance(m.op, ast.Div))
+            or (isinstance(m, ast.expr) and isinstance(self.constant(m), float))
+            for m in self.row_nodes(n)
+        )
+        return DType.FLOAT64 if real else DType.INT64
+
+    def wrapped(self, v: int | float, of: ast.expr) -> int | float:
+        """``v``, made from the constant ``of``, in the integer type of ``of``."""
+        if not isinstance(v, int) or not self.pandas or not self.reads_aggregate(of):
+            return v
+        return _wrap(v, self.fold_type(of))
 
     def int_invert(self, operand: ast.expr, is_not: bool) -> Expr:
         """``~v`` of a signed integer value; pandas reads ``not`` as ``~`` too."""
@@ -1623,7 +1686,10 @@ class _Lowering:
             and not isinstance(self.consts[right.id], (list, tuple, set, frozenset))
         ):
             return None  # Python's `in` on another collection, such as a Series, differs
-        for m in self.members(right, "`in`"):
+        members = self.members(right, "`in`")
+        if isinstance(members, Series):
+            return False  # a number or a Bool is no time
+        for m in members:
             if m is _Missing.NA:
                 # Python's `in` asks pd.NA == value, which has no truth value.
                 raise DFTUtilsTranspileError("`in` a constant reached pd.NA before a match")
@@ -1733,10 +1799,9 @@ class _Lowering:
         return None
 
     def comparison(self, left: ast.expr, code: str, right: ast.expr) -> Expr:
-        """One comparison. Two numbers, two strings or two Bools of known type
-        compare as they are; other pairs (a type the caller did not give, or a
-        timestamp) compare as ``(a - b) op 0``, which the engine orders for every
-        type it subtracts. A null on either side gives null. ``True`` and
+        """One comparison, by the engine's own compare of the two values, so two
+        times compare as times and two kinds of time raise. A null on either
+        side gives null. ``True`` and
         ``False`` test a Bool value and are 1 and 0 against a number. In a
         Python function a null text value gives true for ``!=`` and false for
         the others; in eval text only ``==`` and ``!=`` with a string constant
@@ -1857,9 +1922,14 @@ class _Lowering:
 
     def missing_result(self, n: ast.expr) -> int | float | str | _Missing | None:
         """``pd.NA`` for an operator on constants of which one is an aggregate
-        with no value, else the number it gives, if any."""
+        with no value, and for a whole ``//`` or ``%`` by zero, else the number it
+        gives, if any."""
         if isinstance(n, ast.BinOp):
             sides = [n.left, n.right]
+            if isinstance(n.op, (ast.FloorDiv, ast.Mod)):
+                a, b = self.constant(n.left), self.constant(n.right)
+                if isinstance(a, int) and isinstance(b, int) and b == 0:
+                    return _Missing.NA
         elif isinstance(n, ast.UnaryOp):
             sides = [n.operand]
         elif isinstance(n, ast.Compare) and len(n.ops) == 1:
@@ -1998,6 +2068,9 @@ class _Lowering:
             value = cast("Callable[[], int | float | str | None]", getattr(column, name))()
             if dtype == DType.BOOL and name in ("min", "max") and value is not None:
                 value = bool(value)
+        if isinstance(value, int):
+            wide = DType.UINT64 if dtype in _UNSIGNED and name in ("sum", "prod") else DType.INT64
+            self.reduced_types[id(n)] = dtype if name in ("min", "max") else wide
         if value is None and self.numpy_made(func.value):
             return math.nan
         return value
@@ -2116,16 +2189,12 @@ class _Lowering:
 
     @staticmethod
     def compare_values(lv: Expr, code: str, rv: Expr, left: str | None, right: str | None) -> Expr:
-        if left is not None and left == right:
-            return _cmp(lv, code, rv)
-        # A Bool is 0 or 1 against a number; a difference could overflow at the
-        # Int64 and UInt64 limits.
-        if "bool" in (left, right) and "text" not in (left, right):
+        # A Bool is 0 or 1 against a number.
+        if left != right and "bool" in (left, right) and "text" not in (left, right):
             if left == "bool":
                 return _cmp(lv.cast("int64"), code, rv)
             return _cmp(lv, code, rv.cast("int64"))
-        # a < b  <=>  (a - b) < 0
-        return _cmp(lv - rv, code, 0)
+        return _cmp(lv, code, rv)
 
     def inline(self, callee: Callable[..., object], args: list[ast.expr]) -> Expr:
         """A call to another plain Python function: lower its body with each
@@ -2148,7 +2217,10 @@ class _Lowering:
             v = self.scalar_or_expr(a)
             bound[p] = v if isinstance(v, Expr) else lit(v)
             ints[p] = self.is_int(a)
-        return _Lowering(callee, node, None, bound, self.depth + 1, None, ints).lower()
+            self.assigned.append(bound[p])
+        inner = _Lowering(callee, node, None, bound, self.depth + 1, None, ints)
+        inner.assigned = self.assigned
+        return inner.lower()
 
     def null_test(self, left: ast.expr, right: ast.expr, negate: bool) -> Expr:
         """``x is None`` / ``x is not None``: the null mask of ``x``."""
@@ -2181,17 +2253,21 @@ class _Lowering:
                 # pandas passes an operator's result to isin with the string.
                 self.refuse_scalar_isin(".isin", self.constant(right))
             # pandas eval reads `s in @v` with a string `v` as `s.isin([v])`.
-            members: list[_Member] = [cast(str, self.constant(right))]
+            members: list[_Member] | Series = [cast(str, self.constant(right))]
         else:
             members = self.members(right, "`in`")
         found = self.member_test(lv, self.kind(left), members)
         return ~found if negate else found
 
-    def member_test(self, value: Expr, kind: str | None, members: list[_Member]) -> Expr:
+    def member_test(self, value: Expr, kind: str | None, members: list[_Member] | Series) -> Expr:
         """``value`` is one of ``members``, as pandas ``isin``. A missing member
         matches the null rows; in eval text a number or Bool value is matched
         only by ``pd.NA``, as pandas on nullable dtypes. A value of another
         family than ``value``'s known kind (a number for text) matches nothing."""
+        if isinstance(members, Series):
+            found = value.is_in([] if kind in ("text", "num", "bool") else members.drop_nulls())
+            matches_null = members.null_count > 0 and kind not in ("num", "bool")
+            return found | value.is_null() if matches_null else found
         gaps = [v for v in members if isinstance(v, _Missing)]
         given = [v for v in members if not isinstance(v, _Missing)]
         if not self.pandas:
@@ -2208,9 +2284,10 @@ class _Lowering:
         found = value.is_in(given)
         return found | value.is_null() if wants_null else found
 
-    def members(self, node: ast.expr, what: str) -> list[_Member]:
+    def members(self, node: ast.expr, what: str) -> list[_Member] | Series:
         """The constants of a literal list, tuple or set, or of a list
-        variable; a missing value is the :class:`_Missing` it stands for."""
+        variable; a missing value is the :class:`_Missing` it stands for. Times
+        in eval text come as one column."""
         values: list[object] = []
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             for e in node.elts:
@@ -2222,6 +2299,10 @@ class _Lowering:
                 if flag is not None:
                     values.append(flag)
                     continue
+                held = self.consts.get(e.id) if isinstance(e, ast.Name) else None
+                if _is_time(held):
+                    values.append(held)
+                    continue
                 v = self.constant(e)
                 if v is None:
                     v = self.scalar_of_constants(e)
@@ -2230,6 +2311,8 @@ class _Lowering:
                 values.append(_int64(v, top=2**64))  # is_in takes uint64 values too
         elif isinstance(node, ast.Name) and node.id in self.consts:
             given = self.consts[node.id]
+            if isinstance(given, _Times) and self.pandas:
+                return given.times
             if isinstance(given, (str, bytes, bytearray)) or not isinstance(given, Iterable):
                 self.refuse_scalar_isin(what, given)
                 shown = self.shown.get(node.id, node.id)
@@ -2254,6 +2337,9 @@ class _Lowering:
             if value is not None or isinstance(node, ast.Constant):  # None is a scalar too
                 self.refuse_scalar_isin(what, value)
             raise DFTUtilsTranspileError(f"{what} needs a literal list or a list variable")
+        present = [v for v in values if not isinstance(v, _Missing)]
+        if self.pandas and present and all(_is_time(v) for v in present):
+            return _times_of_list([None if isinstance(v, _Missing) else v for v in values], what)
         if any(not isinstance(v, (_Missing, str, int, float)) for v in values):
             raise DFTUtilsTranspileError(f"{what} needs a list of constants")
         return cast("list[_Member]", values)
@@ -2400,9 +2486,10 @@ class _Lowering:
             # Any other owner can make a null (`5 % z`, a `where`), so it is
             # filled as a column would be.
             fill_owner = cast(ast.Attribute, n.func).value
-            if self.field_name(fill_owner) is not None and self.numpy_int(fill_owner):
+            name = self.field_name(fill_owner)
+            if name is not None and name not in self.null_cols and self.numpy_int(fill_owner):
                 return target
-            t = self.int_owner(cast(ast.Attribute, n.func).value)
+            t = self.int_owner(fill_owner, arg)
             whole, error = self.held_fill(t, arg, method) if t is not None else (None, None)
             if error is not None:
                 self.checks.append((target.isna(), error))
@@ -2417,10 +2504,19 @@ class _Lowering:
                 owner = cast(ast.Attribute, n.func).value
                 held = self.other_int_fill(owner, arg, target.isna(), "mask")
                 return Select(target.isna(), v if held is None else held, target)
+            if (
+                isinstance(v, float)
+                and v % 1 != 0
+                and self.numpy_int(fill_owner)
+                and (self.divides(fill_owner) or self.reads_column_of(fill_owner, self.null_cols))
+                and (self.any_row is None or self.any_row(target.is_null()))
+            ):
+                # The nulls are NaN to pandas, whose float64 holds the fraction.
+                target = target.cast("float64")
             return target.fillna(cast("int | float", v))
         if method == "clip":
             a = self._bind(method, n, ("lower", "upper"))
-            t = self.int_owner(cast(ast.Attribute, n.func).value)
+            t = self.int_owner(cast(ast.Attribute, n.func).value, a.get("lower"), a.get("upper"))
             if t is not None:
                 lo_i, hi_i = self.int_clip_bounds(target, t, a.get("lower"), a.get("upper"))
                 out = target
@@ -2512,7 +2608,7 @@ class _Lowering:
             if other is None or self.missing(other) is not None:
                 other_e = self.typed_null(owner)
             else:
-                t = self.int_owner(owner)
+                t = self.int_owner(owner, other)
                 replaced = cond.fill_null(True) if method == "mask" else (~cond).fill_null(True)
                 if self.holds(owner, other) is False:
                     # A value a numpy column cannot hold widens it only when it
@@ -2720,20 +2816,41 @@ def _note_aggregates(n: ast.AST, found: set[int]) -> bool:
     return True
 
 
-def _numpy_fold(op: type, a: int | float, b: int | float) -> int | float | None:
+def _wrap(v: int, t: _IntType) -> int:
+    """``v`` wrapped into the integer type ``t``, as the engine and NumPy do."""
+    if not isinstance(t, DType) or t.int_range is None:
+        return v
+    lo, hi = t.int_range
+    return (v - lo) % (hi - lo + 1) + lo
+
+
+def _refuse_wide(v: int, t: _IntType) -> None:
+    """Raise as the engine and NumPy do for a plain int ``v`` that the integer
+    type ``t`` of the other side does not hold."""
+    if isinstance(t, DType) and t.int_range is not None:
+        lo, hi = t.int_range
+        if not lo <= v <= hi:
+            raise OverflowError(f"Python integer {v} out of bounds for {t.name.lower()}")
+
+
+def _numpy_fold(op: type, a: int | float, b: int | float, t: _IntType = None) -> int | float | None:
     """``a op b`` of two NumPy scalars, as an aggregate is one in pandas: a zero
-    divisor gives inf or NaN, or 0 for an integer ``//`` and ``%``."""
+    divisor gives inf or NaN, and a whole result wraps in its type ``t``. None
+    for a whole ``//`` or ``%`` by zero."""
     whole = isinstance(a, int) and isinstance(b, int)
     if op is ast.Pow and whole and b < 0:
         raise ValueError("Integers to negative integer powers are not allowed.")
     if b == 0 and op in (ast.Div, ast.FloorDiv, ast.Mod):
         if whole and op is not ast.Div:
-            return 0
+            return None
         if op is ast.Mod or a == 0 or math.isnan(a):
             return math.nan
         return math.copysign(math.inf, a) * math.copysign(1.0, b)
     if op is ast.Div:
         return float(a) / float(b)
+    if whole and isinstance(t, DType):
+        # The power modulo 2**64 wraps to the same value in each type.
+        return _wrap(pow(int(a), int(b), 2**64) if op is ast.Pow else _FOLD[op](a, b), t)
     try:
         v = _FOLD[op](a, b)
     except (ZeroDivisionError, OverflowError):  # a float power past the range
@@ -2878,14 +2995,20 @@ def transpile(
     func: Callable[..., object],
     columns: Sequence[str] | None = None,
     int_inputs: dict[str, bool] | None = None,
+    assigned: list[Expr] | None = None,
 ) -> Expr:
     """``func`` as an ``Expr``. With ``columns`` the one argument is a row and
     its fields are those columns; without, it is a value, ``col("__x0__")``.
     ``int_inputs`` says which inputs (column names, or ``"__x0__"``) hold
     integers, so ``//`` and ``%`` come back as Int64 the way Python does.
+    ``assigned`` receives the value of each assignment, which Python computes
+    also when no later line reads it.
     Raises :class:`DFTUtilsTranspileError` naming the first unsupported construct, and
     ``KeyError`` for a field that is not a column."""
-    return _Lowering(func, source_node(func), columns, None, 0, int_inputs).lower()
+    lowering = _Lowering(func, source_node(func), columns, None, 0, int_inputs)
+    if assigned is not None:
+        lowering.assigned = assigned
+    return lowering.lower()
 
 
 _ROW = "__row__"
@@ -3002,6 +3125,8 @@ def _scalar(value: object) -> object:
             return value  # a Python object from an object array, such as a Decimal
     dtype: Any = getattr(value, "dtype", None)
     kind = getattr(dtype, "kind", "")
+    if kind in ("M", "m"):
+        return value  # item() gives the ticks of a nanosecond time as an int
     if kind == "f" and getattr(dtype, "itemsize", 8) < 8:
         return _Narrow(item(), str(dtype))
     if kind in ("i", "u"):
@@ -3017,6 +3142,46 @@ class _Held(list):  # type: ignore[type-arg]
     def __init__(self, values: Iterable[object], original: object) -> None:
         super().__init__(values)
         self.original: Any = original
+
+
+class _Times(_Held):
+    """A container of times, with ``times`` its values as a column. The list is
+    empty: a column holds times that no Python object does."""
+
+    def __init__(self, original: object, times: Series) -> None:
+        super().__init__([], original)
+        self.times = times
+
+
+def _is_time(value: object) -> bool:
+    if isinstance(value, (datetime.date, datetime.time, datetime.timedelta)):
+        return True
+    return getattr(getattr(value, "dtype", None), "kind", "") in ("M", "m")
+
+
+def _time_column(value: object) -> Series | None:
+    """A Series, NumPy array or pandas container of times as a column, None for
+    any other value."""
+    if isinstance(value, Series):
+        return value if value.dtype.is_temporal else None
+    if not _is_time(value) or getattr(value, "shape", ()) == ():
+        return None
+    if type(value).__module__.startswith("pandas"):
+        import pandas as pd
+
+        return Series._from_pandas_values(pd.Series(cast(Any, value)))
+    return Series.from_numpy(cast(Any, value).ravel())
+
+
+def _times_of_list(values: list[object], what: str) -> Series:
+    try:
+        if any(type(v).__module__.startswith("pandas") for v in values):
+            import pandas as pd
+
+            return Series._from_pandas_values(pd.Series(cast(Any, values)))
+        return Series.from_list(values)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise DFTUtilsTranspileError(f"{what} needs times of one kind: {e}") from None
 
 
 class _Indexed(_Held):
@@ -3071,6 +3236,9 @@ def _plain(value: object) -> object:
     if isinstance(value, (bool, int, float, str, bytes, bytearray, Mapping)):
         return value
     _refuse_masked(value)
+    times = _time_column(value)
+    if times is not None:
+        return _Times(value, times)
     if type(value).__name__ == "Series" and type(value).__module__.startswith("pandas"):
         return _Indexed(cast(Any, value).to_list(), value)
     if isinstance(value, (list, tuple)):
@@ -3334,6 +3502,7 @@ def transpile_expr(
     value_reads: dict[str, bool] | None = None,
     evaluate: Callable[[Expr], Series] | None = None,
     one_value: list[int | float | str | None] | None = None,
+    arrow_cols: Sequence[str] = (),
 ) -> tuple[str | None, Expr]:
     """``(target, expr)`` for ``DataFrame.eval``: a Python expression over column names
     (``"a / b"``) or one assignment (``"m = a / b"``, target ``"m"``) lowered by the same
@@ -3351,13 +3520,13 @@ def transpile_expr(
     ``checks`` receives (Bool expression, error) pairs: the caller raises the
     error when the expression holds on a row. ``any_row`` tells whether a Bool
     expression holds on a row of the frame. ``null_made`` receives the target when
-    its value holds a ``where``, ``mask``, ``%`` or ``//`` that makes a null in a
+    its value holds a ``where`` or ``mask`` that makes a null in a
     numpy integer column, or reads a column of ``null_cols``, which an earlier line
     made so: pandas holds that as float64 with a NaN, as the lowering does.
-    ``numpy_cols`` names the columns pandas holds as a numpy number dtype: only a
-    zero divisor of those makes inf or NaN. ``str_cols`` names the ones of the
+    ``numpy_cols`` names the columns pandas holds as a numpy number dtype, where a
+    null reads as a NaN. ``str_cols`` names the ones of the
     ``str`` dtype, whose text tests are never null. ``nullable_cols`` names the columns
-    pandas holds with an NA and ``nan_cols`` the
+    pandas holds with an NA, ``arrow_cols`` those of an Arrow type, and ``nan_cols`` the
     numpy float and Bool columns that hold a NaN and the ``str`` and ``object`` text
     columns: a comparison of the second is False (True for ``!=``), and
     of the first, or of a pair with one of them, NA. ``value_reads`` receives the
@@ -3413,6 +3582,7 @@ def transpile_expr(
         nan_cols=nan_cols,
         numpy_cols=numpy_cols,
         str_cols=str_cols,
+        arrow_cols=arrow_cols,
         evaluate=evaluate,
         has_values=names.has_values,
     )

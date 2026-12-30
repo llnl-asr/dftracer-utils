@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
@@ -22,6 +23,16 @@
 #include <utility>
 
 namespace dftracer::utils::trace::views::duql_detail {
+
+std::unique_lock<std::mutex> lock_side(std::mutex& mu) {
+    std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        // The owner can be waiting for its scan on this same worker pool.
+        coro::BlockingRegion waiting;
+        lock.lock();
+    }
+    return lock;
+}
 
 namespace {
 
@@ -105,7 +116,7 @@ template <class Compute>
 dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> cached(
     std::mutex& mu, dstd::SharedPtr<const dataframe::DataFrame>& slot,
     Compute compute) {
-    const std::lock_guard<std::mutex> lock(mu);
+    const auto lock = lock_side(mu);
     if (!slot) {
         auto rows = compute();
         if (!rows) return rows.error();
@@ -168,8 +179,12 @@ dstd::Result<Pushdown> Sides::prepare(const duql::Pipeline& p) {
         });
         for (const duql::TLookup* l : unbound) {
             if (l->slot->table) continue;
+            // Read only the slot this preparation waited for. Another
+            // pipeline can still be filling the other slot of the same side.
             const auto& rows =
-                frames_[l->side] ? frames_[l->side] : key_frames_[l->side];
+                std::binary_search(reads.begin(), reads.end(), l->side)
+                    ? frames_[l->side]
+                    : key_frames_[l->side];
             auto table = dataframe::query::make_lookup_table(*l, rows);
             if (!table) return table.error();
             l->slot->table = std::move(*table);

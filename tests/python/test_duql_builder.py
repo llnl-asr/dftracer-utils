@@ -314,6 +314,13 @@ CASES = [
         .sort("b"),
         'def io_rate(d) = where cat == "POSIX" | bucket d | agg { b = sum(size) };\ndef pos = where size > 0;\nfrom data | io_rate(1ms) | pos() | sort b',
     ),
+    (
+        rowset("data")
+        .define("m", fn.sort(c("g")), params=["g"])
+        .define("s", c("session"))
+        .where(fn.m(c("l")).is_null() & (fn.s() > 1)),
+        "def m(g) = (sort(g)); def s = (session); from data | where m(l) is null and s() > 1",
+    ),
     (source(param("f")).where(c("x") == 1), "from $f | where x == 1"),
     (source("a.pfw.gz", "b.pfw.gz"), 'from "a.pfw.gz", "b.pfw.gz"'),
     (rowset("all").where(F("cat") == "POSIX"), 'from all | where cat == "POSIX"'),

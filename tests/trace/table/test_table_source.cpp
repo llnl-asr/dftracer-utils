@@ -728,8 +728,7 @@ TEST_SUITE("trace::table source") {
             auto build = opened->build(
                 fileio::get_logical_path(path.str()),
                 trace::index::SourceStat{
-                    static_cast<std::uint64_t>(
-                        fileio::get_file_modification_time(path)),
+                    dstd::fs::mtime_ns(path).value(),
                     fileio::file_size_bytes(path),
                     dftu_utils_test::ok(fileio::calculate_file_hash(path))});
             REQUIRE(build.has_value());

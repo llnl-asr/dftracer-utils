@@ -263,7 +263,8 @@ inline const Shape SHAPES[] = {
     {"args_bigint_in_array",
      R"j({"ph":1,"args":{"l":[1,123456789012345678901234567890,2]}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"l.0\"=i1 "
-     "\"l.1\"=s\"123456789012345678901234567890\" \"l.2\"=i2} top{} sp{}"},
+     "\"l.1\"=s\"123456789012345678901234567890\" \"l.2\"=i2} top{} "
+     "sp{\"l\":7}"},
     {"args_double_big",
      R"j({"ph":1,"args":{"a":1.5e308,"b":123456789012345678901234567890.5}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=d1.5e+308 "
@@ -330,12 +331,13 @@ inline const Shape SHAPES[] = {
      "\"o.c\"=i2} top{} sp{}"},
     {"args_nested_array", R"j({"ph":1,"args":{"l":[1,"x",null,true,2.5]}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"l.0\"=i1 "
-     "\"l.1\"=s\"x\" \"l.3\"=i1 \"l.4\"=d2.5} top{} sp{\"l.2\":0 \"l.3\":2}"},
+     "\"l.1\"=s\"x\" \"l.3\"=i1 \"l.4\"=d2.5} top{} sp{\"l\":7 \"l.2\":0 "
+     "\"l.3\":2}"},
     {"args_nested_mixed",
      R"j({"ph":1,"args":{"o":{"a":[1,{"b":2},[3,4]],"c":{"d":{"e":"f"}}}}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.a.0\"=i1 "
      "\"o.a.1.b\"=i2 \"o.a.2.0\"=i3 \"o.a.2.1\"=i4 \"o.c.d.e\"=s\"f\"} top{} "
-     "sp{}"},
+     "sp{\"o.a\":7 \"o.a.2\":7}"},
     {"args_nested_dup", R"j({"ph":1,"args":{"o":{"a":1,"a":2},"o":{"a":3}}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"o.a\"=i1} "
      "top{} sp{}"},
@@ -348,7 +350,7 @@ inline const Shape SHAPES[] = {
     {"args_nested_empty",
      R"j({"ph":1,"args":{"o":{"e":[],"f":{},"g":[[]],"h":[{}]},"x":1}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"x\"=i1} top{} "
-     "sp{\"o.e\":3 \"o.f\":4 \"o.g.0\":3 \"o.h.0\":4}"},
+     "sp{\"o.e\":3 \"o.f\":4 \"o.g\":7 \"o.g.0\":3 \"o.h\":7 \"o.h.0\":4}"},
     {"args_empty", R"j({"ph":1,"args":{}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"args_nested_escaped_keys", R"j({"ph":1,"args":{"o":{"kA":1,"k.b":2}}})j",
@@ -365,7 +367,8 @@ inline const Shape SHAPES[] = {
      R"j({"ph":1,"args":{"l":[0,1,2,3,4,5,6,7,8,9,10,11]}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"l.0\"=i0 "
      "\"l.1\"=i1 \"l.2\"=i2 \"l.3\"=i3 \"l.4\"=i4 \"l.5\"=i5 \"l.6\"=i6 "
-     "\"l.7\"=i7 \"l.8\"=i8 \"l.9\"=i9 \"l.10\"=i10 \"l.11\"=i11} top{} sp{}"},
+     "\"l.7\"=i7 \"l.8\"=i8 \"l.9\"=i9 \"l.10\"=i10 \"l.11\"=i11} top{} "
+     "sp{\"l\":7}"},
     {"args_not_object_array", R"j({"ph":1,"args":[1,2],"name":"n"})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
      "sp{}"},
@@ -404,7 +407,7 @@ inline const Shape SHAPES[] = {
     {"pretty",
      R"j({ "ph" : 1 , "name" : "n" , "args" : { "a" : [ 1 , 2 ] , "b" : { } } })j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{\"a.0\"=i1 "
-     "\"a.1\"=i2} top{} sp{\"b\":4}"},
+     "\"a.1\"=i2} top{} sp{\"a\":7 \"b\":4}"},
     {"array_root", R"j([{"ph":1}])j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"empty_array_root", R"j([])j",

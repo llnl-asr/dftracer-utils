@@ -944,3 +944,24 @@ def test_align_of_several_levels_keeps_the_pandas_level_type(join, flip):
 
     check(make, lambda a, b: a.align(b, join=join))
     check(lambda: tuple(s.to_frame("v") for s in make()), lambda a, b: a.align(b, join=join))
+
+
+def test_align_widens_only_for_a_missing_row():
+    a = DataFrame({"k": [1, 2], "x": [1, None]}).set_index("k")["x"]
+    b = DataFrame({"k": [9], "y": [6]}).set_index("k")["y"]
+    assert a.align(b, join="right")[0].dtype.name == "FLOAT64"
+    c = DataFrame({"k": [1, 2, 2], "y": [1, 2, 3]}).set_index("k")["y"]
+    assert (a + c).dtype.name == "INT64"
+    assert a.add(c, fill_value=0).to_list() == [2, 2, 3]
+    d = DataFrame({"k": [2, 3], "y": [None, 7]}).set_index("k")["y"]
+    assert a.add(d, fill_value=0).to_list() == [1.0, None, 7.0]
+    assert a.add(2, fill_value=3).to_list() == [3, 5]
+
+
+@pytest.mark.parametrize("other", [None, NAN])
+@pytest.mark.parametrize("fill", [0.0, 3.0])
+def test_add_missing_scalar_with_fill(other, fill):
+    values = [1.0, None, NAN]
+    _compare(
+        Series(values).add(other, fill_value=fill), pd.Series(values).add(other, fill_value=fill)
+    )

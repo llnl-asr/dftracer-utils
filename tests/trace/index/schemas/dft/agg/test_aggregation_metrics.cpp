@@ -31,6 +31,8 @@ TEST_SUITE("MetricStats") {
         stats.update(42.0);
 
         CHECK(stats.count() == 1);
+        CHECK(std::isnan(stats.skewness()));
+        CHECK(std::isnan(stats.kurtosis()));
         CHECK(stats.mean() == doctest::Approx(42.0));
         CHECK(stats.stddev() == 0.0);
         CHECK(stats.total() == 42);
@@ -45,6 +47,8 @@ TEST_SUITE("MetricStats") {
 
         // stddev = sqrt(((10-15)^2 + (20-15)^2) / 1) = sqrt(50) ~ 7.071
         check_moments(stats, 2, 15.0, 30, 10, 20, std::sqrt(50.0), 0.001);
+        CHECK(stats.skewness() == doctest::Approx(0.0));
+        CHECK(stats.kurtosis() == doctest::Approx(-2.0));
     }
 
     TEST_CASE("MetricStats - Known distribution") {
@@ -70,8 +74,8 @@ TEST_SUITE("MetricStats") {
         CHECK(stats.count() == 10);
         CHECK(stats.mean() == doctest::Approx(5.0));
         CHECK(stats.stddev() == doctest::Approx(0.0).epsilon(1e-10));
-        CHECK(stats.skewness() == doctest::Approx(0.0).epsilon(1e-10));
-        CHECK(stats.kurtosis() == doctest::Approx(0.0).epsilon(1e-10));
+        CHECK(std::isnan(stats.skewness()));
+        CHECK(std::isnan(stats.kurtosis()));
     }
 
     TEST_CASE("MetricStats - Merge equivalence") {

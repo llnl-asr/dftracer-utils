@@ -373,8 +373,9 @@ def test_floordiv_mod_pow_ffill_bfill_match_python_and_pandas():
     with pytest.raises(ValueError, match="negative integer powers"):
         2**s  # as numpy and pandas
     assert (100 // s).to_list() == [14, -15, None, 20]
-    # An integer zero divisor gives 0, as numpy and pandas' nullable arrays do.
-    assert (s // 0).to_list() == [0, 0, None, 0] and (s % 0).to_list() == [0, 0, None, 0]
+    # An integer zero divisor gives null, where numpy and pandas' nullable arrays give 0.
+    for by_zero in (s // 0, s % 0):
+        assert by_zero.to_list() == [None] * 4 and by_zero.dtype == s.dtype
     assert (
         s.floordiv(2).to_list() == (s // 2).to_list()
         and s.rfloordiv(100).to_list() == (100 // s).to_list()
@@ -1668,3 +1669,33 @@ def test_sketch_quantile_matches_duql_merge(tmp_path):
     assert bad.groupby("k").agg(q=col("s").sketch_quantile(0.5))["q"].to_list() == [None, None]
     with pytest.raises(ValueError, match="q must be in"):
         col("s").sketch_quantile(1.5)
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        pa.array(["b", None, "a", "b"]),
+        pa.array(["b", None, "a", "b"]).dictionary_encode(),
+        pa.array([True, None, False, True]),
+        pa.array([2, None, 1, 2], pa.date32()),
+        pa.array([2, None, 1, 2], pa.timestamp("ns", tz="UTC")),
+    ],
+)
+def test_factorize_uses_sorted_distinct_values(array):
+    s = Series.from_arrow(array)
+    codes, values = s.factorize()
+    assert codes.to_list() == [1, -1, 0, 1]
+    assert values.to_list() == [s.to_list()[2], s.to_list()[0]]
+
+
+def test_factorize_all_null_text():
+    codes, values = Series([None, None], dtype="string").factorize()
+    assert codes.to_list() == [-1, -1]
+    assert values.to_list() == []
+
+
+def test_factorize_distinguishes_nan_from_null():
+    codes, values = Series([math.nan, None, 2.0]).factorize()
+    assert codes.to_list() == [1, -1, 0]
+    assert values[0] == 2.0
+    assert math.isnan(values[1])

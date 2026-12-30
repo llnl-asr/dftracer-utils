@@ -80,6 +80,10 @@ HELPERS = [
     "    return (double)s.value.i;",
     "}",
     "",
+    "static int dftu_jb_past_i64(dftu_scalar s) {",
+    "    return s.kind == DFTU_SCALAR_TAG_U64 && s.value.u > (uint64_t)INT64_MAX;",
+    "}",
+    "",
     "static int dftu_jb_to_i64(dftu_scalar s, int64_t* out) {",
     "    if (s.kind == DFTU_SCALAR_TAG_F64) return 0;",
     "    *out = s.kind == DFTU_SCALAR_TAG_U64 ? (int64_t)s.value.u : s.value.i;",
@@ -980,6 +984,26 @@ class _Lowering:
         self._line(f"    _n_{attr} += (uint32_t)_c{n};")
         self._line("}")
 
+    def _emit_reduction(self, v: _V, sv: str, n: int, pad: str, elem: str) -> None:
+        if v.name == "count":
+            self._line(f"{pad}dftu_scalar _r{n} = dftu_jb_si(dftu_series_count({sv}));")
+        else:
+            self._line(f"{pad}dftu_scalar _r{n} = dftu_series_reduce({sv}, {_REDUCERS[v.name]});")
+            self._line(
+                f"{pad}if (_r{n}.kind == DFTU_SCALAR_TAG_ERR) {{ "
+                f'_st = dftu_fail(ctx, DFTU_E_INVALID, "{v.name}() is not defined for this '
+                f'column type"); goto _bdone; }}'
+            )
+            too_big = [f"_r{n}.kind == DFTU_SCALAR_TAG_NULL"] if v.name == "sum" else []
+            if elem != "f64":
+                too_big.append(f"dftu_jb_past_i64(_r{n})")
+            if too_big:
+                self._line(
+                    f"{pad}if ({' || '.join(too_big)}) {{ "
+                    f'_st = dftu_fail(ctx, DFTU_E_INVALID, "{v.name}() overflow in batch"); '
+                    "goto _bdone; }"
+                )
+
     def _emit_fold(self, attr: str, elem: str, v: _V) -> None:
         s = v.args[0]
         sv = self._series(s)
@@ -993,15 +1017,7 @@ class _Lowering:
         if guard:
             self._line(f"    if (dftu_series_count({sv}) > 0) {{")
         pad = "        " if guard else "    "
-        if v.name == "count":
-            self._line(f"{pad}dftu_scalar _r{n} = dftu_jb_si(dftu_series_count({sv}));")
-        else:
-            self._line(f"{pad}dftu_scalar _r{n} = dftu_series_reduce({sv}, {_REDUCERS[v.name]});")
-            self._line(
-                f"{pad}if (_r{n}.kind == DFTU_SCALAR_TAG_ERR) {{ "
-                f'_st = dftu_fail(ctx, DFTU_E_INVALID, "{v.name}() is not defined for this '
-                f'column type"); goto _bdone; }}'
-            )
+        self._emit_reduction(v, sv, n, pad, elem)
         self._line(f"{pad}uint32_t _w{n} = _n_{attr}++;")
         if elem == "f64":
             self._line(f"{pad}_v0_{attr}[_w{n}] = dftu_jb_to_f64(_r{n});")
@@ -1030,15 +1046,7 @@ class _Lowering:
         if guard:
             self._line(f"    if (dftu_series_count({sv}) > 0) {{")
         pad = "        " if guard else "    "
-        if v.name == "count":
-            self._line(f"{pad}dftu_scalar _r{n} = dftu_jb_si(dftu_series_count({sv}));")
-        else:
-            self._line(f"{pad}dftu_scalar _r{n} = dftu_series_reduce({sv}, {_REDUCERS[v.name]});")
-            self._line(
-                f"{pad}if (_r{n}.kind == DFTU_SCALAR_TAG_ERR) {{ "
-                f'_st = dftu_fail(ctx, DFTU_E_INVALID, "{v.name}() is not defined for this '
-                f'column type"); goto _bdone; }}'
-            )
+        self._emit_reduction(v, sv, n, pad, elem)
         if elem == "f64":
             self._line(f"{pad}double _pv{n} = dftu_jb_to_f64(_r{n});")
         else:

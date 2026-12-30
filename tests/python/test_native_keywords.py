@@ -55,6 +55,7 @@ OLD_KEYWORDS = [
     ("str_cat", ("other",)),
     ("str_contains", ("needle",)),
     ("str_count", ("pat",)),
+    ("str_count_matches", ("pattern",)),
     ("str_ends_with", ("suffix",)),
     ("str_eq", ("rhs",)),
     ("str_extract", ("pattern", "group")),
@@ -159,7 +160,7 @@ def test_accessor_method_accepts_the_old_keyword_names(accessor, method, kwargs)
     by_position = getattr(acc, method)(*kwargs.values())
     assert by_name.to_list() == by_position.to_list()
     assert by_name.name == "x"
-    with pytest.raises(TypeError, match="missing required argument"):
+    with pytest.raises(TypeError, match="missing (1 )?required (positional )?argument"):
         getattr(acc, method)(**dict(list(kwargs.items())[1:]))
 
 

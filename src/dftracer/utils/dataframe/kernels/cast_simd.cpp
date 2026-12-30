@@ -100,10 +100,10 @@ void NonzeroBits(const void* sv, std::uint8_t* bits, std::uint8_t* valid,
             auto nonzero = hwy::HWY_NAMESPACE::Ne(v, zero);
             if constexpr (IsFloat) {
                 const auto ordered = hwy::HWY_NAMESPACE::Eq(v, v);
-                valid_word |= lane_bits(d, ordered) << c;
+                valid_word |= mask_bits(d, ordered) << c;
                 nonzero = hwy::HWY_NAMESPACE::And(nonzero, ordered);
             }
-            data_word |= lane_bits(d, nonzero) << c;
+            data_word |= mask_bits(d, nonzero) << c;
         }
         std::memcpy(bits + (i >> 3), &data_word, 8);
         if constexpr (IsFloat) std::memcpy(valid + (i >> 3), &valid_word, 8);

@@ -200,7 +200,7 @@ dstd::String str(dstd::StringView line, dstd::StringView pointer) {
     return dstd::String(v);
 }
 
-using Sketch = dataframe::BasicDDSketch<2048>;
+using Sketch = dataframe::DDSketch;
 
 Sketch sketch_at(dstd::StringView line, dstd::StringView pointer) {
     const auto raw = dstd::base64_decode(str(line, pointer));

@@ -72,6 +72,7 @@ set(TRACE_TEST_SOURCES
     views/test_view_fatal.cpp
     views/test_view_scarce_memory.cpp
     views/test_stream_early_out.cpp
+    views/test_open_lists.cpp
     views/test_agg_transform_memory.cpp
     views/test_vectorized_fold.cpp
     index/cache/test_rollup_store.cpp

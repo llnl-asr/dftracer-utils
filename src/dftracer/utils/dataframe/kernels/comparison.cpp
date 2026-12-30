@@ -444,6 +444,8 @@ void compare_series_impl(const void* pa, const void* pb, std::int64_t b,
 dftu_series* dftu_series_compare_series(const dftu_series* a,
                                         const dftu_series* b, dftu_cmp_op op) {
     if (!a || !b || a->length != b->length) return nullptr;
+    if (dftracer::utils::dataframe::two_kinds_of_time(a->type, b->type))
+        return nullptr;
     if (dftracer::utils::dataframe::ticks_differ(*a, *b))
         return dftracer::utils::dataframe::in_one_tick(
             *a, *b, dftu_series_compare_series, op);

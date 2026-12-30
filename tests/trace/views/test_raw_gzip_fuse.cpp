@@ -230,8 +230,7 @@ TEST_SUITE("RawGzipFuse") {
             auto logical = fileio::get_logical_path(gz);
             const auto hash =
                 dftu_utils_test::ok(fileio::calculate_file_hash(gz));
-            const auto mtime = static_cast<std::uint64_t>(
-                fileio::get_file_modification_time(gz));
+            const auto mtime = dstd::fs::mtime_ns(gz).value();
             const auto bytes = fileio::file_size_bytes(gz);
             auto index = dftracer::utils::trace::index::Index::open(
                 dftracer::utils::trace::index::normalize_index_root(idx));

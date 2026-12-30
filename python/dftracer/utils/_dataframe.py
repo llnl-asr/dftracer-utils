@@ -85,10 +85,10 @@ if TYPE_CHECKING:
     from .dftracer_utils_ext import Scalar
 
 
-# What an `@name` of `eval` and `query` may hold: a number, a string, a bool or a
-# collection of them (a NumPy array or a Series also works), or a function or a
-# module to call.
-EvalScalar = Union[int, float, str, bool]
+# What an `@name` of `eval` and `query` may hold: a number, a string, a bool, a time
+# or a collection of them (a NumPy array or a Series also works), or a function or
+# a module to call.
+EvalScalar = Union[int, float, str, bool, datetime.date, datetime.time, datetime.timedelta]
 EvalVariable = Union[
     EvalScalar, Collection[EvalScalar], "Series[Any]", Callable[..., object], ModuleType
 ]
@@ -308,8 +308,8 @@ _ROW_NUMBERS = default_name(0)
 
 def _marks_of(theirs: pd.DataFrame, frame: DataFrame) -> dict[str, tuple[_Kind, DType]]:
     """The kind pandas holds each column of ``theirs`` with, with the type the
-    column has in ``frame``: ``"na"`` for a nullable or Arrow dtype, which reads a
-    null as NA, ``"numpy"`` for a numpy number dtype, which reads it as a NaN and
+    column has in ``frame``: ``"na"`` for a nullable dtype and ``"arrow"`` for an
+    Arrow one, which read a null as NA, ``"numpy"`` for a numpy number dtype, which reads it as a NaN and
     has no null in an integer, and for ``object`` text, which reads it as a NaN
     too, and ``"str"`` for ``str`` text, whose tests also give no null. Another
     dtype has none, but an ordered category (see :func:`_ordered_marks`)."""
@@ -320,7 +320,9 @@ def _marks_of(theirs: pd.DataFrame, frame: DataFrame) -> dict[str, tuple[_Kind, 
         if str(name) not in have:
             continue
         held = frame[str(name)].dtype
-        if "pyarrow" in text or text.startswith(_NA_DTYPES):
+        if "pyarrow" in text and not text.startswith("string"):
+            kind = "arrow"
+        elif text.startswith(_NA_DTYPES):
             kind = "na"
         elif text.startswith(_NUMPY_DTYPES):
             kind = "numpy"
@@ -505,14 +507,15 @@ def _joined_marks(parts: Sequence[DataFrame], out: DataFrame) -> DataFrame:
 
 def _agreed_marks(parts: Sequence[Any]) -> dict[str, Any]:
     """The kinds every one of ``parts`` (frames or plans) holds a column with."""
-    first = getattr(parts[0], "_marks", None)
-    if not first:
-        return {}
-    return {
-        n: m
-        for n, m in first.items()
-        if all((getattr(p, "_marks", None) or {}).get(n) == m for p in parts[1:])
-    }
+    held = [getattr(p, "_marks", None) or {} for p in parts]
+    out = {}
+    for name, mark in held[0].items():
+        marks = [h.get(name) for h in held]
+        if all(m == mark for m in marks):
+            out[name] = mark
+        elif all(m and m[0] in ("na", "arrow") and m[1] == mark[1] for m in marks):
+            out[name] = ("na", mark[1])
+    return out
 
 
 def _keeps_marks(method: _M) -> _M:
@@ -565,22 +568,30 @@ def _pandas_columns(frame: DataFrame) -> tuple[set[str], set[str], set[str]]:
     strs = {n for n in text if dtypes[n] == "str"}
     for name, (kind, dtype) in (getattr(frame, "_marks", None) or {}).items():
         if isinstance(kind, str) and name in frame and frame[name].dtype == dtype:
-            (nullable if kind == "na" else numpy_made).add(name)
+            (nullable if kind in ("na", "arrow") else numpy_made).add(name)
             if kind == "str":
                 strs.add(name)
     return nullable, numpy_made, strs
 
 
+def _arrow_columns(frame: DataFrame) -> set[str]:
+    """The nullable columns of :func:`_pandas_columns` that pandas holds with an
+    Arrow dtype."""
+    marks = getattr(frame, "_marks", None) or {}
+    return {n for n, (k, t) in marks.items() if k == "arrow" and n in frame and frame[n].dtype == t}
+
+
 def _kind_marks(
-    frame: DataFrame, nullable: set[str], numpy_made: set[str], strs: set[str]
+    frame: DataFrame, nullable: set[str], numpy_made: set[str], strs: set[str], arrow: set[str]
 ) -> dict[str, tuple[_Kind, DType]]:
-    """The sets of :func:`_pandas_columns` as marks on the columns ``frame``
-    holds, with the marks of its ordered categories."""
+    """The sets of :func:`_pandas_columns` and :func:`_arrow_columns` as marks
+    on the columns ``frame`` holds, with the marks of its ordered categories."""
     have = set(frame._names())
     kinds = {
         **dict.fromkeys(numpy_made, "numpy"),
         **dict.fromkeys(strs, "str"),
         **dict.fromkeys(nullable, "na"),
+        **dict.fromkeys(arrow, "arrow"),
     }
     held: dict[str, tuple[_Kind, DType]] = {
         n: (k, frame[n].dtype) for n, k in kinds.items() if n in have
@@ -590,7 +601,7 @@ def _kind_marks(
 
 def _pandas_marks(frame: DataFrame) -> dict[str, tuple[_Kind, DType]]:
     """The kinds of :func:`_pandas_columns` as marks on the columns' types."""
-    return _kind_marks(frame, *_pandas_columns(frame))
+    return _kind_marks(frame, *_pandas_columns(frame), _arrow_columns(frame))
 
 
 def _lower_line(
@@ -604,6 +615,7 @@ def _lower_line(
     na_cols: Collection[str] = (),
     numpy_cols: Collection[str] = (),
     str_cols: Collection[str] = (),
+    arrow_cols: Collection[str] = (),
     value_reads: dict[str, bool] | None = None,
     one_value: list[int | float | str | None] | None = None,
 ) -> tuple[str | None, Expr, DataFrame]:
@@ -611,7 +623,7 @@ def _lower_line(
     argument when not ``whole_line``, and the frame to apply it to: ``frame``
     plus an all-null column when the expression reads one. ``null_made``
     receives the target when its line makes a null in a numpy integer column
-    (a ``where``, ``mask``, ``%`` or ``//``) or reads a column of ``null_cols``,
+    (a ``where`` or ``mask``) or reads a column of ``null_cols``,
     which an earlier line made so: pandas holds it as float64, as the lowering
     does. ``one_value`` receives the scalar of a line that an aggregate or
     ``math`` makes one constant."""
@@ -625,25 +637,21 @@ def _lower_line(
     # A narrower unsigned column fits an Int64 null, as a signed one does.
     unsigned = [c for c, t in dtypes.items() if t == DType.UINT64]
     int_types = {c: t for c, t in dtypes.items() if t.is_integer}
-    # pandas holds a column that has a null, or one imported from a nullable
-    # integer dtype, with room for a null; any other integer column it holds as
-    # numpy does.
-    header = getattr(frame, "_table_header", None)
-    nullable = {
-        f["name"]
-        for f in (header["fields"] if header else ())
-        if str(f.get("dtype", "")).startswith(("Int", "UInt"))
-    }
     # A nullable dtype reads a null as NA; a numpy float column holds it as a
     # NaN, which compares False.
     from_na, from_numpy, from_str = _pandas_columns(frame)
     na_dtypes = set(na_cols) | from_na
     numpy_made = (set(numpy_cols) | from_numpy) - na_dtypes
+    # pandas holds a column that has a null, or one of a nullable integer dtype,
+    # with room for a null; any other integer column it holds as numpy does.
     # A numpy integer column that holds a null was made by a write of a
     # `where` or the like: pandas holds it as float64 with a NaN.
     held_null = {c for c in int_types if c in numpy_made and frame[c].null_count > 0}
+    arrow = set(arrow_cols) | _arrow_columns(frame)
     masked = [
-        c for c in int_types if (frame[c].null_count > 0 and c not in held_null) or c in nullable
+        c
+        for c in int_types
+        if (frame[c].null_count > 0 and c not in held_null) or c in na_dtypes - arrow
     ]
     # A text shift makes a null that no count of the column shows.
     nans = [
@@ -688,6 +696,7 @@ def _lower_line(
         value_reads,
         with_null,
         one_value,
+        sorted(arrow),
     )
     # `where` / `mask` without a replacement read an all-null column (the
     # expression language has no null literal).
@@ -1046,7 +1055,7 @@ def _present_count(column: Series) -> int:
     NaN."""
     if not column.dtype.is_float:
         return len(column) - column.null_count
-    return int(column.notna().astype("int64").sum())
+    return column.notna().sum()
 
 
 def refuse_label_clash(labels: Sequence[str], keys: Sequence[str]) -> None:
@@ -3086,12 +3095,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         answers differ. A test of a part of a split ``string`` column is null both
         when the part is missing and when the text is, where pandas has NaN and
         NA, so ``test | True`` is False on both rows and pandas gives True on the
-        second. A number ``//`` or ``%`` an integer column, such as
-        ``7 // y``, is ``Int64`` when no divisor is 0, as pandas gives for an
-        integer column, and ``Float64`` with a null where a divisor is 0 on a
-        frame made by ``from_dict``, where pandas gives inf or NA (a column from
-        ``from_pandas`` with a numpy dtype gives inf and NaN as pandas does; on
-        data with no 0 the two agree). On an integer column,
+        second. A whole number ``//`` or ``%`` zero is null, where pandas gives 0
+        for an ``Int64`` column and inf or NaN for a numpy one. The type is an
+        integer whatever the rows hold, where pandas widens a numpy column to
+        ``float64`` for a zero divisor. On an integer column,
         ``fillna``, ``clip``, ``where`` and ``mask`` keep its type. When the
         column holds a null, as a pandas nullable column does, a value the type
         cannot hold (``x.fillna(0.5)``, ``u.fillna(-1)`` on a UInt64 column)
@@ -3141,6 +3148,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         null_cols: set[str] = set()
 
         na_cols, numpy_cols, str_cols = _pandas_columns(self)
+        arrow_cols = _arrow_columns(self)
         for i, line in enumerate(statements):
             if predicate and isinstance(ast.parse(line.strip()).body[0], ast.Assign):
                 raise TypeError("query takes an expression, not an assignment")
@@ -3161,6 +3169,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 na_cols=na_cols,
                 numpy_cols=numpy_cols,
                 str_cols=str_cols,
+                arrow_cols=arrow_cols,
                 value_reads=reads,
                 one_value=None if predicate else value,
             )
@@ -3177,11 +3186,15 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 from_str = bool(reads) and all(
                     whole and c in str_cols for c, whole in reads.items()
                 )
+                from_arrow = from_na and {c for c in reads if c in na_cols} <= arrow_cols
                 na_cols.discard(target)
+                arrow_cols.discard(target)
                 numpy_cols.discard(target)
                 str_cols.discard(target)
                 if from_na:
                     na_cols.add(target)
+                    if from_arrow:
+                        arrow_cols.add(target)
                 elif from_numpy:
                     numpy_cols.add(target)
                     if from_str:
@@ -3199,7 +3212,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             extra = (set(work._names()) - set(frame._names())) - {target}
             frame = out.select(*[c for c in out._names() if c not in extra]) if extra else out
         # The result is a new frame: the lines' kinds are the kinds a second eval reads.
-        frame._marks = _kind_marks(frame, na_cols, numpy_cols, str_cols)
+        frame._marks = _kind_marks(frame, na_cols, numpy_cols, str_cols, arrow_cols)
         return frame
 
     @overload
@@ -3275,6 +3288,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             else:
                 raise KeyError(f"group_by: no column named {k!r}")
         rows: Series | None = None
+        undropped = source
         total = len(source)
         if dropna:
             for k in keys:
@@ -3292,6 +3306,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             grouped = GroupBy(source, keys)
             grouped._rows = rows
             grouped._total = total
+            grouped._undropped = None if rows is None else undropped
             return grouped.agg(*aggs) if aggs else grouped
         return _ext.DataFrame.group_by(source, *[k for k in keys], *[a for a in aggs])
 

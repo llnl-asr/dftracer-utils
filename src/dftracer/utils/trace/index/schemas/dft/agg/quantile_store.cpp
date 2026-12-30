@@ -34,7 +34,7 @@ void feed_block(dataframe::MergeSketch& sk, const double* v, std::size_t n) {
     std::int32_t lo = std::numeric_limits<std::int32_t>::max();
     std::int32_t hi = dataframe::SKETCH_ZERO_KEY;
     for (std::size_t i = 0; i < n; ++i) {
-        if (keys[i] == dataframe::SKETCH_ZERO_KEY) continue;
+        if (keys[i] == dataframe::SKETCH_ZERO_KEY || v[i] < 0) continue;
         lo = std::min(lo, keys[i]);
         hi = std::max(hi, keys[i]);
     }
@@ -125,9 +125,8 @@ void QuantileStore::to_sketch(const double* extra, std::size_t n) {
 }
 
 std::size_t QuantileStore::heap_bytes() const {
-    return sketch_mode_
-               ? sizeof(dataframe::MergeSketch) + sketch_->memory_usage()
-               : exact_.capacity() * sizeof(double);
+    return sketch_mode_ ? sketch_->memory_usage()
+                        : exact_.capacity() * sizeof(double);
 }
 
 std::size_t QuantileStore::serialized_bound() const {
@@ -142,9 +141,15 @@ void QuantileStore::add_to(dataframe::DDSketch& out) const {
         for (double v : exact_) out.add(v);
         return;
     }
+    if (out.log_gamma() == sketch_->log_gamma()) {
+        out.merge(*sketch_);
+        return;
+    }
     for (const dataframe::HistogramBin& bin : sketch_->bins()) {
-        const double at =
-            bin.lower == 0.0 ? 0.0 : std::sqrt(bin.lower * bin.upper);
+        const double at = !std::isfinite(bin.lower) ? bin.upper
+                          : !std::isfinite(bin.upper)
+                              ? bin.lower
+                              : bin.lower * 0.5 + bin.upper * 0.5;
         out.add(at, static_cast<double>(bin.count));
     }
 }
@@ -233,13 +238,14 @@ void QuantileStore::merge(const QuantileStore& other) {
 double QuantileStore::quantile(double q) const {
     if (sketch_mode_) return sketch_->quantile(q);
     const std::size_t n = exact_.size();
-    if (n == 0) return std::numeric_limits<double>::quiet_NaN();
+    if (n == 0 || std::isnan(q))
+        return std::numeric_limits<double>::quiet_NaN();
     if (q <= 0.0) return exact_.front();
     if (q >= 1.0) return exact_.back();
     const double pos = q * static_cast<double>(n - 1);
     const auto lo = static_cast<std::size_t>(pos);
     const double frac = pos - static_cast<double>(lo);
-    if (lo + 1 >= n) return exact_[lo];
+    if (lo + 1 >= n || frac == 0.0) return exact_[lo];
     return exact_[lo] * (1.0 - frac) + exact_[lo + 1] * frac;
 }
 
@@ -300,12 +306,12 @@ dstd::Result<QuantileStore> QuantileStore::deserialize(const std::uint8_t* data,
         if (rest != n)
             return common::make_error(common::ErrorCode::Parse,
                                       "bad quantile bytes");
-        s.to_sketch(nullptr, 0);
-        *s.sketch_ = dataframe::MergeSketch::deserialize(r.position(), n);
-        // A sketch whose bytes are bad reads back empty or shorter.
-        if (s.sketch_->count() == 0 || s.sketch_->serialized_size() != n)
+        auto sketch = dataframe::MergeSketch::try_deserialize(r.position(), n);
+        if (!sketch || sketch->empty())
             return common::make_error(common::ErrorCode::Parse,
                                       "bad quantile bytes");
+        s.to_sketch(nullptr, 0);
+        *s.sketch_ = std::move(*sketch);
         return s;
     }
     return common::make_error(common::ErrorCode::Parse, "bad quantile bytes");

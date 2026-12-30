@@ -28,6 +28,7 @@ notices here cover only the third-party dependencies.
 | PCRE2 | `BSD-3-Clause WITH PCRE2-exception` | https://github.com/PCRE2Project/pcre2 |
 | Vectorscan | `BSD-3-Clause` | https://github.com/VectorCamp/vectorscan |
 | utf8proc | MIT, and the Unicode, Inc. data files license (1991-2007) for `utf8proc_data.c` | https://github.com/JuliaStrings/utf8proc |
+| Unicode Character Database | `Unicode-3.0`, for the ranges in `src/dftracer/utils/dataframe/kernels/unicode_text_tables.h` | https://www.unicode.org/ucd/ |
 
 Two of these rows are vendored single headers: moodycamel concurrentqueue and
 unordered_dense. Their full text, unchanged apart from one provenance line, is

@@ -11,13 +11,18 @@
 
 namespace dftracer::utils::dataframe {
 
-/// The names separated by ", ", for error and plan text.
+/// The names separated by ", ", for error and plan text, which is UTF-8: a
+/// hidden column shows without the first byte that keeps its name apart.
 template <class Name>
 inline dstd::String join_names_of(dstd::Span<const Name> names) {
     dstd::String out;
-    dstd::fmt_append_join<", ">(
-        out, names,
-        [](dstd::String& o, const Name& name) { o += dstd::StringView{name}; });
+    dstd::fmt_append_join<", ">(out, names,
+                                [](dstd::String& o, const Name& name) {
+                                    dstd::StringView shown{name};
+                                    if (shown.starts_with('\xFF'))
+                                        shown.remove_prefix(1);
+                                    o += shown;
+                                });
     return out;
 }
 

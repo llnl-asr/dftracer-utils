@@ -107,7 +107,8 @@ PyObject* Series_is_in(PyObject* self, PyObject* other) {
     if (!a) return nullptr;
     Held held_values(other);
     Series* values = held_values.get();
-    if (!values) return nullptr;
+    if (!values || refuses_two_kinds_of_time(a->type(), values->type()))
+        return nullptr;
     return make_series(
         named_like(kernel(*a,
                           [&] {

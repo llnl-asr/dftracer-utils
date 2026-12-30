@@ -117,6 +117,8 @@ A path holds one value per record: when a nested value and a dotted key spell
 the same path, as ``{"a.b":1,"a":{"b":2}}`` does for ``a.b``, every filter,
 select, derive, group and aggregate reads the nested value.
 A nested list or object at that path also wins, so the dotted key gives no value.
+What loses a path gives nothing below it either: in
+``{"a.b":[1,2],"a":{"b":9}}``, ``keys(a.b)`` and ``a.b[0]`` are null.
 A list step is a number with no leading zero that fits in 64 bits: ``a.00`` and
 ``a.18446744073709551616`` name members and never an item of a list ``a``.
 A member with an empty name is a step of its own, so ``.a`` reads ``a`` inside
@@ -258,6 +260,8 @@ Explain
 ``explain`` before a query gives the plan, one row per line in the column
 ``plan``, and runs nothing.
 The plan has the steps of the pipeline, and under a plugin node the lines its explain hook adds.
+A plain ``explain`` neither scans a trace nor writes an index.
+For a trace with no index, the plan shows ``per batch`` where only the rows tell a type, and a wildcard such as ``args.*`` is an error that asks for the index.
 ``explain analyze`` also runs the plan to its end and drops the rows.
 It adds what each stage measured:
 
@@ -369,21 +373,37 @@ Patterns
   included), anchors, alternation, capturing, named and non-capturing
   groups, greedy and lazy quantifiers, and the inline options ``(?i)``,
   ``(?m)`` and ``(?s)``.
+  A brace is a quantifier only as ``{n}``, ``{n,}``, ``{,m}`` or ``{n,m}``, with blanks allowed inside; any other brace is text.
   Backreferences, lookahead and lookbehind, atomic
   and possessive groups, recursion, callouts, ``\C``, ``\K`` and verbs
   such as ``(*UTF)`` are compile errors.
+- .. _duql-regex-classes:
+
+  The regex classes know the letters, digits and spaces of all languages.
+  ``\w``, ``\d``, ``\s``, ``\b`` and their negations match as in Python's ``re``, and the POSIX classes such as ``[[:alpha:]]`` match the same kinds of characters.
+  For ASCII only, write the characters out: ``[A-Za-z0-9_]`` or ``[0-9]``.
+  Python's ``re`` differs in these characters:
+
+  - A combining mark (``\p{Mn}``) and a connector (``\p{Pc}``, such as U+203F) match ``\w`` here and not in Python, so ``\b`` differs beside them.
+    The underscore matches in both.
+  - U+180E matches ``\s`` here and not in Python.
+    U+001C to U+001F match ``\s`` in Python and not here.
+  - A character that is newer than the Unicode tables of the Python version is a letter or a digit only here.
 - A yes/no regex match runs on PCRE2 with a JIT, behind a SIMD check for the literals every match needs.
   The yes/no forms are ``~``, ``~*``, ``!~``, ``!~*``, the DataFrame ``str_search`` and ``str_matches`` and the pattern masks.
 
   - A value of 256 bytes or more whose pattern has an unbounded dot gap (``.*``, ``.+``) runs on Vectorscan instead, where it is faster.
   - Vectorscan needs valid UTF-8 and does not run ``\X`` or ``\R``.
   - It leaves a non-ASCII value to PCRE2 for a pattern whose non-ASCII results differ between the engines.
-    Such patterns use Unicode properties such as ``\p{L}``, or case-insensitive non-ASCII letters.
+    Such patterns use a class such as ``\w``, ``\h``, ``\v`` or ``[[:alpha:]]`` or a Unicode property such as ``\p{L}``.
+    A pattern that ignores case and can match ``s``, ``k`` or a non-ASCII letter is one too, because U+017F is an ``s`` and U+212A a ``k`` in another case.
+  - It leaves a value that ends in a newline to PCRE2 for a pattern with ``(?m)``.
+    There ``^`` matches after that last newline too, as in Python's ``re``.
   - Captures (``extract``, ``findall``, ``parse`` and ``regex_replace``) always run on PCRE2.
   - The results are the same on both engines.
 - Each PCRE2 match has a work limit.
   A value that reaches it runs again on Vectorscan, which has no work limit, for the exact result.
-  A value Vectorscan cannot take (invalid UTF-8, or a build without Vectorscan)
+  A value Vectorscan cannot take (invalid UTF-8, a value that the patterns above leave to PCRE2, or a build without Vectorscan)
   gives unknown (null in a DataFrame kernel). So a pathological pattern such
   as ``^(a|aa)+$`` never hangs a scan. Where the regex JIT is not available
   the limit is counted differently, so a string at the edge of the limit may
@@ -472,8 +492,8 @@ gives unknown.
        - In ``to``, ``$n`` and ``${n}`` insert group ``n``.
          ``${name}`` inserts the named group and ``$$`` a dollar sign.
        - A group that took no part inserts nothing.
-       - An empty match inserts ``to`` and advances one character:
-         ``regex_replace("ab", "x*", "-")`` is ``-a-b-``.
+       - An empty match inserts ``to`` too, as in Python's ``re.sub``:
+         ``regex_replace("abxd", "x*", "-")`` is ``-a-b--d-``.
        - Null gives null.
          No match leaves ``s`` as it is.
        - ``re`` and ``to`` are string literals or parameters.
@@ -486,6 +506,7 @@ gives unknown.
        ``group``; unknown when nothing matches.
    * - ``json(x)``
      - The canonical JSON text of ``x``: no spaces, object keys sorted.
+       A missing or null ``x`` gives the text ``null``.
    * - ``type(x)``
      - ``"missing"``, ``"null"``, ``"bool"``, ``"number"``, ``"string"``,
        ``"array"`` or ``"object"``.
@@ -555,7 +576,7 @@ DataFrame masks follow the same rule: a leaf on a missing column is null in
 every row, a cell of another type is null, and the mask keeps a row only when
 it is true. A condition with an expression runs on column kernels, as the
 stages of a pipeline do (see `Columns after the scan`_); a column of a type
-with no duql meaning (a timestamp, a struct) reads as null. ``Series``
+with no duql meaning (a timestamp, a struct, a binary) reads as null. ``Series``
 logical operators (``&``, ``|``) use Kleene logic when either side has
 nulls.
 
@@ -713,7 +734,7 @@ is text in a column: ``json(x)`` reads it, and any other expression on it is
 an error.
 After the scan these arguments may be a column or any expression:
 
-- the needle of ``starts_with``, ``ends_with`` and ``contains`` on a string
+- the needle of ``starts_with``, ``ends_with`` and ``contains``
 - ``from`` and ``to`` of ``replace``
 - ``start`` and ``length`` of ``substr``
 - ``digits`` of ``round``
@@ -732,6 +753,19 @@ A pattern
 replacement of ``regex_replace`` stay a literal or a parameter. ``??``, ``coalesce``, ``if`` and
 ``case`` whose values have different types are an error; convert them with
 ``int()``, ``float()`` or ``string()``.
+
+The types of the operands of ``??``, ``coalesce``, ``if``, ``case``, ``min`` and ``max`` give the type of the result, never their values:
+
+- With a double, the result is a double.
+- With only ``uint64`` operands and integer literals that are not negative, it is ``uint64``.
+- With a ``uint64`` and a signed operand or a negative literal, ``min`` gives ``int64`` and ``max`` gives ``uint64``.
+  Both always hold the exact result.
+- With the same two, ``??``, ``coalesce``, ``if`` and ``case`` give ``int64``.
+  A chosen value past ``int64`` is unknown, as in ``int(x)``.
+
+``if(x < 0, float(x), float(u))`` keeps the large values of ``u`` as doubles.
+A leading ``where`` has no columns, so it compares the chosen value itself.
+A compare of fields, such as ``u == x``, stays exact.
 
 Durations and time
 ~~~~~~~~~~~~~~~~~~
@@ -835,12 +869,15 @@ Group and agg
   - In an entry, ``sum``, ``min``, ``max``, ``first`` and ``last`` with one argument are the aggregate.
     So ``max(max(dur), 0)`` is the function over the aggregate.
   - A ``pivot`` entry is one aggregate call.
-- An entry without ``name =`` is named from its text.
+- An entry without ``name =`` is named from its text as duql writes it back, so a ``case`` with no ``else`` ends in ``null``.
   Each run of characters other than letters, digits and ``_`` becomes one ``_``, trimmed at both ends.
+  A run after a ``_`` that is there already adds no second one.
 
   - ``count()`` is ``count``.
   - ``sum(dur)`` is ``sum_dur``.
   - ``quantile(dur, 0.99)`` is ``quantile_dur_0_99``.
+  - ``sum((a_ - tid))`` is ``sum_a_tid``.
+  - ``sum(case { cat == "io" => dur })`` is ``sum_case_cat_io_dur_null``.
   - A name that starts with a digit gets a leading ``_``.
   - The same rule names the entries of a ``window`` and a ``pivot`` block.
   - Two entries with one name are an error.
@@ -879,7 +916,7 @@ also skips a list or object value, so a field that holds only lists counts
      - The sum. Integer input gives an integer; a sum outside int64 is
        null.
    * - ``min(e)``, ``max(e)``
-     - The least or greatest value.
+     - The least or greatest value, with bools first, then numbers, then strings.
    * - ``mean(e)``
      - The mean, as a double.
    * - ``var(e)``, ``std(e)``
@@ -887,8 +924,11 @@ also skips a list or object value, so a field that holds only lists counts
    * - ``first(e)``, ``last(e)``
      - The first or last non-null value, in input order.
    * - ``quantile(e, q)``
-     - The ``q`` quantile, within 1% relative error (DDSketch). ``q`` is a
-       literal or a parameter in [0, 1].
+     - The ``q`` quantile, within 1% relative error in the
+       :doc:`range of the sketch <../guides/analysis/statistics>`.
+       ``q`` is a literal or a parameter in [0, 1].
+       Between two of the ``n`` values it takes the lower one, at rank
+       ``floor(q * (n - 1))`` counted from 0.
    * - ``histogram(e)``
      - A list of buckets, each ``lo``, ``hi``, ``count``.
    * - ``count_distinct(e)``
@@ -902,8 +942,8 @@ also skips a list or object value, so a field that holds only lists counts
        row on a tie. Rows where ``by`` is null are skipped; ``by`` orders
        bools, then numbers, then strings.
    * - ``sketch(e)``
-     - A DDSketch of the numbers (1% relative error), as base64 text, the
-       form trace summaries store.
+     - A DDSketch of the numbers as base64 text, the form trace summaries
+       store. It has the same range as ``quantile``.
    * - ``merge(s)``
      - The merge of the stored sketches ``s``, as base64 text. A value that
        is not a sketch, or a sketch of another accuracy, is skipped.
@@ -1029,7 +1069,8 @@ parameters or durations.
      - As ``bucket d fill``, and an added bucket takes the straight line
        between the group's nearest earlier and later present values. Only
        numeric aggregates are filled; a bucket without both neighbours is
-       null. A present null is not filled.
+       null. A present null is not filled. Every numeric aggregate but the
+       counts is a double, also when no bucket is missing.
    * - ``bucket d fill [forward | linear] from lo to hi``
      - The range runs from the bucket that holds ``lo`` to the bucket that holds ``hi``.
        ``lo`` and ``hi`` read like ``time_range`` bounds.
@@ -1259,14 +1300,23 @@ aggregates of a `Group and agg`_ block.
 - One row for each distinct tuple of the other columns: all columns except
   ``k`` and the columns the aggregates read. A scan field keeps its bare
   name, so ``f`` and not ``args.f``, and holds what the bare name reads when
-  the query names it. Rows are sorted by that tuple.
+  the query names it. Rows are sorted by that tuple. The items of
+  a list of the trace are no part of the tuple; ``select`` a list or an item
+  to keep it. The keys of an object are part of it, number keys too. A
+  ``select`` before the pivot also keeps fewer columns, so more rows fall
+  together. A column such as ``l.0`` stays, and is null for a row whose ``l``
+  is a list.
 - One column for each aggregate and value, named ``a.<value>``, in
   aggregate-major order. A cell is null when the tuple has no row with that
   value.
 - A value name is the duql literal: a string as is, an integer without
-  ``.0``, ``true`` or ``false``, and ``null``.
+  ``.0``, ``true`` or ``false``, and ``null``. A null and the text ``null``
+  are two values, so together they need ``v as n``.
 - ``v as n`` names the columns of the value ``v``: ``n`` when the block has
   one aggregate, else ``a_n`` for each aggregate ``a``.
+- Two columns with one name are an error, such as a column ``t.1`` of an
+  earlier pivot beside the value ``1`` of an aggregate ``t``. ``v as n``
+  gives the value another name.
 - With ``in``, the columns are exactly the listed values, in list order, and
   later stages may follow.
 - Without ``in``, the columns follow the values in ascending order. More
@@ -1290,7 +1340,7 @@ The listed fields must fit one value type:
 - The same type stays.
 - Integers of different widths give Int64.
 - Integers and doubles give doubles.
-- If the type of any listed field is unknown, the values become strings.
+- If neither the column nor the index path catalog tells the type of a listed field, the values tell it: numbers stay numbers, and numbers beside text become one column of mixed values.
 - Any other mix is an error that names the fields and their types.
 
 Quantifiers
@@ -1341,9 +1391,14 @@ Arrays after the scan
 An array field that a later stage reads is a List column after the scan,
 and an object field is one column per leaf, such as ``args.o.a``. The
 element type comes from the index path catalog, which the Indexer builds.
-Object elements make a ``List<Struct>``. Without a path catalog the element
-types come from the values, and a field that no stage reads as an array reads
-by name.
+Object elements make a ``List<Struct>``. On a trace without a path catalog, a
+query that meets a list in such a field builds the catalog first. A list is a
+List column in either case, also when the query only selects it.
+
+Only a JSON array is a list. An object whose keys are numbers, such as
+``{"0": 2, "1": 5}``, is an object, so ``args.o`` is null and ``args.o.0`` is
+2. A field that holds a list in one record and a plain value in another is a
+column of the plain values, and its lists read as null.
 
 If the elements of one array field mix types, such as numbers and strings,
 the elements are JSON text. An after-scan quantifier over that field then
@@ -1351,8 +1406,8 @@ fails with an error that says its elements mix types. A scan filter still
 works.
 
 After the scan, ``slice``, ``flatten``, ``keys``, ``values``,
-``parse_json``, ``split``, ``index_of``, ``sort``, ``unique`` and ``join`` each compute a column that the rest of the
-expression reads, and explain shows it as ``call __duql_c_<n> = ...``.
+``parse_json``, ``split``, ``index_of``, ``sort``, ``unique``, ``join`` and ``min`` or ``max`` of one array each compute a column that the rest of the
+expression reads, and explain shows it as ``call [duql]c_<n> = ...``.
 
 - ``values(o)`` needs fields of one type, or numbers only, which become
   doubles when they mix integers and doubles. Other mixes, and a field that
@@ -1556,7 +1611,7 @@ their own lines:
    * - ``unpivot``
      - ``unpivot a, b as k, v``
    * - Quantifier after the scan
-     - ``quantify __duql_q_0 = any(...)``
+     - ``quantify [duql]q_0 = any(...)``
    * - A row set a lookup reads
      - ``side runs: from all; not cached`` (or ``cached, N rows``), then
        its own plan, indented; ``side files: from all; stored in the
@@ -1569,7 +1624,7 @@ their own lines:
    * - A key set added to the scan filter
      - ``scan filter: run in (keys of runs) (pushed)``
    * - Lookup after the scan
-     - ``lookup __duql_l_0 = run -> runs.app``
+     - ``lookup [duql]l_0 = run -> runs.app``
    * - ``lookup``
      - ``lookup runs on run == run (side joined, sharing the scan)``, or
        ``(side from memory)`` when the build step or the cache has it
@@ -1577,7 +1632,7 @@ their own lines:
      - ``lookup ph on pid == pid overlap (sweep over ph)``
    * - ``lookup ... asof``
      - ``lookup s on pid == pid asof ts == t forward within 5 (op
-       dftu.frame.asof)``, then ``sort_by __duql_pos``, which puts the rows
+       dftu.frame.asof)``, then ``sort_by [duql]pos``, which puts the rows
        back in input order
    * - ``union``
      - ``union from "b.pfw.gz":``, then its plan, indented
@@ -1742,6 +1797,9 @@ the query, before the main scan, unless the index stores its rows (see
    name; a column on one side only is null on the other. Integers and
    doubles unify to doubles; other type mixes are an error that names the
    column.
+   Where the index does not tell the type of a column, its values tell it.
+   After it, a bare name reads the ``args`` column of the rows it adds, not a
+   root field of the same name.
 
 .. _duql-sources:
 

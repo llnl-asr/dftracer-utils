@@ -28,6 +28,10 @@ using SourceStat = dftracer::utils::store::SourceStat;
 inline constexpr std::uint64_t UNSETTLED_MTIME =
     std::numeric_limits<std::uint64_t>::max();
 
+/// Old indexes store seconds. New ones store nanoseconds.
+std::uint64_t recorded_mtime_seconds(std::uint64_t recorded);
+bool same_mtime(std::uint64_t recorded, std::uint64_t now_ns);
+
 /// Whether a write at `now_s` or later can leave the whole-second `mtime` as it
 /// is. The clock of a file server may be some seconds from ours.
 bool can_keep_mtime(std::int64_t mtime, std::int64_t now_s);

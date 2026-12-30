@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
@@ -76,9 +77,16 @@ dstd::int128_t split_sum(At at, Valid valid, std::int64_t n) {
     return total;
 }
 
-// The exact sum of the valid cells of a column stored as `T`, a 64-bit integer.
+// The exact sum of the valid integer cells, including carries across chunks.
 template <class T>
 dstd::int128_t exact_sum(const dftu_series& v) {
+    using Acc =
+        std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>;
+    if (v.length == v.null_count) return 0;
+    if (v.encoding == Encoding::Constant)
+        return static_cast<dstd::int128_t>(
+                   *reinterpret_cast<const T*>(v.data.data())) *
+               (v.length - v.null_count);
     if (v.is_chunked()) {
         dstd::int128_t total = 0;
         for (const auto& chunk : v.nested)
@@ -93,7 +101,7 @@ dstd::int128_t exact_sum(const dftu_series& v) {
                 block, 0, v.length, dstd::int128_t{0},
                 [](dstd::int128_t& acc, std::int64_t, std::int64_t count,
                    const T* buf, const std::uint8_t* valid, std::int64_t) {
-                    acc += split_sum<T>(
+                    acc += split_sum<Acc>(
                         [&](std::int64_t i) { return buf[i]; },
                         [&](std::int64_t i) {
                             return ((valid[i >> 3] >> (i & 7)) & 1) != 0;
@@ -110,9 +118,9 @@ dstd::int128_t exact_sum(const dftu_series& v) {
             [&](std::int64_t b, std::int64_t e) {
                 const auto cell = [&](std::int64_t i) { return at(b + i); };
                 if (!has_null)
-                    return split_sum<T>(
+                    return split_sum<Acc>(
                         cell, [](std::int64_t) { return true; }, e - b);
-                return split_sum<T>(
+                return split_sum<Acc>(
                     cell, [&](std::int64_t i) { return rows.valid(b + i); },
                     e - b);
             },
@@ -131,18 +139,42 @@ double wide_mean(const Series& v, std::int64_t count) {
     });
 }
 
+bool needs_wide_sum(const dftu_series& v) {
+    // Up to 2^32 narrow integers always fit a 64-bit total of the same sign.
+    return v.type == TypeId::Int64 || v.type == TypeId::Uint64 ||
+           v.type == TypeId::Duration ||
+           (v.length > (std::int64_t{1} << 32) &&
+            (is_signed_int_id(v.type) || is_unsigned_int_id(v.type)));
+}
+
+dstd::int128_t integer_sum(const dftu_series& v) {
+    switch (v.type) {
+        case TypeId::Int8:
+            return exact_sum<std::int8_t>(v);
+        case TypeId::Int16:
+            return exact_sum<std::int16_t>(v);
+        case TypeId::Int32:
+            return exact_sum<std::int32_t>(v);
+        case TypeId::Uint8:
+            return exact_sum<std::uint8_t>(v);
+        case TypeId::Uint16:
+            return exact_sum<std::uint16_t>(v);
+        case TypeId::Uint32:
+            return exact_sum<std::uint32_t>(v);
+        case TypeId::Uint64:
+            return exact_sum<std::uint64_t>(v);
+        default:
+            return exact_sum<std::int64_t>(v);
+    }
+}
+
 }  // namespace
 
 dstd::Result<double> mean_or(const Series& v, double empty) {
-    // A 64-bit sum can wrap, so these columns add in 128 bits.
-    const TypeId type = v.type();
-    if (type == TypeId::Int64 || type == TypeId::Uint64 ||
-        type == TypeId::Duration) {
+    if (needs_wide_sum(*v.handle())) {
         const std::int64_t n = count(v);
         if (n == 0) return empty;
-        return rounded_mean(type == TypeId::Uint64
-                                ? exact_sum<std::uint64_t>(*v.handle())
-                                : exact_sum<std::int64_t>(*v.handle()),
+        return rounded_mean(integer_sum(*v.handle()),
                             static_cast<std::uint64_t>(n));
     }
     // sum() first: a column type that has no sum (a string) is refused even
@@ -167,7 +199,7 @@ dstd::Result<double> mean_or(const Series& v, double empty) {
         return static_cast<double>(
             float32_mean(total, static_cast<std::uint64_t>(n)));
     }
-    if (!std::isfinite(total) && type == TypeId::Float64)
+    if (!std::isfinite(total) && v.type() == TypeId::Float64)
         return wide_mean(v, n);
     return total / static_cast<double>(n);
 }
@@ -1134,6 +1166,21 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
                 "reduce: {} is not a single-column reduction (sum, min "
                 "or max)">(reduce_op_name(static_cast<std::int32_t>(op))));
 
+    // Check only the final total. A chunk can overflow and a later
+    // chunk can bring the sum back into range.
+    if (op == DFTU_REDUCE_SUM &&
+        dftracer::utils::dataframe::needs_wide_sum(*v)) {
+        const auto total = dftracer::utils::dataframe::integer_sum(*v);
+        out.kind = DFTU_SCALAR_TAG_NULL;
+        if (dftracer::utils::dataframe::is_unsigned_int_id(v->type)) {
+            if (dftracer::utils::dataframe::steps::fits_uint64(total))
+                store_domain(out, static_cast<std::uint64_t>(total));
+        } else if (dftracer::utils::dataframe::steps::fits_int64(total)) {
+            store_domain(out, static_cast<std::int64_t>(total));
+        }
+        return out;
+    }
+
     // A CHUNKED column reduces chunk by chunk: every chunk is read by the same
     // dispatch below, so a FLAT chunk keeps the SIMD path and no copy of the
     // whole column is made. The per-chunk scalars are combined here, a chunk
@@ -1180,15 +1227,9 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
     }
 
     // MIN/MAX on any temporal column dispatch on its physical Int32/Int64
-    // layout. SUM is additionally defined for Duration (a sum of durations
-    // is a duration, in the same unit); every other temporal type has no
-    // meaningful SUM (summing instants or times-of-day is not a rule this
-    // engine defines) and every other op stays refused.
+    // layout. Only Duration has a sum, handled above.
     if (is_temporal_type(v->type)) {
-        const bool sum_ok =
-            op == DFTU_REDUCE_SUM && v->type == TypeId::Duration;
-        if (op != DFTU_REDUCE_MIN && op != DFTU_REDUCE_MAX && !sum_ok)
-            return refuse_type(op, v->type);
+        if (op == DFTU_REDUCE_SUM) return refuse_type(op, v->type);
         DFTRACER_UTILS_NUMERIC_DISPATCH(physical_type(v->type), reduce_one, *v,
                                         op, out)
         return out;

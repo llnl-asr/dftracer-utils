@@ -910,6 +910,23 @@ TEST_SUITE("View duql joins") {
         CHECK(text_of(column_texts(f, "n")) == text_of(counts));
     }
 
+    TEST_CASE("members of arguments named as the times outlive an overlap") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "tsarg",
+            {R"({"ph":1,"name":"phase","cat":"c","pid":1,"tid":7,"ts":0,"dur":9})",
+             R"({"ph":1,"name":"call","cat":"c","pid":1,"tid":8,"ts":5,"dur":1,"args":{"ts":{"x":42},"dur":{"y":43}}})"}));
+        const auto f = flat_frame(v.duql(
+            "let ph = where name == \"phase\" | select pid, ts, dur, ptid = "
+            "tid; where name == \"call\" | lookup ph on pid overlap | "
+            "select ts, ptid, x = ts.x, y = dur.y"));
+        REQUIRE(f.num_rows() == 1);
+        CHECK(cell_text(f, 0, "ts") == "5");
+        CHECK(cell_text(f, 0, "ptid") == "7");
+        CHECK(cell_text(f, 0, "x") == "42");
+        CHECK(cell_text(f, 0, "y") == "43");
+    }
+
     TEST_CASE("overlap lookup errors and explain") {
         TestEnvironment env(10);
         const OverlapData d = overlap_data(20, 10, 1);
@@ -1670,7 +1687,7 @@ TEST_SUITE("View duql joins") {
         CHECK(has(dftu_utils_test::ok(
                       v.explain_duql("where dur > (from data | where name == "
                                      "^.name | agg { m = mean(dur) })")),
-                  {"__sub_0", "__ck0"}));
+                  {"__sub_0", "[duql]key_0"}));
     }
 
     // A top-level `in` reads its side's distinct rows under the memory

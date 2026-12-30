@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
@@ -27,6 +29,24 @@ PyObject* str_slice_with(PyObject* self, PyObject* args, const char* format,
 
 }  // namespace
 
+bool raise_pattern_failure(const Series& a, dstd::StringView pattern) {
+    const bool bytes =
+        dataframe::narrow_varwidth_type(a.type()) == TypeId::Binary;
+    const auto re = duql::compile_regex(pattern, false, false, bytes);
+    if (re) return false;
+    const dstd::String text =
+        dstd::fmt<"Invalid pattern at offset {}: {} in '{}'">(
+            re.error().offset, re.error().message, pattern);
+    PyErr_SetString(core::g_dft_value_error, text.c_str());
+    return true;
+}
+
+PyObject* regex_result(Series&& out, const Series& a, dstd::StringView pattern,
+                       const char* message) {
+    if (!out.valid() && raise_pattern_failure(a, pattern)) return nullptr;
+    return series_or_error(std::move(out), message);
+}
+
 PyObject* Series_str_slice(PyObject* self, PyObject* args) {
     return str_slice_with<&Series::str_slice>(self, args, "L|L", -1);
 }
@@ -53,13 +73,34 @@ PyObject* Series_str_extract(PyObject* self, PyObject* args) {
                             "str_extract: group must be >= 0");
             return nullptr;
         }
-        return series_or_error(kernel(a,
-                                      [&] {
-                                          return a.str_extract(
-                                              pattern,
-                                              static_cast<std::int64_t>(group));
-                                      }),
-                               "str_extract: the pattern does not compile");
+        return regex_result(
+            kernel(a,
+                   [&] {
+                       return a.str_extract(pattern,
+                                            static_cast<std::int64_t>(group));
+                   }),
+            a, pattern,
+            "str_extract: not a String column, or the pattern has no such "
+            "group");
+    });
+}
+PyObject* Series_str_findall(PyObject* self, PyObject* args, PyObject* kwds) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        PyObject* pat = nullptr;
+        long long group = 0;
+        if (!parse_kw<"O|L">(args, kwds, {"pattern", "group"}, &pat, &group))
+            return nullptr;
+        dstd::StringView pattern;
+        if (!as_str_view(pat, &pattern)) return nullptr;
+        return regex_result(
+            kernel(a,
+                   [&] {
+                       return a.str_findall(pattern,
+                                            static_cast<std::int64_t>(group));
+                   }),
+            a, pattern,
+            "str_findall: not a String column, or the pattern has no such "
+            "group");
     });
 }
 PyObject* Series_str_regex_replace(PyObject* self, PyObject* args) {
@@ -69,9 +110,11 @@ PyObject* Series_str_regex_replace(PyObject* self, PyObject* args) {
         dstd::StringView pattern, repl;
         if (!as_str_view(pat, &pattern) || !as_str_view(to, &repl))
             return nullptr;
-        return series_or_error(
-            kernel(a, [&] { return a.str_regex_replace(pattern, repl); }),
-            "str_regex_replace: the pattern or the replacement is invalid");
+        return regex_result(
+            kernel(a, [&] { return a.str_regex_replace(pattern, repl); }), a,
+            pattern,
+            "str_regex_replace: not a String column, or the replacement is "
+            "invalid");
     });
 }
 
@@ -113,9 +156,9 @@ PyObject* code_kernel(PyObject* self, PyObject* arg, long first, long last,
 
 PyObject* Series_str_case(PyObject* self, PyObject* arg) {
     return code_kernel(
-        self, arg, DFTU_STR_CAPITALIZE, DFTU_STR_SWAPCASE,
-        "str_case: code must be 0 (capitalize), 1 (title) "
-        "or 2 (swapcase)",
+        self, arg, DFTU_STR_CAPITALIZE, DFTU_STR_CASEFOLD,
+        "str_case: code must be 0 (capitalize), 1 (title), "
+        "2 (swapcase) or 3 (casefold)",
         "str_case: not a String column",
         [](const Series& a, std::int32_t code) { return a.str_case(code); });
 }

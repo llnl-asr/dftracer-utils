@@ -63,12 +63,10 @@ def _labelled(
     names: Sequence[str],
     levels: Sequence[Series],
     normalize: bool,
-    total: int | None = None,
+    total: int,
 ) -> Series:
-    """``counts`` under the ``levels``; ``normalize`` divides by ``total``
-    (the sum of the counts when not given)."""
     if normalize:
-        counts = counts.astype("float64") / float(counts.sum() if total is None else total)
+        counts = counts.astype("float64") / float(total)
     named = counts.rename("proportion" if normalize else _NAME)
     return with_levels(named, list(names), [drop_levels(c) for c in levels])
 
@@ -91,9 +89,9 @@ def series_value_counts(
     level = internal_name(s.name, 0)
     if sort and not ascending and not values.null_count:
         table = native_counts(values)
-        return _labelled(table["count"], [level], [table["value"]], normalize)
+        return _labelled(table["count"], [level], [table["value"]], normalize, len(values))
     counts, labels = _counted(DataFrame.from_dict({"value": values}), ["value"], sort, ascending)
-    return _labelled(counts, [level], labels, normalize)
+    return _labelled(counts, [level], labels, normalize, len(values))
 
 
 def frame_value_counts(
@@ -115,7 +113,7 @@ def frame_value_counts(
         if present is not None:
             cleaned = cleaned.filter(present)
     counts, labels = _counted(cleaned.select(*keys), keys, sort, ascending)
-    return _labelled(counts, keys, labels, normalize)
+    return _labelled(counts, keys, labels, normalize, len(cleaned))
 
 
 def _around(x: float, digits: int) -> float:
@@ -213,6 +211,7 @@ def _binned(
             [internal_name(None, 0)],
             [Series.from_list([""]).head(0)],
             normalize,
+            len(s),
         )
     order = list(range(len(labels)))
     if sort:

@@ -11,14 +11,18 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/filter_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// After highway.h: defines per-target helpers.
+#include <dftracer/utils/dstd/mask_bits-inl.h>
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
+using dstd::HWY_NAMESPACE::mask_bits;
+
 // Indices where p[i] > thr. The comparison is vectorized; its mask bits are
-// extracted with StoreMaskBits and scanned to emit indices as plain integers
-// (i + set-lane), so there is no cross-type mask and every type is exact.
+// scanned to emit indices as plain integers (i + set-lane), so there is no
+// cross-type mask and every type is exact.
 template <class T>
 std::int64_t compact_gt_lanes(const T* p, std::int64_t n, T thr,
                               std::int64_t* out) {
@@ -31,9 +35,7 @@ std::int64_t compact_gt_lanes(const T* p, std::int64_t n, T thr,
          i += static_cast<std::int64_t>(lanes)) {
         const auto m =
             hwy::HWY_NAMESPACE::Gt(hwy::HWY_NAMESPACE::LoadU(d, p + i), vthr);
-        std::uint64_t bits = 0;
-        hwy::HWY_NAMESPACE::StoreMaskBits(
-            d, m, reinterpret_cast<std::uint8_t*>(&bits));
+        std::uint64_t bits = mask_bits(d, m);
         while (bits != 0) {
             unsigned b = static_cast<unsigned>(dstd::bits::ctz_u64(bits));
             out[count++] = static_cast<std::int64_t>(i + b);

@@ -20,6 +20,10 @@
 
 namespace dftracer::utils::duql {
 
+/// The rules of the text functions and the regex classes. A stored result has
+/// them in its key, so a copy made under other rules is not used.
+inline constexpr dstd::StringView TEXT_RULES = "text=unicode";
+
 /// The outcome of one match: LIMIT when a regex reached its work limit.
 enum class MatchResult : std::uint8_t { No, Yes, Limit };
 
@@ -255,16 +259,27 @@ PatternResult compile_contains(dstd::StringView text, bool icase);
 
 /// A regex in the duql dialect, searched anywhere in the string, or matched
 /// against the whole string when `whole`. `icase` ignores case (Unicode).
+/// The classes (`\w`, `\d`, `\s`, `\b`, POSIX) are Unicode too. With `bytes`
+/// a character is one byte, and the case and the classes are ASCII.
 PatternResult compile_regex(dstd::StringView pattern, bool icase,
-                            bool whole = false);
+                            bool whole = false, bool bytes = false);
+
+/// `p` for the values of a Binary column: a regex compiled with `bytes`, and
+/// any other pattern as it is. It lives as long as `p`; null when the regex has
+/// no byte form, such as `\x{100}`. Safe from any thread.
+const CompiledPattern* bytes_pattern(const CompiledPattern& p);
 
 /// Capture `group` (0 = the whole match) of the first match of a regex into
 /// `out`; NO when nothing matches or the group took no part.
 MatchResult extract(const CompiledPattern& p, dstd::StringView s,
                     std::size_t group, dstd::StringView& out);
 
-/// Every non-overlapping match of a regex, in order; stops at LIMIT.
+/// The capture `group` (0 = the whole match) of every non-overlapping match of
+/// a regex, in order; empty text for a group that took no part. Stops at LIMIT.
+/// As Python's re, a match that is not empty can follow an empty one at the
+/// same place. The same matches as regex_replace.
 MatchResult findall(const CompiledPattern& p, dstd::StringView s,
+                    std::size_t group,
                     const dstd::Function<void(dstd::StringView)>& fn);
 
 /// The plain string test a pattern reduces to, for callers that inline it

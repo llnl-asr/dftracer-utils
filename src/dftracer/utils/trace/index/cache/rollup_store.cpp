@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/fileio/serialization/binary_codec.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
@@ -99,7 +100,8 @@ class DescCursor {
 };
 
 void add_rest_fields(dstd::String& sig,
-                     const trace::views::detail::ViewPlan& plan) {
+                     const trace::views::detail::ViewPlan& plan,
+                     bool counts_calls) {
     auto add = [&](dstd::StringView s) {
         sig.append(s);
         sig.push_back('\0');
@@ -107,8 +109,10 @@ void add_rest_fields(dstd::String& sig,
     add(ROLLUP_FORMAT);
     // A bare name reads the event root before the arg.
     add("reads=root");
+    if (counts_calls) add("counts=calls");
     // Argmax orders large integers exactly, and declared fields read them.
     add("integers=exact");
+    add(duql::TEXT_RULES);
     // Dictionaries of the record schema resolve `resolved.*` fields, so a
     // rollup made under one schema must not serve another.
     if (!plan.record_schema)
@@ -120,7 +124,7 @@ void add_rest_fields(dstd::String& sig,
         dftracer::utils::common::InputFileStat st;
         const bool ok = dftracer::utils::common::stat_input(f->file_path, st);
         add(dstd::to_string(ok ? st.size : 0));
-        add(dstd::to_string(static_cast<long long>(ok ? st.mtime : 0)));
+        add(dstd::to_string(static_cast<long long>(ok ? st.mtime_ns : 0)));
     }
     add(plan.query ? plan.query->source() : "");
     for (const trace::views::detail::ComputedColumn& c : plan.computed) {
@@ -152,8 +156,7 @@ void add_rest_fields(dstd::String& sig,
     // re-cut).
     add(dstd::to_string(plan.bucket_origin_us));
     add(plan.bucket_origin_min ? "1" : "0");
-    if (plan.bucket_origin_us || plan.bucket_origin_min)
-        add(dstd::fmt<"bw={}">(plan.time_bucket_us));
+    if (plan.has_bucket_origin) add(dstd::fmt<"bw={}">(plan.time_bucket_us));
     add(plan.auto_numeric_metrics ? "1" : "0");
     // Whether a per-arg quantile sketch was collected: an MV built without it
     // cannot serve a dyn Pct query, so it must not be reused for one. The dyn
@@ -170,6 +173,13 @@ void add_rest_fields(dstd::String& sig,
     add("accumfmt3");
     add(trace::index::schemas::dft::agg::METRIC_RULES);
     for (const auto& s : plan.select) add(s);
+}
+
+std::uint64_t rest_hash(const trace::views::detail::ViewPlan& plan,
+                        bool counts_calls) {
+    dstd::String sig;
+    add_rest_fields(sig, plan, counts_calls);
+    return dftracer::utils::dstd::hash::xxh3_64(sig);
 }
 
 }  // namespace
@@ -282,14 +292,13 @@ dstd::Result<dataframe::AggStatePtr> read_rollup(const CacheStore& db,
 }
 
 std::uint64_t rest_signature(const trace::views::detail::ViewPlan& plan) {
-    dstd::String sig;
-    add_rest_fields(sig, plan);
-    return dftracer::utils::dstd::hash::xxh3_64(sig);
+    return rest_hash(plan, trace::views::detail::counts_producer_calls(plan));
 }
 
 std::uint64_t plan_signature(const trace::views::detail::ViewPlan& plan) {
     dstd::String sig;
-    add_rest_fields(sig, plan);
+    add_rest_fields(sig, plan,
+                    trace::views::detail::counts_producer_calls(plan));
     sig.append(dstd::to_string(plan.time_bucket_us));
     sig.push_back('\0');
     for (const auto& g : plan.group_by) {
@@ -304,6 +313,10 @@ std::uint64_t plan_signature(const trace::views::detail::ViewPlan& plan) {
 dstd::Result<dstd::Optional<dataframe::DataFrame>> find_subsuming_rollup(
     CacheStore& db, const trace::views::detail::ViewPlan& plan) {
     const std::uint64_t q_rest = rest_signature(plan);
+    // Of a grouping that counts calls, one saved without the word on calls had
+    // an index that lists no record of several calls in these files, so it also
+    // answers when no index tells.
+    const std::uint64_t q_plain = rest_hash(plan, false);
 
     // Pick the tightest subsuming rollup: fewest group dims means fewest rows
     // to re-aggregate, and an exact match (same dims as the query) is optimal.
@@ -319,7 +332,8 @@ dstd::Result<dstd::Optional<dataframe::DataFrame>> find_subsuming_rollup(
             if (k != DESC_KEY) return true;
             if (v.size() < 20) return true;
             DescCursor br(v);
-            if (br.be64() != q_rest) return true;
+            const std::uint64_t r_rest = br.be64();
+            if (r_rest != q_rest && r_rest != q_plain) return true;
             const std::uint64_t r_bucket = br.be64();
 
             // A query with a time bucket is served only by a rollup whose
@@ -360,6 +374,13 @@ dstd::Result<dstd::Optional<dataframe::DataFrame>> find_subsuming_rollup(
                 }
             }
             if (!subset) return true;
+            if (r_rest != q_rest) {
+                trace::views::detail::ViewPlan saved = plan;
+                saved.time_bucket_us = r_bucket;
+                saved.group_by = r_gb;
+                if (!trace::views::detail::counts_producer_calls(saved))
+                    return true;
+            }
 
             best_sig = sig;
             best_bucket = r_bucket;

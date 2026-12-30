@@ -51,6 +51,10 @@ enum class BinaryOp { Add = 0, Sub = 1, Mul = 2, Div = 3 };
 
 Expr expr_col(std::int32_t index);
 
+/// @ref expr_col of a column known to be String or Bool (`type`): an input
+/// that holds only nulls may have another type and reads as nulls of `type`.
+Expr expr_col(std::int32_t index, TypeId type);
+
 /// If `e` is a bare column reference, its column index; otherwise -1. Lets a
 /// caller take the input column directly (e.g. a string group key) instead of
 /// routing it through the numeric evaluator.
@@ -131,15 +135,18 @@ Expr expr_round_col(const Expr& a, const Expr& digits);
 Expr expr_str_extract_col(const Expr& a,
                           dstd::SharedPtr<const duql::CompiledPattern> p,
                           const Expr& group);
-/// A String -> String map (Series::to_lowercase / to_uppercase / str_strip /
-/// str_lstrip / str_rstrip). @ref eval and @ref infer_type fail if the operand
-/// is not a String column.
+/// A String -> String or Binary -> Binary map (Series::to_lowercase /
+/// to_uppercase / str_strip / str_lstrip / str_rstrip / str_case), or duql's
+/// ASCII lower(), upper() and trim(). @ref eval and @ref infer_type fail if the
+/// operand is not a String or Binary column.
 Expr expr_str_map(StrMapOp op, const Expr& a);
-/// ASCII-lowercase a String column: expr_str_map(StrMapOp::Lower, a).
+/// Lowercase a String column: expr_str_map(StrMapOp::Lower, a).
 Expr expr_lower(const Expr& a);
-/// Per-row length as Int64: bytes, or UTF-8 codepoints when `chars`.
+/// Per-row length as Int64: bytes, or UTF-8 codepoints when `chars` (the bytes
+/// of a Binary column in both).
 Expr expr_str_size(const Expr& a, bool chars);
-/// Byte index of the first `needle` per row, or -1, as Int64.
+/// Character index of the first `needle` per row, or -1, as Int64; the byte
+/// index in a Binary column.
 Expr expr_str_find(const Expr& a, dstd::StringView needle);
 /// Replace the first (or with `all`, every) occurrence of `from` with `to`.
 Expr expr_str_replace(const Expr& a, dstd::StringView from, dstd::StringView to,
@@ -166,15 +173,16 @@ Expr expr_str_slice(const Expr& a, std::int64_t start, std::int64_t len);
 /// A string method with text, integer or second-column operands (StrFn): the
 /// Series function the eager Series.str method of the same name calls. `b` is
 /// the second column of StrFn::Cat (null otherwise). @ref eval and
-/// @ref infer_type fail if the operand is not a String column (a List<String>
-/// for Join, a String or a List for Get).
+/// @ref infer_type fail if the operand is not a String or Binary column (a list
+/// of one for Join, any List too for Get, String only for Normalize, Translate
+/// and Wrap). The text of a Binary column is Binary.
 Expr expr_str_fn(StrFn fn, const Expr& a, const Expr* b = nullptr,
                  dstd::StringView text = {}, dstd::StringView text2 = {},
                  std::int64_t i0 = 0, std::int64_t i1 = 0);
 /// Membership: true where the row's value is one of `values`
 /// (Series::is_in), Bool. The node shares `values`. @ref eval and
 /// @ref infer_type fail if `values` is not in the operand's value domain
-/// (numeric vs string).
+/// (numeric vs string) or is of another kind of time.
 Expr expr_is_in(const Expr& a, Series values);
 
 /// Per row, `a` where `cond` (a Bool expression) is true, else `b`
@@ -243,10 +251,14 @@ Expr expr_arith(ArithOp op, const Expr& a, const Expr& b);
 /// Unary minus with the same checks (negating INT64_MIN is null).
 Expr expr_neg(const Expr& a);
 
-/// `a <cmp> b` for two expressions of one domain (numeric, String or Bool),
-/// Bool; null where either side is null. A NaN compares as in IEEE 754: only
-/// Ne is true. Integers and doubles compare exactly (2^53 + 1 is not equal to
-/// 2^53.0). @ref eval and @ref infer_type fail for two domains that do not
+/// `a <cmp> b` for two expressions of one domain (numeric, String, Bool,
+/// instants, durations or times of day), Bool; null where either side is null.
+/// A NaN compares as in IEEE 754: only Ne is true.
+/// Integers and doubles compare exactly (2^53 + 1 is not equal to 2^53.0).
+/// A Bool beside a number counts as 0 or 1.
+/// Dates and timestamps compare as moments, whatever their units and zones, and
+/// @ref eval fails for a time that does not fit 64 bits in the finer unit of
+/// the two. @ref eval and @ref infer_type fail for two domains that do not
 /// compare.
 Expr expr_cmp_expr(CmpOp cmp, const Expr& a, const Expr& b);
 
@@ -261,13 +273,16 @@ Expr expr_cmp_expr(CmpOp cmp, const Expr& a, const Expr& b);
 dstd::Result<Expr> expr_udf(dstd::StringView name, dstd::Span<const Expr> args);
 
 /// The first operand that is not null in each row; operands are promoted to
-/// one type as arithmetic promotes them (numeric) or must share it. `args`
-/// must not be empty (fatal).
+/// one type as arithmetic promotes them (numeric) or must share it. A signed
+/// and a UInt64 operand give Int64, null where the value taken is past int64.
+/// `args` must not be empty (fatal).
 Expr expr_coalesce(dstd::Span<const Expr> args);
 
 /// The least (`least` true) or greatest operand per row; null when any
-/// operand is null. Numeric operands compare exactly; String operands
-/// compare bytewise. `args` must not be empty (fatal).
+/// operand is null. Numeric operands compare exactly; String operands compare
+/// bytewise; temporal operands must share type, unit and zone, which the
+/// result keeps. Of a signed and a UInt64 operand the least is Int64 and the
+/// greatest UInt64, which always hold it. `args` must not be empty (fatal).
 Expr expr_extreme(dstd::Span<const Expr> args, bool least);
 
 /// String concatenation of String operands; null when any is null. `args` must
@@ -329,6 +344,9 @@ Expr expr_list_size(const Expr& a);
 Expr expr_list_get(const Expr& a, std::int64_t index);
 Expr expr_list_sum(const Expr& a);
 Expr expr_list_contains(const Expr& a, Scalar value);
+/// As expr_list_contains with an expression for the value: null where the list
+/// or the value is null.
+Expr expr_list_contains_col(const Expr& a, const Expr& value);
 
 /// Short aliases: reference input column `index`, or a literal.
 inline Expr col(std::int32_t index) { return expr_col(index); }

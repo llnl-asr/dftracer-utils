@@ -9,7 +9,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
-#include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/list.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -22,6 +22,7 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <new>
@@ -107,29 +108,45 @@ dstd::Expected<void, dstd::Error> wait(
     return runtime->submit(std::move(task)).get();
 }
 
-/// Kept open so each folder gets one data file per process. The handles go
-/// when shutdown clears them, before the store closes the writers they hold
-/// and before the process runtime stops.
+// Drop handles after unlocking. The last handle can close a writer.
 struct CacheRoots {
-    using Held = dstd::Map<dstd::String, store::Store>;
+    using Held = dstd::List<dstd::Pair<dstd::Path, store::Store>>;
 
     std::mutex mutex;
     Held roots;
+    std::atomic<bool> is_changing{false};
 
-    void clear() {
+    Held::iterator find(dstd::PathView path) {
+        return std::find_if(roots.begin(), roots.end(), [&](const auto& entry) {
+            return entry.first.str() == path.str();
+        });
+    }
+
+    void clear(dstd::PathView root = {}) {
         Held dropped;
-        std::lock_guard<std::mutex> lock(mutex);
-        dropped.swap(roots);
+        if (root.empty()) {
+            const ChangeLock lock(mutex, is_changing);
+            dropped.swap(roots);
+            return;
+        }
+        for (const auto& path :
+             {rollups_dir(root), lookups_dir(root), phase_seeds_dir(root)}) {
+            const auto real = dstd::fs::weakly_canonical(path);
+            const ChangeLock lock(mutex, is_changing);
+            auto found = find(real ? *real : path);
+            if (found != roots.end())
+                dropped.splice(dropped.end(), roots, found);
+        }
     }
 
     /// In the child of a fork. The roots stay, so the next open of one closes
     /// the files that the child got from the parent, unless a thread that is
     /// gone was changing the map.
     void renew_in_child() noexcept {
-        if (mutex.try_lock())
-            mutex.unlock();
-        else
-            new (this) CacheRoots();
+        Held kept;
+        if (!is_changing.load(std::memory_order_acquire)) kept.swap(roots);
+        new (this) CacheRoots();
+        kept.swap(roots);
     }
 };
 
@@ -143,7 +160,7 @@ CacheRoots& cache_roots() {
 
 }  // namespace
 
-void clear_cache_roots() { cache_roots().clear(); }
+void clear_cache_roots(dstd::PathView root) { cache_roots().clear(root); }
 
 std::uint64_t cache_max_bytes() {
     const auto text = dftracer::utils::common::Env::get<dstd::StringView>(
@@ -172,6 +189,8 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
     // The map lock is never held across a close or an open: both can block
     // the worker, and a cache open queued behind it on a one-worker pool
     // would then wait on the map lock with the only run slot.
+    const auto real = dstd::fs::weakly_canonical(path);
+    if (real) path = *real;
     CacheRoots& all = cache_roots();
     dstd::Optional<store::Store> store;
     // A retained handle whose root was removed or replaced since this process
@@ -180,20 +199,28 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
     for (int attempt = 0; attempt < STALE_REOPENS && !store; ++attempt) {
         dstd::Optional<store::Store> held;
         {
-            std::lock_guard<std::mutex> lock(all.mutex);
-            auto found = all.roots.find(path.str());
-            if (found != all.roots.end()) held = found->second;
+            const ChangeLock lock(all.mutex, all.is_changing);
+            auto found = all.find(path);
+            if (found != all.roots.end()) {
+                held = found->second;
+                all.roots.splice(all.roots.begin(), all.roots, found);
+            }
         }
         if (!held) {
             auto opened = store::Store::open(store_dir(path));
             if (!opened) return nullptr;
-            std::lock_guard<std::mutex> lock(all.mutex);
-            // Another opener may have put its handle in first. Keep that one,
-            // so each folder keeps one writer per process, once it is
-            // checked.
-            held =
-                all.roots.emplace(dstd::String(path.str()), std::move(*opened))
-                    .first->second;
+            CacheRoots::Held dropped;
+            const ChangeLock lock(all.mutex, all.is_changing);
+            auto found = all.find(path);
+            if (found == all.roots.end()) {
+                all.roots.emplace_front(dstd::Path(path), std::move(*opened));
+                held = all.roots.front().second;
+                if (all.roots.size() > INDEX_ROOTS_RETAINED)
+                    dropped.splice(dropped.end(), all.roots,
+                                   std::prev(all.roots.end()));
+            } else {
+                held = found->second;
+            }
         }
         // The physical root and the marker decide, outside the map lock.
         if (held->is_current()) {
@@ -202,8 +229,8 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
         }
         dstd::Optional<store::Store> stale;
         {
-            std::lock_guard<std::mutex> lock(all.mutex);
-            auto found = all.roots.find(path.str());
+            const ChangeLock lock(all.mutex, all.is_changing);
+            auto found = all.find(path);
             if (found != all.roots.end() &&
                 found->second.generation() == held->generation()) {
                 stale.emplace(std::move(found->second));
@@ -213,7 +240,8 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
         held.reset();
         if (stale) {
             const auto closed = wait(stale->close());
-            if (!closed) {
+            if (!closed &&
+                closed.error().condition() != dstd::Condition::ForkedHandle) {
                 const dstd::String text = closed.error().format();
                 DFTRACER_UTILS_LOG_WARN("cache store: close the removed {}: {}",
                                         path.str(), text);

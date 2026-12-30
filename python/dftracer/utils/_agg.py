@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Collection,
     Iterable,
     Iterator,
@@ -18,6 +19,7 @@ from typing import (
     Sequence,
     Tuple,
     Union,
+    cast,
 )
 
 from . import dftracer_utils_ext as _ext
@@ -147,13 +149,6 @@ def has_agg_leaf(expr: Expr) -> bool:
     return isinstance(expr, AggLeaf) or any(has_agg_leaf(e) for e in _operands(expr))
 
 
-# The column ops that give one value from one row, so they mean the same over
-# the aggregated frame as inside each group.
-_ROWWISE_COLUMN_OPS = frozenset(
-    f"dftu.series.{op}{form}" for op in ("pow", "floordiv", "mod") for form in ("", "_scalar")
-) | {f"dftu.series.{op}_or_zero{form}" for op in ("floordiv", "mod") for form in ("", "_scalar")}
-
-
 def _check_computed(name: str, expr: Expr) -> None:
     if not has_agg_leaf(expr):
         raise TypeError(f"agg: {name!r} has no aggregate")
@@ -163,7 +158,9 @@ def _check_computed(name: str, expr: Expr) -> None:
     pending = [expr]
     while pending:
         node = pending.pop()
-        if isinstance(node, ColumnOpNode) and node.spec.op not in _ROWWISE_COLUMN_OPS:
+        # An op that reads one row means the same over the aggregated frame as
+        # inside each group.
+        if isinstance(node, ColumnOpNode) and not _ext.op_info(node.spec.op)["elementwise"]:
             raise TypeError(
                 f"agg: {name!r}: {node.spec.op} is not taken over aggregates; "
                 "apply it to the aggregated frame"
@@ -432,6 +429,54 @@ def _named_agg(column: str, name: str, out: str) -> Agg:
     if op == "count":
         return Agg("count", None, out)
     return Agg(op, Col(column), out)
+
+
+def _is_computed(expr: Expr) -> bool:
+    return type(expr) is not Col
+
+
+def value_columns(
+    flat: Sequence[str | Agg],
+    taken: Callable[[], Iterable[str]],
+    moves: Callable[[Expr], bool] = _is_computed,
+) -> tuple[dict[str, Expr], list[str | Agg]]:
+    """The hidden columns to make first, one for each value, second column or
+    UDAF argument of ``flat`` that ``moves`` names (every computed one by
+    default), and ``flat`` over those columns. No hidden name is in ``taken()``,
+    which is read only when there is one to make. The group-by drops the hidden
+    columns, since only keys and outputs leave it."""
+    used: set[str] = set()
+    made: dict[int, Col] = {}
+    hidden: dict[str, Expr] = {}
+
+    def named(e: Expr | None) -> Expr | None:
+        if e is None or not moves(e):
+            return e
+        hit = made.get(id(e))
+        if hit is None:
+            if not made:
+                used.update(taken())
+            name = free_name(f"__dftu_value_{len(made)}__", used)
+            used.add(name)
+            hidden[name] = e
+            hit = made[id(e)] = Col(name)
+        return hit
+
+    out: list[str | Agg] = []
+    for spec in flat:
+        if isinstance(spec, UdafAgg):
+            args = tuple(cast("Expr", named(a)) for a in spec.args)
+            if any(a is not b for a, b in zip(args, spec.args)):
+                # The output keeps the name the computed argument gave it.
+                spec = UdafAgg(spec.name, spec.handle, args, spec.out)
+        elif isinstance(spec, Agg):
+            value, by = named(spec.value), named(spec.by)
+            if value is not spec.value or by is not spec.by:
+                out_name = spec.out
+                spec = copy.copy(spec)
+                spec.value, spec.by, spec._out = value, by, out_name
+        out.append(spec)
+    return hidden, out
 
 
 def reduce_tuples(frame: DataFrame | LazyFrame, agg: str, keys: Sequence[str]) -> list[AggTuple]:

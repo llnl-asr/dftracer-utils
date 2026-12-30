@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -17,7 +18,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace dftracer::utils::dataframe::query {
 
@@ -35,19 +38,6 @@ bool is_signed(TypeId t) {
 
 bool is_float(TypeId t) {
     return t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64;
-}
-
-// `s` as the one type per kind the fold reads: Int64 (bools too), Uint64,
-// Float64 or String; nullopt for a list or object.
-dstd::Optional<dataframe::Series> normal(const dataframe::Series& s) {
-    const TypeId t = s.type();
-    if (t == TypeId::Int64 || t == TypeId::Uint64 || t == TypeId::Float64 ||
-        t == TypeId::String)
-        return s.share();
-    if (is_signed(t) || t == TypeId::Bool) return s.cast(TypeId::Int64);
-    if (is_float(t)) return s.cast(TypeId::Float64);
-    if (t == TypeId::LargeString) return s.cast(TypeId::String);
-    return dstd::nullopt;
 }
 
 dataframe::Series as_type(const dataframe::Series& s,
@@ -102,72 +92,38 @@ dftu_op_arg plugin_arg(const dftu_op_desc& op,
 
 }  // namespace
 
-// A `by` value in duql's order: bool, then number, then string.
-struct GroupFold::Ord {
-    std::uint8_t rank = 0;
-    bool is_int = false;
-    bool is_uint = false;
-    std::int64_t i = 0;
-    std::uint64_t u = 0;
-    double d = 0;
-    dstd::String s;
-
-    static int sign(auto a, auto b) { return a < b ? -1 : (b < a ? 1 : 0); }
-
-    int compare(const Ord& o) const {
-        if (rank != o.rank) return sign(rank, o.rank);
-        if (rank == 3) return s.compare(o.s) < 0 ? -1 : (s == o.s ? 0 : 1);
-        if (rank == 1) return sign(i, o.i);
-        if (is_int && o.is_int) return sign(i, o.i);
-        if (is_uint && o.is_uint) return sign(u, o.u);
-        if (is_int && o.is_uint)
-            return i < 0 ? -1 : sign(static_cast<std::uint64_t>(i), o.u);
-        if (is_uint && o.is_int)
-            return o.i < 0 ? 1 : sign(u, static_cast<std::uint64_t>(o.i));
-        return sign(d, o.d);
-    }
-
-    // Row `r` of the normal() column `c`, which holds bools as Int64 when
-    // `boolean`; false when it has no value.
-    bool read(const dataframe::Series& c, std::int64_t r, bool boolean) {
-        if (c.is_null(r)) return false;
-        is_int = is_uint = false;
-        switch (c.type()) {
-            case TypeId::Int64:
-                rank = boolean ? 1 : 2;
-                is_int = true;
-                i = c.data<std::int64_t>()[r];
-                d = static_cast<double>(i);
-                return true;
-            case TypeId::Uint64:
-                rank = 2;
-                is_uint = true;
-                u = c.data<std::uint64_t>()[r];
-                d = static_cast<double>(u);
-                return true;
-            case TypeId::Float64:
-                rank = 2;
-                d = c.data<double>()[r];
-                return !std::isnan(d);
-            case TypeId::String:
-                rank = 3;
-                s.assign(c.string_at(r));
-                return true;
-            default:
-                return false;
-        }
-    }
-};
-
 static bool text_column(const dataframe::Series& s) {
     return s.type() == dataframe::TypeId::String ||
            s.type() == dataframe::TypeId::LargeString;
 }
 
 struct GroupFold::Arg {
-    Ord best;
+    duql::Cell best = duql::Cell::null();
     std::int64_t at = -1;
-    bool has = false;
+
+    bool update(auto value, int want) {
+        using T = decltype(value);
+        using Stored = std::conditional_t<std::is_same_v<T, dstd::StringView>,
+                                          dstd::String, T>;
+        if (best.kind != duql::Cell::Kind::NullValue) {
+            if (auto* old = std::get_if<Stored>(&best.value)) {
+                if (!(want < 0 ? value < *old : value > *old)) return false;
+                *old = value;
+                return true;
+            }
+            const auto prior = std::visit(
+                [](const auto& v) -> duql::Ordered { return v; }, best.value);
+            // Range keys put bools last. Group extrema put them first.
+            constexpr bool b = std::is_same_v<T, bool>;
+            const bool was = std::holds_alternative<bool>(prior);
+            const int order =
+                b != was ? (b ? -1 : 1) : duql::compare_ordered(value, prior);
+            if (order != want) return false;
+        }
+        best.value.emplace<Stored>(value);
+        best.kind = duql::Cell::Kind::Value;
+        return true;
+    }
 };
 
 GroupFold::GroupFold(dstd::Vector<dataframe::DataType> key_types,
@@ -180,11 +136,12 @@ GroupFold::GroupFold(dstd::Vector<dataframe::DataType> key_types,
       part_rows_(aggs_.size(), 0),
       members_(aggs_.size()),
       args_(aggs_.size()),
+      arg_types_(aggs_.size()),
       sketches_(aggs_.size()) {
     dstd::Vector<dataframe::AggSpec> specs;
     for (std::size_t a = 0; a < aggs_.size(); ++a) {
         if (aggs_[a].op != FoldOp::Engine) continue;
-        const dstd::String name = dstd::fmt<"__duql_fold_{}">(a);
+        const dstd::String name = dstd::fmt<"[duql]fold_{}">(a);
         dstd::String spec_name(name.data(), name.size());
         specs.push_back({aggs_[a].engine, aggs_[a].in, std::move(spec_name),
                          aggs_[a].param, -1, dataframe::Interpolation::Linear,
@@ -393,23 +350,31 @@ void GroupFold::arg(std::size_t a, const dataframe::Series& in,
                     dstd::Span<const std::int64_t> gid) {
     auto& state = args_[a];
     state.resize(static_cast<std::size_t>(group_count_));
-    const auto b = normal(by);
-    if (!b) return;
-    const bool boolean = by.type() == TypeId::Bool;
+    // A batch with no winning row can still widen an untyped input.
+    if (aggs_[a].type.id == TypeId::Unknown) arg_types_[a].add(in);
+    const auto b =
+        by.type() == TypeId::Float16 ? by.cast(TypeId::Float64) : by.share();
     const int want = aggs_[a].op == FoldOp::Argmax ? 1 : -1;
     dstd::Vector<std::int64_t> touched;
     dstd::Vector<std::int64_t> row_of(state.size(), -1);
-    Ord o;
-    for (std::int64_t r = 0; r < b->length(); ++r) {
-        if (!o.read(*b, r, boolean)) continue;
+    auto consider = [&](std::int64_t r, auto value) {
         const auto g =
             static_cast<std::size_t>(gid[static_cast<std::size_t>(r)]);
-        Arg& s = state[g];
-        if (s.has && o.compare(s.best) != want) continue;
-        s.best = o;
-        s.has = true;
+        if (!state[g].update(value, want)) return;
         if (row_of[g] < 0) touched.push_back(static_cast<std::int64_t>(g));
         row_of[g] = r;
+    };
+    const auto n = b.length();
+    if (text_column(b) && !b.is_json()) {
+        for (std::int64_t r = 0; r < n; ++r)
+            if (!b.is_null(r)) consider(r, b.string_at(r));
+    } else {
+        dstd::Deque<dstd::String> owned;
+        for (std::int64_t r = 0; r < n; ++r) {
+            if (!owned.empty()) owned.clear();
+            if (const auto value = ordered_of(b, r, owned))
+                std::visit([&](auto v) { consider(r, v); }, *value);
+        }
     }
     if (touched.empty()) return;
     dstd::Vector<std::int64_t> rows;
@@ -433,7 +398,7 @@ void GroupFold::sketches(std::size_t a, const dataframe::Series& in,
         const dataframe::Series d = in.cast(TypeId::Float64);
         const double* v = d.data<double>();
         for (std::int64_t r = 0; r < n; ++r) {
-            if (d.is_null(r) || std::isnan(v[r])) continue;
+            if (d.is_null(r)) continue;
             auto& s = state[static_cast<std::size_t>(
                 gid[static_cast<std::size_t>(r)])];
             if (!s) s = dstd::make_unique<Sketch>(SKETCH_ACCURACY);
@@ -531,7 +496,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
     dstd::Vector<std::int64_t> order;
     if (engine_) {
         engine = dataframe::agg_finalize(
-            *engine_, dstd::Vector<dstd::String>{"__duql_gid"});
+            *engine_, dstd::Vector<dstd::String>{"[duql]gid"});
         if (auto checked = dataframe::agg_check(*engine_); !checked)
             return checked.error();
         order.assign(count, -1);
@@ -648,6 +613,29 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 dstd::Vector<std::int64_t> rows(count, -1);
                 for (std::size_t g = 0; g < args_[a].size(); ++g)
                     rows[g] = args_[a][g].at;
+                auto& types = arg_types_[a];
+                if (types.meets()) {
+                    types.set_name(names[key_types_.size() + a]);
+                    if (auto valid = types.check(); !valid)
+                        return valid.error();
+                    for (auto& part : parts_[a]) {
+                        auto cells = types.cells(part);
+                        if (!cells) return cells.error();
+                        part = std::move(*cells);
+                    }
+                }
+                if (parts_[a].empty() && types.like().handle()) {
+                    const auto& like = types.like();
+                    // An absent field arrives as an all-null string before
+                    // indexing. With no value to type it, use the arg default.
+                    if (f.in == f.by && like.type() == TypeId::String &&
+                        !like.is_json())
+                        out.columns.push_back(
+                            dataframe::Series::nulls(TypeId::Int64, groups));
+                    else
+                        out.columns.push_back(like.take(rows));
+                    break;
+                }
                 dstd::Result<dataframe::Series> all =
                     joined(std::move(parts_[a]), f.type);
                 if (!all) return all.error();
@@ -664,8 +652,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                     dstd::Vector<double> v(count, 0);
                     for (std::size_t g = 0; g < count; ++g) {
                         if (!state[g]) continue;
-                        v[g] = std::clamp(state[g]->quantile(f.param),
-                                          state[g]->min(), state[g]->max());
+                        v[g] = state[g]->quantile(f.param);
                         valid[g] = true;
                     }
                     const auto bits = bitmap_of(valid);

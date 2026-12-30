@@ -470,6 +470,9 @@ TEST_CASE("parse - unnamed block entries are named from their text") {
         {"agg { sum(args.size), n = count() }",
          "agg { sum_args_size = sum(args.size), n = count() }"},
         {"window { sum(-x) }", "window { sum_x = sum(-x) }"},
+        {"agg { sum((a_ - tid)) }", "agg { sum_a_tid = sum((a_ - tid)) }"},
+        {"agg { sum(case { a < b => c }) }",
+         "agg { sum_case_a_b_c_null = sum(case { a < b => c }) }"},
     };
     for (const auto& [text, named] : cases) {
         CAPTURE(dstd::String(text));
@@ -764,12 +767,18 @@ TEST_CASE("pipeline macros round trip") {
          "source s { data = where x > 1; def f(a) = where x > a | take 3 } "
          "from data | f(1)",
          "from data | io_rate(1ms) | sort b", "io_rate(1ms) | sort b",
-         "exists(x) | sort ts"}) {
+         "exists(x) | sort ts", "def f(x) = (session + x); where f(1)",
+         "def f = (Sample.x > 1); where f", "def f(x) = (sort(x)); select f(y)",
+         "def f = (bucket is null) or y; where f",
+         "def f = (sample(1) > 1); where f", "def f = (`from` + 1); where f",
+         "def f = (session > 1) | take 1; f()",
+         "def f = sessions + 1; where f"}) {
         CAPTURE(q);
         const auto a = parsed(q);
         const auto printed = duql::syntax::to_text(a);
         CAPTURE(printed);
         CHECK(duql::syntax::equal(a, parsed(printed)));
+        CHECK(duql::syntax::to_text(parsed(printed)) == printed);
     }
     const auto leading = parsed("exists(x) | sort ts");
     REQUIRE(leading.pipeline);
@@ -995,6 +1004,23 @@ TEST_CASE("errors - caret position") {
     CHECK(m.error().indicator == "^");
 }
 
+TEST_CASE("errors - a letter past ASCII is shown whole and counts as one") {
+    auto r = duql::syntax::parse("where a == '\xC3\xA9' and \xE2\x82\xAC");
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().message == "Unexpected character '\xE2\x82\xAC'");
+    CHECK(r.error().column == 19);
+    CHECK(r.error().indicator == dstd::fmt<"{}^">(dstd::String(19, ' ')));
+
+    // A byte that starts no letter, alone and at the end of the text.
+    for (const char* bad : {"where \xFF", "where \xE2\x82", "where \xA9 > 1"}) {
+        CAPTURE(bad);
+        auto b = duql::syntax::parse(bad);
+        REQUIRE_FALSE(b.has_value());
+        CHECK(b.error().message.starts_with("Unexpected character '\\x"));
+        CHECK(b.error().column == 6);
+    }
+}
+
 TEST_CASE("round trip - grammar samples") {
     const auto samples = dstd::fs::read_file(DUQL_SAMPLES_PATH);
     REQUIRE(samples.has_value());
@@ -1205,6 +1231,26 @@ TEST_CASE("pipeline - durations and time functions") {
     auto bare = compile_pipeline("derive b = bin(ts, 1s)", {}, nullptr);
     REQUIRE_FALSE(bare.has_value());
     CHECK(has(bare.error().message, "time roles"));
+}
+
+TEST_CASE("pipeline - a duration keeps its unit in the columns a stage makes") {
+    duql::Roles roles;
+    roles.fields.emplace("dur", 1000);
+    const dstd::StringView texts[] = {
+        "select d = dur | where d > 1ms",
+        "distinct d = dur | where d > 1ms",
+        "group d = dur { n = count() } | where d > 1ms",
+        "group name { d = max(dur) } | where d > 1ms",
+        "agg { d = max(dur) } | where d > 1ms",
+    };
+    for (const dstd::StringView text : texts) {
+        CAPTURE(text);
+        auto p = compile_pipeline(text, {}, &roles);
+        CHECK_MESSAGE(p.has_value(), (p ? dstd::String() : p.error().format()));
+        if (!p) continue;
+        CHECK(std::get<duql::PipelineWhere>(p->stages.back()).text ==
+              "d > 1000");
+    }
 }
 
 TEST_CASE("pipeline - session") {
@@ -1709,15 +1755,15 @@ TEST_CASE("pipeline - plugin calls lower to plugin stages") {
     REQUIRE(d->stages.size() == 5);
     const auto& first = std::get<duql::PipelinePlugin>(d->stages[0]);
     CHECK(first.op == "pa.unary");
-    CHECK(first.arg.name == "__duql_p_0");
+    CHECK(first.arg.name == "[duql]p_0");
     CHECK(first.arg.text == "x");
     CHECK(std::get<duql::PipelineDerive>(d->stages[1]).items[0].name == "a");
     const auto& second = std::get<duql::PipelinePlugin>(d->stages[2]);
-    CHECK(second.arg.name == "__duql_p_1");
+    CHECK(second.arg.name == "[duql]p_1");
     CHECK(second.arg.text == "a");
     CHECK(std::get<duql::PipelineDerive>(d->stages[3]).items[0].name == "b");
     CHECK(std::get<duql::PipelineDrop>(d->stages[4]).names ==
-          dstd::Vector<dstd::String>{"__duql_p_0", "__duql_p_1"});
+          dstd::Vector<dstd::String>{"[duql]p_0", "[duql]p_1"});
 
     auto operands = compile_pipeline(
         "select y = pb.binary(x, z), w = pa.unary(x)", {}, nullptr);
@@ -1726,7 +1772,7 @@ TEST_CASE("pipeline - plugin calls lower to plugin stages") {
     REQUIRE(operands->stages.size() == 3);
     const auto& bin = std::get<duql::PipelinePlugin>(operands->stages[0]);
     REQUIRE(bin.arg2.has_value());
-    CHECK(bin.arg2->name == "__duql_p_0_b");
+    CHECK(bin.arg2->name == "[duql]p_0_b");
     CHECK(bin.arg2->text == "z");
     CHECK(std::holds_alternative<duql::PipelineSelect>(operands->stages[2]));
 

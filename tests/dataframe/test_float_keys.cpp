@@ -122,6 +122,34 @@ TEST_CASE(
     CHECK(total == N);
 }
 
+TEST_CASE("a NaN of other bits joins no neighbour group of two or three keys") {
+    const double nan = nan_with(std::uint64_t{1} << 51, false);
+    const dstd::Vector<double> a{
+        nan, nan, std::bit_cast<double>(std::bit_cast<std::uint64_t>(nan) + 1)};
+    const dstd::Vector<std::int64_t> b{0, 1, 0};
+    const dstd::Vector<std::int64_t> c{7, 7, 7};
+    const Series sa = Series::flat_f64(a.data(), 3);
+    const Series sb = Series::flat_i64(b.data(), 3);
+    const Series sc = Series::flat_i64(c.data(), 3);
+    dstd::Vector<const Series*> keys{&sa, &sb};
+    const dstd::Vector<const Series*> values{&sb};
+    dstd::Vector<dstd::String> names{"a", "k"};
+    for (const Series* more : {static_cast<const Series*>(nullptr), &sc}) {
+        if (more != nullptr) {
+            keys.push_back(more);
+            names.push_back("c");
+        }
+        CAPTURE(keys.size());
+        const DataFrame r = dftu_utils_test::ok(dataframe::group_agg(
+            keys, values, {AggSpec{AggOp::Count, -1, "n"}}, names));
+        CHECK(r.num_rows() == 2);
+        CHECK(count_where<std::int64_t>(
+                  r, [](std::int64_t k) { return k == 0; }) == 2);
+        CHECK(count_where<std::int64_t>(
+                  r, [](std::int64_t k) { return k == 1; }) == 1);
+    }
+}
+
 TEST_CASE("value_counts counts -0.0 with 0.0 and every NaN together") {
     dstd::Vector<double> k = f64_rows();
     Series sk = Series::flat_f64(k.data(), static_cast<std::int64_t>(k.size()));

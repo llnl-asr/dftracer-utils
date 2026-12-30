@@ -237,6 +237,10 @@ This bootstrap only fires for that clean-first-touch case. Once an index
 exists, every View checks it when the View is created.
 A file whose size or modification time differs from the index record, or whose
 checkpoint size changed, is indexed again before the View reads the index.
+The check compares modification times in nanoseconds.
+It compares whole seconds if the index stored only seconds or the file now has a whole-second time.
+This keeps the index usable after a copy that dropped the fraction of a second.
+In those cases the check cannot detect a change within the same second that keeps the file size.
 The file is indexed through the same resolver ``dftracer_index`` uses.
 That resolver replaces all of that file's evidence.
 A file already checked in this process with the same size and time costs one

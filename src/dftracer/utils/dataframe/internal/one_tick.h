@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
@@ -16,26 +17,46 @@
 
 namespace dftracer::utils::dataframe {
 
-/// Whether `a` and `b` count the same kind of time (two instants, two
-/// durations or two times of day) in ticks of different length, so their
-/// stored integers do not compare.
+enum class TimeKind { None, Instant, Duration, TimeOfDay };
+
+constexpr TimeKind time_kind(TypeId t) noexcept {
+    switch (t) {
+        case TypeId::Date32:
+        case TypeId::Date64:
+        case TypeId::Timestamp:
+            return TimeKind::Instant;
+        case TypeId::Duration:
+            return TimeKind::Duration;
+        case TypeId::Time32:
+        case TypeId::Time64:
+            return TimeKind::TimeOfDay;
+        default:
+            return TimeKind::None;
+    }
+}
+
+/// Whether both types count one kind of time: two instants (dates and
+/// timestamps), two durations or two times of day.
+constexpr bool same_kind_of_time(TypeId a, TypeId b) noexcept {
+    return time_kind(a) != TimeKind::None && time_kind(a) == time_kind(b);
+}
+
+/// Whether the types count two kinds of time, which have no common order.
+constexpr bool two_kinds_of_time(TypeId a, TypeId b) noexcept {
+    return time_kind(a) != TimeKind::None && time_kind(b) != TimeKind::None &&
+           time_kind(a) != time_kind(b);
+}
+
+/// The error text of a `who` of two types with no common order.
+inline dstd::String no_ordering(dstd::StringView who, TypeId a, TypeId b) {
+    return dstd::fmt<"expr: {} of {} and {} has no ordering">(who, type_name(a),
+                                                              type_name(b));
+}
+
+/// Whether `a` and `b` are of the @ref same_kind_of_time in ticks of different
+/// length, so their stored integers do not compare.
 inline bool ticks_differ(const dftu_series& a, const dftu_series& b) noexcept {
-    const auto kind = [](TypeId t) {
-        switch (t) {
-            case TypeId::Date32:
-            case TypeId::Date64:
-            case TypeId::Timestamp:
-                return 1;
-            case TypeId::Duration:
-                return 2;
-            case TypeId::Time32:
-            case TypeId::Time64:
-                return 3;
-            default:
-                return 0;
-        }
-    };
-    return kind(a.type) != 0 && kind(a.type) == kind(b.type) &&
+    return same_kind_of_time(a.type, b.type) &&
            tick_nanos(a.type, a.time_unit()) !=
                tick_nanos(b.type, b.time_unit());
 }

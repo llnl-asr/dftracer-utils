@@ -157,7 +157,8 @@ An int outside a narrow integer column's range raises ``OverflowError``.
 Two columns meet at numpy's common type, such as Int16 for Int8 and UInt8 and Float32 for Float32 and Int16.
 Float16 computes in Float32 and rounds back to Float16.
 An integer to a negative integer power raises ``ValueError``.
-An integer ``//`` or ``%`` by zero gives a missing value, where pandas gives ``inf`` for ``//`` and ``NaN`` for ``%``.
+An integer ``//`` or ``%`` by zero is null on every route, where pandas gives ``inf`` or ``NaN`` for a NumPy type and 0 for a nullable one.
+Call ``.fill_null(0)`` on the result to get 0.
 
 Reducers
 ---------
@@ -182,17 +183,24 @@ Reducers
 
          // Reducers that can carry any domain return a typed Scalar; read it
          // with .i64() / .f64() / .as<T>() (no raw union access).
-         std::int64_t total = dur.sum().i64();
-         double avg = dur.mean();
+         auto total = dur.sum();
+         if (total && total->tag() != DFTU_SCALAR_TAG_NULL) {
+             std::int64_t ticks = total->i64();
+         }
+         auto avg = dur.mean();
          double p99 = dur.quantile(0.99);
          double spread = dur.stddev();      // stddev(bool sample = true)
          double var = dur.variance();
          std::int64_t n = dur.count();
-         std::int64_t hi = dur.max().i64();
+         auto hi = dur.max();
 
 Also available on both sides: ``min``, ``product`` / ``prod``, ``median``,
 ``sem``, ``skewness``, ``kurtosis``, ``mode``, ``all``, ``any``, ``arg_min``,
 ``arg_max``, and ``nunique`` (``n_unique`` in Python).
+
+An integer sum outside the range of its signed or unsigned 64-bit result gives ``None`` in Python and a null scalar in C and C++.
+Only the final total must fit.
+For example, ``Series([2**63 - 1, 1, -1]).sum()`` gives ``2**63 - 1``.
 
 Bool and string reductions:
 
@@ -533,7 +541,7 @@ take an ``Expr`` argument such as ``col("fname").starts_with(col("prefix"))``
 to compare row by row.
 ``replace`` and eager ``Series.str`` methods take literal arguments only.
 The C++ builders are ``expr_str_pred_col``, ``expr_str_replace_col``,
-``expr_str_substr_col``, ``expr_round_col``, and ``expr_str_extract_col``.
+``expr_str_substr_col``, ``expr_round_col``, ``expr_str_extract_col``, and ``expr_list_contains_col``.
 The C ABI provides ``dftu_expr_str_pred_col``, ``dftu_expr_str_replace_col``,
 ``dftu_expr_str_substr_col``, and ``dftu_expr_round_col``.
 

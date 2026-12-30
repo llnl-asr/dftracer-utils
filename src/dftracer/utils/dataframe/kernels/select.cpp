@@ -516,7 +516,9 @@ dftu_series* dftu_series_drop_nulls(const dftu_series* v) {
 }
 dftu_series* dftu_series_is_in(const dftu_series* v,
                                const dftu_series* values) {
-    if (!v || !values) return nullptr;
+    if (!v || !values ||
+        dftracer::utils::dataframe::two_kinds_of_time(v->type, values->type))
+        return nullptr;
     if (dftracer::utils::dataframe::ticks_differ(*v, *values))
         return dftracer::utils::dataframe::in_one_tick(*v, *values,
                                                        dftu_series_is_in);

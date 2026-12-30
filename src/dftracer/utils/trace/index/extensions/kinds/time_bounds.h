@@ -46,6 +46,13 @@ dstd::Result<dstd::HashSet<std::uint64_t>> chunks_without_starts(
 dstd::Result<trace::index::gzip::TimeBounds> file_time_bounds(
     const trace::index::Snapshot& snapshot, const trace::index::FileRef& file);
 
+/// First time in microseconds by chunk. An empty value needs a scan, for
+/// example when a negative bound hides the first usable time.
+dstd::Result<dstd::HashMap<std::uint64_t, dstd::Optional<std::uint64_t>>>
+chunk_time_minima(const trace::index::Snapshot& snapshot,
+                  const trace::index::FileRef& file, dstd::StringView path,
+                  double factor);
+
 /// Per chunk, [min, max] of the numeric zonemap of `path`, in the path's own
 /// unit; chunks without numeric bounds are absent, and so is every chunk when
 /// the zonemap is not current. Every function here returns the error of a

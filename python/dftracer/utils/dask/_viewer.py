@@ -138,7 +138,11 @@ def _apply_plan(tv: TraceViewer, plan: _Plan) -> TraceViewer:
     return tv
 
 
-def _make_viewer(files: list[str], index_dir: str, plan: _Plan) -> TraceViewer:
+def _make_viewer(
+    files: list[str], index_dir: str, plan: _Plan, origin: int | None = None
+) -> TraceViewer:
+    if origin is not None:
+        plan = replace(plan, time_bucket_normalize=origin)
     return _apply_plan(TraceViewer(files, index_dir=index_dir or None), plan)
 
 
@@ -149,15 +153,14 @@ def _dv_bucket_origin_task(files: list[str], index_dir: str, plan: _Plan) -> int
 
 def _dv_partial_task(files: list[str], index_dir: str, plan: _Plan, origin: int | None) -> bytes:
     """Worker: combinable aggregation partial for this shard (bytes)."""
-    if origin is not None:
-        plan = replace(plan, time_bucket_normalize=origin)
-    return _make_viewer(files, index_dir, plan).aggregate_partial().collect()
+    return _make_viewer(files, index_dir, plan, origin).aggregate_partial().collect()
 
 
 def _dv_flamegraph_partial_task(
     files: list[str],
     index_dir: str,
     plan: _Plan,
+    origin: int | None,
     partition: Sequence[str],
     ts: str,
     dur: str,
@@ -166,7 +169,7 @@ def _dv_flamegraph_partial_task(
 ) -> bytes:
     """Worker: serialized flamegraph arena partial for this shard (bytes)."""
     return (
-        _make_viewer(files, index_dir, plan)
+        _make_viewer(files, index_dir, plan, origin)
         .flamegraph_partial(list(partition), ts, dur, name, list(group))
         .collect()
     )
@@ -416,7 +419,11 @@ class DaskTraceViewer:
         return self._clone(replace(self._plan, phase=phase))
 
     def time_range(self, begin: float, end: float) -> DaskTraceViewer:
-        return self._clone(replace(self._plan, time_range=(begin, end)))
+        """Keep events that start in this range and all earlier ranges."""
+        if self._plan.time_range is not None:
+            begin = max(begin, self._plan.time_range[0])
+            end = min(end, self._plan.time_range[1])
+        return self._clone(replace(self._plan, time_range=(begin, max(begin, end))))
 
     def time_unit(self, unit: TimeUnitArg) -> DaskTraceViewer:
         return self._clone(replace(self._plan, time_unit=unit))
@@ -523,8 +530,8 @@ class DaskTraceViewer:
         correct. offset/limit apply to the merged rows.
         """
         client = self._resolve_client()
-        partials = self._gather_partials(client)
-        return _slice_rows(self._coordinator().merge_partials(partials), self._plan)
+        coordinator, partials = self._gather_partials(client)
+        return _slice_rows(coordinator.merge_partials(partials), self._plan)
 
     def flamegraph(
         self,
@@ -545,12 +552,14 @@ class DaskTraceViewer:
         if self._has_window():
             raise DFTUtilsValueError("flamegraph cannot follow head or offset")
         client = self._resolve_client()
+        origin = self._bucket_origin(client, self._plan)
         futures = [
             client.submit(
                 _dv_flamegraph_partial_task,
                 s,
                 self._index_dir,
                 self._plan,
+                origin,
                 tuple(partition),
                 ts,
                 dur,
@@ -683,26 +692,31 @@ class DaskTraceViewer:
             producers,
         )
 
-    def _coordinator(self) -> TraceViewer:
+    def _coordinator(self, origin: int | None = None) -> TraceViewer:
         # Single-node viewer over the same files and aggregation, without
         # offset/limit; derives the same rollup dir. merge/reconstruct/
         # materialize_partials never re-scan.
         plan = replace(self._plan, offset=None, limit=None)
-        return _make_viewer(self._files, self._index_dir, plan)
+        return _make_viewer(self._files, self._index_dir, plan, origin)
 
-    def _gather_partials(self, client: Client) -> list[bytes]:
-        """Fan the aggregation across shards, gather combinable partials."""
-        plan = replace(self._plan, offset=None, limit=None)
-        origin = None
+    def _bucket_origin(self, client: Client, plan: _Plan) -> _Future[int] | None:
         if plan.time_bucket is not None and plan.time_bucket_normalize == "min":
-            origin = client.submit(
+            origin: _Future[int] = client.submit(
                 _dv_bucket_origin_task, self._files, self._index_dir, plan, pure=False
             )
+            return origin
+        return None
+
+    def _gather_partials(self, client: Client) -> tuple[TraceViewer, list[bytes]]:
+        """Fan the aggregation across shards, gather combinable partials."""
+        plan = replace(self._plan, offset=None, limit=None)
+        origin = self._bucket_origin(client, plan)
         futures = [
             client.submit(_dv_partial_task, s, self._index_dir, plan, origin, pure=False)
             for s in self._shards()
         ]
-        return [p for p in client.gather(futures) if p]
+        resolved, partials = client.gather((origin, futures))
+        return self._coordinator(resolved), [p for p in partials if p]
 
     def page(self, page_size: int = 100_000, cursor: int | None = None) -> QueryPage:
         """One page of matching events as a pyarrow Table, cursored by ts.
@@ -897,7 +911,8 @@ class DaskAggregatedTraceViewer(DaskTraceViewer):
         # base signature.
         del checkpoint_size, part_size
         client = self._resolve_client()
-        self._coordinator().materialize_partials(self._gather_partials(client))
+        coordinator, partials = self._gather_partials(client)
+        coordinator.materialize_partials(partials)
         return self
 
     def reconstruct_if_cached(self) -> DataFrame | None:

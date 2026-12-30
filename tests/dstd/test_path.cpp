@@ -91,6 +91,16 @@ TEST_CASE("a dotfile and a multi-dot name") {
     CHECK(dstd::PathView("dir/.bashrc").parent().str() == "dir");
     CHECK(dstd::PathView("a..b").extension() == ".b");
     CHECK(dstd::PathView("a..b").stem() == "a.");
+    CHECK(dstd::PathView("a.").extension() == ".");
+    CHECK(dstd::PathView("a.").stem() == "a");
+}
+
+TEST_CASE("a name of dots only has no extension") {
+    CHECK(dstd::PathView("..").extension() == "");
+    CHECK(dstd::PathView("..").stem() == "..");
+    CHECK(dstd::PathView("a/..").extension() == "");
+    CHECK(dstd::PathView("...").extension() == ".");
+    CHECK(dstd::PathView("...").stem() == "..");
 }
 
 TEST_CASE("Path joins with the host separator") {

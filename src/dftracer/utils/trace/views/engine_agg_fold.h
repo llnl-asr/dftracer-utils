@@ -90,6 +90,8 @@ class EngineAggFold : public UnitlessFold {
     dstd::Result<void> step(const FoldBatch& batch) override {
         dstd::Vector<FoldEvent> keep =
             select_events(batch, [&](const FoldEvent& ev) {
+                if (plan_->timed && ev.by_path && !ev.has_time_role)
+                    return false;
                 if (ev.phase == RecordPhase::Metadata && !keep_metadata_ &&
                     phase_target_ != RecordPhase::Metadata)
                     return false;

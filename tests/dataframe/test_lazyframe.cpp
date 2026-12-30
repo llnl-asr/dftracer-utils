@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -2800,7 +2801,7 @@ TEST_SUITE("lazyframe") {
             dftracer::utils::common::ErrorCode::InvalidArgument);
         // A streamed rest struct refuses the name as it unpacks to columns.
         DataFrame rest;
-        rest.names = dstd::make_shared_strings({"__rest"});
+        rest.names = dstd::make_shared_strings({dstd::String(REST_COLUMN)});
         rest.columns.push_back(df.columns[1].child(0));
         dftu_utils_test::expect_error(
             run_result(rest.lazy().collect(1)),

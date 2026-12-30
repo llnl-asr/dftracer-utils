@@ -19,16 +19,37 @@ A Python callable is tried in three tiers, fastest first:
 On every tier a null element maps to a null result for ``Series.apply`` /
 ``map``; a row function sees the engine's rule (a null test takes the else
 arm) on the engine tiers and ``None`` values on the Python tier.
+
+A function gives Python's answer, so a call that divides by zero runs on the
+Python tier, where Python raises ``ZeroDivisionError``. A row function counts
+only ``//`` and ``%`` of whole numbers: pandas hands it NumPy numbers, whose
+other divisions give inf or NaN.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
 from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
+from ._agg import _operands
+from ._enums import DType
 from ._eval import Columnar
-from ._expr import Expr, col, collect_columns, has_column_op
+from ._expr import (
+    Bin,
+    Cmp,
+    ColumnOpNode,
+    Expr,
+    Lit,
+    Logical,
+    Scalar,
+    Select,
+    col,
+    collect_columns,
+    has_column_op,
+    record_divisions,
+)
 from ._series import Series
 from ._series_index import column_series as _column
 
@@ -83,6 +104,140 @@ def _eval_expr(expr: Expr, source: Mapping[str, Series]) -> Series:
     return Columnar(expr).apply(dict(source))
 
 
+def _python_tests(expr: Expr, empty: Mapping[str, Series]) -> Expr:
+    """``expr`` with each condition read as Python reads its truth: a number is
+    true unless it is 0 (a NaN is true) and text unless it is empty. ``empty``
+    is the source with no rows, which gives the type of a condition."""
+    if isinstance(expr, ColumnOpNode):
+        spec = copy.copy(expr.spec)
+        if spec.column2 is not None:
+            spec.column2 = _python_tests(spec.column2, empty)
+        return ColumnOpNode(_python_tests(expr.arg, empty), spec)
+    out = copy.copy(expr)
+    for key, value in list(vars(out).items()):
+        if isinstance(value, Expr):
+            setattr(out, key, _python_tests(value, empty))
+    if isinstance(out, Select):
+        held = _eval_expr(out.cond, empty).dtype
+        if held.is_text:
+            out.cond = out.cond.ne("")
+        elif held.is_integer or held.is_float:
+            out.cond = out.cond.ne(0)
+    return out
+
+
+def _division(expr: Expr) -> tuple[str, Expr | Scalar | None, Expr | Scalar | None] | None:
+    """The operator, the dividend and the divisor of a division node, a
+    constant one as its number."""
+
+    def number(e: Expr | Scalar | None) -> Expr | Scalar | None:
+        return cast("Scalar", e.value) if isinstance(e, Lit) else e
+
+    if isinstance(expr, Bin) and expr.op == "/":
+        return "/", number(expr.left), number(expr.right)
+    if not isinstance(expr, ColumnOpNode):
+        return None
+    name = expr.spec.op.removeprefix("dftu.series.")
+    if name in ("floordiv", "mod"):
+        return name, number(expr.arg), number(expr.spec.column2)
+    if name in ("floordiv_scalar", "mod_scalar"):
+        first, second = number(expr.arg), expr.spec.a
+        return (name, second, first) if expr.spec.b else (name, first, second)
+    return None
+
+
+def _python_truth(expr: Expr) -> Expr:
+    """The rows where Python reads the test ``expr`` as true. A null is a None
+    there, which is false and equal to a None only."""
+    if isinstance(expr, Logical):
+        left = _python_truth(expr.left)
+        if expr.right is None:
+            return ~left
+        right = _python_truth(expr.right)
+        return left & right if expr.op == "and" else left | right
+    if not isinstance(expr, Cmp) or expr.op not in ("eq", "ne"):
+        return expr.fill_null(False)
+    unequal = expr.op == "ne"
+    if not isinstance(expr.rhs, Expr) or isinstance(expr.left, Lit):
+        return expr.fill_null(unequal)
+    both = expr.left.is_null() & expr.rhs.is_null()
+    return expr.fill_null(True) & ~both if unequal else expr.fill_null(False) | both
+
+
+def _zero_rows(
+    expr: Expr, counts: Callable[[Expr], bool], skips: bool, reached: Expr | None = None
+) -> Iterator[Expr]:
+    """The rows where each division of ``expr`` that ``counts`` divides a present
+    value by zero. A branch of a conditional runs only on its own rows, and with
+    ``skips`` (``and`` and ``or``, not ``&`` and ``|``) the right side of a
+    logical runs only where the left one leaves it open."""
+
+    def also(rows: Expr) -> Expr:
+        return rows if reached is None else reached & rows
+
+    if isinstance(expr, Select):
+        yield from _zero_rows(expr.cond, counts, skips, reached)
+        taken = expr.cond.fill_null(False)
+        for arm, rows in ((expr.a, taken), (expr.b, ~taken)):
+            yield from _zero_rows(arm, counts, skips, also(rows))
+        return
+    if skips and isinstance(expr, Logical) and expr.right is not None:
+        yield from _zero_rows(expr.left, counts, skips, reached)
+        left = _python_truth(expr.left)
+        yield from _zero_rows(expr.right, counts, skips, also(left if expr.op == "and" else ~left))
+        return
+    for operand in _operands(expr):
+        yield from _zero_rows(operand, counts, skips, reached)
+    parts = _division(expr)
+    if parts is None or not counts(expr):
+        return
+    _, top, bottom = parts
+    if not isinstance(bottom, Expr) and bottom != 0:
+        return
+    tests = [
+        reached,
+        top.is_not_null() if isinstance(top, Expr) else None,
+        bottom.eq(0).fill_null(False) if isinstance(bottom, Expr) else None,
+    ]
+    held = [t for t in tests if t is not None]
+    if held:
+        rows = held[0]
+        for test in held[1:]:
+            rows = rows & test
+        yield rows
+
+
+def _divides_by_zero(
+    exprs: Sequence[Expr], source: Mapping[str, Series], skips: bool, whole_only: bool = False
+) -> bool:
+    """Whether a row of ``source`` divides by zero in one of ``exprs``; with
+    ``whole_only`` only a ``//`` or ``%`` of two whole numbers counts. ``skips``
+    is as in :func:`_zero_rows`."""
+
+    def whole(e: Expr | Scalar | None) -> bool:
+        if not isinstance(e, Expr):
+            return isinstance(e, int)
+        dtype = _eval_expr(e, _no_rows(source)).dtype
+        return dtype.is_integer or dtype == DType.BOOL
+
+    def counts(e: Expr) -> bool:
+        op, top, bottom = cast("tuple[str, Expr | Scalar, Expr | Scalar]", _division(e))
+        return not whole_only or (op != "/" and whole(top) and whole(bottom))
+
+    return any(
+        bool(_eval_expr(rows, source).any())
+        for expr in exprs
+        for rows in _zero_rows(expr, counts, skips)
+    )
+
+
+def _no_rows(source: Mapping[str, Series]) -> dict[str, Series]:
+    return {name: s.head(0) for name, s in source.items()}
+
+
+_BY_ZERO = "a row divides by zero, which Python refuses"
+
+
 def _from_python(values: Sequence[object]) -> Series:
     return Series.from_list(list(values))
 
@@ -101,14 +256,18 @@ def apply_series(series: Series, func: Callable[..., object], what: str) -> Seri
         return _apply_jit_op(series, func, what)
 
     source = {_TRACE_INPUT: series}
-    expr, reason = _trace(func, col(_TRACE_INPUT), source)
-    if expr is not None:
-        return _null_where_input_is(_eval_expr(expr, source), series)
-    expr, reason2 = _transpile(func, None, source)
+    unread: list[Expr] = []
+    expr, reason = _trace(func, col(_TRACE_INPUT), source, unread)
+    assigned: list[Expr] = []
+    lowered = expr is None
+    if lowered:
+        expr, reason = _transpile(func, None, source, assigned)
+    if expr is not None and _divides_by_zero([expr, *unread, *assigned], source, lowered):
+        expr, reason = None, _BY_ZERO
     if expr is not None:
         return _null_where_input_is(_eval_expr(expr, source), series)
 
-    warn_fallback(what, func, reason2 or reason)
+    warn_fallback(what, func, reason)
     values = [None if v is None else func(v) for v in series.to_list()]
     return _from_python(values)
 
@@ -123,24 +282,31 @@ def _null_where_input_is(out: Series, series: Series) -> Series:
 
 
 def _trace(
-    func: Callable[..., object], arg: object, source: Mapping[str, Series]
+    func: Callable[..., object], arg: object, source: Mapping[str, Series], unread: list[Expr]
 ) -> tuple[Expr | None, str]:
     """Tier 1: run ``func`` once on a symbolic argument. The Expr it built, or
-    None and the reason."""
+    None and the reason. ``unread`` receives the divisions it built that its
+    result does not hold: Python computes them all the same."""
     if uses_identity_test(func):
         return None, "`is` cannot be traced; lowered from source instead"
     try:
-        traced = func(arg)
+        with record_divisions() as made:
+            traced = func(arg)
+    except ZeroDivisionError:
+        return None, _BY_ZERO
     except trace_errors() as e:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(traced, Expr):
         return None, f"returned {type(traced).__name__}, not a column expression"
     try:
         _check_columns(traced, source)
+        # The function can also build expressions over another frame.
+        divisions = _unread([d for d in made if source.keys() >= {*collect_columns(d)}], traced)
     except trace_errors() as e:
         return None, f"{type(e).__name__}: {e}"
     if has_column_op(traced):
         return None, "a column op is not a row-wise node; lowered from source instead"
+    unread += divisions
     return traced, ""
 
 
@@ -164,19 +330,47 @@ def uses_identity_test(func: Callable[..., object]) -> bool:
     )
 
 
+def _unread(made: Sequence[Expr], result: Expr) -> list[Expr]:
+    """The divisions of ``made``, in the order a trace built them, that
+    ``result`` does not hold and no other one of them does."""
+    held: set[int] = set()
+
+    def note(expr: Expr) -> None:
+        if id(expr) not in held:
+            held.add(id(expr))
+            for operand in _operands(expr):
+                note(operand)
+
+    note(result)
+    out = []
+    for division in reversed(made):
+        if id(division) not in held:
+            out.append(division)
+            note(division)
+    return out
+
+
 def _transpile(
     func: Callable[..., object],
     columns: Sequence[str] | None,
     source: Mapping[str, Series],
+    assigned: list[Expr],
 ) -> tuple[Expr | None, str]:
-    """Tier 2: lower the function's own source, control flow included."""
+    """Tier 2: lower the function's own source, control flow included.
+    ``assigned`` receives the values of its assignments and of the arguments
+    of the functions it calls."""
     from ._transpile import transpile
     from .errors import DFTUtilsTranspileError
 
     int_inputs = {name: s.dtype.is_integer for name, s in source.items()}
     try:
-        expr = transpile(func, columns, int_inputs)
+        expr = transpile(func, columns, int_inputs, assigned)
         _check_columns(expr, source)
+        # A value the engine refuses, such as `x and y` of numbers, is for Python.
+        empty = _no_rows(source)
+        expr = _python_tests(expr, empty)
+        assigned[:] = [_python_tests(e, empty) for e in assigned]
+        _eval_expr(expr, empty)
     except DFTUtilsTranspileError as e:
         return None, f"not compilable: {e}"
     except trace_errors() as e:
@@ -266,14 +460,20 @@ def apply_rows(frame: DataFrame, func: Callable[..., object], what: str) -> Seri
 
     columns = frame.columns
     source = {name: _column(frame, name) for name in columns}
-    expr, reason = _trace(func, _RowTrace(columns), source)
-    if expr is not None:
-        return _eval_expr(expr, source)
-    expr, reason2 = _transpile(func, columns, source)
+    unread: list[Expr] = []
+    expr, reason = _trace(func, _RowTrace(columns), source, unread)
+    assigned: list[Expr] = []
+    lowered = expr is None
+    if lowered:
+        expr, reason = _transpile(func, columns, source, assigned)
+    if expr is not None and _divides_by_zero(
+        [expr, *unread, *assigned], source, lowered, whole_only=True
+    ):
+        expr, reason = None, _BY_ZERO
     if expr is not None:
         return _eval_expr(expr, source)
 
-    warn_fallback(what, func, reason2 or reason)
+    warn_fallback(what, func, reason)
     lists = {name: _column(frame, name).to_list() for name in columns}
     n = frame.height
     values = [func(Row({name: lists[name][i] for name in columns})) for i in range(n)]

@@ -85,6 +85,32 @@ TEST_SUITE("c_api_buffers") {
         CHECK(dftu_series_validity(col.handle(), nullptr) == bits);
     }
 
+    TEST_CASE("a bitmap with every row present is not kept") {
+        // Bits past the last row are no rows.
+        const std::uint8_t full[1] = {0x0F};
+        const std::int32_t offsets[5] = {0, 1, 2, 3, 4};
+        const Series made[] = {
+            Series::flat_i64(VALUES, 4, full),
+            Series{dftu_series_new_flat_borrowed(DFTU_TYPE_INT64, VALUES, 4,
+                                                 full, nullptr, nullptr)},
+            Series{dftu_series_new_string_borrowed(DFTU_TYPE_STRING, offsets,
+                                                   "abcd", 4, 4, full, nullptr,
+                                                   nullptr)}};
+        for (const Series& col : made) {
+            REQUIRE(col.valid());
+            CHECK(col.count() == 4);
+            CHECK(dftu_series_validity(col.handle(), nullptr) == nullptr);
+        }
+
+        const std::uint8_t first_null[1] = {0x0E};
+        const Series col = Series::flat_i64(VALUES, 4, first_null);
+        const Series present = col.slice(1, 3);
+        CHECK(present.count() == 3);
+        CHECK(dftu_series_validity(present.handle(), nullptr) == nullptr);
+        const Series sum = present + present;
+        CHECK(dftu_series_validity(sum.handle(), nullptr) == nullptr);
+    }
+
     TEST_CASE("validity is borrowed from a VIEW column and refused elsewhere") {
         ViewFixture fixture;
         Series view = view_column(fixture);
@@ -131,7 +157,7 @@ TEST_SUITE("c_api_buffers") {
 
         // Starting on a byte boundary: the bitmap is shared, so row 0 of the
         // slice is bit 0 of the caller's second byte.
-        Series aligned = parent.slice(8, 4);
+        Series aligned = parent.slice(8, 6);
         REQUIRE(aligned.valid());
         std::int64_t bit_offset = -1;
         const std::uint8_t* aligned_bits =
@@ -139,12 +165,10 @@ TEST_SUITE("c_api_buffers") {
         REQUIRE(aligned_bits != nullptr);
         CHECK(bit_offset == 0);
         CHECK(aligned_bits == parent_bits + 1);
-        for (std::int64_t i = 0; i < 4; ++i)
+        for (std::int64_t i = 0; i < 6; ++i)
             CHECK(((aligned_bits[i >> 3] >> (i & 7)) & 1) ==
                   ((parent_bits[(8 + i) >> 3] >> ((8 + i) & 7)) & 1));
-        // Those rows are all valid, yet the column keeps a bitmap: the getter
-        // reports the buffer it has, not the null count.
-        CHECK(dftu_series_null_count(aligned.handle()) == 0);
+        CHECK(dftu_series_null_count(aligned.handle()) == 2);
 
         // Starting inside a byte: the bitmap is repacked, still from bit 0.
         Series unaligned = parent.slice(3, 4);

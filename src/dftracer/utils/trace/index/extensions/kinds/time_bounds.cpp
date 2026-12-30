@@ -11,6 +11,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <system_error>
 
@@ -105,6 +106,27 @@ dstd::Result<trace::index::gzip::TimeBounds> file_time_bounds(
             std::max(bounds.max_timestamp_us, range.second);
     }
     return bounds;
+}
+
+dstd::Result<dstd::HashMap<std::uint64_t, dstd::Optional<std::uint64_t>>>
+chunk_time_minima(const trace::index::Snapshot& snapshot,
+                  const trace::index::FileRef& file, dstd::StringView path,
+                  double factor) {
+    dstd::HashMap<std::uint64_t, dstd::Optional<std::uint64_t>> out;
+    const auto read = for_each_zone(
+        snapshot, file, path, [&](std::uint64_t granule, const auto& zone) {
+            auto& first = out[granule];
+            if (!zone.min_exact() || zone.min_is_negative()) return;
+            if (factor == 1.0) first = zone.min_u64();
+            if (!first) {
+                const auto lo = zone.min_double();
+                if (lo && *lo >= 0 && *lo * factor < 0x1p64)
+                    first =
+                        static_cast<std::uint64_t>(std::round(*lo * factor));
+            }
+        });
+    if (!read) return read.error();
+    return out;
 }
 
 dstd::Result<dstd::HashMap<std::uint64_t, dstd::Pair<double, double>>>

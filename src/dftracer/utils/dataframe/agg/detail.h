@@ -177,6 +177,9 @@ std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
 inline constexpr std::size_t GROUP_KEY_BYTES = 56;
 inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
 
+/// Extra bytes when a sketch with few keys writes every bin between them.
+std::size_t agg_sketch_spill_bytes(const AggState& st);
+
 /// The part of agg_approx_bytes in the arrays that have cells for each group
 /// and in the tables that find the keys, spare capacity included.
 std::size_t agg_cell_bytes(const AggState& st);
@@ -203,9 +206,16 @@ std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs);
 /// which a state makes at its first accumulate.
 std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs);
 
+/// Heap bound per group, or per input row of a fresh fold, for the numeric
+/// sketch columns in @p values.
+std::size_t agg_numeric_sketch_bytes(const AggState& st,
+                                     dstd::Span<const Series* const> values,
+                                     bool per_row);
+
 /// The bytes a group's growing sketches of `specs` take when their stores hold
 /// all their bins: 0 for specs that keep no growing sketch.
-std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs);
+std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
+                                  dstd::Span<const Series* const> values = {});
 
 /// How many group-bys began a fold in the fixed lanes since the process
 /// began. For tests.
@@ -666,8 +676,11 @@ inline constexpr std::size_t DESERIALIZE_GROWTH = 2;
 inline constexpr std::size_t DYN_SKETCH_CELL_MIN = 56;
 
 /// The growth of a blob read back that may hold dyn sketch cells.
-inline constexpr std::size_t DYN_SKETCH_GROWTH = std::max(
-    DESERIALIZE_GROWTH, sizeof(DynSketchCell) / DYN_SKETCH_CELL_MIN + 1);
+inline constexpr std::size_t DYN_SKETCH_GROWTH =
+    std::max(DESERIALIZE_GROWTH,
+             (sizeof(DynSketchCell) + DDSketch::NEGATIVE_STORE_BYTES) /
+                     DYN_SKETCH_CELL_MIN +
+                 1);
 
 /// The fewest bytes a dyn stat cell takes in a blob, its 4-byte id, the
 /// domain byte and the compact mask. Read back, the cell holds a whole stat.

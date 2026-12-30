@@ -744,14 +744,14 @@ TEST_SUITE("View duql pipeline") {
               text(pipe("derive d = dur // 10 | distinct d | sort d")));
 
         const dataframe::DataFrame one = pipe(
-            R"(pivot name in ["read" as r, "write" as w] { n = count() })");
+            R"(select name | pivot name in ["read" as r, "write" as w] { n = count() })");
         CHECK(dstd::to_strings(one.names) ==
               dstd::Vector<dstd::String>{"r", "w"});
-        const dataframe::DataFrame plain =
-            pipe(R"(pivot name in ["read", "write"] { n = count() })");
+        const dataframe::DataFrame plain = pipe(
+            R"(select name | pivot name in ["read", "write"] { n = count() })");
         CHECK(nums(one, "r") == nums(plain, "n.read"));
         const dataframe::DataFrame two = pipe(
-            R"(pivot name in ["read" as r, "write"] { n = count(), s = sum(dur) })");
+            R"(select name, dur | pivot name in ["read" as r, "write"] { n = count(), s = sum(dur) })");
         CHECK(dstd::to_strings(two.names) ==
               dstd::Vector<dstd::String>{"n_r", "n.write", "s_r", "s.write"});
 
@@ -875,7 +875,7 @@ TEST_SUITE("View duql pipeline") {
             "unpivot ts, dur as k, v\n");
         has(dftu_utils_test::ok(
                 v.explain_duql("derive z = 1 | where any(tags, . == \"a\")")),
-            "quantify __duql_q_0 = any(tags, . == \"a\")\n");
+            "quantify [duql]q_0 = any(tags, . == \"a\")\n");
     }
 
     TEST_CASE("results do not depend on workers or checkpoint size") {
@@ -1267,6 +1267,28 @@ TEST_SUITE("View duql aggregation") {
               dstd::Vector<dstd::String>{"bucket", "cat", "n"});
         CHECK(g.num_rows() == 6 * 2);
         CHECK(fails_with("bucket 1ms | derive z = 1", {"bucket", "group"}));
+    }
+
+    TEST_CASE("a linear fill gives doubles on every route") {
+        TestEnvironment env(10);
+        const View v = view_of_lines(
+            env, {event(0, R"("v":0)", 1), event(49, R"("v":49)", 1)});
+        for (const char* plan : {"", "derive z = 1 | "})
+            for (const char* rest :
+                 {"bucket 1 fill linear", "bucket 49 fill linear",
+                  "bucket 100 fill linear"}) {
+                CAPTURE(plan);
+                CAPTURE(rest);
+                const dataframe::DataFrame f =
+                    frame(v.duql(dstd::String(plan) + rest +
+                                 " | agg { m = max(args.v), n = count() }"));
+                CHECK(f.columns[1].type() == dataframe::TypeId::Float64);
+                CHECK(f.columns[2].type() == dataframe::TypeId::Int64);
+                for (std::int64_t r = 0; r < f.num_rows() && f.num_rows() > 1;
+                     ++r)
+                    CHECK(f.columns[1].data<double>()[r] ==
+                          bnum(f, r, "bucket"));
+            }
     }
 
     TEST_CASE("fill stops at DUQL_FILL_MAX_ROWS") {
@@ -2797,7 +2819,7 @@ TEST_SUITE("View duql array indexes and lists") {
             CHECK(f.columns[static_cast<std::size_t>(bcol(f, n))].is_null(2));
         }
         CHECK(dftu_utils_test::ok(v.explain_duql("derive a = xs[i]"))
-                  .find("call __duql_c_") != dstd::String::npos);
+                  .find("call [duql]c_") != dstd::String::npos);
     }
 
     TEST_CASE("a list value") {
@@ -2891,7 +2913,7 @@ TEST_SUITE("View duql array indexes and lists") {
         CHECK(
             dftu_utils_test::ok(
                 v.explain_duql("derive s = sort(tags), j = join(tags, \",\")"))
-                .find("call __duql_c_") != dstd::String::npos);
+                .find("call [duql]c_") != dstd::String::npos);
     }
 
     TEST_CASE("each form in the scan filter and after it") {

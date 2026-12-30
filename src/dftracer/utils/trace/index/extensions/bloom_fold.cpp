@@ -427,8 +427,8 @@ std::uint64_t BloomFold::encode_bytes(const ChunkState* chunk,
         for (const auto& v : chunk->extra_values) values += v.size();
         // The statistics record and the copy its encode makes, and the
         // records of the blooms.
-        copies +=
-            2 * chunk->statistics.heap_bytes() + written_bloom_bytes(*chunk);
+        copies += 2 * chunk->statistics.heap_bytes(true) +
+                  written_bloom_bytes(*chunk);
     }
     // The chunk's own copy of the auto values' text, which assemble() makes.
     if (fields != nullptr)

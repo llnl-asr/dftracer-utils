@@ -176,6 +176,13 @@ Series bool_column(std::int64_t n, bool value) {
     return Series::flat(TypeId::Bool, bytes.data(), n);
 }
 
+// A repeated label can copy an existing null. Carry a presence bit
+// when the result's validity alone cannot identify missing rows.
+bool needs_presence(const Series& s) {
+    return s.type() == TypeId::Bool ||
+           (is_integer_number(s.type()) && s.null_count() != 0);
+}
+
 // `joined` is `original` plus the rows the other side had alone, which are
 // null: an integer column becomes Float64. A Bool column takes false in those
 // rows only (the pandas logical ops), found by `present`, a column that is
@@ -183,7 +190,8 @@ Series bool_column(std::int64_t n, bool value) {
 // already held stays null.
 Series fill_missing(Series joined, const Series& original,
                     const Series& present) {
-    if (!joined.valid() || joined.null_count() <= original.null_count())
+    if (!joined.valid() ||
+        (present.valid() ? present.null_count() : joined.null_count()) == 0)
         return joined;
     if (original.type() == TypeId::Bool)
         return bool_column(joined.length(), false)
@@ -493,13 +501,15 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     add_label_keys(la, lb, keys, left, right);
     left.names.emplace_back("va");
     left.columns.push_back(a.without_index());
-    if (a.type() == TypeId::Bool) {
+    const bool track_a = needs_presence(a);
+    const bool track_b = needs_presence(b);
+    if (track_a) {
         left.names.emplace_back("pa");
         left.columns.push_back(bool_column(a.length(), true));
     }
     right.names.emplace_back("vb");
     right.columns.push_back(b.without_index());
-    if (b.type() == TypeId::Bool) {
+    if (track_b) {
         right.names.emplace_back("pb");
         right.columns.push_back(bool_column(b.length(), true));
     }
@@ -519,11 +529,9 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
 
     std::size_t next = k;
     Series va = sorted->columns[next++].share();
-    const Series pa =
-        a.type() == TypeId::Bool ? sorted->columns[next++].share() : Series{};
+    const Series pa = track_a ? sorted->columns[next++].share() : Series{};
     Series vb = sorted->columns[next++].share();
-    const Series pb =
-        b.type() == TypeId::Bool ? sorted->columns[next++].share() : Series{};
+    const Series pb = track_b ? sorted->columns[next++].share() : Series{};
     va = fill_missing(std::move(va), a, pa);
     vb = fill_missing(std::move(vb), b, pb);
     if (!va.valid() || !vb.valid())
@@ -605,6 +613,7 @@ dstd::Result<Series> fill_rows(Series taken, dstd::Span<const std::int64_t> pos,
                                const Series& fill, dstd::StringView what) {
     if (!taken.valid())
         return invalid_argument<"{}: the rows cannot be gathered">(what);
+    if (taken.null_count() == 0) return taken;
     bool added = false;
     for (const std::int64_t p : pos)
         if (p < 0) {
@@ -665,14 +674,6 @@ dstd::Result<Series> fill_rows(Series taken, dstd::Span<const std::int64_t> pos,
     if (!out.valid())
         return invalid_argument<"{}: the fill cannot be applied">(what);
     return out;
-}
-
-// An integer column that gained nulls is Float64, as pandas.
-Series widen_gained(Series taken, const Series& original) {
-    if (!taken.valid() || !is_integer_number(taken.type()) ||
-        taken.null_count() <= original.null_count())
-        return taken;
-    return cast(taken, TypeId::Float64);
 }
 
 dstd::Vector<std::int64_t> positions_of(const Series& column) {
@@ -977,17 +978,20 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b,
     }
     dstd::Vector<dstd::StringView> views;
     for (const dstd::String& name : joined->names) views.emplace_back(name);
-    Series left = joined->left_whole
-                      ? a.without_index()
-                      : widen_gained(take(a.without_index(), joined->left), a);
-    Series right = widen_gained(take(b.without_index(), joined->right), b);
-    left = left.valid()
-               ? left.rename(a.handle()->name).with_index(views, joined->levels)
-               : Series{};
-    right =
-        right.valid()
-            ? right.rename(b.handle()->name).with_index(views, joined->levels)
-            : Series{};
+    auto gathered_left = joined->left_whole
+                             ? dstd::Result<Series>(a.without_index())
+                             : fill_rows(take(a.without_index(), joined->left),
+                                         joined->left, {}, "align");
+    if (!gathered_left)
+        return dstd::Unexpected<dstd::Error>(gathered_left.error());
+    auto gathered_right = fill_rows(take(b.without_index(), joined->right),
+                                    joined->right, {}, "align");
+    if (!gathered_right)
+        return dstd::Unexpected<dstd::Error>(gathered_right.error());
+    Series left = gathered_left->rename(a.handle()->name)
+                      .with_index(views, joined->levels);
+    Series right = gathered_right->rename(b.handle()->name)
+                       .with_index(views, joined->levels);
     if (!left.valid() || !right.valid())
         return invalid_argument<"cannot align: the rows cannot be gathered">();
     return AlignedSeries{std::move(left), std::move(right)};

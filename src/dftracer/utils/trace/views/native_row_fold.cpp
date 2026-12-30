@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
@@ -97,13 +98,15 @@ bool is_derived_agg_field(dstd::StringView sel, dstd::StringView& name) {
     return true;
 }
 
-constexpr dstd::StringView WINDOW_PREFIX = "__win:";
-constexpr dstd::StringView CLIP_PREFIX = "__clip:";
-constexpr dstd::StringView LIST_PREFIX = "__list:";
-constexpr dstd::StringView OWN_PREFIX = "__own:";
-constexpr dstd::StringView MEMBER_PREFIX = "__own_in:";
+constexpr dstd::StringView WINDOW_PREFIX = "[win]";
+constexpr dstd::StringView CLIP_PREFIX = "[clip]";
+constexpr dstd::StringView LIST_PREFIX = "[list]";
+constexpr dstd::StringView OWN_PREFIX = "[own]";
+constexpr dstd::StringView MEMBER_PREFIX = "[own_in]";
+constexpr dstd::StringView LIST_MARK_PREFIX = "[is_list]";
+constexpr dstd::StringView ITEM_MARK_PREFIX = "[is_item]";
 
-// "__list:<spec>:<path>", as list_token writes it.
+// "[list]<spec>:<path>", as list_token writes it.
 bool parse_list_sel(dstd::StringView sel, dstd::StringView& spec,
                     dstd::StringView& path) {
     if (!sel.starts_with(LIST_PREFIX)) return false;
@@ -332,21 +335,29 @@ dstd::String flat_key(dstd::StringView path) {
     return common::decode_column_key(path, true);
 }
 
+// Whether the event holds an array at `path`, a flattened key.
+bool holds_array(const PodSource& src, dstd::StringView path) {
+    if (const auto* sp = src.special(path))
+        return *sp == FoldEvent::Special::EmptyArray ||
+               *sp == FoldEvent::Special::JsonArray;
+    if (src.has(path)) return false;
+    const auto sides = src.sides(path);
+    return std::any_of(sides.begin(), sides.end(), [&](FoldEvent::Side side) {
+        return src.is_list(path, side);
+    });
+}
+
 // The array at `path` as JSON text, or nullopt when the event holds no
 // array there.
 dstd::Optional<dstd::String> array_text(
     const FoldEvent& ev, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView at) {
     const dstd::String path = flat_key(at);
-    PodSource src(ev, intern);
-    if (const auto* sp = src.special(path)) {
-        if (*sp == FoldEvent::Special::EmptyArray) return "[]";
-        if (*sp == FoldEvent::Special::JsonArray) return src.value(path);
-        return dstd::nullopt;
-    }
-    if (src.has(path)) return dstd::nullopt;
-    for (const FoldEvent::Side side : src.sides(path))
-        if (src.is_object(path, side)) return dstd::nullopt;
+    const PodSource src(ev, intern);
+    if (!holds_array(src, path)) return dstd::nullopt;
+    if (const auto* sp = src.special(path))
+        return *sp == FoldEvent::Special::EmptyArray ? dstd::String("[]")
+                                                     : src.value(path);
     // The caller parses the text, so it needs no canonical form.
     dstd::Optional<dstd::String> text = container_text(ev, intern, path);
     if (!text || text->front() != '[') return dstd::nullopt;
@@ -993,6 +1004,8 @@ bool append_json_key(const PodSource& src, dstd::String& out,
             case FoldEvent::Special::JsonArray:
             case FoldEvent::Special::JsonObject:
                 return src.append_value(out, field);
+            case FoldEvent::Special::List:
+                return false;
         }
     }
     if (src.number_typed(field)) return src.append_value(out, field);
@@ -1047,6 +1060,38 @@ dataframe::Series nullable_column(EventRows evs, dataframe::TypeId type,
     return dataframe::Series::flat(type, vals.data(),
                                    static_cast<std::int64_t>(evs.size()),
                                    vbits.empty() ? nullptr : vbits.data());
+}
+
+dataframe::Series list_mark_column(
+    EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
+    dstd::StringView at) {
+    const dstd::String path = flat_key(at);
+    return nullable_column<std::int64_t>(
+        evs, dataframe::TypeId::Int64,
+        [&](const FoldEvent& ev) -> dstd::Optional<std::int64_t> {
+            if (!holds_array(PodSource(ev, intern), path)) return dstd::nullopt;
+            return 1;
+        });
+}
+
+dataframe::Series item_mark_column(
+    EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
+    dstd::StringView at) {
+    const dstd::String path = flat_key(at);
+    const dstd::String arg = dstd::fmt<"args.{}">(path);
+    return nullable_column<std::int64_t>(
+        evs, dataframe::TypeId::Int64,
+        [&](const FoldEvent& ev) -> dstd::Optional<std::int64_t> {
+            const PodSource src(ev, intern);
+            const bool is_arg =
+                !ev.by_path && !common::has_args_prefix(path) &&
+                src.sides(path).front() != FoldEvent::Side::Root;
+            bool is_item = false;
+            each_list_parent(is_arg ? arg : path, [&](dstd::StringView p) {
+                is_item = is_item || holds_array(src, p);
+            });
+            return is_item ? dstd::Optional<std::int64_t>(1) : dstd::nullopt;
+        });
 }
 
 // One auto-discovered numeric arg as a Float64 value column for the agg
@@ -1138,7 +1183,8 @@ dataframe::Series clip_column(EventRows evs, const WindowSel& w) {
             present.push_back(true);
             continue;
         }
-        const std::uint64_t e = std::min(ev.ts + ev.dur, w.hi);
+        const std::uint64_t e =
+            std::min(dstd::bits::add_sat(ev.ts, ev.dur), w.hi);
         vals.push_back(ev.has_dur && e > s ? e - s : 0);
         present.push_back(ev.has_dur);
     }
@@ -1155,6 +1201,60 @@ bool any_hash_present(EventRows evs, std::uint32_t FoldEvent::* field) {
 }
 
 }  // namespace
+
+dataframe::Series typed_winners(const dataframe::Series& column) {
+    const auto n = static_cast<std::size_t>(column.length());
+    dstd::Vector<FoldEvent::ArgValue> values(n);
+    dstd::Vector<const FoldEvent::ArgValue*> cells(n, nullptr);
+    dstd::Vector<Scalar> bools;
+    dstd::StringIntern intern;
+    ArgKinds kinds;
+    std::size_t present = 0;
+    json::RecordParser parser;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto row = static_cast<std::int64_t>(i);
+        if (column.is_null(row)) continue;
+        const auto text = column.string_at(row);
+        simdjson::dom::element e;
+        if (parser.parse(text.data(), text.size()).get(e) != simdjson::SUCCESS)
+            return column.share();
+        using T = simdjson::dom::element_type;
+        switch (e.type()) {
+            case T::INT64:
+                values[i] = e.get_int64().value_unsafe();
+                break;
+            case T::UINT64:
+                values[i] = e.get_uint64().value_unsafe();
+                break;
+            case T::DOUBLE:
+                values[i] = e.get_double().value_unsafe();
+                break;
+            case T::STRING:
+                values[i] = intern.get_or_insert(e.get_string().value_unsafe());
+                break;
+            case T::BOOL:
+                if (present) return column.share();
+                if (bools.empty()) bools.resize(n);
+                bools[i] = scalar_of(e);
+                continue;
+            case T::NULL_VALUE:
+                continue;
+            default:
+                return column.share();
+        }
+        kinds.add(values[i]);
+        if (kinds.kind() == ArgType::Kind::Json || !bools.empty())
+            return column.share();
+        cells[i] = &values[i];
+        ++present;
+    }
+    if (!bools.empty()) return column_of(bools, 'b');
+    if (!present)
+        return dataframe::Series::nulls(dataframe::TypeId::String,
+                                        column.length());
+    return typed_arg_column(cells, kinds, CatalogForm::None, present, intern,
+                            nullptr);
+}
 
 dstd::String window_token(std::uint64_t lo, std::uint64_t hi,
                           dstd::StringView sel) {
@@ -1186,6 +1286,8 @@ dstd::StringView select_source_field(dstd::StringView sel) {
     dstd::StringView spec;
     dstd::StringView path;
     if (parse_list_sel(sel, spec, path)) return path;
+    for (const dstd::StringView mark : {LIST_MARK_PREFIX, ITEM_MARK_PREFIX})
+        if (sel.starts_with(mark)) return sel.substr(mark.size());
     dstd::StringView f;
     bool arg_only = false;
     if (is_agg_key_field(sel, f, arg_only) || is_num_arg_field(sel, f) ||
@@ -1202,6 +1304,29 @@ dstd::String own_token(dstd::StringView field) {
 
 dstd::String member_token(dstd::StringView object, dstd::StringView path) {
     return dstd::fmt<"{}{}:{}">(MEMBER_PREFIX, object.size(), path);
+}
+
+dstd::String list_mark_token(dstd::StringView path) {
+    return dstd::fmt<"{}{}{}">(OWN_PREFIX, LIST_MARK_PREFIX, path);
+}
+
+dstd::String item_mark_token(dstd::StringView path) {
+    return dstd::fmt<"{}{}{}">(OWN_PREFIX, ITEM_MARK_PREFIX, path);
+}
+
+namespace {
+
+bool is_item_mark(dstd::StringView sel) {
+    return sel.starts_with(OWN_PREFIX) &&
+           sel.substr(OWN_PREFIX.size()).starts_with(ITEM_MARK_PREFIX);
+}
+
+}  // namespace
+
+bool is_list_mark(dstd::StringView sel) {
+    return is_item_mark(sel) ||
+           (sel.starts_with(OWN_PREFIX) &&
+            sel.substr(OWN_PREFIX.size()).starts_with(LIST_MARK_PREFIX));
 }
 
 bool is_own_token(dstd::StringView sel) {
@@ -1249,6 +1374,20 @@ dstd::Vector<dstd::String> row_fold_extra_captures(
         const dstd::StringView sel =
             object.empty() ? window_inner(token) : object;
         if (is_clip_token(sel)) continue;
+        if (is_item_mark(token)) {
+            const dstd::StringView path = select_source_field(token);
+            add(path);
+            each_list_parent(path, [&](dstd::StringView parent) {
+                add(parent);
+                if (!common::has_args_prefix(parent))
+                    add(dstd::fmt<"args.{}">(parent));
+            });
+            continue;
+        }
+        if (is_list_mark(token)) {
+            add(select_source_field(token));
+            continue;
+        }
         dstd::StringView f = sel;
         dstd::StringView list_spec;
         if (parse_list_sel(sel, list_spec, f)) {
@@ -1357,6 +1496,7 @@ dataframe::TypeId row_column_type(dstd::StringView sel, bool by_path) {
         return w.rest.empty() ? dataframe::TypeId::Int64
                               : row_column_type(w.rest, by_path);
     if (parse_window_sel(sel, CLIP_PREFIX, w)) return dataframe::TypeId::Uint64;
+    if (is_list_mark(sel)) return dataframe::TypeId::Int64;
     dstd::StringView spec;
     dstd::StringView path;
     if (parse_list_sel(sel, spec, path))
@@ -1406,6 +1546,10 @@ dataframe::Series select_column(
         return arg_column(evs, id, id, intern, form, cuts,
                           mut.get_or_insert(flat_key(object)));
     }
+    if (is_item_mark(sel))
+        return item_mark_column(evs, intern, select_source_field(sel));
+    if (is_list_mark(sel))
+        return list_mark_column(evs, intern, select_source_field(sel));
     if (is_own_token(sel)) sel = window_inner(sel);
     dstd::StringView list_spec;
     dstd::StringView list_path;
@@ -1511,7 +1655,8 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
 dstd::String value_or_list_token(dstd::StringView sel, bool by_path) {
     const bool is_own = sel.starts_with(OWN_PREFIX);
     const dstd::StringView field = is_own ? window_inner(sel) : sel;
-    if (row_key_source(field, by_path).kind != RowKeySource::Kind::Arg)
+    if (is_list_mark(sel) ||
+        row_key_source(field, by_path).kind != RowKeySource::Kind::Arg)
         return dstd::String(sel);
     dstd::String token = list_token(VALUE_OR_LIST, field);
     return is_own ? own_token(token) : token;

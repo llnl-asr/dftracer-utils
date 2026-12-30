@@ -436,9 +436,9 @@ TEST_CASE("the index api reads a built index and a plugin extension") {
         REQUIRE(dftracer::utils::common::stat_input(trace, st));
         const dstd::String logical = fileio::get_logical_path(trace);
         const Freshness got = snapshot.freshness(
-            logical, stat_of(static_cast<std::uint64_t>(st.mtime), st.size));
+            logical, stat_of(static_cast<std::uint64_t>(st.mtime_ns), st.size));
         CHECK(got == Freshness::Current);
-        CHECK(snapshot.freshness(logical, stat_of(st.mtime + 1, st.size)) ==
+        CHECK(snapshot.freshness(logical, stat_of(st.mtime_ns + 1, st.size)) ==
               Freshness::Stale);
     }
 }
@@ -907,6 +907,33 @@ TEST_CASE("a FileBuild that is never committed leaves no trace") {
     CHECK_FALSE(dftu_utils_test::index_take(snapshot.file(path)).has_value());
     CHECK(take(snapshot.files()).empty());
     CHECK(snapshot.freshness(path, stat_of(1, 2)) == Freshness::Missing);
+}
+
+TEST_CASE("freshness uses the precision shared by the index and the file") {
+    OpenIndex fixture;
+    const dstd::String path = "/traces/t.pfw.gz";
+    constexpr std::uint64_t SECONDS = 1'700'000'000;
+    constexpr std::uint64_t NS = SECONDS * 1'000'000'000;
+    auto recorded = NS + 123;
+    SUBCASE("a whole-second index") { recorded = SECONDS; }
+    SUBCASE("a nanosecond index") {}
+    SUBCASE("an unsettled file") { recorded = UNSETTLED_MTIME; }
+    auto build = take(fixture.opened->build(path, stat_of(recorded, 800)));
+    put_members(build, 1);
+    REQUIRE(run(build.commit()).has_value());
+    const auto snapshot = take(fixture.opened->snapshot());
+    const auto check = [&](std::uint64_t now) {
+        return snapshot.freshness(path, stat_of(now, 800));
+    };
+    const auto want =
+        recorded == UNSETTLED_MTIME ? Freshness::Stale : Freshness::Current;
+    CHECK(check(NS + 123) == want);
+    CHECK(check(NS) == want);
+    CHECK(check(NS + 124) ==
+          (recorded == SECONDS ? Freshness::Current : Freshness::Stale));
+    CHECK(check(NS + 1'000'000'000) == Freshness::Stale);
+    CHECK(check(UNSETTLED_MTIME) == Freshness::Stale);
+    CHECK(snapshot.freshness(path, stat_of(NS + 123, 801)) == Freshness::Stale);
 }
 
 TEST_CASE("freshness reports current, stale, missing and failed") {
@@ -2117,7 +2144,7 @@ dstd::String write_bytes(const dstd::Path& path, dstd::StringView contents) {
 SourceStat stat_of_file(dstd::PathView path) {
     dftracer::utils::common::InputFileStat st;
     REQUIRE(dftracer::utils::common::stat_input(path, st));
-    return stat_of(static_cast<std::uint64_t>(st.mtime), st.size);
+    return stat_of(static_cast<std::uint64_t>(st.mtime_ns), st.size);
 }
 
 void register_traces(const Index& index, dstd::Vector<dstd::String> paths) {

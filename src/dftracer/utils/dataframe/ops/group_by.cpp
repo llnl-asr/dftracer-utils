@@ -230,7 +230,7 @@ std::size_t GroupByOp::fold_need(const Morsel& m) const {
                                              spill::child_index_bytes(rest));
     }
     return dstd::bits::add_sat(
-        spill::fold_bytes(*shape_, m.rows, pick(m, key_idx_),
+        spill::fold_bytes(base_ ? *base_ : *shape_, m.rows, pick(m, key_idx_),
                           pick(m, value_idx_), dyn_names, name_bytes),
         rest_bytes);
 }
@@ -265,10 +265,9 @@ std::size_t GroupByOp::need(dstd::Span<const Morsel> batch) const {
     // The base takes the room of a merge: a table that doubles holds its old
     // and new arrays at once, and a base that fills more of the cap would leave
     // no room to write it to disk.
-    std::size_t bytes = base_
-                            ? merge_room_bytes(agg_approx_bytes(*base_),
-                                               agg_sketch_growth_bytes(*base_))
-                            : 0;
+    // Under a hard cap the morsels fold directly into the base. Only
+    // sketches touched by incoming rows can grow, counted in fold_need.
+    std::size_t bytes = base_ ? merge_room_bytes(agg_approx_bytes(*base_)) : 0;
     double bound = base_ ? base_->float_bound : 0.0;
     for (const Morsel& m : batch) {
         const auto [growth, part_bytes] = float_sums(m);

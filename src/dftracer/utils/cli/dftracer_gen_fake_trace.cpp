@@ -7,6 +7,7 @@
 #include <dftracer/utils/domains/workload/trace_gen/fake_trace_writer.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -131,9 +132,13 @@ static coro::CoroTask<int> run_verify(dstd::Vector<dstd::Path> file_paths,
             continue;
         }
         trace::index::SourceStat source;
-        source.mtime = static_cast<std::uint64_t>(
-            fileio::get_file_modification_time(abs_path));
-        source.size = fileio::file_size_bytes(abs_path);
+        const auto info = dstd::fs::stat(abs_path);
+        if (!info) {
+            std::fprintf(stderr, "  WARN: %s\n", info.error().c_str());
+            continue;
+        }
+        source.mtime = info->mtime_ns;
+        source.size = info->size;
         const auto hash = fileio::calculate_file_hash(abs_path);
         if (!hash) {
             std::fprintf(stderr, "  WARN: %s\n", hash.error().c_str());

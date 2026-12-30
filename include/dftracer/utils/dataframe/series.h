@@ -532,7 +532,7 @@ class Series {
     /// no valid row gives sum 0, and min and max a NULL scalar (no value); the
     /// refusal of a type comes first. min, max, arg_min and arg_max skip a
     /// float NaN; only NaN gives NaN, and the first non-null row for the arg
-    /// ops.
+    /// ops. An integer sum outside its 64-bit range gives a NULL scalar.
     dstd::Result<Scalar> sum() const;
     dstd::Result<Scalar> min() const;
     dstd::Result<Scalar> max() const;
@@ -733,7 +733,9 @@ class Series {
     /// The rows that are not NaN, nulls kept; a column that is not a float is
     /// shared unchanged. An invalid Series when a float column cannot be read.
     Series drop_nans() const;
-    /// Bool mask, true where the value is present in `values`.
+    /// Bool mask, true where the value is present in `values`; two columns of
+    /// one kind of time match as times. An invalid Series for two kinds of
+    /// time.
     Series is_in(const Series& values) const;
     /// Rows sorted ascending (or descending): take(argsort(v, descending,
     /// nulls_last)). Nulls go last, or first when `nulls_last` is false.
@@ -780,8 +782,10 @@ class Series {
     /// `_` one char, `\` escapes a literal `%`/`_`/`\`).
     Series str_like(dstd::StringView pattern) const;
     Series str_len_bytes() const;  ///< Int64 per-row byte length.
-    Series str_len_chars() const;  ///< Int64 per-row UTF-8 codepoint count.
-    /// Int64 byte index of the first `needle`, or -1.
+    /// Int64 per-row UTF-8 codepoint count (the bytes of a Binary column).
+    Series str_len_chars() const;
+    /// Int64 character index of the first `needle`, or -1 (the byte index in a
+    /// Binary column).
     Series str_find(dstd::StringView needle) const;
     Series fnv1a() const;  ///< UInt64 FNV-1a 64 of each row's bytes.
     /// UInt64 parse of each row as dftracer's 16-hex-digit hash form;
@@ -790,11 +794,11 @@ class Series {
     /// String format of each UInt64/Int64 row as dftracer's 16-lowercase-hex-
     /// digit hash form; the inverse of hex64_parse.
     Series hex64_format() const;
-    Series to_lowercase() const;  ///< ASCII case fold (non-ASCII unchanged).
-    Series to_uppercase() const;  ///< ASCII case fold (non-ASCII unchanged).
-    Series str_strip() const;     ///< Trim ASCII whitespace both ends.
-    Series str_lstrip() const;    ///< Trim ASCII whitespace left.
-    Series str_rstrip() const;    ///< Trim ASCII whitespace right.
+    Series to_lowercase() const;  ///< Python's str.lower, all languages.
+    Series to_uppercase() const;  ///< Python's str.upper, all languages.
+    Series str_strip() const;     ///< Trim str.isspace characters both ends.
+    Series str_lstrip() const;    ///< Trim str.isspace characters left.
+    Series str_rstrip() const;    ///< Trim str.isspace characters right.
     /// Replace the first / all literal `pat` with `repl` (empty `pat` = no-op).
     Series str_replace(dstd::StringView pat, dstd::StringView repl) const;
     Series str_replace_all(dstd::StringView pat, dstd::StringView repl) const;
@@ -803,9 +807,11 @@ class Series {
     Series str_slice(std::int64_t start, std::int64_t length) const;
     /// Characters `[start, stop)` as Python slices (INT64_MAX `stop` = end).
     Series str_slice_stop(std::int64_t start, std::int64_t stop) const;
-    /// Pad to `width` bytes with `fill` on the left / right.
-    Series str_pad_start(std::int64_t width, char fill = ' ') const;
-    Series str_pad_end(std::int64_t width, char fill = ' ') const;
+    /// Pad to `width` characters with the one character `fill` on the left /
+    /// right. An invalid Series when `fill` is not one character (one byte for
+    /// a Binary column).
+    Series str_pad_start(std::int64_t width, dstd::StringView fill = " ") const;
+    Series str_pad_end(std::int64_t width, dstd::StringView fill = " ") const;
     /// Left-pad with '0' to `width` after an optional sign (Python zfill).
     Series str_zfill(std::int64_t width) const;
     /// Split each row on literal `sep` -> List<String> column, at most
@@ -827,20 +833,22 @@ class Series {
     Series list_get(std::int64_t index) const;
     /// Each row's List<String> joined with `sep`.
     Series list_join(dstd::StringView sep) const;
-    /// The pandas .str batch over ASCII (dataframe/c_api.h documents each):
+    /// The pandas .str batch (dataframe/c_api.h documents each):
     /// case forms by dftu_str_case, character classes by dftu_str_class.
     Series str_case(std::int32_t op) const;
     Series str_is(std::int32_t cls) const;
     Series str_count(dstd::StringView pat) const;
+    Series str_count_matches(dstd::StringView pattern) const;
     Series str_rfind(dstd::StringView needle) const;
     Series str_remove_prefix(dstd::StringView prefix) const;
     Series str_remove_suffix(dstd::StringView suffix) const;
     Series str_repeat(std::int64_t n) const;
-    Series str_center(std::int64_t width, char fill = ' ') const;
+    Series str_center(std::int64_t width, dstd::StringView fill = " ") const;
     /// Row-wise concatenation; two columns that carry row labels must carry
     /// the same ones (@ref same_labels), an invalid column otherwise.
     Series str_cat(const Series& other) const;
-    Series str_findall(dstd::StringView pattern) const;
+    /// The capture `group` (0 = the whole match) of every regex match per row.
+    Series str_findall(dstd::StringView pattern, std::int64_t group = 0) const;
     Series str_partition(dstd::StringView sep, bool from_right = false) const;
     /// Unicode normalization (dftu_norm_form), the codepoint table of
     /// `from` -> `to` (see dftu_series_str_translate) and textwrap by

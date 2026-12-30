@@ -596,6 +596,24 @@ TEST_SUITE("store api") {
         check_get(store, ns, scope, "a", "again");
     }
 
+    TEST_CASE("a batch of erases alone joins only a copy of its parameters") {
+        StoreCase c("store_api_erase_other_params", "dftu.test.eparams",
+                    "/traces/erase.pfw");
+        auto& [dir, store, ns, scope] = c;
+        const dstd::String a = "a", one = "1";
+        Batch first = store.batch(ns, scope, 1);
+        first.put(view_of(a), view_of(one));
+        REQUIRE(run(store.commit(std::move(first))).has_value());
+
+        Batch other = store.batch(ns, scope, 2);
+        other.erase(view_of(a));
+        auto refused = run(store.commit(std::move(other)));
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().is(dstd::Condition::InvalidArgument));
+        flush_store(store);
+        check_get(store, ns, scope, "a", "1");
+    }
+
     TEST_CASE("a reader sees the erases and the puts of a batch together") {
         StoreCase c("store_api_batch_erase_atomic", "dftu.test.eatomic",
                     "/traces/erase.pfw");
@@ -1344,6 +1362,29 @@ TEST_SUITE("store api") {
         // lock that its destructor takes, and this call never returned.
         REQUIRE(reopened.has_value());
         CHECK(reopened->is_current());
+    }
+
+    TEST_CASE("two opens of one root at the same time share one store") {
+        dftu_utils_test::ScopedTestDir dir("store_api_open_meanwhile");
+        static const dftu_utils_test::ScopedTestDir* root = nullptr;
+        static dstd::Optional<Store>* held = nullptr;
+        dstd::Optional<Store> meanwhile;
+        root = &dir;
+        held = &meanwhile;
+        internal::set_open_probe([] {
+            internal::set_open_probe(nullptr);
+            held->emplace(open_store(*root));
+        });
+        Store store = open_store(dir);
+        internal::set_open_probe(nullptr);
+        REQUIRE(meanwhile.has_value());
+        CHECK(store.generation() == meanwhile->generation());
+
+        const Namespace ns = register_ns(store, spec_of("dftu.test.both"));
+        const ScopeKey scope = scope_of("/traces/both.pfw");
+        put_all(store, ns, scope, {{"a", "1"}});
+        flush_store(store);
+        check_get(*meanwhile, ns, scope, "a", "1");
     }
 #endif
 }

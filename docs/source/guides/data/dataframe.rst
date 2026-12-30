@@ -162,12 +162,25 @@ Each accepts ``.over("k")`` for the group-wise form.
      - ``findall(re)`` (returns ``list<string>`` for ``.get(i)`` and ``.join(sep)``), ``extract(re, group)``, ``regex_replace(re, to)`` (supports ``$n``, ``${n}``, ``${name}``, ``$$``), ``match(re)``
 
 Values, nulls, and types match the eager ``Series.str`` methods.
-Case forms leave non-ASCII bytes unchanged, and character-class predicates fail
-on non-ASCII bytes.
+Case forms, predicates, trimming, and padding follow Python's ``str`` for the letters of all languages.
+The fill of a pad is one character of any language, and any other length raises ``TypeError``.
+A binary column follows Python's ``bytes`` instead: a character is one byte in each length, width and position, case and regex classes are ASCII, and the result is binary.
+``normalize``, ``translate`` and ``wrap`` follow the characters of a text, so they refuse a binary column.
+``find(sub)``, ``rfind(sub)``, ``index(sub)`` and ``rindex(sub)`` give a character index, as ``len()``, ``slice()`` and ``get()`` use; in a binary column it is a byte index.
+The regex classes such as ``\w`` and ``\d`` also know all languages (see :ref:`the regex rules <duql-regex-classes>`).
+Empty regex matches are those of Python's ``re`` in ``count``, ``findall``, ``extractall``, ``replace`` and ``regex_replace``; pandas on an Arrow text column can count them differently.
+
+``Series.str.contains(pat, case=False)`` and ``col("s").str.contains(pat, case=False)`` ignore the case of all letters, with the same answer for a regex and for a plain text (``regex=False``).
+They compare one letter with one letter, as pandas does for its ``str`` columns, so ``"SS"`` does not find the German sharp s (U+00DF).
+``col("s").contains(pat, case=False)`` is another method: it writes duql's ``"pat" in s``, and ``col("s").ilike(pat)`` writes ``s ilike "pat"``.
+Those two ignore the case of ASCII letters only, so that a trace scan and a DataFrame give one answer.
+The duql functions ``lower()``, ``upper()`` and ``trim()`` change only ASCII letters and whitespace.
+
+``.str.count(pat)`` and ``.str.count_matches(pat)`` count the matches of a regex; ``.str.count_matches(pat, literal=True)`` counts a text.
 ``get_dummies`` raises ``NotImplementedError``; use ``Series.str.get_dummies``.
 ``cat()`` with no ``other`` raises because whole-column join is an aggregate;
 use ``Series.str.cat``.
-``count(pat)`` keeps the aggregate ``count()`` name; use ``Series.str.count``.
+``col("s").count()`` is the aggregate; use ``col("s").str.count(pat)`` for a pattern.
 
 Behaviour of the string ops:
 
@@ -182,8 +195,8 @@ Behaviour of the string ops:
    * - ``get`` with a negative index
      - Requires a list column.
    * - ``rsplit``
-     - Scans from the left like ``split``.
-       An overlapping separator such as ``--`` in ``a---b`` splits from the left rather than from the right.
+     - Scans from the right as Python does.
+       An overlapping separator such as ``--`` in ``a---b`` gives ``a-`` and ``b``.
    * - ``startswith``, ``endswith``, ``len``, ``to_lowercase``, ``to_uppercase``, ``strip_chars``
      - The existing expression names stay unchanged.
    * - A bool

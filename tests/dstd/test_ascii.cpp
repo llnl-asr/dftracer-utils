@@ -69,6 +69,24 @@ TEST_CASE("ascii_iequals") {
     CHECK_FALSE(dstd::ascii_iequals("\xc3\x89", "\xc3\xa9"));
 }
 
+TEST_CASE("is_ascii sees a byte outside ASCII at every place") {
+    dstd::String text(80, 'a');
+    for (std::size_t start = 0; start < 8; ++start) {
+        for (std::size_t n = 0; start + n <= text.size(); ++n) {
+            CAPTURE(start);
+            CAPTURE(n);
+            const auto view = dstd::StringView(text).substr(start, n);
+            REQUIRE(dstd::is_ascii(view));
+            for (std::size_t at = 0; at < text.size(); ++at) {
+                text[at] = '\x80';
+                REQUIRE(dstd::is_ascii(view) ==
+                        (at < start || at >= start + n));
+                text[at] = 'a';
+            }
+        }
+    }
+}
+
 TEST_CASE("a UTF-8 sequence cut by the end of the text has size 0") {
     const unsigned char two[] = {0xC3, 0xA9};
     CHECK(dstd::utf8_sequence_size(two, 2) == 2);

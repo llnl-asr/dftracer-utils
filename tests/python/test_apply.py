@@ -6,12 +6,15 @@ Python with a warning naming the reason."""
 
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 
 import pytest
 
 pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame, Series, col, jit  # noqa: E402
+from dftracer.utils._apply import Row  # noqa: E402
 from dftracer.utils._jit_op import op  # noqa: E402
 
 
@@ -219,3 +222,359 @@ def test_select_expressions():
     assert _lst(s.where(s > 2, Series([7, 7, 7, 7]))) == [7, 5, 7, 9]
     with pytest.raises(ValueError):
         s.where(s > 2, Series([1.0, 2.0, 3.0, 4.0]))
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        lambda x: x // 0,
+        lambda x: x % 0,
+        lambda x: x / 0,
+        lambda x: 7 // x,
+        lambda x: 7 % x,
+        lambda x: 1 / x,
+        lambda x: 7 // x if x < 5 else 0,
+        lambda x: (x + 1) // (x - x),
+    ],
+)
+@pytest.mark.parametrize("values", [[3, 0, None], [3.0, 0.0, None]])
+def test_a_function_that_divides_by_zero_raises_as_python(func, values):
+    with pytest.raises(ZeroDivisionError):
+        Series(values).apply(func)
+
+
+def test_a_visible_def_that_divides_by_zero_raises_as_python():
+    def f(x):
+        return x // 0
+
+    for run in (Series([7]).apply, Series([7]).map):
+        with pytest.raises(ZeroDivisionError):
+            run(f)
+    assert _lst(Series([None, None]).cast("int64").apply(f)) == [None, None]
+
+
+def test_a_guarded_division_stays_in_the_engine(caplog):
+    s = Series([3, 0, None, -2])
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(s.apply(lambda x: 7 // x if x != 0 else -1)) == [2, -1, None, -4]
+        assert _lst(s.apply(lambda x: 7 // x if x else -1)) == [2, -1, None, -4]
+        assert _lst(s.apply(lambda x: -1 if x == 0 else 7 % x)) == [1, -1, None, -1]
+    assert caplog.records == []
+
+
+def test_a_row_function_that_divides_whole_numbers_by_zero_raises_as_python():
+    df = DataFrame({"a": [7, 8], "b": [2, 0]})
+    for func in (lambda r: r["a"] // r["b"], lambda r: r["a"] % r["b"], lambda r: r["a"] // 0):
+        with pytest.raises(ZeroDivisionError):
+            df.apply(func, axis=1)
+    guarded = df.apply(lambda r: r["a"] // r["b"] if r["b"] else -1, axis=1)
+    assert _lst(guarded) == [3, -1]
+
+
+def test_a_jit_function_and_an_expression_keep_a_null_by_zero():
+    @jit.series
+    def f(x):
+        return x // 0
+
+    s = Series([7, None])
+    assert _lst(s.apply(f)) == [None, None]
+    assert _lst((col("x") // 0).apply(DataFrame({"x": s}))) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1, 0, None, -3],
+        [1.5, 0.0, -0.0, float("nan")],
+        ["a", "", None],
+        [True, False, None],
+    ],
+)
+def test_a_condition_that_is_a_value_reads_as_python_reads_it(values):
+    def f(v):
+        return 1 if v else 0
+
+    def g(v):
+        return 1 if not v else 0
+
+    s = Series(values)
+    for func in (f, g):
+        want = [None if v is None else func(v) for v in values]
+        assert _lst(s.apply(func)) == want
+
+
+def _apply_both(frame, func, caplog, *, engine):
+    """The answer or the error type of ``func`` per row, as Python gives it,
+    and whether the engine ran it."""
+    names = frame.columns
+    rows = [Row(dict(zip(names, r))) for r in zip(*(frame[c].to_list() for c in names))]
+
+    def outcome(run):
+        try:
+            return run()
+        except ZeroDivisionError:
+            return "by zero"
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        got = outcome(lambda: _lst(frame.apply(func, axis=1)))
+    assert got == outcome(lambda: [func(r) for r in rows])
+    assert (caplog.records == []) == engine
+
+
+SKIPPED_RIGHT_SIDES = [
+    lambda v: (v.x != 0 and 7 // v.x > 1) or 1 // (v.y + 1) > 0,
+    lambda v: v.x != 0 and 7 // v.x > 1,
+    lambda v: v.x == 0 or 7 // v.x > 1,
+    lambda v: not (v.x == 0 or 7 % v.x > 1),
+    lambda v: not (v.x != 0) or 7 // v.x > 1,
+    lambda v: v.x != 0 and (v.y == 0 or 7 // v.y > v.x // v.x),
+    lambda v: 1 if v.x != 0 and v.y // v.x == 0 else 2,
+    lambda v: v.x > 0 and v.y > 0 and v.y // v.x > 0,
+]
+RUN_RIGHT_SIDES = [
+    lambda v: v.x == 0 and 7 // v.x > 1,
+    lambda v: v.x != 0 or 7 // v.x > 1,
+    lambda v: not (v.x != 0) and 7 // v.x > 1,
+    lambda v: (v.x != 0 and 7 // v.x > 1) or 1 // v.y > 0,
+    lambda v: 7 // v.x > 1 and v.x != 0,
+]
+
+
+@pytest.mark.parametrize("func", SKIPPED_RIGHT_SIDES)
+def test_a_right_side_that_python_skips_stays_in_the_engine(func, caplog):
+    _apply_both(DataFrame({"x": [0, 2, 0], "y": [0, 0, 5]}), func, caplog, engine=True)
+
+
+@pytest.mark.parametrize("func", RUN_RIGHT_SIDES)
+def test_a_right_side_that_python_runs_raises_by_zero(func, caplog):
+    _apply_both(DataFrame({"x": [0, 2, 0], "y": [0, 0, 5]}), func, caplog, engine=False)
+
+
+def test_a_missing_left_side_skips_as_python_reads_none(caplog):
+    frame = DataFrame({"x": Series([None, 1]), "y": [0, 3]})
+    for func in (
+        lambda v: v.x != 0 and 7 // v.y > 1,
+        lambda v: v.x == 0 or 7 // v.y > 1,
+        lambda v: not (v.x == 0) and 7 // v.y > 1,
+    ):
+        with pytest.raises(ZeroDivisionError):
+            frame.apply(func, axis=1)
+    kept = frame.apply(lambda v: 1 if v.x == 0 and 7 // v.y > 1 else 2, axis=1)
+    assert _lst(kept) == [2, 2]
+    assert _lst(frame.apply(lambda v: 1 if v.x != 0 or 7 // v.y > 1 else 2, axis=1))[1] == 1
+
+
+def test_a_series_function_skips_the_right_side_as_python(caplog):
+    s = Series([0, 2, None])
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(s.apply(lambda v: v != 0 and 7 // v > 1)) == [False, True, None]
+        assert _lst(s.apply(lambda v: v == 0 or 7 / v > 1)) == [True, True, None]
+    assert caplog.records == []
+    with pytest.raises(ZeroDivisionError):
+        s.apply(lambda v: v == 0 and 7 // v > 1)
+    with pytest.raises(ZeroDivisionError):
+        s.apply(lambda v: (v != 0) & (7 // v > 1))
+
+
+def test_an_assignment_that_divides_by_zero_raises_though_no_branch_reads_it(caplog):
+    def always(v):
+        a = 7 // v
+        return a if v != 0 else 0
+
+    def guarded(v):
+        if v != 0:
+            a = 7 // v
+            return a
+        b = v + 1
+        return b
+
+    with pytest.raises(ZeroDivisionError):
+        Series([0, 2]).apply(always)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(Series([0, 2]).apply(guarded)) == [1, 3]
+        assert _lst(Series([1, 2]).apply(always)) == [7, 3]
+    assert caplog.records == []
+
+
+def _constant_divisor(v):
+    a = 2
+    return v // a
+
+
+def _constant_dividend(v):
+    a = 7
+    return a // v
+
+
+def _constants_of_constants(v):
+    a = 2
+    b = a + 1
+    return (v + b) % -a
+
+
+def _constant_test(v):
+    a = 2
+    return 1 if a == v or 7 // v > 1 else 0
+
+
+def _constant_zero_not_reached(v):
+    a = 0
+    return v // a if v > 5 else v
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        _constant_divisor,
+        _constant_dividend,
+        _constants_of_constants,
+        _constant_test,
+        _constant_zero_not_reached,
+    ],
+)
+def test_a_constant_name_divides_in_the_engine(func, caplog):
+    def row(r):
+        return func(r.v)
+
+    values = [1, 2, 5]
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(Series(values).apply(func)) == [func(v) for v in values]
+        assert _lst(DataFrame({"v": values}).apply(row, axis=1)) == [func(v) for v in values]
+    assert caplog.records == []
+
+
+def test_an_assigned_division_that_no_line_reads_raises_as_python(caplog):
+    def by_row(v):
+        a = 7 // v  # noqa: F841
+        return v + 1
+
+    def by_constant(v):
+        a = 0
+        b = 7 / a  # noqa: F841
+        return v
+
+    def of_frame(r):
+        a = 7 // r.v  # noqa: F841
+        return r.v + 1
+
+    for func, s in ((by_row, Series([0, 1])), (by_constant, Series([1, 2]))):
+        with pytest.raises(ZeroDivisionError):
+            s.apply(func)
+    with pytest.raises(ZeroDivisionError):
+        DataFrame({"v": [0, 1]}).apply(of_frame, axis=1)
+    assert _lst(Series([None, None], dtype="int64").apply(by_constant)) == [None, None]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(Series([1, 2]).apply(by_row)) == [2, 3]
+    assert caplog.records == []
+
+
+_ROOT = PurePosixPath("/data")
+_SCALE = 2.0
+
+
+def test_an_assigned_division_of_constants_or_floats_stays_a_trace(caplog):
+    def path_and_ratio(r):
+        path = _ROOT / "a"
+        return 1 / r.x if path.name else 0
+
+    def root(v):
+        a = v / _SCALE
+        return a.sqrt()
+
+    def annotated(r):
+        a: float = r.x / _SCALE
+        return a + 1.0
+
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(DataFrame({"x": [0, 2]}).apply(path_and_ratio, axis=1)) == [math.inf, 0.5]
+        assert _lst(Series([8.0, 2.0]).apply(root)) == [2.0, 1.0]
+        assert _lst(DataFrame({"x": Series([None, 2])}).apply(annotated, axis=1)) == [None, 2.0]
+    assert caplog.records == []
+
+
+def _alone_on_a_line(v):
+    7 // v
+    return v + 1
+
+
+def _in_an_unread_item(v):
+    return (7 // v, v + 1)[1]
+
+
+def _in_a_called_function(v):
+    return _alone_on_a_line(v)
+
+
+def _second(a, b):
+    return b
+
+
+def _in_an_unread_argument(v):
+    return _second(7 // v, v // 2)
+
+
+@pytest.mark.parametrize(
+    "func", [_alone_on_a_line, _in_an_unread_item, _in_a_called_function, _in_an_unread_argument]
+)
+def test_a_division_that_the_result_does_not_hold_raises_by_zero(func):
+    with pytest.raises(ZeroDivisionError):
+        Series([0, 2]).apply(func)
+    with pytest.raises(ZeroDivisionError):
+        DataFrame({"v": [0, 2]}).apply(lambda r: func(r.v), axis=1)
+    assert _lst(Series([1, 2]).apply(func)) == [func(1), func(2)]
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        lambda v: _second(7 // v, v) if v != 0 else 0,
+        lambda v: v != 0 and _second(7 // v, v) > 1,
+        lambda v: v == 0 or _second(7 // v, v) > 1,
+        lambda v: False and _second(7 // v, v) > 1,
+        lambda v: True or _second(7 // v, v) > 1,
+    ],
+)
+def test_an_unread_argument_of_a_call_python_skips_stays_in_the_engine(func, caplog):
+    with caplog.at_level(logging.WARNING, logger="dftracer.utils"):
+        assert _lst(Series([0, 1, 2]).apply(func)) == [func(v) for v in (0, 1, 2)]
+    assert caplog.records == []
+
+
+def test_constants_that_divide_by_zero_raise_only_when_a_row_runs():
+    def remainder(v):
+        a, b = 7, 0
+        return a % b
+
+    with pytest.raises(ZeroDivisionError):
+        Series([1]).apply(remainder)
+    assert _lst(Series([None, None], dtype="int64").apply(remainder)) == [None, None]
+
+
+def test_a_division_over_another_frame_is_no_part_of_the_function():
+    other = DataFrame({"a": [6], "b": [2]})
+    out = Series([0, 1]).apply(lambda v: v + other.eval("a / b")[0])
+    assert _lst(out) == [3.0, 4.0]
+
+
+def test_the_divisions_of_a_nested_or_parallel_apply_stay_apart():
+    def inner(v):
+        a = 7 // v  # noqa: F841
+        return v + 1
+
+    def outer(v):
+        with pytest.raises(ZeroDivisionError):
+            Series([0]).apply(inner)
+        return v + 1
+
+    assert _lst(Series([0, 2]).apply(outer)) == [1, 3]
+
+    def run(_):
+        with pytest.raises(ZeroDivisionError):
+            Series([0, 2]).apply(inner)
+        return _lst(Series([1, 2]).apply(inner))
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(run, range(64))) == [[2, 3]] * 64

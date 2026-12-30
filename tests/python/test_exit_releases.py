@@ -142,21 +142,26 @@ def test_exit_with_a_running_index_build_that_reports_progress(
         '{"id":%d,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":%d,"dur":5,"ph":"X","args":{}}\n'
     )
     text = "[\n" + "".join(event % (i, i * 10) for i in range(2_000)) + "]\n"
-    traces = [tmp_path / f"t{i}.pfw.gz" for i in range(24)]
-    for trace in traces:
-        trace.write_bytes(gzip.compress(text.encode()))
-    seen = []
-    # The number of calls moves the moment of the exit in the build.
-    for calls in (1, 5, 16):
-        r = subprocess.run(
-            [sys.executable, "-I", "-c", _INDEX_BUILD]
-            + [str(tmp_path / f"index{calls}"), str(calls), pause, *map(str, traces)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert r.returncode == 0, r.stderr
-        seen += r.stdout.split()
+    data = gzip.compress(text.encode())
+    seen: list[str] = []
+    # A slow machine can wake the main thread after the build, so more files follow.
+    for count in (24, 96, 384):
+        if "running" in seen:
+            break
+        traces = [tmp_path / f"t{i}.pfw.gz" for i in range(count)]
+        for trace in traces:
+            trace.write_bytes(data)
+        # The number of calls moves the moment of the exit in the build.
+        for calls in (1, 5, 16):
+            r = subprocess.run(
+                [sys.executable, "-I", "-c", _INDEX_BUILD]
+                + [str(tmp_path / f"index{count}_{calls}"), str(calls), pause, *map(str, traces)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert r.returncode == 0, r.stderr
+            seen += r.stdout.split()
     assert "failed" not in seen, seen
     assert "running" in seen, seen
 

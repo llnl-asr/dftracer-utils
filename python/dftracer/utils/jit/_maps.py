@@ -996,5 +996,6 @@ def each_batch(fn: Callable[..., None]) -> EachBatch:
     masks, ``s[mask]``, ``where``, ``abs``, ``clip``, ``isnull``,
     ``isna``, ``fill_null``) whose reductions (``sum``, ``min``, ``max``, ``count``,
     ``mean``) fold into scalar state fields or key-less ``jit.map``
-    descriptors; annotate ``df`` as :class:`Frame`."""
+    descriptors. Annotate ``df`` as :class:`Frame`. An integer column sum
+    outside its 64-bit range stops the plugin with a sum overflow error."""
     return EachBatch(fn)

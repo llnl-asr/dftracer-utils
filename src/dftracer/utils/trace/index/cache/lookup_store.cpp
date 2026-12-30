@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/syntax/tree.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/cache/lookup_store.h>
@@ -55,6 +56,7 @@ dstd::Optional<std::uint64_t> lookup_signature(
     };
     add(side_text);
     add(DFTRACER_UTILS_DUQL_VERSION_STRING);
+    add(duql::TEXT_RULES);
     add(dstd::to_string(plan.record_schema->params_hash()));
     PlanSnapshots snaps;
     for (const auto* f : files_by_path(plan)) {
@@ -64,7 +66,7 @@ dstd::Optional<std::uint64_t> lookup_signature(
         const dstd::String logical = fileio::get_logical_path(f->file_path);
         common::InputFileStat now;
         dftracer::utils::common::stat_input(f->file_path, now);
-        const SourceStat now_stat{static_cast<std::uint64_t>(now.mtime),
+        const SourceStat now_stat{static_cast<std::uint64_t>(now.mtime_ns),
                                   now.size};
         if (snapshot.freshness(logical, now_stat) !=
             trace::index::Freshness::Current)

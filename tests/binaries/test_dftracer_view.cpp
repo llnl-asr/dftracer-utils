@@ -38,6 +38,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 
 // ============================================================================
@@ -391,6 +392,26 @@ TEST_SUITE("DFTracerView") {
                      dstd::String(v.env.dir().str())}) != 0);
     }
 
+    TEST_CASE(
+        "constant groups write null shape values in tables and counters") {
+        ViewCase v;
+        if (!v.ready()) return;
+        const auto gz = v.gz_trace([](dftu_utils_test::FileOut& out) {
+            for (int i = 1; i <= 4; ++i)
+                out << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
+                    << i << R"(,"dur":1})" << "\n";
+        });
+        for (bool counters : {false, true}) {
+            dstd::Vector<dstd::String> args = {gz, "--group-by", "cat", "--agg",
+                                               "skew:dur,kurt:dur"};
+            if (counters) args.push_back("--counters");
+            dstd::String out;
+            REQUIRE(v.capture(std::move(args), out) == 0);
+            CHECK(out.find(R"("skew_dur":null)") != dstd::String::npos);
+            CHECK(out.find(R"("kurt_dur":null)") != dstd::String::npos);
+        }
+    }
+
     TEST_CASE("output to file") {
         ViewCase v;
         if (!v.ready()) return;
@@ -667,6 +688,16 @@ TEST_SUITE("DFTracerView") {
 
         CHECK(v.run({dstd::String(gz.str()), "-q", q}) != 0);
         CHECK(v.run({dstd::String(gz.str()), "-q", q, "--param", "n"}) != 0);
+    }
+
+    TEST_CASE("--explain builds no index") {
+        ViewCase v;
+        if (!v.ready()) return;
+        const dstd::Path gz = v.trace();
+        const auto plan = v.query(
+            gz.str(), "derive x = dur * 2 | select x | sort x", {"--explain"});
+        CHECK(plan.find("sort_by") != dstd::String::npos);
+        CHECK_FALSE(dstd::fs::exists(v.env.dir() / ".dftindex").value());
     }
 
     TEST_CASE("--query runs a semi-join, an arrow and a lookup") {
@@ -977,6 +1008,11 @@ TEST_SUITE("DFTracerView JSON cell printer") {
             flat_series<double>(dataframe::TypeId::Float64, {1.5, -2.25, 3.0});
         CHECK(cell(f64, 0) == "1.500000");
         CHECK(cell(f64, 2) == "3");
+        constexpr double INF = std::numeric_limits<double>::infinity();
+        auto infinities =
+            flat_series<double>(dataframe::TypeId::Float64, {INF, -INF});
+        CHECK(cell(infinities, 0) == "9e999");
+        CHECK(cell(infinities, 1) == "-9e999");
     }
 
     TEST_CASE("Float16 promotes to float32 before printing") {

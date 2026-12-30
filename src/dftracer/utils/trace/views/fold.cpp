@@ -51,6 +51,128 @@
 
 namespace dftracer::utils::trace::views::detail {
 
+template <class Fn>
+void FlatKeyGuard::each_present(const FoldEvent& ev, Fn&& fn) const {
+    if (keys_ != Keys::Leaves) {
+        for (std::size_t i = 0; i < present_args_; ++i)
+            fn(Present{ev.args[i].first, false});
+        for (std::size_t i = 0; i < present_specials_; ++i)
+            if (ev.specials[i].side == FoldEvent::Side::Args)
+                fn(Present{ev.specials[i].key, false});
+    }
+    if (keys_ != Keys::Values)
+        for (std::size_t i = leaf_base_; i < present_leaves_; ++i)
+            fn(Present{ev.schema_leaves[i].first, i < listed_leaves_});
+    for (const std::uint32_t id : empty_) fn(Present{id, false});
+}
+
+void FlatKeyGuard::activate(const FoldEvent& ev) {
+    active_ = true;
+    present_args_ = ev.args.size();
+    present_specials_ = ev.specials.size();
+    present_leaves_ = ev.schema_leaves.size();
+    at_.clear();
+    noted_.clear();
+    noted_steps_.clear();
+    fast_ = log_valid_ && intern_->identity() == log_intern_;
+    if (!fast_) return;
+    std::size_t k = 0;
+    each_present(ev, [&](const Present& p) {
+        fast_ = fast_ && k < log_present_.size() && log_present_[k] == p;
+        ++k;
+    });
+    fast_ = fast_ && k == log_present_.size();
+}
+
+// The values this record took from the log are the first ones it noted.
+void FlatKeyGuard::leave_log() {
+    fast_ = false;
+    noted_.assign(log_.begin(), log_.begin() + at_.size());
+    const std::size_t steps =
+        noted_.empty() ? 0 : noted_.back().steps_at + noted_.back().steps;
+    noted_steps_.assign(log_steps_.begin(), log_steps_.begin() + steps);
+}
+
+void FlatKeyGuard::add_owner(dstd::StringView key,
+                             dstd::Span<const Step> steps) {
+    owners_.add(key);
+    // A dot in a member name ends no step.
+    std::size_t covered = 0;
+    for (std::size_t at = 0; at < key.size(); ++at) {
+        if (key[at] != '.') continue;
+        while (covered < steps.size() && steps[covered].end <= at) ++covered;
+        if (covered == steps.size() || steps[covered].begin > at)
+            owners_.step(at);
+    }
+    owners_.step(key.size());
+}
+
+void FlatKeyGuard::settle(FoldEvent& ev, bool own_leaves) {
+    if (fast_ && at_.size() < log_.size()) leave_log();
+    if (!fast_) judge(ev);
+    for (const std::size_t place : log_lost_)
+        lost_.push_back({place, at_[place].leaf});
+    if (!lost_.empty()) drop_lost(ev, own_leaves);
+}
+
+// Finds the places that lose, and makes this record the log.
+void FlatKeyGuard::judge(const FoldEvent& ev) {
+    owners_.clear();
+    log_present_.clear();
+    each_present(ev, [&](const Present& p) {
+        const dstd::StringView key = intern_->resolve(p.id);
+        log_present_.push_back(p);
+        if (!p.is_listed) return add_owner(key, {});
+        // Another walk listed this leaf, and its steps below the first name
+        // are not known. It owns only what is sure.
+        owners_.add(key);
+        const std::size_t dot = key.find('.');
+        if (dot != dstd::StringView::npos) owners_.step(dot);
+        owners_.step(key.size());
+    });
+    for (const Noted& n : noted_)
+        add_owner(
+            intern_->resolve(n.id),
+            dstd::Span<const Step>(noted_steps_.data() + n.steps_at, n.steps));
+    const std::size_t present = log_present_.size();
+    log_lost_.clear();
+    for (const std::size_t entry : owners_.settle())
+        if (entry >= present) log_lost_.push_back(entry - present);
+    std::sort(log_lost_.begin(), log_lost_.end());
+    log_.swap(noted_);
+    log_steps_.swap(noted_steps_);
+    log_intern_ = intern_->identity();
+    log_valid_ = true;
+}
+
+void FlatKeyGuard::drop_lost(FoldEvent& ev, bool own_leaves) {
+    constexpr std::uint32_t NO_ID = dstd::StringIntern::NO_ID;
+    for (const Lost& l : lost_) {
+        if (own_leaves && l.leaf < ev.schema_leaves.size())
+            ev.schema_leaves[l.leaf].first = NO_ID;
+        if (keys_ == Keys::Leaves) continue;
+        const At& from = at_[l.place];
+        const bool is_last = l.place + 1 == at_.size();
+        const At to = is_last ? At{ev.args.size(), ev.specials.size(), NONE}
+                              : at_[l.place + 1];
+        for (std::size_t i = from.arg; i < to.arg; ++i)
+            ev.args[i].first = NO_ID;
+        for (std::size_t i = from.special; i < to.special; ++i)
+            ev.specials[i].key = NO_ID;
+    }
+    const auto erase = [](auto& list, auto&& is_lost) {
+        list.resize(static_cast<std::size_t>(
+            std::remove_if(list.begin(), list.end(), is_lost) - list.begin()));
+    };
+    if (own_leaves)
+        erase(ev.schema_leaves,
+              [](const FoldEvent::SchemaLeaf& s) { return s.first == NO_ID; });
+    if (keys_ == Keys::Leaves) return;
+    erase(ev.args, [](const FoldEvent::Arg& a) { return a.first == NO_ID; });
+    erase(ev.specials,
+          [](const FoldEvent::SpecialValue& s) { return s.key == NO_ID; });
+}
+
 void DynamicPrune::exclude_file(dstd::PathView file_path) {
     std::lock_guard<std::mutex> lk(mu_);
     excluded_files_.insert(file_path);
@@ -714,6 +836,9 @@ std::size_t enter_index(dstd::String& path, std::size_t index) {
     return base;
 }
 
+void nested_arg(const NestedWalk& w, dstd::StringView path,
+                simdjson::dom::element v, std::size_t member);
+
 // Walk `v` to every scalar, null or empty container below it, each to `Leaf`
 // with its dotted path (a.b.c, a.0.b); `path` is a reused buffer with the
 // member's path, and its last `member` bytes name the member that holds `v`.
@@ -747,6 +872,11 @@ void walk_nested(const NestedWalk& w, dstd::String& path,
     simdjson::dom::array arr;
     if (v.get_array().get(arr) == simdjson::SUCCESS && arr.size() > 0) {
         const std::size_t mark = step ? keys->enter(path, member) : 0;
+        if constexpr (Leaf == nested_arg) {
+            const std::uint32_t id = w.leaf_id(path);
+            if (keys) keys->note(w.ev, id);
+            w.ev.specials.push_back({id, FoldEvent::Special::List});
+        }
         std::size_t i = 0;
         for (auto el : arr) {
             const std::size_t base = enter_index(path, i++);
@@ -767,8 +897,10 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void schema_leaf(const NestedWalk& w,
                                                      std::size_t member) {
     if (path.empty()) return;
     const std::uint32_t id = intern_leaf_path(w.intern, path);
-    if (w.keys && !w.keys->admit_member(w.ev, id, path, member)) return;
-    if (w.keys) w.keys->note_leaf(w.ev.schema_leaves.size());
+    if (w.keys) {
+        w.keys->note_member(w.ev, id, path, member);
+        w.keys->note_leaf(w.ev.schema_leaves.size());
+    }
     w.ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
 }
 
@@ -779,12 +911,13 @@ FlatKeyGuard& flat_leaf_guard() {
     return guard;
 }
 
-// The leaf of the top-level scalar member `key`, at `id`, unless `keys` keeps
-// another value of its flattened key.
+// The leaf of the top-level scalar member `key`, at `id`.
 void top_leaf(FoldEvent& ev, FlatKeyGuard* keys, std::uint32_t id,
               dstd::StringView key, simdjson::dom::element v) {
-    if (keys && !keys->admit_member(ev, id, key, key.size())) return;
-    if (keys) keys->note_leaf(ev.schema_leaves.size());
+    if (keys) {
+        keys->note_member(ev, id, key, key.size());
+        keys->note_leaf(ev.schema_leaves.size());
+    }
     ev.schema_leaves.emplace_back(id, leaf_type_tag(v));
 }
 
@@ -855,7 +988,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void append_arg_leaf(
     simdjson::dom::element v, Ids& ids, DecodeHints* leaves,
     FlatKeyGuard* keys = nullptr,
     std::size_t member = FlatKeyGuard::NO_MEMBER) {
-    if (keys && !keys->admit_member(ev, key_id, key, member)) return;
+    if (keys) keys->note_member(ev, key_id, key, member);
     append_scalar_arg(ev.args, ev.specials, key_id, v, ids);
     if (!leaves) return;
     if (keys) keys->note_leaf(ev.schema_leaves.size());
@@ -928,7 +1061,20 @@ struct JsonNode {
     dstd::Map<dstd::String, JsonNode, std::less<>> kids;
     dstd::String leaf;
     bool is_leaf = false;
+    bool is_list = false;
 };
+
+JsonNode* find_node(JsonNode& root, dstd::StringView rel) {
+    JsonNode* n = &root;
+    for (std::size_t start = 0; start != dstd::StringView::npos;) {
+        const std::size_t dot = rel.find('.', start);
+        const auto it = n->kids.find(rel.substr(start, dot - start));
+        if (it == n->kids.end()) return nullptr;
+        n = &it->second;
+        start = dot == dstd::StringView::npos ? dot : dot + 1;
+    }
+    return n;
+}
 
 void insert_leaf(JsonNode& root, dstd::StringView rel, dstd::String text) {
     JsonNode* n = &root;
@@ -949,16 +1095,15 @@ void insert_leaf(JsonNode& root, dstd::StringView rel, dstd::String text) {
     n->leaf = std::move(text);
 }
 
-// Members keyed 0..n-1 form an array unless `is_object`, anything else an
-// object. The keys are distinct canonical indexes, so each item slot is set
-// once.
-void put_node(dstd::String& out, const JsonNode& n, bool is_object = false) {
+// The members 0..n-1 of a list form an array, anything else an object. The
+// keys are distinct canonical indexes, so each item slot is set once.
+void put_node(dstd::String& out, const JsonNode& n) {
     if (n.is_leaf) {
         out += n.leaf;
         return;
     }
     dstd::Vector<const JsonNode*> items(n.kids.size(), nullptr);
-    bool is_array = !is_object;
+    bool is_array = n.is_list;
     for (const auto& [k, kid] : n.kids) {
         std::size_t at = 0;
         if (!is_array || !json::detail::read_digit_key(k, at) ||
@@ -1020,6 +1165,7 @@ dstd::StringView special_json(FoldEvent::Special s) {
             return "{}";
         case FoldEvent::Special::JsonArray:
         case FoldEvent::Special::JsonObject:
+        case FoldEvent::Special::List:
             break;
     }
     return "null";
@@ -1063,15 +1209,22 @@ dstd::Optional<dstd::String> container_text(
                 insert_leaf(root, *r, arg_json(v, intern));
         for (const auto& s : ev.specials)
             // Of a capture, a list or object is there item by item.
-            if (s.side == side && !(side != Side::Args && is_json_text(s.kind)))
+            if (s.side == side && s.kind != FoldEvent::Special::List &&
+                !(side != Side::Args && is_json_text(s.kind)))
                 if (const auto r = rel(s.key))
                     insert_leaf(root, *r,
                                 dstd::String(is_json_text(s.kind)
                                                  ? json_text(ev, intern, s.key)
                                                  : special_json(s.kind)));
         if (root.kids.empty()) continue;
+        root.is_list = src.is_list(path, side);
+        for (const auto& s : ev.specials)
+            if (s.side == side && s.kind == FoldEvent::Special::List)
+                if (const auto r = rel(s.key))
+                    if (JsonNode* list = find_node(root, *r))
+                        list->is_list = true;
         dstd::String text;
-        put_node(text, root, src.is_object(path, side));
+        put_node(text, root);
         return text;
     }
     return dstd::nullopt;
@@ -1145,7 +1298,7 @@ void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
         FlatKeyGuard* const keys =
             decltype(guarded)::value ? &flat_key_guard() : nullptr;
         ClashScan* const meet = keys ? nullptr : &scan;
-        if (keys) keys->clear(intern);
+        if (keys) keys->clear(intern, ev);
         bool dotted = false;
         NameBits bits;
         SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
@@ -1616,7 +1769,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void walk_dom_args(
         return ids.get_or_insert(key);
     };
     ClashScan* const meet = keys ? nullptr : &scan;
-    if (keys) keys->clear(intern);
+    if (keys) keys->clear(intern, ev);
     SiblingNames* const siblings = keys ? &sibling_names() : nullptr;
     const std::size_t first = siblings ? siblings->open() : 0;
     std::size_t pos = 0;
@@ -1793,7 +1946,7 @@ class OnDemandReader {
             scratch_->deferred_steps.clear();
             scratch_->deferred_names.clear();
             scratch_->deferred_begins.clear();
-            leaf_keys().clear(plain_.intern, FlatKeyGuard::Keys::Leaves);
+            leaf_keys().clear(plain_.intern, ev_, FlatKeyGuard::Keys::Leaves);
         }
         for (auto member : object) {
             simdjson::ondemand::field field;
@@ -2042,7 +2195,8 @@ class OnDemandReader {
             if (!flatten<Walk::Plain>(found, type)) return false;
             // An empty container has its special already.
             if (out_->specials.size() != from + 1 ||
-                out_->specials[from].key != key_id)
+                out_->specials[from].key != key_id ||
+                out_->specials[from].kind == FoldEvent::Special::List)
                 out_->specials.push_back(
                     {key_id, type == OnDemandType::array
                                  ? FoldEvent::Special::JsonArray
@@ -2393,7 +2547,7 @@ class OnDemandReader {
         back_to(mark);
         if (object.reset().error()) return false;
         keys_ = &flat_key_guard();
-        keys_->clear(plain_.intern);
+        keys_->clear(plain_.intern, *out_);
         const bool ok = read_arg_members<Walk::Guarded>(object);
         keys_->finish(*out_, walk_);
         if (!walk_)
@@ -2532,11 +2686,9 @@ class OnDemandReader {
                 } else {
                     const std::uint32_t id = key_id(pos, *key);
                     std::uint8_t tag;
-                    const bool in = admit<W>(id);
-                    if (!(in ? read_scalar(id, v, type, ids_, tag)
-                             : value_tag(v, type, tag)))
-                        return false;
-                    if (in) note_leaf(id, *key, tag);
+                    note<W>(id);
+                    if (!read_scalar(id, v, type, ids_, tag)) return false;
+                    note_leaf(id, *key, tag);
                 }
                 leave_guard(keys, mark);
             } else if (schema_ && !enumerate_arg(*key, v, type)) {
@@ -2751,7 +2903,7 @@ class OnDemandReader {
         const bool args_listed = walk_ && args_walked_;
         // The leaves the args walk listed hold their keys too, so a top-level
         // `args.a` loses to the arg `a`.
-        leaf_keys().clear(plain_.intern, FlatKeyGuard::Keys::Leaves);
+        leaf_keys().clear(plain_.intern, ev_, FlatKeyGuard::Keys::Leaves);
         for (const auto& leaf : scratch_->deferred) {
             if (leaf.in_args && args_listed) continue;
             std::uint32_t id;
@@ -2773,13 +2925,11 @@ class OnDemandReader {
             } else {
                 id = intern_leaf_path(plain_.intern, leaf.key);
             }
-            // One leaf per flattened key, of the value a decode keeps.
-            if (!leaf_keys().admit_at(
-                    ev_, id,
-                    dstd::Span<const FlatKeyGuard::Step>(
-                        scratch_->deferred_steps.data() + leaf.steps_at,
-                        leaf.steps)))
-                continue;
+            leaf_keys().note_at(
+                ev_, id,
+                dstd::Span<const FlatKeyGuard::Step>(
+                    scratch_->deferred_steps.data() + leaf.steps_at,
+                    leaf.steps));
             leaf_keys().note_leaf(ev_.schema_leaves.size());
             ev_.schema_leaves.emplace_back(id, leaf.tag);
         }
@@ -2830,6 +2980,11 @@ class OnDemandReader {
             if (container.get_array().get(array)) return false;
             std::size_t index = 0;
             for (auto element : array) {
+                if (!any) {
+                    const std::uint32_t id = nested_id();
+                    note<W>(id);
+                    out_->specials.push_back({id, FoldEvent::Special::List});
+                }
                 any = true;
                 OnDemandValue v;
                 if (element.get(v)) return false;
@@ -2840,7 +2995,7 @@ class OnDemandReader {
         }
         if (!any) {
             const std::uint32_t id = plain_.get_or_insert(path_);
-            if (!admit<W>(id)) return true;
+            note<W>(id);
             out_->specials.push_back(
                 {id, type == OnDemandType::object
                          ? FoldEvent::Special::EmptyObject
@@ -2863,11 +3018,9 @@ class OnDemandReader {
         }
         const std::uint32_t id = nested_id();
         std::uint8_t tag;
-        const bool in = admit<W>(id);
-        if (!(in ? read_scalar(id, v, type, plain_, tag)
-                 : value_tag(v, type, tag)))
-            return false;
-        if (in) note_leaf(id, path_, tag);
+        note<W>(id);
+        if (!read_scalar(id, v, type, plain_, tag)) return false;
+        note_leaf(id, path_, tag);
         return true;
     }
 
@@ -2880,15 +3033,14 @@ class OnDemandReader {
             [&](dstd::StringView k) { return plain_.get_or_insert(k); });
     }
 
-    // Whether the leaf at `id` goes into the event, as the DOM form keeps one
-    // value per flattened key of the args it decodes.
+    // Notes the value or list at `id`, whose entries come next.
     template <Walk W>
-    bool admit(std::uint32_t id) {
-        return W != Walk::Guarded || admit_guarded(id);
+    void note(std::uint32_t id) {
+        if constexpr (W == Walk::Guarded) note_guarded(id);
     }
 
-    DFTRACER_UTILS_NOINLINE bool admit_guarded(std::uint32_t id) {
-        return keys_->admit(*out_, id);
+    DFTRACER_UTILS_NOINLINE void note_guarded(std::uint32_t id) {
+        keys_->note(*out_, id);
     }
 
     // A container below the depth limit stays under its path as its JSON text.
@@ -2896,7 +3048,7 @@ class OnDemandReader {
     bool keep_raw(OnDemandValue& v, OnDemandType type) {
         const std::uint32_t id = plain_.get_or_insert(path_);
         const char* const token = v.raw_json_token().data();
-        if (!admit<W>(id)) return true;
+        note<W>(id);
         out_->args.emplace_back(
             id,
             plain_.get_or_insert(json::detail::value_extent(dstd::StringView(
@@ -3134,8 +3286,10 @@ namespace {
 enum class RoleEffect : std::uint8_t { Ts, Dur, Pid, Tid, Name, Unconverted };
 
 struct RoleEffectAt {
-    std::uint32_t id;
+    // FlatKeyGuard::last() of the value, and what it set the field to.
+    std::size_t place;
     RoleEffect what;
+    std::uint64_t value;
 };
 
 dstd::Vector<RoleEffectAt>& role_effects() {
@@ -3210,21 +3364,27 @@ struct LeafDecode {
         return key_at(hints->path_key_at, leaf_at++, path, resolve);
     }
 
-    // Whether the value at `id` is kept: one per flattened key. A value that
-    // loses takes back the roles it set.
-    bool admit(std::uint32_t id) { return !keys || admit_guarded(id); }
-
-    // admit() with the guard, out of line so the walk with no guard stays
-    // small.
-    DFTRACER_UTILS_NOINLINE bool admit_guarded(std::uint32_t id) {
-        const std::size_t lost = keys->lost().size();
-        const bool in = keys->admit(ev, id);
-        if (keys->lost().size() != lost && !effects->empty())
-            take_back(keys->lost().subspan(lost));
-        return in;
+    // Notes the value or list at `id`, whose entries come next.
+    void note(std::uint32_t id) {
+        if (keys) note_guarded(id);
     }
 
-    // The schema leaf of the value admit() let in last.
+    // note() with the guard, out of line so the walk with no guard stays
+    // small.
+    DFTRACER_UTILS_NOINLINE void note_guarded(std::uint32_t id) {
+        keys->note(ev, id);
+    }
+
+    // Notes the value at `path`, of which the walk reads only the wanted paths
+    // below it, or nothing.
+    void note_partial(dstd::StringView path) {
+        if (!keys || path.empty()) return;
+        const std::uint32_t id = intern.get_or_insert(path);
+        keys->note(ev, id);
+        keys->hold_empty(id);
+    }
+
+    // The schema leaf of the value noted last.
     void leaf(std::uint32_t id, std::uint8_t tag) {
         if (!schema) return;
         if (keys) keys->note_leaf(ev.schema_leaves.size());
@@ -3236,43 +3396,84 @@ struct LeafDecode {
         if (schema) leaf(id, leaf_type_tag(v));
     }
 
-    // What bind_leaf set from the value at `id`.
-    void note_effect(std::uint32_t id, RoleEffect what) {
-        if (keys) effects->push_back({id, what});
+    // What bind_leaf set from the value noted last.
+    void note_effect(RoleEffect what) {
+        if (keys) effects->push_back({keys->last(), what, role(what)});
     }
 
-    // The value at `id` that admit() let in last left nothing in `args`.
+    // The value at `id`, noted last, left nothing in `args`.
     void hold_empty(std::uint32_t id) {
         if (keys) keys->hold_empty(id);
     }
 
-    void take_back(dstd::Span<const FlatKeyGuard::Lost> lost) {
-        for (const auto& l : lost)
-            for (auto& e : *effects) {
-                if (e.id != l.id) continue;
-                switch (e.what) {
-                    case RoleEffect::Ts:
-                        ev.ts = 0;
-                        break;
-                    case RoleEffect::Dur:
-                        ev.dur = 0;
-                        ev.has_dur = false;
-                        break;
-                    case RoleEffect::Pid:
-                        ev.pid = 0;
-                        break;
-                    case RoleEffect::Tid:
-                        ev.tid = 0;
-                        break;
-                    case RoleEffect::Name:
-                        ev.name_id = dftracer::utils::dstd::StringIntern::NO_ID;
-                        break;
-                    case RoleEffect::Unconverted:
-                        --ev.unconverted;
-                        break;
-                }
-                e.id = dftracer::utils::dstd::StringIntern::NO_ID;
-            }
+    std::uint64_t role(RoleEffect what) const {
+        switch (what) {
+            case RoleEffect::Ts:
+                return ev.ts;
+            case RoleEffect::Dur:
+                return ev.dur;
+            case RoleEffect::Pid:
+                return ev.pid;
+            case RoleEffect::Tid:
+                return ev.tid;
+            case RoleEffect::Name:
+                return ev.name_id;
+            case RoleEffect::Unconverted:
+                break;
+        }
+        return 0;
+    }
+
+    void set_role(RoleEffect what, std::uint64_t value) {
+        switch (what) {
+            case RoleEffect::Ts:
+                ev.ts = value;
+                break;
+            case RoleEffect::Dur:
+                ev.dur = value;
+                break;
+            case RoleEffect::Pid:
+                ev.pid = value;
+                break;
+            case RoleEffect::Tid:
+                ev.tid = value;
+                break;
+            case RoleEffect::Name:
+                ev.name_id = static_cast<std::uint32_t>(value);
+                break;
+            case RoleEffect::Unconverted:
+                break;
+        }
+    }
+
+    // Takes back what the values that lost set, once the guard has settled the
+    // record: a role then holds the value of the last field that stays.
+    void take_back() {
+        if (!keys || keys->lost().empty() || effects->empty()) return;
+        const auto is_lost = [&](const RoleEffectAt& e) {
+            const auto lost = keys->lost();
+            const auto at =
+                std::lower_bound(lost.begin(), lost.end(), e.place,
+                                 [](const auto& l, std::size_t place) {
+                                     return l.place < place;
+                                 });
+            return at != lost.end() && at->place == e.place;
+        };
+        for (const auto& e : *effects) {
+            if (!is_lost(e)) continue;
+            if (e.what == RoleEffect::Unconverted) --ev.unconverted;
+            if (e.what == RoleEffect::Ts) ev.has_time_role = false;
+            if (e.what == RoleEffect::Dur) ev.has_dur = false;
+            set_role(e.what, e.what == RoleEffect::Name
+                                 ? dstd::StringIntern::NO_ID
+                                 : std::uint64_t{0});
+        }
+        for (const auto& e : *effects) {
+            if (is_lost(e)) continue;
+            if (e.what == RoleEffect::Ts) ev.has_time_role = true;
+            if (e.what == RoleEffect::Dur) ev.has_dur = true;
+            set_role(e.what, e.value);
+        }
     }
 
     // A path reached through a dotted member name does not end a walk with
@@ -3447,7 +3648,6 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
     dstd::Optional<duql::Number> text_num;
     if (v.kind == K::String && (f.type == trace::index::FieldType::Int ||
                                 f.type == trace::index::FieldType::Float ||
-                                f.role == trace::index::Role::Time ||
                                 f.role == trace::index::Role::Duration))
         text_num = duql::parse_number(v.text);
     // An integer wider than 64 bits holds its digits and fits only a float.
@@ -3459,7 +3659,7 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
         if (v.kind == K::Null) return;
         d.hold_empty(id);
         ++d.ev.unconverted;
-        d.note_effect(id, RoleEffect::Unconverted);
+        d.note_effect(RoleEffect::Unconverted);
     };
     // False when `n` is not a whole number.
     auto as_int = [&](const duql::Number& n) {
@@ -3473,14 +3673,33 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
             return false;
         return true;
     };
+    // A time range reads the raw value. Converting the selected column can
+    // turn text into a number or drop a fractional number from an int field.
+    if (f.role == trace::index::Role::Time && numeric) {
+        const auto unit = f.unit.value_or(trace::index::TimeUnit::Us);
+        const double us = *num * trace::index::micros_per(unit);
+        const bool raw = unit == trace::index::TimeUnit::Us;
+        if (is_role_time(f.type, false, us, raw && v.kind == K::Uint)) {
+            if (raw && v.kind == K::Uint) {
+                d.ev.ts = v.u;
+            } else {
+                d.ev.ts = raw && v.kind == K::Int
+                              ? static_cast<std::uint64_t>(v.i)
+                              : static_cast<std::uint64_t>(std::round(us));
+            }
+            d.ev.has_time_role = true;
+            d.note_effect(RoleEffect::Ts);
+        }
+    }
     // An ISO-8601 time is its microseconds once decoded.
     if (f.role == trace::index::Role::Time &&
         f.type == trace::index::FieldType::String && v.kind == K::String) {
         if (const auto us = trace::index::iso8601_micros(v.text)) {
             d.ev.args.emplace_back(id, *us);
-            if (*us >= 0) {
+            if (is_role_time(f.type, true, static_cast<double>(*us))) {
                 d.ev.ts = static_cast<std::uint64_t>(*us);
-                d.note_effect(id, RoleEffect::Ts);
+                d.ev.has_time_role = true;
+                d.note_effect(RoleEffect::Ts);
             }
         } else {
             d.hold_empty(id);
@@ -3532,31 +3751,22 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
             }
             break;
     }
-    if (!num && text_num)
-        num = std::visit([](auto x) { return static_cast<double>(x); },
-                         *text_num);
-    dstd::Optional<double> micros;
-    if (num)
-        micros = trace::index::micros_per(
-                     f.unit.value_or(trace::index::TimeUnit::Us)) *
-                 *num;
-    const bool fits = micros && *micros >= 0 && *micros < 0x1p64;
     switch (f.role) {
         case trace::index::Role::None:
-            break;
         case trace::index::Role::Time:
-            if (fits) {
-                d.ev.ts = static_cast<std::uint64_t>(std::round(*micros));
-                d.note_effect(id, RoleEffect::Ts);
-            }
             break;
-        case trace::index::Role::Duration:
-            if (fits) {
-                d.ev.dur = static_cast<std::uint64_t>(std::round(*micros));
+        case trace::index::Role::Duration: {
+            if (!num) break;
+            const double micros = trace::index::micros_per(f.unit.value_or(
+                                      trace::index::TimeUnit::Us)) *
+                                  *num;
+            if (micros >= 0 && micros < 0x1p64) {
+                d.ev.dur = static_cast<std::uint64_t>(std::round(micros));
                 d.ev.has_dur = true;
-                d.note_effect(id, RoleEffect::Dur);
+                d.note_effect(RoleEffect::Dur);
             }
             break;
+        }
         case trace::index::Role::Entity:
         case trace::index::Role::Lane: {
             if (d.ev.args.empty() || d.ev.args.back().first != id) break;
@@ -3571,7 +3781,7 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
                     trace::index::entity_id(d.intern.resolve(*sid)));
             const bool entity = f.role == trace::index::Role::Entity;
             (entity ? d.ev.pid : d.ev.tid) = lane;
-            d.note_effect(id, entity ? RoleEffect::Pid : RoleEffect::Tid);
+            d.note_effect(entity ? RoleEffect::Pid : RoleEffect::Tid);
             break;
         }
         case trace::index::Role::Name:
@@ -3579,7 +3789,7 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
                 if (const auto* sid =
                         std::get_if<std::uint32_t>(&d.ev.args.back().second)) {
                     d.ev.name_id = *sid;
-                    d.note_effect(id, RoleEffect::Name);
+                    d.note_effect(RoleEffect::Name);
                 }
             break;
     }
@@ -3604,9 +3814,9 @@ bool LeafDecode::below(dstd::StringView path) const {
     return wanted_below(*paths, path);
 }
 
-// What capture_json did: the path is no json field, a repeated key kept the
-// value out, or the text is in the record.
-enum class Captured : std::uint8_t { No, Refused, Held };
+// What capture_json did: the path is no json field, or the text is in the
+// record.
+enum class Captured : std::uint8_t { No, Held };
 
 // A declared json field at an object or array: its canonical text, keyed by
 // the field's path; the leaves below are decoded as well.
@@ -3614,7 +3824,7 @@ Captured capture_json(dstd::StringView path, simdjson::dom::element v,
                       LeafDecode& d) {
     if (!d.json_field(path)) return Captured::No;
     const std::uint32_t id = d.intern.get_or_insert(path);
-    if (!d.admit(id)) return Captured::Refused;
+    d.note(id);
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
     d.ev.args.emplace_back(id, d.intern.get_or_insert(text));
@@ -3628,10 +3838,9 @@ Captured capture_json(dstd::StringView path, simdjson::dom::element v,
 // a declared json field holds already.
 void collapse(dstd::StringView path, simdjson::dom::element v, LeafDecode& d,
               Captured captured) {
-    if (captured == Captured::Refused) return;
     const std::uint32_t id = d.intern.get_or_insert(path);
     if (captured == Captured::Held) return d.leaf(id, v);
-    if (!d.admit(id)) return;
+    d.note(id);
     d.leaf(id, v);
     dstd::String text;
     dftracer::utils::json::append_canonical_json(text, v);
@@ -3646,7 +3855,7 @@ void note_empty(dstd::StringView path, simdjson::dom::element v,
                 LeafDecode& d) {
     if (path.empty() || (d.paths && !d.listed(path))) return;
     const std::uint32_t id = d.intern.get_or_insert(path);
-    if (!d.admit(id)) return;
+    d.note(id);
     d.leaf(id, empty_tag(v.is_array()));
     d.ev.specials.push_back({id, v.is_array()
                                      ? FoldEvent::Special::EmptyArray
@@ -3677,6 +3886,8 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
         d.reach(*listed);
         return;
     }
+    if constexpr (GUARDED)
+        if (d.paths && !root && d.below(path)) d.note_partial(path);
     simdjson::dom::object obj;
     if (v.get_object().get(obj) == simdjson::SUCCESS) {
         if (obj.size() == 0) return root ? void() : note_empty(path, v, d);
@@ -3725,6 +3936,11 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
         if (d.paths && !root && !d.below(path)) return;
         if (d.max_children && !path.empty() && arr.size() > d.max_children)
             return collapse(path, v, d, captured);
+        if (!d.paths && !path.empty()) {
+            const std::uint32_t id = d.intern.get_or_insert(path);
+            d.note(id);
+            d.ev.specials.push_back({id, FoldEvent::Special::List});
+        }
         std::size_t i = 0;
         for (auto el : arr) {
             const std::size_t base = path.size();
@@ -3746,7 +3962,7 @@ void decode_leaves(dstd::String& path, simdjson::dom::element v, LeafDecode& d,
     }
     const std::uint32_t id = d.path_id(
         path, [&](dstd::StringView k) { return d.intern.get_or_insert(k); });
-    if (!d.admit(id)) return;
+    d.note(id);
     d.leaf(id, v);
     if (!v.is_null() && d.never_indexed(path)) return;
     if (v.is_null()) {
@@ -3859,7 +4075,7 @@ LeafDecode make_leaf_decode(FoldEvent& ev, dstd::StringIntern& intern,
     d.effects = &role_effects();
     d.effects->clear();
     d.keys = &flat_key_guard();
-    d.keys->clear(intern, FlatKeyGuard::Keys::Both, &ev);
+    d.keys->clear(intern, ev, FlatKeyGuard::Keys::Both);
     return d;
 }
 
@@ -3986,6 +4202,11 @@ class PathReader {
         bool any = false;
         std::size_t i = 0;
         for (auto element : array) {
+            if (!any && !d_.paths && !path_.empty()) {
+                const std::uint32_t id = ids_.get_or_insert(path_);
+                d_.note(id);
+                d_.ev.specials.push_back({id, FoldEvent::Special::List});
+            }
             any = true;
             OnDemandValue child;
             if (element.get(child)) return false;
@@ -4273,6 +4494,7 @@ class PathReader {
             return ok;
         }
         if (d_.paths && !d_.below(at_)) return true;
+        if (d_.paths) d_.note_partial(at_);
         ++d_.reads;
         if (depth_ >= MAX_READ_DEPTH) {
             const char* const at = v.raw_json_token().data();
@@ -4325,7 +4547,7 @@ class PathReader {
     Captured capture_json(dstd::StringView start, bool is_array) {
         if (!d_.json_field(at_)) return Captured::No;
         const std::uint32_t id = ids_.get_or_insert(at_);
-        if (!d_.admit(id)) return Captured::Refused;
+        d_.note(id);
         const dstd::String text = canonical_text(start);
         d_.ev.args.emplace_back(id, ids_.get_or_insert(text));
         d_.ev.specials.push_back({id, is_array
@@ -4340,9 +4562,8 @@ class PathReader {
     bool collapse(dstd::StringView start, bool is_array, Captured captured,
                   bool raw = false) {
         using dftracer::utils::trace::index::store::PathType;
-        if (captured == Captured::Refused) return true;
         const std::uint32_t id = ids_.get_or_insert(at_);
-        if (captured == Captured::No && !d_.admit(id)) return true;
+        if (captured == Captured::No) d_.note(id);
         d_.leaf(id, static_cast<std::uint8_t>(is_array ? PathType::Array
                                                        : PathType::Object));
         if (captured == Captured::Held) return true;
@@ -4360,7 +4581,7 @@ class PathReader {
     void note_empty(bool is_array) {
         if (at_.empty() || (d_.paths && !d_.listed(at_))) return;
         const std::uint32_t id = ids_.get_or_insert(at_);
-        if (!d_.admit(id)) return;
+        d_.note(id);
         d_.leaf(id, empty_tag(is_array));
         d_.ev.specials.push_back({id, is_array
                                           ? FoldEvent::Special::EmptyArray
@@ -4372,7 +4593,10 @@ class PathReader {
         std::size_t pos = 0;
         if (d_.paths) {
             const auto at = d_.listed(at_);
-            if (!at) return true;
+            if (!at) {
+                if (d_.keys && d_.below(at_)) d_.note_partial(at_);
+                return true;
+            }
             ++d_.reads;
             pos = *at;
             d_.reach(pos);
@@ -4381,7 +4605,7 @@ class PathReader {
         if (!read_leaf(v, type, arena_, scalar)) return false;
         const std::uint32_t id = d_.path_id(
             at_, [&](dstd::StringView k) { return ids_.get_or_insert(k); });
-        if (!d_.admit(id)) return true;
+        d_.note(id);
         if (d_.schema) d_.leaf(id, leaf_tag(scalar));
         const bool null = scalar.kind == Leaf::Kind::Null;
         if (!null && d_.never_indexed(at_)) return true;
@@ -4440,7 +4664,10 @@ DFTRACER_UTILS_ALWAYS_INLINE inline PathRead decode_by_path(
     path.clear();
     if (!read(d, path)) return PathRead::Done;
     if (clash && clash->found) return PathRead::Clash;
-    if (d.keys) d.keys->finish(ev);
+    if (d.keys) {
+        d.keys->finish(ev);
+        d.take_back();
+    }
     if (hints) hints->args = ev.args.size();
     return PathRead::Done;
 }
@@ -4582,7 +4809,7 @@ void capture_schema_leaves(FoldEvent& ev, simdjson::dom::element root,
     ev.schema_leaves.resize(mark);
     trace::internal::parse_walks::guard_walk();
     FlatKeyGuard& keys = flat_leaf_guard();
-    keys.clear(intern, FlatKeyGuard::Keys::Leaves);
+    keys.clear(intern, ev, FlatKeyGuard::Keys::Leaves);
     capture_leaves(ev, obj, intern, skip_args, hints, &keys, nullptr);
     keys.finish(ev);
 }
@@ -4779,7 +5006,7 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
         bool dotted = false;
         bool* const seen = leaf_keys ? nullptr : &dotted;
         ClashScan* const meet = leaf_keys ? nullptr : &scan;
-        if (leaf_keys) leaf_keys->clear(intern, FlatKeyGuard::Keys::Leaves);
+        if (leaf_keys) leaf_keys->clear(intern, ev, FlatKeyGuard::Keys::Leaves);
         NameBits bits;
         SiblingNames* const siblings = leaf_keys ? &sibling_names() : nullptr;
         const std::size_t first = siblings ? siblings->open() : 0;

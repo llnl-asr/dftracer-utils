@@ -134,6 +134,11 @@ std::size_t page_class_size(std::size_t cls) noexcept;
 /// The small class that serves @p size at @p align, as page_allocate picks it.
 std::size_t page_class_for(std::size_t size, std::size_t align) noexcept;
 
+/// Bytes per small block in a full span, including its header and page tails.
+/// Requires size <= SMALL_MAX and align <= SMALL_MAX_ALIGN.
+std::size_t page_small_block_bytes(std::size_t size,
+                                   std::size_t align) noexcept;
+
 }  // namespace dftracer::utils::memory::detail
 
 #endif  // DFTRACER_UTILS_MEMORY_HEAP_PAGE_H

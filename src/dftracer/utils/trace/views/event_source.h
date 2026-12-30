@@ -364,12 +364,11 @@ class PodSource {
                        : dstd::Span<const Side>(ALL + 1, 2);
     }
 
-    /// Whether `side` captured an object at `field`, whose number keys are no
-    /// list items.
-    bool is_object(dstd::StringView field, FoldEvent::Side side) const {
-        const auto* v =
-            find_special(ev_, intern_lookup(below_args(field)), side);
-        return v && *v == FoldEvent::Special::JsonObject;
+    /// Whether the array at `field` is on `side`. The number keys of an object
+    /// are no list items.
+    bool is_list(dstd::StringView field, FoldEvent::Side side) const {
+        return !ev_.specials.empty() &&
+               holds_list(ev_, intern_lookup(below_args(field)), side);
     }
 
     template <class F>
@@ -524,6 +523,7 @@ inline duql::Cell special_cell(FoldEvent::Special s) {
             return duql::Cell::json("{}", false);
         case FoldEvent::Special::JsonArray:
         case FoldEvent::Special::JsonObject:
+        case FoldEvent::Special::List:
             break;
     }
     return duql::Cell::null();
@@ -591,7 +591,7 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
             return &position;
         };
         for (const FoldEvent::Side side : src.sides(path)) {
-            if (src.is_object(path, side)) continue;
+            if (!src.is_list(path, side)) continue;
             for (const auto& [key, value] : values_of(ev, side)) {
                 const dstd::String* slot = at(intern.resolve(key));
                 if (!slot) continue;
@@ -607,7 +607,8 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
             }
             for (const auto& s : ev.specials) {
                 if (s.side != side || s.kind == FoldEvent::Special::JsonArray ||
-                    s.kind == FoldEvent::Special::JsonObject)
+                    s.kind == FoldEvent::Special::JsonObject ||
+                    s.kind == FoldEvent::Special::List)
                     continue;
                 if (const dstd::String* slot = at(intern.resolve(s.key)))
                     scratch[*slot] = special_cell(s.kind);

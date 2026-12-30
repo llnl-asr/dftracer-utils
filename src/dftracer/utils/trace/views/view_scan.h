@@ -137,6 +137,9 @@ enum class TraceRole : std::uint8_t { Time, Duration };
 dstd::Result<void> require_role(const ViewPlan& plan, dstd::StringView op,
                                 TraceRole role = TraceRole::Time);
 
+// Bind lookups for a filter or expression that runs outside the scan query.
+dstd::Result<void> bind_lookups(const dstd::SharedPtr<const BuildStep>& step);
+
 // Fold the phase selector into the query: Events -> ph=="X", Counters ->
 // ph=="C", Any -> no constraint. ANDed with any user filter and, for a plan
 // with a build step, the key sets that step gives, which runs it: call it

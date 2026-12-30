@@ -82,6 +82,8 @@ LazyFrame unique_except(const LazyFrame& lf, dstd::Vector<dstd::String> skip);
 // The plan's leaf source.
 const dstd::SharedPtr<const Source>& plan_source(const LazyFrame& lf);
 
+LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget);
+
 /// `inner`, the plan that a builder puts inside one of `budget`, with the reads
 /// of its source kept to that budget: the first look at the columns of a trace
 /// can scan it whole. It sets no budget of its own, so a later budget of the

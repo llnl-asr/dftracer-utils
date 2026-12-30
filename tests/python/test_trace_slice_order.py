@@ -31,6 +31,12 @@ def lookup():
 def F():
     return dftu.DataFrame({"args.k": [-1]}).lazy()
 total = len(L().collect())
+view = dftu.trace.TraceViewer(paths, index_dir=index)
+values = view.duql("select args.k").collect()["args.k"].to_list()
+assert values == list(range(total))
+lookup_ties = ("lookup (from data | select pid, t = ts, v = args.k) on pid asof ts == t backward "
+               "| select v")
+assert view.duql(lookup_ties).collect()["v"].to_list() == list(range(total - total // len(paths), total)) * len(paths)
 def ks(p):
     return p.collect()["args.k"].to_list()
 out = {

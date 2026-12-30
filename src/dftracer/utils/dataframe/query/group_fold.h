@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_QUERY_GROUP_FOLD_H
 
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -75,7 +76,6 @@ class GroupFold {
     dstd::Result<dataframe::DataFrame> finish(dstd::Vector<dstd::String> names);
 
    private:
-    struct Ord;
     struct Arg;
     using Sketch = dataframe::MergeSketch;
 
@@ -112,6 +112,7 @@ class GroupFold {
     dstd::Vector<std::int64_t> part_rows_;
     dstd::Vector<dstd::Vector<dstd::Vector<std::int64_t>>> members_;
     dstd::Vector<dstd::Vector<Arg>> args_;
+    dstd::Vector<dataframe::JoinedColumn> arg_types_;
     dstd::Vector<dstd::Vector<dstd::UniquePtr<Sketch>>> sketches_;
 };
 

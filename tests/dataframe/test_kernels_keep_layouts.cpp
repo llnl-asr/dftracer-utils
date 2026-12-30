@@ -239,6 +239,7 @@ const Pred PREDS[] = {
 const Pred INT_PREDS[] = {
     {"find", dftu_series_str_find, "name"},
     {"count", dftu_series_str_count, "e"},
+    {"count_matches", dftu_series_str_count_matches, "[ae]"},
 };
 
 const dftu_cmp_op CMP_OPS[] = {DFTU_CMP_EQ, DFTU_CMP_NE, DFTU_CMP_LT,
@@ -3827,4 +3828,21 @@ TEST_CASE("a sparse filter counts a column's uses through a selection base") {
         DataFrame out = filter_raw(df, mask, positions, 1);
         CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
     }
+}
+
+TEST_CASE("a narrow integer sum can exceed its 64-bit result") {
+    constexpr std::int64_t N = (std::int64_t{1} << 32) + 2;
+    constexpr auto MAX = std::numeric_limits<std::uint32_t>::max();
+    const Series one = Series::flat(TypeId::Uint32, &MAX, 1);
+    const Series repeated = constant_of(one, N, false);
+    const auto total = repeated.sum();
+    REQUIRE(total.has_value());
+    CHECK(total->tag() == DFTU_SCALAR_TAG_NULL);
+    CHECK(dftu_utils_test::ok(repeated.mean()) == static_cast<double>(MAX));
+}
+
+TEST_CASE("the sum of a null integer constant is zero") {
+    const std::int64_t value = 42;
+    const Series empty = constant_of(Series::flat_i64(&value, 1), 1, true);
+    CHECK(dftu_utils_test::ok(empty.sum()).i64() == 0);
 }

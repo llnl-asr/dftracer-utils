@@ -12,8 +12,9 @@ import pytest
 
 import dftracer.utils as dft
 
-# 1 MiB stays in cache, so two threads do not share memory bandwidth.
-ROWS = 131_072
+# 512 KiB stays in cache, so two threads do not share memory bandwidth. More
+# rows would go to the pool, which both threads share.
+ROWS = 65_536
 LIMIT = 1.5
 
 

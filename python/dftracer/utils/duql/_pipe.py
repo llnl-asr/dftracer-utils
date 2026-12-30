@@ -137,7 +137,8 @@ class Pipe:
         """The macro ``def name(params) = body;`` before the query. A ``Pipe``
         body without a source defines a pipeline macro."""
         head = f"{name}({', '.join(params)})" if params else name
-        text = body.inline() if isinstance(body, Pipe) else value_text(body)
+        # A field such as `sort` at the start would read as a stage.
+        text = body.inline() if isinstance(body, Pipe) else f"({value_text(body)})"
         return self._decl(f"def {head} = {text}")
 
     def where(self, condition: Col | Expr) -> Pipe:

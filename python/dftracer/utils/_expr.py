@@ -34,6 +34,7 @@ import copy
 import datetime
 import math
 import typing
+from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -49,6 +50,7 @@ from typing import (
     Sequence,
     TypeVar,
     Union,
+    cast,
     overload,
 )
 
@@ -67,6 +69,7 @@ from ._enums import (
 from ._series import (
     NormForm,
     Series,
+    any_case_regex,
     norm_form_code,
     require_utf8,
     translate_pairs,
@@ -82,6 +85,28 @@ if TYPE_CHECKING:
 _R = TypeVar("_R")
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
+
+# The list of the trace that runs in this context; None outside a trace.
+_divisions: ContextVar[list[Expr] | None] = ContextVar("dftracer_utils_divisions", default=None)
+
+
+@contextlib.contextmanager
+def record_divisions() -> Generator[list[Expr], None, None]:
+    """The list that receives each division expression built inside the block,
+    in the order they are built. A nested block has a list of its own."""
+    made: list[Expr] = []
+    token = _divisions.set(made)
+    try:
+        yield made
+    finally:
+        _divisions.reset(token)
+
+
+def _recorded(division: Expr) -> Expr:
+    made = _divisions.get()
+    if made is not None:
+        made.append(division)
+    return division
 
 
 # SPDX-License-Identifier: MIT
@@ -203,6 +228,8 @@ _STR_MAP_CODES = {
     "capitalize": 5,
     "title": 6,
     "swapcase": 7,
+    "casefold": 8,
+    "ascii_lower": 9,
 }
 
 
@@ -484,23 +511,22 @@ class Expr(_Namespaces):
             first, second = (other, self) if reverse else (self, other)
             return ColumnOpNode(first, ColumnOp(f"dftu.series.{name}", second))
         if isinstance(other, bool) or not isinstance(other, (int, float)):
-            shown = name.split("_or_zero")[0]
-            raise TypeError(f"{shown}: expected a column expr or a number, got {other!r}")
+            raise TypeError(f"{name}: expected a column expr or a number, got {other!r}")
         return ColumnOpNode(
             self, ColumnOp(f"dftu.series.{name}_scalar", None, other, 1 if reverse else 0)
         )
 
     def __floordiv__(self, other: object) -> Expr:
-        return self._series_arith("floordiv_or_zero", other)
+        return _recorded(self._series_arith("floordiv", other))
 
     def __rfloordiv__(self, other: object) -> Expr:
-        return self._series_arith("floordiv_or_zero", other, True)
+        return _recorded(self._series_arith("floordiv", other, True))
 
     def __mod__(self, other: object) -> Expr:
-        return self._series_arith("mod_or_zero", other)
+        return _recorded(self._series_arith("mod", other))
 
     def __rmod__(self, other: object) -> Expr:
-        return self._series_arith("mod_or_zero", other, True)
+        return _recorded(self._series_arith("mod", other, True))
 
     def __pow__(self, other: object) -> Expr:
         return self._series_arith("pow", other)
@@ -510,13 +536,13 @@ class Expr(_Namespaces):
 
     def floordiv(self, other: Expr | int | float) -> Expr:
         """Floor division (Python semantics); ``//``. An integer zero
-        divisor gives 0, as pandas' nullable integers do."""
-        return self._series_arith("floordiv_or_zero", other)
+        divisor gives null."""
+        return _recorded(self._series_arith("floordiv", other))
 
     def mod(self, other: Expr | int | float) -> Expr:
         """Remainder with the sign of the divisor (Python semantics); ``%``.
-        An integer zero divisor gives 0, as pandas' nullable integers do."""
-        return self._series_arith("mod_or_zero", other)
+        An integer zero divisor gives null."""
+        return _recorded(self._series_arith("mod", other))
 
     def pow(self, exponent: Expr | int | float) -> Expr:
         """This expression raised to ``exponent``; ``**``."""
@@ -908,7 +934,8 @@ class Expr(_Namespaces):
     # string kernels and, on a bare field, pushes down as duql.
     def contains(self, sub: str | Expr, case: bool = True) -> Expr:
         """Substring predicate. Case-sensitive like pandas / polars; ``case=False``
-        folds both sides to lowercase first (duql's ``"sub" in field``). ``sub``
+        writes duql's ``"sub" in field``, which ignores the case of ASCII letters
+        only (``.str.contains`` ignores the case of all letters). ``sub``
         may be an expression: the per-row needle, null where either side is
         null, true for an empty needle (``case=False`` needs a ``str``)."""
         if isinstance(sub, Expr):
@@ -936,7 +963,7 @@ class Expr(_Namespaces):
         return _StrPred("like", self, pattern)
 
     def ilike(self, pattern: str) -> Expr:
-        """Case-insensitive LIKE (both sides lowercased)."""
+        """LIKE that ignores the case of ASCII letters, as duql's ``ilike``."""
         return _ILike(self, pattern)
 
     def regex(self, pattern: str) -> Expr:
@@ -970,22 +997,25 @@ class Expr(_Namespaces):
         string too)."""
         return self.fullmatch("[\\x00-\\x7f]*")
 
-    def is_in(self, values: Sequence[Value]) -> Expr:
-        """Membership predicate: the value is one of ``values`` (all numbers or
-        all strings). A bool among them is the number 0 or 1."""
+    def is_in(self, values: Sequence[Value] | Series) -> Expr:
+        """Membership predicate: the value is one of ``values`` (all numbers, all
+        strings or all times, or a Series). A bool among them is the number 0
+        or 1. Two times compare as times whatever their units; two kinds of
+        time, such as a timestamp and a duration, raise."""
         return _IsIn(self, values, negate=False)
 
-    def not_in(self, values: Sequence[Value]) -> Expr:
-        """Exclusion predicate: the value is none of ``values``."""
+    def not_in(self, values: Sequence[Value] | Series) -> Expr:
+        """Exclusion predicate: the value is none of ``values``, as
+        :meth:`is_in` reads them."""
         return _IsIn(self, values, negate=True)
 
     # String maps.
     def lower(self) -> Expr:
-        """ASCII lowercase."""
+        """Lower case, as ``str.lower`` over the letters of all languages."""
         return _StrMap("lower", self)
 
     def upper(self) -> Expr:
-        """ASCII uppercase."""
+        """Upper case, as ``str.upper`` over the letters of all languages."""
         return _StrMap("upper", self)
 
     def strip(self) -> Expr:
@@ -1001,8 +1031,7 @@ class Expr(_Namespaces):
         return _StrMap("rstrip", self)
 
     # The expression forms of the eager ``Series.str`` methods: the same
-    # names, the same values, nulls and types (ASCII; a byte outside ASCII is
-    # left as it is by the case forms and fails the character classes).
+    # names, the same values, nulls and types, over the letters of all languages.
     def capitalize(self) -> Expr:
         """First letter upper, the rest lower."""
         return _StrMap("capitalize", self)
@@ -1016,8 +1045,8 @@ class Expr(_Namespaces):
         return _StrMap("swapcase", self)
 
     def casefold(self) -> Expr:
-        """ASCII casefold (the lowercase form)."""
-        return _StrMap("lower", self)
+        """The form to compare without case, as ``str.casefold``."""
+        return _StrMap("casefold", self)
 
     def isalnum(self) -> Expr:
         """Bool: non-empty and all letters or digits."""
@@ -1028,15 +1057,15 @@ class Expr(_Namespaces):
         return _StrFn("isalpha", self)
 
     def isdigit(self) -> Expr:
-        """Bool: non-empty and all digits."""
+        """Bool: non-empty and all digits, superscripts and circled digits too."""
         return _StrFn("isdigit", self)
 
     def isdecimal(self) -> Expr:
-        """Bool: as :meth:`isdigit` over ASCII."""
+        """Bool: non-empty and all decimal digits of any script."""
         return _StrFn("isdecimal", self)
 
     def isnumeric(self) -> Expr:
-        """Bool: as :meth:`isdigit` over ASCII."""
+        """Bool: non-empty and all characters with a number value, fractions too."""
         return _StrFn("isnumeric", self)
 
     def isspace(self) -> Expr:
@@ -1056,11 +1085,11 @@ class Expr(_Namespaces):
         return _StrFn("istitle", self)
 
     def pad_start(self, width: int, fill: str = " ") -> Expr:
-        """Left-pad to ``width`` bytes with ``fill``."""
+        """Left-pad to ``width`` characters with ``fill``."""
         return _StrFn("pad_start", self, text=_fill_char(fill), i0=int(width))
 
     def pad_end(self, width: int, fill: str = " ") -> Expr:
-        """Right-pad to ``width`` bytes with ``fill``."""
+        """Right-pad to ``width`` characters with ``fill``."""
         return _StrFn("pad_end", self, text=_fill_char(fill), i0=int(width))
 
     def pad(self, width: int, side: Literal["left", "right"] = "left", fillchar: str = " ") -> Expr:
@@ -1080,7 +1109,7 @@ class Expr(_Namespaces):
         return self.pad_start(width, fillchar)
 
     def center(self, width: int, fillchar: str = " ") -> Expr:
-        """Center in ``width`` bytes, Python's ``str.center`` placement."""
+        """Center in ``width`` characters, Python's ``str.center`` placement."""
         return _StrFn("center", self, text=_fill_char(fillchar), i0=int(width))
 
     def zfill(self, width: int) -> Expr:
@@ -1187,7 +1216,8 @@ class Expr(_Namespaces):
         return _StrPred("regex", self, "^(?:" + pat + ")")
 
     def rfind(self, sub: str) -> Expr:
-        """Byte index of the last ``sub``, or -1 (Int64)."""
+        """Character index of the last ``sub``, or -1 (Int64); the byte index in a
+        binary column."""
         return _StrFn("rfind", self, text=sub)
 
     def index(self, sub: str) -> Expr:
@@ -1233,12 +1263,13 @@ class Expr(_Namespaces):
         return _StrLen(self, chars=False)
 
     def len_chars(self) -> Expr:
-        """Per-row UTF-8 codepoint count (Int64)."""
+        """Per-row UTF-8 codepoint count (Int64), the bytes of a binary column."""
         return _StrLen(self, chars=True)
 
     def find(self, needle: str) -> Expr:
-        """Byte index of the first ``needle`` (Int64), null where it is absent
-        (Polars ``str.find``); ``Series.str.find`` gives -1, as pandas."""
+        """Character index of the first ``needle`` (Int64), null where it is absent
+        (Polars ``str.find``); ``Series.str.find`` gives -1, as pandas. The byte
+        index in a binary column."""
         return _StrFind(self, needle, True)
 
     def replace(self, old: str, new: str) -> Expr:
@@ -1304,8 +1335,10 @@ class Expr(_Namespaces):
 
     def approx_quantile(self, q: float) -> Agg:
         """An approximate quantile at level ``q`` in [0, 1], per group, from a
-        DDSketch: mergeable in bounded memory, exact only to the sketch's
-        relative accuracy."""
+        DDSketch. Each sign has up to 2,304 buckets with 1% relative error.
+        Values closer to zero than this range share its innermost bucket and
+        can exceed that error. Zero has a separate bucket. NaNs rank after
+        all numbers, including positive infinity."""
         if not 0.0 <= q <= 1.0:
             raise ValueError(f"approx_quantile: q must be in [0, 1], not {q!r}")
         return Agg("pct", self, param=q)
@@ -1344,7 +1377,9 @@ class Expr(_Namespaces):
 
     def hist(self) -> Agg:
         """The DDSketch histogram per group: a ``list<struct{lo, hi, count}>``
-        column (mergeable, relative-error buckets)."""
+        column. Buckets run from negative to positive in value order with
+        a separate bucket for zero. Each infinity has two equal bounds.
+        A final NaN bucket has two NaN bounds."""
         return Agg("hist", self)
 
     def argmax(self, by: Expr) -> Agg:
@@ -1646,6 +1681,8 @@ class Bin(Expr):
         self.op = op
         self.left = left
         self.right = right
+        if op == "/":
+            _recorded(self)
 
 
 class Prim(Expr):
@@ -1732,6 +1769,11 @@ def _like(field: str, op: str, pattern: str) -> str:
     return f"{field} {op} {_format_value(pattern)}{escape}"
 
 
+def _ascii_lower(s: str) -> str:
+    # bytes.lower changes A to Z only.
+    return s.encode("utf-8", "surrogatepass").lower().decode("utf-8", "surrogatepass")
+
+
 def _escape_like(s: str) -> str:
     out = []
     for ch in s:
@@ -1788,8 +1830,8 @@ class _StrReplaceCol(Expr):
 
 
 class _IContains(Expr):
-    """Case-insensitive substring: ``"sub" in field`` in the DSL, and
-    ``lower(arg) contains lower(sub)`` in memory."""
+    """Substring that ignores ASCII case: ``"sub" in field`` in the DSL, and
+    ``lower(arg) contains lower(sub)`` with duql's ASCII ``lower`` in memory."""
 
     def __init__(self, arg: Expr, needle: str) -> None:
         self.arg = arg
@@ -1799,12 +1841,12 @@ class _IContains(Expr):
         return f"{_format_value(self.needle)} in {_field_name(self.arg)}"
 
     def _lowered(self) -> Expr:
-        return _StrPred("contains", _StrMap("lower", self.arg), self.needle.lower())
+        return _StrPred("contains", _StrMap("ascii_lower", self.arg), _ascii_lower(self.needle))
 
 
 class _ILike(Expr):
-    """Case-insensitive LIKE: ``field ilike p`` in the DSL, and
-    ``lower(arg) like lower(p)`` in memory."""
+    """LIKE that ignores ASCII case: ``field ilike p`` in the DSL, and
+    ``lower(arg) like lower(p)`` with duql's ASCII ``lower`` in memory."""
 
     def __init__(self, arg: Expr, pattern: str) -> None:
         self.arg = arg
@@ -1814,7 +1856,7 @@ class _ILike(Expr):
         return _like(_field_name(self.arg), "ilike", self.pattern)
 
     def _lowered(self) -> Expr:
-        return _StrPred("like", _StrMap("lower", self.arg), self.pattern.lower())
+        return _StrPred("like", _StrMap("ascii_lower", self.arg), _ascii_lower(self.pattern))
 
 
 class _IRegex(Expr):
@@ -1828,17 +1870,30 @@ class _IRegex(Expr):
         return f"{_field_name(self.arg)} ~* {_format_value(self.pattern)}"
 
 
+_TIMES = (datetime.date, datetime.time, datetime.timedelta)
+
+
 class _IsIn(Expr):
     """``arg in [...]`` / ``arg not in [...]``: a Bool mask in memory, and on a
     bare field the DSL membership form."""
 
-    def __init__(self, arg: Expr, values: Sequence[Value], negate: bool) -> None:
-        vals = list(values)
-        if vals and not (
+    def __init__(self, arg: Expr, values: Sequence[Value] | Series, negate: bool) -> None:
+        # Times stay a column, which knows their kind and unit.
+        times = values if isinstance(values, Series) and values.dtype.is_temporal else None
+        vals: list[Value] = []
+        if times is None:
+            given = values.to_list() if isinstance(values, Series) else values
+            vals = cast("list[Value]", list(given))
+        if vals and all(isinstance(v, _TIMES) for v in vals):
+            times = Series.from_list(vals)
+        elif vals and not (
             all(isinstance(v, (int, float)) for v in vals) or all(isinstance(v, str) for v in vals)
         ):
-            raise TypeError("is_in values must be all numbers (bools too) or all strings")
+            raise TypeError(
+                "is_in values must be all numbers (bools too) or all strings, or all times"
+            )
         self.arg = arg
+        self.times = times
         self.values = vals
         self.negated = negate
 
@@ -1846,6 +1901,8 @@ class _IsIn(Expr):
         return self._dsl_under(False)
 
     def _dsl_under(self, negated: bool) -> str:
+        if self.times is not None:
+            raise TypeError(_NOT_PUSHABLE)
         for v in self.values:
             _check_literal(v)
         # False for a null, as the engine's is_in; the duql one is unknown.
@@ -1860,8 +1917,8 @@ class _StrMap(Expr):
 
 
 def _fill_char(fill: str) -> str:
-    if len(fill.encode()) != 1:
-        raise ValueError("the fill character must be one ASCII character")
+    if len(fill) != 1:
+        raise TypeError("the fill must be one character")
     return fill
 
 
@@ -2014,12 +2071,13 @@ class _ExprStr:
         """A regex search by default (the pandas and Polars default), the
         substring predicate with ``regex=False`` or ``literal=True``; the
         keywords of ``Series.str.contains``. An expression ``pat`` is always a
-        substring test."""
+        substring test. ``case=False`` ignores the case of the letters of all
+        languages, by one rule for both forms."""
         if literal is not None:
             regex = not literal
-        if regex and not isinstance(pat, Expr):
-            return self._e.regex(pat if case else "(?i)" + pat)
-        return self._e.contains(pat, case)
+        if isinstance(pat, Expr) or (case and not regex):
+            return self._e.contains(pat, case)
+        return self._e.regex(pat if case else any_case_regex(pat, regex))
 
     def starts_with(self, prefix: str | Expr) -> Expr:
         return self._e.starts_with(prefix)
@@ -2084,16 +2142,19 @@ class _ExprStr:
         )
 
     def pad_start(self, width: int, fill: str = " ") -> Expr:
-        return self._e._op("dftu.series.str_pad_start", a=int(width), text=fill)
+        return self._e.pad_start(width, fill)
 
     def pad_end(self, width: int, fill: str = " ") -> Expr:
-        return self._e._op("dftu.series.str_pad_end", a=int(width), text=fill)
+        return self._e.pad_end(width, fill)
 
     def zfill(self, width: int) -> Expr:
         return self._e._op("dftu.series.str_zfill", a=int(width))
 
-    def count_matches(self, pat: str) -> Expr:
-        return self._e._op("dftu.series.str_count", text=pat)
+    def count_matches(self, pat: str, *, literal: bool = False) -> Expr:
+        """The non-overlapping matches of the regex ``pat`` in each value (the
+        Polars default) or, with ``literal=True``, of the text ``pat``."""
+        op = "dftu.series.str_count" if literal else "dftu.series.str_count_matches"
+        return self._e._op(op, text=pat)
 
     def strip_prefix(self, prefix: str) -> Expr:
         return self._e._op("dftu.series.str_remove_prefix", text=prefix)
@@ -2153,6 +2214,7 @@ class _ExprStr:
         return self._e.center(width, fillchar)
 
     def count(self, pat: str) -> Expr:
+        """The non-overlapping matches of the regex ``pat`` in each value."""
         return self.count_matches(pat)
 
     def findall(self, pat: str) -> Expr:
@@ -3110,7 +3172,7 @@ def emit_ast(expr: Expr, resolve: Callable[[str], int], ast: list[tuple[object, 
         emit_ast(expr._lowered(), resolve, ast)
     elif isinstance(expr, _IsIn):
         emit_ast(expr.arg, resolve, ast)
-        ast.append((_AST_IS_IN, list(expr.values)))
+        ast.append((_AST_IS_IN, list(expr.values) if expr.times is None else expr.times))
         if expr.negated:
             ast.append((_AST_NOT,))
     elif isinstance(expr, _Udf):

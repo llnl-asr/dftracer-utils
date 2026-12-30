@@ -2809,11 +2809,15 @@ TEST_CASE("a computed op admits what each kernel makes") {
         const Series s = Series::strings(
             dstd::Span<const dstd::StringView>(v.data(), v.size()));
         const dstd::Vector<const Series*> inputs{&k, &s};
-        const dstd::Vector<AggExprSpec> found{
-            agg_sum(expr_list_size(expr_str_fn(StrFn::Findall, col(1), nullptr,
-                                               "z*", {}, 0, 0)),
-                    "n")};
-        sweep_expr_caps(keys, found, inputs, names, std::size_t{3} << 30);
+        // Nothing before each byte, then nothing and the byte itself.
+        for (const dstd::StringView pattern : {"z*", "|a"}) {
+            CAPTURE(pattern);
+            const dstd::Vector<AggExprSpec> found{
+                agg_sum(expr_list_size(expr_str_fn(StrFn::Findall, col(1),
+                                                   nullptr, pattern, {}, 0, 0)),
+                        "n")};
+            sweep_expr_caps(keys, found, inputs, names, std::size_t{3} << 30);
+        }
     }
     SUBCASE("is_in a large needle set") {
         constexpr std::size_t NEEDLES = std::size_t{1} << 23;

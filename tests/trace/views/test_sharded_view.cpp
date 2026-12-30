@@ -437,6 +437,26 @@ TEST_SUITE("ShardedView") {
         CHECK(canon_from_shard_dirs(sp, by_cat_count_sum) == expect);
     }
 
+    TEST_CASE("bucket origins span every shard") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        ShardPair sp;
+        sp.a = make_named_trace(env, "later", "read", 2, 100);
+        sp.b = make_named_trace(env, "early", "read", 2, 20);
+        sp.ia = determine_index_path(sp.a);
+        sp.ib = determine_index_path(sp.b);
+        build_shard_index(sp.a);
+        build_shard_index(sp.b);
+        auto configure = [](View v) {
+            return by_cat_count(v.time_bucket_min(100));
+        };
+        const auto expected = canon_single_view(sp, configure);
+        REQUIRE(expected.size() == 2);
+        CHECK(canon_from_shard_dirs(sp, configure) == expected);
+        std::swap(sp.ia, sp.ib);
+        CHECK(canon_from_shard_dirs(sp, configure) == expected);
+    }
+
     TEST_CASE("counter aggregation over shards merges like one view") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());

@@ -179,17 +179,17 @@ PY_METHOD(Series, is_between, "dftu.series.is_between", NUMBER2, BOOL, KEEP, NO,
 PY_METHOD(Series, logical_not, "dftu.series.logical_not", NONE, BOOL, KEEP, NO, "", "", "",
           "Boolean NOT of a Bool column.")
 PY_METHOD(Series, str_strip, "dftu.series.str_strip", NONE, STR, KEEP, NO, "", "", "",
-          "str_strip() -> String Series trimmed of ASCII whitespace both ends.")
+          "str_strip() -> String Series trimmed of white space (str.isspace) both ends.")
 PY_METHOD(Series, str_lstrip, "dftu.series.str_lstrip", NONE, STR, KEEP, NO, "", "", "",
-          "str_lstrip() -> String Series trimmed of leading ASCII whitespace.")
+          "str_lstrip() -> String Series trimmed of leading white space (str.isspace).")
 PY_METHOD(Series, str_rstrip, "dftu.series.str_rstrip", NONE, STR, KEEP, NO, "", "", "",
-          "str_rstrip() -> String Series trimmed of trailing ASCII whitespace.")
+          "str_rstrip() -> String Series trimmed of trailing white space (str.isspace).")
 PY_METHOD(Series, list_len, "dftu.series.list_len", NONE, INT, KEEP, NO, "", "", "list_len: not a List column",
           "list_len() -> Int64 Series of each row's list length.")
 PY_METHOD(Series, to_lowercase, "dftu.series.to_lowercase", NONE, STR, KEEP, NO, "", "", "",
-          "to_lowercase() -> String Series, ASCII case fold (non-ASCII unchanged).")
+          "to_lowercase() -> String Series in lower case, as Python str.lower over all languages.")
 PY_METHOD(Series, to_uppercase, "dftu.series.to_uppercase", NONE, STR, KEEP, NO, "", "", "",
-          "to_uppercase() -> String Series, ASCII case fold (non-ASCII unchanged).")
+          "to_uppercase() -> String Series in upper case, as Python str.upper over all languages.")
 PY_METHOD(Series, str_len_bytes, "dftu.series.str_len_bytes", NONE, INT, KEEP, NO, "", "", "",
           "str_len_bytes() -> Int64 Series of per-row byte length.")
 PY_METHOD(Series, str_len_chars, "dftu.series.str_len_chars", NONE, INT, KEEP, NO, "", "", "",
@@ -222,23 +222,21 @@ PY_METHOD(Series, mode, "dftu.series.mode", NONE, ELEMENT, KEEP, NO, "", "", "",
           "Most frequent non-null value -> scalar.")
 
 PY_METHOD(Str, lower, "dftu.series.to_lowercase", NONE, STR, KEEP, NO, "", "", "",
-          "lower() -> String Series, ASCII case fold (non-ASCII unchanged).")
+          "lower() -> String Series in lower case, as Python str.lower over all languages.")
 PY_METHOD(Str, upper, "dftu.series.to_uppercase", NONE, STR, KEEP, NO, "", "", "",
-          "upper() -> String Series, ASCII case fold (non-ASCII unchanged).")
+          "upper() -> String Series in upper case, as Python str.upper over all languages.")
 PY_METHOD(Str, to_lowercase, "dftu.series.to_lowercase", NONE, STR, KEEP, NO, "", "", "",
-          "to_lowercase() -> String Series, ASCII case fold (non-ASCII unchanged).")
+          "to_lowercase() -> String Series in lower case, as Python str.lower over all languages.")
 PY_METHOD(Str, to_uppercase, "dftu.series.to_uppercase", NONE, STR, KEEP, NO, "", "", "",
-          "to_uppercase() -> String Series, ASCII case fold (non-ASCII unchanged).")
-PY_METHOD(Str, casefold, "dftu.series.to_lowercase", NONE, STR, KEEP, NO, "", "", "",
-          "casefold() -> String Series, ASCII lower case (non-ASCII unchanged).")
+          "to_uppercase() -> String Series in upper case, as Python str.upper over all languages.")
 PY_METHOD(Str, strip, "dftu.series.str_strip", NONE, STR, KEEP, NO, "", "", "",
-          "strip() -> String Series trimmed of ASCII whitespace both ends.")
+          "strip() -> String Series trimmed of white space (str.isspace) both ends.")
 PY_METHOD(Str, strip_chars, "dftu.series.str_strip", NONE, STR, KEEP, NO, "", "", "",
-          "strip_chars() -> String Series trimmed of ASCII whitespace both ends.")
+          "strip_chars() -> String Series trimmed of white space (str.isspace) both ends.")
 PY_METHOD(Str, lstrip, "dftu.series.str_lstrip", NONE, STR, KEEP, NO, "", "", "",
-          "lstrip() -> String Series trimmed of leading ASCII whitespace.")
+          "lstrip() -> String Series trimmed of leading white space (str.isspace).")
 PY_METHOD(Str, rstrip, "dftu.series.str_rstrip", NONE, STR, KEEP, NO, "", "", "",
-          "rstrip() -> String Series trimmed of trailing ASCII whitespace.")
+          "rstrip() -> String Series trimmed of trailing white space (str.isspace).")
 PY_METHOD(Str, len, "dftu.series.str_len_chars", NONE, INT, KEEP, NO, "", "", "",
           "len() -> Int64 Series of per-row UTF-8 codepoint count.")
 PY_METHOD(Str, len_chars, "dftu.series.str_len_chars", NONE, INT, KEEP, NO, "", "", "",
@@ -256,11 +254,11 @@ PY_METHOD(Str, ends_with, "dftu.series.str_ends_with", STR, BOOL, KEEP, NO, "suf
 PY_METHOD(Str, fullmatch, "dftu.series.str_matches", STR, BOOL, KEEP, NO, "pat", "", "",
           "fullmatch(pat) -> Bool Series where the whole string matches the regex pat.")
 PY_METHOD(Str, find, "dftu.series.str_find", STR, INT, KEEP, NO, "sub", "", "",
-          "find(sub) -> Int64 Series of the first byte index of sub, or -1.")
-PY_METHOD(Str, count, "dftu.series.str_count", STR, INT, KEEP, NO, "pat", "", "str_count: not a String column",
-          "count(pat) -> Int64 Series of non-overlapping occurrences of the literal pat.")
+          "find(sub) -> Int64 Series of the first character index of sub, or -1.")
+PY_METHOD(Str, count, "dftu.series.str_count_matches", STR, INT, KEEP, NO, "pat", "", "str_count: not a String column",
+          "count(pat) -> Int64 Series of non-overlapping matches of the regex pat.")
 PY_METHOD(Str, rfind, "dftu.series.str_rfind", STR, INT, KEEP, NO, "sub", "", "str_rfind: not a String column",
-          "rfind(sub) -> Int64 Series of the byte index of the last sub, or -1.")
+          "rfind(sub) -> Int64 Series of the character index of the last sub, or -1.")
 PY_METHOD(Str, removeprefix, "dftu.series.str_remove_prefix", STR, STR, KEEP, NO, "prefix", "", "str_remove_prefix: not a String column",
           "removeprefix(prefix) -> String Series without a leading prefix.")
 PY_METHOD(Str, removesuffix, "dftu.series.str_remove_suffix", STR, STR, KEEP, NO, "suffix", "", "str_remove_suffix: not a String column",
@@ -269,12 +267,10 @@ PY_METHOD(Str, zfill, "dftu.series.str_zfill", INT, STR, KEEP, NO, "width", "", 
           "zfill(width) -> String Series left-padded with '0' after any sign.")
 PY_METHOD(Str, join, "dftu.series.list_join", STR, STR, KEEP, NO, "sep", "", "list_join: not a List column of strings",
           "join(sep) -> String Series, each row's list of strings joined with sep.")
-PY_METHOD(Str, count_matches, "dftu.series.str_count", STR, INT, KEEP, NO, "pat", "", "str_count: not a String column",
-          "count_matches(pat) -> Int64 Series of non-overlapping occurrences of the literal pat.")
 PY_METHOD(Str, strip_chars_start, "dftu.series.str_lstrip", NONE, STR, KEEP, NO, "", "", "",
-          "strip_chars_start() -> String Series trimmed of leading ASCII whitespace.")
+          "strip_chars_start() -> String Series trimmed of leading white space (str.isspace).")
 PY_METHOD(Str, strip_chars_end, "dftu.series.str_rstrip", NONE, STR, KEEP, NO, "", "", "",
-          "strip_chars_end() -> String Series trimmed of trailing ASCII whitespace.")
+          "strip_chars_end() -> String Series trimmed of trailing white space (str.isspace).")
 PY_METHOD(Str, strip_prefix, "dftu.series.str_remove_prefix", STR, STR, KEEP, NO, "prefix", "", "str_remove_prefix: not a String column",
           "strip_prefix(prefix) -> String Series without a leading prefix.")
 PY_METHOD(Str, strip_suffix, "dftu.series.str_remove_suffix", STR, STR, KEEP, NO, "suffix", "", "str_remove_suffix: not a String column",

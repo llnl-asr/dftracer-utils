@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
@@ -428,8 +429,9 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
                 co_return common::make_error<"cannot open {}: {}">(
                     ErrorCode::Io, f->final_path.str(),
                     opened.error().message());
-            const SourceStat stat{static_cast<std::uint64_t>(st.st_mtime), size,
-                                  fileio::calculate_file_hash(*opened, size)};
+            const SourceStat stat{
+                static_cast<std::uint64_t>(common::stat_mtime_ns(st)), size,
+                fileio::calculate_file_hash(*opened, size)};
             auto started = index->build(f->logical_path, stat);
             if (!started) co_return started.error();
             // The driver's value table names the intern, so it goes first.

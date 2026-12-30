@@ -119,3 +119,20 @@ def test_expanding_extreme_repeats_the_last_value_over_nan():
     s, p = _pair([2, NAN, 1, 3, NAN], np.float64)
     _same(s.expanding().min().to_list(), p.expanding().min())
     _same(s.expanding().max().to_list(), p.expanding().max())
+
+
+@pytest.mark.parametrize(
+    ("values", "dtype", "want"),
+    [
+        ([I64.max, None, 1], "int64", None),
+        ([I64.min, -1], "int64", None),
+        ([U64.max, 1], "uint64", None),
+        ([I64.max, 1, -1], "int64", I64.max),
+        ([2**32 - 1, 1], "uint32", 2**32),
+    ],
+)
+def test_integer_sum_checks_the_final_total(values, dtype, want):
+    s = Series(values, dtype=dtype)
+    assert s.sum() == want
+    f = DataFrame({"v": s})
+    assert f.select(col("v").sum())["v"].to_list() == [want]

@@ -365,9 +365,13 @@ static dstd::Vector<dataframe::FlameNode> fold_flame_arena(
                 [&](std::int64_t k, std::int64_t, std::uint32_t par) {
                     const ContainmentRow& r =
                         rows[static_cast<std::size_t>(lane[k])];
-                    return dataframe::fold_flame_node(
-                        arena, name_of(r.name_id),
-                        static_cast<double>(r.dur) * time_out.dur, par);
+                    const double dur =
+                        static_cast<double>(r.dur) * time_out.dur;
+                    if (par == 0 && r.group_id != 0xFFFFFFFFu)
+                        par = dataframe::fold_flame_node(
+                            arena, name_of(r.group_id), dur, 0);
+                    return dataframe::fold_flame_node(arena, name_of(r.name_id),
+                                                      dur, par);
                 },
                 stack);
         }
@@ -376,42 +380,8 @@ static dstd::Vector<dataframe::FlameNode> fold_flame_arena(
     dstd::Vector<dataframe::FlameNode> merged;
     merged.emplace_back();
     merged[0].name = "all";
-    // A group key (any field(s), e.g. pid/cat/hostname) roots each lane under a
-    // synthetic node named by the lane's group value - it is lane-constant, so
-    // it is read from the lane's first row. With no group key every lane folds
-    // together by name path under the single "all" root.
-    dstd::HashMap<std::uint32_t, std::uint32_t> group_of;
-    for (std::size_t li = 0; li < arenas.size(); ++li) {
-        dstd::Vector<dataframe::FlameNode>& a = arenas[li];
-        if (a.empty() || lanes[li].empty()) continue;
-        const std::uint32_t gid =
-            rows[static_cast<std::size_t>(lanes[li][0])].group_id;
-        std::uint32_t target = 0;
-        if (gid != 0xFFFFFFFFu) {
-            auto it = group_of.find(gid);
-            if (it == group_of.end()) {
-                target = static_cast<std::uint32_t>(merged.size());
-                merged.emplace_back();
-                merged[target].name.assign(intern.resolve(gid));
-                merged[0].children.push_back(target);
-                merged[0].kids.emplace(merged[target].name, target);
-                group_of.emplace(gid, target);
-            } else {
-                target = it->second;
-            }
-        }
-        dataframe::merge_flame_arena(merged, target, a, 0);
-    }
-    // Roll up each synthetic group node's stats from its children (self stays
-    // 0: a group node holds no events of its own), so every consumer sees a
-    // consistent arena whether or not a group key was set.
-    for (std::uint32_t g : merged[0].children) {
-        if (merged[g].total != 0 || merged[g].children.empty()) continue;
-        for (std::uint32_t c : merged[g].children) {
-            merged[g].total += merged[c].total;
-            merged[g].count += merged[c].count;
-        }
-    }
+    for (const auto& arena : arenas)
+        dataframe::merge_flame_arena(merged, 0, arena, 0);
     return merged;
 }
 

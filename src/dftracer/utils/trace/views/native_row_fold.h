@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 
@@ -23,16 +24,20 @@ class GroupResolver;
 
 namespace dftracer::utils::trace::views::detail {
 
+/// Each internal select token starts with a word in bare brackets. A column
+/// name escapes the brackets of a key (@ref column_name_of) and a list step
+/// holds digits, so no field of a trace has the name of a token.
+///
 /// Sentinel select tokens the agg engine uses to ask build_row_frame for a
 /// group-key STRING column (PodSource append_arg for an Arg key, append_value
 /// for a Field key): null for a missing or JSON-null value, numbers and
 /// booleans (0/1) stringified, an empty array or object as [] or {}. Internal
 /// to the agg-engine <-> row-fold seam; never a user-facing select.
-inline constexpr dstd::StringView AGG_KEY_ARG_PREFIX = "__aggkey_arg:";
-inline constexpr dstd::StringView AGG_KEY_FIELD_PREFIX = "__aggkey_field:";
+inline constexpr dstd::StringView AGG_KEY_ARG_PREFIX = "[key_arg]";
+inline constexpr dstd::StringView AGG_KEY_FIELD_PREFIX = "[key_field]";
 /// A Field key of mixed JSON types: each value's canonical JSON text, so `3`
 /// and `"3"` are different keys.
-inline constexpr dstd::StringView AGG_KEY_JSON_PREFIX = "__aggkey_json:";
+inline constexpr dstd::StringView AGG_KEY_JSON_PREFIX = "[key_json]";
 
 /// Sentinel select token the agg engine uses to ask build_row_frame for a
 /// numeric-only Float64 VALUE column for one auto-discovered numeric arg (the
@@ -42,14 +47,14 @@ inline constexpr dstd::StringView AGG_KEY_JSON_PREFIX = "__aggkey_json:";
 /// feeds only PodSource::for_each_numeric_arg values). The special name "size"
 /// resolves to the io-cat-derived byte size (derived_size_t), falling back to a
 /// literal numeric "size" arg. Internal to the agg-engine <-> row-fold seam.
-inline constexpr dstd::StringView AGG_NUM_ARG_PREFIX = "__aggnum_arg:";
+inline constexpr dstd::StringView AGG_NUM_ARG_PREFIX = "[num_arg]";
 
 /// Sentinel select token the agg engine uses to ask build_row_frame for a
 /// fold-DERIVED typed VALUE column: "size" is the io-cat-derived byte size,
 /// "te" is ts+dur. Built with the U64 domain agg_field_typed_t assigns, so a
 /// Sum/Min/Max over it matches the engine agg path column-for-column. Internal
 /// to the agg-engine <-> row-fold seam; never a user-facing select.
-inline constexpr dstd::StringView AGG_DERIVED_PREFIX = "__aggderiv:";
+inline constexpr dstd::StringView AGG_DERIVED_PREFIX = "[derived]";
 
 /// Select tokens for an aggregation over the window [lo, hi) of raw ts.
 /// window_token(lo, hi, sel) is `sel`'s column, null for events that do not
@@ -91,6 +96,30 @@ dstd::String own_token(dstd::StringView field);
 /// null, any other gives the arg's.
 dstd::String member_token(dstd::StringView object, dstd::StringView path);
 
+/// An own token of an Int64 column that is 1 where the record holds an array at
+/// `path` and null elsewhere.
+dstd::String list_mark_token(dstd::StringView path);
+
+/// An own token of an Int64 column that is 1 where the value a bare or `args.`
+/// name reads at `path` is an item of an array, at any depth, and null
+/// elsewhere. The root and the args may hold an array and an object there.
+dstd::String item_mark_token(dstd::StringView path);
+
+/// Whether `sel` is a list_mark_token or an item_mark_token.
+bool is_list_mark(dstd::StringView sel);
+
+/// Calls `fn` with each path above `path` that holds it as an item, if that is
+/// a list.
+template <class Fn>
+void each_list_parent(dstd::StringView path, Fn&& fn) {
+    for (std::size_t dot = path.find('.'); dot != dstd::StringView::npos;) {
+        const std::size_t next = path.find('.', dot + 1);
+        const dstd::StringView parent = path.substr(0, dot);
+        if (duql::is_position_of(path.substr(0, next), parent)) fn(parent);
+        dot = next;
+    }
+}
+
 /// Whether `sel` is an own_token or a member_token.
 bool is_own_token(dstd::StringView sel);
 
@@ -127,6 +156,8 @@ inline CatalogForm form_of(const CatalogForms* forms, dstd::StringView name) {
     const auto it = forms->find(name);
     return it == forms->end() ? CatalogForm::None : it->second;
 }
+/// A JSON column of group winners in their common scalar type, if any.
+dataframe::Series typed_winners(const dataframe::Series& column);
 
 /// Build one native DataFrame from `events`: top-level columns plus every arg
 /// (empty `select`) or a projected subset. Arg columns infer their type per key

@@ -33,6 +33,8 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
+#include <dftracer/utils/trace/views/view_executor.h>
+#include <dftracer/utils/trace/views/view_plan.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -46,9 +48,7 @@ namespace {
 // Each shard's aggregate_partial, run concurrently in waves as wide as the
 // spill budget allows, the budget split evenly across a wave.
 coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_partials(
-    dstd::Result<dstd::Vector<View>> found) {
-    if (!found) co_return found.error();
-    dstd::Vector<View>& shards = *found;
+    dstd::Vector<View> shards) {
     dstd::Vector<dstd::String> partials;
     if (shards.empty()) co_return partials;
     const std::uint64_t configured = shards.front().memory_budget_bytes();
@@ -78,7 +78,24 @@ coro::CoroTask<dstd::Result<dstd::Vector<dstd::String>>> collect_partials(
 template <class T, class Merge>
 coro::CoroTask<dstd::Result<T>> merge_shard_partials(
     dstd::Result<dstd::Vector<View>> found, View merger, Merge merge) {
-    auto collecting = collect_partials(std::move(found));
+    if (!found) co_return found.error();
+    const auto plan =
+        detail::scan_plan_of(found->empty() ? merger : found->front());
+    if (plan && plan->bucket_origin_min && plan->time_bucket_us) {
+        detail::ViewPlan all = *plan;
+        all.files.clear();
+        for (const auto& shard : *found) {
+            const auto part = detail::scan_plan_of(shard);
+            all.files.insert(all.files.end(), part->files.begin(),
+                             part->files.end());
+        }
+        auto origin = co_await detail::set_bucket_origin(all);
+        if (!origin) co_return origin.error();
+        for (auto& shard : *found)
+            shard = shard.time_bucket(all.time_bucket_us, all.bucket_origin_us);
+        merger = merger.time_bucket(all.time_bucket_us, all.bucket_origin_us);
+    }
+    auto collecting = collect_partials(std::move(*found));
     auto collected = co_await collecting;
     if (!collected) co_return collected.error();
     dstd::Vector<dstd::StringView> pv(collected->begin(), collected->end());

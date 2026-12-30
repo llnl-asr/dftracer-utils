@@ -311,10 +311,18 @@ TEST_SUITE("IndexParseAllocations") {
             return decode_args(
                 R"({"io.size":1,"io.off":2,"o":{"a.b":1},"io":{"size":3}})");
         });
+        // More keys than a scan looks through.
+        dstd::String wide = R"({"io.size":1,"io":{"size":3})";
+        for (int i = 0; i < 40; ++i)
+            dstd::fmt_append<",\"k_{}\":{\"v\":1}">(wide, i);
+        wide += "}";
+        const auto many = least_of_three([&] { return decode_args(wide); });
         MESSAGE("allocations: plain " << plain << ", dotted " << dotted
-                                      << ", clash " << clash);
+                                      << ", clash " << clash << ", many "
+                                      << many);
         CHECK(dotted <= plain + 4);
         CHECK(clash <= plain + 4);
+        CHECK(many <= plain + 4);
     }
 
     TEST_CASE("a clash of dotted arg names copies no decoded value") {

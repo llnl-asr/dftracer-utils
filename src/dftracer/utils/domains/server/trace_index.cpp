@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/io/backend_type.h>
@@ -131,7 +132,7 @@ dstd::Result<bool> index_is_stale(dstd::PathView root,
         common::InputFileStat st;
         trace::index::SourceStat now;
         if (common::stat_input(path, st)) {
-            now.mtime = static_cast<std::uint64_t>(st.mtime);
+            now.mtime = static_cast<std::uint64_t>(st.mtime_ns);
             now.size = st.size;
         }
         // Freshness alone gives a failed lookup as a file that is not indexed.
@@ -1213,6 +1214,7 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     w.str(
         "fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all,"
         "forks=made,bytes=io,host=name,calls=all");
+    w.str(duql::TEXT_RULES);
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

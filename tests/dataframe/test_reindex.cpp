@@ -477,3 +477,17 @@ TEST_CASE("a column with no labels reindexes by position without a hash") {
     CHECK(f.values<double>()[0] == 6.0);
     CHECK(f.is_null(1));
 }
+
+TEST_CASE("align distinguishes absent rows from repeated null cells") {
+    const Series a = labelled(i64s({1, 0}, {1}), i64s({1, 2}));
+    const Series b = labelled(i64s({6}), i64s({9}));
+    auto missing = align_labels(a, b, JoinHow::Right);
+    REQUIRE(missing.has_value());
+    CHECK(missing->left.type() == TypeId::Float64);
+    CHECK(missing->left.is_null(0));
+    const Series c = labelled(i64s({3, 4, 5}), i64s({1, 2, 2}));
+    auto repeated = align_labels(a, c);
+    REQUIRE(repeated.has_value());
+    CHECK(repeated->left.type() == TypeId::Int64);
+    CHECK(repeated->left.null_count() == 2);
+}

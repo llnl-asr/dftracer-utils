@@ -72,6 +72,18 @@ Result<UniquePtr<T[]>> try_new_array(std::size_t count, StringView step) {
     return items;
 }
 
+/// Like try_new_array(), but it may take the room the hard limit keeps back.
+/// For a small first buffer of a fixed size, without which nothing goes on.
+template <class T>
+Result<UniquePtr<T[]>> try_new_kept_array(std::size_t count, StringView step) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    const std::size_t bytes = bits::mul_sat(count, sizeof(T));
+    UniquePtr<T[]> items(
+        static_cast<T*>(memory::detail::try_allocate_kept(bytes, alignof(T))));
+    if (!items) return no_memory(step, bytes);
+    return items;
+}
+
 /// Makes room for `extra` more items after those of `buffer`, so that the
 /// append that follows does not allocate, or gives OutOfMemory and leaves
 /// `buffer` as it was. With no hard limit the append grows the buffer itself.

@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TESTS_DATAFRAME_CAP_GUARD_H
 
 #include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/settings.h>
 
 #include <cstddef>
@@ -50,6 +51,16 @@ inline std::size_t cap_for(std::size_t bytes) {
     std::size_t cap = bytes;
     while (fallible_cap_for(cap) < bytes) cap += bytes - fallible_cap_for(cap);
     return cap;
+}
+
+// The hard cap that refuses all data and leaves half of what the heap keeps
+// back to what cannot be refused. The idle memory of the heap goes first.
+inline std::size_t full_cap() {
+    using dftracer::utils::memory::detail::fallible_cap_for;
+    dftracer::utils::memory::detail::trim(
+        dftracer::utils::memory::detail::Mode::All);
+    const std::size_t backed = dftracer::utils::memory::detail::backed_total();
+    return backed + (backed - fallible_cap_for(backed)) / 2;
 }
 
 #endif  // DFTRACER_UTILS_TESTS_DATAFRAME_CAP_GUARD_H

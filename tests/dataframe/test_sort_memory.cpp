@@ -516,7 +516,7 @@ TEST_CASE("a merge that is refused names the bytes that it lacks") {
         return dftu_utils_test::run_here(sorted->next(512));
     };
     REQUIRE(dftu_utils_test::ok(pull()));
-    const ConfigGuard low(CapGuard::with(memory::detail::backed_total(), 0));
+    const ConfigGuard low(CapGuard::with(full_cap(), 0));
     const auto got = pull();
     REQUIRE_FALSE(got);
     const dstd::StringView text = got.error().message();

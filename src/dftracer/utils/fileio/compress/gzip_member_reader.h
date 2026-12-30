@@ -62,13 +62,11 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
         }
     }
 
-    // The first MiB of a buffer may take the room that the hard limit keeps
-    // back. Only a size that follows the input is refused.
-    constexpr auto new_bytes = [](std::size_t size, dstd::StringView step)
-        -> dstd::Result<dstd::UniquePtr<unsigned char[]>> {
-        if (size <= INIT_OUT)
-            return dstd::make_unique_for_overwrite<unsigned char[]>(size);
-        return dstd::try_new_array<unsigned char>(size, step);
+    // Only a size that follows the input leaves the last room alone.
+    constexpr auto new_bytes = [](std::size_t size, dstd::StringView step) {
+        return size <= INIT_OUT
+                   ? dstd::try_new_kept_array<unsigned char>(size, step)
+                   : dstd::try_new_array<unsigned char>(size, step);
     };
 
     // Both buffers grow without zero-filling: every byte is written by pread
@@ -224,8 +222,12 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                     co_return;
                 }
             }
-            auto in =
-                dstd::make_unique_for_overwrite<unsigned char[]>(READ_CHUNK);
+            auto made_in = new_bytes(READ_CHUNK, COMP_STEP);
+            if (!made_in) {
+                co_yield dstd::Result<dstd::StringView>(made_in.error());
+                co_return;
+            }
+            const dstd::UniquePtr<unsigned char[]> in = std::move(*made_in);
             zs.set_input(comp.get() + head, tail - head);
             std::uint64_t stream_read = next_read;
             std::size_t filled = 0;

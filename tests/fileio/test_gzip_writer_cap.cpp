@@ -185,8 +185,7 @@ TEST_CASE("a refused producer beside a waiting one" * doctest::skip()) {
         CHECK_FALSE(waiting.done());
         dstd::Result<void> refused;
         {
-            // Room is left for what cannot be refused only.
-            const CapGuard cap(cap_for(memory::detail::backed_total() / 2));
+            const CapGuard cap(full_cap());
             const auto nothing = [](char*, std::size_t) {
                 return std::size_t{0};
             };

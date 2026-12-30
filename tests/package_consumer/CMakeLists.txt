@@ -29,6 +29,9 @@ foreach(variant ${VARIANTS})
     add_executable(bundle_consumer_${variant} filter_consumer.cpp)
     target_link_libraries(bundle_consumer_${variant}
                           PRIVATE dftracer_utils::${variant})
+    add_executable(formats_consumer_${variant} formats_consumer.cpp)
+    target_link_libraries(formats_consumer_${variant}
+                          PRIVATE dftracer_utils::${variant})
   endif()
   if(TARGET dftracer_utils_arrow::${variant})
     add_executable(arrow_consumer_${variant} ../arrow/package_consumer.cpp)

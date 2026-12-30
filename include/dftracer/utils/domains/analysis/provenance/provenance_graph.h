@@ -24,11 +24,8 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/expected.h>
-#include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/query.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -150,7 +147,8 @@ struct ProvenanceGraph {
     dstd::Vector<ProvenanceEntityFile> entity_files;
     ProvenanceStats stats;
 
-    /// {"entities":[...],"activities":[...],"stats":{...}}
+    /// One JSON object with an array under the name of each list above, and
+    /// `stats` with the counts.
     dstd::String to_json() const;
 };
 
@@ -161,20 +159,10 @@ struct ProvenanceGraph {
 /// API attaches relation arrays (used/generated/invalidated/updated) to
 /// events of any category; a byte-level prefilter keeps that cheap.
 /// `slot_count` is the worker parallelism (0 -> 1). A failed scan gives the
-/// error of the view's scan.
+/// error of the view's scan. `view` must stay valid until the task ends.
 coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
     const trace::views::View& view, std::size_t slot_count,
     ProvenanceOptions options = {});
-
-/// Parses a query text that is part of the code. A text that does not parse
-/// is a bug of the caller and ends the process. Exposed for tests.
-duql::Query constant_query(dstd::StringView text);
-
-/// Split `path` into (mount point, path relative to it) using `table`
-/// (longest prefix wins), then the Rabbit rule (/mnt/nnf/\<id\>), then the
-/// first two path components. Exposed for tests.
-dstd::Pair<dstd::String, dstd::String> split_mount(
-    dstd::StringView path, dstd::Span<const ProvenanceMount> table);
 
 }  // namespace dftracer::utils::domains::analysis::provenance
 

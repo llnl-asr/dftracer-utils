@@ -22,8 +22,6 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/json/value_access.h>
-#include <dftracer/utils/json/value_path.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/reserved_args.h>
 #include <simdjson.h>
 
@@ -138,8 +136,8 @@ inline dstd::Optional<dstd::String> text_at(simdjson::dom::element node,
 
 inline dstd::Optional<dstd::String> text_at(json::Value& node,
                                             dstd::StringView path) {
-    return json::at_raw_path(node, path,
-                             [](json::Value& v) { return scalar_text(v); });
+    if (auto v = node.find_path(path)) return scalar_text(*v);
+    return dstd::nullopt;
 }
 
 inline auto find_args(simdjson::dom::element root) {
@@ -216,9 +214,8 @@ inline DensityFold fold_density(json::Value& root, double threshold,
                                 dstd::StringView group_col = {}) {
     EventScalars s;
     if (!parse_event_scalars(root, s))
-        return json::detail::ValueAccess::broken(root)
-                   ? DensityFold::Broken
-                   : DensityFold::Individual;
+        return root.is_malformed() ? DensityFold::Broken
+                                   : DensityFold::Individual;
     if (!s.has_dur) return DensityFold::Individual;
     if (out_dur) *out_dur = s.dur;
     if (threshold <= 0 || s.dur >= threshold) return DensityFold::Individual;
@@ -226,7 +223,7 @@ inline DensityFold fold_density(json::Value& root, double threshold,
     dstd::String group;
     if (!group_col.empty()) {
         group = extract_group_value(root, group_col);
-        if (json::detail::ValueAccess::broken(root)) return DensityFold::Broken;
+        if (root.is_malformed()) return DensityFold::Broken;
     }
     add_to_density(s, s.dur, threshold, begin, dens, std::move(group));
     return DensityFold::Folded;
@@ -244,7 +241,7 @@ inline void fold_individual(json::Value& root, double dur, double threshold,
     dstd::String group;
     if (!group_col.empty()) {
         group = extract_group_value(root, group_col);
-        if (json::detail::ValueAccess::broken(root)) return;
+        if (root.is_malformed()) return;
     }
     add_to_density(s, dur, threshold, begin, dens, std::move(group));
 }
@@ -576,7 +573,7 @@ inline void fold_counter_density(json::Value& root, double begin,
         series.append(key);
         samples.emplace_back(std::move(series), val);
     });
-    if (json::detail::ValueAccess::broken(root)) return;
+    if (root.is_malformed()) return;
     for (const auto& [series, val] : samples)
         add_counter_bucket(dens, s.pid, s.tid, col, series, val, 1);
 }
@@ -859,7 +856,7 @@ inline bool collect_aggregated(
     double draw_end = 0) {
     EventScalars s;
     if (!parse_event_scalars(root, s) || !s.has_ts || s.ts < lo || s.ts > hi ||
-        json::detail::ValueAccess::broken(root))
+        root.is_malformed())
         return false;
     part.times.note(s.ts);
     // Skip a record the sample cannot keep before its args or any copy.
@@ -898,7 +895,7 @@ inline bool collect_aggregated(
         else if (has_dur)
             total = dur;
     }
-    if (json::detail::ValueAccess::broken(root)) return false;
+    if (root.is_malformed()) return false;
     // A record that draws nothing in the view must not take a sample slot.
     std::int64_t first = 0, last = 0;
     if (windows != nullptr && !agg_visible(s.ts, count, windows->of(s.pid),

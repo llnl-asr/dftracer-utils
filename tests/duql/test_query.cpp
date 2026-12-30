@@ -363,8 +363,42 @@ TEST_CASE("Query::matches evaluates a value taken out of an event") {
     CHECK_FALSE(q->matches(*name));
 }
 
+TEST_CASE("Query::matches looks under args for a bare name only when asked") {
+    json::Document doc;
+    auto event = doc.parse(R"({"job":"j","args":{"c":5}})");
+    REQUIRE(event.has_value());
+    auto bare = Query::from_string("c == 5");
+    auto full = Query::from_string("args.c == 5");
+    REQUIRE(bare.has_value());
+    REQUIRE(full.has_value());
+    CHECK(bare->matches(*event));
+    CHECK_FALSE(bare->matches(*event, ArgsFallback::Off));
+    CHECK(full->matches(*event, ArgsFallback::Off));
+}
+
+TEST_CASE("the first stage that a filter cannot hold is named") {
+    CHECK(first_stage_after_filter("cat == \"a\"").empty());
+    CHECK(first_stage_after_filter("where cat == \"a\"").empty());
+    CHECK(first_stage_after_filter("cat ==").empty());
+    CHECK(first_stage_after_filter("").empty());
+    CHECK(first_stage_after_filter("cat == \"a\" | head(3)") == "head");
+    CHECK(first_stage_after_filter("exists(args.size) | take 1") == "take");
+    CHECK(first_stage_after_filter("exists(args.size)").empty());
+    CHECK(first_stage_after_filter("a == 1 | mine(2)") == "mine");
+    CHECK(first_stage_after_filter("select name") == "select");
+    CHECK(first_stage_after_filter("distinct|take 1") == "distinct");
+    CHECK(first_stage_after_filter("distinct#note\n| take 1") == "distinct");
+    CHECK(first_stage_after_filter("a == 1 | agg{n = count()}") == "agg");
+    CHECK(first_stage_after_filter("from \"a.pfw\" | where a == 1") == "from");
+    CHECK(first_stage_after_filter("where a == 1 | where b == 2") == "where");
+}
+
 TEST_CASE("Query::matches on a line that is not an object keeps nothing") {
     json::Document doc;
+    auto record = doc.parse(R"({"cat":"POSIX"})");
+    REQUIRE(record.has_value());
+    json::Value missing = (*record)["args"];
+    CHECK_FALSE(Query::from_string("not exists(cat)")->matches(missing));
     for (const char* line : {"[]", "[1,2]", R"([{"cat":"POSIX"}])"}) {
         auto q = Query::from_string(R"(cat == "POSIX")");
         REQUIRE(q.has_value());

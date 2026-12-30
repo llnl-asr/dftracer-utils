@@ -262,3 +262,27 @@ TEST_CASE("yaml: a string moved in is the buffer of the document") {
     CHECK(value.data() > data);
     CHECK(value.data() < data + 1010);
 }
+
+template <class V>
+concept TakesIndex = requires(const V& v) { v[0]; };
+static_assert(!TakesIndex<Value>);
+
+TEST_CASE("yaml: a name in brackets chains through missing members") {
+    const Document doc = must_parse(
+        "io:\n"
+        "  size: 4\n"
+        "  a.b: 5\n"
+        "  flow: {x: 6}\n"
+        "n: 1\n");
+    const Value root = doc.root();
+    CHECK(root["io"]["size"].as_int() == 4);
+    CHECK(root["io"]["a.b"].as_int() == 5);
+    CHECK(root["io"]["flow"]["x"].as_int() == 6);
+    CHECK(root["io"]["flow"]["y"].is_null());
+    CHECK(root["n"]["size"].is_null());
+    const Value missing = root["x"]["y"];
+    CHECK(missing.is_null());
+    CHECK(missing.raw().empty());
+    CHECK_FALSE(missing.as_int().has_value());
+    CHECK_FALSE(missing.find("a").has_value());
+}

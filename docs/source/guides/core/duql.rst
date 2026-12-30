@@ -674,6 +674,10 @@ Given these three lines::
 
 the loop forwards only the first.
 
+A bare name that the event lacks is read under ``args``, the rule for DFTracer
+events. For records with an ``args`` object of their own, pass
+``duql::ArgsFallback::Off``.
+
 ``matches`` looks up only the fields the filter names and builds no tree. To
 read a few fields yourself, call ``find`` and ``as_int`` or ``as_double`` on the
 value. For files on disk, use ``View``, which reads through the index.

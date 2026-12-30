@@ -723,4 +723,26 @@ TEST_SUITE("viz_schema") {
             CHECK(rows.count("7") == 1);
         }
     }
+
+    TEST_CASE("a bare name does not reach into a path record's args object") {
+        register_schemas();
+        dstd::String trace =
+            R"({"job":"long","begin":1000,"span":500000,"args":{"who":7,"c":5}}
+)";
+        for (int i = 0; i < 200; ++i)
+            trace += dstd::fmt<
+                R"({"job":"j","begin":{},"span":5,"args":{"who":7,"c":5}}
+)">(1000 + i * 1000);
+        auto s = serve("viz_schema_bare", trace);
+        CHECK(s->index->record_schema().id == "srv_args");
+
+        // The long record opens before the window, so the summary gives it.
+        const dstd::StringView window =
+            "/api/viz/stats?begin=100000&end=110000&ts_normalize=0&group=name";
+        const auto rows = [&](dstd::StringView filter) {
+            return stat_rows(get(*s, dstd::fmt<"{}&duql={}">(window, filter)));
+        };
+        CHECK(rows("c%20%3D%3D%205").empty());
+        CHECK(rows("args.c%20%3D%3D%205").count("long") == 1);
+    }
 }

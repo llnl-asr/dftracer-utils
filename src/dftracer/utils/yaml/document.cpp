@@ -66,6 +66,10 @@ dstd::Optional<Value> Value::find(dstd::StringView key) const {
     return LineAccess::find(*this, key);
 }
 
+Value Value::operator[](dstd::StringView key) const {
+    return find(key).value_or(LineAccess::null(storage_));
+}
+
 void Value::for_each_member(
     dstd::FunctionRef<void(dstd::StringView, Value)> fn) const {
     LineAccess::for_each_member(*this, fn);

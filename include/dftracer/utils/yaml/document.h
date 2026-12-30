@@ -36,6 +36,14 @@ class Value {
     /// object or has no such key.
     dstd::Optional<Value> find(dstd::StringView key) const;
 
+    /// The member that @ref find gives, or a null when there is none, so that
+    /// calls chain: `v["io"]["size"].as_int()`. Ask @ref find to tell a missing
+    /// member from a null one. `key` is one name, dots included.
+    Value operator[](dstd::StringView key) const;
+    /// @cond INTERNAL
+    Value operator[](std::size_t index) const = delete;
+    /// @endcond
+
     /// Calls `fn` with the key and the value of every member of an object, in
     /// document order; a null key is empty. Does nothing for any other kind.
     void for_each_member(

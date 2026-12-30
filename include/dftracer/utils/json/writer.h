@@ -23,10 +23,10 @@ namespace dftracer::utils::json {
 ///   w.end_object();
 ///
 /// Members and items are separated by `,` and a key by `:`, with no white
-/// space, and the text starts at the end of `out`. A string is escaped as
-/// @ref append_json_escaped does. A double always has a decimal point or an
-/// exponent, so it reads back as a double, and a double that is not finite is a
-/// caller bug, as JSON has no spelling for it.
+/// space, and the text starts at the end of `out`. Quotes,
+/// backslashes and controls in a string are escaped. A double always has a
+/// decimal point or an exponent, so it reads back as a double, and a double
+/// that is not finite is a caller bug, as JSON has no spelling for it.
 ///
 /// A call that breaks the grammar (a value in an object without a key, a key in
 /// an array, an end with nothing open, a second root, a document that stops
@@ -68,9 +68,11 @@ class Writer {
         else
             value(static_cast<std::uint64_t>(v));
     }
+    /// @cond INTERNAL
     template <class T>
         requires(std::is_pointer_v<T>)
     void value(T) = delete;
+    /// @endcond
     void null();
 
     /// One value written as is. The caller guarantees it is valid JSON.

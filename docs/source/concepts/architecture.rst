@@ -120,8 +120,8 @@ static variant (``src/CMakeLists.txt``), aggregated behind
 - ``dftracer_utils_fileio`` is the file format layer: gzip readers and
   writers, line streams, the parallel writers and hashing. It links the
   runtime and the JSON library and knows nothing about traces.
-- ``dftracer_utils_json`` is the simdjson-backed JSON layer: parsing and
-  the JSON value type.
+- ``dftracer_utils_json`` is the simdjson-backed JSON layer: parsing,
+  the JSON value type and the JSON writer.
 - ``dftracer_utils_yaml`` is the YAML layer.
   It has a reader with a line index for block YAML, and a flow parser that keeps a flat tape of 12-byte entries and no tree.
   It reports errors without exceptions.

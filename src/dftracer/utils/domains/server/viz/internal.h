@@ -15,9 +15,7 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 #include <simdjson.h>
@@ -135,7 +133,7 @@ inline bool parse_event_scalars(json::Value& root, EventScalars& out) {
             if (const auto s = v.as_string()) out.cat = *s;
         }
     });
-    return !json::detail::ValueAccess::broken(root);
+    return !root.is_malformed();
 }
 
 // What a record adds to the I/O counts. A record of no I/O category is not

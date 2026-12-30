@@ -34,7 +34,8 @@ struct WriterOptions {
 ///
 /// A string is written plain only when no YAML 1.1 or 1.2 reader can take it
 /// for a null, a bool, a number, a timestamp or markup; otherwise it is
-/// double-quoted with the escapes of @ref escape_yaml_to. Keys follow the same
+/// double-quoted, with controls and what a reader takes for a line break
+/// escaped and a byte that is not valid UTF-8 as U+FFFD. Keys follow the same
 /// rule, so the key `1` or `yes` comes back as a string. A double always has a
 /// decimal point (`1.0`, `1.0e+20`) so it reads back as a float; the non-finite
 /// ones are `.nan`, `.inf` and `-.inf`.
@@ -81,9 +82,11 @@ class Writer {
         else
             value(static_cast<std::uint64_t>(v));
     }
+    /// @cond INTERNAL
     template <class T>
         requires(std::is_pointer_v<T>)
     void value(T) = delete;
+    /// @endcond
     void null();
 
     /// One scalar token written as is. The caller guarantees it is a single

@@ -145,7 +145,7 @@ bool dom_form(dstd::StringView line, dstd::String& out) {
         line.find_first_not_of(" \t\r\n", used) != dstd::StringView::npos)
         return false;
     write_value(out, *parsed, 0);
-    if (detail::ValueAccess::broken(*parsed)) {
+    if (parsed->is_malformed()) {
         out.clear();
         return false;
     }

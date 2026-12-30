@@ -12,11 +12,18 @@
 #include <dftracer/utils/duql/error.h>
 #include <dftracer/utils/duql/value_map.h>
 
+#include <cstdint>
+
 namespace dftracer::utils::json {
 class Value;
 }
 
 namespace dftracer::utils::duql {
+
+/// Whether a bare name that an event lacks reads the field of that name under
+/// `args`. On is the rule of DFTracer events. A record schema whose records
+/// have an `args` object of their own turns it off.
+enum class ArgsFallback : std::uint8_t { On, Off };
 
 /// Owns a parsed query AST and provides evaluation.
 class Query {
@@ -39,9 +46,9 @@ class Query {
     /// Whether the filter keeps the raw JSON event `event`, the value that
     /// @ref json::Document::parse returned, with the same answer as the
     /// engine: three-valued logic as in @ref evaluate, and a bare name the
-    /// event lacks reads the field of that name under `args`. A line that is
-    /// not a JSON object keeps nothing. Use it where there is no index: a live
-    /// trace, a socket, a plugin, a small file.
+    /// event lacks follows @p fallback. A line that is not a JSON object keeps
+    /// nothing. Use it where there is no index: a live trace, a socket, a
+    /// plugin, a small file.
     ///
     /// It reads from the parse that @ref json::Document::parse made and
     /// parses nothing again: only the fields the filter names are read, each
@@ -50,7 +57,8 @@ class Query {
     /// invalid, as after a new parse. A value taken out of an event is
     /// evaluated from its own text, which a parser of its own reads once more.
     /// For files on disk View is the fast path.
-    bool matches(const json::Value& event) const;
+    bool matches(const json::Value& event,
+                 ArgsFallback fallback = ArgsFallback::On) const;
     /// Original query source string.
     const dstd::String& source() const { return source_; }
     /// Serialize AST back to query DSL string.
@@ -95,6 +103,12 @@ inline auto Expr::build() const { return Query::from_string(to_string()); }
 
 /// Parse a query string into dstd::Optional (nullopt on failure).
 dstd::Optional<Query> try_parse(dstd::StringView input);
+
+/// The word of the first stage of the pipeline @p text that no filter can
+/// hold, such as `sink` in `cat == "a" | sink ...`, valid as long as @p text.
+/// Only the first stage may be a filter. Empty when @p text has a syntax error
+/// or is a filter. It tells a caller that takes only a filter what to refuse.
+dstd::StringView first_stage_after_filter(dstd::StringView text);
 
 }  // namespace dftracer::utils::duql
 

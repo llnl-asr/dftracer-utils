@@ -195,7 +195,7 @@ inline bool is_whole_record(simdjson::dom::parser& parser,
     auto parsed = document.parse(line);
     if (!parsed || parsed->type() != json::Value::Type::Object) return false;
     read_whole_value(std::move(*parsed));
-    return !json::detail::ValueAccess::broken(*parsed);
+    return !parsed->is_malformed();
 }
 
 inline bool is_bigint_token(dstd::StringView token) {

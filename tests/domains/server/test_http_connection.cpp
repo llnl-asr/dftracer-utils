@@ -64,8 +64,7 @@ dstd::String serve(dstd::StringView pipelined) {
             static_cast<ssize_t>(pipelined.size()));
     ::shutdown(fds[1], SHUT_WR);
 
-    struct sockaddr_in addr{};
-    dftu_utils_test::run_here(handle_connection(fds[0], addr, router));
+    dftu_utils_test::run_here(handle_connection(fds[0], router));
     ::close(fds[0]);
 
     dstd::String out;
@@ -139,8 +138,7 @@ TEST_CASE("two keep-alive requests in one write are both answered") {
         ::shutdown(fds[1], SHUT_WR);
     });
 
-    struct sockaddr_in addr{};
-    dftu_utils_test::run_here(handle_connection(fds[0], addr, router));
+    dftu_utils_test::run_here(handle_connection(fds[0], router));
     client.join();
     ::close(fds[0]);
     ::close(fds[1]);
@@ -176,8 +174,7 @@ TEST_CASE("a stream that cannot be sent ends the connection") {
             static_cast<ssize_t>(both.size()));
     if (!headers_sent) ::close(fds[1]);
 
-    struct sockaddr_in addr{};
-    dftu_utils_test::run_here(handle_connection(fds[0], addr, router));
+    dftu_utils_test::run_here(handle_connection(fds[0], router));
     ::close(fds[0]);
     CHECK(answered == 0);
 }
@@ -221,9 +218,8 @@ TEST_CASE("an answer larger than the socket buffer arrives whole") {
     config.thread_count = 2;
     config.io_backend_type = runtime::io::IoBackendType::Threadpool;
     Runtime rt(config);
-    struct sockaddr_in addr{};
     dftu_utils_test::ok(
-        rt.submit(handle_connection(fds[0], addr, router), "large").wait());
+        rt.submit(handle_connection(fds[0], router), "large").wait());
     rt.shutdown();
     ::shutdown(fds[0], SHUT_RDWR);
     client.join();

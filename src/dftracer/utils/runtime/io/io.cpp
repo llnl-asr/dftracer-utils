@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 
 namespace dftracer::utils::runtime::io {
 
@@ -27,24 +26,6 @@ struct BackendSlot {
 };
 
 thread_local BackendSlot t_backend;
-
-// Max iovec entries writev(2) accepts. glibc only exposes IOV_MAX under XOPEN
-// feature macros and spells it UIO_MAXIOV; sysconf is the portable query.
-// io_uring's IORING_OP_WRITEV is bounded by the same limit.
-int iov_max_entries() noexcept {
-    static const int value = [] {
-        long n = ::sysconf(_SC_IOV_MAX);
-        if (n > 0) return static_cast<int>(n);
-#if defined(IOV_MAX)
-        return static_cast<int>(IOV_MAX);
-#elif defined(UIO_MAXIOV)
-        return static_cast<int>(UIO_MAXIOV);
-#else
-        return 1024;
-#endif
-    }();
-    return value;
-}
 
 IoAwaitable dispatch(IoAwaitable op) noexcept {
     if (IoBackend* backend = current_backend()) {
@@ -472,32 +453,6 @@ IoAwaitable readv(dstd::NativeHandle fd, const struct iovec* iov,
 IoAwaitable writev(dstd::NativeHandle fd, const struct iovec* iov,
                    int iovcnt) noexcept {
     return dispatch(make_vector_op(IoOpKind::Writev, fd, iov, iovcnt));
-}
-
-coro::CoroTask<ssize_t> writev_all(dstd::NativeHandle fd, struct iovec* iov,
-                                   int iovcnt) {
-    ssize_t total = 0;
-    int i = 0;
-    while (i < iovcnt) {
-        int n = std::min(iovcnt - i, iov_max_entries());
-        ssize_t rc = co_await runtime::io::writev(fd, iov + i, n);
-        if (rc < 0) co_return rc;
-        if (rc == 0) co_return -EIO;  // no progress; avoid spinning
-        total += rc;
-
-        auto written = static_cast<std::size_t>(rc);
-        while (i < iovcnt && written > 0) {
-            if (written >= iov[i].iov_len) {
-                written -= iov[i].iov_len;
-                ++i;
-            } else {
-                iov[i].iov_base = static_cast<char*>(iov[i].iov_base) + written;
-                iov[i].iov_len -= written;
-                written = 0;
-            }
-        }
-    }
-    co_return total;
 }
 
 IoAwaitable preadv(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,

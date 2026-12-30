@@ -28,7 +28,6 @@
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/plugins/abi_context.h>
@@ -1067,8 +1066,7 @@ dftu_status host_trace_read(::dftu_ctx* ctx, void* h, const char* path,
                             trace::views::detail::extract_fold_event_into(
                                 fe, record, intern, /*needs_args=*/true, &cache,
                                 nullptr, false, &hints);
-                        if (json::detail::ValueAccess::broken(record))
-                            batch_events.discard_last();
+                        if (record.is_malformed()) batch_events.discard_last();
                     }
                     if (batch_events.empty()) return;
                     dataframe::DataFrame df =

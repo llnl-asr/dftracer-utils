@@ -20,9 +20,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/duql/syntax/parser.h>
 #include <dftracer/utils/json/record_parser.h>
-#include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 #include <simdjson.h>
 
@@ -130,19 +128,11 @@ struct VizWindow {
 inline dstd::Optional<HttpResponse> refuse_duql(dstd::StringView query,
                                                 dstd::StringView endpoint) {
     if (query.empty() || duql::try_parse(query)) return dstd::nullopt;
-    if (auto tree = duql::syntax::parse(query); tree && tree->pipeline) {
-        const auto& stages = tree->pipeline->stages;
-        for (std::size_t i = 0; i < stages.size(); ++i) {
-            if (i == 0 &&
-                std::holds_alternative<duql::syntax::Where>(stages[i].node))
-                continue;
-            dstd::StringView word = query.substr(stages[i].span.offset);
-            word = word.substr(0, word.find_first_of(" \t\r\n("));
-            return HttpResponse::bad_request(
-                dstd::fmt<"endpoint {} takes a filter; stages such as '{}' are "
-                          "not supported here">(endpoint, word));
-        }
-    }
+    if (const auto stage = duql::first_stage_after_filter(query);
+        !stage.empty())
+        return HttpResponse::bad_request(
+            dstd::fmt<"endpoint {} takes a filter; stages such as '{}' are "
+                      "not supported here">(endpoint, stage));
     return HttpResponse::bad_request(dstd::fmt<"Invalid duql: {}">(query));
 }
 

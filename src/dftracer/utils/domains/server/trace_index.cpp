@@ -28,7 +28,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/fs/fs.h>
-#include <dftracer/utils/runtime/io/io_backend.h>
+#include <dftracer/utils/runtime/io/backend_type.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/trace/index/extensions/kinds/time_bounds.h>
@@ -156,25 +156,6 @@ dstd::Result<bool> index_is_stale(dstd::PathView root,
         unlisted.emplace_back(file.path());
     }
     return changed || !unlisted.empty();
-}
-
-dstd::Result<dstd::SharedPtr<const TraceIndex::FileChunkMeta>> read_chunk_meta(
-    const TraceIndex::FileInfo& file) {
-    auto opened = trace::index::plan::open_snapshot(file.index_path);
-    if (!opened) return opened.error();
-    const auto& snapshot = *opened;
-    const auto found = snapshot.file(fileio::get_logical_path(file.path));
-    if (!found) return found.error();
-    const auto& ref = *found;
-    if (!ref) return dstd::SharedPtr<const TraceIndex::FileChunkMeta>{};
-    auto m = dstd::make_shared<TraceIndex::FileChunkMeta>();
-    auto spans = trace::index::spans(snapshot, *ref);
-    if (!spans) return spans.error();
-    m->spans = std::move(*spans);
-    auto stats = trace::index::chunk_stats(snapshot, *ref);
-    if (!stats) return stats.error();
-    m->stats = std::move(*stats);
-    return dstd::SharedPtr<const TraceIndex::FileChunkMeta>(std::move(m));
 }
 
 // Indexes `entries` in one build and adds the cause of each one that fails to
@@ -1510,33 +1491,6 @@ const TraceIndex::FileInfo* TraceIndex::find_file(dstd::PathView path) const {
 const TraceIndex::FileInfo* TraceIndex::file_at(std::size_t index) const {
     if (index >= files_.size()) return nullptr;
     return &files_[index];
-}
-
-dstd::SharedPtr<const TraceIndex::FileChunkMeta> TraceIndex::chunk_meta(
-    const FileInfo& file) {
-    {
-        std::lock_guard<std::mutex> lock(chunk_meta_mutex_);
-        auto it = chunk_meta_.find(file.path.str());
-        if (it != chunk_meta_.end()) return it->second;
-    }
-
-    // Build outside the lock: the index read is slow and the result is
-    // immutable, so a rare concurrent double-read just discards one copy.
-    dstd::SharedPtr<const FileChunkMeta> meta;  // null == known-unavailable
-    if (!file.index_path.empty()) {
-        auto built = read_chunk_meta(file);
-        if (built)
-            meta = std::move(*built);
-        else
-            DFTRACER_UTILS_LOG_WARN(
-                "TraceIndex: chunk metadata read failed for {}: {}",
-                file.path.str(), built.error().message());
-    }
-
-    std::lock_guard<std::mutex> lock(chunk_meta_mutex_);
-    return chunk_meta_
-        .try_emplace(dstd::String(file.path.str()), std::move(meta))
-        .first->second;
 }
 
 trace::index::gzip::TimeBounds TraceIndex::shown_range(

@@ -95,6 +95,7 @@ dftracer/utils/dataframe/udaf.h
 dftracer/utils/dataframe/udaf_adapter.h
 dftracer/utils/dataframe/udf.h
 dftracer/utils/dataframe/udf_adapter.h
+dftracer/utils/domains/analysis/provenance/provenance_graph.h
 dftracer/utils/dstd/algorithm.h
 dftracer/utils/dstd/any.h
 dftracer/utils/dstd/ascii.h
@@ -179,11 +180,13 @@ dftracer/utils/duql/detail/ast.h
 dftracer/utils/duql/detail/ast_string.h
 dftracer/utils/duql/detail/query_access.h
 dftracer/utils/duql/detail/string_literal.h
+dftracer/utils/duql/errc.h
 dftracer/utils/duql/error.h
 dftracer/utils/duql/explain_mode.h
 dftracer/utils/duql/query.h
 dftracer/utils/duql/types.h
 dftracer/utils/duql/value_map.h
+dftracer/utils/json/writer.h
 dftracer/utils/trace/index/c_api.h
 dftracer/utils/trace/index/indexer.h
 dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h
@@ -242,6 +245,7 @@ dftracer/utils/runtime/fs/filesystem.h
 dftracer/utils/runtime/fs/fs.h
 dftracer/utils/runtime/io/backend.h
 dftracer/utils/runtime/io/backend_type.h
+dftracer/utils/runtime/io/socket.h
 dftracer/utils/runtime/runtime.h
 dftracer/utils/runtime/scheduler/task_executor.h
 dftracer/utils/runtime/task_handle.h
@@ -254,6 +258,10 @@ dftracer/utils/trace/views/c_api.h
 dftracer/utils/trace/views/join_type.h
 dftracer/utils/trace/views/live_view.h
 dftracer/utils/trace/views/view.h
+dftracer/utils/yaml/document.h
+dftracer/utils/yaml/records.h
+dftracer/utils/yaml/run_jobs.h
+dftracer/utils/yaml/writer.h
 dftracer/utils/arrow/arrow.h
 dftracer/utils/arrow/batch.h
 dftracer/utils/arrow/c_api.h

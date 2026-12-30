@@ -238,16 +238,9 @@ IoAwaitable readv(dstd::NativeHandle fd, const struct iovec* iov,
                   int iovcnt) noexcept;
 
 /// Scatter-gather sequential write. Works on any fd type. Like writev(2), it
-/// accepts at most IOV_MAX entries and may write fewer bytes than requested;
-/// use writev_all() unless you handle both.
+/// accepts at most IOV_MAX entries and may write fewer bytes than requested.
 IoAwaitable writev(dstd::NativeHandle fd, const struct iovec* iov,
                    int iovcnt) noexcept;
-
-/// writev() until every byte is sent: splits runs longer than IOV_MAX and
-/// resumes after short writes. `iov` is mutated as entries are consumed.
-/// Returns the bytes written, or a negative errno on failure.
-coro::CoroTask<ssize_t> writev_all(dstd::NativeHandle fd, struct iovec* iov,
-                                   int iovcnt);
 
 /// Scatter-gather positional read. Only works on seekable fds.
 IoAwaitable preadv(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,

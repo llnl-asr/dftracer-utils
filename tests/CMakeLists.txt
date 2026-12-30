@@ -154,6 +154,9 @@ add_test(
 add_test(NAME index_layers
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_index_layers.cmake)
+add_test(NAME server_public_headers
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_server_public_headers.cmake)
 add_test(NAME library_folders
          COMMAND ${CMAKE_COMMAND} -DCOMPILE_COMMANDS=${CMAKE_BINARY_DIR}/compile_commands.json -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_library_folders.cmake)
@@ -688,6 +691,7 @@ set(TEST_CPP_SOURCES
     comm/test_observe.cpp
     # Async I/O tests
     runtime/io/test_async_io.cpp
+    runtime/io/test_socket.cpp
     # Task Graph tests
     # Reader tests
     trace/reader/test_reader.cpp
@@ -719,6 +723,7 @@ set(TEST_CPP_SOURCES
     domains/server/test_viz_one_file.cpp
     domains/server/test_viz_run.cpp
     domains/server/test_http_connection.cpp
+    domains/server/test_tcp_listener.cpp
     domains/workload/genesis/test_genesis.cpp
     domains/analysis/provenance/test_provenance_graph.cpp
     trace/index/test_index_api.cpp

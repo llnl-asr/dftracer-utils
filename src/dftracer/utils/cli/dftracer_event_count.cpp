@@ -19,7 +19,6 @@
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/plugins/host/global_plugins.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
@@ -175,7 +174,7 @@ class StreamCounter {
                     path_decoder_
                         ? true
                         : trace::views::detail::counts_as_event(*parsed);
-                if (json::detail::ValueAccess::broken(*parsed))
+                if (parsed->is_malformed())
                     ++dropped_;
                 else if (counted)
                     ++count_;

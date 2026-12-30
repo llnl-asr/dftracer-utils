@@ -4,7 +4,9 @@
 
 #include <dftracer/utils/dstd/error.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 namespace dftracer::utils::duql {
 

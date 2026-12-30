@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/domains/analysis/statistics/statistics_query_utility.h>
 #include <dftracer/utils/domains/server/cursor.h>
 #include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/http_response.h>
@@ -14,14 +13,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/json_doc_guard.h>
-#include <dftracer/utils/json/json_value.h>
-#include <dftracer/utils/trace/index/build/resolver.h>
-#include <dftracer/utils/trace/index/record_schema.h>
-#include <dftracer/utils/trace/internal/utils.h>
-#include <dftracer/utils/trace/views/view_definition.h>
-#include <dftracer/utils/trace/views/view_planner_utility.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
 #include <simdjson.h>
 
 #include <cstddef>
@@ -32,7 +23,6 @@ namespace dftracer::utils::domains::server {
 
 using namespace dftracer::utils::trace;
 
-using namespace dftracer::utils::domains::analysis::statistics;
 using namespace dftracer::utils::trace::views;
 
 static void append_file_flags(simdjson::builder::string_builder& b,

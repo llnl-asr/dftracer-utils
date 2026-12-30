@@ -182,8 +182,8 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
     register_viz_ui(router);
 
     TcpListener listener(bind_addr, port);
-    if (!listener.start()) {
-        DFTRACER_UTILS_LOG_ERROR("Failed to bind to {}:{}", bind_addr, port);
+    if (auto started = listener.start(); !started) {
+        DFTRACER_UTILS_LOG_ERROR("{}", started.error().message());
         co_return 1;
     }
 
@@ -233,9 +233,8 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
             });
 #endif
             auto on_connection =
-                [router_ptr](int client_fd,
-                             struct sockaddr_in addr) -> coro::CoroTask<void> {
-                co_await handle_connection(client_fd, addr, *router_ptr);
+                [router_ptr](int client_fd) -> coro::CoroTask<void> {
+                co_await handle_connection(client_fd, *router_ptr);
             };
             co_await listener.accept_loop(ctx, on_connection);
         });

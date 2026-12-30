@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/domains/analysis/provenance/constant_query.h>
 #include <dftracer/utils/domains/analysis/provenance/provenance_graph.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/writer.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <simdjson.h>
 
@@ -410,14 +411,21 @@ ProvenanceGraph finish(Acc&& a) {
     return g;
 }
 
-void str_array(simdjson::builder::string_builder& b,
+void str_array(json::Writer& w, dstd::StringView key,
                dstd::Span<const dstd::String> v) {
-    b.start_array();
-    for (std::size_t i = 0; i < v.size(); ++i) {
-        if (i) b.append_comma();
-        b.escape_and_append_with_quotes(v[i]);
-    }
-    b.end_array();
+    w.key(key);
+    w.begin_array();
+    for (const auto& s : v) w.value(s);
+    w.end_array();
+}
+
+void members(json::Writer&) {}
+
+template <class V, class... Rest>
+void members(json::Writer& w, dstd::StringView key, const V& v,
+             const Rest&... rest) {
+    w.member(key, v);
+    members(w, rest...);
 }
 
 // ---------------------------------------------------------------------------
@@ -654,8 +662,9 @@ dstd::Vector<ProvenanceMount> host_mount_table(
     return t;
 }
 
-}  // namespace
-
+// Split `path` into (mount point, path relative to it) using `table`
+// (longest prefix wins), then the Rabbit rule (/mnt/nnf/<id>), then the
+// first two path components.
 dstd::Pair<dstd::String, dstd::String> split_mount(
     dstd::StringView path, dstd::Span<const ProvenanceMount> table) {
     const ProvenanceMount* best = nullptr;
@@ -687,90 +696,76 @@ dstd::Pair<dstd::String, dstd::String> split_mount(
     return {dstd::String(path.substr(0, n)), rel_of(n)};
 }
 
+}  // namespace
+
 dstd::String ProvenanceGraph::to_json() const {
-    using server::append_each;
-    using server::append_key;
-    using server::append_members;
-    simdjson::builder::string_builder b;
-    b.start_object();
-    bool first_section = true;
+    dstd::String out;
+    json::Writer w(out);
+    w.begin_object();
     const auto section = [&](dstd::StringView key, const auto& items,
                              auto&& write) {
-        if (!first_section) b.append_comma();
-        first_section = false;
-        append_key(b, key);
-        b.start_array();
-        append_each(b, items, [&](const auto& item) {
-            b.start_object();
+        w.key(key);
+        w.begin_array();
+        for (const auto& item : items) {
+            w.begin_object();
             write(item);
-            b.end_object();
-        });
-        b.end_array();
+            w.end_object();
+        }
+        w.end_array();
     };
     section("entities", entities, [&](const auto& e) {
-        append_members(b, "hash", e.hash, "type", e.type, "id", e.id, "store",
-                       e.store, "uri", e.uri);
-        b.append_comma();
-        append_key(b, "pids");
-        b.start_array();
-        append_each(b, e.pids, [&](const auto& pid) { b.append(pid); });
-        b.end_array();
+        members(w, "hash", e.hash, "type", e.type, "id", e.id, "store", e.store,
+                "uri", e.uri);
+        w.key("pids");
+        w.begin_array();
+        for (const auto pid : e.pids) w.value(pid);
+        w.end_array();
     });
     section("entity_relations", entity_relations, [&](const auto& r) {
-        append_members(b, "relation", r.relation, "subject", r.subject,
-                       "object", r.object);
+        members(w, "relation", r.relation, "subject", r.subject, "object",
+                r.object);
     });
     section("types", types, [&](const auto& t) {
-        append_members(b, "name", t.name, "role", t.role, "description",
-                       t.description);
+        members(w, "name", t.name, "role", t.role, "description",
+                t.description);
     });
     section("activities", activities, [&](const auto& a) {
-        append_members(b, "aid", a.aid, "name", a.name, "activity", a.activity,
-                       "pid", a.pid, "ts", a.ts, "dur", a.dur);
-        const auto list = [&](dstd::StringView key, const auto& values) {
-            b.append_comma();
-            append_key(b, key);
-            str_array(b, values);
-        };
-        list("used", a.used);
-        list("generated", a.generated);
-        list("invalidated", a.invalidated);
-        list("updated", a.updated);
-        b.append_comma();
-        append_members(b, "cat", a.cat);
+        members(w, "aid", a.aid, "name", a.name, "activity", a.activity, "pid",
+                a.pid, "ts", a.ts, "dur", a.dur);
+        str_array(w, "used", a.used);
+        str_array(w, "generated", a.generated);
+        str_array(w, "invalidated", a.invalidated);
+        str_array(w, "updated", a.updated);
+        w.member("cat", a.cat);
     });
     section("files", files, [&](const auto& f) {
-        append_members(b, "fhash", f.fhash, "path", f.path, "mount", f.mount,
-                       "rel", f.rel);
+        members(w, "fhash", f.fhash, "path", f.path, "mount", f.mount, "rel",
+                f.rel);
     });
     section("mounts", mounts, [&](const auto& m) {
-        append_members(b, "path", m.path, "fstype", m.fstype);
+        members(w, "path", m.path, "fstype", m.fstype);
     });
     section("accesses", accesses, [&](const auto& x) {
-        append_members(b, "aid", x.aid, "fhash", x.fhash, "path", x.path, "op",
-                       x.op, "calls", x.calls, "bytes", x.bytes);
+        members(w, "aid", x.aid, "fhash", x.fhash, "path", x.path, "op", x.op,
+                "calls", x.calls, "bytes", x.bytes);
     });
     section("entity_files", entity_files, [&](const auto& e) {
-        append_members(b, "entity", e.entity, "fhash", e.fhash, "path", e.path);
+        members(w, "entity", e.entity, "fhash", e.fhash, "path", e.path);
     });
-    b.append_comma();
-    append_key(b, "stats");
-    b.start_object();
-    append_members(
-        b, "entities", entities.size(), "activities", activities.size(),
-        "entity_records", stats.entity_records, "prov_events",
-        stats.prov_events, "cont_events", stats.cont_events, "dangling_hashes",
-        stats.dangling_hashes, "isolated_entities", stats.isolated_entities,
-        "truncated_activities", stats.truncated_activities, "orphan_chunks",
-        stats.orphan_chunks, "files", files.size(), "mounts", mounts.size(),
-        "io_events", stats.io_events, "io_attributed", stats.io_attributed,
-        "files_excluded", stats.files_excluded);
-    b.end_object();
-    b.end_object();
-    dstd::StringView text;
-    if (b.view().get(text) != simdjson::SUCCESS)
-        dstd::fatal("provenance: a JSON builder ran out of memory");
-    return dstd::String(text);
+    w.key("stats");
+    w.begin_object();
+    members(w, "entities", entities.size(), "activities", activities.size(),
+            "entity_records", stats.entity_records, "prov_events",
+            stats.prov_events, "cont_events", stats.cont_events,
+            "dangling_hashes", stats.dangling_hashes, "isolated_entities",
+            stats.isolated_entities, "truncated_activities",
+            stats.truncated_activities, "orphan_chunks", stats.orphan_chunks,
+            "files", files.size(), "mounts", mounts.size(), "io_events",
+            stats.io_events, "io_attributed", stats.io_attributed,
+            "files_excluded", stats.files_excluded);
+    w.end_object();
+    w.end_object();
+    return out;
 }
 
 duql::Query constant_query(dstd::StringView text) {

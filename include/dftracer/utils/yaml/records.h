@@ -89,8 +89,8 @@ class Records {
     Records& operator=(Records&&) noexcept;
     ~Records();
 
-    /// Takes the text, which the parse rewrites. `source_name` names it in an
-    /// error. Nothing is parsed until @ref next.
+    /// Takes the text. `source_name` names it in an error. Nothing is parsed
+    /// until @ref next.
     static Records from_text(dstd::String text, dstd::StringView source_name,
                              RecordsOptions options = {});
 

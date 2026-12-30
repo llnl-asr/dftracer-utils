@@ -6,10 +6,10 @@
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/scope_exit.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/runtime/io/ops.h>
-#include <sys/uio.h>
+#include <dftracer/utils/runtime/io/socket.h>
 
 #include <cstring>
 
@@ -21,22 +21,15 @@ namespace dftracer::utils::domains::server {
 
 namespace {
 
-// One send may take only a part of the bytes, so it repeats until all are out.
-coro::CoroTask<bool> send_all(int fd, dstd::StringView bytes) {
-    while (!bytes.empty()) {
-        const ssize_t sent =
-            co_await runtime::io::send(fd, bytes.data(), bytes.size(), 0);
-        if (sent <= 0) co_return false;
-        bytes.remove_prefix(static_cast<std::size_t>(sent));
-    }
-    co_return true;
+coro::CoroTask<bool> send_text(int fd, dstd::StringView text) {
+    auto sent = co_await runtime::io::send_all(
+        fd, dstd::Span<const dstd::StringView>(&text, 1));
+    co_return sent.has_value();
 }
 
 }  // namespace
 
-coro::CoroTask<void> handle_connection(int client_fd,
-                                       struct sockaddr_in /*addr*/,
-                                       Router& router) {
+coro::CoroTask<void> handle_connection(int client_fd, Router& router) {
     // 8 KiB receive buffer. For HTTP/1.1 GET requests this is plenty.
     // Requests larger than this are rejected as "too large".
     constexpr std::size_t BUF_SIZE = 8192;
@@ -47,10 +40,10 @@ coro::CoroTask<void> handle_connection(int client_fd,
 
     while (true) {
         if (need_data) {
-            ssize_t n = co_await runtime::io::recv(client_fd, buf + buf_used,
-                                                   BUF_SIZE - buf_used, 0);
-            if (n <= 0) break;  // Connection closed or error
-            buf_used += static_cast<std::size_t>(n);
+            const dstd::Span<char> rest(buf + buf_used, BUF_SIZE - buf_used);
+            auto got = co_await runtime::io::receive(client_fd, rest);
+            if (!got || *got == 0) break;
+            buf_used += *got;
         }
         need_data = true;
 
@@ -63,7 +56,7 @@ coro::CoroTask<void> handle_connection(int client_fd,
                 // Buffer full but still no complete request.
                 auto resp = HttpResponse::bad_request("Request too large");
                 auto out = resp.serialize();
-                co_await send_all(client_fd, out);
+                co_await send_text(client_fd, out);
                 break;
             }
             continue;
@@ -71,7 +64,7 @@ coro::CoroTask<void> handle_connection(int client_fd,
         if (parsed < 0) {
             auto resp = HttpResponse::bad_request("Malformed HTTP request");
             auto out = resp.serialize();
-            co_await send_all(client_fd, out);
+            co_await send_text(client_fd, out);
             break;
         }
 
@@ -90,12 +83,10 @@ coro::CoroTask<void> handle_connection(int client_fd,
         HttpResponse resp = co_await router.handle(req);
         if (resp.is_streaming()) {
             auto hdrs = resp.serialize_headers();
-            bool sent = co_await send_all(client_fd, hdrs);
+            bool sent = co_await send_text(client_fd, hdrs);
             if (sent) {
-                static constexpr char NEWLINE_CH = '\n';
-                static constexpr char crlf[] = "\r\n";
                 char hex[24];
-                dstd::Vector<struct iovec> iovs;
+                dstd::Vector<dstd::StringView> pieces;
 
                 for (;;) {
                     auto chunk = co_await resp.stream->next();
@@ -111,19 +102,18 @@ coro::CoroTask<void> handle_connection(int client_fd,
                         dstd::fmt_to<"{:x}\r\n">(hex, sizeof(hex), payload_size)
                             .size;
 
-                    iovs.clear();
-                    iovs.reserve(chunk->views.size() * 2 + 2);
-                    iovs.push_back({hex, hex_size});
+                    pieces.clear();
+                    pieces.reserve(chunk->views.size() * 2 + 2);
+                    pieces.push_back(dstd::StringView(hex, hex_size));
                     for (const auto& sv : chunk->views) {
-                        iovs.push_back(
-                            {const_cast<char*>(sv.data()), sv.size()});
-                        iovs.push_back({const_cast<char*>(&NEWLINE_CH), 1});
+                        pieces.push_back(sv);
+                        pieces.push_back("\n");
                     }
-                    iovs.push_back({const_cast<char*>(crlf), 2});
+                    pieces.push_back("\r\n");
 
-                    auto rc = co_await runtime::io::writev_all(
-                        client_fd, iovs.data(), static_cast<int>(iovs.size()));
-                    if (rc < 0) {
+                    auto written =
+                        co_await runtime::io::send_all(client_fd, pieces);
+                    if (!written) {
                         DFTRACER_UTILS_LOG_ERROR(
                             "Streaming write failed; closing connection");
                         sent = false;
@@ -131,14 +121,14 @@ coro::CoroTask<void> handle_connection(int client_fd,
                     }
                 }
             }
-            if (sent) sent = co_await send_all(client_fd, "0\r\n\r\n");
+            if (sent) sent = co_await send_text(client_fd, "0\r\n\r\n");
             if (!sent) {
                 token.cancel();
                 break;
             }
         } else {
             auto out = resp.serialize();
-            const bool sent = co_await send_all(client_fd, out);
+            const bool sent = co_await send_text(client_fd, out);
             if (!sent) break;
         }
 
@@ -158,9 +148,6 @@ coro::CoroTask<void> handle_connection(int client_fd,
 
         if (!keep_alive) break;
     }
-
-    // Note: the caller (tcp_listener) is responsible for closing
-    // client_fd via runtime::io::close() after this coroutine returns.
 
 #ifdef __linux__
     // Return freed heap pages to the OS.  Each request may decompress

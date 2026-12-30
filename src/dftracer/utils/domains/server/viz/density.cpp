@@ -7,7 +7,6 @@
 #include <dftracer/utils/domains/server/viz/summary_build.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
-#include <dftracer/utils/trace/views/view_scanner_utility.h>
 
 #include <algorithm>
 #include <cmath>

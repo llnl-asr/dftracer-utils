@@ -5,11 +5,10 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 
-#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -24,42 +23,37 @@ namespace dftracer::utils::domains::server {
 class TcpListener {
    public:
     TcpListener(dstd::String addr, std::uint16_t port);
-    ~TcpListener();
 
     TcpListener(const TcpListener&) = delete;
     TcpListener& operator=(const TcpListener&) = delete;
 
-    /// Bind and listen. Returns true on success.
-    bool start(int backlog = 128);
+    /// Bind and listen.
+    dstd::Result<void> start();
 
     /// Accept loop: yields new client fds via coroutine.
-    /// Runs until stop() is called or the listen socket is closed.
-    /// Spawns handler(client_fd, addr) for each accepted connection.
-    using ConnectionHandler = dstd::Function<coro::CoroTask<void>(
-        int client_fd, struct sockaddr_in addr)>;
+    /// Runs until a signal asks for a shutdown or the listen socket fails, then
+    /// ends the connections that still wait for their client.
+    /// Spawns handler(client_fd) for each accepted connection and closes the
+    /// connection after it. This listener must outlive the join of `scope`.
+    using ConnectionHandler =
+        dstd::Function<coro::CoroTask<void>(int client_fd)>;
     coro::CoroTask<void> accept_loop(coro::Scope& scope,
                                      ConnectionHandler handler);
 
-    /// Request graceful shutdown. The accept loop will break on the
-    /// next iteration. In-flight handlers drain via @ref
-    /// dftracer::utils::coro::Scope "Scope".
-    void stop();
-
-    int fd() const { return listen_fd_; }
+    int fd() const { return listener_.get(); }
     std::uint16_t port() const { return port_; }
 
    private:
-    /// Track live client fds so shutdown can interrupt handlers parked in recv
-    /// on keep-alive connections (otherwise the accept loop breaks but the
-    /// spawned handlers never return and the scope never joins).
-    void track_active(int fd);
-    void untrack_active(int fd);
+    /// An accepted connection that shutdown can interrupt while its handler
+    /// waits for a client that keeps it open. It ends with the handler, or
+    /// with a spawn that the scope refuses.
+    class Connection;
+
     void shutdown_active();
 
     dstd::String bind_addr_;
     std::uint16_t port_;
-    int listen_fd_ = -1;
-    std::atomic<bool> stopped_{false};
+    dstd::ScopedFd listener_;
     std::mutex active_mu_;
     dstd::HashSet<int> active_fds_;
 };

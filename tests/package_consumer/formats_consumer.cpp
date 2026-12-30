@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/domains/analysis/provenance/provenance_graph.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/errc.h>
+#include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/writer.h>
+#include <dftracer/utils/runtime/io/socket.h>
 #include <dftracer/utils/yaml/document.h>
 #include <dftracer/utils/yaml/records.h>
 #include <dftracer/utils/yaml/writer.h>
@@ -50,5 +53,12 @@ int main() {
 
     const dstd::String graph =
         domains::analysis::provenance::ProvenanceGraph{}.to_json();
-    return reader.parse(graph) ? 0 : 7;
+    if (!reader.parse(graph)) return 7;
+
+    if (duql::first_stage_after_filter("a == 1 | take 2") != "take") return 8;
+    const auto query = duql::Query::from_string("size == 1");
+    auto record = reader.parse(R"({"args":{"size":1}})");
+    if (!query || !record || query->matches(*record, duql::ArgsFallback::Off))
+        return 9;
+    return runtime::io::listen_tcp("127.0.0.1", 0) ? 0 : 10;
 }

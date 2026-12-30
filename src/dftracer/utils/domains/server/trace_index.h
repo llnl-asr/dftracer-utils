@@ -19,7 +19,6 @@
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/trace/index/gzip/member.h>
 #include <dftracer/utils/trace/index/record_schema.h>
-#include <dftracer/utils/trace/index/schemas/dft/statistics.h>
 #include <dftracer/utils/trace/time_metric.h>
 
 #include <atomic>
@@ -58,15 +57,6 @@ class TraceIndex {
         dstd::String error;
     };
 
-    /// Per-file chunk metadata read once from the immutable index: byte spans
-    /// and per-chunk statistics, keyed by checkpoint index. Shared read-only.
-    struct FileChunkMeta {
-        dstd::Vector<dftracer::utils::trace::index::gzip::ChunkSpan> spans;
-        dstd::Vector<
-            dftracer::utils::trace::index::schemas::dft::ChunkStatisticsResult>
-            stats;
-    };
-
     TraceIndex(dstd::Path directory, dstd::Path index_dir,
                std::size_t max_concurrent = 8,
                std::size_t checkpoint_size =
@@ -90,11 +80,6 @@ class TraceIndex {
 
     /// Find a file by index. Returns nullptr if out of range.
     const FileInfo* file_at(std::size_t index) const;
-
-    /// Chunk spans + statistics for a file, read from the index on first use
-    /// and cached for the process lifetime (the index is immutable). Returns
-    /// nullptr when the file has no index or the read fails. Thread-safe.
-    dstd::SharedPtr<const FileChunkMeta> chunk_meta(const FileInfo& file);
 
     dstd::PathView directory() const { return directory_; }
     dstd::PathView index_dir() const { return index_dir_; }
@@ -244,10 +229,6 @@ class TraceIndex {
     std::size_t max_concurrent_;
     std::size_t checkpoint_size_;
     VizResultCache viz_cache_{VIZ_RESULT_CACHE_BYTES, this};
-
-    std::mutex chunk_meta_mutex_;
-    dstd::HashMap<dstd::String, dstd::SharedPtr<const FileChunkMeta>>
-        chunk_meta_;
 
     std::mutex rowset_mutex_;
     dstd::HashMap<dstd::String, dstd::HashMap<dstd::String, dstd::String>>

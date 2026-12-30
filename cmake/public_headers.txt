@@ -245,6 +245,7 @@ dftracer/utils/runtime/fs/filesystem.h
 dftracer/utils/runtime/fs/fs.h
 dftracer/utils/runtime/io/backend.h
 dftracer/utils/runtime/io/backend_type.h
+dftracer/utils/runtime/io/socket.h
 dftracer/utils/runtime/runtime.h
 dftracer/utils/runtime/scheduler/task_executor.h
 dftracer/utils/runtime/task_handle.h

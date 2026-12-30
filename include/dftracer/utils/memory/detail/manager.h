@@ -329,11 +329,10 @@ using GiveCache = std::size_t (*)(void* context, std::size_t want) noexcept;
 /**
  * @brief A cache in the table that a request refused by the hard cap empties.
  *
- * Declare it as the last member: its end waits for a give in progress. A give
- * can run during the body of the cache's own constructor and destructor, so
- * leave both empty and do that work in members declared before the slot. In a
- * forked child the caches of the parent are in no table. A thread that holds a
- * lock of the cache must not reserve.
+ * Declare it as the last member and keep the bodies of the cache's constructor
+ * and destructor empty, because a give can run in both. Its end waits for a
+ * give in progress. A forked child has none of its parent's caches in the
+ * table. A thread that holds a lock of the cache must not reserve.
  */
 class CacheSlot {
    public:

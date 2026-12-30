@@ -227,10 +227,8 @@ Slot* lookup(const void* p, bool insert) noexcept {
 
 void* base_allocate(std::size_t size, std::size_t align, bool may_use_kept) {
     if (active_backend() == Backend::PageHeap)
-        return may_use_kept ? page_try_allocate_kept(size, align)
-                            : page_try_allocate(size, align);
-    return may_use_kept ? system_try_allocate_kept(size, align)
-                        : system_try_allocate(size, align);
+        return page_try_allocate(size, align, may_use_kept);
+    return system_try_allocate(size, align, may_use_kept);
 }
 
 void base_deallocate(void* p) noexcept {

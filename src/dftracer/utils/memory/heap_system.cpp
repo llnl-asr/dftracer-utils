@@ -423,12 +423,9 @@ void* system_allocate(std::size_t size, std::size_t align) {
     return system_allocate_in<true>(size, align);
 }
 
-void* system_try_allocate(std::size_t size, std::size_t align) {
-    return system_allocate_in<false>(size, align);
-}
-
-void* system_try_allocate_kept(std::size_t size, std::size_t align) {
-    return system_allocate_in<false, true>(size, align);
+void* system_try_allocate(std::size_t size, std::size_t align, bool kept) {
+    return kept ? system_allocate_in<false, true>(size, align)
+                : system_allocate_in<false>(size, align);
 }
 
 // A free never needs a cache of its own: a cold thread maps one within the

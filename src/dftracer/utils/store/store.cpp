@@ -120,37 +120,25 @@ enum class PublishErrc : std::int32_t {
 inline constexpr dstd::ErrorDomain PUBLISH_DOMAIN =
     dstd::make_error_domain("dftracer.utils.store.publish");
 
-/// One row per PublishErrc, in enum order.
 constexpr auto PUBLISH_ERROR_INFOS = [] {
-    using enum PublishErrc;
     using enum dstd::Condition;
-    struct Row {
-        PublishErrc code;
-        dstd::Condition condition;
-        dstd::StringView name;
-    };
-    constexpr Row ROWS[] = {
-        {Conflict, Cancelled, "CONFLICT"},
-        {LockBusy, Timeout, "LOCK_BUSY"},
-        {ViewIncomplete, Timeout, "VIEW_INCOMPLETE"},
-        {RootRetired, NotFound, "ROOT_RETIRED"},
-        {StaleRoot, Io, "STALE_ROOT"},
-        {SourceOpen, InvalidArgument, "SOURCE_OPEN"},
-        {SourceChanged, Cancelled, "SOURCE_CHANGED"},
-        {CrossDevice, Unsupported, "CROSS_DEVICE"},
-        {TreeBusy, Cancelled, "TREE_BUSY"},
-        {ScopeClash, InvalidArgument, "SCOPE_CLASH"},
-    };
-    std::array<dstd::ErrorCodeInfo, std::size(ROWS)> infos{};
-    for (std::size_t i = 0; i < infos.size(); ++i) {
-        infos[i] = {&PUBLISH_DOMAIN, static_cast<std::int32_t>(ROWS[i].code),
-                    ROWS[i].condition, ROWS[i].name};
-    }
-    return infos;
+    return dstd::detail::make_error_table(PUBLISH_DOMAIN,
+                                          {
+                                              {Cancelled, "CONFLICT"},
+                                              {Timeout, "LOCK_BUSY"},
+                                              {Timeout, "VIEW_INCOMPLETE"},
+                                              {NotFound, "ROOT_RETIRED"},
+                                              {Io, "STALE_ROOT"},
+                                              {InvalidArgument, "SOURCE_OPEN"},
+                                              {Cancelled, "SOURCE_CHANGED"},
+                                              {Unsupported, "CROSS_DEVICE"},
+                                              {Cancelled, "TREE_BUSY"},
+                                              {InvalidArgument, "SCOPE_CLASH"},
+                                          });
 }();
 
 constexpr const dstd::ErrorCodeInfo& error_info(PublishErrc code) noexcept {
-    return PUBLISH_ERROR_INFOS[static_cast<std::size_t>(code)];
+    return PUBLISH_ERROR_INFOS[code];
 }
 
 dstd::Error retired_error() {

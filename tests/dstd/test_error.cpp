@@ -219,12 +219,27 @@ namespace {
 // for the room that is kept back.
 constexpr std::size_t SHORT_TEXT = 500;
 
-// Takes the free blocks a short text could use. They stay held.
-void take_free_blocks() {
-    for (std::size_t size = 16; size <= 2048; size += 16)
-        while (memory::detail::try_allocate(size, 8) != nullptr) {
-        }
-}
+// The free blocks a short text could use, held in a list through them.
+class FreeBlocks {
+   public:
+    FreeBlocks() {
+        for (std::size_t size = 16; size <= 2048; size += 16)
+            while (void* block = memory::detail::try_allocate(size, 8))
+                last_ = new (block) Link{last_};
+    }
+    ~FreeBlocks() {
+        while (last_)
+            memory::detail::deallocate(std::exchange(last_, last_->before));
+    }
+    FreeBlocks(const FreeBlocks&) = delete;
+    FreeBlocks& operator=(const FreeBlocks&) = delete;
+
+   private:
+    struct Link {
+        Link* before;
+    };
+    Link* last_ = nullptr;
+};
 
 // Runs `test_case` on each heap, plain and in the debug mode.
 void check_on_each_heap(dstd::StringView test_case) {
@@ -255,7 +270,7 @@ TEST_CASE("a short error with no memory left at all" * doctest::skip()) {
         memory::Config config;
         config.hard_cap = std::size_t{1} << 20;
         memory::configure(config);
-        take_free_blocks();
+        const FreeBlocks taken;
         stated = dstd::Error{TestError::NotFound, text};
         config.hard_cap = memory::NO_HARD_CAP;
         memory::configure(config);
@@ -275,7 +290,7 @@ TEST_CASE("a short error with only the kept room left" * doctest::skip()) {
     void* block = nullptr;
     {
         const FallibleRefused refused(std::size_t{16} << 20);
-        take_free_blocks();
+        const FreeBlocks taken;
         stated = dstd::Error{TestError::NotFound, text};
         block = memory::detail::allocate(SHORT_TEXT, 8);
     }

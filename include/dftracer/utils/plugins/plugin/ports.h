@@ -37,19 +37,16 @@ enum class PortError : std::int32_t {
 inline constexpr dstd::ErrorDomain PORT_ERROR_DOMAIN =
     dstd::make_error_domain("dftracer.utils.plugins.ports");
 
-inline constexpr dstd::ErrorCodeInfo PORT_ERROR_INFOS[] = {
-    {&PORT_ERROR_DOMAIN, static_cast<std::int32_t>(PortError::Full),
-     dstd::Condition::OutOfMemory, "PORT_FULL"},
-    {&PORT_ERROR_DOMAIN, static_cast<std::int32_t>(PortError::TooBig),
-     dstd::Condition::InvalidArgument, "PORT_TOO_BIG"},
-    {&PORT_ERROR_DOMAIN, static_cast<std::int32_t>(PortError::Closed),
-     dstd::Condition::Cancelled, "PORT_CLOSED"},
-    {&PORT_ERROR_DOMAIN, static_cast<std::int32_t>(PortError::NotReady),
-     dstd::Condition::NotFound, "PORT_NOT_READY"},
-};
+inline constexpr auto PORT_ERROR_INFOS = dstd::detail::make_error_table(
+    PORT_ERROR_DOMAIN, {
+                           {dstd::Condition::OutOfMemory, "PORT_FULL"},
+                           {dstd::Condition::InvalidArgument, "PORT_TOO_BIG"},
+                           {dstd::Condition::Cancelled, "PORT_CLOSED"},
+                           {dstd::Condition::NotFound, "PORT_NOT_READY"},
+                       });
 
 constexpr const dstd::ErrorCodeInfo& error_info(PortError code) noexcept {
-    return PORT_ERROR_INFOS[static_cast<std::size_t>(code)];
+    return PORT_ERROR_INFOS[code];
 }
 
 /// What a send does when the channel has no free credit; see

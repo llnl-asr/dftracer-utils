@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -201,10 +202,11 @@ bool has_inexact_ints(const Series& c) {
     constexpr std::uint64_t EXACT = std::uint64_t{1} << 53;
     const std::uint64_t below = c.type() == TypeId::Int64 ? EXACT : 0;
     const std::uint64_t* const words = c.data<std::uint64_t>();
-    bool far = false;
-    for (std::int64_t i = 0; i < c.length(); ++i)
-        far |= words[i] + below > EXACT + below;
-    return far;
+    // Has a bit of EXACT + below or above it when a value reaches that.
+    std::uint64_t all = 0;
+    const std::int64_t rows = c.length();
+    for (std::int64_t i = 0; i < rows; ++i) all |= words[i] + below;
+    return all >= EXACT + below;
 }
 
 // Whether two neighbours of a sorted key differ and are one float. With `was`
@@ -238,8 +240,16 @@ bool shares_text(const Series& c) {
                             t == TypeId::Binary || t == TypeId::LargeBinary);
 }
 
+// Whether any rows of `c` gather into at most what widest_row() counts. A piece
+// of a list has one offset more than rows.
+bool gathers_by_row(const Series& c) {
+    return shares_text(c) || (c.is_flat() && !is_nested(c.type()));
+}
+
 // A view and its validity bit.
 constexpr std::size_t VIEW_ROW_BYTES = 17;
+// The copies of a column of merged rows: joined, then in order.
+constexpr std::size_t JOIN_AND_TAKE = 2;
 
 // What rows of a sort take in memory.
 struct RowBytes {
@@ -321,6 +331,7 @@ class RunMerger : public Cursor {
         run_keys_.emplace_back();
         cast_keys_.emplace_back();
         widest_.push_back(0);
+        gathers_by_row_.push_back(false);
         auto reading = advance(k, max_rows);
         co_return co_await std::move(reading);
     }
@@ -366,6 +377,7 @@ class RunMerger : public Cursor {
                 block_.open[k] = static_cast<int>(block_.segments.size());
                 block_.segments.emplace_back();
                 block_.segment_rows.push_back(0);
+                block_.gathers_by_row &= gathers_by_row_[k];
             }
             const std::size_t segment = segment_of(k);
             // The winner keeps going while its rows still sort before the
@@ -424,6 +436,10 @@ class RunMerger : public Cursor {
                 left / std::max<std::uint64_t>(widest_[k], 1);
             if (rows >= FEW_ROWS) return static_cast<std::int64_t>(rows);
             if (block_.is_exact) return gathered(k, pos_[k], 1) <= left ? 1 : 0;
+            for (const std::size_t s : std::exchange(block_.uncounted, {}))
+                for (const Series& c : block_.segments[s])
+                    block_.closed_bytes +=
+                        spill::range_gather_bytes(c, 0, c.length());
             block_.bytes = block_.closed_bytes;
             for (std::size_t r = 0; r < cur_.size(); ++r)
                 if (block_.open[r] >= 0) {
@@ -450,13 +466,13 @@ class RunMerger : public Cursor {
     void close_segment(std::size_t k) {
         const std::size_t segment = segment_of(k);
         const std::int64_t rows = block_.segment_rows[segment];
-        block_.closed_bytes += gathered(k, pos_[k] - rows, rows);
         dstd::Vector<std::int64_t> picked(static_cast<std::size_t>(rows));
         std::iota(picked.begin(), picked.end(), pos_[k] - rows);
         dstd::Vector<Series> cols;
         cols.reserve(cur_[k]->columns.size());
         for (const Series& c : cur_[k]->columns) cols.push_back(c.take(picked));
         block_.segments[segment] = std::move(cols);
+        block_.uncounted.push_back(segment);
         block_.open[k] = -1;
     }
 
@@ -480,9 +496,15 @@ class RunMerger : public Cursor {
                     block.out_at[j];
             const std::size_t columns = block.segments.front().size();
             out.columns.reserve(columns);
+            // Then no column needs a count of its own.
+            const bool has_room =
+                block.gathers_by_row &&
+                dstd::bits::mul_sat<std::uint64_t>(
+                    block.bytes, JOIN_AND_TAKE) <= promise_->bytes();
             for (std::size_t c = 0; c < columns; ++c) {
-                auto col =
-                    merge_output_column(block.segments, c, order, promise_);
+                auto col = has_room ? gather_column(block.segments, c, order)
+                                    : merge_output_column(block.segments, c,
+                                                          order, promise_);
                 if (!col) return col.error();
                 out.columns.push_back(std::move(*col));
             }
@@ -523,6 +545,15 @@ class RunMerger : public Cursor {
         columns.erase(columns.begin() + static_cast<std::ptrdiff_t>(columns_),
                       columns.end());
         widest_[k] = widest_row(cur_[k]->columns);
+        if (kinds_.empty())
+            for (const Series& c : columns)
+                kinds_.emplace_back(c.type(), c.is_json());
+        gathers_by_row_[k] = true;
+        for (std::size_t c = 0; c < columns.size(); ++c)
+            gathers_by_row_[k] =
+                gathers_by_row_[k] && gathers_by_row(columns[c]) &&
+                kinds_[c] ==
+                    dstd::make_pair(columns[c].type(), columns[c].is_json());
         for (std::size_t i = 0; i < order_.at.size(); ++i) {
             const Series& key =
                 cur_[k]->columns[static_cast<std::size_t>(order_.at[i])];
@@ -551,8 +582,12 @@ class RunMerger : public Cursor {
     dstd::Vector<dstd::Vector<Series>> cast_keys_;
     dstd::Vector<dstd::Vector<KeyData>> run_keys_;
     dstd::Vector<std::int64_t> pos_;
-    // The largest row of each morsel made FLAT.
+    // The largest row of each morsel made FLAT, and whether all its columns
+    // gather by row and have the kinds_: a join of two kinds can widen a row.
     dstd::Vector<std::uint64_t> widest_;
+    dstd::Vector<bool> gathers_by_row_;
+    // The type of each column of the first morsel, and whether it is JSON.
+    dstd::Vector<dstd::Pair<TypeId, bool>> kinds_;
     // The rows that go out next: those of each run morsel beside each other,
     // and for each output row its segment and its place there.
     struct Block {
@@ -561,11 +596,15 @@ class RunMerger : public Cursor {
         dstd::Vector<int> open;  // the segment that each run adds to, or -1
         dstd::Vector<std::int32_t> out_segment;
         dstd::Vector<std::int64_t> out_at;
-        // The FLAT bytes of the segments that are done, and of all, which are
-        // counted as the widest rows unless `is_exact`.
+        // The FLAT bytes of the segments that are done but for those in
+        // `uncounted`, and of all, which are counted as the widest rows unless
+        // `is_exact`.
+        dstd::Vector<std::size_t> uncounted;
         std::uint64_t closed_bytes = 0;
         std::uint64_t bytes = 0;
         bool is_exact = true;
+        // Whether the columns of all segments gather by row.
+        bool gathers_by_row = true;
     };
     Block block_;
 };
@@ -1635,7 +1674,6 @@ dstd::Result<Series> merge_output_column(
                     ? static_cast<std::size_t>(part.length()) * VIEW_ROW_BYTES
                     : spill::range_gather_bytes(part, 0, part.length()));
         }
-        constexpr std::size_t JOIN_AND_TAKE = 2;
         bytes = dstd::bits::mul_sat(bytes, JOIN_AND_TAKE);
         room = room_beside(promise, bytes);
         if (!room)

@@ -162,12 +162,10 @@ template <bool Fatal, bool Kept = Fatal>
     switch (dispatch()) {
         case Dispatch::PageHeap:
             if constexpr (Fatal) return page_allocate(size, align);
-            if constexpr (Kept) return page_try_allocate_kept(size, align);
-            return page_try_allocate(size, align);
+            return page_try_allocate(size, align, Kept);
         case Dispatch::System:
             if constexpr (Fatal) return system_allocate(size, align);
-            if constexpr (Kept) return system_try_allocate_kept(size, align);
-            return system_try_allocate(size, align);
+            return system_try_allocate(size, align, Kept);
         case Dispatch::DebugPageHeap:
         case Dispatch::DebugSystem: {
             void* p = debug_allocate(size, align, site, Kept);

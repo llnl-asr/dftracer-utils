@@ -2141,12 +2141,9 @@ void* page_allocate(std::size_t size, std::size_t align) {
     return allocate_in<true>(size, align);
 }
 
-void* page_try_allocate(std::size_t size, std::size_t align) {
-    return allocate_in<false>(size, align);
-}
-
-void* page_try_allocate_kept(std::size_t size, std::size_t align) {
-    return allocate_in<false, true>(size, align);
+void* page_try_allocate(std::size_t size, std::size_t align, bool kept) {
+    return kept ? allocate_in<false, true>(size, align)
+                : allocate_in<false>(size, align);
 }
 
 void* page_allocate_to(std::size_t size, std::size_t align,

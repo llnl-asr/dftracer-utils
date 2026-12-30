@@ -469,8 +469,8 @@ TEST_CASE("a holder with no budget is asked for room under the cap alone") {
     trim(Mode::All);
     Asked asked(64 * MIB);
     asked.slot = ReclaimSlot{};
-    asked.slot = PoolAccess::attach(*asked.query, asked.other,
-                                    /*has_budget=*/false);
+    constexpr bool HAS_BUDGET = false;
+    asked.slot = PoolAccess::attach(*asked.query, asked.other, HAS_BUDGET);
     Reservation full = PoolAccess::reserve(*asked.query, 60 * MIB);
     REQUIRE(full);
     CHECK(asked.ask(8 * MIB) == 0);

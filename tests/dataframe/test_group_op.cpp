@@ -2544,8 +2544,8 @@ void check_parts(dstd::Span<const DataFrame> parts, const DataFrame& want) {
 
 // Merges what `op` has on disk with `room` bytes of the hard cap left.
 Merged merge_with(ops::GroupByOp& op, std::size_t room) {
-    // Pages that the heap gives back later would add to the room.
-    memory::detail::trim(memory::detail::Mode::All);
+    // Pages that the heap or a worker gives back later would add to the room.
+    heap_base();
     const auto taken = leave_only(room);
     Merged out;
     const std::size_t start = dftu_utils_test::live();

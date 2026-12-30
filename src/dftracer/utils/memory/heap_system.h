@@ -28,10 +28,10 @@ void install_system_fork_hooks() noexcept;
 
 void* system_allocate(std::size_t size, std::size_t align);
 /// Like system_allocate, but null when the memory is not available. The other
-/// ends the process.
-void* system_try_allocate(std::size_t size, std::size_t align);
-/// Like system_try_allocate within the hard cap, not the fallible one.
-void* system_try_allocate_kept(std::size_t size, std::size_t align);
+/// ends the process. A @p kept one may take the room that the
+/// hard cap keeps back.
+void* system_try_allocate(std::size_t size, std::size_t align,
+                          bool kept = false);
 void system_deallocate(void* p) noexcept;
 void system_deallocate(void* p, std::size_t size) noexcept;
 

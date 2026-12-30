@@ -69,9 +69,6 @@ inline std::atomic<std::uint64_t> g_hiding_publishes{0};
 inline std::atomic<std::int64_t> g_owned_copies{0};
 #endif
 
-inline constexpr dstd::ErrorDomain ERROR_DOMAIN =
-    dstd::make_error_domain("dftracer.utils.index.store");
-
 /// Store error codes. Portable conditions come from error_info.
 enum class WriterErrc : std::int32_t {
     Busy,  ///< the bytes of earlier commits are not written yet; retry
@@ -83,19 +80,18 @@ enum class WriterErrc : std::int32_t {
     Stopped,
 };
 
-inline constexpr dstd::ErrorCodeInfo WRITER_ERROR_INFOS[] = {
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(WriterErrc::Busy),
-     dstd::Condition::Unknown, "BUSY"},
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(WriterErrc::Closed),
-     dstd::Condition::InvalidArgument, "CLOSED"},
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(WriterErrc::Stopped),
-     dstd::Condition::Cancelled, "STOPPED"},
-};
+inline constexpr dstd::ErrorDomain ERROR_DOMAIN =
+    dstd::make_error_domain("dftracer.utils.index.store");
+
+inline constexpr auto WRITER_ERROR_INFOS = dstd::detail::make_error_table(
+    ERROR_DOMAIN, {
+                      {dstd::Condition::Unknown, "BUSY"},
+                      {dstd::Condition::InvalidArgument, "CLOSED"},
+                      {dstd::Condition::Cancelled, "STOPPED"},
+                  });
 
 constexpr const dstd::ErrorCodeInfo& error_info(WriterErrc code) noexcept {
-    const auto at = static_cast<std::size_t>(code);
-    return at < std::size(WRITER_ERROR_INFOS) ? WRITER_ERROR_INFOS[at]
-                                              : WRITER_ERROR_INFOS[0];
+    return WRITER_ERROR_INFOS[code];
 }
 
 struct WriterOptions {

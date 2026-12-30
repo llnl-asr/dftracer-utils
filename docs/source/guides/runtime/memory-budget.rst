@@ -88,31 +88,47 @@ The spill file is unlinked as soon as it is created, so nothing stays in the
 spill directory while the frame lives or after it is freed. The mappings keep
 the data readable for as long as any column of the frame is alive.
 
-``DFTRACER_UTILS_SPILL_DIR`` names the directory for every spill file: this
-collect file and the run files of a spilling sort, group-by or join. When it is
-unset or empty, the temp folder of the job is used (``FLUX_JOB_TMPDIR``, then
-``TMPDIR`` unless it is just ``/tmp``), else the writable node-local disk with the most
-free space, else the system temp directory. On a node with no disk the files go to
+``DFTRACER_UTILS_SPILL_DIR`` names the directories for every spill file: this
+collect file, the run files of a spilling sort, group-by, join or window, and the
+state of a plugin. Put ``:`` between two directories, as in ``PATH``:
+
+.. code-block:: bash
+
+   export DFTRACER_UTILS_SPILL_DIR=/l/ssd/$USER:/p/lustre1/$USER/tmp
+
+They are used in that order, so put the fastest one first. When one is full, new
+data goes to the next one, and the data that is there stays and is read from there.
+A directory is full when the limit below is reached, when the disk has no space
+left or when your quota is used up. It then comes last until the process holds no
+spill files. A second directory on the same full disk does not help and is not
+tried, but it is tried after a quota error. A directory that cannot be created or
+written is passed over with one warning.
+
+When the variable is unset or names no directory, these are used in the same way. The temp
+folder of the job comes first (``FLUX_JOB_TMPDIR``, then
+``TMPDIR`` unless it is just ``/tmp``), then the writable node-local disks, the one
+with the most free space first, then the system temp directory. After them comes
 ``.dftracer-utils-spill`` in the working directory when that is on a parallel or
-network file system, and to ``~/.cache/dftracer-utils/spill`` last, because a home
+network file system, and ``~/.cache/dftracer-utils/spill`` is last, because a home
 folder has a quota. A RAM-backed directory is never chosen, since
-the spilled data would stay in memory; with nothing else usable the first spill
-fails with an error naming the variable. A set directory that cannot be created
-or written fails the run with an error that names the directory and the
-variable, with no fallback to another directory.
+the spilled data would stay in memory.
 
-A query stops before it fills the disk. By default spill writes fail once 80% of
-the space that was free when the process began to spill is taken, by this
-process or any other program, so a fifth of it stays free. Writes that run at
-the same moment see the same free space, so together they can pass the limit by
-their own size. ``DFTRACER_UTILS_SPILL_LIMIT`` sets another percentage, a size
-such as ``500GB`` for the spill files of this process, or ``none``. A returned
+With no usable directory the first spill fails. When the variable is set, only the
+directories in it are used, and the error names each one and its cause.
+
+A query stops before it fills a disk. By default a directory is full once 80% of
+the space that was free on its disk when the process began to spill there is taken,
+by this process or any other program, so a fifth of it stays free.
+``DFTRACER_UTILS_SPILL_LIMIT`` sets another percentage, a size
+such as ``500GB`` for all spill files of this process, or ``none``. A size is
+one limit for all directories, so a query that reaches it fails at once. A returned
 frame that spilled counts toward the limit until it is freed, so while you keep
-it the next query has less room. A spill file that would pass the file size
-limit of the process (``ulimit -f``) is an error too.
+it the next query has less room. With a file size limit (``ulimit -f``) the data
+goes to more files, at most 64 for a returned frame, and a block that is larger
+than the limit is an error.
 
-A query also fails when the disk gets full while it spills. The error gives the
-reason (such as ``No space left on device`` or the limit), the directory and
+A query fails when every directory is full. The error gives for each one the
+reason (such as ``No space left on device`` or the limit), the free space and
 what to do: free space there, or set the variable to a directory with more
 space. It is the ``NoSpace`` condition in C++, ``DFTU_E_NO_SPACE`` in the C ABI
 and ``DFTUtilsIOError`` in Python. The query removes its files, so it can run

@@ -1685,6 +1685,11 @@ coro::CoroTask<GResult<void>> replay(dstd::Vector<FilePart>& parts,
     const auto replay_range =
         [&](std::size_t t) -> coro::CoroTask<GResult<void>> {
         dstd::Vector<dstd::Vector<SortRec>> bufs(ways);
+        // The tasks share the spill file of a sorter.
+        const auto write_run = [&](std::size_t w) {
+            coro::BlockingRegion blocking;
+            return sorters[w].add_run(bufs[w]);
+        };
         auto st =
             replay_chunks(parts, maps, r, sets, mem, refs.data() + starts[t],
                           starts[t + 1] - starts[t], progress,
@@ -1694,13 +1699,13 @@ coro::CoroTask<GResult<void>> replay(dstd::Vector<FilePart>& parts,
                               if (buf.capacity() == 0) buf.reserve(cap);
                               buf.push_back(s);
                               if (buf.size() < cap) return {};
-                              auto added = sorters[w].add_run(buf);
+                              auto added = write_run(w);
                               if (!added) return fail_from(added.error());
                               return {};
                           });
         for (std::size_t w = 0; st && w < ways; ++w) {
             if (bufs[w].empty()) continue;
-            auto added = sorters[w].add_run(bufs[w]);
+            auto added = write_run(w);
             if (!added) st = fail_from(added.error());
         }
         co_return st;

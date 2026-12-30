@@ -333,6 +333,9 @@ TEST_CASE("one write or read may hold more than 2 GiB") {
           dstd::File::MAX_IO_BYTES);
     CHECK(null->write_all_at(0, bytes).has_value());
     CHECK(null->write_all_vectored_at(0, parts).has_value());
+    const dstd::ByteView halves[] = {bytes.subspan(0, SIZE / 2),
+                                     bytes.subspan(SIZE / 2)};
+    CHECK(null->write_all_vectored_at(0, halves).has_value());
     CHECK(null->read_at(0, block).value_or(1) == 0);
     const dstd::Span<const dstd::Span<std::uint8_t>> blocks(&block, 1);
     CHECK(null->read_vectored_at(0, blocks).value_or(1) == 0);
@@ -496,6 +499,12 @@ TEST_CASE("a lack of files or memory is told apart from a bad file") {
     CHECK_FALSE(dstd::is_os_exhausted(full_budget));
     CHECK_FALSE(
         dstd::is_out_of_resources(dstd::internal::errno_error(EIO, "open")));
+    const auto quota = dstd::internal::errno_error(EDQUOT, "pwrite");
+    CHECK(quota.is(dstd::Condition::NoSpace));
+    CHECK(quota.is_code(dstd::OsError::QuotaReached));
+    CHECK_FALSE(dstd::is_out_of_resources(quota));
+    CHECK_FALSE(dstd::internal::errno_error(ENOSPC, "pwrite")
+                    .is_code(dstd::OsError::QuotaReached));
 
     const auto cause = dstd::internal::errno_error(EMFILE, "open");
     const auto named = dstd::reword_error<"read {}: {}">(

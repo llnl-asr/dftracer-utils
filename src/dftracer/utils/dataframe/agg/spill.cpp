@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
-#include <dftracer/utils/dataframe/internal/spill.h>  // spill::Dir
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -56,10 +57,10 @@ class GroupSource {
 class RunSource : public GroupSource {
    public:
     static dstd::Result<dstd::UniquePtr<GroupSource>> open(
-        dstd::SharedPtr<const dstd::File> file, dstd::PathView path,
-        const spill::AggRun& run, std::size_t group_fixed) {
+        common::SpillFile::Reader file, const spill::AggRun& run,
+        std::size_t group_fixed) {
         auto reader =
-            spill::AggRunReader::open(std::move(file), path, run, group_fixed);
+            spill::AggRunReader::open(std::move(file), run, group_fixed);
         if (!reader) return reader.error();
         return dstd::UniquePtr<GroupSource>(
             dstd::make_unique<RunSource>(std::move(*reader)));
@@ -116,8 +117,7 @@ class LiveSource : public GroupSource {
 struct AggSpiller::Impl {
     // Many runs one after the other in one file, so a drain opens few files.
     struct RunFile {
-        dstd::SharedPtr<spill::Dir> dir;
-        dstd::Path path;
+        dstd::SharedPtr<common::SpillFile> file;
         dstd::Vector<spill::AggRun> runs;
     };
     std::uint64_t budget = 0;
@@ -126,16 +126,16 @@ struct AggSpiller::Impl {
 
     dstd::Result<void> write(AggState& state) {
         if (files.empty()) {
-            auto dir = spill::Dir::create();
-            if (!dir) return dir.error();
-            dstd::Path path = (*dir)->run_path((*dir)->next_run());
-            files.push_back({std::move(*dir), std::move(path), {}});
+            coro::BlockingRegion blocking;
+            auto file =
+                common::SpillFile::create(common::SpillFile::Name::Kept);
+            if (!file) return file.error();
+            files.push_back({dstd::to_shared_ptr(std::move(*file)), {}});
         }
-        RunFile& file = files.back();
-        auto run = spill::write_agg_run(
-            state, file.path, file.runs.empty() ? 0 : file.runs.back().end);
+        RunFile& last = files.back();
+        auto run = spill::write_agg_run(state, *last.file);
         if (!run) return run.error();
-        file.runs.push_back(*run);
+        last.runs.push_back(*run);
         return {};
     }
 };
@@ -179,9 +179,8 @@ dstd::Result<void> AggSpiller::adopt(AggSpiller& other) {
             continue;
         }
         Impl::RunFile& last = impl_->files.back();
-        const std::uint64_t at = last.runs.empty() ? 0 : last.runs.back().end;
-        auto copied = spill::append_agg_runs(file.path, file.runs.back().end,
-                                             last.path, at);
+        const std::uint64_t at = last.file->size();
+        auto copied = spill::append_agg_runs(file.file, *last.file);
         if (!copied) return copied;
         for (const spill::AggRun& run : file.runs)
             last.runs.push_back({at + run.first, at + run.end});
@@ -235,12 +234,13 @@ dstd::Result<DataFrame> AggSpiller::drain(
     sources.reserve(run_count + 1);
     for (const Impl::RunFile& file : impl_->files) {
         if (file.runs.empty()) continue;
-        auto opened = spill::open_whole_run(file.path, file.runs.back().end);
+        auto opened = [&] {
+            coro::BlockingRegion blocking;
+            return common::SpillFile::Reader::open(file.file);
+        }();
         if (!opened) return opened.error();
-        const auto shared =
-            dstd::make_shared<const dstd::File>(std::move(*opened));
         for (const spill::AggRun& run : file.runs) {
-            auto source = RunSource::open(shared, file.path, run, group_fixed);
+            auto source = RunSource::open(*opened, run, group_fixed);
             if (!source) return source.error();
             sources.push_back(std::move(*source));
         }

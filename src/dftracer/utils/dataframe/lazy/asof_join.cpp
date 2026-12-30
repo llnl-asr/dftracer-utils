@@ -904,7 +904,6 @@ class IntervalCursor final : public OrderedJoin {
         chunks_ = dstd::Vector<SegPtr>();
         chunk_bytes_ = morsel_bytes_ = 0;
         drop_run();
-        dir_.reset();
         OrderedJoin::close();
         gov_.spilled(0);
     }
@@ -1004,7 +1003,6 @@ class IntervalCursor final : public OrderedJoin {
 
     // The active rows on disk, in feed order and all before those in memory.
     struct Run {
-        dstd::Path path;
         spill::Writer writer;
         std::int64_t rows = 0;
         // The rows the last scan found live and those written after it.
@@ -1268,15 +1266,9 @@ class IntervalCursor final : public OrderedJoin {
     dstd::Result<void> spill_active() {
         if (!active_.empty()) {
             if (!run_) {
-                if (!dir_) {
-                    auto dir = spill::Dir::create();
-                    if (!dir) return dir.error();
-                    dir_ = std::move(*dir);
-                }
-                dstd::Path path = dir_->run_path(dir_->next_run());
-                auto writer = spill::Writer::open(path);
+                auto writer = spill::Writer::create();
                 if (!writer) return writer.error();
-                run_.emplace(Run{std::move(path), std::move(*writer)});
+                run_.emplace(Run{std::move(*writer)});
             }
             std::sort(active_.begin(), active_.end(), earlier);
             // The page takes the room that ordered_ gives back.
@@ -1326,7 +1318,6 @@ class IntervalCursor final : public OrderedJoin {
     void drop_run() {
         page_.reset();
         reader_.reset();
-        if (run_) dir_->remove_run(run_->path);
         run_.reset();
     }
 
@@ -1337,7 +1328,10 @@ class IntervalCursor final : public OrderedJoin {
         scanning_ = true;
         const std::uint64_t size = run_->writer.bytes();
         if (reader_ && read_size_ == size) return reader_->seek(0);
-        auto reader = spill::Reader::open({run_->path, size});
+        reader_.reset();
+        // The next page opens the file again.
+        if (auto closed = run_->writer.close(); !closed) return closed;
+        auto reader = spill::Reader::open(run_->writer.file());
         if (!reader) return reader.error();
         reader_ = std::move(*reader);
         read_size_ = size;
@@ -1402,11 +1396,12 @@ class IntervalCursor final : public OrderedJoin {
         if (!spilled) co_return spilled;
         page_.reset();
         reader_.reset();
-        const Run old = std::move(*run_);
-        run_.reset();
-        auto opened = spill::Reader::open({old.path, old.writer.bytes()});
+        if (auto closed = run_->writer.close(); !closed) co_return closed;
+        auto opened = spill::Reader::open(run_->writer.file());
         if (!opened) co_return opened.error();
+        // It holds the old run until every row of it is taken.
         const dstd::UniquePtr<spill::Reader> reader = std::move(*opened);
+        run_.reset();
         for (;;) {
             auto reading = read_page(*reader);
             auto read = co_await std::move(reading);
@@ -1435,7 +1430,6 @@ class IntervalCursor final : public OrderedJoin {
                 if (!relieved) co_return relieved;
             }
         }
-        dir_->remove_run(old.path);
 #if DFTRACER_UTILS_TEST_PROBES
         g_interval_compactions.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1547,7 +1541,6 @@ class IntervalCursor final : public OrderedJoin {
     std::uint64_t emit_bytes_ = 0;
     std::size_t emit_pos_ = 0;
 
-    dstd::SharedPtr<spill::Dir> dir_;
     dstd::Optional<Run> run_;
     dstd::UniquePtr<spill::Reader> reader_;
     std::uint64_t read_size_ = 0;  // the bytes of the run that reader_ sees

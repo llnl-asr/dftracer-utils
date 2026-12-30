@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
-#include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/plugins/abi_context.h>
 #include <dftracer/utils/plugins/host/fold_adapter.h>
 #include <dftracer/utils/plugins/host/fold_adapter/state.h>
 #include <dftracer/utils/plugins/host/host_status.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <utility>
 
 // Tier-2 mergeable state: a plugin registers a dftu_state_desc from its
@@ -28,29 +24,14 @@
 // second execution path: PluginFold::step/merge/finalize call in.
 namespace dftracer::utils::plugins::host {
 
-dstd::Result<dstd::PathView> SpillDir::path() {
-    if (!dir_) {
-        auto made =
-            dftracer::utils::common::ScopedSpillSubdir::create("dftu_state");
-        if (!made) return made.error();
-        dir_.emplace(std::move(*made));
-    }
-    return dir_->path().view();
-}
-
 dstd::Result<void> StateAccum::write_run(dstd::StringView blob) {
-    if (!dir_) dir_ = dstd::make_shared<SpillDir>();
-    const auto dir = dir_->path();
-    if (!dir) return dir.error();
-    dstd::Path path = *dir / dstd::fmt<"run_{}.bin">(runs_.size());
-    if (auto taken = dir_->charge().admit(blob.size(), blob.size()); !taken)
-        return taken;
-    const auto wrote = dstd::fs::write_file(path, blob);
-    if (!wrote) {
-        dir_->charge().release(blob.size());
-        return common::spill_error("write a file in", *dir, wrote.error());
-    }
-    runs_.push_back({std::move(path), blob.size()});
+    coro::BlockingRegion blocking;
+    auto file = common::SpillFile::create(common::SpillFile::Name::Kept);
+    if (!file) return file.error();
+    if (auto wrote = (*file)->append(blob.data(), blob.size()); !wrote)
+        return wrote.error();
+    if (auto closed = (*file)->close(); !closed) return closed;
+    runs_.push_back(dstd::to_shared_ptr(std::move(*file)));
     return {};
 }
 
@@ -171,26 +152,20 @@ dstd::Result<void> StateAccum::merge(StateAccum& other) {
 void StateAccum::adopt_runs(StateAccum& other) {
     if (other.runs_.empty()) return;
     // The worker's spilled runs are part of its state, so the master takes
-    // them over along with the in-memory half; the worker's temp directory has
-    // to outlive the worker, hence the shared handle.
-    if (other.dir_) adopted_dirs_.push_back(other.dir_);
-    for (common::RunFile& r : other.runs_) runs_.push_back(std::move(r));
+    // them over along with the in-memory half.
+    for (auto& run : other.runs_) runs_.push_back(std::move(run));
     other.runs_.clear();
 }
 
 dstd::Result<void> StateAccum::drain_runs() {
     if (!state_ || runs_.empty() || !reg_->desc.deserialize) return {};
-    for (const common::RunFile& run : runs_) {
-        const auto read = dstd::fs::read_file(run.path.view());
-        if (!read)
-            return run_error(common::spill_error("read a file in",
-                                                 run.path.view().parent(),
-                                                 read.error())
-                                 .error());
-        const dstd::String& buf = *read;
-        const auto whole =
-            common::check_spill_size(run.path, run.bytes, buf.size());
-        if (!whole) return run_error(whole.error());
+    for (const auto& run : runs_) {
+        dstd::String buf(static_cast<std::size_t>(run->size()), '\0');
+        {
+            coro::BlockingRegion blocking;
+            if (auto got = run->read(0, buf.data(), buf.size()); !got)
+                return run_error(got.error());
+        }
         ::dftu_bytes in{buf.data(), static_cast<std::uint64_t>(buf.size()),
                         nullptr, nullptr};
         plugins::AbiContext ctx;

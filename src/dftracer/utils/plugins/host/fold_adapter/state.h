@@ -2,11 +2,10 @@
 #ifndef DFTRACER_UTILS_PLUGINS_HOST_FOLD_ADAPTER_STATE_H
 #define DFTRACER_UTILS_PLUGINS_HOST_FOLD_ADAPTER_STATE_H
 
-#include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
@@ -16,22 +15,6 @@
 #include <cstdint>
 
 namespace dftracer::utils::plugins::host {
-
-/// A self-cleaning directory under spill_dir() holding one state's spill runs.
-class SpillDir {
-   public:
-    SpillDir() = default;
-    SpillDir(const SpillDir&) = delete;
-    SpillDir& operator=(const SpillDir&) = delete;
-
-    /// The directory, created on first use, or the error of its creation.
-    dstd::Result<dstd::PathView> path();
-    /// The charge of the directory, once path() has made it.
-    common::SpillCharge& charge() const noexcept { return dir_->charge(); }
-
-   private:
-    dstd::Optional<dftracer::utils::common::ScopedSpillSubdir> dir_;
-};
 
 /// One live instance of a plugin-registered dftu_state_desc: this slice's
 /// state plus the runs it spilled. Drives the descriptor's callbacks and
@@ -85,11 +68,7 @@ class StateAccum {
     std::uint64_t budget_;
     void* state_ = nullptr;
     bool spill_refused_ = false;
-    // shared so a worker's directory outlives the worker once a master fold
-    // has adopted the runs inside it.
-    dstd::SharedPtr<SpillDir> dir_;
-    dstd::Vector<dstd::SharedPtr<SpillDir>> adopted_dirs_;
-    dstd::Vector<common::RunFile> runs_;
+    dstd::Vector<dstd::SharedPtr<const common::SpillFile>> runs_;
 };
 
 }  // namespace dftracer::utils::plugins::host

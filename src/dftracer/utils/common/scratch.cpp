@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/common/test_probes.h>
+#include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
@@ -14,6 +15,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -122,7 +124,7 @@ dstd::Path compute_scratch_root(std::uint64_t needed) {
 
 std::atomic<std::uint64_t> g_session_counter{0};
 
-dstd::Path compute_local_spill_root() {
+dstd::Vector<dstd::Path> compute_local_spill_roots() {
     // Mount roots and the per-user places on disk compete on free space: a
     // small writable mount must not win over /var/tmp on a large disk.
     dstd::Vector<detail::SpillBase> bases;
@@ -144,22 +146,17 @@ dstd::Path compute_local_spill_root() {
             filesystem_kind(cache) == FilesystemKind::Local)
             add(std::move(cache));
     }
-    // A place that takes no new directory after all, such as a disk with no
-    // inode left, leaves the choice to the others.
-    while (!bases.empty()) {
-        const dstd::Path best = detail::pick_spill_base(bases);
-        dstd::Path dir =
-            dstd::normalize(best / current_user() / "dftracer-utils" / "spill");
-        if (detail::usable_dir(dir)) return dir;
-        std::erase_if(bases, [&](const detail::SpillBase& base) {
-            return base.dir.str() == best.str();
-        });
-    }
-    return {};
+    detail::sort_spill_bases(bases);
+    dstd::Vector<dstd::Path> roots;
+    for (const detail::SpillBase& base : bases)
+        roots.push_back(dstd::normalize(base.dir / current_user() /
+                                        "dftracer-utils" / "spill"));
+    return roots;
 }
 
 struct Roots {
-    dstd::Optional<dstd::Path> scratch, local_spill;
+    dstd::Optional<dstd::Path> scratch;
+    dstd::Optional<dstd::Vector<dstd::Path>> local_spill;
     std::once_flag scratch_once, spill_once;
     void renew_in_child() noexcept {
         new (&scratch_once) std::once_flag();
@@ -172,7 +169,7 @@ struct Roots {
 
 void drop_roots(Roots& dropped) {
     std::lock_guard write(dstd::registry_write<Roots>());
-    // A caller after shutdown gets an empty path.
+    // A caller after shutdown gets an empty path or list.
     if (dropped.scratch) dropped.scratch.emplace();
     if (dropped.local_spill) dropped.local_spill.emplace();
 }
@@ -185,11 +182,11 @@ Roots& roots() {
 
 namespace detail {
 
-dstd::Path pick_spill_base(dstd::Span<const SpillBase> bases) {
-    const SpillBase* best = nullptr;
-    for (const auto& b : bases)
-        if (!best || b.available > best->available) best = &b;
-    return best ? best->dir : dstd::Path();
+void sort_spill_bases(dstd::Span<SpillBase> bases) {
+    dstd::stable_sort(bases.begin(), bases.end(),
+                      [](const SpillBase& a, const SpillBase& b) {
+                          return a.available > b.available;
+                      });
 }
 
 }  // namespace detail
@@ -206,14 +203,14 @@ const dstd::Path& scratch_root() noexcept {
     return *r.scratch;
 }
 
-const dstd::Path& local_spill_root() noexcept {
+const dstd::Vector<dstd::Path>& local_spill_roots() noexcept {
     auto& r = roots();
     std::call_once(r.spill_once, [&] {
         if (r.local_spill) return;
         DFTRACER_UTILS_TABLE_PROBE("spill");
-        auto path = compute_local_spill_root();
+        auto paths = compute_local_spill_roots();
         std::lock_guard write(dstd::registry_write<Roots>());
-        r.local_spill.emplace(std::move(path));
+        r.local_spill.emplace(std::move(paths));
     });
     return *r.local_spill;
 }

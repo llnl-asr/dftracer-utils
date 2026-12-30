@@ -84,6 +84,7 @@ Error errno_error(int error, StringView first, StringView second) {
     if (error == EMFILE || error == ENFILE)
         return Error(OsError::TooManyOpenFiles, text);
     if (error == ENOMEM) return Error(OsError::OutOfMemory, text);
+    if (error == EDQUOT) return Error(OsError::QuotaReached, text);
     return Error(condition_from_errno(error), text);
 }
 

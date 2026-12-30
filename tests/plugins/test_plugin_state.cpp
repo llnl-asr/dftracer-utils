@@ -8,6 +8,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -35,6 +36,9 @@
 #include <small_files.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#if DFTRACER_UTILS_TEST_PROBES
+#include <spill_folders.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -411,6 +415,27 @@ TEST_CASE("a serializable state spills past the budget, same result") {
     CHECK(got.totals == want.totals);
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("the spill runs of a state go on in the next folder") {
+    const RunResult want =
+        run_state(true, dftracer::utils::memory::NO_SPILL_BUDGET, 4);
+    dftu_utils_test::SpillFolders folders;
+    const std::uint64_t before = common::spill_bytes().live;
+    for (const bool is_full : {false, true}) {
+        CAPTURE(is_full);
+        if (is_full) folders.first.room = 0;
+        const RunResult got = run_state(true, TINY_BUDGET, 4);
+        CHECK(got.runs > 0);
+        CHECK(got.totals == want.totals);
+        CHECK((folders.first.refused > 0) == is_full);
+        CHECK((folders.second.writes > 0) == is_full);
+        CHECK(common::spill_bytes().live == before);
+        for (const auto* folder : {&folders.first, &folders.second})
+            CHECK(dftu_utils_test::list_dir(folder->path).empty());
+    }
+}
+#endif
+
 TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
     const dstd::TempDir dir = dftu_utils_test::make_temp_dir(
         "dftu_state_spill_", dstd::fs::temp_directory());
@@ -425,12 +450,15 @@ TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
                                      TINY_BUDGET, &registry);
     const auto events = slices(intern, 1);
 
-    {
+    const auto fold = [&] {
         auto slice = master.slice();
+        return static_cast<plugins::host::PluginFold*>(slice.get())
+            ->step({events.front(), {}, {}});
+    };
+    {
         const auto full = [&] {
             const dftu_utils_test::SmallFiles guard(64);
-            return static_cast<plugins::host::PluginFold*>(slice.get())
-                ->step({events.front(), {}, {}});
+            return fold();
         }();
         REQUIRE_FALSE(full.has_value());
         CHECK(common::errorcode_of(full.error()) == common::ErrorCode::Io);
@@ -441,6 +469,18 @@ TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
               dstd::StringView(common::constants::SPILL_DIR_ENV)})
             CHECK(text.find(part) != dstd::String::npos);
     }
+#if DFTRACER_UTILS_TEST_PROBES
+    {
+        dftu_utils_test::SpillFolders folders;
+        folders.first.close_error = EIO;
+        const auto unclosed = fold();
+        REQUIRE_FALSE(unclosed.has_value());
+        CHECK(common::errorcode_of(unclosed.error()) == common::ErrorCode::Io);
+        CHECK(dstd::StringView(unclosed.error().message())
+                  .find(folders.first.path.str()) != dstd::StringView::npos);
+        CHECK(dftu_utils_test::list_dir(folders.first.path).empty());
+    }
+#endif
 
     run_slices(master, events, BATCH);
     REQUIRE(master.state_spill_runs(STATE_NAME) > 0);

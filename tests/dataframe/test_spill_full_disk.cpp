@@ -18,12 +18,14 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -31,8 +33,10 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <disk_room.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
+#include <spill_folders.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -48,6 +52,7 @@ using dftu_utils_test::check_full;
 using dftu_utils_test::DiskRoom;
 using dftu_utils_test::ok;
 using dftu_utils_test::SpillDir;
+using dftu_utils_test::SpillFolders;
 
 namespace {
 
@@ -92,6 +97,13 @@ LazyFrame running_median(const LazyFrame& in) {
                        {"ts", "k", "part", "end", "v", "text", "median"});
 }
 
+// The ranges that hold each point, of which each lies in 1000: more than BUDGET
+// holds.
+LazyFrame interval_join(const LazyFrame& points, const LazyFrame& ranges) {
+    return points.interval(ranges.select({"v", "text", "ts", "end"}), "ts",
+                           "ts", "end", {}, false);
+}
+
 struct Step {
     dstd::StringView name;
     LazyFrame (*plan)(const DataFrame&, std::uint64_t budget);
@@ -130,14 +142,12 @@ const Step STEPS[] = {
      }},
     {"interval join",
      [](const DataFrame& df, std::uint64_t budget) {
-         return scan(df, budget)
-             .slice(ROWS / 2, 16)
-             .interval(df.lazy().select({"v", "ts", "end"}), "ts", "ts", "end",
-                       {}, false);
+         const LazyFrame all = scan(df, budget);
+         return interval_join(all.slice(ROWS / 2, 16), all);
      }},
 };
 
-dstd::Vector<dstd::String> sorted_rows(dstd::Span<const DataFrame> parts) {
+dstd::Vector<dstd::String> rows_of(dstd::Span<const DataFrame> parts) {
     dstd::Vector<dstd::String> rows;
     for (const DataFrame& part : parts) {
         dstd::Vector<Series> cols;
@@ -147,6 +157,11 @@ dstd::Vector<dstd::String> sorted_rows(dstd::Span<const DataFrame> parts) {
             rows.push_back(row_key(cols, r, refusal));
         }
     }
+    return rows;
+}
+
+dstd::Vector<dstd::String> sorted_rows(dstd::Span<const DataFrame> parts) {
+    auto rows = rows_of(parts);
     std::sort(rows.begin(), rows.end());
     return rows;
 }
@@ -215,6 +230,131 @@ TEST_CASE("a full disk is the error of each step that spills") {
             sorted_rows(ok(run(drain(step.plan(df, memory::NO_SPILL_BUDGET)))));
         CHECK(sorted_rows(ok(run(drain(plan)))) == want);
     }
+}
+
+TEST_CASE("each step that spills goes on in the next folder") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        const auto want =
+            rows_of(ok(run(drain(step.plan(df, memory::NO_SPILL_BUDGET)))));
+        int both_count = 0;
+        for (const std::int64_t room : {0, 4 << 10, 16 << 10, 64 << 10}) {
+            CAPTURE(room);
+            SpillFolders folders;
+            folders.first.room = room;
+            const std::uint64_t before = common::spill_bytes().live;
+            auto got = rows_of(ok(run(drain(step.plan(df, BUDGET)))));
+            CHECK(folders.first.refused > 0);
+            CHECK(folders.second.writes > 0);
+            both_count += folders.first.writes > folders.first.refused;
+            if (step.name != "sort") {
+                std::sort(got.begin(), got.end());
+                auto sorted = want;
+                std::sort(sorted.begin(), sorted.end());
+                CHECK(got == sorted);
+            } else {
+                CHECK(got == want);
+            }
+            CHECK(common::spill_bytes().live == before);
+            for (const auto* folder : {&folders.first, &folders.second})
+                CHECK(dftu_utils_test::list_dir(folder->path).empty());
+        }
+        CHECK(both_count > 0);
+    }
+}
+
+TEST_CASE("a step names each folder when all are full") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        SpillFolders folders;
+        folders.first.room = 0;
+        folders.second.room = 0;
+        const std::uint64_t before = common::spill_bytes().live;
+        const auto got = run(drain(step.plan(df, BUDGET)));
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().is(dstd::Condition::NoSpace));
+        const dstd::String text(got.error().message());
+        INFO("error " << dstd::StringView(text));
+        for (const auto* folder : {&folders.first, &folders.second}) {
+            CHECK(text.find(folder->path.str()) != dstd::String::npos);
+            CHECK(dftu_utils_test::list_dir(folder->path).empty());
+        }
+        CHECK(common::spill_bytes().live == before);
+    }
+}
+
+TEST_CASE("a step that is dropped half way leaves no file") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        SpillFolders folders;
+        folders.first.room = 1 << 10;
+        const std::uint64_t before = common::spill_bytes().live;
+        // Whether the plan had a part left once it wrote to both folders.
+        const auto take_some =
+            [](LazyFrame plan,
+               const SpillFolders& at) -> coro::CoroTask<dstd::Result<bool>> {
+            auto stream = plan.stream(MORSEL);
+            while (true) {
+                auto part = co_await stream.next();
+                if (!part) co_return false;
+                if (!*part) co_return part->error();
+                if (at.second.writes > 0) co_return true;
+            }
+        };
+        CHECK(ok(run(take_some(step.plan(df, BUDGET), folders))));
+        CHECK(folders.second.writes > 0);
+        CHECK(common::spill_bytes().live == before);
+        for (const auto* folder : {&folders.first, &folders.second})
+            CHECK(dftu_utils_test::list_dir(folder->path).empty());
+    }
+}
+
+TEST_CASE("the close of a run that fails is the error of each step") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        SpillFolders folders;
+        folders.first.close_error = EIO;
+        const auto got = run(drain(step.plan(df, BUDGET)));
+        REQUIRE_FALSE(got.has_value());
+        CHECK(common::errorcode_of(got.error()) == common::ErrorCode::Io);
+        CHECK(dstd::StringView(got.error().message())
+                  .find(folders.first.path.str()) != dstd::StringView::npos);
+    }
+}
+
+TEST_CASE("the close of the run of an interval join is its error") {
+    const DataFrame df = input();
+    // Far apart, so the join writes pages for each of them.
+    const dstd::Vector<std::int64_t> ts{2000, 4000, 6000};
+    const DataFrame points =
+        test_types::frame({"ts"}, Series::flat_i64(ts.data(), 3));
+    SpillFolders folders;
+    // The sorts of both sides are done once the join writes a page.
+    const auto drain_failing =
+        [](LazyFrame plan,
+           SpillFolders& at) -> coro::CoroTask<dstd::Result<bool>> {
+        const std::uint64_t pages =
+            lazy_internal::g_interval_pages_written.load();
+        auto stream = plan.stream(MORSEL);
+        while (true) {
+            auto part = co_await stream.next();
+            if (!part) co_return true;
+            if (!*part) co_return part->error();
+            if (lazy_internal::g_interval_pages_written.load() > pages)
+                at.first.close_error = EIO;
+        }
+    };
+    const auto got = run(drain_failing(
+        interval_join(scan(points, BUDGET), scan(df, BUDGET)), folders));
+    REQUIRE_FALSE(got.has_value());
+    CHECK(folders.first.close_error == EIO);
+    CHECK(common::errorcode_of(got.error()) == common::ErrorCode::Io);
+    CHECK(dstd::StringView(got.error().message())
+              .find(folders.first.path.str()) != dstd::StringView::npos);
 }
 
 TEST_CASE("the spill limit is the error of each step that spills") {
@@ -294,54 +434,228 @@ TEST_CASE("the spill limit stops an aggregation run and a copy of runs") {
     CHECK(into.runs() == SPILLERS - 1);
 }
 
+TEST_CASE("the runs of an aggregation go on in the next folder") {
+    constexpr std::int64_t GROUPS = 3'000;
+    constexpr std::int64_t RUNS = 5;
+    const auto folded = [&](std::int64_t first) {
+        dstd::Vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < GROUPS; ++i) keys.push_back(first + i);
+        const Series k = Series::flat_i64(keys.data(), GROUPS);
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        ok(agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                          dstd::Vector<const Series*>{&k}));
+        return state;
+    };
+    const auto check = [&](const AggSpiller& spiller, std::int64_t runs) {
+        const DataFrame got =
+            ok(spiller.drain(*folded(0), dstd::Vector<dstd::String>{"k"}));
+        REQUIRE(got.num_rows() == GROUPS + runs);
+        std::int64_t wrong = 0;
+        for (std::int64_t i = 0; i < GROUPS + runs; ++i) {
+            // Run r holds the keys from r on, and the live state those from 0.
+            const std::int64_t want = std::min(i, runs) + 1 -
+                                      std::max<std::int64_t>(0, i - GROUPS + 1);
+            wrong += got.columns[0].data<std::int64_t>()[i] != i ||
+                     got.columns[1].data<std::int64_t>()[i] != want;
+        }
+        CHECK(wrong == 0);
+    };
+    SpillFolders folders;
+    const std::uint64_t before = common::spill_bytes().live;
+    {
+        AggSpiller spiller(1);
+        const auto spill = [&](std::int64_t first) {
+            AggStatePtr state = folded(first);
+            return spiller.maybe_spill(state);
+        };
+        CHECK(ok(spill(1)));
+        const auto run_bytes =
+            static_cast<std::int64_t>(common::spill_bytes().live - before);
+        // More than one block of a run.
+        REQUIRE(run_bytes > 80 << 10);
+        // The third run starts in the first folder and ends in the second.
+        folders.first.room = 2 * run_bytes + (70 << 10);
+        for (std::int64_t r = 2; r <= RUNS; ++r) CHECK(ok(spill(r)));
+        CHECK(folders.first.refused == 1);
+        CHECK(folders.second.writes > 0);
+        check(spiller, RUNS);
+
+        // A run whose first block fits is undone whole.
+        folders.first.room = 0;
+        folders.second.room = (RUNS - 2) * run_bytes;
+        const std::uint64_t held = common::spill_bytes().live;
+        CHECK(spill(RUNS + 1).error().is(dstd::Condition::NoSpace));
+        CHECK(common::spill_bytes().live == held);
+        CHECK(spiller.runs() == RUNS);
+        folders.second.room = -1;
+        folders.first.close_error = EIO;
+        folders.second.close_error = EIO;
+        CHECK(common::errorcode_of(spill(RUNS + 1).error()) ==
+              common::ErrorCode::Io);
+        CHECK(common::spill_bytes().live == held);
+        folders.first.close_error = 0;
+        folders.second.close_error = 0;
+        CHECK(ok(spill(RUNS + 1)));
+        check(spiller, RUNS + 1);
+    }
+    CHECK(common::spill_bytes().live == before);
+    for (const auto* folder : {&folders.first, &folders.second})
+        CHECK(dftu_utils_test::list_dir(folder->path).empty());
+}
+
+TEST_CASE("a copy of runs that fails after two good blocks leaves no byte") {
+    constexpr std::int64_t GROUPS = 12'000;
+    constexpr std::int64_t SPILLERS = 16;  // the most that keep their files
+    const auto spilled = [](AggSpiller& to, std::int64_t groups) {
+        dstd::Vector<std::int64_t> keys;
+        for (std::int64_t i = 0; i < groups; ++i) keys.push_back(i);
+        const Series k = Series::flat_i64(keys.data(), groups);
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        ok(agg_accumulate(*state, dstd::Vector<const Series*>{&k},
+                          dstd::Vector<const Series*>{&k}));
+        CHECK(ok(to.maybe_spill(state)));
+    };
+    SpillFolders folders;
+    AggSpiller into(1);
+    for (std::int64_t i = 0; i < SPILLERS; ++i) {
+        AggSpiller one(1);
+        spilled(one, 1);
+        ok(into.adopt(one));
+    }
+    AggSpiller large(1);
+    const std::uint64_t small_bytes = common::spill_bytes().live;
+    spilled(large, GROUPS);
+    const std::uint64_t held = common::spill_bytes().live;
+    REQUIRE(held - small_bytes > 200 << 10);
+    folders.first.room = 150 << 10;
+    folders.second.room = 0;
+    const int writes = folders.first.writes;
+    CHECK(into.adopt(large).error().is(dstd::Condition::NoSpace));
+    CHECK(folders.first.writes - writes == 3);
+    CHECK(common::spill_bytes().live == held);
+    CHECK(into.runs() == static_cast<std::size_t>(SPILLERS));
+    CHECK(large.runs() == 1);
+    // The copy goes on in the next folder.
+    folders.second.room = -1;
+    ok(into.adopt(large));
+    CHECK(common::spill_bytes().live == held);
+    const AggStatePtr live = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+    const DataFrame got =
+        ok(into.drain(*live, dstd::Vector<dstd::String>{"k"}));
+    REQUIRE(got.num_rows() == GROUPS);
+    CHECK(got.columns[1].data<std::int64_t>()[0] == SPILLERS + 1);
+    CHECK(got.columns[1].data<std::int64_t>()[GROUPS - 1] == 1);
+}
+
+TEST_CASE("a run asks again whether to compress in its next folder") {
+    const DataFrame df = input();
+    SpillFolders folders;
+    const dftu_utils_test::ScopedEnv off(common::constants::SPILL_COMPRESS_ENV,
+                                         "off");
+    auto writer = ok(spill::Writer::create());
+    const dftu_utils_test::ScopedEnv on(common::constants::SPILL_COMPRESS_ENV,
+                                        "on");
+    ok(writer.write(df.columns, ROWS));
+    folders.first.room = 0;
+    // Made for the first folder.
+    ok(writer.write(df.columns, ROWS));
+    CHECK(folders.second.writes == 1);
+    CHECK(writer.max_compressed_bytes() == 0);
+    ok(writer.write(df.columns, ROWS));
+    CHECK(writer.max_compressed_bytes() > 0);
+    ok(writer.close());
+    const auto reader = ok(spill::Reader::open(writer.file()));
+    const auto want = rows_of({&df, 1});
+    for (int i = 0; i < 3; ++i) {
+        auto morsel = ok(default_runtime().submit(reader->next(0)).get());
+        REQUIRE(morsel);
+        DataFrame got;
+        got.columns = std::move(morsel->columns);
+        CHECK(rows_of({&got, 1}) == want);
+    }
+}
+
+TEST_CASE("child: spilled data outlives the shutdown" * doctest::skip()) {
+    fresh_process::announce();
+    const DataFrame df = input();
+    const dstd::Path dir = ok(common::spill_dir());
+    DataFrame got = ok(run(scan(df, BUDGET).collect(MORSEL)));
+    AggSpiller spiller(1);
+    const std::int64_t values[] = {1, 2, 3};
+    const Series keys = Series::flat_i64(values, 3);
+    AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+    ok(agg_accumulate(*state, dstd::Vector<const Series*>{&keys},
+                      dstd::Vector<const Series*>{&keys}));
+    REQUIRE(ok(spiller.maybe_spill(state)));
+    dstd::shutdown();
+    CHECK(sorted_rows({&got, 1}) == sorted_rows({&df, 1}));
+    CHECK(
+        ok(spiller.drain(*state, dstd::Vector<dstd::String>{"k"})).num_rows() ==
+        3);
+    got = DataFrame{};
+    {
+        const AggSpiller gone = std::move(spiller);
+    }
+    CHECK(dftu_utils_test::list_dir(dir).empty());
+    CHECK(common::spill_bytes().live == 0);
+}
+
+TEST_CASE("a result and a run outlive the shutdown") {
+    const SpillDir dir;
+    CHECK(fresh_process::run("child: spilled data outlives*").ok());
+    CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
+}
+
 TEST_CASE("a forked child leaves the run files of its parent") {
     const SpillDir dir;
-    const auto runs = ok(spill::Dir::create());
-    const dstd::Path path = runs->run_path(runs->next_run());
-    dftu_utils_test::FileOut(path) << "0123456789";
+    const DataFrame df = input();
+    dstd::Optional<spill::Writer> writer = ok(spill::Writer::create());
+    ok(writer->write(df.columns, ROWS));
+    const dstd::Path path = writer->file()->place(0).part->path;
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        runs->remove_run(path);
+        writer.reset();
         ::_exit(0);
     }
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);
     CHECK(dstd::fs::exists(path).value());
-    runs->remove_run(path);
+    writer.reset();
     CHECK_FALSE(dstd::fs::exists(path).value());
 }
 
 TEST_CASE("a copy of runs asks for its space part by part") {
     const SpillDir dir;
-    const auto sub = ok(common::ScopedSpillSubdir::create("dftu_copy"));
-    const dstd::Path from = sub.path() / "from";
-    const dstd::Path to = sub.path() / "to";
+    const auto kept = [] {
+        return ok(common::SpillFile::create(common::SpillFile::Name::Kept));
+    };
+    const dstd::SharedPtr<common::SpillFile> from = dstd::to_shared_ptr(kept());
+    const auto to = kept();
     const dstd::String bytes(200000, 'x');
-    dftu_utils_test::FileOut(from) << bytes;
-    dftu_utils_test::FileOut(to) << "0123456789";
-    REQUIRE(sub.charge().admit(10, 10).has_value());
+    ok(from->append(bytes.data(), bytes.size()));
+    ok(to->append("0123456789", 10));
     const common::SpillBytes before = common::spill_bytes();
     {
         const dftu_utils_test::ScopedEnv limit(
-            common::constants::SPILL_LIMIT_ENV, "150000");
-        const auto limited =
-            ok(common::ScopedSpillSubdir::create("dftu_copy_limited"));
-        const dstd::Path small = limited.path() / "to";
-        dftu_utils_test::FileOut(small) << "0123456789";
-        const auto copied = spill::append_agg_runs(from, 200000, small, 10);
+            common::constants::SPILL_LIMIT_ENV,
+            dstd::fmt<"{}">(before.live + 150000));
+        const auto small = kept();
+        ok(small->append("0123456789", 10));
+        const auto copied = spill::append_agg_runs(from, *small);
         REQUIRE_FALSE(copied.has_value());
         CHECK(copied.error().is(dstd::Condition::NoSpace));
-        CHECK(ok(dstd::fs::file_size(small)) == 10);
+        CHECK(small->size() == 10);
+        CHECK(ok(dstd::fs::file_size(small->place(0).part->path)) == 10);
         const common::SpillBytes after = common::spill_bytes();
         // It wrote some parts and gave them back.
         CHECK(after.written > before.written);
         CHECK(after.written < before.written + 200000);
-        CHECK(after.live == before.live);
+        CHECK(after.live == before.live + 10);
     }
-    ok(spill::append_agg_runs(from, 200000, to, 10));
+    ok(spill::append_agg_runs(from, *to));
     CHECK(common::spill_bytes().live == before.live + 200000);
-    CHECK(ok(dstd::fs::file_size(to)) == 200010);
+    CHECK(ok(dstd::fs::file_size(to->place(0).part->path)) == 200010);
 }
 
 TEST_CASE("a file size limit is an error and not the end of the process") {
@@ -351,7 +665,8 @@ TEST_CASE("a file size limit is an error and not the end of the process") {
         const SpillDir dir;
         const LazyFrame plan = step.plan(df, BUDGET);
         const auto got = [&] {
-            const dftu_utils_test::SmallFiles small(512);
+            // Less than one block.
+            const dftu_utils_test::SmallFiles small(16);
             // A write past the limit ends the process, as in a tool.
             ::signal(SIGXFSZ, SIG_DFL);
             return run(drain(plan));
@@ -360,11 +675,15 @@ TEST_CASE("a file size limit is an error and not the end of the process") {
         const dstd::String text(got.error().message());
         INFO("error " << dstd::StringView(text));
         CHECK(common::errorcode_of(got.error()) == common::ErrorCode::Io);
-        CHECK(text.find("File too large: the limit of this process is 512.0 B; "
+        CHECK(text.find("File too large: the limit of this process is 16.0 B; "
                         "raise it with ulimit -f") != dstd::String::npos);
         CHECK(text.find(dir.dir.path().str()) != dstd::String::npos);
         CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
-        CHECK(run(drain(plan)).has_value());
+        const auto want = sorted_rows(ok(run(drain(plan))));
+        // Room for each block and not for each file, which goes on in a new
+        // one.
+        const dftu_utils_test::SmallFiles small(64 << 10);
+        CHECK(sorted_rows(ok(run(drain(plan)))) == want);
     }
 }
 
@@ -431,7 +750,7 @@ TEST_CASE("a failed part holds only what it wrote while an older one lives") {
             ok(dstd::File::open(dir.dir.path() / "write_only",
                                 {.access = dstd::Access::Write,
                                  .creation = dstd::Creation::AlwaysNew}));
-        const int fd = file.file().native_handle();
+        const int fd = file.place(0).part->file.native_handle();
         const int saved = ::dup(fd);
         REQUIRE(saved >= 0);
         REQUIRE(::dup2(closed.native_handle(), fd) == fd);
@@ -451,11 +770,53 @@ TEST_CASE("a failed part holds only what it wrote while an older one lives") {
         REQUIRE(older[5].string_at(i) == df.columns[5].string_at(i));
 }
 
+TEST_CASE("a collect goes on in the next folder and keeps what it needs") {
+    const DataFrame df = input();
+    dftu_utils_test::SpillFolders folders;
+    folders.first.room = 200 << 10;
+    const std::uint64_t before = common::spill_bytes().live;
+    const auto want = sorted_rows({&df, 1});
+    {
+        DataFrame got = ok(run(scan(df, BUDGET).collect(MORSEL)));
+        CHECK(folders.first.refused == 1);
+        CHECK(folders.second.writes > 0);
+        CHECK(sorted_rows({&got, 1}) == want);
+        const Series last = got.columns[5].slice(ROWS - 1, 1);
+        const std::uint64_t held = common::spill_bytes().live - before;
+        got = DataFrame{};
+        // The part in the first folder is let go, the one in the second not.
+        const std::uint64_t left = common::spill_bytes().live - before;
+        CHECK(left > 0);
+        CHECK(left < held);
+        CHECK(last.string_at(0) == df.columns[5].string_at(ROWS - 1));
+    }
+    CHECK(common::spill_bytes().live == before);
+}
+
+TEST_CASE("parts of a frame are right after a refused one") {
+    const DataFrame df = input();
+    dftu_utils_test::SpillFolders folders;
+    auto parts = ok(spill::PartFile::create());
+    const auto first = ok(parts->append(df.columns));
+    folders.first.room = 0;
+    folders.second.room = 0;
+    CHECK_FALSE(parts->append(df.columns).has_value());
+    folders.first.room = -1;
+    const auto second = ok(parts->append(df.columns));
+    folders.first.room = 0;
+    folders.second.room = -1;
+    const auto third = ok(parts->append(df.columns));
+    for (const auto* cols : {&first, &second, &third})
+        for (std::int64_t i = 0; i < ROWS; ++i) {
+            REQUIRE((*cols)[0].data<std::int64_t>()[i] == i);
+            REQUIRE((*cols)[5].string_at(i) == df.columns[5].string_at(i));
+        }
+}
+
 TEST_CASE("a failed write names the directory of its file after a change") {
     const DataFrame df = input();
     const SpillDir used;
-    auto run_dir = ok(spill::Dir::create());
-    auto writer = ok(spill::Writer::open(run_dir->run_path(0)));
+    auto writer = ok(spill::Writer::create());
     auto parts = ok(spill::PartFile::create());
     const SpillDir later;
     const DiskRoom none(0);

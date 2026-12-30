@@ -79,16 +79,12 @@ dstd::Vector<Series> column_of(Series c) {
     return out;
 }
 
-dstd::SharedPtr<spill::Dir> make_dir() {
-    return dftu_utils_test::ok(spill::Dir::create());
-}
-
 // A spool of WAITING_MORSELS morsels of WAITING_ROWS rows, which all wait.
 constexpr std::int64_t WAITING_ROWS = 2048;
 constexpr std::int64_t WAITING_MORSELS = 6;
 dstd::UniquePtr<spill::Spool> spool_that_waits() {
     const auto real = spill::g_spool_write_bytes.exchange(1 * MIB);
-    auto parts = spill::make_part_spools(make_dir(), 1, 64 * MIB);
+    auto parts = spill::make_part_spools(1, 64 * MIB);
     spill::g_spool_write_bytes = real;
     for (std::int64_t m = 0; m < WAITING_MORSELS; ++m)
         dftu_utils_test::ok(
@@ -157,8 +153,7 @@ TEST_SUITE("spool gather") {
         constexpr std::uint64_t WRITE_BYTES = BUDGET / 8 / PARTS;
         constexpr std::int64_t ROWS = 100;
         constexpr std::int64_t MORSELS = 50;
-        const auto dir = make_dir();
-        const auto parts = spill::make_part_spools(dir, PARTS, BUDGET);
+        const auto parts = spill::make_part_spools(PARTS, BUDGET);
         const std::uint64_t before = spill::g_spill_write_count.load();
         std::uint64_t most = 0;
         for (std::int64_t m = 0; m < MORSELS; ++m)
@@ -194,8 +189,7 @@ TEST_SUITE("spool gather") {
     }
 
     TEST_CASE("a large morsel and one of another type keep the order") {
-        const auto dir = make_dir();
-        const auto parts = spill::make_part_spools(dir, 1, 8 * MIB);
+        const auto parts = spill::make_part_spools(1, 8 * MIB);
         spill::Spool& part = *parts.front();
         constexpr std::int64_t SMALL = 10;
         constexpr std::int64_t LARGE = 64 * 1024 / 8;
@@ -236,8 +230,7 @@ TEST_SUITE("spool gather") {
         constexpr std::uint64_t BUDGET = 2 * MIB;
         constexpr std::size_t PARTS = 4;
         constexpr std::int64_t MORSELS = 60'000;
-        const auto dir = make_dir();
-        const auto parts = spill::make_part_spools(dir, PARTS, BUDGET);
+        const auto parts = spill::make_part_spools(PARTS, BUDGET);
         const Series one = one_yes();
         const Series none = one.take(dstd::Vector<std::int64_t>{});
         CHECK(most_backed([&](const auto& note) {
@@ -268,7 +261,7 @@ TEST_SUITE("spool gather") {
         constexpr std::uint64_t BUDGET = 2 * MIB;
         constexpr std::size_t PARTS = 128;
         constexpr std::int64_t MORSELS = 500;
-        const auto parts = spill::make_part_spools(make_dir(), PARTS, BUDGET);
+        const auto parts = spill::make_part_spools(PARTS, BUDGET);
         const Series one = one_yes();
         CHECK(most_backed([&](const auto& note) {
                   for (const auto& part : parts)
@@ -284,17 +277,16 @@ TEST_SUITE("spool gather") {
         constexpr std::uint64_t BUDGET = 2 * MIB;
         constexpr std::int64_t MORSELS = 20'000;
         const Series none = one_yes().take(dstd::Vector<std::int64_t>{});
-        const auto dir = make_dir();
         dstd::UniquePtr<spill::Spool> part;
         SUBCASE("of a spool with no memory") {
-            part = std::move(spill::make_part_spools(dir, 1, BUDGET).front());
+            part = std::move(spill::make_part_spools(1, BUDGET).front());
         }
         SUBCASE("of a spool that keeps its first morsel") {
             part = dstd::make_unique<spill::Spool>(
                 std::uint64_t{0},
                 dstd::make_shared<spill::RunFiles>(
-                    dir, std::size_t{1},
-                    std::numeric_limits<std::uint64_t>::max(), BUDGET));
+                    std::size_t{1}, std::numeric_limits<std::uint64_t>::max(),
+                    BUDGET));
         }
         CHECK(most_backed([&](const auto& note) {
                   for (std::int64_t m = 0; m < MORSELS; ++m) {
@@ -316,8 +308,7 @@ TEST_SUITE("spool gather") {
             for (const std::int64_t morsels : {5'000, 10'000, 20'000}) {
                 CAPTURE(columns);
                 CAPTURE(morsels);
-                const auto parts =
-                    spill::make_part_spools(make_dir(), 1, BUDGET);
+                const auto parts = spill::make_part_spools(1, BUDGET);
                 const Series one = one_yes();
                 const std::uint64_t before = spill::g_spool_joined_rows.load();
                 const std::uint64_t writes = spill::g_spill_write_count.load();
@@ -335,7 +326,7 @@ TEST_SUITE("spool gather") {
     }
 
     TEST_CASE("morsels of no row do not copy the rows before them again") {
-        const auto parts = spill::make_part_spools(make_dir(), 1, 16 * KIB);
+        const auto parts = spill::make_part_spools(1, 16 * KIB);
         const Series none = one_yes().take(dstd::Vector<std::int64_t>{});
         const std::uint64_t before = spill::g_spool_joined_rows.load();
         dftu_utils_test::ok(parts[0]->add(column_of(one_yes()), 1));
@@ -350,7 +341,7 @@ TEST_SUITE("spool gather") {
         const auto restore =
             dstd::defer([real] { spill::g_spool_write_bytes = real; });
         // All of them fit in the room for waiting morsels.
-        const auto parts = spill::make_part_spools(make_dir(), 1, 2048 * MIB);
+        const auto parts = spill::make_part_spools(1, 2048 * MIB);
         const Series one = one_yes();
         for (std::int64_t m = 0; m < MORSELS; ++m)
             dftu_utils_test::ok(parts[0]->add(column_of(copy(one)), 1));
@@ -367,7 +358,7 @@ TEST_SUITE("spool gather") {
 
     TEST_CASE("the names of waiting columns count") {
         constexpr std::uint64_t BUDGET = 2 * MIB;
-        const auto parts = spill::make_part_spools(make_dir(), 1, BUDGET);
+        const auto parts = spill::make_part_spools(1, BUDGET);
         const dstd::String name(16 * KIB, 'n');
         CHECK(most_backed([&](const auto& note) {
                   for (int m = 0; m < 400; ++m) {
@@ -409,8 +400,7 @@ TEST_SUITE("spool gather") {
     }
 
     TEST_CASE("only owned flat morsels of the same columns wait") {
-        const auto dir = make_dir();
-        const auto parts = spill::make_part_spools(dir, 1, 8 * MIB);
+        const auto parts = spill::make_part_spools(1, 8 * MIB);
         spill::Spool& part = *parts.front();
         const std::uint64_t before = spill::g_spill_write_count.load();
         const auto writes = [&] {
@@ -500,7 +490,7 @@ TEST_SUITE("spool gather") {
     TEST_CASE("blocks of a spool that gathers end the process" *
               doctest::skip()) {
         fresh_process::announce_abort();
-        const auto parts = spill::make_part_spools(make_dir(), 1, MIB);
+        const auto parts = spill::make_part_spools(1, MIB);
         (void)parts.front()->reverse_reader();
     }
 
@@ -509,7 +499,7 @@ TEST_SUITE("spool gather") {
             fresh_process::run("blocks of a spool that gathers end the process")
                 .aborted_with("spool: blocks that were written together"));
         // No spools at all is no division by zero.
-        CHECK(spill::make_part_spools(make_dir(), 0, MIB).empty());
+        CHECK(spill::make_part_spools(0, MIB).empty());
     }
 
     TEST_CASE("a joined copy that finds no room leaves the morsels apart") {

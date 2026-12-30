@@ -11,16 +11,27 @@ namespace dftracer::utils::dstd {
 /// Codes for OS failures that a @ref Condition alone does not tell apart. The
 /// condition stays the one of the closest category, so callers that switch on
 /// it see no new value.
-enum class OsError : std::int32_t { TooManyOpenFiles, OutOfMemory };
+enum class OsError : std::int32_t {
+    TooManyOpenFiles,
+    OutOfMemory,
+    /// The quota of the user, group or project, not the disk.
+    QuotaReached,
+};
 
 inline constexpr ErrorDomain OS_ERROR_DOMAIN =
     make_error_domain("dftracer.utils.os");
 
+constexpr ErrorCodeInfo os_error_info(OsError code, Condition condition,
+                                      StringView name) noexcept {
+    return {&OS_ERROR_DOMAIN, static_cast<std::int32_t>(code), condition, name};
+}
+
 inline constexpr ErrorCodeInfo OS_ERROR_INFOS[] = {
-    {&OS_ERROR_DOMAIN, static_cast<std::int32_t>(OsError::TooManyOpenFiles),
-     Condition::Io, "TOO_MANY_OPEN_FILES"},
-    {&OS_ERROR_DOMAIN, static_cast<std::int32_t>(OsError::OutOfMemory),
-     Condition::OutOfMemory, "OUT_OF_MEMORY"},
+    os_error_info(OsError::TooManyOpenFiles, Condition::Io,
+                  "TOO_MANY_OPEN_FILES"),
+    os_error_info(OsError::OutOfMemory, Condition::OutOfMemory,
+                  "OUT_OF_MEMORY"),
+    os_error_info(OsError::QuotaReached, Condition::NoSpace, "QUOTA_REACHED"),
 };
 
 constexpr const ErrorCodeInfo& error_info(OsError code) noexcept {
@@ -31,7 +42,8 @@ constexpr const ErrorCodeInfo& error_info(OsError code) noexcept {
 /// file descriptor or memory left. A memory budget of ours that is full is not
 /// such an error.
 inline bool is_os_exhausted(const Error& error) noexcept {
-    return error.in_domain(OS_ERROR_DOMAIN);
+    return error.is_code(OsError::TooManyOpenFiles) ||
+           error.is_code(OsError::OutOfMemory);
 }
 
 /// @ref is_os_exhausted, or a full memory budget. Such an error says nothing

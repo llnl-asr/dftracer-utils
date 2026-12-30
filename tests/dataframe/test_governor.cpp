@@ -572,6 +572,12 @@ struct SpillFolder {
     std::size_t entries() const {
         return dftu_utils_test::list_dir(dir).size();
     }
+    std::size_t files() const {
+        std::size_t n = 0;
+        for (const auto& entry : dftu_utils_test::walk_dir(dir))
+            n += entry.kind == dstd::fs::FileKind::File;
+        return n;
+    }
 
     const dstd::Path dir = dstd::fs::temp_directory() /
                            (dstd::fmt<"dftu_governor_{}">(::getpid()));
@@ -1013,24 +1019,25 @@ TEST_CASE("the rows a refused unique spools stay bounded or are counted") {
     constexpr std::int64_t UNIQUE_ROWS = 8 * ROWS;
     constexpr std::uint64_t MORSEL_BYTES =
         UNIQUE_ROWS * 3 * sizeof(std::int64_t);
-    // Once refused, unique opens one directory. A spool on disk has another.
+    // Unique is refused at the first morsel. From the next one on it writes the
+    // keys to one file, and a spool on disk has another.
+    constexpr std::int64_t REFUSED_AT = 1;
     const SpillFolder folder;
     Budget budget(64 * MIB);
     dstd::Optional<Holder> other;
     other.emplace(62 * MIB);
     bool room_back = false;
-    std::int64_t refused_at = 0;
     std::size_t live_then = 0;
     std::size_t live_max = 0;
-    std::size_t dirs = 0;
+    std::size_t files = 0;
     std::size_t reserved = 0;
     const auto source =
         dstd::make_shared<Hooked>(MORSELS, UNIQUE_ROWS, [&](std::int64_t i) {
             const std::size_t live =
                 memory::detail::Manager::get().root().live();
-            dirs = folder.entries();
-            if (refused_at == 0 && dirs != 0) {
-                refused_at = i;
+            files = folder.files();
+            CHECK((files > 0) == (i > REFUSED_AT));
+            if (i == REFUSED_AT) {
                 live_then = live;
                 if (room_back) other.reset();
             }
@@ -1048,26 +1055,22 @@ TEST_CASE("the rows a refused unique spools stay bounded or are counted") {
                                           .memory_budget(LAZY_BUDGET)
                                           .collect()));
         CHECK(ints(got, "v") == ints(source->whole(), "v"));
-        REQUIRE(refused_at > 0);
-        REQUIRE(refused_at < MORSELS / 4);
     };
-    const auto spooled = [&] {
-        return static_cast<std::uint64_t>(MORSELS - 1 - refused_at) *
-               MORSEL_BYTES;
-    };
+    constexpr std::uint64_t SPOOLED =
+        static_cast<std::uint64_t>(MORSELS - 1 - REFUSED_AT) * MORSEL_BYTES;
     SUBCASE("on disk while the pressure lasts") {
         run();
-        CHECK(dirs == 2);
-        CHECK(live_max - live_then < spooled() / 4);
+        CHECK(files == 2);
+        CHECK(live_max - live_then < SPOOLED / 4);
         CHECK(reserved <= 2 * MIB);
     }
     SUBCASE("in memory when room comes back") {
         room_back = true;
         run();
-        CHECK(dirs == 1);
-        CHECK(live_max - live_then >= spooled() * 3 / 4);
+        CHECK(files == 1);
+        CHECK(live_max - live_then >= SPOOLED * 3 / 4);
         // At most a quarter of the state is left out of the count.
-        CHECK(reserved >= spooled() * 3 / 4);
+        CHECK(reserved >= SPOOLED * 3 / 4);
     }
 }
 

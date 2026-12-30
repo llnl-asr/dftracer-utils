@@ -218,16 +218,11 @@ TEST_SUITE("collect spill") {
 
     TEST_CASE("a spill file goes to the directory the variable names") {
         SpillDirVar var("dftu_cs_dir");
-        const dstd::Path run_path = [] {
-            const auto d = dftu_utils_test::ok(
-                dftracer::utils::dataframe::spill::Dir::create());
-            return dstd::Path(d->run_path(0));
-        }();
-        CHECK(run_path.str().rfind(var.dir.str(), 0) == 0);
         {
-            const auto d = dftu_utils_test::ok(
-                dftracer::utils::dataframe::spill::Dir::create());
-            dstd::fs::write_file(dstd::PathView(d->run_path(0)), "x").discard();
+            const auto writer = dftu_utils_test::ok(
+                dftracer::utils::dataframe::spill::Writer::create());
+            const dstd::Path run_path = writer.file()->place(0).part->path;
+            CHECK(run_path.str().rfind(var.dir.str(), 0) == 0);
             CHECK(var.entries() == 1);
         }
         CHECK(var.entries() == 0);
@@ -248,10 +243,10 @@ TEST_SUITE("collect spill") {
         const dstd::String collect_msg(collected.error().c_str());
         CHECK(collect_msg.find(bad.str()) != dstd::String::npos);
         CHECK(collect_msg.find(DIR_VAR) != dstd::String::npos);
-        const auto dir = dftracer::utils::dataframe::spill::Dir::create();
-        dftu_utils_test::expect_error(dir,
+        const auto made = dftracer::utils::dataframe::spill::Writer::create();
+        dftu_utils_test::expect_error(made,
                                       dftracer::utils::common::ErrorCode::Io);
-        const dstd::String dir_msg(dir.error().c_str());
+        const dstd::String dir_msg(made.error().c_str());
         CHECK(dir_msg.find(bad.str()) != dstd::String::npos);
         CHECK(dir_msg.find(DIR_VAR) != dstd::String::npos);
     }

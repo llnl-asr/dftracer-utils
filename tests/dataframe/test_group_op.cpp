@@ -46,6 +46,7 @@
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
+#include <spill_folders.h>
 #include <stdlib.h>
 #include <task_result.h>
 #include <testing_runtime.h>
@@ -3014,27 +3015,44 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
     const Forced forced;
     ops::group_by_probe().max_depth = 0;
     ops::group_by_probe().sort_bytes = 64 << 10;
-    // A slice does not fit the first limit. The file of the parts fits the
-    // second, and the sorted runs, of 16 bytes for each value, do not.
-    for (const std::int64_t bytes : {std::int64_t{4096}, 12 * ROWS}) {
-        CAPTURE(bytes);
-        const Counts before;
-        const dstd::Result<DataFrame> got = [&] {
-            const dftu_utils_test::SmallFiles guard(static_cast<rlim_t>(bytes));
-            return collected(plan, 4096);
-        }();
-        const Counts did = before.since();
-        if (bytes == 4096) {
-            // The first write that fails ends the run.
-            CHECK(did.sliced == 1);
-            CHECK(did.sorted == 0);
-        } else {
-            CHECK(did.sorted == 1);
-        }
+    const auto expect_failed = [&](const dstd::Result<DataFrame>& got) {
         dftu_utils_test::expect_error(got, common::ErrorCode::Io);
         CHECK(dstd::StringView(got.error().c_str())
                   .find("cannot write a file in") != dstd::StringView::npos);
         CHECK(dir.empty());
+    };
+    const auto limited = [&](std::int64_t bytes) {
+        const dftu_utils_test::SmallFiles guard(static_cast<rlim_t>(bytes));
+        return collected(plan, 4096);
+    };
+    {
+        // A slice does not fit the limit, and the first write that fails ends
+        // the run.
+        const Counts before;
+        expect_failed(limited(4096));
+        const Counts did = before.since();
+        CHECK(did.sliced == 1);
+        CHECK(did.sorted == 0);
+    }
+    {
+        // The file of the parts fits, and the sorted runs, of 16 bytes for each
+        // value, go to more than one file.
+        const Counts before;
+        const DataFrame got = ok(limited(12 * ROWS));
+        CHECK(before.since().sorted == 1);
+        check_same(by_key(got), want);
+        CHECK(dir.empty());
+    }
+    {
+        dftu_utils_test::SpillFolders folders;
+        folders.first.room = 12 * ROWS;
+        folders.first.error = EIO;
+        const Counts before;
+        expect_failed(collected(plan, 4096));
+        CHECK(before.since().sorted == 1);
+        CHECK(folders.first.refused == 1);
+        CHECK(folders.second.writes == 0);
+        CHECK(dftu_utils_test::list_dir(folders.first.path).empty());
     }
     // The small groups fill pieces, so the first one leaves large groups on
     // disk.

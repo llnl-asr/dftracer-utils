@@ -95,21 +95,19 @@ void check_v_equal(const Series& lazy_v, const Series& eager_v) {
 enum class SpillExpect { RoundTrips, Refuses };
 
 // Spills `col` alone in a one-column morsel and reads it back.
-dstd::Optional<Morsel> spill_round_trip(const Series& col, spill::Dir& dir,
-                                        int id) {
+dstd::Optional<Morsel> spill_round_trip(const Series& col) {
     dstd::Vector<Series> cols;
     cols.push_back(col.share());
-    const dstd::Path path = dir.run_path(id);
-    auto w = dftu_utils_test::ok(spill::Writer::open(path));
+    auto w = dftu_utils_test::ok(spill::Writer::create());
     dftu_utils_test::ok(w.write(cols, col.length()));
     dftu_utils_test::ok(w.close());
-    auto r = dftu_utils_test::ok(spill::Reader::open({path, w.bytes()}));
+    auto r = dftu_utils_test::ok(spill::Reader::open(w.file()));
     return run(r->next(0));
 }
 
-// `col` spilled as run `id` and read back as one column of `type`.
-Series spilled(const Series& col, spill::Dir& dir, int id, TypeId type) {
-    auto m = spill_round_trip(col, dir, id);
+// `col` spilled and read back as one column of `type`.
+Series spilled(const Series& col, TypeId type) {
+    auto m = spill_round_trip(col);
     REQUIRE(m.has_value());
     const Series& back = m->columns[0];
     REQUIRE(back.type() == type);
@@ -126,14 +124,11 @@ void check_same_values(const Series& back, const Series& col) {
 
 TEST_SUITE("dataframe_types_lazy") {
     TEST_CASE("spill round-trips Float16, Decimal128/256 and FixedSizeBinary") {
-        const auto dir_owner = dftu_utils_test::ok(spill::Dir::create());
-        spill::Dir& dir = *dir_owner;
-
         {
             INFO("Float16");
             Series s = make_float16(dftu_utils_test::span_of<float>(
                 {1.5f, -2.25f, 0.0f, 65504.0f}));
-            auto m = spill_round_trip(s, dir, 0);
+            auto m = spill_round_trip(s);
             REQUIRE(m.has_value());
             REQUIRE(m->columns.size() == 1);
             const Series& back = m->columns[0];
@@ -145,7 +140,7 @@ TEST_SUITE("dataframe_types_lazy") {
             Series s = make_decimal128(dftu_utils_test::span_of<std::int64_t>(
                                            {12345, -100, 0, 999999}),
                                        38, 3);
-            const Series back = spilled(s, dir, 1, TypeId::Decimal128);
+            const Series back = spilled(s, TypeId::Decimal128);
             CHECK(back.data_type().decimal_scale() == 3);
             CHECK(std::memcmp(back.data<std::uint8_t>(), s.data<std::uint8_t>(),
                               4 * 16) == 0);
@@ -159,7 +154,7 @@ TEST_SUITE("dataframe_types_lazy") {
             INFO("Decimal256");
             Series s = make_decimal256(
                 dftu_utils_test::span_of<std::int64_t>({300, 100, 200, 100}));
-            const Series back = spilled(s, dir, 2, TypeId::Decimal256);
+            const Series back = spilled(s, TypeId::Decimal256);
             CHECK(back.data_type().decimal_scale() ==
                   s.data_type().decimal_scale());
             CHECK(std::memcmp(back.data<std::uint8_t>(), s.data<std::uint8_t>(),
@@ -171,7 +166,7 @@ TEST_SUITE("dataframe_types_lazy") {
                 make_fixed_size_binary(dftu_utils_test::span_of<dstd::String>(
                                            {"cccc", "aaaa", "bbbb", "dddd"}),
                                        4);
-            const Series back = spilled(s, dir, 3, TypeId::FixedSizeBinary);
+            const Series back = spilled(s, TypeId::FixedSizeBinary);
             REQUIRE(dftu_series_fixed_size(back.handle()) == 4);
             CHECK(std::memcmp(back.data<std::uint8_t>(), s.data<std::uint8_t>(),
                               4 * 4) == 0);
@@ -181,12 +176,10 @@ TEST_SUITE("dataframe_types_lazy") {
     TEST_CASE(
         "spill round-trips LargeString, LargeBinary and the temporal "
         "family") {
-        const auto dir_owner = dftu_utils_test::ok(spill::Dir::create());
-        spill::Dir& dir = *dir_owner;
         {
             INFO("LargeString");
             Series s = make_large_utf8({"hello", "", "world", "dftracer"});
-            const Series back = spilled(s, dir, 0, TypeId::LargeString);
+            const Series back = spilled(s, TypeId::LargeString);
             CHECK(back.string_at(0) == "hello");
             CHECK(back.string_at(1) == "");
             CHECK(back.string_at(2) == "world");
@@ -195,7 +188,7 @@ TEST_SUITE("dataframe_types_lazy") {
         {
             INFO("LargeBinary");
             Series s = make_large_binary({"c", "a", "b", "a"});
-            const Series back = spilled(s, dir, 1, TypeId::LargeBinary);
+            const Series back = spilled(s, TypeId::LargeBinary);
             CHECK(back.string_at(0) == "c");
             CHECK(back.string_at(3) == "a");
         }
@@ -203,14 +196,14 @@ TEST_SUITE("dataframe_types_lazy") {
             INFO("Date32");
             Series s = make_date32(
                 dftu_utils_test::span_of<std::int32_t>({19000, -5, 0, 20000}));
-            const Series back = spilled(s, dir, 2, TypeId::Date32);
+            const Series back = spilled(s, TypeId::Date32);
             check_same_values<std::int32_t>(back, s);
         }
         {
             INFO("Date64");
             Series s = make_date64(dftu_utils_test::span_of<std::int64_t>(
                 {1'700'000'000'000, -5, 0, 2'000'000'000}));
-            const Series back = spilled(s, dir, 3, TypeId::Date64);
+            const Series back = spilled(s, TypeId::Date64);
             check_same_values<std::int64_t>(back, s);
         }
         {
@@ -219,39 +212,37 @@ TEST_SUITE("dataframe_types_lazy") {
                 {1000, -1, 0, 86399000}));
             REQUIRE(s.data<std::int32_t>()[1] == -1);
             REQUIRE(s.data<std::int32_t>()[3] == 86399000);
-            const Series back = spilled(s, dir, 4, TypeId::Time32);
+            const Series back = spilled(s, TypeId::Time32);
             check_same_values<std::int32_t>(back, s);
         }
         {
             INFO("Time64");
             Series s = make_time64(dftu_utils_test::span_of<std::int64_t>(
                 {1000, -1, 0, 86399000000}));
-            const Series back = spilled(s, dir, 5, TypeId::Time64);
+            const Series back = spilled(s, TypeId::Time64);
             check_same_values<std::int64_t>(back, s);
         }
         {
             INFO("Timestamp");
             Series s = make_timestamp(
                 dftu_utils_test::span_of<std::int64_t>({300, -1, 100, 0}));
-            const Series back = spilled(s, dir, 6, TypeId::Timestamp);
+            const Series back = spilled(s, TypeId::Timestamp);
             check_same_values<std::int64_t>(back, s);
         }
         {
             INFO("Duration");
             Series s = make_duration(
                 dftu_utils_test::span_of<std::int64_t>({300, -1, 100, 0}));
-            const Series back = spilled(s, dir, 7, TypeId::Duration);
+            const Series back = spilled(s, TypeId::Duration);
             check_same_values<std::int64_t>(back, s);
         }
     }
 
     TEST_CASE("spill round-trips a LargeList") {
-        const auto dir_owner = dftu_utils_test::ok(spill::Dir::create());
-        spill::Dir& dir = *dir_owner;
         Series large_list = make_large_list_i64(
             dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
                 {{3}, {1, 2}, {}, {1}}));
-        const Series back = spilled(large_list, dir, 0, TypeId::LargeList);
+        const Series back = spilled(large_list, TypeId::LargeList);
         REQUIRE(back.length() == 4);
         CHECK(back.child(0).length() == 4);
         CHECK(back.offsets64()[2] == 3);
@@ -259,12 +250,10 @@ TEST_SUITE("dataframe_types_lazy") {
     }
 
     TEST_CASE("spill round-trips FixedSizeList and Map") {
-        const auto dir_owner = dftu_utils_test::ok(spill::Dir::create());
-        spill::Dir& dir = *dir_owner;
         Series fixed_list = make_fixed_size_list_i64(
             dftu_utils_test::span_of<dstd::Vector<std::int64_t>>(
                 {{3, 3}, {1, 1}, {2, 2}, {1, 1}}));
-        auto f = spill_round_trip(fixed_list, dir, 0);
+        auto f = spill_round_trip(fixed_list);
         REQUIRE(f.has_value());
         CHECK(f->columns[0].type() == TypeId::FixedSizeList);
         CHECK(f->columns[0].length() == 4);
@@ -273,7 +262,7 @@ TEST_SUITE("dataframe_types_lazy") {
             dftu_utils_test::span_of<
                 dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>(
                 {{{"c", 3}}, {{"a", 1}}, {{"b", 2}}, {{"a", 1}}}));
-        auto m = spill_round_trip(map_col, dir, 1);
+        auto m = spill_round_trip(map_col);
         REQUIRE(m.has_value());
         CHECK(m->columns[0].type() == TypeId::Map);
         CHECK(m->columns[0].length() == 4);

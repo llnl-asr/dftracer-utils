@@ -10,7 +10,6 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -78,19 +77,9 @@ class FirstRowsSpill {
 
     // `gov` is the owning cursor's. `held` is what that cursor keeps in memory
     // beside the spool.
-    static dstd::Result<dstd::UniquePtr<FirstRowsSpill>> make(
-        std::uint64_t budget, std::int64_t keep, std::int64_t first_id,
-        Already already, Governor& gov, std::uint64_t held) {
-        auto dir = spill::Dir::create();
-        if (!dir) return dir.error();
-        return dstd::make_unique<FirstRowsSpill>(budget, keep, first_id,
-                                                 std::move(already), gov, held,
-                                                 std::move(*dir));
-    }
-
     FirstRowsSpill(std::uint64_t budget, std::int64_t keep,
                    std::int64_t first_id, Already already, Governor& gov,
-                   std::uint64_t held, dstd::SharedPtr<spill::Dir> dir)
+                   std::uint64_t held)
         : gov_(gov),
           held_(held),
           budget_(budget),
@@ -99,8 +88,7 @@ class FirstRowsSpill {
           replay_id_(first_id),
           already_(std::move(already)),
           spool_(budget / share::SPOOL),
-          dir_(std::move(dir)),
-          parts_(spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT, budget)) {}
+          parts_(spill::make_part_spools(UNIQUE_SPILL_FANOUT, budget)) {}
 
     dstd::Result<void> add(Morsel&& m, dstd::Vector<dstd::String> keys) {
         const std::int64_t n = m.rows;
@@ -246,7 +234,7 @@ class FirstRowsSpill {
 
     // The file of the lists that are written now.
     dstd::SharedPtr<spill::RunFiles> make_lists() const {
-        return dstd::make_shared<spill::RunFiles>(dir_, std::size_t{1},
+        return dstd::make_shared<spill::RunFiles>(std::size_t{1},
                                                   std::uint64_t{0});
     }
 
@@ -314,8 +302,7 @@ class FirstRowsSpill {
         if (depth < UNIQUE_SPILL_MAX_DEPTH &&
             rows->total_bytes() > budget_ / share::SMALL &&
             rows->rows() > UNIQUE_SPILL_MIN_LEAF_ROWS) {
-            auto sub =
-                spill::make_part_spools(dir_, UNIQUE_SPILL_FANOUT, budget_);
+            auto sub = spill::make_part_spools(UNIQUE_SPILL_FANOUT, budget_);
             for (;;) {
                 auto task = reader->next(DEFAULT_BATCH_SIZE);
                 auto m = co_await std::move(task).or_fail();
@@ -387,7 +374,6 @@ class FirstRowsSpill {
     std::int64_t replay_id_;
     Already already_;
     spill::Spool spool_;
-    dstd::SharedPtr<spill::Dir> dir_;
     Lists parts_;
     // Takes the lists that are written now.
     dstd::SharedPtr<spill::RunFiles> survivors_out_;
@@ -515,15 +501,13 @@ class HeadByCursor : public FirstRowsCursor {
             if (!spilling_) co_return MorselResult(dstd::nullopt);
         }
         if (!external_) {
-            auto made = FirstRowsSpill::make(
+            external_ = dstd::make_unique<FirstRowsSpill>(
                 budget_, n_, next_row_id_,
                 [this](dstd::StringView key) {
                     const auto it = counts_.find(key);
                     return it == counts_.end() ? std::int64_t{0} : it->second;
                 },
                 gov_, fast_bytes_);
-            if (!made) co_return made.error();
-            external_ = std::move(*made);
             for (;;) {
                 auto task = in_->next(max_rows);
                 auto m = co_await std::move(task).or_fail();
@@ -720,15 +704,13 @@ class UniqueCursor : public FirstRowsCursor {
             if (!spilling_) co_return MorselResult(dstd::nullopt);
         }
         if (!external_) {
-            auto made = FirstRowsSpill::make(
+            external_ = dstd::make_unique<FirstRowsSpill>(
                 budget_, 1, next_row_id_,
                 [this](dstd::StringView key) {
                     return already_seen(key) ? std::int64_t{1}
                                              : std::int64_t{0};
                 },
                 gov_, arena_bytes());
-            if (!made) co_return made.error();
-            external_ = std::move(*made);
             for (;;) {
                 auto task = in_->next(max_rows);
                 auto m = co_await std::move(task).or_fail();

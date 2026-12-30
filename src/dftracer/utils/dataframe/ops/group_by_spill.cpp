@@ -107,39 +107,16 @@ struct WriteCount {
 
 }  // namespace
 
-GroupByOp::SplitFile::SplitFile(dstd::SharedPtr<spill::Dir> in)
-    : dir(std::move(in)), path(dir->run_path(dir->next_run())) {}
-
-GroupByOp::SplitFile::~SplitFile() { dir->remove_run(path); }
-
 // A split with no groups, whose parts are of `depth`.
 dstd::Result<GroupByOp::Split> GroupByOp::open_split(int depth) const {
     Split split;
-    split.file = dstd::make_shared<SplitFile>(dir_);
-    auto out = spill::open_run_file(split.file->path, dstd::Access::Write);
-    if (!out) return out.error();
-    split.out = std::move(*out);
+    coro::BlockingRegion blocking;
+    auto file = common::SpillFile::create(common::SpillFile::Name::Kept);
+    if (!file) return file.error();
+    split.file = dstd::to_shared_ptr(std::move(*file));
     split.parts.resize(GROUP_SPILL_PARTS);
     for (Part& part : split.parts) part.depth = depth;
     return split;
-}
-
-// Writes `bytes` at the end of the file and returns where they start.
-dstd::Result<std::uint64_t> GroupByOp::append(Split& to,
-                                              dstd::ByteView bytes) const {
-    SplitFile& file = *to.file;
-    coro::BlockingRegion blocking;
-    if (auto taken =
-            dir_->charge().admit(bytes.size(), file.bytes + bytes.size());
-        !taken)
-        return taken.error();
-    if (auto wrote = to.out.write_all_at(file.bytes, bytes); !wrote) {
-        to.out.resize(file.bytes).discard();
-        dir_->charge().release(bytes.size());
-        return dstd::Unexpected(common::spill_error(
-            "write a file in", dir_->path(), wrote.error()));
-    }
-    return std::exchange(file.bytes, file.bytes + bytes.size());
 }
 
 // Adds a blob of `groups` groups to part `p`.
@@ -151,15 +128,15 @@ dstd::Result<void> GroupByOp::append_blob(Split& to, std::size_t p,
             "group_by spill: a part holds over 4 GiB of group states">(
             common::ErrorCode::Io);
     Part& part = to.parts[p];
+    coro::BlockingRegion blocking;
     if (part.blobs.size() == MAX_HELD_BLOBS) {
-        const auto at =
-            append(to, {reinterpret_cast<const char*>(part.blobs.data()),
-                        part.blobs.size() * sizeof(Blob)});
+        const auto at = to.file->append(part.blobs.data(),
+                                        part.blobs.size() * sizeof(Blob));
         if (!at) return at.error();
         part.lists.push_back(*at);
         part.blobs.clear();
     }
-    const auto at = append(to, dstd::ByteView(blob));
+    const auto at = to.file->append(blob.data(), blob.size());
     if (!at) return at.error();
     part.blobs.push_back({*at, static_cast<std::uint32_t>(blob.size()),
                           static_cast<std::uint32_t>(groups)});
@@ -170,9 +147,7 @@ dstd::Result<void> GroupByOp::append_blob(Split& to, std::size_t p,
 // Closes a split after its last write and lists its parts that hold groups.
 dstd::Result<void> GroupByOp::close_split(Split split) {
     coro::BlockingRegion blocking;
-    if (auto closed = split.out.close(); !closed)
-        return common::spill_error("finish a file in", dir_->path(),
-                                   closed.error());
+    if (auto closed = split.file->close(); !closed) return closed;
     const auto before = static_cast<std::ptrdiff_t>(todo_.size());
     for (Part& part : split.parts) {
         if (part.blobs.empty() && part.lists.empty()) continue;
@@ -203,9 +178,6 @@ dstd::Result<void> GroupByOp::spill_state(const AggState& state) {
     if (auto met = forms_.check_types(state); !met) return met;
     if (auto meet = forms_.check_keys("group_by", in_.keys); !meet) return meet;
     if (!spilled_) {
-        auto dir = spill::Dir::create();
-        if (!dir) return dir.error();
-        dir_ = std::move(*dir);
         if (in_.range.step != 0) {
             const dstd::Vector<std::int64_t>& keys = state.ikey_cols.front();
             const auto [least, most] =
@@ -511,9 +483,11 @@ dstd::Result<void> GroupByOp::write_slices(const AggState& state,
 template <class F>
 dstd::Result<void> GroupByOp::read_batches(const Part& part,
                                            std::uint64_t limit, F&& fn) const {
-    const SplitFile& file = *part.file;
-    const auto opened = spill::open_whole_run(file.path, file.bytes);
-    if (!opened) return opened.error();
+    auto in = [&] {
+        coro::BlockingRegion blocking;
+        return common::SpillFile::Reader::open(part.file);
+    }();
+    if (!in) return in.error();
     dstd::Vector<dstd::String> raw;
     // The groups each blob of `raw` holds.
     dstd::Vector<std::uint32_t> raw_groups;
@@ -638,12 +612,8 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
     };
     const auto read = [&](std::uint64_t at,
                           dstd::Span<std::uint8_t> out) -> dstd::Result<void> {
-        const auto got = spill::read_full(*opened, file.path, at, out);
-        if (!got) return got.error();
-        if (*got != out.size())
-            return common::make_error<"group_by spill: truncated part file">(
-                common::ErrorCode::Io);
-        return {};
+        coro::BlockingRegion blocking;
+        return in->read(at, out.data(), out.size());
     };
     dstd::Vector<Blob> list;
     std::uint64_t end = 0;  // of the blob before
@@ -658,8 +628,8 @@ dstd::Result<void> GroupByOp::read_batches(const Part& part,
         }
         const Blob& stored =
             n < listed ? list[n % MAX_HELD_BLOBS] : part.blobs[n - listed];
-        if (stored.at < end || stored.at > file.bytes ||
-            stored.bytes > file.bytes - stored.at)
+        if (stored.at < end || stored.at > in->end() ||
+            stored.bytes > in->end() - stored.at)
             return common::make_error<"group_by spill: corrupt part file">(
                 common::ErrorCode::Io);
         end = stored.at + stored.bytes;

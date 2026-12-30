@@ -11,11 +11,9 @@
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/deque.h>
-#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
-#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -166,18 +164,6 @@ class GroupByOp final : public exec::SinkOp {
         std::int64_t first = std::numeric_limits<std::int64_t>::max();
         std::int64_t last = std::numeric_limits<std::int64_t>::min();
     };
-    // The run file that holds all parts of one split. It is removed with the
-    // last of them.
-    struct SplitFile {
-        dstd::SharedPtr<spill::Dir> dir;
-        dstd::Path path;
-        std::uint64_t bytes = 0;
-
-        explicit SplitFile(dstd::SharedPtr<spill::Dir> in);
-        ~SplitFile();
-        SplitFile(const SplitFile&) = delete;
-        SplitFile& operator=(const SplitFile&) = delete;
-    };
     // Some groups of a part, in one piece of its file.
     struct Blob {
         std::uint64_t at;
@@ -185,7 +171,8 @@ class GroupByOp final : public exec::SinkOp {
         std::uint32_t groups;
     };
     struct Part {
-        dstd::SharedPtr<SplitFile> file;
+        // It holds all parts of one split.
+        dstd::SharedPtr<common::SpillFile> file;
         // Where the file holds the lists of its first blobs, and the last ones.
         dstd::Vector<std::uint64_t> lists;
         dstd::Vector<Blob> blobs;
@@ -197,9 +184,8 @@ class GroupByOp final : public exec::SinkOp {
     };
     // A split while it is written.
     struct Split {
-        dstd::SharedPtr<SplitFile> file;
+        dstd::SharedPtr<common::SpillFile> file;
         dstd::Vector<Part> parts;
-        dstd::File out;
     };
 
     // The last step of bind(), once the specs are known.
@@ -238,7 +224,6 @@ class GroupByOp final : public exec::SinkOp {
         const AggState& state, std::size_t parts, int salt,
         const KeySpan& span) const;
     dstd::Result<Split> open_split(int depth) const;
-    dstd::Result<std::uint64_t> append(Split& to, dstd::ByteView bytes) const;
     dstd::Result<void> append_blob(Split& to, std::size_t part,
                                    dstd::StringView blob,
                                    std::size_t groups) const;
@@ -305,7 +290,6 @@ class GroupByOp final : public exec::SinkOp {
     AggDynLayout layout_;
     // Of the states on disk.
     PartForms forms_{PartForms::Meet::Hash};
-    dstd::SharedPtr<spill::Dir> dir_;
     // The first split, which each flush writes to.
     Split split_;
     dstd::Vector<Part> todo_;

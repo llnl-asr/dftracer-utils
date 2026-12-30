@@ -136,9 +136,12 @@ static coro::CoroTask<dstd::Result<void>> compress_file_body(
         }
         carry.append(block.substr(nl + 1));
     }
-    if (read_failed)
-        co_return common::make_error<"read error: {}">(common::ErrorCode::Io,
-                                                       file_path.str());
+    if (read_failed) {
+        auto aborting = writer.abort(common::make_error<"read error: {}">(
+                                         common::ErrorCode::Io, file_path.str())
+                                         .error());
+        co_return co_await std::move(aborting);
+    }
 
     auto closing = writer.close(carry);
     co_await coro::or_fail(std::move(closing));

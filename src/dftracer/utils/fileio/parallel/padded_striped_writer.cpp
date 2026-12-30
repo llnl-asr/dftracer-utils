@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::fileio::parallel {
@@ -40,6 +42,8 @@ constexpr std::size_t CHUNK_CHANNEL_CAPACITY = 64;
 // (offset = (idx+1) * stripe_size, OST = (idx+1) % stripe_count), so this
 // keeps multiple OSTs busy without unbounded outstanding I/O.
 constexpr std::size_t MAX_INFLIGHT_PWRITES = 16;
+
+constexpr dstd::StringView STRIPE_STEP = "gzip writer, stripe";
 
 // Append a FEXTRA-only padding member (decompresses to zero bytes).
 void append_padding_member(dstd::Vector<std::uint8_t>& out,
@@ -112,6 +116,35 @@ struct PaddedStripedImpl {
     dstd::Optional<coro::SpawnFuture<int>> packer_future;
     bool packer_drained = false;
 
+    mutable std::mutex failure_mu;
+    int first_rc = 0;                     ///< the first failure, or 0
+    dstd::Optional<dstd::Error> refused;  ///< set when that was of memory
+
+    int first_failure() const {
+        std::lock_guard<std::mutex> lk(failure_mu);
+        return first_rc;
+    }
+
+    // Room for `extra` more bytes in `buf`.
+    bool make_room(dstd::Vector<std::uint8_t>& buf, std::size_t extra) {
+        auto grown = dstd::grow(buf, extra, STRIPE_STEP);
+        if (grown) return true;
+        std::lock_guard<std::mutex> lk(failure_mu);
+        if (first_rc == 0) {
+            first_rc = -ENOMEM;
+            refused = std::move(grown).error();
+        }
+        return false;
+    }
+
+    // An empty buffer with room for one stripe.
+    bool start_stripe(dstd::Vector<std::uint8_t>& buf) {
+        buf.clear();
+        if (!make_room(buf, stripe_size)) return false;
+        buf.reserve(stripe_size);
+        return true;
+    }
+
     bool settled() const {
         return !file.is_open() && (packer_drained || !packer_scope);
     }
@@ -159,18 +192,17 @@ struct PaddedStripedImpl {
     coro::CoroTask<int> run_packer(coro::Scope& parent_scope,
                                    coro::ChannelConsumer<Chunk> consumer) {
         dstd::Vector<std::uint8_t> buf;
-        buf.reserve(stripe_size);
+        bool has_stripe = start_stripe(buf);
         std::uint64_t current_stripe_idx =
             next_stripe_idx.fetch_add(1, std::memory_order_relaxed);
 
         dstd::Deque<coro::SpawnFuture<int>> in_flight;
-        int final_rc = 0;
 
         auto await_one = [&]() -> coro::CoroTask<void> {
             auto f = std::move(in_flight.front());
             in_flight.pop_front();
-            auto rc = co_await std::move(f);
-            if (rc != 0 && final_rc == 0) final_rc = rc;
+            // A failed write is in first_failure().
+            static_cast<void>(co_await std::move(f));
         };
 
         // `stripes` consecutive stripes from `emit_idx`, one for packed
@@ -184,6 +216,8 @@ struct PaddedStripedImpl {
             in_flight.push_back(parent_scope.spawn_future(
                 [this, p = std::move(payload), emit_idx,
                  stripes]() mutable -> coro::CoroTask<int> {
+                    if (!make_room(p, stripes * stripe_size - p.size()))
+                        co_return first_failure();
                     pad_to_stripe(p, stripes * stripe_size);
                     const auto offset = (emit_idx + 1) * stripe_size;
                     co_return co_await pwrite_bytes(p.data(), p.size(),
@@ -195,6 +229,11 @@ struct PaddedStripedImpl {
         for (;;) {
             auto chunk = co_await consumer.receive();
             if (!chunk) break;
+            // The workers still wait for an answer.
+            if (!has_stripe) {
+                if (chunk->ack) chunk->ack->close();
+                continue;
+            }
             const std::size_t need =
                 chunk->data.size() + PAD_MEMBER_FIXED_OVERHEAD;
             if (need > stripe_size) {
@@ -205,8 +244,11 @@ struct PaddedStripedImpl {
                 std::uint64_t first = current_stripe_idx;
                 if (!buf.empty()) {
                     co_await launch_emit(std::move(buf), current_stripe_idx, 1);
-                    buf.clear();
-                    buf.reserve(stripe_size);
+                    has_stripe = start_stripe(buf);
+                    if (!has_stripe) {
+                        if (chunk->ack) chunk->ack->close();
+                        continue;
+                    }
                     first = next_stripe_idx.fetch_add(
                         stripes, std::memory_order_relaxed);
                 } else {
@@ -231,8 +273,11 @@ struct PaddedStripedImpl {
                 buf.size() + chunk->data.size() + PAD_MEMBER_FIXED_OVERHEAD >
                     stripe_size) {
                 co_await launch_emit(std::move(buf), current_stripe_idx, 1);
-                buf.clear();
-                buf.reserve(stripe_size);
+                has_stripe = start_stripe(buf);
+                if (!has_stripe) {
+                    if (chunk->ack) chunk->ack->close();
+                    continue;
+                }
                 current_stripe_idx =
                     next_stripe_idx.fetch_add(1, std::memory_order_relaxed);
             }
@@ -247,22 +292,26 @@ struct PaddedStripedImpl {
         }
         // Written even when empty, as padding. The footer goes after it, and a
         // stripe left unwritten would read as zeros, where gzip stops.
-        co_await launch_emit(std::move(buf), current_stripe_idx, 1);
+        if (has_stripe)
+            co_await launch_emit(std::move(buf), current_stripe_idx, 1);
 
         while (!in_flight.empty()) {
             co_await await_one();
         }
-        co_return final_rc;
+        co_return first_failure();
     }
 
     coro::CoroTask<int> pwrite_bytes(const std::uint8_t* bytes,
                                      std::size_t size, off_t offset) {
         const int rc =
             co_await pwrite_fully(file.native_handle(), bytes, size, offset);
-        if (rc != 0)
+        if (rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
                                      output->path.str(),
                                      static_cast<long long>(offset));
+            std::lock_guard<std::mutex> lk(failure_mu);
+            if (first_rc == 0) first_rc = rc;
+        }
         co_return rc;
     }
 };
@@ -302,7 +351,7 @@ class PaddedStripedWriter : public ParallelWriter {
         // Valid-gzip placeholder so callers that skip write_header still
         // produce a file gunzip can walk.
         dstd::Vector<std::uint8_t> pad;
-        pad.reserve(s.stripe_size);
+        if (!s.start_stripe(pad)) co_return s.first_failure();
         pad_to_stripe(pad, s.stripe_size);
         const auto pwrite_bytes_rc =
             co_await s.pwrite_bytes(pad.data(), pad.size(), 0);
@@ -341,7 +390,7 @@ class PaddedStripedWriter : public ParallelWriter {
             co_return -EINVAL;
         }
         dstd::Vector<std::uint8_t> buf;
-        buf.reserve(s.stripe_size);
+        if (!s.start_stripe(buf)) co_return s.first_failure();
         buf.insert(
             buf.end(), reinterpret_cast<const std::uint8_t*>(data.data()),
             reinterpret_cast<const std::uint8_t*>(data.data()) + data.size());
@@ -358,6 +407,7 @@ class PaddedStripedWriter : public ParallelWriter {
             co_return -EINVAL;
         }
         Chunk c;
+        if (!s.make_room(c.data, data.size())) co_return s.first_failure();
         c.data.assign(
             reinterpret_cast<const std::uint8_t*>(data.data()),
             reinterpret_cast<const std::uint8_t*>(data.data()) + data.size());
@@ -366,7 +416,10 @@ class PaddedStripedWriter : public ParallelWriter {
         bool ok = co_await s.producers[worker_idx].send(std::move(c));
         if (!ok) co_return -EPIPE;
         auto span = co_await ack->receive();
-        if (!span) co_return -EPIPE;
+        if (!span) {
+            const int failure = s.first_failure();
+            co_return failure != 0 ? failure : -EPIPE;
+        }
         per_worker_last_[worker_idx] = *span;
         co_return 0;
     }
@@ -388,6 +441,11 @@ class PaddedStripedWriter : public ParallelWriter {
         const int close_rc =
             co_await ::dftracer::utils::runtime::io::close_file(s.file);
         co_return drain_packer_rc != 0 ? drain_packer_rc : close_rc;
+    }
+
+    dstd::Optional<dstd::Error> refusal() const override {
+        std::lock_guard<std::mutex> lk(impl_->failure_mu);
+        return impl_->refused;
     }
 
     dstd::Vector<OutputFile> output_files() const override {

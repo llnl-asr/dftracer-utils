@@ -400,6 +400,8 @@ class ThreadPoolExecutor final : public TaskExecutor {
         return lifo_rescues_.load(std::memory_order_acquire);
     }
 #endif
+    /// Tasks suspended in a wait that only another party can end.
+    std::size_t parked_waits() const { return park_registry_.size(); }
     std::size_t blocked_workers() const {
         return blocked_workers_.load(std::memory_order_acquire);
     }

@@ -97,19 +97,15 @@ engine::WriterOptions manual_options(std::uint32_t extent_size) {
                          std::chrono::hours(1));
 }
 
-/// commit() with the retry the writer documents, for a caller that is not a
-/// coroutine: on Busy it waits for space() on the store runtime and commits
-/// the same batch again, since a Busy commit left the batch whole.
+/// commit(), tried again while it is Busy, for a caller that is not a
+/// coroutine.
 dstd::Expected<void, dstd::Error> commit_waiting(engine::Writer& writer,
                                                  Batch&& batch) {
-    for (;;) {
-        auto committed = writer.commit(std::move(batch));
-        if (committed.has_value() ||
-            !committed.error().is_code(engine::WriterErrc::Busy)) {
-            return committed;
-        }
-        dftu_utils_test::ok(store_runtime().submit(writer.space()).get());
-    }
+    const auto commit = [&](engine::Writer::ByteClaim* claim) {
+        return writer.commit(std::move(batch), engine::PlainCopy::JoinOrStart,
+                             0, claim);
+    };
+    return store_runtime().submit(writer.retry_busy(commit)).get();
 }
 
 dstd::Path copy_out(dstd::StringView source,

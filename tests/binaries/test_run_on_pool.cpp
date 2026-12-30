@@ -6,7 +6,10 @@
 #include <dftracer/utils/coro/time.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
 #include <doctest/doctest.h>
 
 #include <chrono>
@@ -122,4 +125,30 @@ TEST_CASE("a disabled watchdog does not stop a task") {
         });
     REQUIRE(result.has_value());
     CHECK(*result == 5);
+}
+
+TEST_CASE("the memory budget flag sets the budget of the process alone") {
+    constexpr std::size_t GIB = std::size_t{1} << 30;
+    const memory::Config before = memory::config();
+    const auto restore =
+        dstd::make_scope_exit([&before] { memory::configure(before); });
+    memory::Config set = before;
+    set.budget = GIB;
+    set.hard_cap = 8 * GIB;
+    memory::configure(set);
+
+    cli::MemoryArgs args;
+    REQUIRE(args.after_parse().has_value());
+    CHECK(memory::config().budget == GIB);
+
+    args.memory_budget = 2 * GIB;
+    REQUIRE(args.after_parse().has_value());
+    CHECK(memory::process_budget() == 2 * GIB);
+    CHECK(memory::config().hard_cap == 8 * GIB);
+
+    // Less than this stops the parts that need some memory to run at all.
+    args.memory_budget = 1;
+    REQUIRE(args.after_parse().has_value());
+    CHECK(memory::process_budget() == memory::MIN_MEMORY_BUDGET_BYTES);
+    CHECK(args.memory_budget == 1);
 }

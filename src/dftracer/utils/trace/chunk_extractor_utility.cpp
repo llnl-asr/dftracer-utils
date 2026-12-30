@@ -92,6 +92,13 @@ ChunkExtractorUtility::extract_and_write(
                                  dstd::String(error.message()));
         return result;
     };
+    // The tasks of the writer use it, so they end before it goes.
+    const auto abort =
+        [&](dstd::Error error) -> coro::CoroTask<ChunkExtractorUtilityOutput> {
+        auto aborting = writer.abort(std::move(error));
+        const dstd::Error first = co_await std::move(aborting);
+        co_return fail(first);
+    };
     const auto opened = co_await writer.open();
     if (!opened) co_return fail(opened.error());
 
@@ -106,14 +113,14 @@ ChunkExtractorUtility::extract_and_write(
         for (;;) {
             auto line_opt = co_await line_gen.next();
             if (!line_opt) break;
-            if (!*line_opt) co_return fail(line_opt->error());
+            if (!*line_opt) co_return co_await abort(line_opt->error());
             const auto& line = **line_opt;
             const dstd::StringView event = event_of_line(
                 dstd::StringView(line.content.data(), line.content.length()));
             if (!event.empty()) {
                 const auto written = co_await writer.write_line(
                     dstd::ByteView(event.data(), event.size()));
-                if (!written) co_return fail(written.error());
+                if (!written) co_return co_await abort(written.error());
 
                 if (input.compute_hash) {
                     hasher.reset();
@@ -125,7 +132,7 @@ ChunkExtractorUtility::extract_and_write(
     }
 
     const auto closed = co_await writer.close();
-    if (!closed) co_return fail(closed.error());
+    if (!closed) co_return co_await abort(closed.error());
 
     result.chunks.assign(writer.chunks().begin(), writer.chunks().end());
     result.events = writer.total_events_written();

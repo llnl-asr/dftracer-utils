@@ -323,7 +323,8 @@ TEST_CASE("a lazy sort admits its run once") {
     REQUIRE(dstd::fs::write_file(blocker, "x").has_value());
     const dftu_utils_test::ScopedEnv bad(DIR_VAR, blocker / "sub");
     default_runtime();
-    constexpr std::size_t BUDGET = 8 << 20;
+    // The rows and the work of their sort fit once, but not twice.
+    constexpr std::size_t BUDGET = 16 << 20;
     constexpr std::size_t ROWS = 230000;
     dstd::Vector<std::int64_t> keys(ROWS);
     keys[0] = 1;
@@ -335,17 +336,17 @@ TEST_CASE("a lazy sort admits its run once") {
     SUBCASE("hard cap") {
         cap = cap_with(96 << 20);
         SUBCASE("refused run") {
-            const ConfigGuard limit(CapGuard::with(cap, soft));
+            // The rows are more than the budget holds, so they go to disk.
+            const ConfigGuard limit(CapGuard::with(cap, soft / 4));
             const auto result =
                 default_runtime()
                     .submit(lazy_of(one, budget).sort_by("a").collect(ROWS))
                     .get();
-            dftu_utils_test::expect_condition(result,
-                                              dstd::Condition::OutOfMemory);
+            dftu_utils_test::expect_error(result, common::ErrorCode::Io);
             CHECK(one.columns[0].data<std::int64_t>()[0] == 1);
             return;
         }
-        SUBCASE("admitted run") { soft = 32 << 20; }
+        SUBCASE("admitted run") { soft = 64 << 20; }
     }
     const ConfigGuard limit(CapGuard::with(cap, soft));
     const auto got = run(lazy_of(one, budget).sort_by("a").collect(ROWS));

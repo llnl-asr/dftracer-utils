@@ -33,45 +33,27 @@ enum class ErrorCode {
     NoSpace,
 };
 
-inline constexpr dstd::ErrorCodeInfo CORE_ERROR_CODE_INFOS[] = {
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Unknown),
-     dstd::Condition::Unknown, "UNKNOWN"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Internal),
-     dstd::Condition::Internal, "INTERNAL"},
-    {&dstd::CORE_ERROR_DOMAIN,
-     static_cast<std::int32_t>(ErrorCode::InvalidArgument),
-     dstd::Condition::InvalidArgument, "INVALID_ARGUMENT"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::NotFound),
-     dstd::Condition::NotFound, "NOT_FOUND"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Io),
-     dstd::Condition::Io, "IO"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Parse),
-     dstd::Condition::Parse, "PARSE"},
-    {&dstd::CORE_ERROR_DOMAIN,
-     static_cast<std::int32_t>(ErrorCode::Compression),
-     dstd::Condition::Compression, "COMPRESSION"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Duql),
-     dstd::Condition::InvalidArgument, "DUQL"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Reader),
-     dstd::Condition::Internal, "READER"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Indexer),
-     dstd::Condition::Internal, "INDEXER"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::Pipeline),
-     dstd::Condition::Internal, "PIPELINE"},
-    {&dstd::CORE_ERROR_DOMAIN,
-     static_cast<std::int32_t>(ErrorCode::Aggregation),
-     dstd::Condition::Internal, "AGGREGATION"},
-    {&dstd::CORE_ERROR_DOMAIN,
-     static_cast<std::int32_t>(ErrorCode::MemoryBudgetExceeded),
-     dstd::Condition::OutOfMemory, "MEMORY_BUDGET_EXCEEDED"},
-    {&dstd::CORE_ERROR_DOMAIN, static_cast<std::int32_t>(ErrorCode::NoSpace),
-     dstd::Condition::NoSpace, "NO_SPACE"},
-};
+inline constexpr auto CORE_ERROR_CODE_INFOS = dstd::detail::make_error_table(
+    dstd::CORE_ERROR_DOMAIN,
+    {
+        {dstd::Condition::Unknown, "UNKNOWN"},
+        {dstd::Condition::Internal, "INTERNAL"},
+        {dstd::Condition::InvalidArgument, "INVALID_ARGUMENT"},
+        {dstd::Condition::NotFound, "NOT_FOUND"},
+        {dstd::Condition::Io, "IO"},
+        {dstd::Condition::Parse, "PARSE"},
+        {dstd::Condition::Compression, "COMPRESSION"},
+        {dstd::Condition::InvalidArgument, "DUQL"},
+        {dstd::Condition::Internal, "READER"},
+        {dstd::Condition::Internal, "INDEXER"},
+        {dstd::Condition::Internal, "PIPELINE"},
+        {dstd::Condition::Internal, "AGGREGATION"},
+        {dstd::Condition::OutOfMemory, "MEMORY_BUDGET_EXCEEDED"},
+        {dstd::Condition::NoSpace, "NO_SPACE"},
+    });
 
 constexpr const dstd::ErrorCodeInfo& error_info(ErrorCode code) noexcept {
-    const auto at = static_cast<std::size_t>(code);
-    return at < std::size(CORE_ERROR_CODE_INFOS) ? CORE_ERROR_CODE_INFOS[at]
-                                                 : CORE_ERROR_CODE_INFOS[0];
+    return CORE_ERROR_CODE_INFOS[code];
 }
 
 inline const char* error_code_name(ErrorCode code) noexcept {
@@ -117,8 +99,7 @@ constexpr ErrorCode errorcode_of(dstd::Condition c) noexcept {
 inline ErrorCode errorcode_of(const dstd::Error& error) noexcept {
     const auto code = static_cast<ErrorCode>(error.code());
     if (error.code() >= 0 &&
-        static_cast<std::size_t>(error.code()) <
-            std::size(CORE_ERROR_CODE_INFOS) &&
+        static_cast<std::size_t>(error.code()) < CORE_ERROR_CODE_INFOS.size() &&
         error.is_code(code))
         return code;
     return errorcode_of(error.condition());

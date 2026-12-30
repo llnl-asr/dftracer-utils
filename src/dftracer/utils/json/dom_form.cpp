@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 
@@ -159,6 +161,46 @@ simdjson::simdjson_result<simdjson::dom::element> parse_refused(
         return simdjson::simdjson_result<simdjson::dom::element>(
             simdjson::TAPE_ERROR);
     return parser.parse(form.data(), form.size());
+}
+
+dstd::Result<simdjson::simdjson_result<simdjson::dom::element>> try_parse(
+    simdjson::dom::parser& parser, dstd::StringView line,
+    dstd::StringView step) {
+    const std::size_t bytes =
+        dom_parser_bytes(line.size()) + padded_copy_bytes(line.size());
+    memory::Reservation room;
+    if (parser.capacity() < line.size()) {
+        if (auto admitted = dstd::admit(room, bytes, step); !admitted)
+            return admitted.error();
+    }
+    auto parsed = parser.parse(line.data(), line.size());
+    if (parsed.error() == simdjson::MEMALLOC)
+        return dstd::no_memory(step, bytes);
+    return parsed;
+}
+
+dstd::Result<simdjson::simdjson_result<simdjson::dom::element>>
+try_parse_refused(simdjson::dom::parser& parser, dstd::StringView line,
+                  dstd::StringView step) {
+    if (!dstd::has_hard_limit()) return parse_refused(parser, line);
+    // "1e309," becomes the 22 digits of the largest double and a comma. No
+    // other piece grows more.
+    constexpr std::size_t LONGEST_FORM = 4;
+    dstd::String form;
+    if (auto grown = dstd::grow(form, line.size() * LONGEST_FORM, step); !grown)
+        return grown.error();
+    {
+        memory::Reservation room;
+        const std::size_t bytes = on_demand_parser_bytes(line.size()) +
+                                  padded_copy_bytes(line.size()) +
+                                  decoded_text_bytes(line.size());
+        if (auto admitted = dstd::admit(room, bytes, step); !admitted)
+            return admitted.error();
+        if (!dom_form(line, form))
+            return simdjson::simdjson_result<simdjson::dom::element>(
+                simdjson::TAPE_ERROR);
+    }
+    return try_parse(parser, form, step);
 }
 
 }  // namespace dftracer::utils::json

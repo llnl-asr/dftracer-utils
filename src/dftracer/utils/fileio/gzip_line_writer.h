@@ -100,8 +100,9 @@ inline constexpr std::size_t GZIP_STORED_BLOCK_MAX = 65535;
 /// @ref GZIP_STORED_BLOCK_MAX bytes: a 10-byte header, a 5-byte block header
 /// before each block, then CRC32 and ISIZE. The byte at text offset `i` is at
 /// member offset `10 + 5 * (i / GZIP_STORED_BLOCK_MAX + 1) + i`, and the CRC32
-/// is the 4 bytes at `size() - 8`.
-dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes);
+/// is the 4 bytes at `size() - 8`. OutOfMemory when a hard limit refuses it.
+dstd::Result<dstd::Vector<std::uint8_t>> gzip_stored_member(
+    dstd::StringView bytes);
 
 /// `<stem>-<idx>.pfw[.gz]` from a base like `<stem>.pfw[.gz]`; `base` itself
 /// when `multi` is false.
@@ -218,7 +219,8 @@ class GzipLineWriter : public detail::LineFormatAppend<GzipLineWriter> {
         friend class GzipLineWriter;
         explicit Producer(Impl* impl);
         coro::CoroTask<void> reserve_for(std::size_t extra);
-        coro::CoroTask<dstd::Result<void>> submit_full();
+        coro::CoroTask<dstd::Result<void>> fail();
+        coro::CoroTask<dstd::Result<void>> submit_full(dstd::StringView lines);
         void release_extra();
         Impl* impl_;
         dstd::String buf_;
@@ -259,6 +261,11 @@ class GzipLineWriter : public detail::LineFormatAppend<GzipLineWriter> {
     /// last member; it forms its own member when none is pending.
     coro::CoroTask<dstd::Result<WriteSummary>> close(dstd::StringView tail);
 
+    /// Fails the writer with `error`: its tasks have ended and its files are
+    /// removed when this returns. Gives the first error, as later calls do.
+    /// After a good close() it does nothing and gives `error` back.
+    coro::CoroTask<dstd::Error> abort(dstd::Error error);
+
    private:
     explicit GzipLineWriter(dstd::UniquePtr<Impl> impl);
     dstd::UniquePtr<Impl> impl_;
@@ -281,6 +288,7 @@ class GzipLineWriterBlocking {
     dstd::Result<void> cut();
     dstd::Result<WriteSummary> close();
     dstd::Result<WriteSummary> close(dstd::StringView tail);
+    dstd::Error abort(dstd::Error error);
 
    private:
     explicit GzipLineWriterBlocking(GzipLineWriter w);

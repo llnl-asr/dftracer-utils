@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
@@ -54,6 +55,12 @@ class ParallelWriter {
     virtual dstd::PathView failed_shard(
         dstd::Optional<std::size_t> = dstd::nullopt) const {
         return {};
+    }
+
+    /// The refusal of memory behind a call that returned -ENOMEM. None when
+    /// the writer failed for another reason first.
+    virtual dstd::Optional<dstd::Error> refusal() const {
+        return dstd::nullopt;
     }
 
     /// The files that open() made or cut to zero, so none for a file that it

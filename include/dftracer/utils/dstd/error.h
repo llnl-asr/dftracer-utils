@@ -50,39 +50,62 @@ struct ErrorCodeInfo {
 inline constexpr ErrorDomain CORE_ERROR_DOMAIN =
     make_error_domain("dftracer.utils.core");
 
-inline constexpr ErrorCodeInfo CORE_ERROR_INFOS[] = {
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Unknown),
-     Condition::Unknown, "UNKNOWN"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Internal),
-     Condition::Internal, "INTERNAL"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::InvalidArgument),
-     Condition::InvalidArgument, "INVALID_ARGUMENT"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::NotFound),
-     Condition::NotFound, "NOT_FOUND"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Io),
-     Condition::Io, "IO"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Parse),
-     Condition::Parse, "PARSE"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Compression),
-     Condition::Compression, "COMPRESSION"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Timeout),
-     Condition::Timeout, "TIMEOUT"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Unsupported),
-     Condition::Unsupported, "UNSUPPORTED"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::Cancelled),
-     Condition::Cancelled, "CANCELLED"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::ForkedHandle),
-     Condition::ForkedHandle, "FORKED_HANDLE"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::OutOfMemory),
-     Condition::OutOfMemory, "OUT_OF_MEMORY"},
-    {&CORE_ERROR_DOMAIN, static_cast<std::int32_t>(Condition::NoSpace),
-     Condition::NoSpace, "NO_SPACE"},
+namespace detail {
+
+struct ErrorRow {
+    Condition condition;
+    StringView name;
 };
 
+/// The infos of the codes of one enum.
+template <std::size_t N>
+struct ErrorTable {
+    ErrorCodeInfo rows[N];
+
+    static constexpr std::size_t size() noexcept { return N; }
+
+    /// A value outside the enum gets the first row.
+    template <class E>
+    constexpr const ErrorCodeInfo& operator[](E code) const noexcept {
+        const auto at = static_cast<std::size_t>(code);
+        return rows[at < N ? at : 0];
+    }
+};
+
+/// The table of an enum whose values count up from 0. @p rows has one row for
+/// each value, in their order. @p domain must live as long as the program.
+template <std::size_t N>
+constexpr ErrorTable<N> make_error_table(const ErrorDomain& domain,
+                                         const ErrorRow (&rows)[N]) noexcept {
+    ErrorTable<N> table{};
+    for (std::size_t i = 0; i < N; ++i) {
+        table.rows[i] = {&domain, static_cast<std::int32_t>(i),
+                         rows[i].condition, rows[i].name};
+    }
+    return table;
+}
+
+}  // namespace detail
+
+inline constexpr auto CORE_ERROR_INFOS = detail::make_error_table(
+    CORE_ERROR_DOMAIN, {
+                           {Condition::Unknown, "UNKNOWN"},
+                           {Condition::Internal, "INTERNAL"},
+                           {Condition::InvalidArgument, "INVALID_ARGUMENT"},
+                           {Condition::NotFound, "NOT_FOUND"},
+                           {Condition::Io, "IO"},
+                           {Condition::Parse, "PARSE"},
+                           {Condition::Compression, "COMPRESSION"},
+                           {Condition::Timeout, "TIMEOUT"},
+                           {Condition::Unsupported, "UNSUPPORTED"},
+                           {Condition::Cancelled, "CANCELLED"},
+                           {Condition::ForkedHandle, "FORKED_HANDLE"},
+                           {Condition::OutOfMemory, "OUT_OF_MEMORY"},
+                           {Condition::NoSpace, "NO_SPACE"},
+                       });
+
 constexpr const ErrorCodeInfo& error_info(Condition condition) noexcept {
-    const auto at = static_cast<std::size_t>(condition);
-    return at < std::size(CORE_ERROR_INFOS) ? CORE_ERROR_INFOS[at]
-                                            : CORE_ERROR_INFOS[0];
+    return CORE_ERROR_INFOS[condition];
 }
 
 constexpr StringView condition_name(Condition condition) noexcept {
@@ -120,9 +143,9 @@ class [[nodiscard]] Error {
     Error() noexcept;
     template <ErrorEnum E>
     Error(E code) noexcept : info_(&error_info(code)) {}
-    /// When the message cannot be stored for lack of memory, the error has the
-    /// name of its condition as message, so only an error made without a text
-    /// has none.
+    /// When a message of more than about 1 KiB cannot be stored for lack of
+    /// memory, the error has the name of its condition as message, so only an
+    /// error made without a text has none.
     template <ErrorEnum E>
     Error(E code, StringView message) noexcept : info_(&error_info(code)) {
         if (!message.empty()) context_ = make_context(message);

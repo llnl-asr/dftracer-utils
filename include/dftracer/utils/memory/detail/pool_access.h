@@ -32,11 +32,45 @@ struct PoolAccess {
                                  std::size_t bytes) noexcept {
         return r.take_from(other, bytes);
     }
+
+    /// One try to add @p bytes to @p r: it trims nothing and asks nobody.
+    static Admit try_once(Reservation& r, std::size_t bytes,
+                          AdmitMode mode) noexcept;
+    /// Reserves @p bytes past the budget and past the limit of each pool, and
+    /// takes room from the caches when the hard cap refuses them. The result is
+    /// empty when the cap still does.
+    static Reservation reserve_past_budget(Pool& p, std::size_t bytes) noexcept;
+    /// Asks the holders that offer more than @p more_than for what @p refusal
+    /// is short of. @p whole is the size that was refused. A request is void
+    /// once there is room for it: @ref ReclaimSlot::valid_request. Returns the
+    /// bytes asked for.
+    static std::size_t ask_others(const Reservation& r, const Admit& refusal,
+                                  std::size_t whole, const ReclaimSlot& own,
+                                  std::size_t more_than) noexcept;
+
+    /// What the hard cap leaves free now, and in the mode Budget the budget of
+    /// the process too, where counted files take room as in a try.
+    static std::size_t free_room(AdmitMode mode) noexcept;
+
+    /// Counts @p bytes that are in memory at @p p, past any limit. A charge
+    /// with bytes stays at the pool it has. Stops at MAX_RESERVED.
+    static void charge_held(HeldCharge& held, Pool& p,
+                            std::size_t bytes) noexcept;
+    /// Moves up to @p bytes of @p promise to @p held. The pools count them all
+    /// the time, and the hard cap no longer meets them as a promise.
+    static void to_held(HeldCharge& held, Reservation& promise,
+                        std::size_t bytes) noexcept;
+    /// Gives up to @p bytes back.
+    static void give_back(HeldCharge& held, std::size_t bytes) noexcept;
+
     static void raise_limit(Pool& p, std::size_t bytes) noexcept {
         p.raise_limit(bytes);
     }
-    static ReclaimSlot attach(Pool& p, Reclaimer& reclaimer) {
-        return p.attach(reclaimer);
+    /// Only who lacks room under the hard cap asks a holder that keeps to no
+    /// budget, which @p has_budget says.
+    static ReclaimSlot attach(Pool& p, Reclaimer& reclaimer,
+                              bool has_budget = true) {
+        return p.attach(reclaimer, has_budget);
     }
     static std::uint16_t id(const Pool& p) noexcept { return p.id(); }
     static std::uint32_t generation(const Pool& p) noexcept {

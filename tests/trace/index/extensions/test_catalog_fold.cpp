@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -14,6 +15,7 @@
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
@@ -976,6 +978,13 @@ TEST_SUITE("CatalogFold") {
         constexpr std::uint64_t CAP = std::uint64_t{64} << 20;
         constexpr std::size_t PATH_BYTES = std::size_t{64} << 10;
         constexpr std::size_t PATHS = 4096;
+        // The store writer bounds its bytes by the budget of the process.
+        const memory::Config before = memory::config();
+        const auto restore =
+            dstd::make_scope_exit([&before] { memory::configure(before); });
+        memory::Config bounded = before;
+        bounded.budget = static_cast<std::size_t>(CAP);
+        memory::configure(bounded);
         TestEnvironment env(10);
         const dstd::Path gz = legacy_gz(env, "long", ab_lines(0, false));
         dstd::StringIntern intern;

@@ -399,6 +399,9 @@ class PluginFold : public trace::views::detail::Fold {
     dstd::Result<void> agg_unstage(AggAccum& acc);
     // Reserves `bytes` for a fold under a hard cap, or fails the batch.
     dstd::Result<void> agg_ask_room(AggAccum& acc, std::size_t bytes);
+    // Under a hard cap, fails the batch when `need()` bytes are not free.
+    template <class Need>
+    dstd::Result<void> agg_check_room(AggAccum& acc, const Need& need);
     // Merges the accumulator of a slice.
     dstd::Result<void> agg_join(AggAccum& to, AggAccum& from);
     // Spills the live state when it and `extra` more bytes pass the budget.

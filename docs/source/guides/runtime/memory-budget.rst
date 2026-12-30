@@ -141,6 +141,21 @@ Set the variable on a fast local disk. On an HPC node ``/tmp`` is often a
 tmpfs held in RAM, so spilling there only moves the data from one part of
 memory to another and gives no relief.
 
+.. _process-budget:
+
+Budget of a job and of the process
+----------------------------------
+
+A ``memory_budget`` that a program sets on a view, a plan or an index build bounds that job.
+Parts that jobs share follow the budget of the process: ``DFTRACER_UTILS_MEM_BUDGET``, else about one third of available memory.
+One such part is the writer of the index store.
+It holds at most a quarter of that budget in writes that did not end, and never less than 16 MiB.
+So a library caller that wants a small process sets both.
+
+``--memory-budget`` of a command line tool sets both at once and wins over ``DFTRACER_UTILS_MEM_BUDGET``.
+Below 64 MB it still bounds the job, and the process gets 64 MB.
+With ``dftracer_view --no-spill`` it has no effect.
+
 Operations on a frame in memory
 -------------------------------
 
@@ -356,7 +371,9 @@ A ``group_by`` that spills finds equal keys by value, also when a key column has
 It refuses two integers that round to one ``float64`` beside floats.
 A ``distinct`` refuses each integer that no ``float64`` holds beside floats, and NaN beside text or JSON.
 The error names the column. Cast it to one type, or raise the budget when the error says so.
-A sort that spills needs a column of one type.
+A sort that spills compares a key column with two types in the one type that holds both, such as ``float64`` for integers and floats.
+Text beside numbers is an error that names the column.
+A sort keeps at least 64 KiB of rows in memory, also under a smaller budget.
 A ``group_by`` with dyn aggregates finalizes each spill part under the dyn column names of all of them.
 A plugin node gets the plan's budget, but the host can only ask it for bytes to give back.
 It cannot make the node stay under the budget.

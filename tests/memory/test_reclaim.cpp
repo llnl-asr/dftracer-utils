@@ -3,6 +3,7 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 
 #include <cstddef>
@@ -285,4 +286,222 @@ TEST_CASE("the reclaimer table fills and frees") {
     slots.pop_back();
     ReclaimSlot again = PoolAccess::attach(*a, holder);
     CHECK(again);
+}
+
+namespace {
+
+/// A pool of @p limit bytes, or of none, that is short of room for a sized
+/// request, and a holder of 30 MiB beside the asker.
+struct Asked {
+    explicit Asked(std::size_t budget, std::size_t limit = 0)
+        : settings(budget),
+          query(root().child("query", PoolKind::Scratch, Limits{limit})),
+          asker(PoolAccess::attach(*query, mine)),
+          slot(PoolAccess::attach(*query, other)),
+          promise(PoolAccess::reserve(*query, 0)) {}
+
+    std::size_t ask(std::size_t bytes, std::size_t more_than = 0) {
+        const Admit no =
+            PoolAccess::try_once(promise, bytes, AdmitMode::Budget);
+        REQUIRE(no.status != Status::Ok);
+        return PoolAccess::ask_others(promise, no, bytes, asker, more_than);
+    }
+
+    Budget settings;
+    PoolHandle query;
+    Holder mine{0};
+    Holder other{30 * MIB};
+    ReclaimSlot asker;
+    ReclaimSlot slot;
+    Reservation promise;
+};
+
+}  // namespace
+
+TEST_CASE("a sized request ends when its bound has room again") {
+    SUBCASE("the budget") {
+        Asked asked(64 * MIB);
+        Reservation full = PoolAccess::reserve(*asked.query, 60 * MIB);
+        REQUIRE(full);
+        // The pool passes 72 MiB up, its next step of rounding.
+        CHECK(asked.ask(8 * MIB) == 8 * MIB);
+        CHECK(asked.slot.valid_request(30 * MIB) == 8 * MIB);
+        // Still asked for, as nobody answered.
+        CHECK(asked.slot.valid_request(30 * MIB) == 8 * MIB);
+        full.release();
+        CHECK(asked.slot.valid_request(30 * MIB) == 0);
+        CHECK(asked.slot.take_request() == 0);
+    }
+    SUBCASE("the limit of the pool, beside a full budget") {
+        Asked asked(64 * MIB, 16 * MIB);
+        Reservation full = PoolAccess::reserve(*asked.query, 14 * MIB);
+        REQUIRE(full);
+        CHECK(asked.ask(8 * MIB) == 6 * MIB);
+        CHECK(asked.slot.valid_request(30 * MIB) == 6 * MIB);
+        full.release();
+        Reservation others = root().try_reserve(63 * MIB);
+        REQUIRE(others);
+        CHECK(asked.slot.valid_request(30 * MIB) == 0);
+    }
+    SUBCASE("the hard limit") {
+        trim(Mode::All);
+        Config c;
+        c.budget = 1024 * MIB;
+        c.hard_cap = backed_total() + 96 * MIB;
+        Asked asked(64 * MIB);
+        configure(c);
+        const std::size_t room = reservation_cap() - backed_total();
+        REQUIRE(room > 16 * MIB);
+        Reservation full = PoolAccess::reserve(*asked.query, room - 4 * MIB);
+        REQUIRE(full);
+        CHECK(asked.ask(8 * MIB) > 0);
+        CHECK(asked.slot.valid_request(30 * MIB) > 0);
+        full.release();
+        CHECK(asked.slot.valid_request(30 * MIB) == 0);
+    }
+}
+
+TEST_CASE("a request stays while the rounding of the pools refuses it") {
+    Asked asked(68 * MIB);
+    Reservation full = PoolAccess::reserve(*asked.query, 64 * MIB);
+    REQUIRE(full);
+    // 66 MiB in the query are 72 MiB at the root.
+    REQUIRE(asked.ask(2 * MIB) > 0);
+    CHECK(asked.slot.valid_request(30 * MIB) > 0);
+    full.release();
+    CHECK(asked.slot.valid_request(30 * MIB) == 0);
+}
+
+TEST_CASE("a request of the budget does not look at the limits of pools") {
+    const Budget settings(64 * MIB);
+    PoolHandle small = root().child("small", PoolKind::Scratch, {4 * MIB});
+    PoolHandle large = root().child("large");
+    Holder other{30 * MIB};
+    ReclaimSlot slot = PoolAccess::attach(*small, other);
+    Reservation full = PoolAccess::reserve(*large, 60 * MIB);
+    Reservation promise = PoolAccess::reserve(*large, 0);
+    const Admit no = PoolAccess::try_once(promise, 8 * MIB, AdmitMode::Budget);
+    REQUIRE(no.status == Status::OverBudget);
+    REQUIRE(PoolAccess::ask_others(promise, no, 8 * MIB, ReclaimSlot{}, 0) > 0);
+    CHECK(slot.valid_request(30 * MIB) > 0);
+    full.release();
+    // The pool of the holder could not take 8 MiB, but nobody asks it to.
+    CHECK(slot.valid_request(30 * MIB) == 0);
+}
+
+TEST_CASE("room for the request of one pool does not end that of another") {
+    const Budget settings(132 * MIB);
+    PoolHandle a = root().child("a");
+    PoolHandle b = root().child("b");
+    Holder other{30 * MIB};
+    ReclaimSlot slot = PoolAccess::attach(root(), other);
+    Reservation of_a = PoolAccess::reserve(*a, 61 * MIB);
+    Reservation rest = PoolAccess::reserve(*a, 3 * MIB);
+    const Reservation of_b = PoolAccess::reserve(*b, 64 * MIB);
+    REQUIRE(of_b);
+    for (Pool* pool : {&*a, &*b}) {
+        Reservation promise = PoolAccess::reserve(*pool, 0);
+        const Admit no =
+            PoolAccess::try_once(promise, 2 * MIB, AdmitMode::Budget);
+        REQUIRE(no.status == Status::OverBudget);
+        REQUIRE(PoolAccess::ask_others(promise, no, 2 * MIB, ReclaimSlot{}, 0) >
+                0);
+    }
+    // 63 MiB in the first pool take no more at the root than 61 MiB do.
+    rest.release();
+    CHECK(slot.valid_request(30 * MIB) > 0);
+    of_a.release();
+}
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a request that comes during a check is not dropped with it") {
+    static Asked* asked;
+    static Reservation late;
+    Asked now(64 * MIB);
+    asked = &now;
+    Reservation full = PoolAccess::reserve(*now.query, 60 * MIB);
+    REQUIRE(full);
+    REQUIRE(now.ask(8 * MIB) == 8 * MIB);
+    full.release();
+    // The first check finds room, and meanwhile another request takes it.
+    set_cap_probe([](CapProbe point) noexcept {
+        if (point != CapProbe::RequestChecked) return;
+        set_cap_probe(nullptr);
+        late = PoolAccess::reserve(*asked->query, 60 * MIB);
+        const Reservation more = PoolAccess::reserve(*asked->query, 8 * MIB);
+    });
+    const std::size_t left = now.slot.valid_request(30 * MIB);
+    set_cap_probe(nullptr);
+    CHECK(left >= 8 * MIB);
+    late.release();
+    // It names no size, so room does not end it.
+    CHECK(now.slot.valid_request(30 * MIB) >= 8 * MIB);
+}
+#endif
+
+TEST_CASE("a request with no size is always valid") {
+    Attached attached(30 * MIB);
+    attached.crowd(40 * MIB, 40 * MIB);
+    attached.held.release();
+    CHECK(attached.slot.valid_request(30 * MIB) == 16 * MIB);
+    // The next asker of the slot does not inherit that.
+    attached.slot.answer(16 * MIB);
+    Reservation full = PoolAccess::reserve(*attached.a, 60 * MIB);
+    REQUIRE(full);
+    Reservation promise = PoolAccess::reserve(*attached.a, 0);
+    const Admit no = PoolAccess::try_once(promise, 8 * MIB, AdmitMode::Budget);
+    CHECK(PoolAccess::ask_others(promise, no, 8 * MIB, ReclaimSlot{}, 0) ==
+          8 * MIB);
+    full.release();
+    CHECK(attached.slot.valid_request(30 * MIB) == 0);
+}
+
+TEST_CASE("only holders that offer more than the asker are asked") {
+    Asked asked(64 * MIB);
+    Reservation full = PoolAccess::reserve(*asked.query, 60 * MIB);
+    REQUIRE(full);
+    CHECK(asked.ask(8 * MIB, 30 * MIB) == 0);
+    CHECK(asked.slot.take_request() == 0);
+    CHECK(asked.ask(8 * MIB, 29 * MIB) == 8 * MIB);
+}
+
+TEST_CASE("a holder with no budget is asked for room under the cap alone") {
+    trim(Mode::All);
+    Asked asked(64 * MIB);
+    asked.slot = ReclaimSlot{};
+    constexpr bool HAS_BUDGET = false;
+    asked.slot = PoolAccess::attach(*asked.query, asked.other, HAS_BUDGET);
+    Reservation full = PoolAccess::reserve(*asked.query, 60 * MIB);
+    REQUIRE(full);
+    CHECK(asked.ask(8 * MIB) == 0);
+    full.release();
+    Config c;
+    c.budget = 1024 * MIB;
+    c.hard_cap = backed_total() + 96 * MIB;
+    configure(c);
+    const std::size_t room = reservation_cap() - backed_total();
+    REQUIRE(room > 16 * MIB);
+    full = PoolAccess::reserve(*asked.query, room - 4 * MIB);
+    REQUIRE(full);
+    CHECK(asked.ask(8 * MIB) > 0);
+}
+
+TEST_CASE("a pool far below the root is refused by the hard limit alone") {
+    trim(Mode::All);
+    const Budget settings(1024 * MIB);
+    Config c = config();
+    c.hard_cap = backed_total() + 96 * MIB;
+    configure(c);
+    std::vector<PoolHandle> chain;
+    chain.push_back(root().child("deep"));
+    for (int i = 0; i < 70; ++i) chain.push_back(chain.back()->child("deep"));
+    const std::size_t room = reservation_cap() - backed_total();
+    REQUIRE(room > 16 * MIB);
+    const Reservation full = PoolAccess::reserve(root(), room - 4 * MIB);
+    REQUIRE(full);
+    Reservation promise = PoolAccess::reserve(*chain.back(), 0);
+    const Admit no = PoolAccess::try_once(promise, 8 * MIB, AdmitMode::Budget);
+    CHECK(no.status == Status::OverCap);
+    CHECK(no.transient);
+    while (!chain.empty()) chain.pop_back();
 }

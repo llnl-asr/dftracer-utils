@@ -155,20 +155,20 @@ Dispatch dispatch() noexcept {
 
 // The page heap and system paths below are tail calls, so they run without a
 // frame of their own and keep the return address of the public entry as the
-// site.
-template <bool Fatal>
+// site. Kept allocations may take the room the cap keeps back.
+template <bool Fatal, bool Kept = Fatal>
 [[gnu::noinline]] void* allocate_other(std::size_t size, std::size_t align,
                                        void* site) {
     switch (dispatch()) {
         case Dispatch::PageHeap:
             if constexpr (Fatal) return page_allocate(size, align);
-            return page_try_allocate(size, align);
+            return page_try_allocate(size, align, Kept);
         case Dispatch::System:
             if constexpr (Fatal) return system_allocate(size, align);
-            return system_try_allocate(size, align);
+            return system_try_allocate(size, align, Kept);
         case Dispatch::DebugPageHeap:
         case Dispatch::DebugSystem: {
-            void* p = debug_allocate(size, align, site);
+            void* p = debug_allocate(size, align, site, Kept);
             if constexpr (Fatal) {
                 if (p == nullptr) out_of_memory(size);
             }
@@ -566,6 +566,11 @@ void* try_allocate(std::size_t size, std::size_t align) noexcept {
     return allocate_other<false>(size, align, __builtin_return_address(0));
 }
 
+void* try_allocate_kept(std::size_t size, std::size_t align) noexcept {
+    return allocate_other<false, true>(size, align,
+                                       __builtin_return_address(0));
+}
+
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site) noexcept {
     return allocate_at_in<false>(size, align, pool, site);
@@ -681,6 +686,14 @@ void trim_thread() noexcept {
 }
 
 void return_thread_credit() noexcept { system_return_credit(); }
+
+LentHeap::LentHeap(bool should_lend) noexcept
+    : has_lent_(should_lend && backend() == Backend::PageHeap &&
+                page_lend_heap()) {}
+
+LentHeap::~LentHeap() {
+    if (has_lent_) page_take_back_heap();
+}
 
 }  // namespace dftracer::utils::memory::detail
 

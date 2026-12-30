@@ -71,6 +71,7 @@ Memory
 The tool holds at most ``--memory-budget`` bytes however large a run is.
 The default is ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the memory
 available to the process, so a cgroup limit is respected.
+A value that you set is the budget of the whole :ref:`process <process-budget>` too.
 An eighth of the budget goes to the gzip writer.
 The rest is one pool for the run groups that are processed at the same time.
 The largest groups start first.

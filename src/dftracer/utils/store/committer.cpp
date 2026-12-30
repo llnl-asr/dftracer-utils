@@ -146,35 +146,6 @@ struct Committer::WaitForWork {
     }
 };
 
-/// Parks on the executor it waits on, so a coro::RunLoop driving the close
-/// knows the loop's end still resumes it, and is resumed through that executor.
-struct Committer::StopWait {
-    Committer& committer;
-    coro::detail::ParkNode park;
-
-    bool await_ready() const {
-        std::lock_guard<std::mutex> lock(committer.queue_mutex_);
-        return committer.loop_done_;
-    }
-
-    bool await_suspend(std::coroutine_handle<> handle) {
-        std::lock_guard<std::mutex> lock(committer.queue_mutex_);
-        if (committer.loop_done_) return false;
-        coro::Executor* executor = coro::Executor::current();
-        if (executor == nullptr) executor = &committer.executor_;
-        committer.stop_waiter_ = handle;
-        committer.stop_executor_ = executor;
-        coro::detail::ParkOwnerScope no_owner({});
-        park.park(executor, this, &StopWait::ignore_cancel);
-        return true;
-    }
-
-    // The committer loop ends on its own and resumes the waiter.
-    static bool ignore_cancel(void*) noexcept { return false; }
-
-    void await_resume() { park.leave(); }
-};
-
 Committer::Committer(DataFileWriter& file, coro::Executor& executor,
                      std::uint64_t commit_bytes,
                      std::chrono::milliseconds commit_interval, RecordGate gate,
@@ -251,33 +222,38 @@ coro::detail::Coro Committer::run() {
 }
 
 void Committer::finish_loop() {
-    std::coroutine_handle<> waiter;
-    coro::Executor* resume_on = &executor_;
+    WaitRound::Event stopped;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         loop_done_ = true;
         wake_state_.reset();
-        waiter = stop_waiter_;
-        stop_waiter_ = nullptr;
-        resume_on = stop_executor_ != nullptr ? stop_executor_ : &executor_;
-        stop_executor_ = nullptr;
+        stopped = stop_round_.end();
         // Notified under the lock: the destructor returns as soon as it sees
         // loop_done_, so it must not read the flag before the notify that
         // wakes its wait on the condition variable is under way.
         done_cv_.notify_all();
     }
-    if (waiter) coro::resume_continuation(resume_on, waiter);
+    if (stopped) stopped->set();
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Committer::stop() {
+    WaitRound::Event stopped;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         stopping_ = true;
         if (!started_) loop_done_ = true;
+        if (!loop_done_) stopped = stop_round_.join();
     }
     wake();
-    StopWait stop{*this, {}};
-    co_await stop;
+    if (stopped) {
+        auto waiting = stopped->wait_shielded();
+        const bool done = co_await waiting;
+        if (!done) {
+            co_return dstd::Unexpected<dstd::Error>(dstd::Error(
+                dstd::Condition::Cancelled,
+                "store: the runtime ended before the committer stopped"));
+        }
+    }
     if (failed()) co_return dstd::Unexpected<dstd::Error>(error());
     co_return {};
 }

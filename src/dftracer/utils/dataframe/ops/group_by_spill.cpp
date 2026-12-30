@@ -719,6 +719,11 @@ bool same_types(const DataFrame& a, const DataFrame& b) {
 
 }  // namespace
 
+// A reader that stops early leaves a piece that is an error unread.
+GroupByOp::~GroupByOp() {
+    for (const auto& piece : ready_) piece.discard();
+}
+
 // Gives the groups of the next part, those of small parts as one piece.
 dstd::Result<dstd::Optional<DataFrame>> GroupByOp::next_piece(
     std::int64_t rows) {

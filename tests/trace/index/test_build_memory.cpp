@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -15,6 +16,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -302,30 +304,79 @@ coro::CoroTask<void> admit_one(trace::index::build::FileAdmission* admission,
 }  // namespace
 
 TEST_SUITE("IndexBuildMemory") {
-    TEST_CASE("a file waits for a full cap and small-block frees admit it") {
+    TEST_CASE("a file waits for a full cap while another file is in flight") {
         Runtime rt(2);
-        cap_wait::StepThread holder;
-        cap_wait::Blocks blocks;
-        holder.run([&] { blocks.add(20 * cap_wait::KIB, 4 * cap_wait::KIB); });
-        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 1);
+        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 2);
         const std::uint64_t want =
             trace::index::build::FileAdmission::estimate(MIB).total;
         REQUIRE(want > MIB);
         REQUIRE(want < 64 * MIB);
+        auto first = dftu_utils_test::ok(rt.submit(admission.admit(MIB)).get());
+        std::atomic<int> admitted{0};
+        const cap_wait::CapRoom cap(MIB);
+        auto task = rt.submit(admit_one(&admission, MIB, &admitted));
+        CHECK_FALSE(cap_wait::until([&] { return admitted.load() != 0; },
+                                    std::chrono::milliseconds(200)));
+        first = {};
+        CHECK(cap_wait::until([&] { return admitted.load() != 0; },
+                              std::chrono::seconds(10)));
+        CHECK(admitted.load() == 1);
+        dftu_utils_test::ok(task.get());
+    }
+
+    TEST_CASE("a file alone at a full cap ends with an error") {
+        // The task that waits for the build can hold the memory, so a wait
+        // could have no end.
+        Runtime rt(2);
+        const memory::Reservation held =
+            memory::detail::Manager::get().root().try_reserve(MIB);
+        REQUIRE(held);
+        cap_wait::Blocks blocks;
+        blocks.add(64, MIB);
+        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 1);
+        REQUIRE(trace::index::build::FileAdmission::estimate(MIB).total <
+                64 * MIB);
         std::atomic<int> admitted{0};
         TaskHandle task;
         {
-            cap_wait::CapRoom cap(MIB);
+            const cap_wait::CapRoom cap(MIB);
             task = rt.submit(admit_one(&admission, MIB, &admitted));
-            CHECK(cap_wait::until(
-                [] { return memory::detail::cap_wait_parked(); }));
-            CHECK(admitted.load() == 0);
-            holder.run([&] { blocks.free_all(); });
             CHECK(cap_wait::until([&] { return admitted.load() != 0; },
-                                  std::chrono::seconds(10)));
-            CHECK(admitted.load() == 1);
+                                  std::chrono::seconds(5)));
+            CHECK(admitted.load() == -1);
+            CHECK(admission.max_in_flight() == 0);
         }
         dftu_utils_test::ok(task.get());
+    }
+
+    TEST_CASE("a file alone takes the room of the caches at a full cap") {
+        Runtime rt(2);
+        dstd::Vector<dstd::Vector<char>> cache;
+        for (int i = 0; i < 48; ++i) cache.emplace_back(2 * MIB, 'x');
+        const memory::detail::CacheSlot slot = memory::detail::attach_cache(
+            [](void* context, std::size_t want) noexcept {
+                auto& kept =
+                    *static_cast<dstd::Vector<dstd::Vector<char>>*>(context);
+                std::size_t given = 0;
+                for (; given < want && !kept.empty(); given += 2 * MIB)
+                    kept.pop_back();
+                return given;
+            },
+            &cache);
+        REQUIRE(slot);
+        // Others hold the budget, so the file goes past it.
+        memory::Config config;
+        config.budget = 1024 * MIB;
+        const ConfigGuard guard(config);
+        const memory::Reservation others =
+            memory::detail::Manager::get().root().try_reserve(1023 * MIB);
+        REQUIRE(others);
+        trace::index::build::FileAdmission admission(config.budget, 1, 0, 1);
+        const cap_wait::CapRoom cap(MIB);
+        const auto ticket =
+            dftu_utils_test::ok(rt.submit(admission.admit(MIB)).get());
+        CHECK(ticket.charge());
+        CHECK(cache.size() < 48);
     }
 
     TEST_CASE("files are admitted by the bytes they hold, not one per worker") {
@@ -753,7 +804,7 @@ TEST_SUITE("IndexBuildMemory") {
         // The parser library allocates outside the pools, and its buffers for
         // the line are most of what the piece takes.
         CHECK(audit::g_largest_unit.load() >=
-              build::dom_parser_bytes(LINE_BYTES));
+              json::dom_parser_bytes(LINE_BYTES));
     }
 
     // Another build of the process parses a long line: its parser holds more

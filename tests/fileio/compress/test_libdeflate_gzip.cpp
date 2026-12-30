@@ -198,7 +198,8 @@ TEST_SUITE("libdeflate_gzip") {
             fileio::compress::GzipMemberCompressor comp(1);
             dstd::Vector<std::uint8_t> member;
             REQUIRE(comp.compress_member_into(member, payload.data(),
-                                              payload.size()));
+                                              payload.size())
+                        .has_value());
         }
         CHECK(root_live() < before + (std::size_t{1} << 20));
     }

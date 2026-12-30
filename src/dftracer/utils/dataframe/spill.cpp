@@ -15,6 +15,7 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -924,21 +925,21 @@ constexpr int COMPRESS_LEVEL = 1;
 // Compresses `raw` into `out` and returns the bytes there. 0 when they would
 // not be fewer or the memory is not there: the morsel then goes to disk raw.
 // A morsel is one whole frame, so an open file holds no zstd state.
-std::size_t compress(dstd::StringView raw, BufferView& out) {
+std::size_t compress(dstd::StringView raw, BufferView& out,
+                     const memory::Reservation* promise) {
     const std::size_t bound = ZSTD_compressBound(raw.size());
     const std::size_t state_bytes = ZSTD_estimateCCtxSize_usingCParams(
         ZSTD_getCParams(COMPRESS_LEVEL, raw.size(), 0));
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
-        room = memory::detail::current_pool().try_reserve(
-            dstd::bits::add_sat(bound, state_bytes));
+    dstd::Optional<memory::Reservation> room;
+    if (asks_room(promise)) {
+        room = room_beside(promise, dstd::bits::add_sat(bound, state_bytes));
         if (!room) return 0;
     }
     BufferView state = try_new_buffer(state_bytes);
     out = try_new_buffer(bound);
     if (!state.block() || !out.block()) return 0;
     // The heap counts both now.
-    room.release();
+    room.reset();
     const std::size_t n = ZSTD_compressCCtx(
         ZSTD_initStaticCCtx(writable(state), state_bytes), writable(out), bound,
         raw.data(), raw.size(), COMPRESS_LEVEL);
@@ -967,20 +968,33 @@ void Writer::choose_compression() {
     is_compressed_ = spill_compression_on(folder_);
 }
 
+namespace {
+
+// What put_series writes beside the values of `c` and of its fields.
+std::size_t head_bytes(const dftu_series& c) {
+    constexpr std::size_t COLUMN_HEAD = 256;
+    std::size_t bytes = COLUMN_HEAD;
+    for (const dftu_nested& n : c.nested)
+        if (n.series) bytes += n.name.size() + head_bytes(*n.series);
+    return bytes;
+}
+
+}  // namespace
+
 // Each morsel is [stored bytes][raw bytes][payload]; the payload is zstd when
 // the two differ.
 dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                  std::int64_t rows) {
-    // Under the hard cap the encoded morsel is asked first. That is a column
-    // made FLAT, the blob and the one twice its size as it grows, and for a
-    // nested column the gather of its children too. A nested column also builds
-    // an 8 B index for each child value when it is made FLAT and again when its
-    // children are written, the 8 B offsets of each level it writes and of
-    // its own rows, which can pass its bytes when the values are narrow.
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
+    // Under a hard cap or a promise the encoded morsel is asked first: a column
+    // made FLAT, the blob with the one it grows from, and for a nested column
+    // its gathered children, two 8 B indexes for each child value and the 8 B
+    // offsets of each level.
+    dstd::Optional<memory::Reservation> room;
+    std::size_t blob_bytes = 0;
+    if (asks_room(promise_)) {
         std::size_t need = 0;
-        constexpr std::size_t BLOB_COPIES = 3;
+        // With a promise the blob gets its size at once.
+        const std::size_t blob_copies = promise_ ? 1 : 3;
         constexpr std::size_t FLAT_COPY = 1;
         constexpr std::size_t CHILD_GATHER = 2;
         constexpr std::size_t FLAT_INDEXES = 2;
@@ -988,10 +1002,15 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         for (const Series& c : cols) {
             const bool nested = is_nested(c.type());
             const bool flat = c.encoding() == Encoding::Flat;
-            const std::size_t copies = BLOB_COPIES + (flat ? 0 : FLAT_COPY) +
+            const std::size_t copies = blob_copies + (flat ? 0 : FLAT_COPY) +
                                        (nested ? CHILD_GATHER : 0);
+            const std::size_t values = flat_bytes(c);
+            const std::size_t heads = head_bytes(*c.handle());
+            blob_bytes = dstd::bits::add_sat(
+                blob_bytes, dstd::bits::add_sat(values, heads));
             need = dstd::bits::add_sat(
-                need, dstd::bits::mul_sat(flat_bytes(c), copies));
+                need, dstd::bits::add_sat(dstd::bits::mul_sat(values, copies),
+                                          heads));
             const bool repeated = nested && c.encoding() == Encoding::Constant;
             const auto column_rows = static_cast<std::size_t>(c.length());
             if (repeated) {
@@ -1012,7 +1031,7 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                   static_cast<std::size_t>(c.length()) + 1,
                                   sizeof(std::int64_t))));
         }
-        room = memory::detail::current_pool().try_reserve(need);
+        room = room_beside(promise_, need);
         if (!room)
             return dstd::Unexpected(
                 dstd::Error::from_format<"spill: no memory for {} bytes to "
@@ -1020,6 +1039,8 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                     dstd::Condition::OutOfMemory, need));
     }
     blob_.clear();
+    // Else it doubles as it grows.
+    if (promise_) blob_.reserve(blob_bytes);
     put_pod<std::int64_t>(blob_, rows);
     put_pod<std::int32_t>(blob_, static_cast<std::int32_t>(cols.size()));
     for (const Series& c : cols) {
@@ -1030,10 +1051,10 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
     std::int64_t stored = static_cast<std::int64_t>(blob_.size());
     const std::int64_t raw = stored;
     // The heap counts the blob now, so the compressor asks for its own room.
-    room.release();
+    room.reset();
     BufferView packed;
     if (blob_.size() >= COMPRESS_MIN_BYTES && is_compressed_) {
-        const std::size_t n = compress(blob_, packed);
+        const std::size_t n = compress(blob_, packed, promise_);
         if (n != 0) {
             payload = reinterpret_cast<const char*>(packed.data());
             stored = static_cast<std::int64_t>(n);
@@ -1049,6 +1070,7 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
         {payload, payload_bytes}};
     coro::BlockingRegion blocking;
     if (auto wrote = file_->append_blocks(parts); !wrote) return wrote.error();
+    ++morsel_count_;
     choose_compression();
 #if DFTRACER_UTILS_TEST_PROBES
     g_spill_write_count.fetch_add(1, std::memory_order_relaxed);
@@ -1070,13 +1092,47 @@ std::size_t columns_child_index_bytes(dstd::Span<const Series> cols) {
 
 namespace {
 
-// With `offsets`, a piece that finds no room is cut in halves, and the start of
-// each piece goes there.
+// The most rows from `first` on, near `guess`, that take at most `most` bytes,
+// or one.
+std::int64_t rows_in_bytes(dstd::Span<const Series> cols, std::int64_t first,
+                           std::int64_t rows, std::int64_t guess,
+                           std::uint64_t most) {
+    const auto fits = [&](std::int64_t n) {
+        std::size_t bytes = 0;
+        for (const Series& c : cols)
+            bytes = dstd::bits::add_sat(bytes, range_gather_bytes(c, first, n));
+        return bytes <= most;
+    };
+    std::int64_t n = std::min(guess, rows);
+    if (!fits(n)) {
+        while (n > 1 && !fits(n)) n /= 2;
+        return std::max<std::int64_t>(n, 1);
+    }
+    while (n < rows && fits(std::min(2 * n, rows))) n = std::min(2 * n, rows);
+    return n;
+}
+
+// What `count` of the `rows` rows of `c`, from `first` on, take made FLAT.
+// Reads only these rows of a text view, as a run has many pieces.
+std::size_t piece_flat_bytes(const Series& c, std::int64_t first,
+                             std::int64_t count, std::int64_t rows) {
+    const bool is_view =
+        c.encoding() == Encoding::View || c.encoding() == Encoding::Dictionary;
+    return is_view && value_domain(c.type()) == ValueDomain::Bytes
+               ? range_gather_bytes(c, first, count)
+               : part_flat_bytes(c, static_cast<std::size_t>(count),
+                                 static_cast<std::size_t>(rows));
+}
+
+// With `offsets` or a promise, a piece that finds no room is cut in halves. The
+// start of each piece goes to `offsets`.
 dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
                                    std::int64_t rows,
                                    std::int64_t rows_per_morsel,
-                                   dstd::Vector<std::uint64_t>* offsets) {
+                                   dstd::Vector<std::uint64_t>* offsets,
+                                   std::uint64_t most = UINT64_MAX) {
     RunSize largest;
+    const bool can_cut = offsets || w.promise();
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
     // A frame slice gathers the columns a plain slice cannot cut (constant
     // and nested). Other runs slice each column in place.
@@ -1090,22 +1146,23 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
         for (const Series& c : cols) whole.columns.push_back(c.without_index());
     }
     std::int64_t off = 0;
+    std::int64_t guess = rows_per_morsel;
     while (off < rows) {
-        const std::int64_t len = std::min(rows_per_morsel, rows - off);
+        std::int64_t len = std::min(rows_per_morsel, rows - off);
+        if (most != UINT64_MAX)
+            len = guess = rows_in_bytes(cols, off, len, guess, most);
         dstd::Vector<Series> piece;
         piece.reserve(cols.size());
-        // Under the hard cap a slice made FLAT is asked first.
-        memory::Reservation room;
-        if (memory::explicit_hard_cap() != 0) {
+        // Under a hard cap or a promise a slice made FLAT is asked first.
+        dstd::Optional<memory::Reservation> room;
+        if (asks_room(w.promise())) {
             std::size_t need = 0;
             for (const Series& c : cols)
                 if (c.encoding() != Encoding::Flat || is_nested(c.type()))
                     need = dstd::bits::add_sat(
                         need,
-                        dstd::bits::add_sat(
-                            part_flat_bytes(c, static_cast<std::size_t>(len),
-                                            static_cast<std::size_t>(rows)),
-                            child_index_bytes(c)));
+                        dstd::bits::add_sat(piece_flat_bytes(c, off, len, rows),
+                                            child_index_bytes(c)));
             // A gathered column also needs the slice's row index.
             if (need != 0)
                 need = dstd::bits::add_sat(
@@ -1134,8 +1191,8 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
                                   sizeof(std::int64_t)));
             }
             if (need != 0) {
-                room = memory::detail::current_pool().try_reserve(need);
-                if (!room && offsets && len > 1) {
+                room = room_beside(w.promise(), need);
+                if (!room && can_cut && len > 1) {
                     rows_per_morsel = len / 2;
                     continue;
                 }
@@ -1155,10 +1212,10 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
                 piece.push_back(
                     c.without_index().slice(off, len).materialize());
         }
-        room.release();
+        room.reset();
         const auto start = w.bytes();
         auto wrote = w.write(piece, len);
-        if (!wrote && offsets && len > 1 &&
+        if (!wrote && can_cut && len > 1 &&
             wrote.error().is(dstd::Condition::OutOfMemory)) {
             rows_per_morsel = len / 2;
             continue;
@@ -1169,6 +1226,7 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
             std::max<std::uint64_t>(largest.bytes, columns_bytes(piece));
         largest.child_index = std::max<std::uint64_t>(
             largest.child_index, columns_child_index_bytes(piece));
+        largest.rows = std::max(largest.rows, len);
         off += len;
     }
     return largest;
@@ -1177,9 +1235,10 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
 }  // namespace
 
 dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
-                                std::int64_t rows,
-                                std::int64_t rows_per_morsel) {
-    return write_pieces(w, cols, rows, rows_per_morsel, nullptr);
+                                std::int64_t rows, std::int64_t rows_per_morsel,
+                                std::uint64_t bytes_per_morsel) {
+    return write_pieces(w, cols, rows, rows_per_morsel, nullptr,
+                        bytes_per_morsel);
 }
 
 Reader::Reader(common::SpillFile::Reader in) : in_(std::move(in)) {}
@@ -1226,17 +1285,18 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
             common::ErrorCode::Parse);
     const auto stored = static_cast<std::size_t>(sizes[0]);
     const auto raw = static_cast<std::size_t>(sizes[1]);
-    // Under the hard cap a read asks room for the buffers it grows and the
-    // columns it decodes, about one raw copy, and drops it once they exist. The
-    // stored bytes and the decompressor go before the columns are made.
-    memory::Reservation room;
+    // Under a hard cap or a promise a read asks room for the buffers it grows
+    // and the columns it decodes, about one raw copy, and drops it once they
+    // exist. The stored bytes and the decompressor go before the columns are
+    // made.
+    dstd::Optional<memory::Reservation> room;
     // A buffer too small for this morsel goes first, so its bytes are room too.
     if (raw > raw_cap_) drop_buffer();
-    if (memory::explicit_hard_cap() != 0) {
+    if (asks_room(promise_)) {
         std::size_t need = raw;
         if (stored != raw) need = std::max(need, decompress_bytes(stored));
         if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
-        room = memory::detail::current_pool().try_reserve(need);
+        room = room_beside(promise_, need);
         if (!room)
             co_return dstd::Unexpected(
                 dstd::Error::from_format<"spill: no memory for {} bytes to "

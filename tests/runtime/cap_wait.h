@@ -147,7 +147,8 @@ class Blocks {
 
 /// SPANS spans of the calling thread's page heap, each with 3 MiB that
 /// `idle` holds and a run beside it that `live` keeps, so a span never empties
-/// and only its own thread can give the freed runs back.
+/// and only its own thread, or a trim while it lends its heap, can give the
+/// freed runs back.
 constexpr std::size_t SPANS = 10;
 inline void fill_spans(Blocks& idle, Blocks& live) {
     for (std::size_t i = 0; i < SPANS; ++i) {

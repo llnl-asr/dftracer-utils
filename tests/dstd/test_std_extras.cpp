@@ -113,7 +113,7 @@ TEST_CASE("Promise hands its value to the future on another thread") {
 
 TEST_CASE("stable_sort sorts and keeps equal elements in order") {
     std::mt19937 rng(7);
-    for (int n : {0, 1, 2, 31, 32, 33, 100, 1000, 4097}) {
+    for (int n : {0, 1, 2, 31, 32, 33, 100, 127, 1000, 4000, 4097}) {
         dstd::Vector<Keyed> v;
         for (int i = 0; i < n; ++i)
             v.push_back({static_cast<int>(rng() % 17), i});
@@ -129,6 +129,39 @@ TEST_CASE("stable_sort sorts and keeps equal elements in order") {
             same = same && v[i].key == expect[i].key &&
                    v[i].order == expect[i].order;
         CHECK(same);
+    }
+}
+
+TEST_CASE("the buffer of stable_sort does not grow") {
+    const auto live = [] {
+        return memory::detail::Manager::get().root().live();
+    };
+    for (const std::size_t count : {33, 64, 65, 4096, 4097, 5000}) {
+        CAPTURE(count);
+        // The last element sorts first, so the last merge moves all.
+        dstd::Vector<std::size_t> items(count);
+        for (std::size_t i = 0; i + 1 < count; ++i) items[i] = i + 1;
+        const std::size_t before = live();
+        std::size_t most = 0;
+        dstd::stable_sort(items.begin(), items.end(),
+                          [&](std::size_t a, std::size_t b) {
+                              most = std::max(most, live() - before);
+                              return a < b;
+                          });
+        CHECK(dstd::is_sorted(items.begin(), items.end()));
+        const std::size_t with_items = live();
+        dstd::Vector<std::size_t> buffer;
+        buffer.reserve(dstd::stable_sort_buffer(count));
+        CHECK(most == live() - with_items);
+        // Sorted already, so no merge needs the buffer.
+        most = 0;
+        const std::size_t sorted = live();
+        dstd::stable_sort(items.begin(), items.end(),
+                          [&](std::size_t a, std::size_t b) {
+                              most = std::max(most, live() - sorted);
+                              return a < b;
+                          });
+        CHECK(most == 0);
     }
 }
 

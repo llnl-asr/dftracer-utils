@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <cap_sweep.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -350,10 +351,15 @@ TEST_SUITE("gzip_rechunker") {
         CHECK(decode_all(out).first == payload + payload);
 
         dftu_utils_test::ok(dstd::fs::write_file(in, member + "junk"));
+        const dstd::Path folder = dir.file("failed");
+        dftu_utils_test::ok(dstd::fs::create_directories(folder.view()));
         dftu_utils_test::expect_error(
-            fileio::compress::gzip_rechunk_to_members(in, out, 4 * 1024, 6)
+            fileio::compress::gzip_rechunk_to_members(in, folder / "out.pfw.gz",
+                                                      4 * 1024, 6)
                 .get(),
             common::ErrorCode::Compression);
+        // Its files are gone when the call returns, not some time later.
+        CHECK(cap_sweep::entry_count(folder) == 0);
     }
 
     TEST_CASE("rechunk of an input that does not read is an Io error") {

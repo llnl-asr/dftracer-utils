@@ -636,6 +636,14 @@ dstd::Unexpected<dstd::Error> no_spill_dir(dstd::Span<const SpillTry> tried) {
 
 }  // namespace
 
+bool has_spill_disk() {
+    const auto all = spill_dirs();
+    // The first spill gives the error of the settings.
+    return !all || all->is_named ||
+           std::any_of(all->dirs.begin(), all->dirs.end(),
+                       [](const dstd::Path& dir) { return !is_on_ram(dir); });
+}
+
 dstd::Result<void> make_in_spill_dirs(
     const SpillDirs& all, dstd::Vector<SpillTry>& tried, dstd::StringView what,
     dstd::FunctionRef<dstd::Result<void>(dstd::PathView)> make) {

@@ -23,7 +23,12 @@ coro::CoroTask<dstd::Result<writer::OutputSummary>> write_one(
     writer::OutputWriter out = std::move(*opening);
     auto writing = out.write(frame);
     auto written = co_await std::move(writing);
-    if (!written) co_return written.error();
+    if (!written) {
+        // Joins the tasks of the writer before the caller sees the error.
+        auto aborting = out.abort();
+        co_await std::move(aborting);
+        co_return written.error();
+    }
     auto closing = out.close();
     co_return co_await std::move(closing);
 }

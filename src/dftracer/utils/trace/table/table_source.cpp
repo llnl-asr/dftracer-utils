@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -21,7 +22,9 @@
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/json/value.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
@@ -65,6 +68,7 @@ using detail::Kind;
 
 constexpr std::size_t PROBE_READ = std::size_t{16} << 10;
 constexpr std::size_t PROBE_MAX_LINE = std::size_t{256} << 20;
+constexpr dstd::StringView PROBE_STEP = "read of a table, header";
 constexpr std::size_t DEFAULT_BATCH = std::size_t{4} << 20;
 constexpr std::size_t MIN_BATCH = std::size_t{1} << 20;
 constexpr std::size_t MAX_BATCH = std::size_t{8} << 20;
@@ -92,11 +96,12 @@ void count(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) {
 // The text of line 1 of `path`, inflating only as much of its first gzip
 // member as that takes; empty when the file is not gzip or a
 // JSON object per line, or its first line is cut short by an inflate error.
-dstd::Optional<dstd::String> first_line(const dstd::File& file) {
+dstd::Result<dstd::Optional<dstd::String>> first_line(const dstd::File& file) {
+    using Line = dstd::Optional<dstd::String>;
     dstd::Vector<std::uint8_t> in(PROBE_READ);
     auto first =
         file.read_at(0, dstd::Span<std::uint8_t>(in.data(), in.size()));
-    if (!first || *first == 0) return dstd::nullopt;
+    if (!first || *first == 0) return Line{};
     std::uint64_t got = *first;
     const bool gzip = detail::has_gzip_magic(in.data(), got);
     dstd::String line;
@@ -107,26 +112,28 @@ dstd::Optional<dstd::String> first_line(const dstd::File& file) {
             if (at == 0) {
                 std::size_t i = 0;
                 while (i < got && (text[i] == ' ' || text[i] == '\t')) ++i;
-                if (i == got || text[i] != '{') return dstd::nullopt;
+                if (i == got || text[i] != '{') return Line{};
             }
             const void* nl = std::memchr(text, '\n', got);
-            if (nl != nullptr) {
-                line.append(text, static_cast<std::size_t>(
-                                      static_cast<const char*>(nl) - text));
-                return line;
-            }
-            line.append(text, got);
-            if (line.size() > PROBE_MAX_LINE) return dstd::nullopt;
+            const std::size_t taken =
+                nl == nullptr ? static_cast<std::size_t>(got)
+                              : static_cast<std::size_t>(
+                                    static_cast<const char*>(nl) - text);
+            if (auto grown = dstd::grow(line, taken, PROBE_STEP); !grown)
+                return grown.error();
+            line.append(text, taken);
+            if (nl != nullptr) return Line(std::move(line));
+            if (line.size() > PROBE_MAX_LINE) return Line{};
             at += got;
             auto more = file.read_at(
                 at, dstd::Span<std::uint8_t>(in.data(), in.size()));
-            if (!more || *more == 0) return line;
+            if (!more || *more == 0) return Line(std::move(line));
             got = *more;
         }
     }
 
     fileio::compress::GzipStreamInflater inflater;
-    if (!inflater.init(15 + 16)) return dstd::nullopt;
+    if (!inflater.init(15 + 16)) return Line{};
     dstd::Vector<unsigned char> out(std::size_t{64} << 10);
     std::size_t produced = 0;
     std::uint64_t at = 0;
@@ -134,7 +141,9 @@ dstd::Optional<dstd::String> first_line(const dstd::File& file) {
         inflater.set_input(in.data(), static_cast<std::size_t>(got));
         for (;;) {
             if (produced == out.size()) {
-                if (out.size() >= PROBE_MAX_LINE) return dstd::nullopt;
+                if (out.size() >= PROBE_MAX_LINE) return Line{};
+                auto grown = dstd::grow(out, out.size(), PROBE_STEP);
+                if (!grown) return grown.error();
                 out.resize(out.size() * 2);
             }
             inflater.set_output(out.data() + produced, out.size() - produced);
@@ -142,33 +151,36 @@ dstd::Optional<dstd::String> first_line(const dstd::File& file) {
             produced = out.size() - inflater.avail_out();
             const void* nl = std::memchr(out.data(), '\n', produced);
             if (nl != nullptr) {
-                line.append(
-                    reinterpret_cast<const char*>(out.data()),
-                    static_cast<std::size_t>(
-                        static_cast<const unsigned char*>(nl) - out.data()));
-                return line;
+                const auto bytes = static_cast<std::size_t>(
+                    static_cast<const unsigned char*>(nl) - out.data());
+                if (auto grown = dstd::grow(line, bytes, PROBE_STEP); !grown)
+                    return grown.error();
+                line.append(reinterpret_cast<const char*>(out.data()), bytes);
+                return Line(std::move(line));
             }
             if (status == fileio::compress::InflateStatus::StreamEnd) {
                 // The line goes on in the next member, when there is one.
-                if (!inflater.reset()) return dstd::nullopt;
+                if (!inflater.reset()) return Line{};
                 if (inflater.avail_in() == 0) break;
                 continue;
             }
             if (status == fileio::compress::InflateStatus::DataError ||
                 status == fileio::compress::InflateStatus::Error)
-                return dstd::nullopt;
+                return Line{};
             if (inflater.avail_in() == 0) break;
             if (status == fileio::compress::InflateStatus::BufError &&
                 inflater.avail_out() != 0)
-                return dstd::nullopt;
+                return Line{};
         }
         at += got;
         auto more =
             file.read_at(at, dstd::Span<std::uint8_t>(in.data(), in.size()));
         if (!more || *more == 0) {
-            if (produced == 0) return dstd::nullopt;
+            if (produced == 0) return Line{};
+            if (auto grown = dstd::grow(line, produced, PROBE_STEP); !grown)
+                return grown.error();
             line.append(reinterpret_cast<const char*>(out.data()), produced);
-            return line;
+            return Line(std::move(line));
         }
         got = *more;
     }
@@ -186,13 +198,26 @@ dstd::Result<dstd::Optional<Probed>> probe_file(dstd::PathView path) {
         if (dstd::is_out_of_resources(file.error())) return file.error();
         return dstd::Optional<Probed>{};
     }
-    const dstd::Optional<dstd::String> line = first_line(*file);
+    const auto probed = first_line(*file);
+    if (!probed) return probed.error();
+    const dstd::Optional<dstd::String>& line = *probed;
     if (!line) return dstd::Optional<Probed>{};
     std::size_t i = 0;
     while (i < line->size() && ((*line)[i] == ' ' || (*line)[i] == '\t')) ++i;
     if (i == line->size() || (*line)[i] != '{') return dstd::Optional<Probed>{};
     if (line->find(FORMAT_NAME) == dstd::String::npos)
         return dstd::Optional<Probed>{};
+    // The document that reads the line, the copy of its args and the texts of
+    // its header.
+    const std::size_t size = line->size();
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room,
+            json::on_demand_parser_bytes(size) + json::padded_copy_bytes(size) +
+                json::decoded_text_bytes(size) + size + size,
+            PROBE_STEP);
+        !admitted)
+        return admitted.error();
 
     bool name_ok = false;
     bool phase_ok = false;
@@ -486,9 +511,7 @@ class TableCursor final : public Cursor {
    public:
     TableCursor(dstd::SharedPtr<const dstd::Vector<FileInfo>> files,
                 Settings settings)
-        : files_(std::move(files)),
-          settings_(std::move(settings)),
-          acc_(Buffer::with_capacity(4096)) {}
+        : files_(std::move(files)), settings_(std::move(settings)) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override;
 
@@ -502,7 +525,7 @@ class TableCursor final : public Cursor {
     dstd::Result<void> finish_file();
     coro::CoroTask<dstd::Result<bool>> decode_slab();
     void consume(std::size_t n);
-    void grow(std::size_t more);
+    dstd::Result<void> grow(std::size_t more);
     dstd::Result<void> start_streamed();
 
     dstd::SharedPtr<const dstd::Vector<FileInfo>> files_;
@@ -542,9 +565,10 @@ class TableCursor final : public Cursor {
 };
 
 // Room for `more` bytes after the ones held, growing by doubling.
-void TableCursor::grow(std::size_t more) {
+dstd::Result<void> TableCursor::grow(std::size_t more) {
     const std::size_t need = acc_.size + more;
-    if (need > acc_.capacity) acc_.reserve(std::max(need, acc_.capacity * 2));
+    if (need <= acc_.capacity) return {};
+    return acc_.reserve(std::max({need, acc_.capacity * 2, std::size_t{4096}}));
 }
 
 void TableCursor::consume(std::size_t n) {
@@ -664,7 +688,7 @@ coro::CoroTask<dstd::Result<bool>> TableCursor::pull() {
             unit_done_ = true;
             co_return false;
         }
-        grow(read->size());
+        if (auto grown = grow(read->size()); !grown) co_return grown.error();
         std::memcpy(acc_.data.get() + acc_.size, read->data(), read->size());
         acc_.size += read->size();
         count(g_bytes_decoded, read->size());
@@ -678,7 +702,7 @@ coro::CoroTask<dstd::Result<bool>> TableCursor::pull() {
         }
         if (!*chunk) co_return chunk->error();
         const dstd::StringView bytes = **chunk;
-        grow(bytes.size());
+        if (auto grown = grow(bytes.size()); !grown) co_return grown.error();
         std::memcpy(acc_.data.get() + acc_.size, bytes.data(), bytes.size());
         acc_.size += bytes.size();
         count(g_bytes_decoded, bytes.size());
@@ -690,7 +714,7 @@ coro::CoroTask<dstd::Result<bool>> TableCursor::pull() {
     }
     const std::size_t want = static_cast<std::size_t>(
         std::min<std::uint64_t>(settings_.batch, file().file_size - plain_at_));
-    grow(want);
+    if (auto grown = grow(want); !grown) co_return grown.error();
     auto read = handle_->read_at(
         plain_at_, dstd::Span<std::uint8_t>(acc_.data.get() + acc_.size, want));
     if (!read) co_return read.error();
@@ -767,7 +791,9 @@ coro::CoroTask<dstd::Result<bool>> TableCursor::decode_slab() {
         const bool last = text.size == 0;
         Buffer joined;
         if (carry_.size != 0) {
-            joined = Buffer::with_capacity(carry_.size + text.size);
+            auto made = Buffer::with_capacity(carry_.size + text.size);
+            if (!made) co_return made.error();
+            joined = std::move(*made);
             std::memcpy(joined.data.get(), carry_.data.get(), carry_.size);
             std::memcpy(joined.data.get() + carry_.size, text.data.get(),
                         text.size);
@@ -794,7 +820,9 @@ coro::CoroTask<dstd::Result<bool>> TableCursor::decode_slab() {
                               begin, static_cast<std::size_t>(end - begin)));
             if (cut != end) {
                 const auto rest = static_cast<std::size_t>(end - cut);
-                carry_ = Buffer::with_capacity(rest);
+                auto made = Buffer::with_capacity(rest);
+                if (!made) co_return made.error();
+                carry_ = std::move(*made);
                 std::memcpy(carry_.data.get(), cut, rest);
                 carry_.size = rest;
             }

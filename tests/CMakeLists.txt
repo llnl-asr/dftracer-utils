@@ -491,6 +491,9 @@ add_test(NAME param_ownership
 add_test(NAME param_ownership_self
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/param_ownership_self_work -DSELF_TEST=ON -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_param_ownership.cmake)
+add_test(NAME explicit_hard_cap_reads
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_explicit_hard_cap_reads.cmake)
 add_test(NAME no_raw_new
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                  -DWORK_DIR=${CMAKE_BINARY_DIR}/no_raw_new -P
@@ -718,6 +721,7 @@ set(TEST_CPP_SOURCES
     domains/server/test_viz_stats_fastpath.cpp
     domains/server/test_viz_aggregated.cpp
     domains/server/test_viz_refused.cpp
+    domains/server/test_viz_result_cache.cpp
     domains/server/test_viz_schema.cpp
     domains/server/test_viz_errors.cpp
     domains/server/test_viz_one_file.cpp
@@ -804,6 +808,7 @@ if(DFTRACER_UTILS_TEST_PROBES)
     trace/index/test_serial_stages.cpp
     trace/index/test_stopped_owner.cpp
     runtime/scheduler/test_thread_start_failure.cpp
+    runtime/test_lent_heap.cpp
     )
 endif()
 
@@ -1003,6 +1008,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
       ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
   endif()
 
+  # The sanitizer presets run on the system heap, which lends nothing.
+  if(bin_exec STREQUAL "runtime/test_lent_heap")
+    set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE
+      ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
+  endif()
+
   # Both check times of a few milliseconds.
   if(bin_exec STREQUAL "runtime/test_reserve_async"
      OR bin_exec STREQUAL "coro/test_process_timers")
@@ -1069,6 +1080,10 @@ if(DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_charge PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_ring PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_setup PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
+  # Built only with the test probes.
+  if(TARGET runtime_test_lent_heap)
+    target_compile_definitions(runtime_test_lent_heap PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
+  endif()
 endif()
 
 # +++++++++++++++++++++++++++++++++++++++++
@@ -1344,6 +1359,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
   target_include_directories(comm_mpi_exit_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(comm_mpi_exit_probe PRIVATE dftracer_utils)
   target_set_warnings(comm_mpi_exit_probe)
+  target_enable_coroutine(comm_mpi_exit_probe)
   target_add_rpath(comm_mpi_exit_probe)
   add_dependencies(comm_mpi_exit_probe ${_comm_mpi_shared})
   set_target_properties(
@@ -1357,6 +1373,17 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
                      ${mode})
     set_tests_properties(comm/mpi/exit_probe_${mode}_np2 PROPERTIES TIMEOUT 120)
   endforeach()
+  if(DFTRACER_UTILS_TEST_PROBES)
+    # The completion thread still holds the split when the exit hook stops the
+    # progress thread, so its last job comes too late to run.
+    add_test(NAME comm/mpi/exit_probe_split_np2
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:comm_mpi_exit_probe> split)
+    set_tests_properties(
+      comm/mpi/exit_probe_split_np2
+      PROPERTIES TIMEOUT 120 ENVIRONMENT
+                 "DFTRACER_UTILS_COMM_MPI_TEST_DELIVER_LINGER_MS=300;DFTRACER_UTILS_MEMORY_EXIT_CHECK=1")
+  endif()
   # leak and exit end the process with the communicator alive on purpose, so
   # the memory exit check would report it; scope keeps the check.
   set_tests_properties(comm/mpi/exit_probe_leak_np2 comm/mpi/exit_probe_exit_np2

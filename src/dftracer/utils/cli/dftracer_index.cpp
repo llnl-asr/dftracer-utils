@@ -36,12 +36,12 @@ class IndexArgParse : public cli::ArgParse {
         "Folder of trace files to index (default: the current folder)"};
     cli::RuntimeArgs runtime_args;
     cli::IndexingArgs indexing;
+    cli::MemoryArgs memory;
     cli::ReaderArgs reader;
 
     dstd::StringView dimensions;
     std::size_t path_budget = 0;
     double stats_share = 0.05;
-    std::uint64_t memory_budget = 0;
     dstd::StringView record_schema;
     std::size_t read_batch_size = 4ull * 1024 * 1024;
     std::size_t expected_entries = 1024;
@@ -54,7 +54,10 @@ class IndexArgParse : public cli::ArgParse {
         indexing.force_help = "Force index recreation even if already built";
         inputs.folder_only = true;
         load_plugins_after_parse();
-        schema(inputs, runtime_args, indexing, reader);
+        memory.help =
+            "Bytes the build may hold at once; past it large files are "
+            "indexed fewer at a time and spill to disk";
+        schema(inputs, runtime_args, indexing, memory, reader);
     }
 
    protected:
@@ -86,14 +89,6 @@ class IndexArgParse : public cli::ArgParse {
             "Record schema of every trace: a registered id such as "
             "dftracer or generic (default: detected per file from its "
             "first lines)");
-
-        parser().bytes(
-            memory_budget, {"--memory-budget"},
-            "Bytes the build may hold at once; past it large files are "
-            "indexed fewer at a time and spill to disk (0 = auto: "
-            "DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of available memory). "
-            "Accepts units, e.g. 512MB, 4GB",
-            "0");
 
         parser().option(
             expected_entries, {"--expected-entries"},
@@ -405,7 +400,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     batch_config->force_rebuild = force_rebuild;
     batch_config->bloom_config = indexer_config;
     batch_config->bloom_dimensions = all_dimensions;
-    batch_config->memory_budget = cli->memory_budget;
+    batch_config->memory_budget = cli->memory.memory_budget;
     batch_config->schema = dstd::String(cli->record_schema);
 
     const auto aggregation =

@@ -50,12 +50,11 @@ engine::WriterOptions quiet_options() {
 dstd::Expected<void, dstd::Error> commit_all(engine::Writer& writer,
                                              dstd::Vector<Batch>& group) {
     const dstd::Span<Batch> batches(group.data(), group.size());
-    auto done = writer.commit_group(batches);
-    while (!done && is_busy(done.error())) {
-        dftu_utils_test::ok(store_runtime().submit(writer.space()).get());
-        done = writer.commit_group(batches);
-    }
-    return done;
+    const auto commit = [&](engine::Writer::ByteClaim* claim) {
+        return writer.commit_group(batches, engine::PlainCopy::JoinOrStart, {},
+                                   claim);
+    };
+    return store_runtime().submit(writer.retry_busy(commit)).get();
 }
 
 /// Two namespaces of one writer and one scope in each.

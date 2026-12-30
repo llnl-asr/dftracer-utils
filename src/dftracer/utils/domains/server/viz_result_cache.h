@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <cstddef>
 #include <mutex>
@@ -21,7 +22,8 @@ class TraceIndex;
 /// copies in the index store. A memory hit reads no store and allocates no
 /// more than the copy it returns. A miss reads the store and keeps the hit in
 /// memory; a computed response joins the store under the folder's fingerprint,
-/// so a changed or re-indexed folder is a miss. Thread-safe.
+/// so a changed or re-indexed folder is a miss. A reservation that the hard cap
+/// refuses takes the oldest bodies from memory. Thread-safe.
 class VizResultCache {
    public:
     /// `index` is the folder every stored copy belongs to, and outlives the
@@ -50,14 +52,18 @@ class VizResultCache {
     };
 
     void put_memory(dstd::String key, dstd::String body);
-    void evict();  // front = MRU, back = LRU
+    /// Drops from the old end until at most `most` bytes stay. Allocates
+    /// nothing.
+    void evict(std::size_t most);
+    std::size_t give(std::size_t want) noexcept;
 
     TraceIndex* index_;
     std::size_t max_bytes_;
     std::size_t bytes_ = 0;
-    dstd::List<dstd::String> order_;
+    dstd::List<dstd::String> order_;  // front = MRU, back = LRU
     dstd::HashMap<dstd::String, Entry> map_;
     std::mutex mu_;
+    memory::detail::CacheSlot give_slot_;
 };
 
 }  // namespace dftracer::utils::domains::server

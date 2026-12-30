@@ -365,7 +365,7 @@ Text hex_lines(std::size_t size, std::uint32_t seed) {
 Bytes gzip_member(dstd::StringView text, int level = 6) {
     fileio::compress::GzipMemberCompressor c(level);
     Bytes out;
-    REQUIRE(c.compress_member_into(out, text.data(), text.size()));
+    REQUIRE(c.compress_member_into(out, text.data(), text.size()).has_value());
     return out;
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -8,12 +9,17 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/value.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/writer/trace_writer.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
+#include <memory/fresh_process.h>
+#include <no_file_growth.h>
+#include <runtime/cap_wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
@@ -300,6 +306,40 @@ TEST_SUITE("trace::writer::TraceWriter") {
         CHECK(common::errorcode_of(late.error()) ==
               common::ErrorCode::InvalidArgument);
         CHECK_FALSE(w.write_raw("x\n").has_value());
+    }
+
+    TEST_CASE("a refusal behind a failed write" * doctest::skip()) {
+        fresh_process::announce();
+        TestEnvironment env(0);
+        TraceWriterOptions opts;
+        opts.compress = false;
+        opts.member_size = std::size_t{1} << 20;
+        auto writer = ok(TraceWriter::open(env.dir() / "t.pfw", opts));
+        dstd::String large(std::size_t{2} << 20, 'x');
+        large.back() = '\n';
+        dstd::String small(large.substr(large.size() * 3 / 4));
+        dstd::Result<void> refused;
+        {
+            const NoFileGrowth full(1024);
+            // The member fails in the back, after the call, and gives its copy
+            // of the text back when it ends.
+            const memory::Pool& root = memory::detail::Manager::get().root();
+            const std::size_t before = root.live();
+            REQUIRE(writer.write_raw(large));
+            REQUIRE(cap_wait::until(
+                [&] { return root.live() < before + large.size() / 2; }));
+            const CapGuard cap(full_cap());
+            refused = writer.write_raw(small);
+        }
+        REQUIRE(!refused);
+        const auto later = writer.close();
+        REQUIRE(!later);
+        CHECK(refused.error().message() == later.error().message());
+        CHECK_FALSE(later.error().is(dstd::Condition::OutOfMemory));
+    }
+    TEST_CASE("every call gives the first error") {
+        CHECK(
+            fresh_process::run("a refusal behind a failed write", 60000).ok());
     }
 
     TEST_CASE("a writer destroyed without close leaves no file") {

@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 
 namespace dftracer::utils::comm {
 
@@ -28,23 +27,18 @@ enum class ChannelError : std::int32_t {
 inline constexpr dstd::ErrorDomain COMM_ERROR_DOMAIN =
     dstd::make_error_domain("dftracer.utils.comm");
 
-inline constexpr dstd::ErrorCodeInfo COMM_ERROR_INFOS[] = {
-    {&COMM_ERROR_DOMAIN, static_cast<std::int32_t>(ChannelError::Full),
-     dstd::Condition::Unknown, "CHANNEL_FULL"},
-    {&COMM_ERROR_DOMAIN, static_cast<std::int32_t>(ChannelError::TooBig),
-     dstd::Condition::InvalidArgument, "CHANNEL_TOO_BIG"},
-    {&COMM_ERROR_DOMAIN, static_cast<std::int32_t>(ChannelError::Closed),
-     dstd::Condition::Unknown, "CHANNEL_CLOSED"},
-    {&COMM_ERROR_DOMAIN, static_cast<std::int32_t>(ChannelError::WrongChannel),
-     dstd::Condition::InvalidArgument, "CHANNEL_WRONG_CHANNEL"},
-    {&COMM_ERROR_DOMAIN, static_cast<std::int32_t>(ChannelError::Cancelled),
-     dstd::Condition::Cancelled, "CHANNEL_CANCELLED"},
-};
+inline constexpr auto COMM_ERROR_INFOS = dstd::detail::make_error_table(
+    COMM_ERROR_DOMAIN,
+    {
+        {dstd::Condition::Unknown, "CHANNEL_FULL"},
+        {dstd::Condition::InvalidArgument, "CHANNEL_TOO_BIG"},
+        {dstd::Condition::Unknown, "CHANNEL_CLOSED"},
+        {dstd::Condition::InvalidArgument, "CHANNEL_WRONG_CHANNEL"},
+        {dstd::Condition::Cancelled, "CHANNEL_CANCELLED"},
+    });
 
 constexpr const dstd::ErrorCodeInfo& error_info(ChannelError code) noexcept {
-    const auto at = static_cast<std::size_t>(code);
-    return at < std::size(COMM_ERROR_INFOS) ? COMM_ERROR_INFOS[at]
-                                            : COMM_ERROR_INFOS[0];
+    return COMM_ERROR_INFOS[code];
 }
 
 /// What a channel does with a send that its stream cannot hold. A depth of 0

@@ -277,6 +277,10 @@ enum class CapProbe : std::uint8_t {
     RoomRefused,
     /// A refused backing waits for the bytes other threads give back.
     RoomWait,
+    /// A trim waits for the trim of a lent heap that another thread runs.
+    TrimWait,
+    /// A thread that woke waits for the end of a trim of its lent heap.
+    HeapWanted,
     /// A thread moves its count of a pool to another place and is halfway.
     CountMoving,
     /// A reader of the counts read one place and goes on to the next.
@@ -284,6 +288,8 @@ enum class CapProbe : std::uint8_t {
     /// A read of the pool statistics found a pool open and has not made its row
     /// yet.
     StatsRow,
+    /// A holder found that a request has room now and has not dropped it yet.
+    RequestChecked,
 };
 using CapProbeHook = void (*)(CapProbe point) noexcept;
 /// Null removes the hook.

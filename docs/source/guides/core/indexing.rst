@@ -151,7 +151,8 @@ build does nothing, so you can call it at the top of every script.
          * - ``--memory-budget``
            - Bytes the build may hold at once (default:
              ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available
-             memory); accepts units such as ``4GB``
+             memory), and the budget of the whole process; accepts units
+             such as ``4GB``
          * - ``--stats-share``
            - Fraction of a file's compressed size that automatic evidence
              may use, in (0, 1] (default 0.05, at least 8 MiB)
@@ -616,6 +617,9 @@ budget; a build that spills is slower. See
       .. code-block:: console
 
          $ dftracer_index traces/ --memory-budget 2GB
+
+``--memory-budget`` is also the budget of the whole process.
+``memory_budget`` in C++, C and Python bounds the build alone: the writer that puts the index on disk follows the budget of the :ref:`process <process-budget>`.
 
 The budget does not cover the aggregation partials or the per-file totals that
 grow with distinct values (file blooms, file statistics, the path catalog).

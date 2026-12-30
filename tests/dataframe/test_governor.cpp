@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
@@ -27,6 +29,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -36,6 +39,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
+#include <dftracer/utils/store/page_cache.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
 #include <task_result.h>
@@ -276,7 +280,7 @@ TEST_CASE("a request posted to a sort makes it spill at the next morsel") {
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i == ASK_AT) {
             const dstd::Vector<memory::detail::PoolStats> sorts =
-                pools_named("query/sort");
+                pools_named("root/query");
             REQUIRE(sorts.size() == 1);
             sort_pool = sorts.front().id;
             before = sorts.front().reserved;
@@ -289,9 +293,8 @@ TEST_CASE("a request posted to a sort makes it spill at the next morsel") {
                                       .sort_by("k")
                                       .memory_budget(LAZY_BUDGET)
                                       .collect()));
-    CHECK(before > 0);
     CHECK(asked == memory::Status::Pending);
-    CHECK(after == 0);
+    CHECK(after < before / 2);
     const DataFrame want =
         dftu_utils_test::ok(source->whole().sort_by("k", false));
     CHECK(ints(got, "k") == ints(want, "k"));
@@ -345,7 +348,7 @@ TEST_CASE(
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i == ASK_AT) {
             const dstd::Vector<memory::detail::PoolStats> sorts =
-                pools_named("query/sort");
+                pools_named("root/query");
             REQUIRE(sorts.size() == 1);
             first_pool = sorts.front().id;
             before = sorts.front().reserved;
@@ -368,8 +371,7 @@ TEST_CASE(
                                       .sort_by("k")
                                       .memory_budget(LAZY_BUDGET)
                                       .collect()));
-    CHECK(before > 0);
-    CHECK(after == 0);
+    CHECK(after < before / 2);
     const DataFrame want =
         dftu_utils_test::ok(source->whole().sort_by("k", false));
     CHECK(ints(got, "k") == ints(want, "k"));
@@ -620,6 +622,32 @@ TEST_CASE("unique and head_by keep their results when a grow is refused") {
     }
 }
 
+TEST_CASE("a query that fits only without a page cache takes its room") {
+    if (memory::config().backend == memory::Backend::System) return;
+    constexpr std::size_t PAGE = 32 * 1024;
+    constexpr std::size_t KEPT = 64 * MIB;
+    constexpr std::size_t ROOM = 36 * MIB;
+    constexpr std::int64_t PARTS = 32;
+    constexpr std::int64_t PART_KEYS = 16384;
+    const auto source = dstd::make_shared<test_types::HookedSource>(
+        PARTS, PART_KEYS, std::initializer_list<dstd::StringView>{"k"},
+        [](std::int64_t, std::int64_t row) { return row; }, nullptr);
+    store::engine::PageCache cache(4 * KEPT);
+    // The same limit with an empty and with a full cache.
+    for (const std::size_t kept : {std::size_t{0}, KEPT}) {
+        CAPTURE(kept);
+        for (std::size_t at = 0; at < kept; at += PAGE)
+            cache.insert(
+                1, at, dstd::make_shared<dstd::RawBuffer<std::uint8_t>>(PAGE));
+        const ConfigGuard limit(
+            CapGuard::with(cap_with(ROOM + KEPT - kept), std::size_t{1} << 40));
+        const DataFrame got = dftu_utils_test::ok(dftu_utils_test::run_here(
+            LazyFrame::scan(source).unique({"k"}).collect()));
+        CHECK(got.num_rows() == PARTS * PART_KEYS);
+        CHECK((cache.bytes() < kept) == (kept != 0));
+    }
+}
+
 TEST_CASE("a spool spilled on request replays every morsel in order") {
     spill::Spool spool(LAZY_BUDGET);
     std::uint64_t bytes = 0;
@@ -746,8 +774,8 @@ struct QueryPool {
 };
 
 // Holds `bytes` of the budget in a pool of its own until released.
-struct Holder {
-    explicit Holder(std::size_t bytes)
+struct Neighbour {
+    explicit Neighbour(std::size_t bytes)
         : pool(memory::detail::Manager::get().root().child("holder")),
           held(memory::detail::PoolAccess::reserve(*pool, bytes)) {
         REQUIRE(held);
@@ -934,7 +962,7 @@ TEST_CASE("rows that leave with the output answer their part of a request") {
 TEST_CASE("a request that comes in during a spill is not lost") {
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(20 * MIB);
+    Neighbour other(20 * MIB);
     Governor state("state");
     CHECK(state.check(40 * MIB) == 0);
     const std::uint64_t held = state.reserved();
@@ -983,7 +1011,7 @@ TEST_CASE("a state that must spill for a request does not grow first") {
 TEST_CASE("a refused state is counted again when room comes back") {
     Budget budget(256 * MIB);
     QueryPool query;
-    dstd::Optional<Holder> other;
+    dstd::Optional<Neighbour> other;
     other.emplace(220 * MIB);
     Governor state("state");
     std::uint64_t held = MIB;
@@ -1024,7 +1052,7 @@ TEST_CASE("the rows a refused unique spools stay bounded or are counted") {
     constexpr std::int64_t REFUSED_AT = 1;
     const SpillFolder folder;
     Budget budget(64 * MIB);
-    dstd::Optional<Holder> other;
+    dstd::Optional<Neighbour> other;
     other.emplace(62 * MIB);
     bool room_back = false;
     std::size_t live_then = 0;
@@ -1077,7 +1105,7 @@ TEST_CASE("the rows a refused unique spools stay bounded or are counted") {
 TEST_CASE("a new try that fails asks no peer again") {
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(70 * MIB);
+    Neighbour other(70 * MIB);
     Governor peer("peer");
     CHECK(peer.check(8 * MIB) == 0);
     Governor state("state");
@@ -1121,7 +1149,7 @@ TEST_CASE("a state whose fixed part stays refused spills now and then") {
     constexpr int STEPS = 400;
     Budget budget(64 * MIB);
     QueryPool query;
-    dstd::Optional<Holder> other;
+    dstd::Optional<Neighbour> other;
     other.emplace(62 * MIB);
     Governor state("state");
     CHECK(state.check(KEYS_HELD, 0) != 0);
@@ -1154,13 +1182,13 @@ TEST_CASE("a state whose fixed part stays refused spills now and then") {
 TEST_CASE("a refused state that shrank is tried again as it grows") {
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(60 * MIB);
+    Neighbour other(60 * MIB);
     Governor state("state");
     CHECK(state.check(24 * MIB, 0) == 0);
     const std::uint64_t granted = state.reserved();
     CHECK(state.check(80 * MIB, 0) != 0);
     CHECK(state.check(24 * MIB, 0) == 0);
-    Holder more(8 * MIB);
+    Neighbour more(8 * MIB);
     // A quarter past the smallest size since the refusal, not past 80 MiB.
     CHECK(state.check(64 * MIB, 32 * MIB) != 0);
     CHECK(state.reserved() == granted);
@@ -1170,7 +1198,7 @@ TEST_CASE("a refused state offers only what a spill gives back") {
     constexpr std::uint64_t STAYS = 4 * MIB;
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(60 * MIB);
+    Neighbour other(60 * MIB);
     Governor peer("peer");
     CHECK(peer.check(8 * MIB) == 0);
     Governor state("state");
@@ -1246,13 +1274,13 @@ TEST_CASE("a step that gives out its rows does not offer them") {
             dstd::make_shared<Hooked>(MORSELS, 4 * ROWS, nullptr, typed));
     };
     const dstd::Pair<Plan, dstd::String> cases[] = {
-        {[](LazyFrame lf) { return lf.sort_by("k"); }, "query/sort"},
+        {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query"},
         {[](LazyFrame lf) {
              return lf.group_by("v", {GroupAgg{Agg::Sum, "k", "s"}});
          },
          "query/group_by"},
         {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "query/join"},
-        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); }, "query/sort"},
+        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); }, "root/query"},
         {[&](LazyFrame lf) { return lf.compare_agg(scanned(false), 1); },
          "query/compare_agg"},
         {window_variance, "query/window"},
@@ -1555,7 +1583,7 @@ TEST_CASE("a spilled group by gives a part back before the next one") {
 TEST_CASE("a request that comes in during a grow is not lost") {
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(8 * MIB);
+    Neighbour other(8 * MIB);
     Governor state("state");
     // The step ahead does not fit, so the next grow is one exact try.
     CHECK(state.check(76 * MIB) == 0);
@@ -1625,7 +1653,7 @@ TEST_CASE("a grow that fits at its second try leaves no request of its own") {
         CAPTURE(spillable / MIB);
         Budget budget(100 * MIB);
         QueryPool query;
-        dstd::Optional<Holder> other;
+        dstd::Optional<Neighbour> other;
         other.emplace(20 * MIB);
         Governor state("state");
         CHECK(state.check(76 * MIB, spillable) == 0);
@@ -1641,7 +1669,7 @@ TEST_CASE("a grow that fits at its second try leaves no request of its own") {
 TEST_CASE("room that comes back as a grow is refused is seen") {
     Budget budget(100 * MIB);
     QueryPool query;
-    dstd::Optional<Holder> other;
+    dstd::Optional<Neighbour> other;
     other.emplace(70 * MIB);
     Governor state("state");
     AtProbe refused(CapProbe::ReserveRefused, 1, [&] { other.reset(); });
@@ -1658,13 +1686,13 @@ TEST_CASE("room that comes back as a grow is refused is seen") {
 TEST_CASE("room that comes back after a reserve during the grow is seen") {
     Budget budget(100 * MIB);
     QueryPool query;
-    Holder other(50 * MIB);
+    Neighbour other(50 * MIB);
     Governor state("state");
     // The step ahead does not fit, so the next grow is one exact try.
     CHECK(state.check(24 * MIB, 0) == 0);
     CHECK(state.check(39 * MIB, 0) == 0);
     CHECK(state.reserved() == 39 * MIB);
-    dstd::Optional<Holder> late;
+    dstd::Optional<Neighbour> late;
     AtProbe during(CapProbe::CapRead, 1, [&] { late.emplace(5 * MIB); });
     CHECK(state.check(42 * MIB, 0) != 0);
     CHECK(during.ran());
@@ -1682,8 +1710,8 @@ TEST_CASE("room that comes back after a higher second pressure is seen") {
     Governor state("state");
     CHECK(state.check(40 * MIB, 0) != 0);
     Budget::set(200 * MIB);
-    dstd::Optional<Holder> other;
-    dstd::Optional<Holder> more;
+    dstd::Optional<Neighbour> other;
+    dstd::Optional<Neighbour> more;
     other.emplace(60 * MIB);
     more.emplace(130 * MIB);
     CHECK(state.check(60 * MIB, 0) == 0);
@@ -1720,7 +1748,7 @@ TEST_CASE("a refused holder with nothing to give does not trim on each check") {
     QueryPool query;
     const std::size_t room = memory::detail::fallible_cap() - base;
     REQUIRE(room > 64 * MIB);
-    Holder other(room - 48 * MIB);
+    Neighbour other(room - 48 * MIB);
     Governor state("state");
     // The step ahead does not fit, and the exact size does.
     CHECK(state.check(40 * MIB, 0) == 0);
@@ -1839,10 +1867,12 @@ TEST_CASE("a plan with no budget keeps its room beside one with a budget") {
 TEST_CASE("a full query spills its sort but a query in its scan still fits") {
     using dftu_utils_test::ok;
     using dftu_utils_test::run_here;
+    // Three morsels are more than a sort always keeps.
+    constexpr std::int64_t SORTED_ROWS = 8 * ROWS;
     Budget budget(64 * MIB);
     const SpillFolder folder;
     const auto inner = LazyFrame::scan(dstd::make_shared<Hooked>(
-                                           4, ROWS,
+                                           4, SORTED_ROWS,
                                            [&](std::int64_t i) {
                                                if (i == 3)
                                                    CHECK(folder.entries() == 0);
@@ -1852,23 +1882,24 @@ TEST_CASE("a full query spills its sort but a query in its scan still fits") {
     memory::Reservation held;
     DataFrame nested;
     bool spilled = false;
-    const auto source = dstd::make_shared<Hooked>(4, ROWS, [&](std::int64_t i) {
-        if (i == 0) {
-            held = memory::detail::current_pool().try_reserve(BUDGET);
-            REQUIRE(held);
-            nested = ok(run_here(inner.collect()));
-        }
-        if (i == 3) {
-            spilled = folder.entries() > 0;
-            held.release();
-        }
-    });
+    const auto source =
+        dstd::make_shared<Hooked>(4, SORTED_ROWS, [&](std::int64_t i) {
+            if (i == 0) {
+                held = memory::detail::current_pool().try_reserve(BUDGET);
+                REQUIRE(held);
+                nested = ok(run_here(inner.collect()));
+            }
+            if (i == 3) {
+                spilled = folder.entries() > 0;
+                held.release();
+            }
+        });
     const auto plan = LazyFrame::scan(source).sort_by("v");
     const auto first = ok(run_here(plan.collect()));
     CHECK_FALSE(spilled);
     const auto got = ok(run_here(plan.memory_budget(BUDGET).collect()));
     CHECK(spilled);
-    REQUIRE(got.num_rows() == 4 * ROWS);
+    REQUIRE(got.num_rows() == 4 * SORTED_ROWS);
     CHECK(rows_of(got, false) == rows_of(first, false));
     CHECK(rows_of(nested, false) == rows_of(first, false));
 }

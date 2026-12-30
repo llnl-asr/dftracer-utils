@@ -91,6 +91,16 @@ struct TraceWriterOptions {
     bool compress = true;     ///< false: a plain .pfw
 };
 
+/// The most bytes that one byte of text takes in JSON: a control byte
+/// is a backslash, a `u` and 4 digits.
+inline constexpr std::size_t ESCAPED_BYTE = 6;
+/// The most bytes that an args member takes besides its texts: 4 for `,"":` and
+/// up to 26 for a double such as -1.2345678901234567e-300 and its point.
+inline constexpr std::size_t NUMBER_BYTES = 40;
+/// The most bytes that a record takes besides its texts and its args: 80 for
+/// the keys and marks, and 20 for each of up to 6 integers.
+inline constexpr std::size_t FRAME_BYTES = 256;
+
 /// A finite double as JSON text; NaN, +inf and -inf as the strings "NaN",
 /// "Infinity" and "-Infinity", because JSON has no number for them.
 void write_double(json::Writer& w, double v);
@@ -175,7 +185,9 @@ class TraceWriter {
    private:
     explicit TraceWriter(fileio::GzipLineWriterBlocking writer,
                          std::size_t drain_size);
-    dstd::Result<void> begin_line();
+    dstd::Result<void> make_room(std::size_t bytes);
+    dstd::Result<void> begin_line(dstd::StringView name, dstd::StringView cat,
+                                  Args args);
 
     dstd::Optional<fileio::GzipLineWriterBlocking> writer_;
     dstd::Optional<dstd::Error> error_;

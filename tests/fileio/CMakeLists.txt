@@ -8,6 +8,7 @@ set(FILEIO_TEST_SOURCES
     test_file_compressor.cpp
     test_file_decompressor.cpp
     test_gzip_line_writer.cpp
+    test_gzip_writer_cap.cpp
     test_line_format.cpp
     test_gzip_sink.cpp
 

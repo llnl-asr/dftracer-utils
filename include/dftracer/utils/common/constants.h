@@ -127,6 +127,10 @@ inline constexpr std::uint64_t MPI_NATIVE_DRAIN_MS = 1000;
 /// after it handed the result on, before it lets go of what it holds.
 inline constexpr const char* MPI_TEST_CREATE_LINGER_MS_ENV =
     "DFTRACER_UTILS_COMM_MPI_TEST_CREATE_LINGER_MS";
+/// Test builds only: milliseconds the completion thread waits after it handed
+/// a result on, before it lets go of the call.
+inline constexpr const char* MPI_TEST_DELIVER_LINGER_MS_ENV =
+    "DFTRACER_UTILS_COMM_MPI_TEST_DELIVER_LINGER_MS";
 /// How long a deadline waits for the members to say whether they reached the
 /// call that timed out.
 inline constexpr std::uint64_t MPI_ARRIVAL_PROBE_MS = 200;
@@ -168,6 +172,16 @@ inline constexpr std::uint32_t STORE_DEFAULT_EXTENT_BYTES = std::uint32_t{1}
                                                             << 20;
 inline constexpr std::uint32_t STORE_MIN_EXTENT_BYTES = 4096;
 inline constexpr std::uint32_t STORE_MAX_EXTENT_BYTES = std::uint32_t{16} << 20;
+/// A store writer holds bytes in open extents and in writes that did not end.
+/// The least bound of them, in extents of STORE_DEFAULT_EXTENT_BYTES (1 MiB)
+/// whatever the extent size. A commit that would pass the bound waits for a
+/// write to end, and a commit larger than all of it goes alone.
+inline constexpr std::uint64_t STORE_WRITER_EXTENTS = 16;
+/// The most of that bound, in extents of each thread.
+inline constexpr std::uint64_t STORE_WRITER_EXTENTS_PER_THREAD = 4;
+/// Between the two, a writer holds this part of the memory budget of the
+/// process: one byte in 4.
+inline constexpr std::uint64_t STORE_WRITER_BUDGET_SHARE = 4;
 /// 1 reads the closed data files of a store past the operating system's page
 /// cache (O_DIRECT on Linux, F_NOCACHE on macOS); 0, the default, reads
 /// through it. A file system that refuses direct reads gets cached reads.

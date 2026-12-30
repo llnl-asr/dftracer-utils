@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/memory/detail/heap.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -97,8 +98,13 @@ bool park_driver(bool (*ready)(void*), void* arg,
     // that skipped its notify had published.
     g_wake_sent.exchange(false, std::memory_order_acq_rel);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const bool woke = ready(arg) || park.cv.wait_for(lock, timeout) !=
-                                        std::cv_status::timeout;
+    bool woke = true;
+    if (!ready(arg)) {
+        const memory::detail::LentHeap lent;
+        woke = park.cv.wait_for(lock, timeout) != std::cv_status::timeout;
+        // The end of `lent` can wait for a trim, which no waker should.
+        lock.unlock();
+    }
     g_parked_drivers.fetch_sub(1, std::memory_order_relaxed);
     return woke;
 }

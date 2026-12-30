@@ -544,6 +544,55 @@ TEST_CASE("a wait that parks at a full heap ends at a cancel") {
     }
 }
 
+TEST_CASE("a shielded wait ends at a set or a shutdown and at no cancel") {
+    bool set = false;
+    bool parks_first = true;
+    SUBCASE("a set") { set = true; }
+    SUBCASE("a shutdown") {}
+    SUBCASE("a set after a cancel that came first") {
+        set = true;
+        parks_first = false;
+    }
+    dftu_comm_test::QueueExecutor exec;
+    coro::AsyncEvent event;
+    coro::AsyncEvent start;
+    dstd::Optional<bool> result;
+    auto wait = [&]() -> CoroTask<void> {
+        auto begin = start.wait_shielded();
+        const bool started = co_await begin;
+        CHECK(started);
+        auto waiting = event.wait_shielded();
+        result = co_await waiting;
+    };
+    Scope* tasks = nullptr;
+    auto body = [&](Scope& scope) -> CoroTask<void> {
+        tasks = &scope;
+        scope.spawn(wait());
+        co_return;
+    };
+    std::atomic<bool> done{false};
+    dstd::Optional<dstd::Error> error;
+    if (parks_first) start.set();
+    auto driver = dftu_coro_test::drive(coro::with_scope(body), done, error);
+    exec.post(driver.release());
+    exec.run();
+    tasks->request_stop();
+    exec.run();
+    start.set();
+    exec.run();
+    CHECK_FALSE(result.has_value());
+    if (set) {
+        event.set();
+    } else {
+        exec.cancel_all();
+    }
+    exec.run();
+    REQUIRE(result.has_value());
+    CHECK(*result == set);
+    CHECK(done.load());
+    CHECK(exec.parked() == 0);
+}
+
 TEST_CASE("an awaiter destroyed after its post leaves the registry") {
     DestroyAtPost exec;
     coro::AsyncEvent event;

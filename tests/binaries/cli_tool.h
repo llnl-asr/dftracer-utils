@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <scoped_env.h>
 #include <testing_utilities.h>
 
 #include <cstddef>
@@ -284,6 +285,52 @@ inline long first_capture(dftracer::utils::dstd::StringView text,
         return to_number<long>(
             dftracer::utils::dstd::String(m[1].first, m[1].second));
     return -1;
+}
+
+/// The memory the index build of `binary` may take, from the report at its
+/// exit: the lower one of the budget of the build and the budget of the
+/// process. `budget` is DFTRACER_UTILS_MEM_BUDGET, `flags` go after the folder
+/// of a fresh trace.
+inline long index_build_cap(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::CStringView budget,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> flags = {}) {
+    const ScopedEnv report("DFTRACER_UTILS_MEMORY_REPORT", "1");
+    const ScopedEnv process("DFTRACER_UTILS_MEM_BUDGET", budget);
+    OneTrace one(100);
+    flags.insert(flags.begin(),
+                 dftracer::utils::dstd::String(one.env.dir().str()));
+    const auto result = run_tool_result(binary, flags);
+    CAPTURE(result.text);
+    CHECK(result.exit_code == 0);
+    const long cap = first_capture(result.text, "build_cap=([0-9]+)");
+    CHECK(cap > 0);
+    return cap;
+}
+
+/// --memory-budget of `binary` is the budget of its process, whatever
+/// DFTRACER_UTILS_MEM_BUDGET says, and 0 leaves that one as it is. `run` is
+/// what the tool needs beside the folder to build an index.
+inline void check_memory_budget_flag(
+    dftracer::utils::dstd::CStringView binary,
+    dftracer::utils::dstd::StringView tool,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> run = {}) {
+    if (binary.empty()) {
+        MESSAGE(tool << " binary not found, skipping.");
+        return;
+    }
+    const auto with_flag = [&run](dftracer::utils::dstd::StringView flag) {
+        auto args = run;
+        args.push_back("--memory-budget");
+        args.emplace_back(flag);
+        return args;
+    };
+    const long small = index_build_cap(binary, "64MB", run);
+    const long large = index_build_cap(binary, "1GB", run);
+    CHECK(small < large);
+    CHECK(index_build_cap(binary, "64MB", with_flag("1GB")) == large);
+    CHECK(index_build_cap(binary, "1GB", with_flag("64MB")) == small);
+    CHECK(index_build_cap(binary, "64MB", with_flag("0")) == small);
 }
 
 /// The first error in `text` that names `file`, without the time in front of

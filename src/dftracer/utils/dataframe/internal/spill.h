@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <atomic>
 #include <cstdint>
@@ -59,7 +60,10 @@ std::size_t take_bytes(const Series& c, std::size_t n, std::size_t rows);
 /// The gather index a slice or take of a nested column builds for its child
 /// values: 8 B for each value below it, at most.
 std::size_t child_index_bytes(const Series& c);
-/// Buffers for gathering consecutive rows of a decoded run column.
+/// The most that one row of `c` takes made FLAT.
+std::size_t max_row_bytes(const Series& c);
+/// Buffers for gathering consecutive rows of a column. Text counts by what
+/// these rows hold, in any layout.
 std::size_t range_gather_bytes(const Series& c, std::int64_t first,
                                std::int64_t count);
 /// What making the rows [first, first + count) of the nested column `c`, which
@@ -157,6 +161,12 @@ class Writer {
     static dstd::Result<Writer> create();
     dstd::Result<void> write(dstd::Span<const Series> cols, std::int64_t rows);
     dstd::Result<void> close();
+    /// The copies count against `promise`, which must outlive the writes, and
+    /// only what is more is asked for. With none each write asks for them all.
+    void set_promise(const memory::Reservation* promise) noexcept {
+        promise_ = promise;
+    }
+    const memory::Reservation* promise() const noexcept { return promise_; }
     /// The file, for a @ref Reader of what is written so far.
     const dstd::SharedPtr<common::SpillFile>& file() const noexcept {
         return file_;
@@ -167,6 +177,7 @@ class Writer {
     }
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return file_->size(); }
+    std::uint64_t morsel_count() const noexcept { return morsel_count_; }
 
    private:
     explicit Writer(dstd::SharedPtr<common::SpillFile> file)
@@ -175,8 +186,10 @@ class Writer {
     void choose_compression();
 
     dstd::SharedPtr<common::SpillFile> file_;
+    const memory::Reservation* promise_ = nullptr;
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;
+    std::uint64_t morsel_count_ = 0;
     dstd::String blob_;
     dstd::Path folder_;  // that is_compressed_ is for
     bool is_compressed_ = false;
@@ -186,22 +199,24 @@ class Writer {
 /// are made: those bytes and the decompressor.
 std::size_t decompress_bytes(std::size_t stored);
 
-/// The size of the largest morsel a run holds, in its bytes and in the child
-/// index bytes a take of it builds.
+/// The size of the largest morsel a run holds, in its bytes, in the child
+/// index bytes a take of it builds and in its rows.
 struct RunSize {
     std::uint64_t bytes = 0;
     std::uint64_t child_index = 0;
+    std::int64_t rows = 0;
 };
 
 /// The child index bytes a take of all of `cols` builds.
 std::size_t columns_child_index_bytes(dstd::Span<const Series> cols);
 
 /// Writes `cols` (`rows` rows each) to `w` in morsels of at most
-/// `rows_per_morsel` rows (at least 1). Returns the size of the largest morsel
-/// written, or the error of the write.
+/// `rows_per_morsel` rows (at least 1) and `bytes_per_morsel` bytes, or one
+/// row, and of fewer when `w` has a promise and there is no room for more.
+/// Returns the size of the largest morsel written, or the error of the write.
 dstd::Result<RunSize> write_run(Writer& w, dstd::Span<const Series> cols,
-                                std::int64_t rows,
-                                std::int64_t rows_per_morsel);
+                                std::int64_t rows, std::int64_t rows_per_morsel,
+                                std::uint64_t bytes_per_morsel = UINT64_MAX);
 
 /// Reads morsels back from a run file. The max_rows hint is ignored: chunks
 /// come back exactly as written.
@@ -222,9 +237,16 @@ class Reader : public Cursor {
     dstd::Result<void> seek(std::uint64_t pos);
     /// Frees the read buffer, which the next call of next() makes again.
     void drop_buffer() noexcept;
+    /// Whether a morsel is left to read.
+    bool has_next() const noexcept { return pos_ < in_.end(); }
+    /// As @ref Writer::set_promise, for the buffers and columns of a read.
+    void set_promise(const memory::Reservation* promise) noexcept {
+        promise_ = promise;
+    }
 
    private:
     common::SpillFile::Reader in_;
+    const memory::Reservation* promise_ = nullptr;
     std::uint64_t pos_ = 0;
     dstd::UniquePtr<char[]> raw_;
     std::size_t raw_cap_ = 0;

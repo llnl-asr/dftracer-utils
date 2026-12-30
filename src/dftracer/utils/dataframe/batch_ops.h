@@ -111,13 +111,16 @@ dstd::Result<DataFrame> with_column(const DataFrame& b, dstd::StringView name,
 dstd::Result<DataFrame> sort_by(const DataFrame& b, dstd::StringView name,
                                 bool descending, bool nulls_last = true);
 
-/// Sort a run that already has room. Keys point into b.columns.
-dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
-                                       bool descending, bool nulls_last);
+/// Sort a run that already has room. Keys point into b.columns. `rows` gets the
+/// row of `b` that each row of the result was.
+dstd::Result<DataFrame> sort_in_memory(
+    const DataFrame& b, std::size_t at, bool descending, bool nulls_last,
+    dstd::Vector<std::int64_t>* rows = nullptr);
 dstd::Result<DataFrame> sort_in_memory(
     const DataFrame& b, dstd::Vector<const Series*> keys,
     dstd::Span<const std::uint8_t> descending,
-    dstd::Span<const std::uint8_t> nulls_last);
+    dstd::Span<const std::uint8_t> nulls_last,
+    dstd::Vector<std::int64_t>* rows = nullptr);
 
 /// The k rows with the largest (or smallest) values of column `name`, ordered
 /// best-first. A NotFound error if `name` is absent, an InvalidArgument error
@@ -227,11 +230,21 @@ class ConcatPlan {
 dstd::Optional<DataType> concat_type(DataType a, const DataType& b);
 dstd::Result<void> cast_concat(Series& column, const DataType& target);
 
+/// When the dictionaries of the parts of a text column become one.
+enum class JoinLabels : std::uint8_t {
+    Always,
+    /// Only where the rows are many beside the entries. Else the rows become
+    /// views, or flat text in a nested column, so the join costs what the rows
+    /// need and not what the dictionaries hold.
+    OfManyRows,
+};
+
 /// Vertically concatenate columns of the same type into one FLAT column. A
 /// JSON part makes the result JSON, other parts converted by to_json_series.
 /// An InvalidArgument error when the parts do not share a type or the type
 /// cannot be concatenated.
-dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts);
+dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts,
+                                    JoinLabels labels = JoinLabels::Always);
 
 /// @ref concat_columns for parts that are each FLAT: text is joined into one
 /// flat byte buffer, one task per part, in place of 16-byte views.

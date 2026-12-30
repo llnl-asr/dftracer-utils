@@ -5606,6 +5606,10 @@ std::size_t max_row_bytes(const dftu_series& h) {
 }
 }  // namespace
 
+std::size_t max_row_bytes(const Series& c) {
+    return max_row_bytes(*c.handle());
+}
+
 namespace {
 // The FLAT size of every value below `h`, each child joined whole.
 std::size_t children_flat_bytes(const dftu_series& h) {
@@ -5668,6 +5672,12 @@ std::size_t range_gather_bytes(const Series& c, std::int64_t first,
     if (count == 0) return 0;
     const auto rows = static_cast<std::size_t>(count);
     const auto& h = *c.handle();
+    if (h.encoding != Encoding::Flat && byte_text(h.type)) {
+        // The offset, view and index of a row, as in take_bytes, and its text.
+        constexpr std::size_t ROW_INDEX = 8 + 16 + 8;
+        return add_sat(add_sat(mul_sat(rows + 1, ROW_INDEX), (rows + 7) / 8),
+                       range_text(h, first, count));
+    }
     if (h.encoding != Encoding::Flat)
         return take_bytes(c, rows, static_cast<std::size_t>(h.length));
     const auto bitmap = (rows + 7) / 8;

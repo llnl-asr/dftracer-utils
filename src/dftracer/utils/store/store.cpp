@@ -120,37 +120,25 @@ enum class PublishErrc : std::int32_t {
 inline constexpr dstd::ErrorDomain PUBLISH_DOMAIN =
     dstd::make_error_domain("dftracer.utils.store.publish");
 
-/// One row per PublishErrc, in enum order.
 constexpr auto PUBLISH_ERROR_INFOS = [] {
-    using enum PublishErrc;
     using enum dstd::Condition;
-    struct Row {
-        PublishErrc code;
-        dstd::Condition condition;
-        dstd::StringView name;
-    };
-    constexpr Row ROWS[] = {
-        {Conflict, Cancelled, "CONFLICT"},
-        {LockBusy, Timeout, "LOCK_BUSY"},
-        {ViewIncomplete, Timeout, "VIEW_INCOMPLETE"},
-        {RootRetired, NotFound, "ROOT_RETIRED"},
-        {StaleRoot, Io, "STALE_ROOT"},
-        {SourceOpen, InvalidArgument, "SOURCE_OPEN"},
-        {SourceChanged, Cancelled, "SOURCE_CHANGED"},
-        {CrossDevice, Unsupported, "CROSS_DEVICE"},
-        {TreeBusy, Cancelled, "TREE_BUSY"},
-        {ScopeClash, InvalidArgument, "SCOPE_CLASH"},
-    };
-    std::array<dstd::ErrorCodeInfo, std::size(ROWS)> infos{};
-    for (std::size_t i = 0; i < infos.size(); ++i) {
-        infos[i] = {&PUBLISH_DOMAIN, static_cast<std::int32_t>(ROWS[i].code),
-                    ROWS[i].condition, ROWS[i].name};
-    }
-    return infos;
+    return dstd::detail::make_error_table(PUBLISH_DOMAIN,
+                                          {
+                                              {Cancelled, "CONFLICT"},
+                                              {Timeout, "LOCK_BUSY"},
+                                              {Timeout, "VIEW_INCOMPLETE"},
+                                              {NotFound, "ROOT_RETIRED"},
+                                              {Io, "STALE_ROOT"},
+                                              {InvalidArgument, "SOURCE_OPEN"},
+                                              {Cancelled, "SOURCE_CHANGED"},
+                                              {Unsupported, "CROSS_DEVICE"},
+                                              {Cancelled, "TREE_BUSY"},
+                                              {InvalidArgument, "SCOPE_CLASH"},
+                                          });
 }();
 
 constexpr const dstd::ErrorCodeInfo& error_info(PublishErrc code) noexcept {
-    return PUBLISH_ERROR_INFOS[static_cast<std::size_t>(code)];
+    return PUBLISH_ERROR_INFOS[code];
 }
 
 dstd::Error retired_error() {
@@ -1799,6 +1787,10 @@ struct Store::State {
         std::uint64_t generation = 0;
         /// The writer it closes, from the start of the run.
         dstd::SharedPtr<engine::Writer> writer;
+        /// Set when the task of the close stopped and left its writer open: the
+        /// record of the next close of that writer, which has the result of
+        /// this one too. Set before the run leaves `closing`.
+        dstd::SharedPtr<CloseRun> next;
     };
     /// The close that runs now, under the mutex. Set by the first close
     /// before it touches the writer; every other close waits for it.
@@ -1813,6 +1805,34 @@ struct Store::State {
         writer_record->generation = writer_number;
         writer_record->writer = writer;
     }
+    /// Ends the close that owns `run`, whose error is set. Takes the mutex.
+    void end_close(CloseRun& run) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            // A writer that the failed close left on the state gets a record
+            // of its own for its next close. Else the record stays until the
+            // next writer, so the closed writer is freed then or with the
+            // state, not in this close.
+            if (writer == run.writer) {
+                renew_writer_record();
+                if (run.error &&
+                    run.error->is_code(engine::WriterErrc::Stopped)) {
+                    writer->reopen();
+                    run.next = writer_record;
+                }
+            }
+            closing.reset();
+        }
+        run.done.set();
+        fence_probe(internal::FencePoint::CloseRunDone);
+    }
+    /// Waits for the close of `run`, and for the next one while a close left
+    /// its writer open. Passes `joined` before each wait. True when `run` now
+    /// names a close that ended with a result. False when it names the record
+    /// of an open writer that no close took yet.
+    static coro::CoroTask<bool> follow(State& state,
+                                       dstd::SharedPtr<CloseRun>& run,
+                                       internal::FencePoint joined);
     /// Under the mutex: the writers made so far, and the number of the one
     /// on the state. A close covers the writers made before it started.
     std::uint64_t writers_made = 0;
@@ -3236,11 +3256,12 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::commit_task(
     fence_probe(internal::FencePoint::BatchChecked);
     // No fence: a copy this group starts takes its generation at the fenced
     // record that first shows it, as readers see a batch only from then.
-    auto result = writer->commit_group(batches, engine::PlainCopy::Deferred);
-    while (!result && result.error().is_code(engine::WriterErrc::Busy)) {
-        co_await writer->space();
-        result = writer->commit_group(batches, engine::PlainCopy::Deferred);
-    }
+    const auto commit = [&writer, batches](engine::Writer::ByteClaim* claim) {
+        return writer->commit_group(batches, engine::PlainCopy::Deferred, {},
+                                    claim);
+    };
+    auto committing = writer->retry_busy(commit);
+    auto result = co_await committing;
     self->bump_version();
     co_return result;
 }
@@ -3264,11 +3285,11 @@ Store::State::plain_fenced_task(dstd::SharedPtr<State> self,
     if (specs.size() != group.size()) co_return invalid_error();
     // The sort, the big values and the byte charge come before the fence.
     const dstd::Span<const Batch> batches(group.data(), group.size());
-    auto built = writer->prepare_group(batches);
-    while (!built && built.error().is_code(engine::WriterErrc::Busy)) {
-        co_await writer->space();
-        built = writer->prepare_group(batches);
-    }
+    const auto prepare = [&writer, batches](engine::Writer::ByteClaim* claim) {
+        return writer->prepare_group(batches, claim);
+    };
+    auto preparing = writer->retry_busy(prepare);
+    auto built = co_await preparing;
     if (!built) co_return dstd::Unexpected<dstd::Error>(built.error());
     // The data queued so far is written and synced outside the fence, so
     // the fence records it with this group and syncs none of it.
@@ -3584,51 +3605,75 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::flush_task(
     if (self->forked()) {
         co_return dstd::Unexpected<dstd::Error>(forked_handle_error());
     }
-    dstd::SharedPtr<engine::Writer> writer;
     dstd::SharedPtr<CloseRun> record;
     for (;;) {
-        dstd::SharedPtr<CloseRun> run;
+        bool closing = false;
         {
-            // The writer, its record and the close are read together, so a
+            // The record of the writer and the close are read together, so a
             // close cannot start between the reads.
             std::lock_guard<std::mutex> lock(self->mutex);
-            writer = self->writer;
-            record = self->writer_record;
-            if (!writer || (record && record->writer != writer)) record.reset();
-            run = self->closing;
+            closing = self->closing != nullptr;
+            if (closing) {
+                record = self->closing;
+            } else if (self->writer) {
+                record = self->writer_record;
+            } else {
+                record.reset();
+            }
         }
         fence_probe(internal::FencePoint::FlushTook);
-        if (!run) break;
+        if (!record) co_return dstd::Expected<void, dstd::Error>{};
+        if (!closing) break;
         // A close that runs owns the last records of its writer and their
         // sync, whichever writer the state holds now: the batches of this
         // flush are durable once it ends.
-        fence_probe(internal::FencePoint::FlushJoined);
-        auto waiting = run->done.wait();
-        co_await waiting;
-        if (run->error) co_return dstd::Unexpected<dstd::Error>(*run->error);
+        auto following =
+            follow(*self, record, internal::FencePoint::FlushJoined);
+        const bool ended = co_await following;
+        if (!ended) break;
+        if (record->error) {
+            co_return dstd::Unexpected<dstd::Error>(*record->error);
+        }
         // A batch committed after the close took the writer went to the
         // next writer, which this flush covers too.
     }
-    if (!writer) co_return dstd::Expected<void, dstd::Error>{};
-    auto flushing = flush_writer(*self, writer);
-    auto flushed = co_await flushing;
-    // On every exit the flush ends after a close that took its writer
-    // meanwhile: that close owns the last records and their sync, and its
-    // error is the flush's.
-    bool claimed = false;
-    if (record) {
-        std::lock_guard<std::mutex> lock(self->mutex);
-        claimed = record->claimed;
+    for (;;) {
+        auto flushing = flush_writer(*self, record->writer);
+        auto flushed = co_await flushing;
+        const bool was_closed =
+            !flushed && flushed.error().is_code(engine::WriterErrc::Closed);
+        // On every exit the flush ends after a close that took its writer
+        // meanwhile: that close owns the last records and their sync, and its
+        // error is the flush's.
+        auto following =
+            follow(*self, record, internal::FencePoint::FlushJoined);
+        const bool ended = co_await following;
+        if (ended && record->error) {
+            co_return dstd::Unexpected<dstd::Error>(*record->error);
+        }
+        if (!was_closed) co_return flushed;
+        if (ended) co_return dstd::Expected<void, dstd::Error>{};
+        // The close that refused this flush stopped, and the writer is open.
     }
-    if (!claimed) co_return flushed;
-    fence_probe(internal::FencePoint::FlushJoined);
-    auto joining = record->done.wait();
-    co_await joining;
-    if (record->error) co_return dstd::Unexpected<dstd::Error>(*record->error);
-    if (!flushed && flushed.error().is_code(engine::WriterErrc::Closed)) {
-        co_return dstd::Expected<void, dstd::Error>{};
+}
+
+coro::CoroTask<bool> Store::State::follow(State& state,
+                                          dstd::SharedPtr<CloseRun>& run,
+                                          internal::FencePoint joined) {
+    for (;;) {
+        bool claimed = false;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            claimed = run->claimed;
+        }
+        if (!claimed) co_return false;
+        fence_probe(joined);
+        auto waiting = run->done.wait();
+        co_await waiting;
+        if (!run->next) co_return true;
+        dstd::SharedPtr<CloseRun> next = run->next;
+        run = std::move(next);
     }
-    co_return flushed;
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::flush_writer(
@@ -3684,70 +3729,48 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::close_fenced(
     };
     // The close that ran when this one started closes a writer of its
     // scope, so its outcome is this close's, also once it left the state.
-    if (scope.run) {
-        fence_probe(internal::FencePoint::CloseWait);
-        auto waiting = scope.run->done.wait();
-        co_await waiting;
-        take(*scope.run);
-        if (discard_failed && scope.run->error) {
-            fence_probe(internal::FencePoint::CloseDiscard);
-            auto discarding = discard_task(state, scope.run->writer);
-            (co_await discarding).discard();
-        }
-        if (scope.run->generation >= seen) co_return first;
-    }
+    dstd::SharedPtr<CloseRun> run = std::move(scope.run);
     for (;;) {
-        dstd::SharedPtr<CloseRun> run;
-        dstd::SharedPtr<engine::Writer> writer;
         bool owner = false;
         {
             std::lock_guard<std::mutex> lock(state.mutex);
-            if (state.closing) {
+            if (!run && state.closing) {
                 // The close of a writer made after this close started is not
                 // its own, and closes run one at a time, so every writer of
                 // this scope was closed before it.
                 if (state.closing->generation > seen) co_return first;
                 run = state.closing;
-            } else {
+            } else if (!run) {
                 // A writer made after this close started is not its own.
                 if (!state.writer || state.writer_number > seen) {
                     co_return first;
                 }
-                if (!state.writer_record ||
-                    state.writer_record->writer != state.writer ||
-                    state.writer_record->claimed) {
-                    state.renew_writer_record();
-                }
                 run = state.writer_record;
+            }
+            // A record that no close took is the one of the writer on the
+            // state, and then no close runs.
+            if (!run->claimed) {
                 run->claimed = true;
                 state.closing = run;
-                writer = state.writer;
                 owner = true;
             }
         }
         if (owner) {
-            auto closing = close_owned(state, std::move(writer));
+            // Holds when the task stops at a wait.
+            run->error.emplace(engine::WriterErrc::Stopped,
+                               "store: the close was stopped");
+            const auto ending = dstd::defer([&] { state.end_close(*run); });
+            auto closing = close_owned(state, run->writer);
             auto result = co_await closing;
             // The outcome is set before the run leaves the state, so a close
             // that took the run as its own reads it.
+            run->error.reset();
             if (!result) run->error = result.error();
-            {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                state.closing.reset();
-                // A writer that the failed close left on the state gets a
-                // record of its own for its next close. Else the record
-                // stays until the next writer, so the closed writer is freed
-                // then or with the state, not in this close.
-                if (state.writer_record == run && state.writer == run->writer) {
-                    state.renew_writer_record();
-                }
-            }
-            run->done.set();
-            fence_probe(internal::FencePoint::CloseRunDone);
         } else {
-            fence_probe(internal::FencePoint::CloseWait);
-            auto waiting = run->done.wait();
-            co_await waiting;
+            auto following =
+                follow(state, run, internal::FencePoint::CloseWait);
+            const bool ended = co_await following;
+            if (!ended) continue;
         }
         take(*run);
         if (discard_failed && run->error) {
@@ -3759,6 +3782,7 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::close_fenced(
         // Only a writer of this close that came after the one it closed is
         // left to close.
         if (run->generation >= seen) co_return first;
+        run.reset();
     }
 }
 
@@ -3768,12 +3792,17 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::close_owned(
     // latches, and the close reports it.
     auto settling = writer->settle();
     auto settled = co_await settling;
-    settled.discard();
+    const auto was_stopped = [](const dstd::Expected<void, dstd::Error>& done) {
+        return !done && done.error().is_code(engine::WriterErrc::Stopped);
+    };
+    if (was_stopped(settled)) co_return settled;
     fence_probe(internal::FencePoint::CloseSettled);
     // New commits stop, admitted ones land and the data is sealed and synced
     // outside the fence, so the fence holds only the last record.
     auto preparing = writer->close_prepare();
     auto prepared = co_await preparing;
+    // The writer is open again, for the next close.
+    if (was_stopped(prepared)) co_return prepared;
     if (!prepared) {
         // The data is not on disk, so no record may name it: the committer
         // stops before the data file closes with no footer.
@@ -3839,6 +3868,7 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::close_owned(
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::discard_task(
     State& state, dstd::SharedPtr<engine::Writer> writer) {
+    dstd::SharedPtr<CloseRun> record;
     {
         // Only that writer, and only while the state still holds it.
         std::lock_guard<std::mutex> lock(state.mutex);
@@ -3846,7 +3876,16 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Store::State::discard_task(
             co_return dstd::Expected<void, dstd::Error>{};
         }
         state.writer.reset();
+        // No close takes this record now, so a task that holds it gets its
+        // result here.
+        if (!state.writer_record->claimed) {
+            record = state.writer_record;
+            record->claimed = true;
+            record->error.emplace(dstd::Condition::Cancelled,
+                                  "store: the writer was discarded");
+        }
     }
+    if (record) record->done.set();
     state.move_epoch();
     auto discarding = writer->discard();
     co_return co_await discarding;

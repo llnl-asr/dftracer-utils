@@ -565,6 +565,21 @@ Document& Document::operator=(Document&&) noexcept = default;
 
 namespace {
 
+// Copies the line to the private buffer, with the padding after it.
+void copy_line(detail::DocumentState& st, dstd::StringView line) {
+    const std::size_t size = line.size() + simdjson::SIMDJSON_PADDING;
+    if (st.buffer.capacity() < size) {
+        // At its size, and with no copy of the line before.
+        st.buffer = dstd::String();
+        st.buffer.reserve(size);
+    }
+    st.buffer.assign(line.data() ? line.data() : "", line.size());
+    st.buffer.resize(size);
+    st.text = st.buffer.data();
+    st.length = line.size();
+    st.capacity = size;
+}
+
 dstd::Result<Value> open_line(detail::DocumentState& st) {
     st.strings.clear();
     st.broken = false;
@@ -572,12 +587,8 @@ dstd::Result<Value> open_line(detail::DocumentState& st) {
     OnDemand root;
     simdjson::error_code code = open_document(st, root);
     if (detail::is_repairable(code)) {
-        if (st.text != st.buffer.data()) {
-            st.buffer.assign(st.text, st.length);
-            st.buffer.resize(st.length + simdjson::SIMDJSON_PADDING);
-            st.text = st.buffer.data();
-            st.capacity = st.buffer.size();
-        }
+        if (st.text != st.buffer.data())
+            copy_line(st, dstd::StringView(st.text, st.length));
         detail::repair_line(st.buffer.data(), st.length);
         code = open_document(st, root);
     }
@@ -591,11 +602,7 @@ dstd::Result<Value> open_line(detail::DocumentState& st) {
 
 dstd::Result<Value> Document::parse(dstd::StringView line) {
     detail::DocumentState& st = *state_;
-    st.buffer.assign(line.data() ? line.data() : "", line.size());
-    st.buffer.resize(line.size() + simdjson::SIMDJSON_PADDING);
-    st.text = st.buffer.data();
-    st.length = line.size();
-    st.capacity = st.buffer.size();
+    copy_line(st, line);
     return open_line(st);
 }
 

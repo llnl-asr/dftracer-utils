@@ -179,7 +179,10 @@ class FileCompressorUtility {
         for (;;) {
             auto chunk = co_await gen.next();
             if (!chunk) break;
-            if (!*chunk) co_return chunk->error();
+            if (!*chunk) {
+                auto aborting = writer.abort(chunk->error());
+                co_return co_await std::move(aborting);
+            }
             dstd::StringView block((*chunk)->as<char>(), (*chunk)->size());
             const auto nl = block.rfind('\n');
             if (nl == dstd::StringView::npos) {

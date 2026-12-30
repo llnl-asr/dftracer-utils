@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/shutdown.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/index/build/parser_cache.h>
@@ -183,10 +184,10 @@ void KeptParser::make_way() {
 
 void KeptParser::record() {
     const auto now_bytes = static_cast<std::int64_t>(
-        dom_parser_bytes(parser.capacity()) +
-        (document
-             ? document_bytes(document->capacity()) + document->text_bytes()
-             : 0));
+        json::dom_parser_bytes(parser.capacity()) +
+        (document ? json::on_demand_parser_bytes(document->capacity()) +
+                        document->text_bytes()
+                  : 0));
     if (user_) user_->count_outside(now_bytes - counted_);
     counted_ = now_bytes;
 #if DFTRACER_UTILS_TEST_PROBES

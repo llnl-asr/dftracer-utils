@@ -537,3 +537,52 @@ def test_a_lazy_plan_beside_a_large_frame_gives_the_answer_or_memory_error(threa
     for mib in (16, 16.4, 16.6, 16.8, 17, 17.4, 40):
         last = _run(_BESIDE_A_FRAME, mib, threads)
         assert last == want or (mib < 40 and last.startswith("MemoryError")), (mib, last)
+
+
+# A write to a file. A refusal of memory leaves no file and no temporary file.
+_WRITE = """
+import os, sys, tempfile
+import numpy as np
+from dftracer.utils import DataFrame, TraceWriteOptions
+from dftracer.utils.trace import TraceWriter
+made = tempfile.TemporaryDirectory(prefix="dftu-cap-write-")
+folder = made.name
+out = folder + "/out.pfw.gz"
+n = 300_000
+rng = np.random.default_rng(7)
+# A control character takes six bytes in the file.
+u = [f"{x:016x}" + "\\x01" * 40 for x in rng.integers(0, 1 << 60, n)]
+options = TraceWriteOptions(level=1, member_size=32 << 20, build_index=False)
+try:
+    f = DataFrame({"k": rng.permutation(n), "u": u})
+    WRITE
+except MemoryError as e:
+    print("MemoryError", len(os.listdir(folder)), e)
+else:
+    del f
+    print("OK", os.path.getsize(out) > n)
+"""
+_WRITES = {
+    "table": 'f.write_table(out, name="t", options=options)',
+    "group-by": 'f.lazy().group_by("u", "sum:k").sink_table(out, name="t", options=options)',
+    "trace": """
+    with TraceWriter(out, level=1) as w:
+        for i in range(n):
+            w.write_event("read", "POSIX", i, 1, args={"u": u[i]})
+        w.write_raw("x" * (40 << 20) + "\\n")
+""",
+}
+
+
+@pytest.mark.parametrize("shape", list(_WRITES))
+def test_a_write_past_the_hard_cap_gives_the_file_or_a_memory_error(shape):
+    script = _WRITE.replace("WRITE", _WRITES[shape])
+    ends = [_run(script, mib, "8") for mib in (32, 40, 48, 64, 96, 128, 512)]
+    refused = [end for end in ends if end.startswith("MemoryError")]
+    assert refused, ends
+    assert all(end.startswith("MemoryError 0 ") and "bytes" in end for end in refused), refused
+    assert [end for end in ends if end not in refused].count("OK True") == len(ends) - len(refused)
+    assert ends[-1] == "OK True"
+    # A budget alone refuses no write.
+    budget = str(48 << 20)
+    assert _run(script, 512, "8", DFTRACER_UTILS_MEM_BUDGET=budget) == "OK True"

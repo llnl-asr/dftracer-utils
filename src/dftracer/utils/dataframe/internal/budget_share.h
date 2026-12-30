@@ -20,8 +20,8 @@ inline constexpr std::uint64_t SPOOL = 4;
 /// A chunk, an output batch or a table sized from the budget, such as a
 /// window chunk or the groups of a hash pass.
 inline constexpr std::uint64_t CHUNK = 4;
-/// A sort run is cut at this fraction of the budget: sorting holds the rows,
-/// their sorted copy and the permutation at once.
+/// The budget of a sort inside a pass over a column, whose lanes and sorters
+/// hold the rest.
 inline constexpr std::uint64_t SORT_RUN = 4;
 /// Each of two external sorts that run at once, the merge of one feeding the
 /// runs of the other.

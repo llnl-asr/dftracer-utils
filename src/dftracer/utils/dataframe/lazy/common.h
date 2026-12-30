@@ -24,6 +24,7 @@
 #include <dftracer/utils/dataframe/internal/fingerprint.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/name_cache.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
@@ -1570,7 +1571,8 @@ class InMemoryCursor : public Cursor {
 
     // Under the hard cap each column slices once. The room for what a slice
     // allocates is asked first, then the room for the columns that cannot
-    // slice in place, such as nested ones, which a take copies.
+    // slice in place, such as nested ones, which a take copies. A plan cannot
+    // go on without them, so a budget that its steps have filled refuses none.
     dstd::Result<void> slice_capped(std::int64_t len,
                                     dstd::Vector<Series>& cols) const {
         using dstd::bits::add_sat;
@@ -1579,8 +1581,8 @@ class InMemoryCursor : public Cursor {
         for (const Series& c : columns)
             slices =
                 add_sat(slices, slice_repack_bytes(*c.handle(), off_, len));
-        memory::Reservation room =
-            memory::detail::current_pool().try_reserve(slices);
+        const memory::Reservation none;
+        auto room = room_beside(&none, slices);
         if (!room) return no_slice_room(slices);
         cols.reserve(columns.size());
         std::size_t need = 0;
@@ -1590,12 +1592,12 @@ class InMemoryCursor : public Cursor {
                 need = add_sat(need, spill::range_gather_bytes(c, off_, len));
             cols.push_back(view ? Series(view) : Series());
         }
-        room.release();
+        room.reset();
         if (need == 0) return {};
         // The take's row index, built once for every copied column.
         need = add_sat(need, dstd::bits::mul_sat(static_cast<std::size_t>(len),
                                                  sizeof(std::int64_t)));
-        room = memory::detail::current_pool().try_reserve(need);
+        room = room_beside(&none, need);
         if (!room) return no_slice_room(need);
         dstd::Vector<std::int64_t> indices;
         indices.reserve(static_cast<std::size_t>(len));

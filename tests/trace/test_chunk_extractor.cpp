@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <cap_sweep.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -113,6 +114,27 @@ TEST_SUITE("ChunkExtractor") {
             chunk_events += chunk.events_written;
         }
         CHECK(chunk_events == output.events);
+    }
+
+    TEST_CASE("ChunkExtractor - A read error leaves no chunk file") {
+        TestEnvironment env(100);
+        const dstd::Path file = env.create_dft_test_gzip_file(200000);
+        dstd::String bytes = ok(dstd::fs::read_file(file));
+        bytes += "junk";
+        const dstd::Path broken = env.dir() / "broken.pfw.gz";
+        ok(dstd::fs::write_file(broken, bytes));
+        const dstd::Path out = env.dir() / "out";
+
+        ChunkExtractorUtility extractor;
+        const auto output =
+            ok(extractor(ChunkExtractorUtilityInput::from_files(0, {broken})
+                             .with_output_dir(out)
+                             .with_app_name("test")
+                             .with_compression(true))
+                   .get());
+        CHECK_FALSE(output.success);
+        // Gone when the call returns, not some time later.
+        CHECK(cap_sweep::entry_count(out) == 0);
     }
 
     TEST_CASE("ChunkExtractor - Reads files in order into one writer") {

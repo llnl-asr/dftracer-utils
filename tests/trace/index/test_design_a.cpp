@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -24,7 +25,9 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
+#include <runtime/cap_wait.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/build_batch_helpers.h>
 
@@ -132,6 +135,53 @@ void check_same(const Dump& a, const Dump& b, dstd::StringView what) {
         }
     }
 }
+
+using trace::index::build::FileAdmission;
+
+constexpr std::size_t MEMORY = std::size_t{32} << 20;
+constexpr std::uint64_t SMALL_FILE = std::uint64_t{1} << 20;
+// It holds nearly all of any budget.
+constexpr std::uint64_t LARGE_FILE = std::uint64_t{64} << 30;
+
+// A process budget of MEMORY bytes that others hold nearly all of.
+struct FullBudget {
+    ConfigGuard guard{config()};
+    memory::Reservation others =
+        memory::detail::Manager::get().root().try_reserve(MEMORY -
+                                                          (MEMORY >> 4));
+
+    FullBudget() { REQUIRE(others); }
+    static memory::Config config() {
+        memory::Config c;
+        c.budget = MEMORY;
+        return c;
+    }
+};
+
+// Files that ask one after the other on a runtime of one thread.
+struct Waiting {
+    explicit Waiting(FileAdmission& a) : admission(a) {}
+
+    FileAdmission& admission;
+    std::atomic<int> started{0};
+    dstd::Vector<int> order;
+
+    // Notes `id` once the file is in.
+    coro::CoroTask<void> file(std::uint64_t plaintext, int id) {
+        started.fetch_add(1);
+        auto admitting = admission.admit(plaintext);
+        const auto ticket = co_await std::move(admitting);
+        order.push_back(ticket ? id : -id);
+    }
+
+    TaskHandle start(Runtime& rt, std::uint64_t plaintext, int id) {
+        const int before = started.load();
+        auto task = rt.submit(file(plaintext, id));
+        REQUIRE(cap_wait::until([&] { return started.load() > before; }));
+        dftu_utils_test::settle(rt);
+        return task;
+    }
+};
 
 }  // namespace
 
@@ -526,6 +576,118 @@ TEST_SUITE("FileCharge") {
                 build->cap() /
                     common::constants::file_admission::PIECE_ROOM_DIVISOR);
         CHECK(build->mark() == build->cap() - pieces - window);
+    }
+
+    TEST_CASE("a file does not wait for a budget that others keep") {
+        const FullBudget others;
+        FileAdmission admission(MEMORY, 1, 0, 1);
+        auto admitting = dftracer::utils::default_runtime().submit(
+            admission.admit(SMALL_FILE));
+        CHECK(cap_wait::until([&] { return admitting.done(); },
+                              std::chrono::seconds(5)));
+        CHECK(dftu_utils_test::ok(admitting.get()).elastic_bytes() > 0);
+    }
+
+    TEST_CASE("a file past the budget still meets the hard limit") {
+        memory::Config config;
+        config.budget = 1024 * cap_wait::MIB;
+        const ConfigGuard guard(config);
+        const memory::Reservation others =
+            memory::detail::Manager::get().root().try_reserve(1023 *
+                                                              cap_wait::MIB);
+        REQUIRE(others);
+        FileAdmission admission(config.budget, 1, 0, 1);
+        REQUIRE(FileAdmission::estimate(SMALL_FILE).total > cap_wait::MIB);
+        const cap_wait::CapRoom cap(cap_wait::MIB);
+        const auto refused = dftracer::utils::default_runtime()
+                                 .submit(admission.admit(SMALL_FILE))
+                                 .get();
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().is_code(common::ErrorCode::MemoryBudgetExceeded));
+        CHECK(admission.max_in_flight() == 0);
+    }
+
+    TEST_CASE("files come in as they asked when a ticket goes back") {
+        Runtime rt(1);
+        FileAdmission admission(BUDGET, 4, 0, 4);
+        Waiting files(admission);
+        auto first =
+            dftu_utils_test::ok(rt.submit(admission.admit(LARGE_FILE)).get());
+        // The second large file does not fit beside the first. The small one
+        // does, and waits behind it all the same.
+        auto large = files.start(rt, LARGE_FILE, 1);
+        auto small = files.start(rt, SMALL_FILE, 2);
+        CHECK(files.order.empty());
+        first = {};
+        CHECK(cap_wait::until([&] { return large.done() && small.done(); },
+                              std::chrono::seconds(10)));
+        dftu_utils_test::ok(large.get());
+        dftu_utils_test::ok(small.get());
+        CHECK(files.order == dstd::Vector<int>{1, 2});
+    }
+
+    TEST_CASE("a stop ends the files that wait and keeps no turn") {
+        for (const bool shutdown : {false, true}) {
+            CAPTURE(shutdown);
+            FileAdmission admission(BUDGET, 4, 0, 4);
+            auto first =
+                dftu_utils_test::ok(dftracer::utils::default_runtime()
+                                        .submit(admission.admit(LARGE_FILE))
+                                        .get());
+            Waiting files(admission);
+            Runtime rt(1);
+            std::atomic<coro::Scope*> scope{nullptr};
+            // The first file waits for a ticket and the second for its turn.
+            const auto body = [&](coro::Scope& s) -> coro::CoroTask<void> {
+                s.spawn(files.file(LARGE_FILE, 1));
+                s.spawn(files.file(LARGE_FILE, 2));
+                scope.store(&s);
+                co_return;
+            };
+            auto running = rt.submit(coro::with_scope(body));
+            REQUIRE(cap_wait::until([&] { return files.started.load() == 2; }));
+            dftu_utils_test::settle(rt);
+            CHECK_FALSE(running.done());
+            if (shutdown)
+                rt.shutdown();
+            else
+                scope.load()->request_stop();
+            REQUIRE(cap_wait::until([&] { return running.done(); },
+                                    std::chrono::seconds(10)));
+            CHECK(files.order.empty());
+
+            first = {};
+            auto next = dftracer::utils::default_runtime().submit(
+                admission.admit(LARGE_FILE));
+            CHECK(cap_wait::until([&] { return next.done(); },
+                                  std::chrono::seconds(10)));
+            CHECK(dftu_utils_test::ok(next.get()).charge());
+        }
+    }
+
+    TEST_CASE("one file at a time goes past a budget that others keep") {
+        constexpr int FILES = 8;
+        const FullBudget others;
+        FileAdmission admission(MEMORY, FILES, 0, FILES);
+        std::atomic<int> now{0};
+        std::atomic<int> most{0};
+        const auto file = [&]() -> coro::CoroTask<void> {
+            auto admitting = admission.admit(SMALL_FILE);
+            const auto ticket = co_await std::move(admitting);
+            REQUIRE(ticket.has_value());
+            const int count = now.fetch_add(1) + 1;
+            int seen = most.load();
+            while (count > seen && !most.compare_exchange_weak(seen, count)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            now.fetch_sub(1);
+        };
+        Runtime rt(FILES);
+        dstd::Vector<TaskHandle> tasks;
+        for (int i = 0; i < FILES; ++i) tasks.push_back(rt.submit(file()));
+        for (auto& task : tasks) dftu_utils_test::ok(task.get());
+        CHECK(most.load() == 1);
+        CHECK(admission.max_in_flight() == 1);
     }
 }
 

@@ -155,19 +155,21 @@ inline bool is_busy(const dstd::Error& error) {
     return error.is_code(engine::WriterErrc::Busy);
 }
 
-/// The commit of one batch with the retry the writer documents. The attempts
-/// are bounded so a writer that never makes progress fails the test.
+/// The commit of one batch, tried again while it is Busy. The attempts are
+/// bounded so a writer that never makes progress fails the test.
 inline coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_retrying(
     engine::Writer& writer, Batch batch, int attempts) {
-    for (int attempt = 0; attempt < attempts; ++attempt) {
-        auto committed = writer.commit(std::move(batch));
-        if (committed.has_value() || !is_busy(committed.error())) {
-            co_return committed;
+    const auto commit = [&](engine::Writer::ByteClaim* claim)
+        -> dstd::Expected<void, dstd::Error> {
+        if (attempts-- == 0) {
+            return dstd::Unexpected<dstd::Error>(dstd::Error(
+                dstd::Condition::Timeout, "the writer made no progress"));
         }
-        co_await writer.space();
-    }
-    co_return dstd::Unexpected<dstd::Error>(
-        dstd::Error(engine::WriterErrc::Busy, "the writer made no progress"));
+        return writer.commit(std::move(batch), engine::PlainCopy::JoinOrStart,
+                             0, claim);
+    };
+    auto committing = writer.retry_busy(commit);
+    co_return co_await committing;
 }
 
 inline auto add_ns(engine::Writer& writer, const NamespaceSpec& spec) {

@@ -413,65 +413,20 @@ void ExtentWriter::begin_write() {
     ++in_flight_;
 }
 
-/// Suspends the calling coroutine while an extent write is in flight. The last
-/// completion resumes it through the executor it waits on, which it parks on
-/// so that a coro::RunLoop driving it knows a wake-up is still to come. Queued
-/// under the lock the check takes, so a completion that lands first is not
-/// lost.
-struct ExtentWriter::IdleWait {
-    ExtentWriter& writer;
-    std::coroutine_handle<> handle;
-    coro::detail::ParkNode park;
-
-    bool await_ready() const {
-        std::lock_guard<std::mutex> lock(writer.idle_mutex_);
-        return writer.in_flight_ == 0;
-    }
-
-    bool await_suspend(std::coroutine_handle<> awaiting) {
-        std::lock_guard<std::mutex> lock(writer.idle_mutex_);
-        if (writer.in_flight_ == 0) return false;
-        handle = awaiting;
-        coro::Executor* executor = coro::Executor::current();
-        if (executor == nullptr) executor = &writer.executor_;
-        writer.idle_waiters_.push_back(this);
-        coro::detail::ParkOwnerScope no_owner({});
-        park.park(executor, this, &IdleWait::ignore_cancel);
-        return true;
-    }
-
-    // The write in flight finishes and resumes the waiter on its own.
-    static bool ignore_cancel(void*) noexcept { return false; }
-
-    dstd::Expected<void, dstd::Error> await_resume() {
-        park.leave();
-        if (writer.failed()) {
-            return dstd::Unexpected<dstd::Error>(writer.error());
-        }
-        return {};
-    }
-};
-
 void ExtentWriter::release_in_flight() {
-    dstd::Vector<dstd::Pair<coro::Executor*, std::coroutine_handle<>>> waiters;
+    WaitRound::Event idle;
     {
         std::lock_guard<std::mutex> lock(idle_mutex_);
         --in_flight_;
         // Under the lock, so wait_idle() cannot observe the zero count, return
         // and let the writer be destroyed while this notify is still running.
         if (in_flight_ == 0) {
-            waiters.reserve(idle_waiters_.size());
-            for (IdleWait* waiter : idle_waiters_) {
-                waiters.emplace_back(waiter->park.executor, waiter->handle);
-            }
-            idle_waiters_.clear();
+            idle = idle_round_.end();
             if (on_idle_ != nullptr) on_idle_(on_written_context_);
         }
         idle_cv_.notify_all();
     }
-    for (const auto& [executor, handle] : waiters) {
-        coro::resume_continuation(executor, handle);
-    }
+    if (idle) idle->set();
 }
 
 void ExtentWriter::submit(PendingWrite* pending) {
@@ -527,6 +482,7 @@ void ExtentWriter::start_extent_write(OpenExtent* extent) {
     const std::uint64_t state = extent->state.load(std::memory_order_acquire);
     const std::uint32_t used =
         static_cast<std::uint32_t>(state & OPEN_EXTENT_BUMP_MASK);
+    open_bytes_.fetch_sub(used, std::memory_order_relaxed);
     if (used == 0) {
         retire(extent);
         release_in_flight();
@@ -704,6 +660,7 @@ dstd::Expected<void, dstd::Error> ExtentWriter::append_group(
             if (extent->state.compare_exchange_weak(
                     state, state + reserved, std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
+                open_bytes_.fetch_add(total, std::memory_order_relaxed);
                 std::uint32_t offset = static_cast<std::uint32_t>(used);
                 std::uint64_t at = claimed;
                 for (AppendSegment& member : group) {
@@ -770,10 +727,15 @@ dstd::Expected<void, dstd::Error> ExtentWriter::wait_idle() {
     return {};
 }
 
-coro::CoroTask<dstd::Expected<void, dstd::Error>>
-ExtentWriter::wait_idle_async() {
-    IdleWait idle{*this, {}, {}};
-    co_return co_await idle;
+coro::CoroTask<bool> ExtentWriter::wait_idle_async() {
+    WaitRound::Event idle;
+    {
+        std::lock_guard<std::mutex> lock(idle_mutex_);
+        if (in_flight_ != 0) idle = idle_round_.join();
+    }
+    if (!idle) co_return true;
+    auto waiting = idle->wait_shielded();
+    co_return co_await waiting;
 }
 
 bool ExtentWriterTestHook::seal_in_place(ExtentWriter& writer,

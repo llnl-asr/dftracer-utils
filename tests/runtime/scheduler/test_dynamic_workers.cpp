@@ -403,8 +403,8 @@ TEST_SUITE("DynamicWorkers") {
         take_idle_pages_of(4, Hold::Busy);
     }
 
-    // Only its own thread may purge a heap, so a request at a full cap waits
-    // for the workers to do it.
+    // A parked worker lends its heap. Only a busy one purges its own, so a
+    // request at a full cap waits for that.
     TEST_CASE("a request at a full cap takes the idle pages of workers") {
         if (memory::config().backend != memory::Backend::PageHeap) return;
         constexpr int LIMIT_MS = 60'000;

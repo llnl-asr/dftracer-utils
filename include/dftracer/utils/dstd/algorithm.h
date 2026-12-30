@@ -30,6 +30,14 @@ It lower_bound(It first, It last, const T& value, Compare comp = {}) {
     return std::lower_bound(first, last, value, comp);
 }
 
+/// stable_sort takes no buffer for this many elements or fewer.
+inline constexpr std::size_t STABLE_SORT_RUN = 32;
+
+/// The most elements in the merge buffer of a stable_sort of @p count elements.
+constexpr std::size_t stable_sort_buffer(std::size_t count) {
+    return count > STABLE_SORT_RUN ? count / 2 : 0;
+}
+
 /// Sorts [first, last) and keeps the order of equal elements, as
 /// std::stable_sort does. Its merge buffer comes from memory::detail::allocate,
 /// where std::stable_sort takes one from operator new.
@@ -37,7 +45,7 @@ template <class It, class Compare = std::less<>>
 void stable_sort(It first, It last, Compare comp = {}) {
     using T = typename std::iterator_traits<It>::value_type;
     using Diff = typename std::iterator_traits<It>::difference_type;
-    constexpr Diff RUN = 32;
+    constexpr Diff RUN = STABLE_SORT_RUN;
     const Diff n = last - first;
     if (n < 2) return;
     for (Diff lo = 0; lo < n; lo += RUN) {
@@ -51,26 +59,42 @@ void stable_sort(It first, It last, Compare comp = {}) {
         }
     }
     if (n <= RUN) return;
-    Vector<T> left;
-    left.reserve(static_cast<std::size_t>(n / 2 + RUN));
+    // Holds the shorter side of a merge.
+    Vector<T> side;
     for (Diff width = RUN; width < n; width *= 2) {
         for (Diff lo = 0; lo + width < n; lo += 2 * width) {
             const Diff mid = lo + width;
             const Diff hi = std::min(lo + 2 * width, n);
             if (!comp(first[mid], first[mid - 1])) continue;
-            left.clear();
-            std::move(first + lo, first + mid, std::back_inserter(left));
+            side.reserve(stable_sort_buffer(static_cast<std::size_t>(n)));
+            side.clear();
+            if (hi - mid < width) {
+                std::move(first + mid, first + hi, std::back_inserter(side));
+                std::size_t j = side.size();
+                Diff i = mid;
+                Diff k = hi;
+                while (j > 0 && i > lo) {
+                    if (comp(side[j - 1], first[i - 1])) {
+                        first[--k] = std::move(first[--i]);
+                    } else {
+                        first[--k] = std::move(side[--j]);
+                    }
+                }
+                while (j > 0) first[--k] = std::move(side[--j]);
+                continue;
+            }
+            std::move(first + lo, first + mid, std::back_inserter(side));
             std::size_t i = 0;
             Diff j = mid;
             Diff k = lo;
-            while (i < left.size() && j < hi) {
-                if (comp(first[j], left[i])) {
+            while (i < side.size() && j < hi) {
+                if (comp(first[j], side[i])) {
                     first[k++] = std::move(first[j++]);
                 } else {
-                    first[k++] = std::move(left[i++]);
+                    first[k++] = std::move(side[i++]);
                 }
             }
-            while (i < left.size()) first[k++] = std::move(left[i++]);
+            while (i < side.size()) first[k++] = std::move(side[i++]);
         }
     }
 }

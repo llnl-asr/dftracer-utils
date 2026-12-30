@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
@@ -34,11 +35,16 @@
 
 namespace dftracer::utils::fileio {
 
-dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes) {
+dstd::Result<dstd::Vector<std::uint8_t>> gzip_stored_member(
+    dstd::StringView bytes) {
     const std::size_t blocks = std::max<std::size_t>(
         1, (bytes.size() + GZIP_STORED_BLOCK_MAX - 1) / GZIP_STORED_BLOCK_MAX);
+    const std::size_t size = 10 + 5 * blocks + bytes.size() + 8;
     dstd::Vector<std::uint8_t> out;
-    out.reserve(10 + 5 * blocks + bytes.size() + 8);
+    if (auto grown = dstd::grow(out, size, "gzip writer, stored member");
+        !grown)
+        return grown.error();
+    out.reserve(size);
     const std::uint8_t head[10] = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff};
     out.insert(out.end(), head, head + 10);
     std::size_t at = 0;
@@ -59,11 +65,11 @@ dstd::Vector<std::uint8_t> gzip_stored_member(dstd::StringView bytes) {
     }
     const std::uint32_t crc =
         compress::gzip_crc32(0, bytes.data(), bytes.size());
-    const auto size = static_cast<std::uint32_t>(bytes.size());
+    const auto isize = static_cast<std::uint32_t>(bytes.size());
     for (int i = 0; i < 4; ++i)
         out.push_back(static_cast<std::uint8_t>(crc >> (8 * i)));
     for (int i = 0; i < 4; ++i)
-        out.push_back(static_cast<std::uint8_t>(size >> (8 * i)));
+        out.push_back(static_cast<std::uint8_t>(isize >> (8 * i)));
     return out;
 }
 
@@ -109,6 +115,46 @@ struct Done {
 };
 
 constexpr std::size_t UNIT_BYTES = 1024;
+
+constexpr dstd::StringView LINES_STEP = "gzip writer, lines";
+constexpr dstd::StringView MEMBER_STEP = "gzip writer, member";
+
+// Moves every complete member out of `buf` to `out` (the caller holds any lock
+// on it). With no memory for a copy it changes neither.
+dstd::Result<void> take_members(dstd::String& buf, std::size_t size,
+                                dstd::Vector<dstd::String>& out) {
+    dstd::Vector<dstd::Pair<std::size_t, std::size_t>> spans;
+    std::size_t pos = 0;
+    while (buf.size() > pos + size) {
+        const std::size_t nl = buf.find('\n', pos + size);
+        if (nl == dstd::String::npos) break;
+        spans.emplace_back(pos, nl + 1 - pos);
+        pos = nl + 1;
+    }
+    if (spans.empty()) return {};
+    dstd::Vector<dstd::String> members;
+    // The last member takes over `buf` and only the tail after it is copied;
+    // copying every member would fault in a fresh member-sized buffer each.
+    const dstd::StringView text(buf);
+    for (std::size_t i = 0; i + 1 < spans.size(); ++i) {
+        dstd::String member;
+        if (auto grown = dstd::grow(member, spans[i].second, MEMBER_STEP);
+            !grown)
+            return grown;
+        member.assign(text.substr(spans[i].first, spans[i].second));
+        members.push_back(std::move(member));
+    }
+    dstd::String rest;
+    if (auto grown = dstd::grow(rest, text.size() - pos, MEMBER_STEP); !grown)
+        return grown;
+    rest.assign(text.substr(pos));
+    buf.resize(pos);
+    if (spans.back().first > 0) buf.erase(0, spans.back().first);
+    members.push_back(std::move(buf));
+    buf = std::move(rest);
+    out = std::move(members);
+    return {};
+}
 
 }  // namespace
 
@@ -206,6 +252,7 @@ struct GzipLineWriter::Impl {
     dstd::HashMap<std::uint64_t, Done> ready;
     std::uint64_t next_write = 0;
     dstd::Optional<dstd::Error> error;
+    std::atomic<bool> has_error{false};  ///< set after `error`
     dstd::Vector<dstd::UniquePtr<compress::GzipMemberCompressor>> pool;
 
     std::atomic<std::size_t> in_flight{0};
@@ -241,16 +288,22 @@ struct GzipLineWriter::Impl {
     bool unordered() const { return !opts.ordered; }
 
     void set_error(common::ErrorCode code, dstd::String msg) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!error) error = dstd::Error{code, msg};
+        set_error(dstd::Error{code, msg});
     }
 
     void set_error(dstd::Error e) {
         std::lock_guard<std::mutex> lk(mu);
         if (!error) error = std::move(e);
+        has_error.store(true, std::memory_order_release);
     }
 
     void set_io_error(dstd::StringView what, int rc, dstd::PathView shard) {
+        if (writer) {
+            if (auto refused = writer->refusal()) {
+                set_error(std::move(*refused));
+                return;
+            }
+        }
         set_error(dstd::internal::errno_error(
             -rc, dstd::fmt<"{} {}">(
                      what, shard.empty() ? cur_path.str() : shard.str())));
@@ -261,10 +314,7 @@ struct GzipLineWriter::Impl {
         return *error;
     }
 
-    bool failed() {
-        std::lock_guard<std::mutex> lk(mu);
-        return error.has_value();
-    }
+    bool failed() const { return has_error.load(std::memory_order_acquire); }
 
     coro::CoroTask<bool> open_part() {
         cur_path = opts.part_name
@@ -293,19 +343,23 @@ struct GzipLineWriter::Impl {
         co_return co_await write_extra(opts.part_header, true);
     }
 
-    coro::CoroTask<bool> write_extra(dstd::String bytes, bool header) {
+    coro::CoroTask<bool> write_extra(dstd::StringView bytes, bool header) {
         if (bytes.empty()) co_return true;
         dstd::Vector<std::uint8_t> comp;
         if (opts.compress && header && opts.part_header_stored) {
-            comp = gzip_stored_member(bytes);
+            auto stored = gzip_stored_member(bytes);
+            if (!stored) {
+                set_error(std::move(stored).error());
+                co_return false;
+            }
+            comp = std::move(*stored);
         } else if (opts.compress) {
             auto c = take_compressor();
-            const bool ok = c->valid() && c->compress_member_into(
-                                              comp, bytes.data(), bytes.size());
+            auto packed =
+                c->compress_member_into(comp, bytes.data(), bytes.size());
             give_compressor(std::move(c));
-            if (!ok) {
-                set_error(common::ErrorCode::Compression,
-                          "member compression failed");
+            if (!packed) {
+                set_error(std::move(packed).error());
                 co_return false;
             }
         }
@@ -480,18 +534,18 @@ struct GzipLineWriter::Impl {
                 set_error(std::move(folded).error());
             } else if (opts.compress) {
                 auto c = take_compressor();
-                const bool ok =
-                    c->valid() &&
+                auto packed =
                     c->compress_member_into(d.comp, bytes.data(), bytes.size());
                 give_compressor(std::move(c));
-                if (!ok)
-                    set_error(common::ErrorCode::Compression,
-                              "member compression failed");
+                if (!packed) set_error(std::move(packed).error());
+            } else if (!job->raw) {
+                d.plain = std::move(job->data);
+            } else if (auto grown =
+                           dstd::grow(d.plain, bytes.size(), MEMBER_STEP);
+                       !grown) {
+                set_error(std::move(grown).error());
             } else {
-                if (job->raw)
-                    d.plain.assign(bytes);
-                else
-                    d.plain = std::move(job->data);
+                d.plain.assign(bytes);
             }
         }
         if (unordered()) {
@@ -563,6 +617,18 @@ struct GzipLineWriter::Impl {
         in_flight.fetch_sub(1, std::memory_order_relaxed);
         unreserve(*job_mem, units);
         slots->release(1);
+    }
+
+    // Appends `lines` to `to` and moves its complete members to `out`. With no
+    // memory for that it sets the error and `out` stays empty.
+    void take_lines(dstd::String& to, dstd::StringView lines,
+                    dstd::Vector<dstd::String>& out) {
+        auto taken = dstd::grow(to, lines.size(), LINES_STEP);
+        if (taken) {
+            to.append(lines);
+            taken = take_members(to, opts.member_size, out);
+        }
+        if (!taken) set_error(std::move(taken).error());
     }
 
     dstd::UniquePtr<char[]> scratch;  ///< ordered append_with, reused
@@ -639,32 +705,6 @@ coro::CoroTask<dstd::Result<GzipLineWriter>> GzipLineWriter::open(
 }
 
 namespace {
-// Takes every complete member out of `buf` (caller holds any lock on it).
-dstd::Vector<dstd::String> take_members(dstd::String& buf, std::size_t size) {
-    dstd::Vector<dstd::Pair<std::size_t, std::size_t>> spans;
-    std::size_t pos = 0;
-    while (buf.size() > pos + size) {
-        const std::size_t nl = buf.find('\n', pos + size);
-        if (nl == dstd::String::npos) break;
-        spans.emplace_back(pos, nl + 1 - pos);
-        pos = nl + 1;
-    }
-    dstd::Vector<dstd::String> out;
-    if (spans.empty()) return out;
-    // The last member takes over `buf` and only the tail after it is copied;
-    // copying every member would fault in a fresh member-sized buffer each.
-    for (std::size_t i = 0; i + 1 < spans.size(); ++i)
-        out.push_back(buf.substr(spans[i].first, spans[i].second));
-    dstd::String rest(buf, pos);
-    buf.resize(pos);
-    if (spans.back().first > 0) buf.erase(0, spans.back().first);
-    out.push_back(std::move(buf));
-    buf = std::move(rest);
-    return out;
-}
-}  // namespace
-
-namespace {
 
 // The result of an append that needs no work: nothing to add, or lines that
 // do not end in a newline.
@@ -690,8 +730,7 @@ coro::CoroTask<dstd::Result<void>> GzipLineWriter::append(
     dstd::Vector<dstd::String> members;
     {
         std::lock_guard<std::mutex> lk(s.buf_mu);
-        s.buf.append(lines);
-        members = take_members(s.buf, s.opts.member_size);
+        s.take_lines(s.buf, lines, members);
     }
     for (auto& m : members) co_await s.submit(std::move(m));
     if (s.failed()) {
@@ -714,32 +753,48 @@ coro::CoroTask<dstd::Result<void>> GzipLineWriter::append_with(
         const std::size_t held_units =
             co_await s.reserve(*s.prod_mem, s.prod_cap - s.member_units,
                                Impl::units_of(max_bytes));
-        dstd::UniquePtr<char[]> own =
-            dstd::make_unique_for_overwrite<char[]>(max_bytes);
+        const auto give_back =
+            dstd::defer([&] { s.unreserve(*s.prod_mem, held_units); });
+        if (s.failed()) {
+            dstd::Error err = co_await s.fail();
+            co_return dstd::Unexpected(std::move(err));
+        }
+        auto made = dstd::try_new_array<char>(max_bytes, LINES_STEP);
+        if (!made) {
+            s.set_error(std::move(made).error());
+            dstd::Error err = co_await s.fail();
+            co_return dstd::Unexpected(std::move(err));
+        }
+        dstd::UniquePtr<char[]> own = std::move(*made);
         const std::size_t n = fill(own.get(), max_bytes);
-        if (n > max_bytes || (n > 0 && own[n - 1] != '\n')) {
-            s.unreserve(*s.prod_mem, held_units);
+        if (n > max_bytes || (n > 0 && own[n - 1] != '\n'))
             co_return common::make_error(common::ErrorCode::InvalidArgument,
                                          bad);
-        }
         if (n > 0) {
             // GCC 12 destroys a temporary built inside co_await twice.
             dstd::String none;
             co_await s.submit(std::move(none), std::move(own), n);
         }
-        s.unreserve(*s.prod_mem, held_units);
     } else {
         if (s.scratch_cap < max_bytes) {
-            s.scratch = dstd::make_unique_for_overwrite<char[]>(max_bytes);
+            s.scratch.reset();
+            s.scratch_cap = 0;
+            auto made = dstd::try_new_array<char>(max_bytes, LINES_STEP);
+            if (!made) {
+                s.set_error(std::move(made).error());
+                dstd::Error err = co_await s.fail();
+                co_return dstd::Unexpected(std::move(err));
+            }
+            s.scratch = std::move(*made);
             s.scratch_cap = max_bytes;
         }
         const std::size_t n = fill(s.scratch.get(), max_bytes);
         if (n > max_bytes || (n > 0 && s.scratch[n - 1] != '\n'))
             co_return common::make_error(common::ErrorCode::InvalidArgument,
                                          bad);
-        s.buf.append(s.scratch.get(), n);
-        for (auto& m : take_members(s.buf, s.opts.member_size))
-            co_await s.submit(std::move(m));
+        dstd::Vector<dstd::String> members;
+        s.take_lines(s.buf, dstd::StringView(s.scratch.get(), n), members);
+        for (auto& m : members) co_await s.submit(std::move(m));
     }
     if (s.failed()) {
         dstd::Error err = co_await s.fail();
@@ -786,6 +841,15 @@ coro::CoroTask<void> GzipLineWriter::Producer::reserve_for(std::size_t extra) {
     units_ = co_await s.reserve(*s.prod_mem, s.prod_cap - s.member_units, need);
 }
 
+// Ends a call of a writer that failed. The bytes are lost, and another
+// producer may wait for their units.
+coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::fail() {
+    buf_ = dstd::String();
+    release_extra();
+    dstd::Error err = co_await impl_->fail();
+    co_return dstd::Unexpected(std::move(err));
+}
+
 void GzipLineWriter::Producer::release_extra() {
     Impl& s = *impl_;
     const std::size_t keep = Impl::units_of(buf_.size());
@@ -795,41 +859,39 @@ void GzipLineWriter::Producer::release_extra() {
     }
 }
 
-coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::submit_full() {
+coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::submit_full(
+    dstd::StringView lines) {
     Impl& s = *impl_;
-    auto members = take_members(buf_, s.opts.member_size);
+    dstd::Vector<dstd::String> members;
+    s.take_lines(buf_, lines, members);
     for (auto& m : members) co_await s.submit(std::move(m));
     release_extra();
-    if (s.failed()) {
-        dstd::Error err = co_await s.fail();
-        co_return dstd::Unexpected(std::move(err));
-    }
+    if (s.failed()) co_return co_await fail();
     co_return dstd::Result<void>{};
 }
 
 coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::append(
     dstd::StringView lines) {
     Impl& s = *impl_;
-    if (s.failed()) {
-        dstd::Error err = co_await s.fail();
-        co_return dstd::Unexpected(std::move(err));
-    }
+    if (s.failed()) co_return co_await fail();
     if (auto done = settle_lines(lines)) co_return std::move(*done);
     co_await reserve_for(lines.size());
-    buf_.append(lines);
-    co_return co_await submit_full();
+    if (s.failed()) co_return co_await fail();
+    co_return co_await submit_full(lines);
 }
 
 coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::append_with(
     std::size_t max_bytes,
     dstd::Function<std::size_t(char*, std::size_t)> fill) {
     Impl& s = *impl_;
-    if (s.failed()) {
-        dstd::Error err = co_await s.fail();
-        co_return dstd::Unexpected(std::move(err));
-    }
+    if (s.failed()) co_return co_await fail();
     co_await reserve_for(max_bytes);
+    if (s.failed()) co_return co_await fail();
     const std::size_t old = buf_.size();
+    if (auto grown = dstd::grow(buf_, max_bytes, LINES_STEP); !grown) {
+        s.set_error(std::move(grown).error());
+        co_return co_await fail();
+    }
     buf_.resize(old + max_bytes);
     const std::size_t n = fill(buf_.data() + old, max_bytes);
     if (n > max_bytes || (n > 0 && buf_[old + n - 1] != '\n')) {
@@ -839,24 +901,19 @@ coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::append_with(
                                      "appended lines must end with a newline");
     }
     buf_.resize(old + n);
-    co_return co_await submit_full();
+    const dstd::StringView no_lines{};
+    co_return co_await submit_full(no_lines);
 }
 
 coro::CoroTask<dstd::Result<void>> GzipLineWriter::Producer::flush() {
     Impl& s = *impl_;
-    if (s.failed()) {
-        dstd::Error err = co_await s.fail();
-        co_return dstd::Unexpected(std::move(err));
-    }
+    if (s.failed()) co_return co_await fail();
     if (buf_.empty()) co_return dstd::Result<void>{};
     dstd::String pending = std::move(buf_);
     buf_.clear();
     co_await s.submit(std::move(pending));
     release_extra();
-    if (s.failed()) {
-        dstd::Error err = co_await s.fail();
-        co_return dstd::Unexpected(std::move(err));
-    }
+    if (s.failed()) co_return co_await fail();
     co_return dstd::Result<void>{};
 }
 
@@ -890,7 +947,12 @@ coro::CoroTask<dstd::Result<WriteSummary>> GzipLineWriter::close(
         dstd::Error err = co_await s.fail();
         co_return dstd::Unexpected(std::move(err));
     }
-    s.buf.append(tail);
+    if (!s.failed()) {
+        if (auto grown = dstd::grow(s.buf, tail.size(), LINES_STEP); grown)
+            s.buf.append(tail);
+        else
+            s.set_error(std::move(grown).error());
+    }
     if (!s.failed() && !s.buf.empty()) co_await s.submit(std::move(s.buf));
     s.buf.clear();
     co_await s.scope.join_quietly();
@@ -915,6 +977,12 @@ coro::CoroTask<dstd::Result<WriteSummary>> GzipLineWriter::close(
         s.peak_held.load(std::memory_order_relaxed) * UNIT_BYTES;
     s.closed = true;
     co_return s.summary;
+}
+
+coro::CoroTask<dstd::Error> GzipLineWriter::abort(dstd::Error error) {
+    if (impl_->closed) co_return error;
+    impl_->set_error(std::move(error));
+    co_return co_await impl_->fail();
 }
 
 GzipLineWriterBlocking::GzipLineWriterBlocking(GzipLineWriter w)
@@ -974,6 +1042,16 @@ dstd::Result<WriteSummary> GzipLineWriterBlocking::close(
     dstd::StringView tail) {
     return run_on_default<WriteSummary>("gzip_line_writer_close",
                                         [&] { return w_->close(tail); });
+}
+
+dstd::Error GzipLineWriterBlocking::abort(dstd::Error error) {
+    dstd::Optional<dstd::Error> first;
+    auto ran = default_runtime().block_on(
+        coro::named("gzip_line_writer_abort", [&]() -> coro::CoroTask<void> {
+            first.emplace(co_await w_->abort(error));
+        }()));
+    if (!ran) return ran.error();
+    return std::move(*first);
 }
 
 }  // namespace dftracer::utils::fileio

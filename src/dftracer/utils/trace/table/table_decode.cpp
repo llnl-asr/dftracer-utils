@@ -4,15 +4,20 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/json/value.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_scanner.h>
 #include <dftracer/utils/trace/table/table_decode.h>
@@ -45,22 +50,30 @@ constexpr std::size_t RATIO_SLACK = std::size_t{1} << 20;
 // The fewest compressed bytes a slab reader holds before it gives a member
 // whose end it cannot find to the in-order inflate.
 constexpr std::size_t HOLD_MIN = std::size_t{64} << 20;
+constexpr dstd::StringView TEXT_STEP = "read of a table, text";
+constexpr dstd::StringView CELLS_STEP = "read of a table, cells";
+constexpr dstd::StringView COLUMN_STEP = "read of a table, column";
 
 }  // namespace
 
-Buffer Buffer::with_capacity(std::size_t n) {
+dstd::Result<Buffer> Buffer::with_capacity(std::size_t n) {
+    auto bytes = dstd::try_new_array<unsigned char>(
+        dstd::bits::add_sat(n, PADDING), TEXT_STEP);
+    if (!bytes) return bytes.error();
     Buffer b;
-    b.data = dstd::make_unique_for_overwrite<unsigned char[]>(n + PADDING);
+    b.data = std::move(*bytes);
     b.capacity = n;
     return b;
 }
 
-void Buffer::reserve(std::size_t n) {
-    if (n <= capacity) return;
-    Buffer bigger = with_capacity(n);
-    if (size > 0) std::memcpy(bigger.data.get(), data.get(), size);
-    bigger.size = size;
-    *this = std::move(bigger);
+dstd::Result<void> Buffer::reserve(std::size_t n) {
+    if (n <= capacity) return {};
+    auto bigger = with_capacity(n);
+    if (!bigger) return bigger.error();
+    if (size > 0) std::memcpy(bigger->data.get(), data.get(), size);
+    bigger->size = size;
+    *this = std::move(*bigger);
+    return {};
 }
 
 void Buffer::seal() { std::memset(data.get() + size, 0, PADDING); }
@@ -70,7 +83,9 @@ dstd::Result<Buffer> read_whole(dstd::PathView path) {
     if (!file) return file.error();
     auto size = file->size();
     if (!size) return size.error();
-    Buffer b = Buffer::with_capacity(static_cast<std::size_t>(*size));
+    auto made = Buffer::with_capacity(static_cast<std::size_t>(*size));
+    if (!made) return made.error();
+    Buffer b = std::move(*made);
     if (*size > 0) {
         auto read = file->read_exact_at(
             0, dstd::Span<std::uint8_t>(b.data.get(), b.capacity));
@@ -104,16 +119,17 @@ std::size_t hold_bytes(std::size_t slab) {
 
 // Inflates the member at `in` after the `out.size` bytes of `out`, doubling
 // `out` up to `limit` while it is too small.
-GzipDecode inflate_growing(GzipMemberDecompressor& dec, const unsigned char* in,
-                           std::size_t in_size, Buffer& out, std::size_t limit,
-                           fileio::compress::DecompressResult& res) {
+dstd::Result<GzipDecode> inflate_growing(
+    GzipMemberDecompressor& dec, const unsigned char* in, std::size_t in_size,
+    Buffer& out, std::size_t limit, fileio::compress::DecompressResult& res) {
     for (;;) {
         const GzipDecode status =
             dec.decompress_status(in, in_size, out.data.get() + out.size,
                                   out.capacity - out.size, res);
         if (status != GzipDecode::InsufficientSpace || out.capacity >= limit)
             return status;
-        out.reserve(std::min(out.capacity * 2, limit));
+        auto grown = out.reserve(std::min(out.capacity * 2, limit));
+        if (!grown) return grown.error();
     }
 }
 
@@ -127,18 +143,21 @@ dstd::Result<Buffer> inflate_in_order(const unsigned char* comp,
     if (!dec.valid())
         return common::make_error(ErrorCode::Compression,
                                   "failed to allocate a gzip decompressor");
-    Buffer out = Buffer::with_capacity(std::min(
+    auto made = Buffer::with_capacity(std::min(
         std::max<std::size_t>(comp_size * 4, std::size_t{1} << 20), limit));
+    if (!made) return made.error();
+    Buffer out = std::move(*made);
     std::size_t at = 0;
     while (at < comp_size) {
         fileio::compress::DecompressResult res{};
-        const GzipDecode status =
+        const auto status =
             inflate_growing(dec, comp + at, comp_size - at, out, limit, res);
-        if (status == GzipDecode::InsufficientSpace)
+        if (!status) return status.error();
+        if (*status == GzipDecode::InsufficientSpace)
             return common::make_error(
                 ErrorCode::Compression,
                 "gzip data inflates past the deflate maximum ratio");
-        if (status != GzipDecode::Ok) return corrupt();
+        if (*status != GzipDecode::Ok) return corrupt();
         out.size += res.out_bytes;
         at += res.in_bytes;
     }
@@ -238,7 +257,9 @@ dstd::Result<Buffer> inflate_gzip(const Buffer& comp, InflateStats& stats) {
         starts.size())
         return inflate_in_order(base, comp.size, stats);
     const std::size_t bytes = out_at.back();
-    Buffer out = Buffer::with_capacity(bytes);
+    auto made = Buffer::with_capacity(bytes);
+    if (!made) return made.error();
+    Buffer out = std::move(*made);
     out.size = bytes;
     auto ran = inflate_run(base, starts, starts.size(), comp.size, out_at,
                            out.data.get());
@@ -261,8 +282,11 @@ SlabReader::SlabReader(const dstd::File& file, std::uint64_t file_size,
 dstd::Result<void> SlabReader::read_more(std::size_t want) {
     want = static_cast<std::size_t>(
         std::min<std::uint64_t>(want, file_size_ - read_at_));
-    if (comp_.size + want > comp_.capacity)
-        comp_.reserve(std::max(comp_.size + want, comp_.capacity * 2));
+    if (comp_.size + want > comp_.capacity) {
+        auto grown =
+            comp_.reserve(std::max(comp_.size + want, comp_.capacity * 2));
+        if (!grown) return grown;
+    }
     auto read = file_.read_exact_at(
         read_at_,
         dstd::Span<std::uint8_t>(comp_.data.get() + comp_.size, want));
@@ -309,12 +333,15 @@ dstd::Result<bool> SlabReader::inflate_first(Buffer& out) {
     const std::size_t hold = hold_bytes(slab_);
     const std::size_t limit =
         std::min(comp_.size * MAX_DEFLATE_RATIO + RATIO_SLACK, hold);
-    out = Buffer::with_capacity(
+    auto made = Buffer::with_capacity(
         std::min(std::max(slab_, std::size_t{1} << 20), limit));
+    if (!made) return made.error();
+    out = std::move(*made);
     fileio::compress::DecompressResult res{};
-    const GzipDecode status =
+    const auto status =
         inflate_growing(dec, comp_.data.get(), comp_.size, out, limit, res);
-    if (status == GzipDecode::Ok) {
+    if (!status) return status.error();
+    if (*status == GzipDecode::Ok) {
         out.size = res.out_bytes;
         drop(res.in_bytes);
         ++stats_.members_alone;
@@ -322,7 +349,7 @@ dstd::Result<bool> SlabReader::inflate_first(Buffer& out) {
         return true;
     }
     // A member whose text passes the hold streams in order.
-    if (status == GzipDecode::InsufficientSpace && limit == hold) {
+    if (*status == GzipDecode::InsufficientSpace && limit == hold) {
         out = Buffer{};
         start_in_order();
         return false;
@@ -359,7 +386,9 @@ dstd::Result<bool> SlabReader::inflate_ready(Buffer& out) {
         if (whole == 0 && !all && comp_.size < slab_) return false;
         return inflate_first(out);
     }
-    out = Buffer::with_capacity(out_at[count]);
+    auto made = Buffer::with_capacity(out_at[count]);
+    if (!made) return made.error();
+    out = std::move(*made);
     auto ran =
         inflate_run(base, starts_, count, comp_.size, out_at, out.data.get());
     if (!ran.has_value()) return ran.error();
@@ -376,7 +405,9 @@ coro::CoroTask<dstd::Result<Buffer>> SlabReader::next() {
     if (!gzip_) {
         const std::size_t n = static_cast<std::size_t>(
             std::min<std::uint64_t>(slab_, file_size_ - read_at_));
-        Buffer out = Buffer::with_capacity(n);
+        auto made = Buffer::with_capacity(n);
+        if (!made) co_return made.error();
+        Buffer out = std::move(*made);
         auto read = file_.read_exact_at(
             read_at_, dstd::Span<std::uint8_t>(out.data.get(), n));
         if (!read) co_return read.error();
@@ -387,8 +418,8 @@ coro::CoroTask<dstd::Result<Buffer>> SlabReader::next() {
     }
     while (!in_order_) {
         if (comp_.size == 0 && read_at_ >= file_size_) {
-            Buffer none = Buffer::with_capacity(0);
-            none.seal();
+            auto none = Buffer::with_capacity(0);
+            if (none) none->seal();
             co_return none;
         }
         Buffer out;
@@ -405,14 +436,19 @@ coro::CoroTask<dstd::Result<Buffer>> SlabReader::next() {
         if (!read) co_return read.error();
         scan();
     }
-    Buffer out = Buffer::with_capacity(slab_);
+    auto made = Buffer::with_capacity(slab_);
+    if (!made) co_return made.error();
+    Buffer out = std::move(*made);
     while (out.size < slab_) {
         auto item = co_await in_order_->next();
         if (!item) break;
         if (!*item) co_return item->error();
         const dstd::StringView bytes = **item;
-        if (out.size + bytes.size() > out.capacity)
-            out.reserve(std::max(out.size + bytes.size(), out.capacity * 2));
+        if (out.size + bytes.size() > out.capacity) {
+            auto grown = out.reserve(
+                std::max(out.size + bytes.size(), out.capacity * 2));
+            if (!grown) co_return grown.error();
+        }
         std::memcpy(out.data.get() + out.size, bytes.data(), bytes.size());
         out.size += bytes.size();
     }
@@ -582,10 +618,14 @@ class RowParser {
 
     void run(Chunk& chunk) {
         chunk_ = &chunk;
-        for (std::size_t p = 0; p < chunk.parts.size(); ++p)
-            chunk.parts[p].sizes.reserve(chunk.rows);
-        for (std::size_t p = 0; p < chunk.lists.size(); ++p)
-            chunk.lists[p].counts.reserve(chunk.rows);
+        for (StringPart& part : chunk.parts) {
+            if (!has_room(part.sizes, chunk.rows)) return;
+            part.sizes.reserve(chunk.rows);
+        }
+        for (ListPart& part : chunk.lists) {
+            if (!has_room(part.counts, chunk.rows)) return;
+            part.counts.reserve(chunk.rows);
+        }
         std::size_t row = chunk.first_row;
         const std::size_t stop = chunk.first_row + chunk.rows;
         for_each_line(chunk.range, [&](dstd::StringView line) {
@@ -601,6 +641,14 @@ class RowParser {
     }
 
    private:
+    // Whether `extra` more items can go into `buffer`. When not, the chunk
+    // fails with OutOfMemory.
+    template <class Items>
+    bool has_room(Items& buffer, std::size_t extra) {
+        if (!limited_) return true;
+        return is_admitted(dstd::grow(buffer, extra, CELLS_STEP));
+    }
+
     bool fail(std::size_t row, dstd::StringView why,
               dstd::StringView field = {}) {
         if (field.empty())
@@ -624,13 +672,17 @@ class RowParser {
         return *it;
     }
 
-    void put_part(std::size_t pos, std::size_t row, dstd::StringView text) {
+    bool put_part(std::size_t pos, std::size_t row, dstd::StringView text) {
         StringPart& part = chunk_->parts[part_of_[pos]];
+        if (!has_room(part.bytes, text.size())) return false;
         part.bytes.append(text.data(), text.size());
         part.sizes.push_back(static_cast<std::uint32_t>(text.size()));
         columns_[pos].valid[row] = 1;
+        return true;
     }
 
+    // `LIMITED` is limited_, asked once and not for each element.
+    template <bool LIMITED>
     bool read_list(const Field& f, std::size_t pos, std::size_t row,
                    json::Value& v) {
         const dstd::StringView name(f.name);
@@ -640,9 +692,16 @@ class RowParser {
         const bool text = f.elem_kind == Kind::String;
         std::uint32_t count = 0;
         const char* why = nullptr;
+        bool refused = false;
         v.for_each_element([&](json::Value e) {
-            if (why) return;
+            if (why || refused) return;
             ++count;
+            if constexpr (LIMITED) {
+                refused = !has_room(part.valid, 1) ||
+                          !(text ? has_room(part.strings.sizes, 1)
+                                 : has_room(part.words, 1));
+                if (refused) return;
+            }
             if (e.type() == json::Value::Type::Null) {
                 if (e.raw() != "null") {
                     why = "not a JSON value";
@@ -661,6 +720,10 @@ class RowParser {
                     why = "not a string";
                     return;
                 }
+                if constexpr (LIMITED) {
+                    refused = !has_room(part.strings.bytes, s->size());
+                    if (refused) return;
+                }
                 part.strings.bytes.append(s->data(), s->size());
                 part.strings.sizes.push_back(
                     static_cast<std::uint32_t>(s->size()));
@@ -678,6 +741,7 @@ class RowParser {
             }
             part.valid.push_back(1);
         });
+        if (refused) return false;
         if (!why && v.is_malformed()) why = "not valid JSON";
         if (why) return fail(row, why, name);
         part.counts.push_back(count);
@@ -723,23 +787,56 @@ class RowParser {
             case Kind::String: {
                 const auto s = v.as_string();
                 if (!s) return fail(row, "not a string", name);
-                put_part(pos, row, *s);
-                return true;
+                return put_part(pos, row, *s);
             }
             case Kind::Raw:
-                put_part(pos, row, v.raw());
-                return true;
+                return put_part(pos, row, v.raw());
             case Kind::List:
-                return read_list(f, pos, row, v);
+                return limited_ ? read_list<true>(f, pos, row, v)
+                                : read_list<false>(f, pos, row, v);
         }
         c.valid[row] = 1;
         return true;
     }
 
+    // Asks for what the parse of `line` takes. The copy of a short line to
+    // repair is small.
+    bool has_parser_room(dstd::StringView line, memory::Reservation& room) {
+        const std::size_t size = line.size();
+        std::size_t bytes = size > dstd::StringArena::BLOCK_SIZE
+                                ? json::padded_copy_bytes(size)
+                                : 0;
+        if (size > longest_line_) {
+            longest_line_ = size;
+            bytes += json::on_demand_parser_bytes(size);
+        }
+        return is_admitted(dstd::admit(room, bytes, CELLS_STEP));
+    }
+
+    // Gives the room of the parser back, which holds its arrays now, and asks
+    // for the texts that the cells of `line` decode. Those of a short line fit
+    // the first block of the document.
+    bool has_text_room(dstd::StringView line, memory::Reservation& room) {
+        room = {};
+        if (line.size() <= dstd::StringArena::BLOCK_SIZE ||
+            line.find('\\') == dstd::StringView::npos)
+            return true;
+        return is_admitted(dstd::admit(
+            room, json::decoded_text_bytes(line.size()), CELLS_STEP));
+    }
+
+    bool is_admitted(dstd::Result<void> admitted) {
+        if (!admitted) chunk_->error = std::move(admitted).error();
+        return admitted.has_value();
+    }
+
     bool parse_row(dstd::StringView line, std::size_t row) {
+        memory::Reservation room;
+        if (limited_ && !has_parser_room(line, room)) return false;
         auto root = doc_.parse_in_place(
             line, static_cast<std::size_t>(limit_ - line.data()));
         if (!root) return fail(row, "not valid JSON");
+        if (limited_ && !has_text_room(line, room)) return false;
         auto args = root->find("args");
         const std::size_t nfields = header_.fields.size();
         if (!args) return fail(row, "no args");
@@ -786,7 +883,9 @@ class RowParser {
     dstd::Span<const std::size_t> part_of_;
     dstd::Span<const std::size_t> list_of_;
     const char* limit_;
+    const bool limited_ = dstd::has_hard_limit();
     json::Document doc_;
+    std::size_t longest_line_ = 0;
     dstd::Vector<std::uint32_t> stamp_;
     dstd::Vector<std::size_t> order_;
     std::uint32_t tick_ = 0;
@@ -853,7 +952,17 @@ Validity validity_of(dstd::Span<const std::uint8_t> flags, std::size_t n) {
     return v;
 }
 
-Series numeric_series(TypeId type, Column& c, std::size_t n) {
+// The most bytes the validity of `n` rows takes as bits and in the column.
+std::size_t validity_bytes(std::size_t n) { return 2 * ((n + 7) / 8); }
+
+dstd::Result<Series> numeric_series(TypeId type, Column& c, std::size_t n) {
+    // The narrow types and the bits of a Bool are made twice and take no more
+    // than half a word each.
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room, n * sizeof(std::uint64_t) + validity_bytes(n), COLUMN_STEP);
+        !admitted)
+        return admitted.error();
     const Validity validity = validity_of(c.valid, n);
     if (type != TypeId::Bool)
         return number_column(type, c.words.data(), n, validity.data);
@@ -873,14 +982,25 @@ dstd::Result<Series> string_series(dstd::Span<const StringPart* const> parts,
     if (bytes > static_cast<std::size_t>(INT32_MAX))
         return common::make_error(ErrorCode::InvalidArgument,
                                   "a string column holds more than 2 GiB");
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room, bytes + (n + 1) * sizeof(std::int32_t) + validity_bytes(n),
+            COLUMN_STEP);
+        !admitted)
+        return admitted.error();
     const Validity validity = validity_of(flags, n);
-    dstd::Vector<std::int32_t> offsets(n + 1);
-    dstd::Vector<char> data(bytes);
+    std::int32_t* offsets = nullptr;
+    void* data = nullptr;
+    Series out(dftu_series_new_string_uninit(
+        static_cast<dftu_dtype>(TypeId::String), static_cast<std::int64_t>(n),
+        static_cast<std::int64_t>(bytes), validity.data, &offsets, &data));
+    room = {};
+    if (!out.valid()) return out;
     std::size_t row = 0;
     std::size_t at = 0;
     for (const StringPart* part : parts) {
         if (!part->bytes.empty())
-            std::memcpy(data.data() + at, part->bytes.data(),
+            std::memcpy(static_cast<char*>(data) + at, part->bytes.data(),
                         part->bytes.size());
         for (const std::uint32_t size : part->sizes) {
             offsets[row] = static_cast<std::int32_t>(at);
@@ -889,9 +1009,7 @@ dstd::Result<Series> string_series(dstd::Span<const StringPart* const> parts,
         }
     }
     offsets[n] = static_cast<std::int32_t>(at);
-    return Series(dftu_series_new_string(
-        static_cast<dftu_dtype>(TypeId::String), offsets.data(), data.data(),
-        static_cast<std::int64_t>(n), validity.data));
+    return out;
 }
 
 // The items of a list field whose item type its JSON kind does not name,
@@ -901,6 +1019,16 @@ dstd::Result<Series> typed_items(Series raw, const Column& elems,
                                  const Field& field) {
     const dataframe::DataType& item = field.item;
     const std::size_t n = elems.valid.size();
+    memory::Reservation room;
+    if (item.id == TypeId::Float16 || item.id == TypeId::Decimal128) {
+        const std::size_t width =
+            item.id == TypeId::Float16 ? sizeof(std::uint16_t) : 16;
+        // The items here and in the column.
+        if (auto admitted = dstd::admit(room, 2 * n * width + validity_bytes(n),
+                                        COLUMN_STEP);
+            !admitted)
+            return admitted.error();
+    }
     if (item.id == TypeId::Float16) {
         dstd::Vector<std::uint16_t> halves(n);
         for (std::size_t i = 0; i < n; ++i)
@@ -950,7 +1078,10 @@ dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
     if (total > static_cast<std::size_t>(INT32_MAX))
         return common::make_error(ErrorCode::InvalidArgument,
                                   "a list column holds more than 2^31 items");
-    dstd::Vector<std::int32_t> offsets(nrows + 1);
+    dstd::Vector<std::int32_t> offsets;
+    if (auto grown = dstd::grow(offsets, nrows + 1, COLUMN_STEP); !grown)
+        return grown.error();
+    offsets.resize(nrows + 1);
     std::size_t row = 0;
     std::size_t run = 0;
     for (const Chunk& ch : chunks)
@@ -961,6 +1092,8 @@ dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
     offsets[nrows] = static_cast<std::int32_t>(run);
 
     Column elems;
+    if (auto grown = dstd::grow(elems.valid, total, COLUMN_STEP); !grown)
+        return grown.error();
     elems.valid.resize(total);
     std::size_t put = 0;
     for (const Chunk& ch : chunks) {
@@ -977,6 +1110,8 @@ dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
         for (const Chunk& ch : chunks) parts.push_back(&ch.lists[at].strings);
         child = string_series(parts, elems.valid, total);
     } else {
+        if (auto grown = dstd::grow(elems.words, total, COLUMN_STEP); !grown)
+            return grown.error();
         elems.words.resize(total);
         put = 0;
         for (const Chunk& ch : chunks) {
@@ -994,6 +1129,12 @@ dstd::Result<Series> list_series(dstd::Span<const Chunk> chunks, std::size_t at,
         child = typed_items(std::move(*child), elems, field);
         if (!child) return child.error();
     }
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room, (nrows + 1) * sizeof(std::int32_t) + validity_bytes(nrows),
+            COLUMN_STEP);
+        !admitted)
+        return admitted.error();
     Series list = Series::list(offsets, std::move(*child));
     const Validity present = validity_of(rows.valid, nrows);
     if (present.data) {
@@ -1112,14 +1253,21 @@ dstd::Result<Decoded> decode_lines(const Header& header,
     std::size_t nparts_strings = 0;
     std::size_t nparts_lists = 0;
     for (std::size_t k = 0; k < ncols; ++k) {
+        if (auto grown = dstd::grow(columns[k].valid, nrows, CELLS_STEP);
+            !grown)
+            return grown.error();
         columns[k].valid.resize(nrows);
         const TypeId type = column_type(header.fields[wanted[k]]);
         if (type == TypeId::String)
             part_of[k] = nparts_strings++;
         else if (type == TypeId::List)
             list_of[k] = nparts_lists++;
-        else
+        else {
+            if (auto grown = dstd::grow(columns[k].words, nrows, CELLS_STEP);
+                !grown)
+                return grown.error();
             columns[k].words.resize(nrows);
+        }
     }
     for (Chunk& c : chunks) {
         c.parts.resize(nparts_strings);
@@ -1151,27 +1299,22 @@ dstd::Result<Decoded> decode_lines(const Header& header,
                 Column& c = columns[i];
                 const Field& field = header.fields[wanted[i]];
                 const TypeId type = column_type(field);
+                dstd::Result<Series> made = Series();
                 if (type == TypeId::List) {
-                    auto list =
-                        list_series(chunks, list_of[i], field, c, nrows);
-                    if (!list) {
-                        errors[i] = list.error();
-                        continue;
-                    }
-                    out.columns[i] = std::move(*list);
+                    made = list_series(chunks, list_of[i], field, c, nrows);
                 } else if (type == TypeId::String) {
                     dstd::Vector<const StringPart*> string_parts;
                     for (const Chunk& ch : chunks)
                         string_parts.push_back(&ch.parts[part_of[i]]);
-                    auto text = string_series(string_parts, c.valid, nrows);
-                    if (!text) {
-                        errors[i] = text.error();
-                        continue;
-                    }
-                    out.columns[i] = std::move(*text);
+                    made = string_series(string_parts, c.valid, nrows);
                 } else {
-                    out.columns[i] = numeric_series(type, c, nrows);
+                    made = numeric_series(type, c, nrows);
                 }
+                if (!made) {
+                    errors[i] = made.error();
+                    continue;
+                }
+                out.columns[i] = std::move(*made);
                 if (!out.columns[i].valid())
                     errors[i].emplace(ErrorCode::Internal,
                                       "failed to build a table column");

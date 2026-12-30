@@ -21,21 +21,15 @@ enum class OsError : std::int32_t {
 inline constexpr ErrorDomain OS_ERROR_DOMAIN =
     make_error_domain("dftracer.utils.os");
 
-constexpr ErrorCodeInfo os_error_info(OsError code, Condition condition,
-                                      StringView name) noexcept {
-    return {&OS_ERROR_DOMAIN, static_cast<std::int32_t>(code), condition, name};
-}
-
-inline constexpr ErrorCodeInfo OS_ERROR_INFOS[] = {
-    os_error_info(OsError::TooManyOpenFiles, Condition::Io,
-                  "TOO_MANY_OPEN_FILES"),
-    os_error_info(OsError::OutOfMemory, Condition::OutOfMemory,
-                  "OUT_OF_MEMORY"),
-    os_error_info(OsError::QuotaReached, Condition::NoSpace, "QUOTA_REACHED"),
-};
+inline constexpr auto OS_ERROR_INFOS = detail::make_error_table(
+    OS_ERROR_DOMAIN, {
+                         {Condition::Io, "TOO_MANY_OPEN_FILES"},
+                         {Condition::OutOfMemory, "OUT_OF_MEMORY"},
+                         {Condition::NoSpace, "QUOTA_REACHED"},
+                     });
 
 constexpr const ErrorCodeInfo& error_info(OsError code) noexcept {
-    return OS_ERROR_INFOS[static_cast<std::size_t>(code)];
+    return OS_ERROR_INFOS[code];
 }
 
 /// True when the OS refused a call because the process or the machine had no

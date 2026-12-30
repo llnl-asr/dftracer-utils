@@ -52,6 +52,30 @@ using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::index::store;
 using namespace dftracer::utils::trace::views;
 
+namespace {
+
+/// --no-spill turns the budget off, so --memory-budget then sets none.
+struct ViewMemoryArgs : cli::MemoryArgs {
+    bool no_spill = false;
+
+    ViewMemoryArgs() {
+        help = "Spill aggregation to disk past this many in-core bytes";
+    }
+
+    void register_on(cli::ArgParser& p) override {
+        MemoryArgs::register_on(p);
+        p.flag(no_spill, {"--no-spill"},
+               "Keep aggregation fully in memory (disable the default spill)");
+    }
+
+    dstd::Result<void> after_parse() override {
+        if (no_spill) return {};
+        return MemoryArgs::after_parse();
+    }
+};
+
+}  // namespace
+
 class ViewArgParse : public cli::ArgParse {
    public:
     cli::InputArgs inputs{
@@ -59,6 +83,7 @@ class ViewArgParse : public cli::ArgParse {
         "Trace files, a folder of trace files, or a shard set"};
     cli::RuntimeArgs runtime_args;
     cli::IndexingArgs indexing;
+    ViewMemoryArgs memory;
     cli::ReaderArgs reader;
     cli::DuqlArgs duql_args;
     cli::CommArgs comm_args;
@@ -92,8 +117,6 @@ class ViewArgParse : public cli::ArgParse {
     dstd::Vector<dstd::StringView> params;
     bool explain = false;
     double time_scale = 0.0;
-    std::uint64_t memory_budget = 0;
-    bool no_spill = false;
     bool agg_numeric_args = false;
     bool index_records = false;
     bool materialize = false;
@@ -109,7 +132,8 @@ class ViewArgParse : public cli::ArgParse {
             "duql filter or pipeline (e.g., 'cat == \"POSIX\" | derive ms = "
             "dur / 1000 | sort -ms | take 5')";
         load_plugins_after_parse();
-        schema(inputs, runtime_args, indexing, reader, duql_args, comm_args);
+        schema(inputs, runtime_args, indexing, memory, reader, duql_args,
+               comm_args);
     }
 
    protected:
@@ -232,18 +256,6 @@ class ViewArgParse : public cli::ArgParse {
         parser().option(time_scale, {"--time-scale"},
                         "Scale timestamps/durations by this ns-per-unit ratio "
                         "(0 = leave as stored)");
-
-        parser().bytes(
-            memory_budget, {"--memory-budget"},
-            "Spill aggregation to disk past this many in-core bytes (0 = "
-            "auto: DFTRACER_UTILS_MEM_BUDGET, else ~1/3 of available memory). "
-            "Accepts units, e.g. 512MB, "
-            "4GB",
-            "0");
-
-        parser().flag(
-            no_spill, {"--no-spill"},
-            "Keep aggregation fully in memory (disable the default spill)");
 
         parser().flag(agg_numeric_args, {"--agg-numeric-args"},
                       "Aggregate every numeric args.* field automatically");
@@ -872,10 +884,10 @@ View ViewRun::configure(View v) const {
     if (cli->time_scale > 0) v = v.time_scale(cli->time_scale);
     if (time_bucket > 0) v = v.time_bucket(time_bucket);
     if (cli->occ_cell > 0) v = v.resolution(cli->occ_cell);
-    if (cli->no_spill)
+    if (cli->memory.no_spill)
         v = v.memory_budget(memory::NO_SPILL_BUDGET);
-    else if (cli->memory_budget > 0)
-        v = v.memory_budget(cli->memory_budget);
+    else if (cli->memory.memory_budget > 0)
+        v = v.memory_budget(cli->memory.memory_budget);
     // else: leave the plan default (0), which resolves to auto (~1/3 RAM).
     if (!duql_str.empty()) v = v.duql(duql_str, duql_params);
     if (!group_keys.empty()) v = v.group_by(group_keys);

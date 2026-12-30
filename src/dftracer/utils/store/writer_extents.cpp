@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/coro/completion_latch.h>
 #include <dftracer/utils/coro/detail/parked.h>
-#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/store/writer_extents.h>
@@ -46,19 +44,26 @@ void WriterExtents::charge(std::uint64_t bytes) noexcept {
     if (held_ > peak_held_) peak_held_ = held_;
 }
 
-WriterExtents::Take WriterExtents::take(std::uint64_t bytes) {
+WriterExtents::Take WriterExtents::take(std::uint64_t bytes, Claim* claim) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (held_ + bytes <= quota_) {
+    const bool first = first_in_line_locked(claim);
+    if (first && held_ + bytes <= quota_) {
         const memory::Status grown = grow(bytes);
         if (grown == memory::Status::Ok) {
             charge(bytes);
+            if (claim != nullptr) leave_locked(*claim);
             return Take::Taken;
         }
         // A release need not make room under the cap, so no retry waits.
         if (grown == memory::Status::OverCap) return Take::OverCap;
     }
-    if (held_ != 0) {
+    if (!first || held_ != 0) {
         ++busy_count_;
+        if (claim != nullptr && !claim->in_line_ && bytes > quota_) {
+            claim->in_line_ = true;
+            coro::detail::fifo_push<&Claim::next_>(first_claim_, last_claim_,
+                                                   claim);
+        }
         return Take::Busy;
     }
     // Nothing is held, so no write can free room. Charge past the quota and ask
@@ -66,12 +71,31 @@ WriterExtents::Take WriterExtents::take(std::uint64_t bytes) {
     // cap's refusal charges nothing.
     if (grow_forced(bytes) == memory::Status::OverCap) return Take::OverCap;
     charge(bytes);
+    // A waiter behind this claim waits for the release of these bytes.
+    if (claim != nullptr) leave_locked(*claim);
     ++over_quota_count_;
     return Take::TakenOverQuota;
 }
 
+bool WriterExtents::leave_locked(Claim& claim) noexcept {
+    if (!claim.in_line_) return false;
+    const bool first = first_claim_ == &claim;
+    coro::detail::fifo_remove<&Claim::next_>(first_claim_, last_claim_, &claim);
+    claim.in_line_ = false;
+    return first;
+}
+
+void WriterExtents::leave(Claim& claim) noexcept {
+    WaitRound::Event ended;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (leave_locked(claim)) ended = round_.end();
+    }
+    if (ended) ended->set();
+}
+
 void WriterExtents::release(std::uint64_t bytes) noexcept {
-    dstd::Vector<Waiter> waiters;
+    WaitRound::Event ended;
     memory::Reservation freed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -81,96 +105,64 @@ void WriterExtents::release(std::uint64_t bytes) noexcept {
         }
         if (bytes != 0) {
             held_ -= bytes;
-            ++epoch_;
             const std::uint64_t charged = std::min(
                 bytes, static_cast<std::uint64_t>(reservation_.bytes()));
             if (charged != 0)
                 memory::detail::PoolAccess::take_from(freed, reservation_,
                                                       charged);
-            waiters.swap(waiters_);
+            ended = round_.end();
         }
     }
-    // Past the lock: the bytes leave the pool here, and a waiter is resumed on
-    // its own executor rather than on the thread that completed the write.
+    // Past the lock: the bytes leave the pool here.
     freed.release();
-    wake(waiters);
+    if (ended) ended->set();
 }
 
 void WriterExtents::latch() noexcept {
     if (latched_.exchange(true, std::memory_order_acq_rel)) return;
-    dstd::Vector<Waiter> waiters;
+    WaitRound::Event ended;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        waiters.swap(waiters_);
+        ended = round_.end();
     }
-    wake(waiters);
+    if (ended) ended->set();
 }
 
 void WriterExtents::nudge() noexcept {
-    dstd::Vector<Waiter> waiters;
+    WaitRound::Event ended;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++epoch_;
-        waiters.swap(waiters_);
+        ended = round_.end();
     }
-    wake(waiters);
+    if (ended) ended->set();
 }
 
-void WriterExtents::wake(dstd::Vector<Waiter>& waiters) noexcept {
-    for (const Waiter& waiter : waiters) {
-        coro::resume_continuation(waiter.executor, waiter.handle);
-    }
-}
-
-bool WriterExtents::ready_locked(std::uint64_t epoch) const noexcept {
-    return latched_.load(std::memory_order_acquire) || held_ == 0 ||
-           epoch_ != epoch;
-}
-
-bool WriterExtents::SpaceWait::await_ready() const {
-    std::lock_guard<std::mutex> lock(extents_->mutex_);
-    return extents_->ready_locked(epoch_);
-}
-
-bool WriterExtents::SpaceWait::await_suspend(std::coroutine_handle<> handle) {
-    // Read before the lock: a handle parked with no executor can never resume.
-    coro::Executor* executor = coro::Executor::current();
-    std::lock_guard<std::mutex> lock(extents_->mutex_);
-    if (extents_->ready_locked(epoch_)) return false;
-    extents_->waiters_.push_back(Waiter{handle, executor});
-    parked_ = handle;
-    coro::detail::ParkOwnerScope no_owner({});
-    park_.park(executor, this, &SpaceWait::ignore_cancel);
-    return true;
-}
-
-void WriterExtents::SpaceWait::await_resume() noexcept {
-    park_.leave();
-    parked_ = nullptr;
-}
-
-WriterExtents::SpaceWait::~SpaceWait() {
-    park_.leave();
-    if (!parked_) return;
-    std::lock_guard<std::mutex> lock(extents_->mutex_);
-    auto& waiters = extents_->waiters_;
-    for (std::size_t i = 0; i < waiters.size(); ++i) {
-        if (waiters[i].handle == parked_) {
-            waiters.erase(waiters.begin() + static_cast<std::ptrdiff_t>(i));
-            return;
-        }
-    }
-}
-
-WriterExtents::WaitAnnounce::WaitAnnounce(WriterExtents& extents) noexcept
-    : extents_(&extents) {
+WriterExtents::WaitAnnounce::WaitAnnounce(WriterExtents& extents,
+                                          const Claim* claim)
+    : extents_(&extents), claim_(claim) {
     extents_->waits_.fetch_add(1, std::memory_order_seq_cst);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::lock_guard<std::mutex> lock(extents_->mutex_);
-    epoch_ = extents_->epoch_;
+    // A latch that came before the lock ends no later round.
+    if (!extents_->latched()) event_ = extents_->round_.join();
+}
+
+coro::AsyncEvent* WriterExtents::WaitAnnounce::event() {
+    if (!event_) return nullptr;
+    std::lock_guard<std::mutex> lock(extents_->mutex_);
+    if (extents_->held_ == 0 && extents_->first_in_line_locked(claim_)) {
+        return nullptr;
+    }
+    if (!counted_) ++extents_->waiters_;
+    counted_ = true;
+    return event_.get();
 }
 
 WriterExtents::WaitAnnounce::~WaitAnnounce() {
+    if (counted_) {
+        std::lock_guard<std::mutex> lock(extents_->mutex_);
+        --extents_->waiters_;
+    }
     extents_->waits_.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -188,6 +180,7 @@ WriterExtentsCounters WriterExtents::counters() const {
     out.busy = busy_count_;
     out.over_quota = over_quota_count_;
     out.over_released = over_released_;
+    out.waiters = waiters_;
     out.reservation = static_cast<std::uint64_t>(reservation_.bytes());
     out.reserved =
         pool_ != nullptr ? static_cast<std::uint64_t>(pool_->reserved()) : 0;

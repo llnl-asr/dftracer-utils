@@ -63,10 +63,8 @@ class SplitArgParse : public cli::ArgParse {
             "(default: {}). Accepts units, e.g. 512KB, 4MB">(
             member.checkpoint_default);
         memory.help =
-            "Most memory the chunk writers hold, with units (e.g. 64GB). A "
-            "group of files starts only while the budget holds its writer, "
-            "and one group always runs. 0 means DFTRACER_UTILS_MEM_BUDGET, "
-            "else a third of the available memory";
+            "Most memory the chunk writers hold. A group of files starts only "
+            "while the budget holds its writer, and one group always runs";
         inputs.folder_only = true;
         schema(inputs, runtime_args, member, memory, watchdog);
     }

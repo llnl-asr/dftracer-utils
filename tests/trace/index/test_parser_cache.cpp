@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/trace/index/build/parser_cache.h>
 #include <dftracer/utils/trace/index/file_charge.h>
@@ -26,7 +27,8 @@ using namespace dftracer::utils::trace::index::build;
 namespace {
 
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
-constexpr std::uint64_t PARSER = dom_parser_bytes(trace::PARSE_BATCH_BYTES);
+constexpr std::uint64_t PARSER =
+    json::dom_parser_bytes(trace::PARSE_BATCH_BYTES);
 
 dstd::SharedPtr<FileCharge> build_charge() {
     return dstd::make_shared<FileCharge>(256 * MIB, nullptr,
@@ -135,7 +137,8 @@ TEST_SUITE("ParserCache") {
             ParserLease lease(charge.get());
             REQUIRE_FALSE((*lease).parser.allocate(4 * PARSER_RETAIN_BYTES));
             (*lease).record();
-            CHECK(charge->exact() == dom_parser_bytes(4 * PARSER_RETAIN_BYTES));
+            CHECK(charge->exact() ==
+                  json::dom_parser_bytes(4 * PARSER_RETAIN_BYTES));
             (*lease).release();
             CHECK(charge->exact() == 0);
             // The strings a refused line decodes go to the pool of its reader,

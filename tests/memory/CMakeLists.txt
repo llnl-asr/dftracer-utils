@@ -11,7 +11,9 @@ set(MEMORY_TEST_SOURCES test_system_backend.cpp test_heap.cpp
                         test_arena.cpp test_block.cpp test_block_threads.cpp
                         test_reserve_wait.cpp test_global_new.cpp
                         test_heap_interposed.cpp test_exit_hook_order.cpp
-                        test_cap_charge.cpp test_old_abi_client.cpp)
+                        test_cap_charge.cpp test_lent_heap.cpp
+                        test_old_abi_client.cpp test_cache_slots.cpp
+                        test_held.cpp)
 
 find_package(Threads REQUIRED)
 
@@ -92,7 +94,8 @@ target_include_directories(memory_test_old_abi_client BEFORE
 # system backend.
 foreach(bin_exec test_heap test_pool test_pool_threads test_reclaim test_pressure
                  test_allocator test_arena test_block test_block_threads
-                 test_reserve_wait test_old_abi_client)
+                 test_reserve_wait test_lent_heap test_old_abi_client
+                 test_cache_slots test_held)
   add_test(NAME memory/${bin_exec}_page_heap COMMAND memory_${bin_exec})
   set_tests_properties(
     memory/${bin_exec}_page_heap PROPERTIES ENVIRONMENT

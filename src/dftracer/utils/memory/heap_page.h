@@ -73,14 +73,24 @@ void* page_allocate(std::size_t size, std::size_t align);
 /// Like page_allocate but charges the block to @p pool whatever the scope.
 void* page_allocate_to(std::size_t size, std::size_t align, std::uint16_t pool);
 /// Like page_allocate and page_allocate_to, but null when the memory is not
-/// available. The others end the process.
-void* page_try_allocate(std::size_t size, std::size_t align);
+/// available. The others end the process. A @p kept one may take the room that
+/// the hard cap keeps back.
+void* page_try_allocate(std::size_t size, std::size_t align, bool kept = false);
 void* page_try_allocate_to(std::size_t size, std::size_t align,
                            std::uint16_t pool);
 void page_deallocate(void* p) noexcept;
 void page_deallocate(void* p, std::size_t size) noexcept;
 void page_trim(Mode mode) noexcept;
 void page_trim_thread() noexcept;
+/// Lends the calling thread's heap to page_trim() until page_take_back_heap().
+/// False when the thread has none or lent it already.
+bool page_lend_heap() noexcept;
+/// Only after a page_lend_heap() that was true, on the same thread.
+void page_take_back_heap() noexcept;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+/// The heaps that are lent and that no thread trims at the moment.
+std::size_t page_lent_heaps() noexcept;
+#endif
 
 /// Move a huge block to @p size bytes, which must be larger than LARGE_MAX and
 /// than the block. The contents stay. Returns null and leaves the block intact

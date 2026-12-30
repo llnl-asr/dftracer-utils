@@ -269,7 +269,6 @@ class Committer {
 
     struct WakeState;
     struct WaitForWork;
-    struct StopWait;
     struct EntryList;
 
     /// Where the data file is: it takes records while Open, none from the
@@ -339,8 +338,7 @@ class Committer {
     dftracer::utils::dstd::Vector<PendingEntry> entries_;
     std::uint64_t pending_bytes_ = 0;
     dstd::SharedPtr<WakeState> wake_state_;
-    std::coroutine_handle<> stop_waiter_{};
-    coro::Executor* stop_executor_ = nullptr;
+    WaitRound stop_round_;
     std::condition_variable done_cv_;
     bool stopping_ = false;
     bool started_ = false;

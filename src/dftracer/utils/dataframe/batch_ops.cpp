@@ -702,14 +702,8 @@ std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
     constexpr std::size_t WRITE_COPIES = 6;
     if (flat > bytes && flat / rows > budget / WRITE_COPIES) return 0;
     // The merge and the collected result coexist.
-    const auto room = std::max<std::uint64_t>(
+    return std::max<std::uint64_t>(
         1, budget / (cap ? share::OUTPUT : share::SPILL_STATE));
-    // The merge cuts runs by input bytes. Narrow rows can cost more than
-    // that share in sort scratch alone.
-    const auto run = mul_sat<std::uint64_t>(bytes, share::SORT_RUN);
-    if (run >= need) return room;
-    const auto scaled = static_cast<dstd::uint128_t>(room) * run / need;
-    return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(scaled));
 }
 
 // Whether two dictionary value columns are one column: the same object, or
@@ -995,13 +989,18 @@ static dstd::Result<DataFrame> sort_by_raw(const DataFrame& b,
 }
 
 dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
-                                       bool descending, bool nulls_last) {
+                                       bool descending, bool nulls_last,
+                                       dstd::Vector<std::int64_t>* rows) {
     const Series& key = b.columns[at];
     Series order = argsort(key, descending, nulls_last);
     if (!order.valid())
         return invalid_argument<
             "sort_by: column {} has no order (nested type)">(
             b.names[at].view());
+    if (rows) {
+        const auto picked = order.values<std::int64_t>();
+        rows->assign(picked.begin(), picked.end());
+    }
     return take(b, order);
 }
 
@@ -1069,9 +1068,11 @@ TypeId meet_number_types(dstd::Span<const Series* const> parts) {
     return meet.type();
 }
 
-dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats);
+dstd::Result<Series> concat_struct_by_name(
+    dstd::Span<const Series> mats, JoinLabels labels = JoinLabels::Always);
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
-                                  bool child);
+                                  bool child,
+                                  JoinLabels labels = JoinLabels::Always);
 
 dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
     if (!is_nested(a.id) && a == b) return a;
@@ -1373,7 +1374,8 @@ template <class Off>
 dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
                                         std::int64_t total,
                                         const std::uint8_t* validity,
-                                        std::int64_t null_count) {
+                                        std::int64_t null_count,
+                                        JoinLabels labels) {
     const TypeId t = mats.front().type();
     const bool fixed = t == TypeId::FixedSizeList;
     const std::int32_t size = mats.front().handle()->fixed_size();
@@ -1421,7 +1423,7 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
     }
     dstd::Vector<const Series*> ptrs;
     for (const Series& k : kids) ptrs.push_back(&k);
-    dstd::Result<Series> child = concat_parts(ptrs, true);
+    dstd::Result<Series> child = concat_parts(ptrs, true, labels);
     const bool has_hidden = can_hide_rows(child, mats);
     if (has_hidden) {
         for (std::size_t p = 0; p < mats.size(); ++p) {
@@ -1438,7 +1440,7 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
                     m.is_null(i) ? 1 : 0);
             kids[p] = hide_rows(kids[p], hidden);
         }
-        child = concat_parts(ptrs, true);
+        child = concat_parts(ptrs, true, labels);
     }
     if (!child) return child.error();
     auto* col = new dftu_series();
@@ -1468,8 +1470,9 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
 // A Struct concat: the fields joined by name, then the null rows gathered as
 // nulls.
 dstd::Result<Series> concat_struct(dstd::Span<const Series> mats,
-                                   std::int64_t total, bool any_null) {
-    dstd::Result<Series> fields = concat_struct_by_name(mats);
+                                   std::int64_t total, bool any_null,
+                                   JoinLabels labels) {
+    dstd::Result<Series> fields = concat_struct_by_name(mats, labels);
     if (!fields) return fields.error();
     Series out = std::move(*fields);
     if (!any_null) return out;
@@ -1581,10 +1584,12 @@ bool can_join_dictionaries(dstd::Span<const Series* const> parts) {
 // parts, so a long value is not copied; `child` joins the children of nested
 // parts, whose values keep the value type of the parts. A column with no
 // value at all joins into a dictionary of one null entry. An invalid Series
-// means the parts need the flat path (too many values); a code out of range
-// is an error. Parts over one dictionary keep it, and only their codes copy.
+// means the parts need the flat path (too many values, or more than `labels`
+// takes); a code out of range is an error. Parts over one dictionary keep it,
+// and only their codes copy.
 dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
-                                       std::int64_t total, bool child) {
+                                       std::int64_t total, bool child,
+                                       JoinLabels labels = JoinLabels::Always) {
     constexpr std::int32_t NULL_ENTRY = -1;
     dstd::HashMap<dstd::StringView, std::int32_t> seen;
     dstd::Vector<dstd::StringView> merged;
@@ -1600,6 +1605,19 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
         std::all_of(parts.begin(), parts.end(), [one](const Series* p) {
             return keeps_dictionary(*one, *p->handle()->child());
         });
+    if (!shared && labels == JoinLabels::OfManyRows) {
+        // What an entry takes in the map and the lists fits beside a few rows.
+        constexpr std::int64_t ROWS_PER_ENTRY = 4;
+        const std::int64_t most = total / ROWS_PER_ENTRY;
+        std::int64_t entries = 0;
+        const dftu_series* last = nullptr;
+        for (const Series* p : parts) {
+            const dftu_series* const values = p->handle()->child().get();
+            if (std::exchange(last, values) != values)
+                entries += values->length;
+            if (entries > most) return Series{};
+        }
+    }
     std::size_t merged_bytes = 0;
     ViewBuilder builder;
     for (std::size_t i = 0; !shared && i < parts.size(); ++i) {
@@ -1688,7 +1706,8 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
 // view column over the parts' buffers, or into one dictionary when every part
 // is a dictionary. The result has the Large type when any part has it. An
 // invalid Series means the parts need the flat path.
-dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
+dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts,
+                                       JoinLabels labels) {
     auto family = [](TypeId x) {
         return x == TypeId::String || x == TypeId::LargeString ? TypeId::String
                : x == TypeId::Binary || x == TypeId::LargeBinary
@@ -1710,7 +1729,8 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
     }
 
     if (!json && fam == TypeId::String && can_join_dictionaries(parts)) {
-        dstd::Result<Series> joined = join_dictionaries(parts, total, false);
+        dstd::Result<Series> joined =
+            join_dictionaries(parts, total, false, labels);
         if (!joined || joined->valid()) return joined;
     }
     ViewBuilder builder;
@@ -1736,8 +1756,9 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts) {
 
 }  // namespace
 
-dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts) {
-    return concat_parts(parts, false);
+dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts,
+                                    JoinLabels labels) {
+    return concat_parts(parts, false, labels);
 }
 
 dstd::Result<Series> concat_flat_columns(
@@ -1843,7 +1864,7 @@ dstd::Unexpected<dstd::Error> no_room_for_json(std::size_t bytes) {
 // children's. Children that are all views stay views, so their shared bytes
 // are not copied for each view.
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
-                                  bool child) {
+                                  bool child, JoinLabels labels) {
     if (parts.empty()) return Series{};
     for (const Series* p : parts)
         if (!p->valid())
@@ -1861,14 +1882,14 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         for (const Series* p : parts)
             if (p->length() > 0 || (is_nested(type) && p->type() == type))
                 kept.push_back(p);
-        if (kept.size() < parts.size()) return concat_parts(kept, true);
+        if (kept.size() < parts.size()) return concat_parts(kept, true, labels);
     }
     const bool child_views =
         child && std::all_of(parts.begin(), parts.end(), [](const Series* p) {
             return p->encoding() == Encoding::View;
         });
     if (!child || child_views) {
-        dstd::Result<Series> views = concat_text_views(parts);
+        dstd::Result<Series> views = concat_text_views(parts, labels);
         if (!views) return views.error();
         if (views->valid()) return views;
     }
@@ -1881,7 +1902,8 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     if (child && !json && can_join_dictionaries(parts)) {
         std::int64_t rows = 0;
         for (const Series* p : parts) rows += p->length();
-        dstd::Result<Series> joined = join_dictionaries(parts, rows, true);
+        dstd::Result<Series> joined =
+            join_dictionaries(parts, rows, true, labels);
         if (!joined || joined->valid()) return joined;
     }
     dstd::Vector<Series> mats;
@@ -1923,19 +1945,21 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                 widened.push_back(m.type() == wide ? m.share() : m.cast(wide));
             dstd::Vector<const Series*> ptrs;
             for (const Series& w : widened) ptrs.push_back(&w);
-            return concat_columns(ptrs);
+            return concat_columns(ptrs, labels);
         }
     }
     const auto typed =
         std::find_if(mats.begin(), mats.end(),
                      [&](const Series& m) { return !all_null(m); });
-    TypeId t = typed == mats.end() ? mats.front().type() : typed->type();
+    // Nulls alone take the type of the first part.
+    const Series like = (typed == mats.end() ? mats.front() : *typed).share();
+    TypeId t = like.type();
     const bool nested = is_nested(t);
-    if (typed != mats.end() && !nested && !typed->is_json())
+    if (!nested && !like.is_json())
         for (Series& m : mats)
             if (m.type() != t && all_null(m) &&
                 !wide_type_of({m.type(), m.is_json()}, {t, false})) {
-                m = null_column_like(*typed, m.length());
+                m = null_column_like(like, m.length());
                 if (!m.valid())
                     return invalid_argument<
                         "concat: column type '{}' is unsupported">(
@@ -2032,10 +2056,12 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         std::int64_t nulls = 0;
         for (const Series& m : mats) nulls += m.null_count();
         const std::uint8_t* bits = any_null ? validity.data() : nullptr;
-        if (t == TypeId::Struct) return concat_struct(mats, total, any_null);
-        return t == TypeId::LargeList
-                   ? concat_list_family<std::int64_t>(mats, total, bits, nulls)
-                   : concat_list_family<std::int32_t>(mats, total, bits, nulls);
+        if (t == TypeId::Struct)
+            return concat_struct(mats, total, any_null, labels);
+        return t == TypeId::LargeList ? concat_list_family<std::int64_t>(
+                                            mats, total, bits, nulls, labels)
+                                      : concat_list_family<std::int32_t>(
+                                            mats, total, bits, nulls, labels);
     }
     const std::uint8_t* vptr = any_null ? validity.data() : nullptr;
 
@@ -2762,11 +2788,12 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
 }
 
 dstd::Result<Series> concat_owned(dstd::Span<const Series> owned,
-                                  bool child = false) {
+                                  bool child = false,
+                                  JoinLabels labels = JoinLabels::Always) {
     dstd::Vector<const Series*> cols;
     cols.reserve(owned.size());
     for (const Series& s : owned) cols.push_back(&s);
-    return concat_parts(cols, child);
+    return concat_parts(cols, child, labels);
 }
 
 }  // namespace
@@ -2774,7 +2801,8 @@ dstd::Result<Series> concat_owned(dstd::Span<const Series> owned,
 // Struct parts join by field name, in first-seen order, or by position when
 // they share one list of names that repeats a name. A field a part lacks is
 // nulls, and a field with different types widens as the diagonal concat does.
-dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
+dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats,
+                                           JoinLabels labels) {
     dstd::Vector<DataFrame> frames(mats.size());
     dstd::Vector<const DataFrame*> parts;
     dstd::Vector<std::int64_t> rows;
@@ -2809,7 +2837,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
         auto owned = diagonal_parts(parts, schema.names[c], schema.types[c],
                                     schema.json[c], &rows);
         if (!owned) return owned.error();
-        dstd::Result<Series> field = concat_owned(*owned, true);
+        dstd::Result<Series> field = concat_owned(*owned, true, labels);
         if (can_hide_rows(field, mats)) {
             for (std::size_t i = 0; i < mats.size(); ++i) {
                 if (mats[i].null_count() == 0) continue;
@@ -2819,7 +2847,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats) {
                     hidden.push_back(mats[i].is_null(r) ? 1 : 0);
                 (*owned)[i] = hide_rows((*owned)[i], hidden);
             }
-            field = concat_owned(*owned, true);
+            field = concat_owned(*owned, true, labels);
         }
         if (!field) return field.error();
         fields.push_back(std::move(*field));
@@ -3795,7 +3823,8 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
 dstd::Result<DataFrame> sort_in_memory(
     const DataFrame& b, dstd::Vector<const Series*> keys,
     dstd::Span<const std::uint8_t> descending,
-    dstd::Span<const std::uint8_t> nulls_last) {
+    dstd::Span<const std::uint8_t> nulls_last,
+    dstd::Vector<std::int64_t>* rows) {
     const auto name = [&](std::size_t i) {
         return b.names[static_cast<std::size_t>(keys[i] - b.columns.data())]
             .view();
@@ -3838,8 +3867,13 @@ dstd::Result<DataFrame> sort_in_memory(
     }
     const std::int64_t n = b.num_rows();
     dstd::Vector<std::int64_t> order(static_cast<std::size_t>(n));
+    const auto give = [&] {
+        DataFrame sorted = take(b, order);
+        if (rows) *rows = std::move(order);
+        return sorted;
+    };
     if (keys.size() == 1 && permutation_order(*keys[0], desc_of(0), n, order))
-        return take(b, order);
+        return give();
     struct KeyRead {
         const dftu_series* h;
         bool desc;
@@ -3860,7 +3894,7 @@ dstd::Result<DataFrame> sort_in_memory(
     if (reads.size() == 1 && !reads[0].ranks.empty()) {
         counting_order(reads[0].ranks, reads[0].nranks, reads[0].desc,
                        order.data(), reads[0].nulls_last);
-        return take(b, order);
+        return give();
     }
     {
         dstd::Vector<std::uint8_t> desc(keys.size());
@@ -3874,8 +3908,7 @@ dstd::Result<DataFrame> sort_in_memory(
             text[i].tried = reads[i].text;
             if (!reads[i].ranks.empty()) text[i].ranks = &reads[i].ranks;
         }
-        if (radix_order(keys, desc, last, n, order, text))
-            return take(b, order);
+        if (radix_order(keys, desc, last, n, order, text)) return give();
     }
     for (std::int64_t i = 0; i < n; ++i) order[static_cast<std::size_t>(i)] = i;
     parallel_stable_sort_indices(order, [&](std::int64_t a, std::int64_t bb) {
@@ -3915,7 +3948,7 @@ dstd::Result<DataFrame> sort_in_memory(
         }
         return false;
     });
-    return take(b, order);
+    return give();
 }
 
 dstd::Result<DataFrame> sort_by_multi(const DataFrame& b,

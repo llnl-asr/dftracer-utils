@@ -806,6 +806,12 @@ TEST_SUITE("DFTracerView") {
         CHECK(sorted_lines(spilled) == sorted_lines(in_mem));
     }
 
+    TEST_CASE("--memory-budget is the budget of the process") {
+        dftu_utils_test::check_memory_budget_flag(
+            find_view_binary(), "dftracer_view",
+            {"--group-by", "name", "--agg", "count"});
+    }
+
     TEST_CASE("time-scale runs") {
         ViewCase v;
         if (!v.ready()) return;

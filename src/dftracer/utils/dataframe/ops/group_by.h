@@ -89,6 +89,7 @@ class GroupByOp final : public exec::SinkOp {
     /// Only bind() makes one.
     GroupByOp(Bound, GroupBySpec spec, std::uint64_t budget,
               std::int64_t morsel_rows);
+    ~GroupByOp() override;
 
     /// The next rows of a source as the fold reads them, at most `rows` and few
     /// enough that the state of one morsel stays within an eighth of the spill

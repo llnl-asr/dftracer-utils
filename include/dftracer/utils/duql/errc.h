@@ -20,19 +20,15 @@ enum class DuqlErrc : std::int32_t {
     Unsupported,  ///< predicate has no columnar (vec-mask) lowering
 };
 
-inline constexpr dstd::ErrorCodeInfo DUQL_ERROR_INFOS[] = {
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(DuqlErrc::Parse),
-     dstd::Condition::Parse, "PARSE"},
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(DuqlErrc::Pattern),
-     dstd::Condition::InvalidArgument, "PATTERN"},
-    {&ERROR_DOMAIN, static_cast<std::int32_t>(DuqlErrc::Unsupported),
-     dstd::Condition::Unsupported, "UNSUPPORTED"},
-};
+inline constexpr auto DUQL_ERROR_INFOS = dstd::detail::make_error_table(
+    ERROR_DOMAIN, {
+                      {dstd::Condition::Parse, "PARSE"},
+                      {dstd::Condition::InvalidArgument, "PATTERN"},
+                      {dstd::Condition::Unsupported, "UNSUPPORTED"},
+                  });
 
 constexpr const dstd::ErrorCodeInfo& error_info(DuqlErrc code) noexcept {
-    const auto at = static_cast<std::size_t>(code);
-    return at < std::size(DUQL_ERROR_INFOS) ? DUQL_ERROR_INFOS[at]
-                                            : DUQL_ERROR_INFOS[0];
+    return DUQL_ERROR_INFOS[code];
 }
 
 }  // namespace dftracer::utils::duql

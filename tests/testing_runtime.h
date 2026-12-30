@@ -58,6 +58,15 @@ void run_coro(Fn&& fn, dftracer::utils::dstd::StringView tag = "test") {
     rt.shutdown();
 }
 
+/// Returns once the one thread of `rt` is free, so each task that started has
+/// ended or waits.
+inline void settle(dftracer::utils::Runtime& rt) {
+    const auto nothing = []() -> dftracer::utils::coro::CoroTask<void> {
+        co_return;
+    };
+    ok(rt.submit(nothing()).get());
+}
+
 /// Runs `fn` in a task scope as the task `name` on a private Runtime of the
 /// default width, blocks until it ends and ends the test when it failed.
 template <typename Fn>

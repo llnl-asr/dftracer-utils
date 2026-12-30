@@ -9,6 +9,8 @@ import pandas as pd
 
 from dftracer.utils import DataFrame, col
 
+from .common import UNDER_VALGRIND
+
 N = 1_200_000  # past the sizes where the many-group routes and the column batches begin
 GROUPS = 5_000
 
@@ -103,7 +105,7 @@ def test_the_same_group_by_gives_the_same_bits_on_every_run():
         pdf = pd.DataFrame({"k": keys, "x": rng.normal(1e3, 7, n), "y": rng.integers(0, 1000, n)})
         df = DataFrame.from_pandas(pdf)
         seen = set()
-        for _ in range(8):
+        for _ in range(3 if UNDER_VALGRIND else 8):
             got = (
                 df.group_by("k")
                 .agg(
@@ -120,7 +122,7 @@ def test_the_same_group_by_gives_the_same_bits_on_every_run():
                     b"".join(b if isinstance(b, bytes) else repr(b).encode() for b in _bits(got))
                 ).hexdigest()
             )
-        assert len(seen) == 1, f"{label}: {len(seen)} different results in 8 runs"
+        assert len(seen) == 1, f"{label}: {len(seen)} different results"
 
 
 def test_moment_cells_give_the_bits_of_the_general_state():

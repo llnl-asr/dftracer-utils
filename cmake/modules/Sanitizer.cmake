@@ -81,6 +81,11 @@ function(configure_sanitizers)
     list(APPEND SANITIZER_FLAGS "-fsanitize=undefined"
          "-fno-omit-frame-pointer")
     list(APPEND SANITIZER_LINK_FLAGS "-fsanitize=undefined")
+    # The vptr check calls a good object bad when no file handle is left for
+    # the pipe it opens, as in some tests. The build without ASan keeps it.
+    if(DFTRACER_UTILS_ENABLE_ASAN)
+      list(APPEND SANITIZER_FLAGS "-fno-sanitize=vptr")
+    endif()
     # GCC cannot constant-evaluate a null check, so the compile-time format
     # checks of dstd::fmt fail to build with these three on.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

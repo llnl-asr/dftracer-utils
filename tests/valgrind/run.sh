@@ -556,12 +556,14 @@ setup_python() {
   "$VENV_DIR/bin/pip" uninstall --quiet --yes polars polars-runtime-32 polars-runtime-64 polars-runtime-compat
 }
 
-# Run one pytest file under its own Valgrind process, recording exit code.
+# Run a group of pytest files under one Valgrind process, recording exit code.
 # Mirrors run_cpp_one so Python tests run in parallel like C++ tests do.
-run_py_one() {
-  local file="$1" rdir="$2" xmldir="$3" py_timeout="$4"
+run_py_group() {
+  local rdir="$1" xmldir="$2" py_timeout="$3"
+  shift 3
   local fname rc=0
-  fname="$(basename "$file" .py)"
+  fname="$(basename "$1" .py)"
+  (($# > 1)) && fname+="_and_$(($# - 1))_more"
   local logf="$LOG_DIR/python-${fname}.log"
 
   # A test that forks and ends the child with os._exit leaves it holding the
@@ -574,19 +576,25 @@ run_py_one() {
   [[ "$py_timeout" != "0" ]] && py_tmo_cmd=(timeout --kill-after=30 "$py_timeout")
 
   log "Python ▶ $fname"
+  (($# > 1)) && printf '         %s\n' "${@#"$REPO_ROOT"/}"
   local start_ts
   start_ts="$(now_s)"
   (PYTHONMALLOC=malloc PYTHONDONTWRITEBYTECODE=1 \
     "${py_tmo_cmd[@]}" \
     valgrind --tool=memcheck --num-callers=20 --fair-sched=yes "${tc_opts[@]}" ${VALGRIND_EXTRA_OPTS:-} \
     --child-silent-after-fork=yes \
+    --error-limit=no \
     --leak-check=full \
     --show-leak-kinds=definite,indirect \
     --suppressions="$SUPP_DIR/valgrind-python.supp" \
     --suppressions="$SUPP_DIR/valgrind-cpp.supp" \
     --xml=yes --xml-file="$xmldir/p.%p.${fname}.xml" \
-    "$VENV_DIR/bin/python" -m pytest "$file" \
+    "$VENV_DIR/bin/python" -m pytest "$@" \
     -p no:cacheprovider -q >"$logf" 2>&1) || rc=$?
+  if ((rc == 0)) && ! grep -qs '</valgrindoutput>' "$xmldir"/p.*."${fname}".xml; then
+    err "Python $fname left no complete Valgrind report"
+    rc=1
+  fi
   printf '%s\t%s\n' "$rc" "$fname" >"$rdir/${fname}.rc"
   printf '%s\t%s\n' "$fname" \
     "$(awk -v a="$start_ts" -v b="$(now_s)" 'BEGIN { printf "%.1f", b - a }')" \
@@ -632,10 +640,12 @@ run_py() {
     done < <(find "$REPO_ROOT/tests/python" -name "test_*.py" | sort)
   fi
 
-  local shard="${VALGRIND_SHARD:-1/1}"
-  if [[ "$shard" != "1/1" ]]; then
-    # Greedy longest-first split by py-durations.tsv; a hint is for balance only.
-    mapfile -t files < <(python3 - "$shard" "$SUPP_DIR/py-durations.tsv" "${files[@]}" <<'PY'
+  # Python starts slowly under Valgrind, so short files share a process.
+  local shard="${VALGRIND_SHARD:-1/1}" group_seconds=600
+  [[ "${VALGRIND_EMIT_DURATIONS:-0}" == "1" ]] && group_seconds=0
+  local groups=()
+  # Greedy longest-first split by py-durations.tsv; a hint is for balance only.
+  mapfile -t groups < <(python3 - "$shard" "$SUPP_DIR/py-durations.tsv" "$group_seconds" "${files[@]}" <<'PY'
 import os, sys
 
 index, count = (int(x) for x in sys.argv[1].split("/", 1))
@@ -656,20 +666,30 @@ except OSError:
     pass
 default = sorted(hints.values())[len(hints) // 2] if hints else 1.0
 weight = lambda f: hints.get(os.path.basename(f)[:-3], default)
+limit = float(sys.argv[3]) if hints else 0
 bins = [[] for _ in range(count)]
 loads = [0.0] * count
-for f in sorted(sys.argv[3:], key=lambda f: -weight(f)):
+for f in sorted(sys.argv[4:], key=lambda f: -weight(f)):
     i = loads.index(min(loads))
     bins[i].append(f)
     loads[i] += weight(f)
-print("\n".join(sorted(bins[index - 1])))
+groups = []
+for f in bins[index - 1]:
+    for g in groups:
+        if limit and sum(map(weight, g)) + weight(f) <= limit:
+            g.append(f)
+            break
+    else:
+        groups.append([f])
+for g in sorted(groups, key=lambda g: -sum(map(weight, g))):
+    print("\t".join(g))
 PY
-    )
-    log "Python shard $shard: ${#files[@]} file(s)"
-  fi
-
-  log "Python tests under Valgrind (${#files[@]} file(s) x $(test_jobs) parallel):"
-  printf '         %s\n' "${files[@]}"
+  )
+  ((${#groups[@]} > 0)) || {
+    err "Python shard $shard has no test file"
+    return 1
+  }
+  log "Python tests under Valgrind, shard $shard (${#groups[@]} process(es) x $(test_jobs) parallel)"
 
   local xmldir="$LOG_DIR/python-xml"
   rm -rf "$xmldir"
@@ -690,11 +710,12 @@ PY
   rm -rf "$results_dir"
   mkdir -p "$results_dir"
 
-  local total=0
-  for file in "${files[@]}"; do
+  local total=0 group members
+  for group in "${groups[@]}"; do
     total=$((total + 1))
     while (($(jobs -rp | wc -l) >= max_jobs)); do wait -n || true; done
-    run_py_one "$file" "$results_dir" "$xmldir" "$py_timeout" &
+    IFS=$'\t' read -ra members <<<"$group"
+    run_py_group "$results_dir" "$xmldir" "$py_timeout" "${members[@]}" &
   done
   wait || true
 
@@ -732,6 +753,13 @@ PY
       failed_names+=("$fname")
     fi
   done
+  local rc_files=("$results_dir"/*.rc) lost
+  [[ -e "${rc_files[0]}" ]] || rc_files=()
+  lost=$((total - ${#rc_files[@]}))
+  if ((lost > 0)); then
+    failed=$((failed + lost))
+    failed_names+=("$lost process(es) with no result")
+  fi
 
   local nproc
   nproc=$(find "$xmldir" -name 'p.*.xml' | wc -l | tr -d ' ')
@@ -744,7 +772,7 @@ PY
   local filt_rc=0
   python3 "$SUPP_DIR/ours_only.py" --match "$match" "$xmldir"/p.*.xml || filt_rc=$?
 
-  log "Python summary: $((total - failed))/$total file(s) passed under Valgrind"
+  log "Python summary: $((total - failed))/$total process(es) passed under Valgrind"
   if ((failed > 0)); then
     err "Python Valgrind failures: ${failed_names[*]}"
     return 1

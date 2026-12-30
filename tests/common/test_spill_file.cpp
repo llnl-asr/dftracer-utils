@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/external_sort.h>
 #include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>

@@ -177,6 +177,9 @@ jobs:
       actions: write
     uses: ./.github/workflows/sanitizers.yml
     secrets: inherit
+    with:
+      all: true
+      shards: '[1, 2, 3]'
 
   tsan:
     permissions:
@@ -194,5 +197,3 @@ jobs:
       actions: write
     uses: ./.github/workflows/ubsan.yml
     secrets: inherit
-    with:
-      long: true

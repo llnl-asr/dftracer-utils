@@ -9,9 +9,11 @@ import numpy as np
 
 import dftracer.utils as dft
 
-ROWS = 1_000_000
+from .common import UNDER_VALGRIND, valgrind_scale
+
+ROWS = valgrind_scale(1_000_000)
 THREADS = 8
-ROUNDS = 50
+ROUNDS = 14 if UNDER_VALGRIND else 50
 
 
 def _tasks(s, words, df):

@@ -63,5 +63,6 @@ tests/trace/index/input_syscalls_interpose.cpp | map, pair, string | the interpo
 src/dftracer/utils/python/core/errors.cpp | new | the nothrow form, which dstd::make_unique does not have
 
 # Registries that must outlive the memory exit check.
+src/dftracer/utils/dstd/file_lock.cpp | vector | a dstd::Vector charges the memory pool of whoever locks first
 src/dftracer/utils/dataframe/op_registry.cpp | make_shared, shared_ptr, string, unordered_map, vector | registered at static init, before the exit check, and the built-in index is never freed
 tests/testing_utilities.cpp | string, vector | test bookkeeping that outlives the exit check

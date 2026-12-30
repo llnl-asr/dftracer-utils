@@ -5569,6 +5569,11 @@ dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
             drop_stage();
             continue;
         }
+#if defined(__EMSCRIPTEN__)
+        // An open directory there is only the path it was opened by.
+        dir = parent.open_dir_nofollow(box.name);
+        if (!dir) return dstd::Unexpected<dstd::Error>(dir.error());
+#endif
         box.dir = std::move(*dir);
         return box;
     }

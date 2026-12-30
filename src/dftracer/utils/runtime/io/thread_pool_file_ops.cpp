@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_lock.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <fcntl.h>
@@ -185,7 +186,7 @@ ssize_t run_blocking(const IoOp& op) noexcept {
             result = ::open(op.path, op.flags, op.mode);
             break;
         case IoOpKind::Close:
-            result = ::close(op.handle);
+            result = dstd::internal::close_file(op.handle);
             break;
         case IoOpKind::Fsync:
             result = ::fsync(op.handle);

@@ -212,7 +212,8 @@ class File {
     /// The handle stays owned by this File and is valid until it closes.
     NativeHandle native_handle() const noexcept { return handle_; }
 
-    /// Gives up the handle without closing it. The caller closes it.
+    /// Gives up the handle without closing it. The caller closes it. Call
+    /// @ref unlock first: WebAssembly keeps a lock past a plain close().
     NativeHandle release() noexcept {
         const NativeHandle handle = handle_;
         handle_ = -1;

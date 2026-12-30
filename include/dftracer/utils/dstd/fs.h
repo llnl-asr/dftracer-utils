@@ -67,7 +67,8 @@ Expected<void, Error> rename(PathView from, PathView to);
 /// Renames from to to only when to does not exist, in one step, so a file
 /// that appears at to meanwhile is never replaced. True when renamed, false
 /// when to exists. A kernel or file system that cannot do it is an error with
-/// Condition::Unsupported; there is no fallback.
+/// Condition::Unsupported; there is no fallback. WebAssembly has no such step:
+/// there only two calls of this function never replace each other's file.
 Expected<bool, Error> rename_no_replace(PathView from, PathView to);
 /// Swaps the entries `a` and `b`, which both exist, in one step, so neither
 /// path is ever free. A kernel or file system that cannot do it is an error

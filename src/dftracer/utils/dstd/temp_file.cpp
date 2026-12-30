@@ -22,7 +22,7 @@ Expected<TempFile, Error> TempFile::create(PathView dir) {
     if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL)
         return Unexpected(internal::errno_error(errno, dir.str()));
 #endif
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
     String path((dir / "dstd-XXXXXX").str());
     File file = File::from_native_handle(::mkostemp(path.data(), O_CLOEXEC));
     if (!file.is_open()) return Unexpected(internal::errno_error(errno, path));

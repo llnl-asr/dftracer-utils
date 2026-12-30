@@ -13,7 +13,12 @@ inline constexpr std::size_t DEBUG_REDZONE_BYTES = 16;
 inline constexpr std::size_t DEBUG_QUARANTINE_BLOCKS = 64;
 /// One 32-byte slot per address a block ever had. Only the touched pages are
 /// backed.
+#if defined(__EMSCRIPTEN__)
+// Emscripten writes zeros over a new mapping, which backs all of it.
+inline constexpr std::size_t DEBUG_TABLE_SLOTS = std::size_t{1} << 22;
+#else
 inline constexpr std::size_t DEBUG_TABLE_SLOTS = std::size_t{1} << 27;
+#endif
 inline constexpr std::size_t DEBUG_SITE_GROUPS = 1024;
 inline constexpr std::size_t DEBUG_SITE_TOTALS = std::size_t{1} << 16;
 inline constexpr std::uint8_t DEBUG_FREED_FILL = 0xdd;

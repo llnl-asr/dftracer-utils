@@ -76,6 +76,12 @@ set(DEPENDENCY_LIBRARY_DIRS "")
 # Options
 # ##############################################################################
 
+if(EMSCRIPTEN)
+  # A coroutine that takes a std::shared_ptr by value frees it twice: clang
+  # copies a trivial_abi parameter to the frame before the move empties it.
+  add_compile_definitions(__trivial_abi__=)
+endif()
+
 option(DFTRACER_UTILS_TESTS "Build tests" OFF)
 option(DFTRACER_UTILS_COVERAGE "Enable coverage reporting" OFF)
 option(DFTRACER_UTILS_DEBUG "Enable debug mode including verbose logging" OFF)

@@ -62,8 +62,14 @@ function(create_pkgconfig_file)
     string(APPEND PC_CONTENT "Cflags.private: ${PKG_CFLAGS_PRIVATE}\n")
   endif()
 
-  string(APPEND PC_CONTENT "Libs: -L\${libdir} -l${PKG_TARGET}\n")
-  string(APPEND PC_CONTENT "Cflags: -I\${includedir}\n")
+  set(pc_libs "-L\${libdir} -l${PKG_TARGET}")
+  set(pc_cflags "-I\${includedir}")
+  if(EMSCRIPTEN)
+    string(APPEND pc_libs " -pthread -m64")
+    string(APPEND pc_cflags " -D__trivial_abi__= -pthread -m64")
+  endif()
+  string(APPEND PC_CONTENT "Libs: ${pc_libs}\n")
+  string(APPEND PC_CONTENT "Cflags: ${pc_cflags}\n")
 
   # Write pkg-config file using NAME for the filename
   set(PC_FILE "${CMAKE_CURRENT_BINARY_DIR}/${PKG_NAME}.pc")

@@ -117,7 +117,8 @@ class Dir {
                                  StringView to_name) const;
     /// renameat of name to to_name in to only when to_name does not exist,
     /// in one step. True when renamed, false when to_name exists, an error
-    /// with Condition::Unsupported when the file system cannot do it.
+    /// with Condition::Unsupported when the file system cannot do it. In
+    /// WebAssembly it has the limit of @ref fs::rename_no_replace.
     Expected<bool, Error> rename_no_replace(StringView name, const Dir& to,
                                             StringView to_name) const;
     /// linkat of name to to_name in to, never following a symlink. True when

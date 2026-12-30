@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_lock.h>
 #include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <fcntl.h>
@@ -80,7 +81,7 @@ Expected<void, Error> fallocate_range(int fd, int mode, std::uint64_t offset,
 }  // namespace
 
 File::~File() {
-    if (handle_ >= 0) ::close(handle_);
+    if (handle_ >= 0) internal::close_file(handle_);
 }
 
 File::File(File&& other) noexcept : handle_(other.handle_) {
@@ -89,7 +90,7 @@ File::File(File&& other) noexcept : handle_(other.handle_) {
 
 File& File::operator=(File&& other) noexcept {
     if (this != &other) {
-        if (handle_ >= 0) ::close(handle_);
+        if (handle_ >= 0) internal::close_file(handle_);
         handle_ = other.handle_;
         other.handle_ = -1;
     }
@@ -218,7 +219,7 @@ Expected<void, Error> File::close() noexcept {
     if (handle_ < 0) return {};
     const int fd = handle_;
     handle_ = -1;
-    if (::close(fd) != 0 && errno != EINTR) {
+    if (internal::close_file(fd) != 0 && errno != EINTR) {
         return Unexpected(internal::errno_error(errno, "close"));
     }
     return {};
@@ -441,7 +442,7 @@ Expected<void, Error> File::advise(Advice advice, std::uint64_t offset,
                                    std::uint64_t length) const {
     auto at = to_offset(offset, length, "advise");
     if (!at) return Unexpected(at.error());
-#if defined(__linux__)
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
     int hint = POSIX_FADV_NORMAL;
     switch (advice) {
         case Advice::Normal:
@@ -552,7 +553,7 @@ namespace {
 Expected<bool, Error> try_flock(NativeHandle handle, int mode) {
     int rc = -1;
     do {
-        rc = ::flock(handle, mode | LOCK_NB);
+        rc = internal::lock_file(handle, mode | LOCK_NB);
     } while (rc != 0 && errno == EINTR);
     if (rc == 0) return true;
     if (errno == EWOULDBLOCK) return false;
@@ -572,7 +573,7 @@ Expected<bool, Error> File::try_lock_shared() const {
 Expected<void, Error> File::lock() const {
     int rc = -1;
     do {
-        rc = ::flock(handle_, LOCK_EX);
+        rc = internal::lock_file(handle_, LOCK_EX);
     } while (rc != 0 && errno == EINTR);
     if (rc != 0) return Unexpected(internal::errno_error(errno, "flock"));
     return {};
@@ -581,7 +582,7 @@ Expected<void, Error> File::lock() const {
 Expected<void, Error> File::unlock() const {
     int rc = -1;
     do {
-        rc = ::flock(handle_, LOCK_UN);
+        rc = internal::lock_file(handle_, LOCK_UN);
     } while (rc != 0 && errno == EINTR);
     if (rc != 0) return Unexpected(internal::errno_error(errno, "flock"));
     return {};

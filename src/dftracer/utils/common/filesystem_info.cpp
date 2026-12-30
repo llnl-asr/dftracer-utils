@@ -217,6 +217,9 @@ FilesystemKind filesystem_kind(dstd::PathView path) noexcept {
     struct statfs st{};
     if (::statfs(target.c_str(), &st) != 0) return FilesystemKind::Unknown;
     return classify_fstype_name(st.f_fstypename);
+#elif defined(__EMSCRIPTEN__)
+    // Its files belong to this one process, on whatever disk.
+    return FilesystemKind::Local;
 #else
     return FilesystemKind::Unknown;
 #endif
@@ -251,6 +254,8 @@ dstd::Vector<MountInfo> list_mounts() noexcept {
         mounts.push_back({dstd::Path(buf[i].f_mntonname),
                           classify_fstype_name(buf[i].f_fstypename),
                           dstd::String()});
+#elif defined(__EMSCRIPTEN__)
+    mounts.push_back({dstd::Path("/"), FilesystemKind::Local, dstd::String()});
 #endif
     return mounts;
 }

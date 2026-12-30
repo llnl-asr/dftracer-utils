@@ -2109,6 +2109,11 @@ def merge_flamegraph_partials(partials: Sequence[bytes]) -> PublicDataFrame:
 def duql_canonical(text: str, /) -> str: ...
 
 
+def _duql_in_list(field: str, values: list[str | int | float | bool], negated: bool, /) -> str:
+    """The duql text of an ``is_in`` over bools, numbers or strings, which
+    stands under a ``not`` when ``negated``."""
+
+
 def duql_load_path(path: str, /) -> None:
     """Load the macros of a ``.duql`` file or of a directory of them."""
 
@@ -2894,6 +2899,7 @@ _EXPORTS = (
     "collect_all",
     "merge_flamegraph_partials",
     "duql_canonical",
+    "_duql_in_list",
     "duql_load_path",
     "plugin_results",
     "tables_among_traces",

@@ -39,6 +39,7 @@
 #include <dftracer/utils/python/trace/trace_viewer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/internal/push_leaf.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/time_metric.h>
@@ -1348,6 +1349,29 @@ PyObject* duql_canonical_py(PyObject*, PyObject* arg) {
     });
 }
 
+PyObject* duql_in_list_py(PyObject*, PyObject* args) {
+    PyObject* field_arg = nullptr;
+    PyObject* list = nullptr;
+    int negated = 0;
+    if (!PyArg_ParseTuple(args, "UO!p", &field_arg, &PyList_Type, &list,
+                          &negated))
+        return nullptr;
+    const char* field = as_utf8(field_arg);
+    if (!field) return nullptr;
+    dftracer::utils::dstd::Vector<dftracer::utils::duql::LiteralNode> values;
+    values.reserve(static_cast<std::size_t>(PyList_GET_SIZE(list)));
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i)
+        if (!duql_param(PyList_GET_ITEM(list, i), values.emplace_back().value))
+            return nullptr;
+    return guard([&]() -> PyObject* {
+        const dftracer::utils::dstd::String out =
+            trace::internal::in_list(field, std::move(values), negated != 0)
+                .to_string();
+        return PyUnicode_FromStringAndSize(out.data(),
+                                           static_cast<Py_ssize_t>(out.size()));
+    });
+}
+
 PyMethodDef module_methods[] = {
     {"merge_flamegraph_partials", merge_flamegraph_partials_py, METH_O,
      "merge_flamegraph_partials(partials) -> node DataFrame (no scan)."},
@@ -1357,6 +1381,9 @@ PyMethodDef module_methods[] = {
      "duql_load_path(path): load the macros of a .duql file or directory."},
     {"duql_canonical", duql_canonical_py, METH_O,
      "duql_canonical(text) -> the canonical duql text of `text`."},
+    {"_duql_in_list", duql_in_list_py, METH_VARARGS,
+     "_duql_in_list(field, values, negated) -> the duql text of an is_in, "
+     "which stands under a not when `negated`."},
     {nullptr, nullptr, 0, nullptr}};
 
 // -- _LiveTraceViewer -------------------------------------------------------

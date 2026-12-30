@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace dftracer::utils::dataframe {
@@ -189,7 +190,33 @@ void store_domain(dftu_scalar& out, T value) {
     }
 }
 
+// The ERR scalar a reduction returns instead of a value. The error and its text
+// live in thread-local storage, so they stay valid until the next reduction on
+// this thread (dftu_error borrows its message).
+dftu_scalar refuse(dftracer::utils::dstd::StringView message) {
+    static thread_local dftracer::utils::dstd::String text;
+    static thread_local dftu_error err;
+    text = message;
+    err.domain = dftracer::utils::dstd::CORE_ERROR_DOMAIN.id;
+    err.code = static_cast<std::int32_t>(
+        dftracer::utils::dstd::Condition::Unsupported);
+    err.status = DFTU_E_UNSUPPORTED;
+    err.message = text.c_str();
+    dftu_scalar out{};
+    out.kind = DFTU_SCALAR_TAG_ERR;
+    out.value.err = &err;
+    return out;
+}
+
 void store_domain(dftu_scalar& out, dftracer::utils::dstd::StringView value) {
+    constexpr std::size_t LONGEST = std::numeric_limits<std::uint32_t>::max();
+    if (value.size() > LONGEST) {
+        out = refuse(
+            dftracer::utils::dstd::fmt<
+                "reduce: a text of {} bytes is longer than a scalar holds ({} "
+                "bytes)">(value.size(), LONGEST));
+        return;
+    }
     out.kind = DFTU_SCALAR_TAG_STR;
     out.len = static_cast<std::uint32_t>(value.size());
     out.value.s = value.data() != nullptr ? value.data() : "";
@@ -649,24 +676,6 @@ const char* reduce_op_name(std::int32_t op) {
     return "op";
 }
 
-// The ERR scalar a reduction returns instead of a value. The error and its text
-// live in thread-local storage, so they stay valid until the next reduction on
-// this thread (dftu_error borrows its message).
-dftu_scalar refuse(dftracer::utils::dstd::StringView message) {
-    static thread_local dftracer::utils::dstd::String text;
-    static thread_local dftu_error err;
-    text = message;
-    err.domain = dftracer::utils::dstd::CORE_ERROR_DOMAIN.id;
-    err.code = static_cast<std::int32_t>(
-        dftracer::utils::dstd::Condition::Unsupported);
-    err.status = DFTU_E_UNSUPPORTED;
-    err.message = text.c_str();
-    dftu_scalar out{};
-    out.kind = DFTU_SCALAR_TAG_ERR;
-    out.value.err = &err;
-    return out;
-}
-
 dftu_scalar refuse_type(std::int32_t op, dftracer::utils::dataframe::TypeId t) {
     return dftracer::utils::dataframe::refused_reduction(reduce_op_name(op), t);
 }
@@ -721,10 +730,7 @@ dftu_scalar reduce_string(const dftu_series& v, std::int32_t op) {
     } else {
         scan_string(v, is_min, found, best);
     }
-    if (found) {
-        out.len = static_cast<std::uint32_t>(best.size());
-        out.value.s = best.data();
-    }
+    if (found) store_domain(out, best);
     return out;
 }
 

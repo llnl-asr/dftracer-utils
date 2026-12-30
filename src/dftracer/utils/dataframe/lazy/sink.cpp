@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/sink_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -53,17 +54,54 @@ struct Output {
     }
 };
 
+// A sink and the options of one output.
+struct Target {
+    dstd::SharedPtr<SinkFactory> sink;
+    dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options;
+
+    dstd::Result<Output> bind(dstd::Span<const dstd::String> names,
+                              dstd::Span<const TypeId> types) const {
+        auto bound = sink->bind(names, types, options);
+        if (!bound) return bound.error();
+        Output output;
+        output.writer = std::move(*bound);
+        return output;
+    }
+
+    dstd::Result<Output> bind(const Schema& schema) const {
+        dstd::Vector<dstd::String> names;
+        dstd::Vector<TypeId> types;
+        names.reserve(schema.fields.size());
+        types.reserve(schema.fields.size());
+        for (const Field& field : schema.fields) {
+            names.push_back(field.name);
+            types.push_back(field.type.id);
+        }
+        return bind(names, types);
+    }
+
+    dstd::Result<Output> bind(const DataFrame& frame) const {
+        dstd::Vector<TypeId> types;
+        types.reserve(frame.columns.size());
+        for (const Series& column : frame.columns)
+            types.push_back(column.type());
+        return bind(dstd::to_strings(frame.names), types);
+    }
+};
+
 // Writes what the plan below streams, then the one summary row. The whole run
 // happens inside the first next(), because a sink has no rows to hand out
 // until the output is finished. The totals are this cursor's own: a plan is
 // re-runnable, and a second run of it writes the frames again, so it must not
-// add to what the first run counted.
+// add to what the first run counted. An output not bound yet is bound to the
+// columns of the first frame, for a plan whose data names some of them.
 class SinkRows final : public Cursor {
    public:
-    SinkRows(LazyFrame inner, std::int64_t batch_size, Output output,
-             dstd::SharedPtr<SinkSummary> counts)
+    SinkRows(LazyFrame inner, std::int64_t batch_size, Target target,
+             Output output, dstd::SharedPtr<SinkSummary> counts)
         : inner_(std::move(inner)),
           batch_size_(batch_size),
+          target_(std::move(target)),
           output_(std::move(output)),
           counts_(std::move(counts)) {}
 
@@ -85,10 +123,24 @@ class SinkRows final : public Cursor {
             auto frame = co_await std::move(pulling);
             if (!frame) break;
             if (!*frame) co_return (*frame).error();
+            if (!output_.writer) {
+                auto bound = target_.bind(**frame);
+                if (!bound) co_return bound.error();
+                output_ = std::move(*bound);
+            }
             dstd::Result<void> wrote = output_.writer->write(**frame);
             if (!wrote) co_return wrote.error();
             ++totals_.batches;
             totals_.rows += (*frame)->num_rows();
+        }
+        if (!output_.writer) {
+            // The stream gave no frame, so only a collect names the columns.
+            auto collecting = inner_.collect(batch_size_);
+            auto empty = co_await std::move(collecting);
+            if (!empty) co_return empty.error();
+            auto bound = target_.bind(*empty);
+            if (!bound) co_return bound.error();
+            output_ = std::move(*bound);
         }
         dstd::Result<void> done = output_.writer->finalize();
         // Released either way: after finalize the handle is gone, so abort()
@@ -110,6 +162,7 @@ class SinkRows final : public Cursor {
 
     LazyFrame inner_;
     std::int64_t batch_size_;
+    Target target_;
     Output output_;
     dstd::SharedPtr<SinkSummary> counts_;
     SinkSummary totals_{};
@@ -124,8 +177,7 @@ class SinkSource final : public Source {
                dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options,
                std::int64_t batch_size, dstd::SharedPtr<SinkSummary> counts)
         : inner_(std::move(inner)),
-          sink_(std::move(sink)),
-          options_(std::move(options)),
+          target_{std::move(sink), std::move(options)},
           batch_size_(batch_size),
           counts_(std::move(counts)) {}
 
@@ -139,32 +191,24 @@ class SinkSource final : public Source {
     }
 
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
-        dstd::Vector<dstd::String> names;
-        dstd::Vector<TypeId> types;
         if (auto loaded = dataframe::load_schema(inner_); !loaded)
             return loaded.error();
-        const Schema out = inner_.output_schema();
-        names.reserve(out.fields.size());
-        types.reserve(out.fields.size());
-        for (const Field& field : out.fields) {
-            names.push_back(field.name);
-            types.push_back(field.type.id);
-        }
-        auto bound = sink_->bind(names, types, options_);
-        if (!bound) return bound.error();
         Output output;
-        output.writer = std::move(*bound);
+        if (!detail::declared_names(inner_).empty()) {
+            auto bound = target_.bind(inner_.output_schema());
+            if (!bound) return bound.error();
+            output = std::move(*bound);
+        }
         ScanResult r;
         r.filters.assign(req.filters.size(), Pushed::No);
-        r.cursor = dstd::make_unique<SinkRows>(inner_, batch_size_,
+        r.cursor = dstd::make_unique<SinkRows>(inner_, batch_size_, target_,
                                                std::move(output), counts_);
         return r;
     }
 
    private:
     LazyFrame inner_;
-    dstd::SharedPtr<SinkFactory> sink_;
-    dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options_;
+    Target target_;
     std::int64_t batch_size_;
     dstd::SharedPtr<SinkSummary> counts_;
 };

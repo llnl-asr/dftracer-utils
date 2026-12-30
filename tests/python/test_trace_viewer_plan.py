@@ -399,3 +399,76 @@ def test_a_pushed_filter_keeps_the_rows_the_engine_keeps(sparse_trace, scanned):
         assert sorted(plan.filter(predicate).collect()["args.r"].to_list()) == want, name
         held = plan.collect().lazy().filter(predicate).collect()
         assert sorted(held["args.r"].to_list()) == want, name
+
+
+_INF, _NAN = float("inf"), float("nan")
+_X, _S, _T = col("args.x"), col("args.s"), col("args.t")
+_ORDER = ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__")
+
+
+def _number_shapes():
+    out = {f"{op} {v}": getattr(_X, op)(v) for v in (5, 7.5, _INF, -_INF, _NAN) for op in _ORDER}
+    for values in ([5], [5, 7.5], [-3, 0], [], [_NAN], [5, _INF], [_NAN, 5.0]):
+        out[f"in {values}"] = _X.is_in(values)
+        out[f"not in {values}"] = _X.not_in(values)
+    out["between"] = _X.is_between(0, 5)
+    out["known"] = _X.is_not_null()
+    return out
+
+
+def _text_shapes():
+    out = {f"{op} {v}": getattr(_S, op)(v) for v in ("ab", "a_b") for op in _ORDER}
+    for values in (["ab"], ["ab", "a_b"], []):
+        out[f"in {values}"] = _S.is_in(values)
+        out[f"not in {values}"] = _S.not_in(values)
+    for text in ("a_", "a\\", "%", "b", ""):
+        out[f"contains {text}"] = _S.contains(text)
+        out[f"icontains {text}"] = _S.contains(text, case=False)
+        out[f"starts {text}"] = _S.starts_with(text)
+        out[f"ends {text}"] = _S.ends_with(text)
+    for pattern in ("a_b", "a\\_b", "a\\\\b", "A%", "%"):
+        out[f"like {pattern}"] = _S.like(pattern)
+        out[f"ilike {pattern}"] = _S.ilike(pattern)
+    for pattern in ("a.b", "^a", "B$"):
+        out[f"regex {pattern}"] = _S.regex(pattern)
+    out["contains column"] = _S.contains(_T)
+    out["starts column"] = _S.starts_with(_T)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["int", "float", "text"])
+def test_a_viewer_filter_keeps_the_rows_the_plan_and_the_frame_keep(tmp_path, kind):
+    cells = {
+        "int": [{"x": 5}, {}, {"x": None}, {"x": 7}, {"x": 5}, {"x": -3}, {"x": 0}],
+        "float": [{"x": 5.0}, {}, {"x": None}, {"x": 7.5}, {"x": -0.0}, {"x": 1e300}],
+        "text": [
+            {"s": "ab", "t": "a"},
+            {},
+            {"s": None, "t": "a"},
+            {"s": "AB", "t": "B"},
+            {"s": "a_b", "t": "_"},
+            {"s": "a\\b", "t": "x"},
+            {"s": "a%b"},
+        ],
+    }[kind]
+    with gzip.open(tmp_path / "a.pfw.gz", "wt") as f:
+        for i, cell in enumerate(cells):
+            event = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "ts": i, "dur": 1}
+            # 1e400 is valid JSON, which reads as inf.
+            line = json.dumps({"id": i, **event, "args": {"r": i, **cell}})
+            f.write(line.replace("1e+300", "1e400") + "\n")
+    names = ["args.r", "args.s", "args.t"] if kind == "text" else ["args.r", "args.x"]
+    shapes = _text_shapes() if kind == "text" else _number_shapes()
+    other = _S == "AB" if kind == "text" else _X > 6
+    viewer = TraceViewer(str(tmp_path))
+    held = viewer.lazy().select(*names).collect()
+
+    def rows(frame):
+        return sorted(frame["args.r"].to_list())
+
+    for name, shape in shapes.items():
+        forms = (shape, ~shape, ~~shape, shape | other, ~(shape | other), other & ~shape)
+        for at, form in enumerate(forms):
+            want = rows(held.filter(form))
+            assert rows(viewer.filter(form).select(*names).collect()) == want, (name, at)
+            assert rows(viewer.lazy().select(*names).filter(form).collect()) == want, (name, at)

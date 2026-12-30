@@ -650,6 +650,10 @@ class Expr(_Namespaces):
     def _dsl(self) -> str:
         raise TypeError(_NOT_PUSHABLE)
 
+    def _dsl_under(self, negated: bool) -> str:
+        """The duql text where an odd number of NOTs is above (``negated``)."""
+        return self._dsl()
+
     def __str__(self) -> str:
         return self._dsl()
 
@@ -1676,9 +1680,13 @@ class Logical(Expr):
         self.right = right
 
     def _dsl(self) -> str:
+        return self._dsl_under(False)
+
+    def _dsl_under(self, negated: bool) -> str:
         if self.op == "not" or self.right is None:
-            return f"not ({self.left._dsl()})"
-        return f"({self.left._dsl()} {self.op} {self.right._dsl()})"
+            return f"not ({self.left._dsl_under(not negated)})"
+        left, right = self.left._dsl_under(negated), self.right._dsl_under(negated)
+        return f"({left} {self.op} {right})"
 
 
 def _field_name(arg: Expr) -> str:
@@ -1693,6 +1701,13 @@ def _operand(arg: Expr) -> str:
     if isinstance(arg, Lit):
         return _format_value(arg.value)
     raise TypeError(_NOT_PUSHABLE)
+
+
+def _like(field: str, op: str, pattern: str) -> str:
+    # The engine escapes with a backslash; a duql pattern has no escape
+    # character unless it names one.
+    escape = " escape " + _format_value("\\") if "\\" in pattern else ""
+    return f"{field} {op} {_format_value(pattern)}{escape}"
 
 
 def _escape_like(s: str) -> str:
@@ -1722,11 +1737,9 @@ class _StrPred(Expr):
             body = _escape_like(p)
             head = "" if self.op == "starts_with" else "%"
             tail = "" if self.op == "ends_with" else "%"
-            text = f"{field} like {_format_value(head + body + tail)}"
-            # A duql like pattern has no escape character unless it names one.
-            return text if body == p else text + " escape " + _format_value("\\")
+            return _like(field, "like", head + body + tail)
         if self.op == "like":
-            return f"{field} like {_format_value(p)}"
+            return _like(field, "like", p)
         if self.op == "regex":
             return f"{field} ~ {_format_value(p)}"
         raise TypeError(_NOT_PUSHABLE)
@@ -1776,7 +1789,7 @@ class _ILike(Expr):
         self.pattern = pattern
 
     def _dsl(self) -> str:
-        return f"{_field_name(self.arg)} ilike {_format_value(self.pattern)}"
+        return _like(_field_name(self.arg), "ilike", self.pattern)
 
     def _lowered(self) -> Expr:
         return _StrPred("like", _StrMap("lower", self.arg), self.pattern.lower())
@@ -1808,9 +1821,14 @@ class _IsIn(Expr):
         self.negated = negate
 
     def _dsl(self) -> str:
-        items = ", ".join(_format_value(v) for v in self.values)
-        kw = "not in" if self.negated else "in"
-        return f"{_field_name(self.arg)} {kw} [{items}]"
+        return self._dsl_under(False)
+
+    def _dsl_under(self, negated: bool) -> str:
+        for v in self.values:
+            _check_literal(v)
+        # False for a null, as the engine's is_in; the duql one is unknown.
+        text = _ext._duql_in_list(_field_name(self.arg), self.values, negated != self.negated)
+        return f"not ({text})" if self.negated else text
 
 
 class _StrMap(Expr):
@@ -1901,11 +1919,18 @@ def duql_string(v: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+def _check_literal(v: object) -> None:
+    """Refuses a NaN and an infinity, which have no duql text."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise TypeError(_NOT_PUSHABLE)
+
+
 def _format_value(v: object) -> str:
     if isinstance(v, str):
         return duql_string(v)
     if isinstance(v, bool):
         return "true" if v else "false"
+    _check_literal(v)
     return str(v)
 
 

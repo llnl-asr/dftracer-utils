@@ -1822,11 +1822,27 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         return self._plan.set_index(self._keys).loc[key, :]
 
     def nunique(self) -> LazyFrame:
-        """Distinct present values per group and non-key column, exact."""
+        """Distinct present values per group and non-key column, exact: a
+        group-by over the keys plus the column, then a count per key."""
         cols = [n for n in self._plan.columns if n not in self._keys]
         if not cols:
             raise ValueError("nunique: no columns besides the keys")
-        return self.agg(*[col(c).n_unique().alias(c) for c in cols])
+        rows = free_name("__dftu_rows__", self._plan.columns)
+        parts: list[LazyFrame] = []
+        for c in cols:
+            # One row per value, which counts 1 for `c`. A null counts 0 and
+            # keeps its group.
+            part = LazyGroupBy(self._plan, [*self._keys, c], dropna=False).agg(f"count::{rows}")
+            part = part.with_column(c, Col(c).is_not_null().cast("int64"))
+            for other in cols:
+                if other != c:
+                    part = part.with_column(other, Lit(0))
+            parts.append(part.select(*self._keys, *cols))
+        every = parts[0].concat(*parts[1:]) if len(parts) > 1 else parts[0]
+        sums = LazyGroupBy(every, self._keys, dropna=False)
+        out = self._source._new(sums.agg(*[Agg("sum", Col(c), c) for c in cols]), self._keys)
+        # The keys are the index of a group-by over an indexed plan.
+        return out.set_index(self._keys) if self._keys and self._plan.index_names() else out
 
     def sem(self) -> LazyFrame:
         """Standard error of the mean per group: ``std / sqrt(count)``."""

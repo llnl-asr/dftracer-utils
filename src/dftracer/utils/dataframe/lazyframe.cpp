@@ -3907,7 +3907,7 @@ class ConcatCursor : public EndingCursor {
                     if (i >= m->columns.size())
                         co_return invalid_argument<"concat: missing column {}">(
                             i);
-                    auto cast = cast_concat(m->columns[i], target);
+                    auto cast = cast_part(m->columns[i], target);
                     if (!cast) co_return cast.error();
                 }
                 m->ordering = Ordering::Unordered;
@@ -3934,6 +3934,22 @@ class ConcatCursor : public EndingCursor {
         LazyFrame plan;
         StageStats* stats;
     };
+
+    // Text beside another type holds only nulls, as only_nulls() told concat().
+    static dstd::Result<void> cast_part(Series& column,
+                                        const DataType& target) {
+        const auto is_text = [](TypeId t) {
+            return narrow_varwidth_type(t) == TypeId::String;
+        };
+        if (!is_text(column.type()) || is_text(target.id) ||
+            column.null_count() != column.length())
+            return cast_concat(column, target);
+        auto nulls = null_column_of(Field{{}, target, true}, column.length(),
+                                    "concat", "the values are all null");
+        if (!nulls) return nulls.error();
+        column = std::move(*nulls);
+        return {};
+    }
 
     // Out of line, to keep the stack of pull() small: concats with a step
     // between them still nest.
@@ -4380,7 +4396,7 @@ dstd::Result<dstd::Vector<Field>> join_fields(const JoinOp& join) {
 }
 
 // The columns of the output of `plan`, or none when its data names some of
-// them: a schema of the others alone is not one to look a name up in.
+// them, as detail::declared_names.
 dstd::Vector<Field> declared_fields(const LazyFrame& plan) {
     if (data_named(plan)) return {};
     return plan.output_schema().fields;
@@ -4960,8 +4976,8 @@ dstd::Result<void> check_held(const LazyFrame& plan,
                               dstd::Span<const dstd::String> cols,
                               dstd::StringView op) {
     if (auto loaded = detail::load_names(plan); !loaded) return loaded.error();
-    const dstd::Vector<dstd::String> names = plan.schema();
-    if (names.empty() || data_named(plan)) return {};
+    const dstd::Vector<dstd::String> names = detail::declared_names(plan);
+    if (names.empty()) return {};
     return require_cols(names, cols, op);
 }
 
@@ -7449,6 +7465,10 @@ LazyFrame LazyFrame::group_by(dstd::Vector<dstd::String> keys,
 dstd::Result<dstd::Vector<GroupAgg>> LazyFrame::reduce_specs(
     Agg agg, dstd::Span<const dstd::String> keys) const {
     if (auto loaded = load_schema(*this); !loaded) return loaded.error();
+    if (data_named(*this))
+        return invalid_argument<
+            "reduce: the data names the columns of this plan, so they are not "
+            "known before collect()">();
     const Schema in = output_schema();
     dstd::Vector<dstd::String> names;
     dstd::Vector<TypeId> types;
@@ -7463,9 +7483,7 @@ dstd::Result<dstd::Vector<GroupAgg>> LazyFrame::reduce_specs(
 }
 
 LazyFrame LazyFrame::reduce(Agg agg) const {
-    auto specs = reduce_specs(agg);
-    if (!specs) return failed(specs.error());
-    return group_by(dstd::Vector<dstd::String>{}, std::move(*specs));
+    return group_by(dstd::Vector<dstd::String>{}).reduce(agg);
 }
 
 LazyGroupBy LazyFrame::group_by(dstd::Vector<dstd::String> keys) const {
@@ -7483,6 +7501,12 @@ LazyFrame LazyGroupBy::agg(dstd::Vector<GroupAgg> aggs) const {
 }
 
 LazyFrame LazyGroupBy::reduce(Agg agg) const {
+    if (auto loaded = detail::load_named(plan_, false); !loaded)
+        return detail::PlanAccess::failed(plan_, loaded.error());
+    if (data_named(plan_))
+        return defer(plan_, "reduce", [keys = keys_, agg](LazyFrame in) {
+            return dstd::Result<LazyFrame>(in.group_by(keys).reduce(agg));
+        });
     auto specs = plan_.reduce_specs(agg, keys_);
     if (!specs) return detail::PlanAccess::failed(plan_, specs.error());
     return plan_.group_by(keys_, std::move(*specs));
@@ -7690,6 +7714,10 @@ dstd::Result<void> load_named(const LazyFrame& plan, bool with_rest) {
     return load_schema(plan);
 }
 
+dstd::Vector<dstd::String> declared_names(const LazyFrame& plan) {
+    return data_named(plan) ? dstd::Vector<dstd::String>{} : plan.schema();
+}
+
 }  // namespace detail
 
 namespace lazy_internal {
@@ -7842,7 +7870,7 @@ dstd::Result<dstd::Vector<dstd::String>> unnest_out_names(
 LazyFrame LazyFrame::unnest(dstd::String column, bool keep_empty) const {
     if (auto loaded = load_schema(*this); !loaded)
         return failed(loaded.error());
-    auto names = unnest_out_names(output_schema(), column);
+    auto names = unnest_out_names(Schema{declared_fields(*this)}, column);
     if (!names) return failed(names.error());
     return with_op(
         LazyOp{UnnestOp{std::move(column), keep_empty, std::move(*names)}});
@@ -7934,7 +7962,7 @@ dstd::Result<dstd::Vector<Field>> known_fields(const LazyFrame& lf) {
             return typed_input(std::move(*known), ops, ops.size());
         }
     if (auto loaded = load_schema(lf); !loaded) return loaded.error();
-    return lf.output_schema().fields;
+    return declared_fields(lf);
 }
 
 }  // namespace
@@ -8064,7 +8092,7 @@ dstd::Optional<LazyFrame> native_group_transform(
         default:
             return dstd::nullopt;
     }
-    const Schema in = plan.output_schema();
+    const Schema in{declared_fields(plan)};
     if (in.fields.empty() || typed.fields.empty()) return dstd::nullopt;
     for (const Field& f : in.fields)
         if (f.type.id == TypeId::Unknown || f.name == REST_COLUMN)
@@ -8122,8 +8150,8 @@ LazyFrame LazyFrame::compare_agg(LazyFrame variant, std::int64_t n_key) const {
         return failed(invalid_argument<"compare_agg: n_key < 1">().error());
     if (auto loaded = load_both(load_schema, *this, variant); !loaded)
         return failed(loaded.error());
-    const dstd::Vector<Field> lhs = output_schema().fields;
-    const dstd::Vector<Field> rhs = variant.output_schema().fields;
+    const dstd::Vector<Field> lhs = declared_fields(*this);
+    const dstd::Vector<Field> rhs = declared_fields(variant);
     const auto nk = static_cast<std::size_t>(n_key);
     auto typed = [](dstd::Span<const Field> fs) {
         return !fs.empty() &&
@@ -8198,6 +8226,46 @@ LazyFrame replace_columns(LazyFrame plan, dstd::Span<const Field> fields,
 
 }  // namespace
 
+namespace {
+
+// Whether the plan alone tells that `name`, a text column of its output, holds
+// only nulls: a frame in memory has it so, and no op changes its values. Arrow
+// nulls of no type are such a column.
+bool only_nulls(const LazyFrame& plan, dstd::StringView name) {
+    const auto& ops = detail::PlanAccess::ops(plan);
+    for (std::size_t i = ops.size(); i > 0; --i) {
+        const bool keeps = std::visit(
+            Overloaded{
+                [](const FillNullOp&) { return false; },
+                [](const FormPassthrough auto&) { return true; },
+                [](const RowsOnly auto&) { return true; },
+                [](const OneOf<SelectOp, DropOp, FrontOp> auto&) {
+                    return true;
+                },
+                [&](const OneOf<WithColumnOp, WithRowIndexOp> auto& o) {
+                    return dstd::StringView(o.name) != name;
+                },
+                [&](const RenameColumnsOp& o) {
+                    const auto to = std::find(o.to.begin(), o.to.end(), name);
+                    if (to != o.to.end())
+                        name =
+                            o.from[static_cast<std::size_t>(to - o.to.begin())];
+                    return true;
+                },
+                [&](const ConcatOp& o) { return only_nulls(o.other, name); },
+                [](const auto&) { return false; }},
+            ops[i - 1]->node);
+        if (!keeps) return false;
+    }
+    const DataFrame* frame = detail::PlanAccess::source(plan).as_frame();
+    if (!frame) return false;
+    const Series column = frame->column(name);
+    return column.valid() && column.length() > 0 &&
+           column.null_count() == column.length();
+}
+
+}  // namespace
+
 LazyFrame LazyFrame::concat(LazyFrame other) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
@@ -8267,7 +8335,19 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
             continue;
         }
         const TypeId kind = narrow_varwidth_type(l);
-        if (kind != narrow_varwidth_type(r) ||
+        const TypeId other_kind = narrow_varwidth_type(r);
+        // As in the eager concat, text that holds only nulls gives way.
+        if (kind != other_kind && kind == TypeId::String &&
+            only_nulls(*this, lhs[i].name)) {
+            casts.emplace_back(i, rhs[i].type);
+            continue;
+        }
+        if (kind != other_kind && other_kind == TypeId::String &&
+            only_nulls(other, rhs[i].name)) {
+            casts.emplace_back(i, lhs[i].type);
+            continue;
+        }
+        if (kind != other_kind ||
             (kind != TypeId::String && kind != TypeId::Binary))
             return failed(invalid_argument<"concat: column '{}' type differs">(
                               lhs[i].name)

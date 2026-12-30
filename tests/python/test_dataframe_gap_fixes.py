@@ -351,3 +351,54 @@ def test_a_part_of_untyped_nulls_takes_the_type_of_the_others():
             column = out.to_arrow().column("a")
             assert column.type == typed.type
             assert column.null_count == 2 + typed.null_count
+
+
+@pytest.mark.parametrize("budget", [None, 1])
+def test_a_plan_of_untyped_nulls_takes_the_type_of_the_others(budget):
+    pa = pytest.importorskip("pyarrow")
+    from dftracer.utils import concat
+
+    def part(values):
+        return DataFrame.from_arrow(pa.table({"b": range(len(values)), "a": values}))
+
+    untyped = part(pa.nulls(2))
+    steps = {
+        "no step": lambda p: p,
+        "rename": lambda p: p.rename({"a": "c"}).rename({"c": "a"}),
+        "filter": lambda p: p.filter(col("b") >= 0).head(9),
+        "with_column": lambda p: p.with_column("c", col("b") + 1).select("b", "a"),
+    }
+    for typed in (
+        pa.array([None], pa.int64()),
+        pa.array([None], pa.bool_()),
+        pa.array([None], pa.timestamp("ms", "UTC")),
+        pa.array([None], pa.decimal128(9, 2)),
+        pa.array([None], pa.list_(pa.int64())),
+        pa.array([[1, 2]]),
+        pa.array([{"x": 1.5}]),
+        pa.array(["t"]),
+        pa.array([3]),
+    ):
+        other = part(typed)
+        for order in ([untyped, other], [other, untyped], [untyped, untyped, other]):
+            nulls = sum(f["a"].null_count for f in order)
+            column = concat(order).collect().to_arrow().column("a")
+            assert (column.type, column.null_count) == (typed.type, nulls)
+            for name, step in steps.items():
+                plan = concat([step(f.lazy()) for f in order])
+                plan = plan if budget is None else plan.memory_budget(budget)
+                got = plan.collect()
+                assert got.to_arrow().column("a").type == typed.type, name
+                assert got.to_arrow().column("a").null_count == nulls, name
+                assert plan.schema == got.schema, name
+
+
+def test_a_plan_whose_text_has_a_value_does_not_meet_a_number():
+    text = DataFrame({"a": ["x", None]})
+    numbers = DataFrame({"a": [1]})
+    for left, right in ((text, numbers), (numbers, text)):
+        with pytest.raises(ValueError, match="column 'a' type differs"):
+            left.lazy().concat(right.lazy()).collect()
+        filled = left.lazy().fill_null("z") if left is text else left.lazy()
+        with pytest.raises(ValueError, match="column 'a' type differs"):
+            filled.concat(right.lazy()).collect()

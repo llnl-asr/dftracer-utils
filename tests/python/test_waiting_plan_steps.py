@@ -463,6 +463,12 @@ def test_a_numbered_pivot_keeps_its_unique_rows():
     assert sorted(got["b"].to_list(), key=repr) == [6, None]
 
 
+def test_a_numbered_pivot_unnests_a_list_column():
+    raw = DataFrame({"k": [1, 2], "on": ["a", "a"], "w": [[1, 2], [3]]})
+    plan = raw.lazy().pivot("k", "on", "w", "first").with_row_index("n").unnest("a")
+    assert plan.collect().to_dict() == {"n": [0, 0, 1], "k": [1, 1, 2], "a": [1, 2, 3]}
+
+
 def test_an_over_after_a_select_of_a_pivot_runs():
     total = col("a").sum().over(["k"]).alias("s")
     want = _eager().select(["k", "a"]).with_columns(total)

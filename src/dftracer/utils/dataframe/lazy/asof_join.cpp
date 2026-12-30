@@ -1654,11 +1654,13 @@ namespace {
 using SideNames =
     dstd::Pair<dstd::Vector<dstd::String>, dstd::Vector<dstd::String>>;
 
+// The columns of both plans; none for one whose data names them.
 dstd::Result<SideNames> read_names(const LazyFrame& left,
                                    const LazyFrame& other) {
     if (auto loaded = load_both(detail::load_names, left, other); !loaded)
         return loaded.error();
-    return SideNames{left.schema(), other.schema()};
+    return SideNames{detail::declared_names(left),
+                     detail::declared_names(other)};
 }
 
 /// The columns of the join of two plans with the columns @p held, once both

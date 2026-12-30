@@ -3,6 +3,7 @@
 value (as pandas and Polars key a float), in unique, nunique, merge, isin,
 mode and the sets of a group."""
 
+import gzip
 import math
 
 import pytest
@@ -69,16 +70,15 @@ def test_the_sets_of_a_group_hold_each_float_key_once(kind, how, first):
     )
     row = (out if how == "eager" else out.collect()).to_dicts()[0]
     assert row["n"] == 3
-    zero = "-0" if math.copysign(1.0, first) < 0 else "0"
-    assert sorted(row["t"].split("\x1e")) == sorted([zero, "1", "nan"])
+    assert sorted(row["t"].split("\x1e")) == ["0", "1", "nan"]
     for values in (row["s"], row["l"], map(float, row["m"])):
-        assert sorted(map(repr, values)) == sorted([repr(first), "1.0", "nan"])
+        assert sorted(map(repr, values)) == ["0.0", "1.0", "nan"]
     top = {repr(float(e["value"])): e["count"] for e in row["top"]}
-    assert top == {repr(first): 2, "1.0": 1, "nan": 2}
+    assert top == {"0.0": 2, "1.0": 1, "nan": 2}
 
 
 @pytest.mark.parametrize("budget", [None, 1])
-def test_the_first_zero_of_a_long_group_is_the_one_shown(budget):
+def test_a_zero_of_a_long_group_is_shown_without_its_sign(budget):
     rows = 200_000
     keys = [i % 3 for i in range(rows)]
     # The groups 0 and 2 start with -0.0 and the group 1 with 0.0.
@@ -90,7 +90,43 @@ def test_the_first_zero_of_a_long_group_is_the_one_shown(budget):
     got = out.collect().sort("k").to_dicts()
     assert [r["n"] for r in got] == [1, 1, 1]
     for name in ("s", "m"):
-        assert [list(map(repr, map(float, r[name]))) for r in got] == [["-0.0"], ["0.0"], ["-0.0"]]
+        assert [list(map(repr, map(float, r[name]))) for r in got] == [["0.0"]] * 3
+
+
+@pytest.mark.parametrize("how", ["viewer", "lazy", "eager", "parts"])
+def test_the_zeros_of_a_trace_are_one_value(tmp_path, how):
+    from dftracer.utils.trace import TraceViewer
+
+    for part in range(2):
+        with gzip.open(tmp_path / f"{part}.pfw.gz", "wt") as f:
+            for i, x in enumerate(["-0.0", "0.0", "-0e0", "0.0", "1.5"]):
+                # `x` is a float in each event and `y` holds JSON.
+                y = '"a"' if i == 4 else x
+                f.write(
+                    f'{{"id":{i},"name":"n","cat":"c","pid":{part},"tid":1,"ts":{i},"dur":1,'
+                    f'"ph":"X","args":{{"x":{x},"y":{y}}}}}\n'
+                )
+    x, y = col("args.x"), col("args.y")
+    viewer = TraceViewer(str(tmp_path))
+    if how == "viewer":
+        (row,) = viewer.group_by("name").agg(x.set_union(), y.set_union()).collect().to_dicts()
+        cells = sorted(sorted(str(v).split("\x1e")) for k, v in row.items() if k != "name")
+        assert cells == [['"a"', "0"], ["0", "1.5"]]
+        return
+    rows = viewer.lazy().select("name", "args.x", "args.y")
+    if how == "parts":
+        rows = rows.memory_budget(1)
+    source = rows.collect() if how == "eager" else rows
+    out = source.group_by("name").agg(
+        n=x.n_unique(), m=y.n_unique(), s=x.set_union(), t=y.set_union(), k=x.approx_topk(8)
+    )
+    (row,) = (out if how == "eager" else out.collect()).to_dicts()
+    assert (row["n"], row["s"]) == (2, "0\x1e1.5")
+    assert (row["m"], row["t"]) == (2, '"a"\x1e0')
+    assert {float(e["value"]): e["count"] for e in row["k"]} == {0.0: 8, 1.5: 2}
+    assert math.copysign(1.0, min(float(e["value"]) for e in row["k"])) == 1.0
+    counts = source.group_by("name").nunique()
+    assert (counts if how == "eager" else counts.collect()).to_dicts()[0]["args.x"] == 2
 
 
 def test_the_zero_texts_of_a_text_column_stay_apart():

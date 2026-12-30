@@ -17,6 +17,7 @@
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -192,22 +193,24 @@ dstd::Optional<Pushable> translate_str_pred(
         }
         return out;
     };
+    // The engine's like escapes with a backslash; a duql one has no escape
+    // character unless it names one.
+    const auto like = [&](dstd::StringView glob) {
+        return Pushable{duql::field_match(*field, duql::MatchOp::Like, glob,
+                                          /*negated=*/false, '\\'),
+                        true};
+    };
     switch (op) {
         case dataframe::StrPredOp::Contains:
             return Pushable{
                 duql::field_match(*field, duql::MatchOp::Icontains, pattern),
                 false};
         case dataframe::StrPredOp::StartsWith:
-            return Pushable{duql::field_match(*field, duql::MatchOp::Like,
-                                              escape_like(pattern) + "%"),
-                            true};
+            return like(dstd::fmt<"{}%">(escape_like(pattern)));
         case dataframe::StrPredOp::EndsWith:
-            return Pushable{duql::field_match(*field, duql::MatchOp::Like,
-                                              "%" + escape_like(pattern)),
-                            true};
+            return like(dstd::fmt<"%{}">(escape_like(pattern)));
         case dataframe::StrPredOp::Like:
-            return Pushable{
-                duql::field_match(*field, duql::MatchOp::Like, pattern), true};
+            return like(pattern);
         case dataframe::StrPredOp::Matches:
         case dataframe::StrPredOp::Search:
             return dstd::nullopt;
@@ -240,23 +243,6 @@ dstd::Optional<dstd::Vector<std::int64_t>> int_values(
         as64.data<std::int64_t>(), as64.data<std::int64_t>() + as64.length());
 }
 
-// `field in values`. The engine's is_in is false for a null and the duql one is
-// unknown, which differs only under a `not`. There `and` makes an unknown
-// false, and only a row whose value is in `values` costs one compare more.
-template <class T>
-duql::Expr in_list(dstd::StringView field, dstd::Span<const T> values,
-                   bool negated) {
-    duql::Expr in = duql::field_in(field, values);
-    if (!negated) return in;
-    dstd::String known =
-        values.empty() ? dstd::String("false")
-                       : dstd::fmt<"({}) is not null">(
-                             duql::field_eq(field, values.front()).to_string());
-    return std::move(in) &&
-           duql::detail::QueryAccess::expr(duql::detail::make_node(
-               duql::detail::ExprLeaf{nullptr, std::move(known)}));
-}
-
 // A `col is_in values` leaf: exact for an integer or String value set.
 dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
                                          dstd::Span<const dstd::String> fnames,
@@ -268,19 +254,20 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
     const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
     if (values.null_count() != 0) return dstd::nullopt;
-    if (dstd::Optional<dstd::Vector<std::int64_t>> v = int_values(values))
-        return Pushable{
-            in_list(*field, dstd::Span<const std::int64_t>(*v), negated), true};
-    if (values.type() == dataframe::TypeId::String ||
-        values.type() == dataframe::TypeId::LargeString) {
-        dstd::Vector<dstd::String> v;
-        v.reserve(static_cast<std::size_t>(values.length()));
+    dstd::Vector<duql::LiteralNode> items;
+    items.reserve(static_cast<std::size_t>(values.length()));
+    if (const auto ints = int_values(values)) {
+        for (const std::int64_t v : *ints)
+            items.push_back(duql::detail::literal(v));
+    } else if (values.type() == dataframe::TypeId::String ||
+               values.type() == dataframe::TypeId::LargeString) {
         for (std::int64_t i = 0; i < values.length(); ++i)
-            v.emplace_back(values.string_at(i));
-        return Pushable{
-            in_list(*field, dstd::Span<const dstd::String>(v), negated), true};
+            items.push_back(duql::detail::literal(values.string_at(i)));
+    } else {
+        return dstd::nullopt;
     }
-    return dstd::nullopt;
+    return Pushable{trace::internal::in_list(*field, std::move(items), negated),
+                    true};
 }
 
 // Translate a `col <cmp> scalar` LazyFrame predicate into an index-pushable

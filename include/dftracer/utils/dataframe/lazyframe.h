@@ -671,8 +671,9 @@ class LazyFrame {
     /// The specs that broadcast `agg` over this plan's schema as it stands
     /// (batch_ops reduce_specs over the typed schema; a column of unknown
     /// type is included and refused at collect if it turns out non-numeric).
-    /// An InvalidArgument error for an `agg` that does not broadcast, and a
-    /// NotFound one for a key the schema lacks.
+    /// An InvalidArgument error for an `agg` that does not broadcast or a plan
+    /// whose columns the data names, and a NotFound one for a key the schema
+    /// lacks.
     dstd::Result<dstd::Vector<GroupAgg>> reduce_specs(
         Agg agg, dstd::Span<const dstd::String> keys = {}) const;
     /// DataFrame::reduce as a plan step: the streaming one-group group_by
@@ -970,7 +971,8 @@ class LazyFrame {
     /// Write this plan's rows to the sink registered as `name` instead of
     /// returning them, and report what it wrote. Binds the sink with the
     /// columns of @ref output_schema (an Unknown type is passed through as
-    /// such), writes every frame @ref stream yields, then finalizes the output.
+    /// such), or with those of the first frame when the data names some of
+    /// them, writes every frame @ref stream yields, then finalizes the output.
     /// `options` are the sink's own name/value pairs, in the order given.
     /// `batch_size` is the scan chunk size, as for @ref collect.
     ///

@@ -11,12 +11,14 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -55,6 +57,35 @@ LazyFrame long_table(std::int64_t* scans) {
 dstd::Result<DataFrame> collect(const LazyFrame& plan) {
     return default_runtime().submit(plan.collect()).get();
 }
+
+// Keeps the names an output is bound to and those of each frame it takes.
+class NamesSink final : public SinkFactory {
+   public:
+    dstd::Vector<dstd::String> bound;
+    dstd::Vector<dstd::Vector<dstd::String>> frames;
+
+    dstd::StringView name() const override { return "test.names"; }
+
+    dstd::Result<dstd::UniquePtr<SinkWriter>> bind(
+        dstd::Span<const dstd::String> names, dstd::Span<const TypeId> types,
+        dstd::Span<const dstd::Pair<dstd::String, dstd::String>>) override {
+        CHECK(names.size() == types.size());
+        bound.assign(names.begin(), names.end());
+        return dstd::UniquePtr<SinkWriter>(dstd::make_unique<Writer>(*this));
+    }
+
+   private:
+    struct Writer final : SinkWriter {
+        explicit Writer(NamesSink& to) : to_(to) {}
+        dstd::Result<void> write(const DataFrame& batch) override {
+            to_.frames.push_back(dstd::to_strings(batch.names));
+            return {};
+        }
+        dstd::Result<void> finalize() override { return {}; }
+        void abort() override {}
+        NamesSink& to_;
+    };
+};
 
 DataFrame collected(const LazyFrame& plan) {
     return dftu_utils_test::ok(collect(plan));
@@ -642,5 +673,149 @@ TEST_SUITE("run_first") {
             check_growth([&] { return build_once(base, 16); },
                          [&] { return build_once(base, 24); });
         }
+    }
+
+    TEST_CASE("each step after a numbered pivot does as on its frame") {
+        // Columns n, k and, named by the data, "0" and "1".
+        const LazyFrame numbered =
+            lazy(frame({"k", "on", "w"}, i64s({0, 0, 1, 1, 2, 2}),
+                       i64s({0, 1, 0, 1, 0, 1}), i64s({5, 6, 7, 8, 9, 5})))
+                .pivot("k", "on", "w", "sum")
+                .with_row_index("n");
+        const LazyFrame lists =
+            lazy(frame({"k", "on", "w"}, i64s({0, 1}), i64s({0, 0}),
+                       Series::list(dstd::Vector<std::int32_t>{0, 2, 3},
+                                    i64s({4, 5, 6}))))
+                .pivot("k", "on", "w", "first")
+                .with_row_index("n");
+        const LazyFrame other =
+            lazy(frame({"0", "lo", "hi", "z"}, i64s({5, 7, 9}), i64s({4, 6, 8}),
+                       i64s({6, 7, 9}), i64s({1, 2, 3})));
+        const LazyFrame right =
+            lazy(frame({"n", "0"}, i64s({7, 8}), i64s({1, 2})));
+
+        struct Step {
+            const char* name;
+            LazyFrame (*run)(const LazyFrame& in, const LazyFrame& other);
+        };
+        static const dstd::Vector<GroupAgg> totals{{Agg::Sum, "0", "t"}};
+        const Step steps[] = {
+            {"select", [](auto& in, auto&) { return in.select({"0", "n"}); }},
+            {"drop", [](auto& in, auto&) { return in.drop({"0"}); }},
+            {"rename_columns",
+             [](auto& in, auto&) { return in.rename_columns({"0"}, {"a"}); }},
+            {"slice", [](auto& in, auto&) { return in.slice(1, 1); }},
+            {"tail", [](auto& in, auto&) { return in.tail(1); }},
+            {"drop_nulls", [](auto& in, auto&) { return in.drop_nulls(); }},
+            {"take", [](auto& in, auto&) { return in.take({2, 0}); }},
+            {"reverse", [](auto& in, auto&) { return in.reverse(); }},
+            {"with_row_index",
+             [](auto& in, auto&) { return in.with_row_index("m"); }},
+            {"null_count", [](auto& in, auto&) { return in.null_count(); }},
+            {"unpivot",
+             [](auto& in, auto&) { return in.unpivot({"n"}, {"0", "1"}); }},
+            {"topk", [](auto& in, auto&) { return in.topk("0", 2); }},
+            {"group_by",
+             [](auto& in, auto&) { return in.group_by("1", totals); }},
+            {"grouped sum",
+             [](auto& in, auto&) { return in.group_by({"1"}).sum(); }},
+            {"grouped sum by a listed key",
+             [](auto& in, auto&) { return in.group_by({"n"}).sum(); }},
+            {"reduce", [](auto& in, auto&) { return in.reduce(Agg::Sum); }},
+            {"sort_by", [](auto& in, auto&) { return in.sort_by("0", true); }},
+            {"sort_by_multi",
+             [](auto& in, auto&) { return in.sort_by_multi({"1", "0"}); }},
+            {"unique", [](auto& in, auto&) { return in.unique({"1"}); }},
+            {"drop_duplicates",
+             [](auto& in, auto&) { return in.drop_duplicates({"1"}); }},
+            {"to_front", [](auto& in, auto&) { return in.to_front({"0"}); }},
+            {"sample", [](auto& in, auto&) { return in.sample(2); }},
+            {"head_by", [](auto& in, auto&) { return in.head_by({"1"}, 1); }},
+            {"is_duplicated",
+             [](auto& in, auto&) { return in.is_duplicated(); }},
+            {"group_by_dynamic",
+             [](auto& in, auto&) {
+                 return in.group_by_dynamic("0", 2, 2, totals);
+             }},
+            {"join", [](auto& in,
+                        auto& o) { return in.join(o, {"0"}, JoinHow::Outer); }},
+            {"join on the right",
+             [](auto& in, auto& o) { return o.join(in, {"0"}); }},
+            {"concat", [](auto& in, auto&) { return in.concat(in); }},
+            {"compare_agg",
+             [](auto& in, auto&) { return in.compare_agg(in, 2); }},
+            {"compare_agg of a listed key",
+             [](auto& in, auto&) { return in.compare_agg(in, 1); }},
+            {"asof",
+             [](auto& in, auto& o) {
+                 return in.asof(o, "0", {}, AsofDirection::Backward);
+             }},
+            {"asof on the right",
+             [](auto& in, auto& o) {
+                 return o.asof(in, "0", {}, AsofDirection::Backward);
+             }},
+            {"interval",
+             [](auto& in, auto& o) {
+                 return in.interval(o, "0", "lo", "hi", {});
+             }},
+            {"interval on the right",
+             [](auto& in, auto& o) {
+                 return o.interval(in, "0", "0", "1", {}, true);
+             }},
+            {"pivot",
+             [](auto& in, auto&) { return in.pivot("n", "0", "1", "sum"); }},
+            {"to_dummies", [](auto& in, auto&) { return in.to_dummies("0"); }},
+            {"describe", [](auto& in, auto&) { return in.describe(); }},
+            {"frame_op",
+             [](auto& in, auto&) {
+                 return in.frame_op("dftu.frame.reverse", OpArgs{});
+             }},
+            {"unnest", [](auto& in, auto&) { return in.unnest("0"); }},
+            {"explode", [](auto& in, auto&) { return in.explode("0"); }},
+        };
+        for (const Step& step : steps) {
+            const dstd::StringView name(step.name);
+            CAPTURE(name);
+            const LazyFrame& in =
+                name == "unnest" || name == "explode" ? lists : numbered;
+            const LazyFrame held = lazy(collected(in));
+            const auto want = collect(step.run(held, other));
+            REQUIRE(want);
+            for (const std::uint64_t budget :
+                 {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 20}) {
+                CAPTURE(budget);
+                const auto got =
+                    collect(step.run(in, other).memory_budget(budget));
+                const dstd::String error(got ? dstd::StringView{}
+                                             : got.error().message());
+                CAPTURE(error);
+                CHECK(got);
+                if (!got) continue;
+                CHECK(names_of(*got) == names_of(*want));
+                test_types::check_cell_texts(*got, *want);
+            }
+        }
+        // A name that neither the plan nor its data has is an error still.
+        CHECK(!collect(numbered.unnest("none")));
+        CHECK(!collect(
+            numbered.asof(right, "none", {}, AsofDirection::Backward)));
+    }
+
+    TEST_CASE("a sink is bound to the columns the data names") {
+        const LazyFrame rows = lazy(frame({"k", "on", "w"}, i64s({0, 0, 1}),
+                                          i64s({0, 1, 0}), i64s({5, 6, 7})));
+        const LazyFrame numbered =
+            rows.pivot("k", "on", "w", "sum").with_row_index("n");
+        auto sink = dstd::make_shared<NamesSink>();
+        REQUIRE(register_sink(sink));
+        for (const LazyFrame& plan : {rows, numbered, numbered.slice(9, 1)}) {
+            sink->frames.clear();
+            const auto wrote =
+                default_runtime().submit(plan.sink("test.names", {}, 0)).get();
+            CHECK(wrote);
+            CHECK(sink->bound == names_of(collected(plan)));
+            for (const auto& names : sink->frames) CHECK(names == sink->bound);
+        }
+        CHECK(unregister_sink("test.names"));
     }
 }

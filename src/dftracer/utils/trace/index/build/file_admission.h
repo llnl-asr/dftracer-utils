@@ -6,7 +6,9 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
+#include <dftracer/utils/coro/reserve_async.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/memory/budget.h>
@@ -18,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -29,8 +32,8 @@ namespace dftracer::utils::trace::index::build {
 /// goes back. A file over the budget holds all but 1 / PIECE_ROOM_DIVISOR of it
 /// and runs alone. When no file is in flight and others hold the budget, one
 /// file goes past it at once, so at least one always runs, unless the hard cap
-/// refuses it. Thread safe. It must outlive every Ticket and driver using its
-/// gate, and die on a thread that may close it.
+/// has no room for it within the cap wait. Thread safe. It must outlive every
+/// Ticket and driver using its gate, and die on a thread that may close it.
 class FileAdmission {
    public:
     /// A Ticket releases its reservation on destruction.
@@ -83,11 +86,16 @@ class FileAdmission {
     };
 
     /// @p budget is the resolved bytes the build may hold (NO_SPILL_BUDGET for
-    /// none). @p sink_bytes of it are set aside for the workers' sinks.
-    FileAdmission(std::uint64_t budget, std::size_t workers,
-                  std::uint64_t sink_bytes, std::size_t files)
+    /// none). @p sink_bytes of it are set aside for the workers' sinks. A file
+    /// waits up to @p cap_wait for the hard cap when no other is in flight.
+    FileAdmission(
+        std::uint64_t budget, std::size_t workers, std::uint64_t sink_bytes,
+        std::size_t files,
+        std::chrono::milliseconds cap_wait = std::chrono::milliseconds(
+            common::constants::file_admission::CAP_WAIT_MS))
         : workers_(std::max<std::size_t>(workers, 1)),
           files_(files),
+          cap_wait_(cap_wait),
           gate_(open(budget, sink_bytes), workers_) {}
 
     FileAdmission(const FileAdmission&) = delete;
@@ -229,9 +237,17 @@ class FileAdmission {
             // Pairs with left(): who sees 0 sees the bytes given back too.
             if (in_flight_.load(std::memory_order_acquire) == 0) {
                 // The holder of the memory can be the task that waits for this
-                // build, so nothing may end a wait here.
-                ticket.res_ = PoolAccess::reserve_past_budget(*pool_, bytes);
-                if (!ticket.res_) co_return false;
+                // build, so the wait for the hard cap has an end.
+                auto waiting = coro::reserve_async(
+                    *pool_, bytes, dstd::steady_now() + cap_wait_,
+                    memory::detail::AdmitMode::PastBudget);
+                auto got = co_await waiting;
+                if (!got) {
+                    if (got.error() == memory::Status::Cancelled)
+                        co_await coro::stop_here();
+                    co_return false;
+                }
+                ticket.res_ = std::move(*got);
                 break;
             }
             auto waiting = returned_.wait();
@@ -312,6 +328,7 @@ class FileAdmission {
     dstd::SharedPtr<FileCharge> build_charge_;
     std::size_t workers_;
     std::size_t files_;
+    std::chrono::milliseconds cap_wait_;
     ParseGate gate_;
     std::atomic<std::size_t> started_{0};
     std::atomic<std::size_t> in_flight_{0};

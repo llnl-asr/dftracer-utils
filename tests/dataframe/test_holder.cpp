@@ -462,6 +462,28 @@ TEST_CASE("two holders share the budget of one query") {
     CHECK(b.ask(4 * MIB, 8 * MIB).answer == Answer::Yes);
 }
 
+TEST_CASE("spare room is within each budget and asks no other holder") {
+    std::uint64_t budget = 1024 * MIB, own = 1024 * MIB, limit = 0;
+    SUBCASE("of the operation") { own = 16 * MIB; }
+    SUBCASE("of the query") { limit = 16 * MIB; }
+    SUBCASE("of the process") { budget = 16 * MIB; }
+    Query query(budget, limit);
+    Holder neighbour("other", 1024 * MIB, on_disk);
+    memory::detail::ReclaimSlot slot =
+        PoolAccess::attach(*query.pool, neighbour);
+    slot.set_reclaimable(1024 * MIB);
+    Holder h("op", own, on_disk);
+    h.settle();
+    h.hold({10 * MIB, 0, 0});
+    CHECK(h.add_spare(2 * MIB));
+    CHECK(h.bytes() == 12 * MIB);
+    CHECK_FALSE(h.add_spare(6 * MIB));
+    // The process keeps as much free as it gives.
+    if (budget == 16 * MIB) CHECK_FALSE(h.add_spare(3 * MIB));
+    CHECK(h.bytes() == 12 * MIB);
+    CHECK(slot.take_request() == 0);
+}
+
 TEST_CASE("a neighbour that never answers does not let a holder grow on") {
     Query query(64 * MIB, 64 * MIB);
     Holder asleep("asleep", 64 * MIB, on_disk);

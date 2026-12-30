@@ -196,8 +196,9 @@ class ReserveAsync {
     using Result = dstd::Expected<memory::Reservation, memory::Status>;
 
     ReserveAsync(memory::Pool& pool, std::size_t bytes,
-                 Clock::time_point deadline) noexcept
-        : pool_(&pool), bytes_(bytes), deadline_(deadline) {}
+                 Clock::time_point deadline,
+                 memory::detail::AdmitMode mode) noexcept
+        : pool_(&pool), bytes_(bytes), deadline_(deadline), mode_(mode) {}
     ReserveAsync(const ReserveAsync&) = delete;
     ReserveAsync& operator=(const ReserveAsync&) = delete;
 
@@ -217,11 +218,14 @@ class ReserveAsync {
     }
 
     bool await_ready() noexcept {
-        reserved_ = memory::detail::PoolAccess::reserve(*pool_, bytes_);
+        using memory::detail::PoolAccess;
+        reserved_ = mode_ == memory::detail::AdmitMode::PastBudget
+                        ? PoolAccess::reserve_past_budget(*pool_, bytes_)
+                        : PoolAccess::reserve(*pool_, bytes_);
         if (reserved_) return true;
-        // Pool::reserve says OverCap only for a request past the whole cap,
-        // under the cap it read: that ends before anything is allocated for
-        // its wait. A cap refusal a release can end is Pending and waits.
+        // Both say OverCap only for a request past the whole cap, under the cap
+        // they read: that ends before anything is allocated for its wait. A cap
+        // refusal a release can end is Pending and waits.
         if (reserved_.status() == memory::Status::OverCap) return true;
         Executor* exec = Executor::current();
         return exec == nullptr || !exec->runs_remote_wakeups() ||
@@ -248,7 +252,7 @@ class ReserveAsync {
             exec);
         state->node = memory::detail::ReserveWait::create(
             *pool_, bytes_, &detail::ReserveWaitState::on_grant, state.get(),
-            &refusal);
+            &refusal, mode_);
         if (state->node == nullptr) {
             setup_ = refusal;
             return false;
@@ -319,12 +323,19 @@ class ReserveAsync {
                 : memory::Status::OverBudget);
     }
 
+    /// Whether bytes that this wait no longer takes can still count as
+    /// reserved, after a wait that ended with no grant.
+    bool has_charge_in_hand() const noexcept {
+        return state_ && state_->node->has_charge_in_hand();
+    }
+
    private:
     dstd::SharedPtr<detail::ReserveWaitState> state_;
     detail::ParkNode park_;
     memory::Pool* pool_;
     std::size_t bytes_;
     Clock::time_point deadline_;
+    memory::detail::AdmitMode mode_;
     memory::Reservation reserved_;
     // Not Ok when the memory of the wait was refused in await_suspend().
     memory::Status setup_ = memory::Status::Ok;
@@ -334,11 +345,14 @@ class ReserveAsync {
  * Reserves @p bytes in @p pool, waiting for a release until @p deadline
  * (Clock::time_point::max() means none). Resumes on its executor, never inline
  * on the releasing thread. Does not wait off an executor or past the deadline.
- * The pool must stay open until the reservation is released.
+ * The pool must stay open until the reservation is released. With
+ * AdmitMode::PastBudget only the hard cap makes it wait.
  */
-inline ReserveAsync reserve_async(memory::Pool& pool, std::size_t bytes,
-                                  ReserveAsync::Clock::time_point deadline) {
-    return ReserveAsync(pool, bytes, deadline);
+inline ReserveAsync reserve_async(
+    memory::Pool& pool, std::size_t bytes,
+    ReserveAsync::Clock::time_point deadline,
+    memory::detail::AdmitMode mode = memory::detail::AdmitMode::Budget) {
+    return ReserveAsync(pool, bytes, deadline, mode);
 }
 
 }  // namespace dftracer::utils::coro

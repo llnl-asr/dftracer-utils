@@ -2369,6 +2369,13 @@ void page_set_idle_cap(std::size_t bytes) noexcept {
     shrink_large_idle();
 }
 
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+std::size_t page_large_idle_cap() noexcept {
+    return static_cast<std::size_t>(
+        g_large_idle_cap.load(std::memory_order_relaxed));
+}
+#endif
+
 std::size_t page_idle_backed() noexcept {
     return static_cast<std::size_t>(std::max<std::ptrdiff_t>(
         g_idle_backed.load(std::memory_order_relaxed) +

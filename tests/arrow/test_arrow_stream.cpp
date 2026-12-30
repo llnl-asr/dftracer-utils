@@ -2,7 +2,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
 #include <dataframe/builders_types.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/query_waits.h>
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/ipc.h>
@@ -22,6 +24,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -569,6 +572,75 @@ TEST_CASE("arrow stream: a failing batch is an error that sticks") {
     CHECK(dstd::StringView{out.stream.get_last_error(&out.stream)} ==
           dstd::StringView{message});
 }
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("arrow stream: a query that was stopped holds nothing") {
+    using cap_wait::MIB;
+    constexpr std::int64_t ROWS = 2'000'000;
+    dstd::Vector<std::int64_t> values(ROWS);
+    for (std::int64_t i = 0; i < ROWS; ++i)
+        values[static_cast<std::size_t>(i)] = ROWS - i;
+    DataFrame frame;
+    frame.names = {dstd::SharedString{"a"}};
+    frame.columns.push_back(Series::flat_i64(values.data(), ROWS));
+    LazyFrame plan = LazyFrame::scan(src(std::move(frame)))
+                         .memory_budget(256 * MIB)
+                         .sort_by("a");
+    Runtime rt(2);
+    dftu_utils_test::settle(rt);
+    const CapGuard cap(cap_with(96 * MIB));
+
+    StreamGuard out;
+    REQUIRE(to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
+                .has_value());
+    ArrowArray first{};
+    REQUIRE(out.stream.get_next(&out.stream, &first) == 0);
+    first.release(&first);
+    query_waits::Query other(2 * MIB);
+    const memory::Reservation rest =
+        query_waits::take_all_but(memory::detail::Manager::get().root(), MIB);
+    auto task = rt.submit(
+        query_waits::wait_in(&other, 6 * MIB, query_waits::times_of(1000)));
+    REQUIRE(query_waits::are_asking(1));
+    int code = 0;
+    while (code == 0) {
+        ArrowArray batch{};
+        code = out.stream.get_next(&out.stream, &batch);
+        REQUIRE((code != 0 || batch.release != nullptr));
+        if (code == 0) batch.release(&batch);
+    }
+    CHECK(code == EIO);
+    CHECK(dstd::StringView{out.stream.get_last_error(&out.stream)}.find(
+              "stopped to free") != dstd::StringView::npos);
+    query_waits::finish(task);
+    CHECK(other.how == WaitEnd::Granted);
+    CHECK_FALSE(other.part->others_hold(1));
+}
+
+TEST_CASE("arrow stream: a shutdown while the query waits ends the reader") {
+    using cap_wait::MIB;
+    const query_waits::Times times(query_waits::LONG);
+    const CapGuard cap(cap_with(256 * MIB));
+    query_waits::Query other(1);
+    const LazyFrame plan = query_waits::wide_sort();
+    const memory::Reservation most =
+        query_waits::take_all_but(other.part->pool(), 12 * MIB);
+    Runtime rt(2);
+    const std::size_t before = wait_count();
+    StreamGuard out;
+    REQUIRE(to_arrow_stream(plan, rt, &out.stream).has_value());
+    int code = 0;
+    dstd::Thread reader([&] {
+        ArrowArray batch{};
+        code = out.stream.get_next(&out.stream, &batch);
+    });
+    REQUIRE(query_waits::has_begun(before));
+    rt.shutdown();
+    reader.join();
+    CHECK(code == EIO);
+    CHECK(out.stream.get_last_error(&out.stream) != nullptr);
+}
+#endif
 
 TEST_CASE("arrow stream: a stream can go before it reads its error") {
     Schema schema;

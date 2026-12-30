@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <capture_log.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/coro/task.h>
@@ -15,39 +16,9 @@
 #include <cstdlib>
 
 using namespace dftracer::utils;
+using dftu_utils_test::capture_log;
 
 namespace {
-
-// Run fn() with the logger writing to an in-memory sink and return everything
-// it emitted. Ambient logging env vars are cleared first so cfg alone drives
-// behavior; a safe stderr sink is restored before the memory stream is closed.
-template <typename F>
-dstd::String capture_log(dftracer::utils::common::logger::Config cfg, F&& fn) {
-    ::unsetenv("DFTRACER_UTILS_LOG_LEVEL");
-    ::unsetenv("DFTRACER_UTILS_LOG_COLOR");
-    ::unsetenv("DFTRACER_UTILS_LOG_FILE");
-    ::unsetenv("NO_COLOR");
-    ::unsetenv("FORCE_COLOR");
-    ::unsetenv("CLICOLOR_FORCE");
-
-    char* buf = nullptr;
-    std::size_t size = 0;
-    std::FILE* fp = ::open_memstream(&buf, &size);
-    REQUIRE(fp != nullptr);
-
-    cfg.sink = fp;
-    dftracer::utils::common::logger::init(cfg);
-    fn();
-    std::fflush(fp);
-    dstd::String out(buf, size);
-
-    dftracer::utils::common::logger::init(
-        dftracer::utils::common::logger::
-            Config{});  // restore stderr sink before closing the stream
-    std::fclose(fp);
-    std::free(buf);
-    return out;
-}
 
 bool contains(dstd::StringView hay, dstd::StringView needle) {
     return hay.find(needle) != dstd::StringView::npos;

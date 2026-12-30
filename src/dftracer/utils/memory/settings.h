@@ -250,6 +250,10 @@ enum class CapProbe : std::uint8_t {
     BudgetUnset,
     /// A pass over the wait queue begins.
     GrantPass,
+    /// The pass read that a request still waits and has not charged for it yet.
+    WaitSeen,
+    /// The pass charged for a waiter and has not granted it yet.
+    WaitCharged,
     /// That pass ended.
     GrantPassed,
     /// The head's stall window ended and its last try comes next.

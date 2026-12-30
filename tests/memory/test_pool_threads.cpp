@@ -11,6 +11,7 @@
 #include <doctest/doctest.h>
 #include <memory/child.h>
 #include <memory/fresh_process.h>
+#include <memory/stopped_at.h>
 #include <pthread.h>
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::StoppedAt;
 
 namespace {
 
@@ -167,52 +169,6 @@ struct CountMove {
             --t_remaining_read_count == 0)
             go_to(t_next_step);
     }
-};
-
-/// Runs a function on another thread and stops it at its first @p point, until
-/// finish().
-class StoppedAt {
-   public:
-    template <class Body>
-    StoppedAt(CapProbe point, Body body) {
-        stop_point = point;
-        is_stopped.store(false);
-        may_go.store(false);
-        set_cap_probe(on_probe);
-        thread_ = std::thread([body = std::move(body)]() mutable {
-            t_will_stop = true;
-            body();
-            CHECK_FALSE(t_will_stop);
-            is_stopped.store(true, std::memory_order_release);
-        });
-        while (!is_stopped.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-    ~StoppedAt() { finish(); }
-    StoppedAt(const StoppedAt&) = delete;
-    StoppedAt& operator=(const StoppedAt&) = delete;
-
-    void finish() {
-        if (!thread_.joinable()) return;
-        may_go.store(true, std::memory_order_release);
-        thread_.join();
-        set_cap_probe(nullptr);
-    }
-
-   private:
-    static void on_probe(CapProbe point) noexcept {
-        if (!t_will_stop || point != stop_point) return;
-        t_will_stop = false;
-        is_stopped.store(true, std::memory_order_release);
-        while (!may_go.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-
-    static inline CapProbe stop_point{};
-    static inline std::atomic<bool> is_stopped{false};
-    static inline std::atomic<bool> may_go{false};
-    static inline thread_local bool t_will_stop = false;
-    std::thread thread_;
 };
 
 /// Opens pools in a forked child until the table is full, and ends it with

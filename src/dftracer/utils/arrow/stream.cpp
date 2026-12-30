@@ -184,9 +184,9 @@ class PartsBody final : public StreamBody {
     bool have_schema_ = false;
 };
 
-coro::CoroTask<void> drain_query(
-    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan,
-    bool one_type);
+/// The stream ends with the task, also when it was stopped or never ran.
+coro::CoroTask<void> drain_query(coro::ChannelProducer<QueryBatch> channel,
+                                 LazyFrame plan, bool one_type);
 
 /**
  * @brief A stream over a plan: a background task drains the plan into a bounded
@@ -315,7 +315,8 @@ LazyBody::LazyBody(LazyFrame plan, Runtime& runtime)
     else if (!open_)
         declared_ = plan.output_schema();
     // The reconciler takes a column that changes its type.
-    coro::CoroTask<void> drain = drain_query(channel_, std::move(plan), !open_);
+    coro::CoroTask<void> drain =
+        drain_query(channel_->producer(), std::move(plan), !open_);
     drain.handle().promise().cancel_source = &cancel_;
     task_.emplace(runtime_->submit(std::move(drain), "arrow-to-stream"));
 }
@@ -391,7 +392,10 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
     dstd::Optional<QueryBatch> item = channel_->blocking_receive();
     if (!item) {
         finished_ = true;
-        return Step::End;
+        const dstd::Result<void> ended = task_->wait();
+        if (ended) return Step::End;
+        message_ = ended.error().c_str();
+        return Step::Error;
     }
     if (!item->frame) {
         message_ = item->frame.error().c_str();
@@ -402,9 +406,9 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
     return Step::Frame;
 }
 
-coro::CoroTask<void> drain_query(
-    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan,
-    bool one_type) {
+coro::CoroTask<void> drain_query(coro::ChannelProducer<QueryBatch> channel,
+                                 LazyFrame plan, bool one_type) {
+    const auto guard = channel.guard();
     auto chunks = dataframe::lazy_internal::stream_typed(plan, 0, one_type);
     for (;;) {
         auto settled = co_await chunks.settled_next();
@@ -413,21 +417,15 @@ coro::CoroTask<void> drain_query(
         }
         if (settled.error) {
             QueryBatch failed(dstd::Unexpected<dstd::Error>(*settled.error));
-            co_await channel->send(std::move(failed));
-            channel->close();
+            co_await channel.send(std::move(failed));
             co_return;
         }
         if (!*settled.value) break;
         QueryBatch next(std::move(**settled.value));
         const bool failed = !next.frame;
-        const bool accepted = co_await channel->send(std::move(next));
-        if (failed || !accepted) {
-            channel->close();
-            co_return;
-        }
+        const bool accepted = co_await channel.send(std::move(next));
+        if (failed || !accepted) co_return;
     }
-    channel->close();
-    co_return;
 }
 
 /// The batches of `frame` as one each: one per chunk when every column is

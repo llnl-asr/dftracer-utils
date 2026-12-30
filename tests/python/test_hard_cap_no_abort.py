@@ -586,3 +586,73 @@ def test_a_write_past_the_hard_cap_gives_the_file_or_a_memory_error(shape):
     # A budget alone refuses no write.
     budget = str(48 << 20)
     assert _run(script, 512, "8", DFTRACER_UTILS_MEM_BUDGET=budget) == "OK True"
+
+
+# A sort that somebody reads later holds the memory that a sort in a callback
+# needs. The callback has the only Python lane, so the reader goes on just when
+# the wait lets the GIL go.
+_WAIT_IN_CALLBACK = """
+import threading
+import time
+import numpy as np
+import pyarrow as pa
+import dftracer.utils as dft
+from dftracer.utils import DataFrame, col
+
+MIB = 1 << 20
+ROWS = 2_600_000
+wide = DataFrame({"k": [2, 1], "v": ["x" * (16 * MIB), "y"]})
+keys = DataFrame({"k": np.arange(ROWS)[::-1].copy()}).lazy()
+held = pa.RecordBatchReader.from_stream(
+    keys.memory_budget(256 * MIB).filter(col("k") >= 0).sort("k")
+)
+read = [held.read_next_batch().num_rows]
+ends = []
+started = threading.Event()
+
+
+@dft.udf(batch=True, returns=np.int64)
+def with_query(x):
+    plan = wide.lazy().memory_budget(64 * MIB).filter(col("k") >= 0).sort("k")
+    start = time.monotonic()
+    started.set()
+    ends.append([k for block in plan.stream(1024) for k in block["k"].to_list()])
+    ends.append(time.monotonic() - start)
+    return x
+
+
+def read_on():
+    started.wait()
+    for _ in range(50):
+        time.sleep(0.01)
+    read.extend(batch.num_rows for batch in held)
+
+
+reader = threading.Thread(target=read_on)
+reader.start()
+out = DataFrame({"x": np.arange(10)}).with_columns(y=with_query(col("x")))
+reader.join()
+assert out["y"].to_list() == list(range(10))
+assert ends[0] == [1, 2]
+assert sum(read) == ROWS
+print("waited", ends[1])
+"""
+
+
+def test_a_query_in_a_callback_waits_at_a_full_limit_without_the_gil(tmp_path):
+    pytest.importorskip("pyarrow")
+    env = dict(
+        os.environ,
+        DFTRACER_UTILS_MEM_HARD_LIMIT=str(128 << 20),
+        DFTRACER_UTILS_THREADS="4",
+        DFTRACER_UTILS_SPILL_DIR=str(tmp_path),
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _WAIT_IN_CALLBACK],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert float(done.stdout.split("waited ")[1]) > 0.4

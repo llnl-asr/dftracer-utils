@@ -488,6 +488,8 @@ struct ManagerAccess {
     static Status grant(Manager& m, std::uint64_t self) noexcept;
     static void grant_pass(Manager& m, std::uint64_t self,
                            Status& self_status) noexcept;
+    static std::size_t slack_of(const ReserveWait& w,
+                                const Settings& s) noexcept;
     static Status impossible(Manager& m, const ReserveWait& w, std::size_t cap,
                              const Settings& s) noexcept;
     static void refuse(Manager& m, ReserveWait& w, Status why,
@@ -600,6 +602,13 @@ struct PoolInternals {
     static void to_held(Pool*& promised, std::size_t all,
                         std::size_t bytes) noexcept;
     static void give_back(Pool& p, std::size_t bytes) noexcept;
+    static void add_wait(Pool& p) noexcept {
+        p.waits_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Release, as who reuses the slot must see what the grant pass did to it.
+    static void sub_wait(Pool& p) noexcept {
+        p.waits_.fetch_sub(1, std::memory_order_release);
+    }
     static Counts own_totals(Manager& m, std::uint16_t id) noexcept;
     static bool reapable(Manager& m, Pool& p) noexcept;
     static bool take_closed(Manager& m, Pool& p) noexcept;
@@ -1886,9 +1895,8 @@ Admit PoolInternals::add_capped(Manager& m, Pool& p, std::size_t bytes,
                                 std::size_t cap, std::size_t budget,
                                 std::size_t slack, bool can_trim) noexcept {
     Status admitted = admit_cap(m, bytes, cap);
-    if (can_trim && admitted == Status::OverCap &&
-        active_backend() == Backend::PageHeap) {
-        page_trim(Mode::All);
+    if (can_trim && admitted == Status::OverCap) {
+        trim(Mode::All);
         admitted = admit_cap(m, bytes, cap);
     }
     if (admitted == Status::OverCap) {
@@ -2154,7 +2162,9 @@ Reservation PoolAccess::reserve_past_budget(Pool& p,
         return t.admit.status != Status::Ok;
     };
     if (is_refused(&last) && !retry_with_caches(bytes, is_refused, &last))
-        return Reservation{nullptr, 0, last.admit.status};
+        return Reservation{
+            nullptr, 0,
+            last.admit.transient ? Status::Pending : last.admit.status};
     return std::move(last.room);
 }
 
@@ -2170,6 +2180,32 @@ std::size_t PoolAccess::free_room(AdmitMode mode) noexcept {
     return std::min(beside_cap,
                     left(m.budget(), add_sat(ManagerAccess::counted_total(m),
                                              m.root().reserved())));
+}
+
+std::size_t PoolAccess::shortage(std::size_t bytes) noexcept {
+    return cap_shortage(bytes, reservation_cap());
+}
+
+bool PoolAccess::is_within(const Pool& p, const Pool& above) noexcept {
+    return ManagerAccess::top_of(Manager::get(), p.id_, above.id_) == above.id_;
+}
+
+std::size_t PoolAccess::exact_bytes(const Pool& p) noexcept {
+    Manager& m = Manager::get();
+    auto total = static_cast<std::ptrdiff_t>(p.reserved());
+    const std::size_t slots = ManagerAccess::slot_count(m);
+    for (std::size_t id = GENERAL_POOL_ID + 1; id < slots; ++id) {
+        const Pool& below = ManagerAccess::slot(m, id);
+        const std::uint32_t generation =
+            below.generation_.load(std::memory_order_acquire);
+        // A closed pool can still have a charge in its parent.
+        const std::ptrdiff_t rounding =
+            PoolInternals::charged(below) -
+            static_cast<std::ptrdiff_t>(below.reserved());
+        if (rounding <= 0 || &below == &p || !is_within(below, p)) continue;
+        if (below.generation() == generation) total -= rounding;
+    }
+    return clamp_size(total);
 }
 
 std::size_t PoolAccess::ask_others(const Reservation& r, const Admit& refusal,
@@ -2239,13 +2275,15 @@ Counts PoolInternals::own_totals(Manager& m, std::uint16_t id) noexcept {
     return total;
 }
 
-// A slot is reused only when no block, reservation, child or export names it.
+// A slot is reused only when no block, reservation, wait, child or export names
+// it.
 // One count that moves during a read never hides a block. Two that move on
 // different threads can, so two reads in a row must agree on zero.
 bool PoolInternals::reapable(Manager& m, Pool& p) noexcept {
     if (p.children_.load(std::memory_order_seq_cst) != 0 ||
         (p.reserved_.load(std::memory_order_relaxed) & ~POOL_LOCK) != 0 ||
         p.reclaiming_.load(std::memory_order_relaxed) != 0 ||
+        p.waits_.load(std::memory_order_acquire) != 0 ||
         p.exported_.load(std::memory_order_relaxed) != 0) {
         return false;
     }
@@ -2430,7 +2468,8 @@ void PoolInternals::retire(Manager& m, Pool& p) noexcept {
 }
 
 ReserveWait* ReserveWait::create(Pool& pool, std::size_t bytes, Resume resume,
-                                 void* context, Status* refusal) noexcept {
+                                 void* context, Status* refusal,
+                                 AdmitMode mode) noexcept {
     Status why = Status::Ok;
     void* raw = try_allocate_at(sizeof(ReserveWait), alignof(ReserveWait),
                                 Manager::get().general(),
@@ -2439,7 +2478,8 @@ ReserveWait* ReserveWait::create(Pool& pool, std::size_t bytes, Resume resume,
         if (refusal != nullptr) *refusal = why;
         return nullptr;
     }
-    return new (raw) ReserveWait(pool, bytes, resume, context);
+    PoolInternals::add_wait(pool);
+    return new (raw) ReserveWait(pool, bytes, resume, context, mode);
 }
 
 void ReserveWait::retain() noexcept {
@@ -2452,6 +2492,7 @@ void ReserveWait::drop() noexcept {
         !taken_) {
         PoolInternals::sub_reserved(pool_, bytes_);
     }
+    PoolInternals::sub_wait(*untagged(pool_));
     this->~ReserveWait();
     deallocate(this, sizeof(ReserveWait));
 }
@@ -2470,14 +2511,21 @@ Status ReserveWait::push() noexcept {
     return ManagerAccess::push_wait(m, *this);
 }
 
+// What @p w may pass the budget by. In the mode PastBudget no pool refuses.
+std::size_t ManagerAccess::slack_of(const ReserveWait& w,
+                                    const Settings& s) noexcept {
+    return w.mode_ == AdmitMode::PastBudget
+               ? PAST_BUDGET
+               : PoolInternals::slack_of(*w.pool_, s);
+}
+
 // Whether no release can fit @p w: the whole cap @p cap first, then the pool
 // tree under @p s with the slack its pool has now.
 Status ManagerAccess::impossible(Manager& m, const ReserveWait& w,
                                  std::size_t cap, const Settings& s) noexcept {
     const Pool& p = *w.pool_;
     if (cap != NO_CAP && w.bytes_ > cap) return Status::OverCap;
-    if (PoolInternals::never_fits(m, p, w.bytes_, s.budget,
-                                  PoolInternals::slack_of(p, s)))
+    if (PoolInternals::never_fits(m, p, w.bytes_, s.budget, slack_of(w, s)))
         return Status::OverBudget;
     return Status::Ok;
 }
@@ -2501,8 +2549,10 @@ void ManagerAccess::refuse(Manager& m, ReserveWait& w, Status why,
 
 bool ReserveWait::cancel() noexcept {
     WaitState expected = WaitState::Waiting;
+    // seq_cst, as in_hand_ in the grant pass: the pass sees this, or who reads
+    // in_hand_ next sees that the pass may hold a charge.
     if (!state_.compare_exchange_strong(expected, WaitState::Cancelled,
-                                        std::memory_order_acq_rel)) {
+                                        std::memory_order_seq_cst)) {
         return false;
     }
     ManagerAccess::wake(Manager::get());
@@ -2666,8 +2716,8 @@ Admit ManagerAccess::last_try(Manager& m, ReserveWait& w,
 #endif
     const std::size_t cap = reservation_cap();
     if (!read_settings(m, s)) return {Status::OverCap, 0, true};
-    const Admit last = PoolInternals::attempt(
-        m, *w.pool_, w.bytes_, cap, s, PoolInternals::slack_of(*w.pool_, s));
+    const Admit last =
+        PoolInternals::attempt(m, *w.pool_, w.bytes_, cap, s, slack_of(w, s));
     if (!last.transient || !cap_stalled(m, w)) return last;
     // The cap comes second, so bytes a higher cap let in show that cap.
     if (ManagerAccess::fits_beside_backed(
@@ -2678,8 +2728,9 @@ Admit ManagerAccess::last_try(Manager& m, ReserveWait& w,
 }
 
 // Runs only while `granting` is held, which owns wait_held_, in arrival order.
-// A head a release can help stops the pass; a waiter no release can fit, at the
-// head or behind it, turns Refused and is resumed. Inside a settings change it
+// One that waits for cap room stops all behind it, and one that only a budget
+// or a pool refuses stops those that meet them too. A waiter no release can fit
+// turns Refused and is resumed wherever it stands. Inside a settings change it
 // does nothing: the change wakes later.
 void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
                                Status& self_status) noexcept {
@@ -2687,6 +2738,7 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
     if (!read_settings(m, s)) return;
     tree_empty(m);
     bool cap_parked = false;
+    bool budget_parked = false;
     ReserveWait* taken =
         m.wait_head_.exchange(nullptr, std::memory_order_acquire);
     if (taken != nullptr) {
@@ -2697,51 +2749,54 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
     }
     ReserveWait** link = &m.wait_held_;
     while (ReserveWait* w = *link) {
-        if (w->state_.load(std::memory_order_acquire) == WaitState::Cancelled) {
+        const bool is_behind =
+            cap_parked || (budget_parked && w->mode_ == AdmitMode::Budget);
+        if (!is_behind) w->in_hand_.store(true, std::memory_order_seq_cst);
+        if (w->state_.load(std::memory_order_seq_cst) == WaitState::Cancelled) {
+            w->in_hand_.store(false, std::memory_order_release);
             *link = w->next_;
             m.waiters_.fetch_sub(1, std::memory_order_relaxed);
             w->drop();
             continue;
         }
+        if (is_behind) {
+            const Status why = impossible(m, *w, reservation_cap(), s);
+            if (why == Status::Ok) {
+                link = &w->next_;
+                continue;
+            }
+            *link = w->next_;
+            refuse(m, *w, why, self, self_status);
+            continue;
+        }
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::WaitSeen);
+#endif
         Pool& p = *w->pool_;
         Admit added = PoolInternals::attempt(m, p, w->bytes_, reservation_cap(),
-                                             s, PoolInternals::slack_of(p, s));
+                                             s, slack_of(*w, s));
         if (added.transient && cap_stalled(m, *w)) added = last_try(m, *w, s);
-        if (added.status != Status::Ok &&
-            (added.shortfall != 0 || added.transient)) {
-            cap_parked = added.transient;
-            const std::size_t cap = reservation_cap();
-            ReserveWait** behind = &w->next_;
-            while (ReserveWait* t = *behind) {
-                const bool cancelled =
-                    t->state_.load(std::memory_order_acquire) ==
-                    WaitState::Cancelled;
-                const Status why =
-                    cancelled ? Status::Ok : impossible(m, *t, cap, s);
-                if (!cancelled && why == Status::Ok) {
-                    behind = &t->next_;
-                    continue;
-                }
-                *behind = t->next_;
-                if (cancelled) {
-                    m.waiters_.fetch_sub(1, std::memory_order_relaxed);
-                    t->drop();
-                } else {
-                    refuse(m, *t, why, self, self_status);
-                }
-            }
-            break;
-        }
-        *link = w->next_;
         if (added.status != Status::Ok) {
+            w->in_hand_.store(false, std::memory_order_release);
+            if (added.shortfall != 0 || added.transient) {
+                (added.transient ? cap_parked : budget_parked) = true;
+                link = &w->next_;
+                continue;
+            }
+            *link = w->next_;
             refuse(m, *w, added.status, self, self_status);
             continue;
         }
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::WaitCharged);
+#endif
+        *link = w->next_;
         m.waiters_.fetch_sub(1, std::memory_order_relaxed);
         w->pool_ = PoolInternals::claim(m, &p, w->bytes_);
         WaitState expected = WaitState::Waiting;
         if (w->state_.compare_exchange_strong(expected, WaitState::Granted,
                                               std::memory_order_acq_rel)) {
+            w->in_hand_.store(false, std::memory_order_release);
             mark_dirty(m);
             if (w->arrival_ == self) {
                 self_status = Status::Ok;
@@ -2751,6 +2806,7 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
         } else {
             PoolInternals::uncharge(m, p, w->bytes_);
             if (forked(m)) sub_own(w->bytes_);
+            w->in_hand_.store(false, std::memory_order_release);
         }
         w->drop();
     }

@@ -1203,6 +1203,18 @@ dstd::String arg_column_name(dstd::StringView key) {
     return out;
 }
 
+dstd::StringView listed_arg_name(dstd::StringView path) {
+    const dstd::StringView key = common::strip_args_prefix(path);
+    return is_top_level(key) ? path : key;
+}
+
+dstd::String listed_column_name(dstd::StringView listed) {
+    return listed.starts_with(common::ARGS_PREFIX) &&
+                   is_top_level(common::strip_args_prefix(listed))
+               ? dstd::String(listed)
+               : arg_column_name(listed);
+}
+
 dstd::String column_name_of(dstd::StringView key) {
     dstd::String out;
     common::append_column_key(out, key);

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -89,6 +90,16 @@ DataFrame without_index_columns(const DataFrame& in,
                 return false;
         return true;
     });
+}
+
+DataFrame without_columns(const DataFrame& in,
+                          dstd::Span<const dstd::String> names) {
+    DataFrame out = columns_unless(in, [&](std::size_t i) {
+        return std::find(names.begin(), names.end(), in.names[i].view()) !=
+               names.end();
+    });
+    apply_index_keep(in, out);
+    return out;
 }
 
 bool is_hidden_index_name(dstd::StringView name) {

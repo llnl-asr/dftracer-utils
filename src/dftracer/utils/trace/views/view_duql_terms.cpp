@@ -433,7 +433,7 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
 
 void Applier::map_rows(FrameFn fn,
                        dstd::Vector<dataframe::query::VectorColumn> next,
-                       dstd::String line) {
+                       dstd::String line, FrameFn shape) {
     lines.push_back(std::move(line));
     dataframe::Schema schema;
     for (const auto& c : next)
@@ -456,7 +456,8 @@ void Applier::map_rows(FrameFn fn,
                 return common::make_error<"View::duql {}">(code, e.message());
             return dstd::Unexpected(dstd::Error::from_format<"View::duql {}">(
                 e.condition(), e.message()));
-        }));
+        },
+        std::move(shape)));
     cols_ = std::move(next);
 }
 
@@ -1014,6 +1015,8 @@ void Applier::map_query_column(
         dstd::Span<const dataframe::query::VectorColumn>, bool),
     dstd::String name, dstd::Vector<dataframe::query::VectorColumn> in,
     dstd::Vector<dataframe::query::VectorColumn> next, dstd::String line) {
+    // The step can scan, so it does not run for the columns alone.
+    dstd::Vector<dataframe::Field> made{{name, next.back().type, true}};
     map_rows(
         [t, node, run, in = std::move(in), name, step = step_,
          fb = schema_.args_fallback](
@@ -1028,7 +1031,7 @@ void Applier::map_query_column(
                     return column;
                 });
         },
-        std::move(next), std::move(line));
+        std::move(next), std::move(line), typed_columns(std::move(made)));
 }
 
 Status Applier::quantifier(const duql::TermRef& t, const duql::Term* term) {
@@ -1186,6 +1189,7 @@ Status Applier::join_lookup(const duql::TermRef& t, const duql::Term* term) {
     }
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next.push_back({name, type, false, false, nullptr, l});
+    dstd::Vector<dataframe::Field> made{{name, type, true}};
     dstd::SharedPtr<Sides> strong = main_ ? ctx_.sides : nullptr;
     dstd::WeakPtr<Sides> weak = ctx_.sides;
     const std::size_t subject = l->keys.size() - l->correlated;
@@ -1240,7 +1244,8 @@ Status Applier::join_lookup(const duql::TermRef& t, const duql::Term* term) {
             return f;
         },
         std::move(next),
-        dstd::fmt<"lookup {} = {}">(name, duql::term_text(*term)));
+        dstd::fmt<"lookup {} = {}">(name, duql::term_text(*term)),
+        typed_columns(std::move(made)));
     dstd::Vector<dstd::String> keep_names = before;
     keep_names.push_back(name);
     return keep(std::move(keep_names));

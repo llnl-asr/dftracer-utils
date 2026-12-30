@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <atomic>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -67,7 +68,11 @@ class ColumnScanCursor : public EndingCursor {
                 in_.reset();
                 break;
             }
-            if (m->rows == 0) continue;
+            if (m->rows == 0) {
+                if (!sent_) typed_ = std::move(*m);
+                continue;
+            }
+            typed_.reset();
             sent_ = true;
             co_return scan(std::move(*m));
         }
@@ -75,6 +80,7 @@ class ColumnScanCursor : public EndingCursor {
         // An input with no rows still leaves as one morsel of typed columns,
         // the op's column typed by the op itself.
         sent_ = true;
+        if (typed_) co_return scan(*std::exchange(typed_, dstd::nullopt));
         Morsel none;
         for (const Field& f : in_fields_) {
             auto column =
@@ -147,6 +153,8 @@ class ColumnScanCursor : public EndingCursor {
     std::int64_t keep_;
     std::int64_t shift_;
     Series carry_;
+    // The first morsel, when it has no rows, for its types.
+    dstd::Optional<Morsel> typed_;
     bool sent_ = false;
 };
 

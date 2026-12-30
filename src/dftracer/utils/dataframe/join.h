@@ -23,6 +23,11 @@
 
 namespace dftracer::utils::dataframe {
 
+/// The joins that give the right rows no left row matches.
+inline bool keeps_unmatched_right(JoinHow how) {
+    return how == JoinHow::Right || how == JoinHow::Outer;
+}
+
 /// Whether `how` is one of the JoinHow enumerators (an int cast from C may
 /// not be).
 bool valid_join_how(JoinHow how) noexcept;

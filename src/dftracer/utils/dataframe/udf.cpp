@@ -222,6 +222,7 @@ dstd::Result<Series> UdfBinding::run(dstd::Span<const Series* const> args,
     if (t_cancel.requested())
         return dstd::Unexpected(dstd::Error::from_format<"udf '{}' cancelled">(
             dstd::Condition::Cancelled, u.name()));
+    if (rows == 0) return Series::nulls(result_type().id, 0);
     dstd::Vector<Series> flat;
     dstd::Vector<const dftu_series*> handles;
     flat.reserve(args.size());

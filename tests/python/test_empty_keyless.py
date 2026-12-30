@@ -164,19 +164,10 @@ def test_a_step_after_a_group_by_with_no_key_over_no_row_gives_what_the_eager_fr
     )
 
 
-# A key makes no group over no row, so no state is bound to the column types: a
-# sum of a String column gives the names and no row where the eager frame
-# refuses it. A plan with no key is bound, and is read above.
-KEYED_STRING_SUM = pytest.param(
-    "sum:s:t",
-    marks=pytest.mark.xfail(strict=True, reason="a keyed group-by binds no state over no row"),
-)
-
-
 @pytest.mark.parametrize("frame", sorted(FRAMES))
 @pytest.mark.parametrize(
     "spec",
-    ["count", "sum:f:t", "first:s:v", "min:t:m", KEYED_STRING_SUM, "last:i:v", "mean:u:m"],
+    ["count", "sum:f:t", "first:s:v", "min:t:m", "sum:s:t", "last:i:v", "mean:u:m"],
 )
 def test_a_group_by_with_a_key_over_no_row_gives_what_the_eager_frame_gives(spec, frame):
     want = _snap_frame(lambda: FRAMES[frame]().group_by("b", spec))

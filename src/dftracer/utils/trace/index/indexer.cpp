@@ -351,14 +351,6 @@ coro::CoroTask<dstd::Result<dstd::Optional<Snapshot>>> present_snapshot(
     co_return dstd::Optional<Snapshot>(std::move(*opened));
 }
 
-/// The size and mtime the index records for the file at `path`; nullopt when
-/// it cannot be stat'ed.
-dstd::Optional<SourceStat> source_stat(dstd::PathView path) {
-    common::InputFileStat stat;
-    if (!common::stat_input(path, stat)) return dstd::nullopt;
-    return SourceStat{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
-}
-
 /// Whether each file of `formats` has a current index of its format, in order.
 dstd::Result<dstd::Vector<bool>> format_files_current(
     dstd::Span<const FormatEntry> formats, const IndexerOptions& options,

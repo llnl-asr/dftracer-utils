@@ -2230,3 +2230,318 @@ TEST_SUITE("View - batched row plans") {
                   sorted_rows(test_view_common::run(plans[i].collect())));
     }
 }
+
+TEST_SUITE("View - answers with no rows") {
+    // The names and types of `f`, in order.
+    static dstd::Vector<dstd::String> typed_names(
+        const dataframe::DataFrame& f) {
+        dstd::Vector<dstd::String> out;
+        for (std::size_t c = 0; c < f.columns.size(); ++c)
+            out.push_back(dstd::fmt<"{}:{}">(
+                f.names[c].view(), static_cast<int>(f.columns[c].type())));
+        return out;
+    }
+
+    TEST_CASE("the one scan of a fresh trace gives them their types") {
+        constexpr std::uint64_t EVENTS =
+            std::uint64_t{BATCH_FILES} * BATCH_MEMBERS * BATCH_PER_MEMBER;
+        struct Kind {
+            const char* none;
+            const char* some;
+        };
+        // A filter on a value, one whose text drops each line before a parse,
+        // and a time window.
+        for (const Kind& kind :
+             {Kind{"args.size > 1000000", "args.size >= 0"},
+              Kind{R"(name == "nothing")", R"(name == "read")"},
+              Kind{"ts > 900000000", "ts >= 0"}}) {
+            CAPTURE(kind.none);
+            TestEnvironment env(10);
+            auto counter = dstd::make_shared<ScanCounter>();
+            View fresh = batch_viewer(env.dir(), counter);
+            const dataframe::DataFrame none =
+                test_view_common::run(fresh.duql(kind.none).lazy().collect());
+            CHECK(counter->events_scanned.load() <= EVENTS);
+            const dataframe::DataFrame some =
+                test_view_common::run(fresh.duql(kind.some).lazy().collect());
+            CHECK(none.num_rows() == 0);
+            CHECK(some.num_rows() > 0);
+            CHECK(typed_names(none) == typed_names(some));
+        }
+    }
+
+    TEST_CASE("plans on one shared scan keep their types") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View t = batch_viewer(env.dir(), counter);
+        const dstd::Vector<dataframe::LazyFrame> plans = {
+            t.duql("args.size > 1000000").lazy().select({"args.size", "name"}),
+            t.duql(R"(name == "nothing")").lazy().select({"args.size"}),
+        };
+        const auto together = test_view_common::run(
+            dftracer::utils::dataframe::collect_all(plans));
+        REQUIRE(together.size() == 2);
+        for (const dataframe::DataFrame& f : together) {
+            CHECK(f.num_rows() == 0);
+            REQUIRE(f.columns.size() > 0);
+            CHECK(f.names[0].view() == "args.size");
+            CHECK(f.columns[0].type() == dataframe::TypeId::Int64);
+        }
+    }
+
+    TEST_CASE("no_rows starts no scan and has no row") {
+        TestEnvironment env(10);
+        auto counter = dstd::make_shared<ScanCounter>();
+        View t = batch_viewer(env.dir(), counter);
+        test_view_common::run(t.duql("args.size > 1000000").lazy().collect());
+        const dstd::Vector<dataframe::LazyFrame> plans = {
+            t.lazy(),
+            t.duql("args.size > 1 | derive x = args.size + 1 | "
+                   "group { n = count() }")
+                .lazy(),
+            t.duql("distinct args.size").lazy(),
+            t.duql("sort args.size | take 3").lazy(),
+        };
+        counter->chunks_scanned = 0;
+        for (std::size_t i = 0; i < plans.size(); ++i) {
+            CAPTURE(i);
+            const auto shape = test_view_common::run(plans[i].no_rows());
+            CHECK(counter->chunks_scanned.exchange(0) == 0);
+            if (shape) CHECK(shape->num_rows() == 0);
+        }
+    }
+
+    // The files that a batch_viewer in `dir` writes.
+    static dstd::Vector<ViewFile> batch_files(dstd::PathView dir) {
+        dstd::Vector<ViewFile> files;
+        for (int f = 0; f < BATCH_FILES; ++f) {
+            ViewFile vf;
+            vf.file_path = (dir / dstd::fmt<"b{}.pfw.gz">(f)).str();
+            vf.index_path = (dir / dstd::fmt<"b{}.idx">(f)).str();
+            files.push_back(std::move(vf));
+        }
+        return files;
+    }
+
+    // A view of them that has seen no scan.
+    static View unread_view(dstd::PathView dir,
+                            dstd::SharedPtr<ScanCounter> counter) {
+        return View::from_files(batch_files(dir))
+            .count_scans(std::move(counter));
+    }
+
+    using PlanOf = dstd::Function<dataframe::LazyFrame(const View&)>;
+
+    // Indexes the files of a batch_viewer in `dir`, with no list of fields.
+    static void index_only(dstd::PathView dir) {
+        test_view_common::run(
+            batch_viewer(dir, dstd::make_shared<ScanCounter>())
+                .duql("args.size > 1000000")
+                .lazy()
+                .collect());
+    }
+
+    // The no_rows() of a plan on its own index. Neither making the plan nor
+    // asking starts a scan.
+    static dstd::Optional<dataframe::DataFrame> shape_unread(
+        const PlanOf& plan_of) {
+        TestEnvironment env(10);
+        index_only(env.dir());
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const dataframe::LazyFrame plan =
+            plan_of(unread_view(env.dir(), counter));
+        CHECK(counter->chunks_scanned.load() == 0);
+        auto got = test_view_common::run(plan.no_rows());
+        CHECK(counter->chunks_scanned.load() == 0);
+        if (got) CHECK(got->num_rows() == 0);
+        return got;
+    }
+
+    TEST_CASE("no_rows starts no scan for an index with no list of fields") {
+        const auto rows_of = [](const PlanOf& plan_of) {
+            TestEnvironment env(10);
+            return test_view_common::run(
+                plan_of(
+                    batch_viewer(env.dir(), dstd::make_shared<ScanCounter>()))
+                    .head(1)
+                    .collect());
+        };
+        SUBCASE("plain") {
+            const auto plain =
+                shape_unread([](const View& v) { return v.lazy(); });
+            REQUIRE(plain.has_value());
+            CHECK(dstd::to_strings(plain->names) ==
+                  dstd::Vector<dstd::String>{"name", "cat", "pid", "tid", "ts",
+                                             "dur", "ph"});
+        }
+        SUBCASE("select") {
+            const PlanOf picks = [](const View& v) {
+                return v.lazy().select({"ts", "name"});
+            };
+            const auto picked = shape_unread(picks);
+            REQUIRE(picked.has_value());
+            CHECK(typed_names(*picked) == typed_names(rows_of(picks)));
+        }
+        SUBCASE("with_column") {
+            const PlanOf adds = [](const View& v) {
+                // Column 4 is "ts".
+                return v.lazy().with_column(
+                    "x",
+                    dataframe::col(4) + dataframe::expr_lit(std::int64_t{1}));
+            };
+            const auto made = shape_unread(adds);
+            REQUIRE(made.has_value());
+            CHECK(made->names.back().view() == "x");
+            CHECK(made->columns.back().data_type() ==
+                  rows_of(adds).column("x").data_type());
+        }
+        SUBCASE("frame op") {
+            const auto numbered = shape_unread([](const View& v) {
+                dataframe::OpArgs args;
+                dftu_window_spec spec{};
+                spec.func = DFTU_WINDOW_ROW_NUMBER;
+                spec.out = "n";
+                const char* const order[] = {"ts"};
+                args.strlist(1, {}).strlist(2, order).winlist(3, {&spec, 1});
+                return v.lazy().frame_op("dftu.frame.window", args);
+            });
+            REQUIRE(numbered.has_value());
+            CHECK(numbered->names.back().view() == "n");
+        }
+        SUBCASE("aggregate") {
+            const auto counted = shape_unread([](const View& v) {
+                return v.group_by({GroupKey::name()})
+                    .agg({{AggOp::Count, "", "count"}})
+                    .lazy();
+            });
+            REQUIRE(counted.has_value());
+            CHECK(dstd::to_strings(counted->names) ==
+                  dstd::Vector<dstd::String>{"name", "count"});
+            CHECK(counted->columns[1].type() == dataframe::TypeId::Int64);
+        }
+    }
+
+    TEST_CASE("an empty group by a changed key starts no scan for its shape") {
+        using namespace views::detail;
+        const auto scans_of = [](GroupKey::Transform transform) {
+            TestEnvironment env(10);
+            index_only(env.dir());
+            const auto counter = dstd::make_shared<ScanCounter>();
+            const scan::ScanPlan none = scan::filter(
+                scan::count_scans(scan::from_files(batch_files(env.dir())),
+                                  counter),
+                ok(duql::Query::from_string("args.size > 1000000")));
+            GroupKey key = GroupKey::name();
+            key.transform = transform;
+            // The scan it shares with a row query reads no list of fields.
+            const dstd::Vector<dataframe::LazyFrame> plans = {
+                scan::collect(scan::select(none, {"name"})),
+                scan::collect(
+                    scan::agg(scan::group_by(scan::time_bucket(none, 1000),
+                                             {std::move(key)}),
+                              {{AggOp::Sum, "args.size", "s"}}))};
+            const auto got = test_view_common::run(
+                dftracer::utils::dataframe::collect_all(plans));
+            CHECK(got[1].num_rows() == 0);
+            CHECK(got[1].names.size() == 3);
+            return counter->chunks_scanned.load();
+        };
+        CHECK(scans_of(GroupKey::Transform::None) ==
+              std::uint64_t{BATCH_FILES} * BATCH_MEMBERS);
+        CHECK(scans_of(GroupKey::Transform::Dirname) ==
+              std::uint64_t{BATCH_FILES} * BATCH_MEMBERS);
+    }
+
+    TEST_CASE("no_rows of a view that keeps its answer holds none of it") {
+        const auto& t = shared_trace();
+        const dataframe::LazyFrame plan =
+            views::detail::scan::collect(views::detail::scan::agg(
+                views::detail::scan::group_by(
+                    views::detail::scan::from_file(dstd::Path(t.gz), t.idx),
+                    {GroupKey::cat()}),
+                {{AggOp::Count, "", "n"}}));
+        const auto kept = test_view_common::run(plan.collect());
+        const auto none = test_view_common::run(plan.no_rows());
+        REQUIRE(none.has_value());
+        REQUIRE(kept.num_rows() > 0);
+        CHECK(typed_names(*none) == typed_names(kept));
+        for (std::size_t c = 0; c < kept.columns.size(); ++c) {
+            CAPTURE(c);
+            const auto* data = none->columns[c].handle()->data.data();
+            CHECK((!data || data != kept.columns[c].handle()->data.data()));
+        }
+    }
+
+    TEST_CASE("a stream, a tap and a concat get no block of no rows") {
+        TestEnvironment env(10);
+        View t = batch_viewer(env.dir(), dstd::make_shared<ScanCounter>());
+        // Two that map their batches, one that folds them and one that finishes
+        // the whole frame.
+        for (const char* query :
+             {"args.size > 1000000 | derive x = args.size + 1",
+              "args.size > 1000000 | derive x = args.size + 1 | where x > 1",
+              "args.size > 1000000 | derive x = args.size + 1 | "
+              "group x { n = count(), d = count_distinct(name) }",
+              "args.size > 1000000 | group args.size { n = count() } | "
+              "derive x = n / sum(n)"}) {
+            CAPTURE(query);
+            const dataframe::LazyFrame none = t.duql(query).lazy();
+            const auto blocks_of = [](const dataframe::LazyFrame& plan) {
+                return test_view_common::run(
+                    [](dataframe::LazyFrame lf)
+                        -> coro::CoroTask<dstd::Result<int>> {
+                        auto frames = lf.stream();
+                        int count = 0;
+                        for (;;) {
+                            auto f = co_await frames.next();
+                            if (!f) break;
+                            if (!*f) co_return f->error();
+                            ++count;
+                        }
+                        co_return count;
+                    }(plan));
+            };
+            CHECK(blocks_of(none) == 0);
+            CHECK(blocks_of(none.concat(none)) == 0);
+
+            const auto shown = dstd::make_shared<int>(0);
+            const auto tap = dstd::make_shared<dataframe::detail::Tap>();
+            tap->open = [shown] {
+                dataframe::detail::TapRun run;
+                run.rows =
+                    [shown](const dataframe::DataFrame&) -> dstd::Result<void> {
+                    ++*shown;
+                    return {};
+                };
+                return run;
+            };
+            const auto kept = test_view_common::run(
+                dataframe::detail::tap(none, tap).collect());
+            CHECK(*shown == 0);
+            CHECK(kept.num_rows() == 0);
+            CHECK(typed_names(kept) ==
+                  typed_names(test_view_common::run(none.collect())));
+            CHECK(kept.names.size() > 0);
+        }
+    }
+
+    TEST_CASE("the notes of a filtered scan end with the first row") {
+        const auto noted_files = [](dstd::StringView query) {
+            TestEnvironment env(10);
+            const View v =
+                batch_viewer(env.dir(), dstd::make_shared<ScanCounter>())
+                    .duql(query);
+            test_view_common::run(v.lazy().collect());
+            const auto held =
+                trace::views::detail::scan_plan_of(v)->scanned_catalogs->get();
+            if (!held) return 0;
+            for (const auto& [file, entry] : *held) {
+                CHECK(entry.is_partial);
+                CHECK(entry.paths.contains("args.size"));
+            }
+            return static_cast<int>(held->size());
+        };
+        CHECK(noted_files("args.size >= 0") == 0);
+        CHECK(noted_files("args.size > 1000000") == BATCH_FILES);
+    }
+}

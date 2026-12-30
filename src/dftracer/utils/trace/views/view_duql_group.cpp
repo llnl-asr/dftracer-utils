@@ -772,33 +772,34 @@ void Applier::fold_group(dstd::Span<const dstd::String> keys,
 }
 
 void Applier::finish(FrameFn fn, dstd::StringView line,
-                     dstd::Optional<dataframe::Schema> schema) {
+                     dstd::Optional<dataframe::Schema> schema, FrameFn shape) {
     lines.emplace_back(line);
     if (!schema) schema = view_schema();
-    v_ = v_.with_lazy(
-        finish_source(v_.lazy(), std::move(*schema), std::move(fn)));
+    v_ = v_.with_lazy(finish_source(v_.lazy(), std::move(*schema),
+                                    std::move(fn), std::move(shape)));
 }
 
 void Applier::finish_empty(const duql::PipelineGroup& g) {
     dstd::Vector<dstd::String> counts;
     for (const auto& a : g.aggs)
         if (is_count(a.fn)) counts.push_back(dstd::String(a.name));
-    dstd::Vector<dstd::Pair<dstd::String, dataframe::DataType>> cols;
-    for (const auto& c : cols_) cols.emplace_back(c.name, c.type);
+    dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> cols;
+    for (const auto& c : cols_) cols.emplace_back(c.name, c.type.id);
     finish(
         [counts,
          cols](dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
             if (f.num_rows() > 0) return f;
+            f = aligned(std::move(f), cols);
             dataframe::DataFrame row;
             const std::int64_t zero = 0;
-            for (const auto& [name, type] : cols) {
-                row.names.emplace_back(name);
-                if (std::find(counts.begin(), counts.end(), name) !=
+            for (std::size_t c = 0; c < cols.size(); ++c) {
+                row.names.push_back(f.names[c]);
+                if (std::find(counts.begin(), counts.end(), cols[c].first) !=
                     counts.end())
                     row.columns.push_back(
                         dataframe::Series::flat_i64(&zero, 1));
                 else
-                    row.columns.push_back(null_cell(type));
+                    row.columns.push_back(null_cell(f.columns[c].data_type()));
             }
             return row;
         },

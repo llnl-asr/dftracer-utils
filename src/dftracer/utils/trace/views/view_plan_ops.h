@@ -44,7 +44,16 @@ coro::CoroTask<ScanPlan> from_directory(dstd::Path dir,
                                         dstd::Path index_dir = {},
                                         dstd::String format = "");
 dstd::Result<dstd::Vector<TraceConfig>> config(const ScanPlan& plan);
-dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan);
+/// Where a schema call reads the columns of a file whose index lists none.
+enum class ColumnsFrom {
+    /// The catalog that a scan of the file writes now (@ref ensure_catalog).
+    Scan,
+    /// What the scans of the plan noted (detail::ScannedCatalog::is_partial).
+    /// It starts no scan.
+    Notes,
+};
+dstd::Result<dstd::Vector<dstd::String>> columns(
+    const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan);
 dstd::Result<dstd::Vector<ColumnInfo>> schema(const ScanPlan& plan);
 /// The files @ref ensure_catalog scans.
 enum class CatalogFiles {
@@ -61,10 +70,10 @@ enum class CatalogFiles {
 /// keeps nothing and gives a Cancelled error.
 dstd::Result<void> ensure_catalog(const ScanPlan& plan,
                                   CatalogFiles files = CatalogFiles::All);
-/// Puts the catalogs a schema scan read into the plan's cache. One replaces
-/// the cached entry of its file, unless that entry is for the members the
-/// index holds now and the new one is not.
-dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
+/// Puts the catalogs a scan read into the plan's cache. One replaces the
+/// cached entry of its file, unless that entry is for the members the index
+/// holds now and the new one is not, or is partial where that entry is whole.
+dstd::Result<void> keep_scanned_catalogs(const detail::ViewPlan& plan,
                                          detail::ScannedCatalogs kept);
 /// The leaves of the catalog, built first where missing.
 dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan);
@@ -79,7 +88,7 @@ dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(
 /// Each column's type from the index; a column of mixed JSON types is a JSON
 /// String (DataType::json).
 dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
-    const ScanPlan& plan);
+    const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan);
 /// The columns `plan` gives as JSON (see detail::JsonColumns); null when none.
 dstd::Result<dstd::SharedPtr<const detail::JsonColumns>> json_columns(
     const detail::ViewPlan& plan);

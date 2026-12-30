@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/intern_cache.h>
@@ -15,6 +16,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/json/value_path.h>
+#include <dftracer/utils/trace/index/extensions/catalog_fold.h>
 #include <dftracer/utils/trace/index/plan/prefilter.h>
 #include <dftracer/utils/trace/reader/file_process_types.h>
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
@@ -236,6 +238,70 @@ bool query_matches(json::Value& event, const duql::Query& query,
     return kept;
 }
 
+void PathNotes::start_unit(dstd::StringView file,
+                           const dftracer::utils::store::SourceStat& revision) {
+    left_ = common::constants::scan::NOTED_UNIT_EVENTS;
+    file_ = file;
+    revision_ = revision;
+    scratch_.reset();
+}
+
+void PathNotes::read(json::Value& event, bool plain) {
+    using json::detail::ValueAccess;
+    constexpr std::size_t SCRATCH_BYTES = std::size_t{1} << 20;
+    if (!is_open() || ValueAccess::broken(event)) return;
+    ValueAccess::rewind(event);
+    if (!view_->by_path &&
+        (plain ? trace::event_phase_of_plain_line(event)
+               : trace::event_phase(event)) == RecordPhase::Metadata)
+        return;
+    ValueAccess::rewind(event);
+    if (!scratch_) scratch_ = dstd::make_unique<Scratch>();
+    detail::FoldEvent& ev = scratch_->events.append();
+    if (view_->by_path)
+        detail::decode_record_into(ev, event, scratch_->intern,
+                                   {.capture_schema = true,
+                                    .record_schema = view_->record_schema,
+                                    .max_children = detail::INDEX_MAX_CHILDREN,
+                                    .hints = &scratch_->hints});
+    else
+        detail::extract_fold_event_into(ev, event, scratch_->intern, true,
+                                        nullptr, nullptr, true,
+                                        &scratch_->hints);
+    if (!ValueAccess::broken(event)) {
+        auto at = files_.find(file_);
+        if (at == files_.end())
+            at = files_.try_emplace(dstd::String(file_)).first;
+        at->second.revision = revision_;
+        at->second.is_partial = true;
+        auto& paths = at->second.paths;
+        for (const auto& [leaf, tag] : ev.schema_leaves) {
+            const dstd::StringView path = scratch_->intern.resolve(leaf);
+            auto noted = paths.find(path);
+            if (noted == paths.end()) {
+                if (path_count_ == common::constants::scan::NOTED_PATHS)
+                    continue;
+                ++path_count_;
+                noted = paths.try_emplace(dstd::String(path)).first;
+            }
+            trace::index::extensions::observe_catalog_path(noted->second, tag);
+        }
+    }
+    scratch_->events.clear();
+    if (scratch_->intern.allocated_bytes() > SCRATCH_BYTES) scratch_.reset();
+    --left_;
+}
+
+void PathNotes::add_to(detail::ScannedCatalogs& into) const {
+    for (const auto& [file, noted] : files_) {
+        const auto [at, is_new] = into.try_emplace(file, noted);
+        if (is_new) continue;
+        for (const auto& [path, stat] : noted.paths)
+            trace::index::extensions::add_path_stat(at->second.paths, path,
+                                                    stat);
+    }
+}
+
 namespace {
 
 // A lookup that failed on a record left its error in its slot, since the
@@ -260,7 +326,23 @@ struct LineScan {
     dftracer::utils::json::RecordParser& parser;
     // Whether the line may hold a backslash, so a name written with an escape.
     bool escaped = true;
+    PathNotes* notes = nullptr;
+    // Whether the scan gave a data event, with which the notes of a scan for
+    // one answer end.
+    bool has_row = false;
+
+    bool is_noting() const {
+        return notes && !(has_row && !notes->is_shared()) && notes->is_open();
+    }
 };
+
+// A line that the scan drops unparsed, for its paths alone.
+void note_dropped_line(LineScan& ls, dstd::StringView line) {
+    if (line.empty()) return;
+    auto parsed = ls.document.parse(line);
+    if (parsed && parsed->type() == json::Value::Type::Object)
+        ls.notes->read(*parsed, !ls.escaped);
+}
 
 void emit_event(LineScan& ls, dstd::StringView line) {
     ls.batch.events.emplace_back(line);
@@ -302,20 +384,15 @@ void scan_decoded(LineScan& ls, json::Value& event, dstd::StringView line) {
     }
     batch.values_unconverted += ev.unconverted;
     if (input.fold_keep_raw) emit_event(ls, line);
+    ls.has_row |= ev.phase != RecordPhase::Metadata;
     batch.events_matched++;
 }
 
 // One line read on demand: the window, the query and the fold decode all
 // read the same parse, which a syntax error in a part they reach drops.
-void scan_line(LineScan& ls, dstd::StringView line) {
+void scan_event(LineScan& ls, json::Value& event, dstd::StringView line) {
     const ViewScannerInput& input = ls.input;
     ViewScannerBatch& batch = ls.batch;
-    auto parsed = ls.document.parse(line);
-    if (!parsed || parsed->type() != json::Value::Type::Object) {
-        ++batch.lines_invalid;
-        return;
-    }
-    json::Value& event = *parsed;
     if (input.fold_intern && !input.fold_needs_args && !ls.use_query &&
         !input.view.by_path && input.view.time_path.empty() &&
         !input.fold_capture_schema) {
@@ -358,7 +435,22 @@ void scan_line(LineScan& ls, dstd::StringView line) {
     } else {
         emit_event(ls, line);
     }
+    ls.has_row |= !metadata;
     batch.events_matched++;
+}
+
+void scan_line(LineScan& ls, dstd::StringView line) {
+    auto parsed = ls.document.parse(line);
+    if (!parsed || parsed->type() != json::Value::Type::Object) {
+        ++ls.batch.lines_invalid;
+        return;
+    }
+    const std::uint64_t matched = ls.batch.events_matched;
+    scan_event(ls, *parsed, line);
+    if (!ls.is_noting()) return;
+    const bool is_kept = ls.batch.events_matched != matched;
+    if (is_kept && !ls.input.fold_intern && ls.notes->is_shared()) return;
+    ls.notes->read(*parsed, !ls.escaped);
 }
 
 // One line read through the DOM, for a dftracer fold that captures schema. A
@@ -620,6 +712,7 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
         input.fold_intern && !input.view.by_path && input.fold_capture_schema;
     LineScan scan{input, query_src, use_query, batch, pool,
                   hints, cache,     document,  parser};
+    scan.notes = input.notes;
     const bool whole_lines = reader->has_damage();
     simdjson::dom::parser whole_parser;
     json::Document whole_document;
@@ -684,7 +777,11 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
                         if (in_window(p.has_ts, p.ts, p.dur, input.view)) {
                             batch.events.emplace_back(
                                 raw.substr(0, record_size(raw)));
+                            scan.has_row = true;
                             batch.events_matched++;
+                        } else if (scan.is_noting()) {
+                            note_dropped_line(scan,
+                                              raw.substr(0, record_size(raw)));
                         }
                     }
                 }
@@ -693,6 +790,8 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             }
 
             if (line_size > 0 && gate && !gate->may_match(raw)) {
+                if (scan.is_noting())
+                    note_dropped_line(scan, raw.substr(0, record_size(raw)));
                 batch.events_scanned++;
                 pos = (newline - data) + 1;
                 continue;
@@ -709,6 +808,7 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             pos = (newline - data) + 1;
         }
 
+        if (scan.notes && scan.has_row) scan.notes->end_at_row();
         if (use_query)
             if (auto looked_up = check_lookups(*query); !looked_up) {
                 co_yield dstd::Result<ViewScannerBatch>(looked_up.error());

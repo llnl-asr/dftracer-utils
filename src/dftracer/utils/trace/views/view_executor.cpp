@@ -2336,6 +2336,7 @@ class BranchDriverFold : public UnitlessFold {
                 else
                     consumers_[i](event, line);
             }
+            if (b.notes) b.notes->read(event, false);
         }
         return {};
     }
@@ -2430,7 +2431,8 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 if (!try_serve_aggregate_no_scan_ok.has_value())
                     co_return try_serve_aggregate_no_scan_ok.error();
                 if (*try_serve_aggregate_no_scan_ok) {
-                    auto finalized = finalize_engine_result(*served, *full);
+                    auto finalizing = finalize_scan_result(*served, *full);
+                    auto finalized = co_await std::move(finalizing);
                     if (!finalized) co_return finalized.error();
                     auto post =
                         apply_agg_post_ops(std::move(*finalized), *full);
@@ -2447,7 +2449,8 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 if (br.agg->partial_out) {
                     *br.agg->partial_out = encode_agg_partial(**st);
                 } else {
-                    auto finalized = finalize_engine_result(**st, *full);
+                    auto finalizing = finalize_scan_result(**st, *full);
+                    auto finalized = co_await std::move(finalizing);
                     if (!finalized) co_return finalized.error();
                     auto post =
                         apply_agg_post_ops(std::move(*finalized), *full);
@@ -2479,8 +2482,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         !agg_b[0]->br->agg->partial_out) {
         auto agg_state = co_await build_engine_agg_state(*agg_b[0]->agg_plan);
         if (!agg_state) co_return agg_state.error();
-        auto finalized =
-            finalize_engine_result(**agg_state, *agg_b[0]->agg_plan);
+        auto finalizing =
+            finalize_scan_result(**agg_state, *agg_b[0]->agg_plan);
+        auto finalized = co_await std::move(finalizing);
         if (!finalized) co_return finalized.error();
         auto post =
             apply_agg_post_ops(std::move(*finalized), *agg_b[0]->agg_plan);
@@ -2660,8 +2664,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
             *agg_b[i]->br->agg->partial_out = encode_agg_partial(branch_state);
             continue;
         }
-        auto finalized =
-            finalize_engine_result(branch_state, *agg_b[i]->agg_plan);
+        auto finalizing =
+            finalize_scan_result(branch_state, *agg_b[i]->agg_plan);
+        auto finalized = co_await std::move(finalizing);
         if (!finalized) co_return finalized.error();
         auto post =
             apply_agg_post_ops(std::move(*finalized), *agg_b[i]->agg_plan);
@@ -2775,7 +2780,7 @@ dstd::Result<dataframe::DataFrame> merge_partials_to_table(
         if (!empty) return empty.error();
         state = std::move(*empty);
     }
-    return finalize_engine_result(*state, p);
+    return finalize_scan_result(*state, p).get();
 }
 
 }  // namespace dftracer::utils::trace::views::detail

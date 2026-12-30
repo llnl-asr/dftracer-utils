@@ -227,6 +227,13 @@ class PivotCursor : public EndingCursor {
             const Series& ic = m->columns[static_cast<std::size_t>(ii)];
             const Series& oc = m->columns[static_cast<std::size_t>(ci)];
             const Series& vc = m->columns[static_cast<std::size_t>(vi)];
+            // An input with no rows ends with its types.
+            if (m->rows == 0) {
+                fields_ = {Field{dstd::String(index_), ic.data_type(), true},
+                           Field{dstd::String(on_), oc.data_type(), true},
+                           Field{dstd::String(values_), vc.data_type(), true}};
+                continue;
+            }
             index_parts.add(ic);
             value_parts.add(vc);
             // A new pivot value keeps its key and a copy of its cell.

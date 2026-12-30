@@ -159,6 +159,14 @@ dstd::String canonical_row_column_name(dstd::StringView sel,
 /// each NUL and bracket escaped, so a select by that name reads the key.
 dstd::String arg_column_name(dstd::StringView key);
 
+/// The name in the column list of a dftracer trace of the arg at `path`,
+/// "args.<key>": the key, or the whole path when a top-level field that each
+/// event has takes the key.
+dstd::StringView listed_arg_name(dstd::StringView path);
+
+/// The @ref arg_column_name of the arg that the column list names `listed`.
+dstd::String listed_column_name(dstd::StringView listed);
+
 /// @ref arg_column_name without the "args." prefix, for a path-decoded scan.
 dstd::String column_name_of(dstd::StringView key);
 

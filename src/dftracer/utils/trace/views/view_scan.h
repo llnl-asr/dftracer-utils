@@ -44,6 +44,9 @@ std::size_t checkpoint_size_or_default(std::size_t s);
 // What this scan delivers, for deciding which artifacts it can establish.
 ScanShape scan_shape(const ViewDefinition& vdef);
 
+// Whether an answer of the scan can lack events that the scan read, or skipped.
+bool leaves_events_out(const ViewPlan& plan, const ViewDefinition& vdef);
+
 // The index-building folds worth riding along on this scan (dictionary, bloom):
 // those the scan can establish, and only while some file still lacks the pruner
 // bloom, so a repeat scan of an already-built index attaches nothing. The error
@@ -77,6 +80,9 @@ struct ScanUnit {
     // The stat of the file's members in the index snapshot that planned the
     // unit; none when no index held the file then.
     dstd::Optional<dftracer::utils::store::SourceStat> members;
+    // The revision of the file, for a scan that is to note its paths; none
+    // when that snapshot lists them.
+    dstd::Optional<dftracer::utils::store::SourceStat> to_note;
 };
 
 #if DFTRACER_UTILS_TEST_PROBES

@@ -436,13 +436,15 @@ dstd::Optional<dstd::Vector<std::int64_t>> wide_ticks(const dftu_series& s,
 
 // The int64 ticks of a temporal column in `unit`, kept in `tmp` when they need
 // a copy: a Date32/Time32 widens from Int32, the rest read their ticks and
-// rescale up to `unit`.
-const std::int64_t* ticks_in(const dftu_series& s, TimeUnit unit,
-                             dstd::Vector<std::int64_t>& tmp) {
+// rescale up to `unit`. None on overflow, as a column of no rows has no ticks
+// to point at.
+dstd::Optional<const std::int64_t*> ticks_in(const dftu_series& s,
+                                             TimeUnit unit,
+                                             dstd::Vector<std::int64_t>& tmp) {
     const TimeUnit from = date_diff_unit(s.type, s.time_unit());
     if (s.type == TypeId::Date32 || s.type == TypeId::Time32) {
         auto wide = wide_ticks(s, unit);
-        if (!wide) return nullptr;
+        if (!wide) return dstd::nullopt;
         tmp = std::move(*wide);
         return tmp.data();
     }
@@ -451,7 +453,7 @@ const std::int64_t* ticks_in(const dftu_series& s, TimeUnit unit,
     if (from == unit) return p;
     auto rescaled =
         rescale_ticks_up(p, static_cast<std::size_t>(s.length), from, unit);
-    if (!rescaled) return nullptr;
+    if (!rescaled) return dstd::nullopt;
     tmp = std::move(*rescaled);
     return tmp.data();
 }
@@ -470,8 +472,8 @@ dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
     }
 
     dstd::Vector<std::int64_t> tmp_a, tmp_b;
-    const std::int64_t* pa = ticks_in(*a, res->unit, tmp_a);
-    const std::int64_t* pb = ticks_in(*b, res->unit, tmp_b);
+    const auto pa = ticks_in(*a, res->unit, tmp_a);
+    const auto pb = ticks_in(*b, res->unit, tmp_b);
     if (!pa || !pb) {
         DFTRACER_UTILS_LOG_ERROR(
             "arithmetic: temporal rescale overflowed int64");
@@ -486,7 +488,7 @@ dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
     out->set_time_unit(res->unit);
     out->set_timezone(res->timezone);
     out->data = new_buffer(n * byte_width(TypeId::Int64).value_or(0));
-    run_columns(op, TypeId::Int64, pa, pb, writable(out->data), n);
+    run_columns(op, TypeId::Int64, *pa, *pb, writable(out->data), n);
     and_validity(a, b, out);
     return out;
 }

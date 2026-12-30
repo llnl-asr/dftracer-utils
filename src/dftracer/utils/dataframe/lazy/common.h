@@ -564,8 +564,16 @@ class MorselFeed {
             pos_ = 0;
             if (!cur_) co_return false;
             if (should_stop_at_empty && cur_->rows == 0) break;
+            if (cur_->rows == 0 && !any_) typed_ = std::move(cur_);
         }
+        any_ = true;
         co_return true;
+    }
+    // A morsel of no rows with the types of the input, when it gave one and no
+    // row.
+    dstd::Optional<Morsel> take_typed() {
+        if (any_) return dstd::nullopt;
+        return std::exchange(typed_, dstd::nullopt);
     }
     const Morsel& current() const { return *cur_; }
     std::int64_t position() const { return pos_; }
@@ -602,7 +610,9 @@ class MorselFeed {
 
    private:
     dstd::Optional<Morsel> cur_;
+    dstd::Optional<Morsel> typed_;
     std::int64_t pos_ = 0;
+    bool any_ = false;
 };
 
 // Cuts one finished result into morsels of at most `max_rows` rows and
@@ -854,6 +864,15 @@ class RowFilterCursor : public Cursor {
         return dstd::nullopt;
     }
 };
+
+// A frame of no rows with the columns of `schema`, or none when one of them has
+// no type that can be rebuilt.
+dstd::Optional<DataFrame> frame_of_no_rows(const Schema& schema);
+
+// The frames of `plan`, and one of no rows with its columns and types when it
+// gives none and they are known.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
+    const LazyFrame& plan, std::int64_t batch_size = 0);
 
 // A cursor that lets its state go at its end, as a caller can keep it long
 // after its last row. `pull` gives the rows. Its end or its error runs `close`

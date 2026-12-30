@@ -272,6 +272,13 @@ class LazyBody final : public StreamBody {
     /// Fixes the schema from the first batch and holds that batch back, so the
     /// get_schema that reports it and the get_next that emits it agree.
     int prepare();
+    /// Keeps the batch the schema came from, unless it is there only for that.
+    void hold_first(DataFrame first) {
+        if (first.num_rows() > 0)
+            pending_.emplace(std::move(first));
+        else
+            joined_first_ = Series{};
+    }
     /// The next batch of the query, or the end of it, or its error.
     Step pull(DataFrame& frame);
 
@@ -333,7 +340,7 @@ int LazyBody::prepare() {
                 detail::column_schema(joined_first_, fixed_.get());
             if (!named) return fail(named.error().c_str(), EINVAL);
             detail::set_frame_metadata(first, fixed_.get());
-            pending_.emplace(std::move(first));
+            hold_first(std::move(first));
         } else {
             DataFrame empty;
             for (const dataframe::Field& field : declared_.fields) {
@@ -360,7 +367,7 @@ int LazyBody::prepare() {
         batch_schema.release(&batch_schema);
         if (!reconciler_.last_error().empty())
             return fail(reconciler_.last_error(), EIO);
-        pending_.emplace(std::move(first));
+        hold_first(std::move(first));
     }
     if (reconciler_.finalize() != 0) {
         const dstd::String& message = reconciler_.last_error();
@@ -395,7 +402,7 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
 
 coro::CoroTask<void> drain_query(
     dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan) {
-    auto chunks = plan.stream();
+    auto chunks = dataframe::lazy_internal::stream_typed(plan);
     for (;;) {
         auto settled = co_await chunks.settled_next();
         if (settled.stopped) {

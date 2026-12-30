@@ -456,6 +456,17 @@ class Source {
     /// file descriptor or memory left, so schema() would list no column or too
     /// few; any other failure is left to scan(). The default reads nothing.
     virtual dstd::Result<void> load_schema() const { return {}; }
+    /// A frame of no rows with the columns and types that this source is known
+    /// to give, also by a scan that has ended. It starts no scan. A plan whose
+    /// run gave no row takes its columns from its ops run over this frame. The
+    /// default is @ref schema, and dstd::nullopt when that leaves a column out
+    /// or has no type for one.
+    virtual coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
+        const;
+    /// What schema() gives, or dstd::nullopt when only a scan that has not run
+    /// tells it. It starts no scan. The default is @ref schema, so a source
+    /// whose schema() can scan overrides this.
+    virtual dstd::Optional<Schema> known_schema() const { return schema(); }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.
@@ -477,6 +488,8 @@ class InMemorySource : public Source {
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override;
     const DataFrame* as_frame() const override { return frame_.get(); }
     dstd::Span<const dstd::SharedString> index_names() const override;
+    coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
+        const override;
 
    private:
     dstd::SharedPtr<const DataFrame> frame_;
@@ -946,6 +959,13 @@ class LazyFrame {
     /// ended with an error.
     coro::CoroTask<dstd::Result<DataFrame>> collect(
         std::int64_t batch_size = 0) const;
+
+    /// A frame of no rows with the columns and types of this plan, as its ops
+    /// give them over @ref Source::no_rows of its source. It starts no scan and
+    /// calls no registered op or user function: those give the columns they
+    /// declare. dstd::nullopt when only the rows can say a column or its type.
+    /// The task owns the plan.
+    coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows() const;
 
     /// Write this plan's rows to the sink registered as `name` instead of
     /// returning them, and report what it wrote. Binds the sink with the

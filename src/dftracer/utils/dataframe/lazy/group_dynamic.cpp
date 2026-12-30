@@ -61,9 +61,8 @@ class GroupByDynamicCursor : public EndingCursor {
                          dstd::Vector<GroupAgg> aggs, std::size_t window_bytes,
                          std::int64_t every, std::int64_t period,
                          std::int64_t origin, bool origin_min,
-                         std::uint64_t budget, TypedInput typed)
+                         std::uint64_t budget)
         : in_(std::move(in)),
-          typed_(std::move(typed)),
           time_col_(std::move(time_col)),
           time_idx_(time_idx),
           value_idx_(std::move(value_idx)),
@@ -96,7 +95,6 @@ class GroupByDynamicCursor : public EndingCursor {
         stages_ = dstd::Vector<Stage>();
         morsel_.reset();
         chunks_ = ResultChunks();
-        typed_ = TypedInput();
     }
 
    private:
@@ -226,15 +224,7 @@ class GroupByDynamicCursor : public EndingCursor {
         spec.columns = columns_;
         spec.keys.push_back(columns_.back());
         spec.aggs = aggs_;
-        spec.typed = [this] {
-            // First, as a column of the input can have its name.
-            dstd::Vector<Field> fields;
-            fields.emplace_back().name = columns_.back();
-            fields.back().type.id = TypeId::Int64;
-            if (typed_)
-                for (Field& f : typed_()) fields.push_back(std::move(f));
-            return fields;
-        };
+        spec.typed = typed_;
         // Two periods, so a stage opens after the one before it is done.
         spec.range = {every_, dstd::bits::add_sat(period_, period_)};
         memory::detail::Scope scope{run_};
@@ -331,6 +321,16 @@ class GroupByDynamicCursor : public EndingCursor {
     }
 
     dstd::Result<void> open_morsel(Morsel m) {
+        if (typed_.empty()) {
+            for (std::size_t c = 0; c < value_idx_.size(); ++c)
+                typed_.push_back(
+                    Field{columns_[c],
+                          m.columns[static_cast<std::size_t>(value_idx_[c])]
+                              .data_type(),
+                          true});
+            typed_.push_back(
+                Field{columns_.back(), scalar(TypeId::Int64), true});
+        }
         Series& tc = m.columns[static_cast<std::size_t>(time_idx_)];
         if (tc.type() != TypeId::Int64)
             return invalid_argument<
@@ -671,8 +671,8 @@ class GroupByDynamicCursor : public EndingCursor {
     }
 
     dstd::UniquePtr<Cursor> in_;
-    // The columns of the input, for a run that puts no row in a window.
-    TypedInput typed_;
+    // The types of columns_, for a run that puts no row in a window.
+    dstd::Vector<Field> typed_;
     dstd::String time_col_;
     int time_idx_;
     dstd::Vector<int> value_idx_;
@@ -733,7 +733,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    std::int64_t period,
                                    dstd::Vector<GroupAgg> aggs,
                                    std::int64_t origin, bool origin_min,
-                                   std::uint64_t budget, TypedInput typed) {
+                                   std::uint64_t budget) {
     if (every <= 0)
         return invalid_argument<"group_by_dynamic: every must be > 0">();
     for (const GroupAgg& a : aggs)
@@ -766,8 +766,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
     return dstd::make_unique<GroupByDynamicCursor>(
         std::move(in), std::move(time_col), *time_at, std::move(value_idx),
         std::move(columns), std::move(aggs), window_bytes, every,
-        period <= 0 ? every : period, origin, origin_min, budget,
-        std::move(typed));
+        period <= 0 ? every : period, origin, origin_min, budget);
 }
 
 }  // namespace lazy_internal

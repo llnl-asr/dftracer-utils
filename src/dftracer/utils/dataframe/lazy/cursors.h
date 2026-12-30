@@ -45,20 +45,14 @@ CursorResult make_sort_merge(dstd::UniquePtr<Cursor> in,
                              std::uint64_t budget,
                              dstd::Vector<bool> nulls_last = {});
 
-/// The typed columns of a cursor's input, as the plan below it types them. It
-/// is called only when its group-by reads no row, so a plan that reads rows
-/// does not pay for it.
-using TypedInput = dstd::Function<dstd::Vector<Field>()>;
-
-/// `typed` is empty or gives the typed columns of `sch`, by name. A group-by
-/// that reads no row binds its keys and aggregates to them, so it gives what a
-/// frame of no row gives; a column that has no type there leaves it unbound.
+/// A group-by that reads no row binds its keys and aggregates to the types of a
+/// morsel of no rows, when `in` gives one.
 CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<dstd::String> sch,
                            dstd::Vector<dstd::String> keys,
                            dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
                            dstd::Vector<AggDynSpec> dyn = {},
-                           dstd::String dyn_prefix = {}, TypedInput typed = {});
+                           dstd::String dyn_prefix = {});
 
 /// How many collects of a plan that ends in a group by or a group by dynamic
 /// entered the streaming path since the process started, whether or not the
@@ -77,7 +71,7 @@ CursorResult make_group_by_dynamic(dstd::UniquePtr<Cursor> in,
                                    std::int64_t period,
                                    dstd::Vector<GroupAgg> aggs,
                                    std::int64_t origin, bool origin_min,
-                                   std::uint64_t budget, TypedInput typed = {});
+                                   std::uint64_t budget);
 
 CursorResult make_head_by(dstd::UniquePtr<Cursor> in,
                           dstd::Vector<std::int64_t> key_idx,

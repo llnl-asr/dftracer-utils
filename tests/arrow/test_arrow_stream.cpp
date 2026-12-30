@@ -825,6 +825,37 @@ TEST_CASE("arrow stream: a declared plan with no rows keeps its columns") {
     CHECK(array.release == nullptr);
 }
 
+TEST_CASE("arrow stream: a batch of no rows is left out at any place") {
+    Schema schema;
+    schema.fields.push_back(Field{"v", scalar(TypeId::Int64), true});
+    const auto blocks = [&](bool is_filtered) {
+        const std::int64_t values[] = {1, 2, 3};
+        dstd::Vector<DataFrame> frames;
+        for (const std::int64_t rows : {1, 0, 1, 0}) {
+            DataFrame frame;
+            frame.names.emplace_back("v");
+            frame.columns.push_back(Series::flat_i64(values, rows));
+            frames.push_back(std::move(frame));
+        }
+        LazyFrame plan = LazyFrame::scan(
+            dstd::make_shared<const ScriptedSource>(schema, std::move(frames)));
+        if (is_filtered) plan = plan.filter(col(0) > std::int64_t{0});
+        StreamGuard out;
+        REQUIRE(to_arrow_stream(std::move(plan), default_runtime(), &out.stream)
+                    .has_value());
+        dstd::Vector<std::int64_t> lengths;
+        for (;;) {
+            ArrowArray array{};
+            REQUIRE(out.stream.get_next(&out.stream, &array) == 0);
+            if (array.release == nullptr) return lengths;
+            lengths.push_back(array.length);
+            array.release(&array);
+        }
+    };
+    CHECK(blocks(false) == dstd::Vector<std::int64_t>{1, 1});
+    CHECK(blocks(true) == dstd::Vector<std::int64_t>{1, 1});
+}
+
 TEST_CASE("arrow stream: importing a LazyFrame pulls only on collect") {
     DataFrame frame = sample_frame(3);
     ArrowArrayStream inner{};

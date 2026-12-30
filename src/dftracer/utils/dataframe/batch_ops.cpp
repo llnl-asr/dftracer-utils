@@ -2897,7 +2897,8 @@ bool has_items(const Series& c) {
     return false;
 }
 
-// Field `f` of the struct column `c`, in the layout of `c` and on its buffers.
+}  // namespace
+
 Series field_rows(const dftu_series& c, std::size_t f) {
     if (c.encoding == Encoding::Flat)
         return Series{dftu_series_share(c.nested[f].series.get())};
@@ -2914,6 +2915,8 @@ Series field_rows(const dftu_series& c, std::size_t f) {
     out.handle()->set_child(adopt_series(base.release()));
     return out;
 }
+
+namespace {
 
 // Lists, or maps, of one item type. Those of two do not join.
 struct ListJoin {

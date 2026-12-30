@@ -27,7 +27,8 @@ class SlicedRows : public Cursor {
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         auto fill_task = feed_.fill(in_, max_rows);
         const auto fill_ok = co_await std::move(fill_task).or_fail();
-        if (!fill_ok) co_return MorselResult(dstd::nullopt);
+        // With no row, the group-by binds to the types of its input.
+        if (!fill_ok) co_return MorselResult(feed_.take_typed());
         auto m = op_.read(std::min(max_rows, feed_.remaining()),
                           [&](std::int64_t n) { return feed_.try_peek(n); });
         if (!m) co_return m.error();
@@ -115,12 +116,15 @@ CursorResult make_group_by(dstd::UniquePtr<Cursor> in,
                            dstd::Vector<dstd::String> keys,
                            dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
                            dstd::Vector<AggDynSpec> dyn,
-                           dstd::String dyn_prefix, TypedInput typed) {
+                           dstd::String dyn_prefix) {
     return dstd::make_unique<GroupByCursor>(
         std::move(in),
-        ops::GroupBySpec{std::move(sch), std::move(keys), std::move(aggs),
-                         std::move(dyn), std::move(dyn_prefix),
-                         std::move(typed)},
+        ops::GroupBySpec{std::move(sch),
+                         std::move(keys),
+                         std::move(aggs),
+                         std::move(dyn),
+                         std::move(dyn_prefix),
+                         {}},
         budget);
 }
 

@@ -220,11 +220,11 @@ class RightFeed {
     coro::CoroTask<dstd::Result<bool>> fill(std::int64_t max_rows) {
         while (!seg_ || i_ >= seg_->rows) {
             if (done_) co_return false;
-            if (!gen_) gen_.emplace(plan_->stream(max_rows));
+            if (!gen_) gen_.emplace(stream_typed(*plan_, max_rows));
             auto next_df = co_await gen_->next();
             if (!next_df) {
                 close();
-                if (proto_.empty()) {
+                if (!has_proto_) {
                     auto proto = empty_proto();
                     if (!proto) co_return proto.error();
                 }
@@ -235,7 +235,8 @@ class RightFeed {
             auto ordered_cols = ordered(*df);
             if (!ordered_cols) co_return ordered_cols.error();
             dstd::Vector<Series> cols = std::move(*ordered_cols);
-            if (proto_.empty()) {
+            if (!has_proto_) {
+                has_proto_ = true;
                 for (std::size_t c : lay_.rout)
                     add_proto(cols[c].take(dstd::Vector<std::int64_t>{}));
             }
@@ -319,7 +320,9 @@ class RightFeed {
     dstd::Vector<std::size_t> map_;
     dstd::Optional<coro::AsyncGenerator<dstd::Result<DataFrame>>> gen_;
     SegPtr seg_;
+    // No column when the output takes none of the right side.
     dstd::Vector<Series> proto_;
+    bool has_proto_ = false;
     std::uint64_t null_row_ = 0;
     std::int64_t morsels_ = 0;
     std::int64_t i_ = 0;

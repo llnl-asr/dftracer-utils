@@ -1141,7 +1141,7 @@ TEST_SUITE("CatalogFold") {
         late.insert_or_assign(dstd::String(gz.str()),
                               trace::views::detail::ScannedCatalog{other, {}});
         dftu_utils_test::ok(trace::views::detail::scan::keep_scanned_catalogs(
-            plan, std::move(late)));
+            *plan, std::move(late)));
         const auto kept = plan->scanned_catalogs->get();
         REQUIRE(kept);
         CHECK(kept->begin()->second.revision.mtime == now.mtime);
@@ -1173,11 +1173,11 @@ TEST_SUITE("CatalogFold") {
                 dstd::Vector<dstd::Thread> threads;
                 threads.emplace_back([&] {
                     first = trace::views::detail::scan::keep_scanned_catalogs(
-                        plan, entry_of(one));
+                        *plan, entry_of(one));
                 });
                 threads.emplace_back([&] {
                     second = trace::views::detail::scan::keep_scanned_catalogs(
-                        plan, entry_of(two));
+                        *plan, entry_of(two));
                 });
                 for (dstd::Thread& thread : threads) thread.join();
             }

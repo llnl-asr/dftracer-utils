@@ -356,7 +356,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         ascending: bool = True,
         fill: int | float | str | bool | None = None,
     ) -> DataFrame:
-        spread = kind not in ("head", "tail", "nth") and not kind.startswith("rolling_")
+        # The engine's row positions ride along as a column.
+        pos = free_name("__dftu_pos__", self._batch._names())
+        if kind in ("head", "tail", "nth"):
+            return self._pick(kind, int(n), pos)
+        spread = not kind.startswith("rolling_")
         if fill is not None:
             self._check_fill(fill)
         if spread and self._all_dropped():
@@ -366,16 +370,7 @@ class GroupBy(GroupTransforms[DataFrame]):
                 else [c for c in self._batch._names() if c not in self._keys]
             )
             return self._labelled(self._missing_frame(names, fill), None, True, fill)
-        # The engine's row positions ride along as a column: the rows that
-        # survive (head, tail, nth) get their own index labels back, and a
-        # shift's vacated rows are the ones where the position is null.
-        pos = free_name("__dftu_pos__", self._batch._names())
-        picks = kind in ("head", "tail", "nth")
-        if picks:
-            counted = self._counted_pick(kind, int(n), pos)
-            if counted is not None:
-                return counted
-        carry = self._origin is not None or fill is not None or picks
+        carry = self._origin is not None or fill is not None
         out = _ext.DataFrame._group_transform(
             _ext.DataFrame.with_row_index(self._batch, pos) if carry else self._batch,
             self._keys,
@@ -384,33 +379,27 @@ class GroupBy(GroupTransforms[DataFrame]):
             method,
             bool(ascending),
         )
-        positions = self._col(out, pos) if picks else None
         if fill is not None:
+            # A shift's vacated rows are the ones where the position is null.
             kept = self._col(out, pos).is_null().logical_not()
             for c in out._names():
                 if c != pos:
                     out = out.with_column(c, self._filled(self._col(out, c), kept, fill))
         if carry:
-            keep = self._picked() if picks else None
-            out = _ext.DataFrame.select(
-                out, *(keep if keep is not None else [c for c in out._names() if c != pos])
-            )
+            out = _ext.DataFrame.select(out, *[c for c in out._names() if c != pos])
         out = self._retype(out, kind, fill is not None)
-        if self._origin is None and not picks:
+        if self._origin is None:
             return self._spread(out, fill) if spread else out
-        return self._labelled(out, positions, spread, fill)
+        return self._labelled(out, None, spread, fill)
 
-    def _counted_pick(self, kind: str, n: int, pos: str) -> DataFrame | None:
+    def _pick(self, kind: str, n: int, pos: str) -> DataFrame:
         """``head``, ``tail`` and ``nth`` from the native ``cumcount`` of the
         key columns: a row is kept when its place in its group (counted from the
         end for ``tail`` and a negative ``nth``) is below ``n`` (``head`` and
         ``tail``) or equals ``n`` (``nth``). A negative ``n`` keeps all but the
         last (``head``) or first (``tail``) ``-n`` rows: the place counted from
-        the other side is ``-n`` or more. ``None`` for an empty frame, which
-        the window plan answers."""
+        the other side is ``-n`` or more."""
         frame = self._batch
-        if len(frame) == 0:
-            return None
         negative = n < 0 and kind != "nth"
         from_end = (kind == "tail") != negative if kind != "nth" else n < 0
         place = -n - 1 if kind == "nth" and n < 0 else abs(n)

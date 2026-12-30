@@ -556,6 +556,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
     }
 
     const trace::index::RecordSchema& read_as = plan_record_schema(plan);
+    const bool filtered = leaves_events_out(plan, vdef);
     co_await coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
         for (std::size_t fi = 0; fi < plan.files.size(); ++fi) {
             scope.spawn([&, fi]() -> coro::CoroTask<void> {
@@ -579,20 +580,32 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 const auto held = snapshots.find(index_path);
                 dstd::Optional<dftracer::utils::store::SourceStat> members =
                     known[fi];
+                bool has_catalog = false;
+                dstd::Optional<dftracer::utils::store::SourceStat> to_note;
                 if (held != snapshots.end() && !clipped[fi]) {
                     pin.with_snapshot(&held->second);
-                    if (!looked_up[fi]) {
+                    if (!looked_up[fi] || filtered) {
                         const auto file = held->second.file(
                             fileio::get_logical_path(f.file_path));
                         if (!file) {
                             errors[fi] = file.error();
                             co_return;
                         }
-                        if (*file) members = (*file)->stat();
+                        if (*file) {
+                            members = (*file)->stat();
+                            to_note = members;
+                            has_catalog = trace::index::extension_current(
+                                held->second, **file,
+                                trace::index::store::IndexExtension::Catalog);
+                        }
                     }
                 } else {
                     members.reset();
                 }
+                if (!filtered || has_catalog)
+                    to_note.reset();
+                else if (!to_note)
+                    to_note = trace::index::source_stat(f.file_path);
                 // Path-decoded files prune time through their time field.
                 if (plan.time_range && !vdef.by_path)
                     pin.with_time_range(plan.time_range->first,
@@ -642,7 +655,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                     if (start >= end) continue;
                     out.push_back(ScanUnit{f.file_path, index_path, ckpt,
                                            c.checkpoint_idx, start, end, 0,
-                                           nullptr, indexer, members});
+                                           nullptr, indexer, members, to_note});
                 }
                 if (!whole)
                     for (auto& u : out) u.members.reset();
@@ -674,6 +687,11 @@ ScanShape scan_shape(const ViewDefinition& vdef) {
     s.include_metadata = vdef.include_metadata || vdef.by_path;
     s.windowed = vdef.window.has_value();
     return s;
+}
+
+bool leaves_events_out(const ViewPlan& plan, const ViewDefinition& vdef) {
+    const ScanShape shape = scan_shape(vdef);
+    return shape.filtered || shape.windowed || !plan.notes_readers.empty();
 }
 
 namespace {

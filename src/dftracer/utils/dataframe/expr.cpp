@@ -277,6 +277,11 @@ bool expr_is_volatile(const Expr& e) {
     });
 }
 
+bool expr_calls_udf(const Expr& e) {
+    return any_node(e.node(),
+                    [](const ExprNode& n) { return n.kind == ExprKind::Udf; });
+}
+
 namespace {
 std::int32_t node_max_col(
     const dftracer::utils::dstd::SharedPtr<const ExprNode>& n) {

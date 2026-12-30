@@ -243,12 +243,16 @@ bool needs_arg(dftu_op_sig sig) {
     return false;
 }
 
-// A user op is any record that is not one of the static built-ins; it may be
-// unregistered already while a plan still holds it.
-bool is_user_op(const dftu_op_desc* op) {
+}  // namespace
+
+bool dftracer::utils::dataframe::internal::is_user_op(const dftu_op_desc* op) {
     return !std::less_equal<const dftu_op_desc*>()(BUILTINS, op) ||
            !std::less<const dftu_op_desc*>()(op, BUILTINS + BUILTIN_COUNT);
 }
+
+namespace {
+
+using dftracer::utils::dataframe::internal::is_user_op;
 
 // A plugin op reads numbers through the data pointer, so it is handed joined
 // columns: every CHUNKED or SELECTION series or frame column among its

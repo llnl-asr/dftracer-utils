@@ -619,9 +619,7 @@ In any other plan one group's values must fit in memory when the group is finali
 estimate.
 A reduction over no rows with no key is one row (``sum`` 0, the rest
 null), typed as the columns are, and a ``sum`` of a text column raises as it
-does over rows, in every way a plan runs. A trace scan whose pushed filter
-keeps no chunk gives the column names and no row for ``sum``, ``min``, ``max``
-and ``mean``.
+does over rows, in every way a plan runs, over a trace scan too.
 
 See also
 ---------

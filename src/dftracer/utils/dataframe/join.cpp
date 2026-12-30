@@ -58,10 +58,6 @@ bool keeps_unmatched_left(JoinHow how) {
     return how == JoinHow::Left || how == JoinHow::Outer;
 }
 
-bool keeps_unmatched_right(JoinHow how) {
-    return how == JoinHow::Right || how == JoinHow::Outer;
-}
-
 bool left_only(JoinHow how) {
     return how == JoinHow::Semi || how == JoinHow::Anti;
 }

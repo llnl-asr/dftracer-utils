@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -1017,6 +1018,12 @@ bool Snapshot::holds_members(dstd::StringView path,
         read_ns(Ext::Members), dftracer::utils::store::ScopeKey::file(path));
     return info.state == dftracer::utils::store::ScopeState::Ready &&
            !info.sources.empty() && same_source(info.sources[0], recorded);
+}
+
+dstd::Optional<SourceStat> source_stat(dstd::PathView path) {
+    common::InputFileStat stat;
+    if (!common::stat_input(path, stat)) return dstd::nullopt;
+    return SourceStat{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
 }
 
 bool same_source(const SourceStat& a, const SourceStat& b) {

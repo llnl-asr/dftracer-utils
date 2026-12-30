@@ -710,29 +710,48 @@ namespace {
 using ColTypeMap = dftracer::utils::dstd::StringViewMap<
     dftracer::utils::trace::index::store::ColumnType>;
 
+void fold_col_type(ColTypeMap& into, dstd::StringView name,
+                   dftracer::utils::trace::index::store::ColumnType t) {
+    auto [pos, inserted] = into.emplace(name, t);
+    if (!inserted)
+        pos->second = dftracer::utils::trace::index::store::merge_column_type(
+            pos->second, t);
+}
+
 void fold_col_map(ColTypeMap& into, const ColTypeMap& from) {
-    for (const auto& [name, t] : from) {
-        auto [pos, inserted] = into.emplace(name, t);
-        if (!inserted)
-            pos->second =
-                dftracer::utils::trace::index::store::merge_column_type(
-                    pos->second, t);
-    }
+    for (const auto& [name, t] : from) fold_col_type(into, name, t);
 }
 
 using FileTypes = dstd::Vector<
     dstd::Pair<dstd::String, dftracer::utils::trace::index::store::ColumnType>>;
 
-// The plan's scanned catalog of `f` holds the paths of the members the index
-// holds for it as `file`.
-const ScannedCatalog* scanned_of(const ScannedCatalogs* scanned,
-                                 const ViewFile& f,
-                                 const trace::index::Snapshot& snapshot,
-                                 const trace::index::FileRef& file) {
+// Whether `entry` is of the revision of `f` that the index holds as `file`. A
+// partial one may come from a read before the index held the file, so it has
+// the stat of the file itself, with no hash.
+bool is_of_revision(const ScannedCatalog& entry, const ViewFile& f,
+                    const trace::index::Snapshot& snapshot,
+                    const dstd::Optional<trace::index::FileRef>& file) {
+    const auto& read = entry.revision;
+    if (file && snapshot.holds_members(file->path(), read)) return true;
+    if (!entry.is_partial || read.hash != 0) return false;
+    const auto now =
+        file ? dstd::Optional<trace::index::SourceStat>(file->stat())
+             : trace::index::source_stat(f.file_path);
+    return now && now->mtime == read.mtime && now->size == read.size;
+}
+
+// The plan's scanned catalog of `f`, when it is of the revision the index holds
+// as `file`. Only `from` Notes takes a partial one.
+const ScannedCatalog* scanned_of(
+    const ScannedCatalogs* scanned, const ViewFile& f,
+    const trace::index::Snapshot& snapshot,
+    const dstd::Optional<trace::index::FileRef>& file,
+    ColumnsFrom from = ColumnsFrom::Scan) {
     if (scanned == nullptr) return nullptr;
     const auto it = scanned->find(f.file_path.str());
     if (it == scanned->end() ||
-        !snapshot.holds_members(file.path(), it->second.revision))
+        (it->second.is_partial && from != ColumnsFrom::Notes) ||
+        !is_of_revision(it->second, f, snapshot, file))
         return nullptr;
     return &it->second;
 }
@@ -741,30 +760,32 @@ const ScannedCatalog* scanned_of(const ScannedCatalogs* scanned,
 // call reads: the index's when current, else the one the plan scanned for
 // the members the index holds. Neither gives no path.
 template <class Each>
-dstd::Result<void> for_each_catalog_path(const ScannedCatalogs* scanned,
-                                         const ViewFile& f,
-                                         const trace::index::Snapshot& snapshot,
-                                         const trace::index::FileRef& file,
-                                         Each&& each) {
-    const auto current = trace::index::read_extension_current(
-        snapshot, file, trace::index::store::IndexExtension::Catalog);
-    if (!current.has_value()) return current.error();
-    if (*current) {
-        auto listed = trace::index::catalog(snapshot, file);
-        if (!listed) return listed.error();
-        for (const auto& [path, stat] : *listed) each(path, stat);
-        return {};
+dstd::Result<void> for_each_catalog_path(
+    const ScannedCatalogs* scanned, const ViewFile& f,
+    const trace::index::Snapshot& snapshot,
+    const dstd::Optional<trace::index::FileRef>& file, Each&& each,
+    ColumnsFrom from = ColumnsFrom::Scan) {
+    if (file) {
+        const auto current = trace::index::read_extension_current(
+            snapshot, *file, trace::index::store::IndexExtension::Catalog);
+        if (!current.has_value()) return current.error();
+        if (*current) {
+            auto listed = trace::index::catalog(snapshot, *file);
+            if (!listed) return listed.error();
+            for (const auto& [path, stat] : *listed) each(path, stat);
+            return {};
+        }
     }
-    if (const auto* entry = scanned_of(scanned, f, snapshot, file))
+    if (const auto* entry = scanned_of(scanned, f, snapshot, file, from))
         for (const auto& [path, stat] : entry->paths) each(path, stat);
     return {};
 }
 
 // The column types of the catalog of `f` that a schema call reads.
-dstd::Result<FileTypes> file_types(const ScannedCatalogs* scanned,
-                                   const ViewFile& f,
-                                   const trace::index::Snapshot& snapshot,
-                                   const trace::index::FileRef& file) {
+dstd::Result<FileTypes> file_types(
+    const ScannedCatalogs* scanned, const ViewFile& f,
+    const trace::index::Snapshot& snapshot,
+    const dstd::Optional<trace::index::FileRef>& file, ColumnsFrom from) {
     FileTypes out;
     auto listed = for_each_catalog_path(
         scanned, f, snapshot, file,
@@ -772,7 +793,8 @@ dstd::Result<FileTypes> file_types(const ScannedCatalogs* scanned,
             const auto type = trace::index::store::seen_column_type(stat.seen);
             if (type != trace::index::store::ColumnType::Unknown)
                 out.emplace_back(dstd::String(path), type);
-        });
+        },
+        from);
     if (!listed) return listed.error();
     return out;
 }
@@ -782,11 +804,13 @@ bool has_read_catalog(const ScannedCatalogs* scanned, const ViewFile& f,
                       const trace::index::FileRef& file) {
     return trace::index::extension_current(
                snapshot, file, trace::index::store::IndexExtension::Catalog) ||
-           scanned_of(scanned, f, snapshot, file) != nullptr;
+           scanned_of(scanned, f, snapshot,
+                      dstd::Optional<trace::index::FileRef>(file)) != nullptr;
 }
 
 // Path-decoded files: the union of each file's catalog paths as written.
-dstd::Result<ColTypeMap> harvest_path_types(const ViewPlan& plan) {
+dstd::Result<ColTypeMap> harvest_path_types(
+    const ViewPlan& plan, ColumnsFrom from = ColumnsFrom::Scan) {
     ColTypeMap merged;
     Snapshots snapshots;
     const auto scanned = plan.scanned_catalogs->get();
@@ -794,9 +818,8 @@ dstd::Result<ColTypeMap> harvest_path_types(const ViewPlan& plan) {
         if (f.index_path.empty()) continue;
         const auto found = find_file_index(&plan, snapshots, f);
         if (!found) return found.error();
-        if (!found->file) continue;
         auto types =
-            file_types(scanned.get(), f, *found->snapshot, *found->file);
+            file_types(scanned.get(), f, *found->snapshot, found->file, from);
         if (!types) return types.error();
         ColTypeMap one;
         for (auto& [path, t] : *types)
@@ -806,10 +829,32 @@ dstd::Result<ColTypeMap> harvest_path_types(const ViewPlan& plan) {
     return merged;
 }
 
+// The columns that the paths of one dftracer file give: an arg by its listed
+// name, a root value by its own. A root value and its args twin of another kind
+// share a name, so the data decides its type; `twin` gets each of them.
+template <class Twin>
+ColTypeMap named_columns(const FileTypes& types, Twin&& twin) {
+    using CT = trace::index::store::ColumnType;
+    ColTypeMap one;
+    ColTypeMap root_types;
+    for (const auto& [path, t] : types) {
+        const bool arg = path.starts_with(common::ARGS_PREFIX);
+        if (!arg) root_types.emplace(path, t);
+        fold_col_type(one, arg ? detail::listed_arg_name(path) : path, t);
+    }
+    for (const auto& entry : root_types)
+        if (const auto it = one.find(entry.first); it != one.end() &&
+                                                   it->second == CT::Json &&
+                                                   entry.second != CT::Json)
+            twin(entry);
+    return one;
+}
+
 // Union the column types of the view's own files, reading each distinct index
 // root in parallel. An index root also holds files the view does not read, so
 // only the view's files contribute. Seeds the base axis fields.
-dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
+dstd::Result<ColTypeMap> harvest_column_types(
+    const ViewPlan& plan, ColumnsFrom from = ColumnsFrom::Scan) {
     const dstd::Vector<ViewFile>& files = plan.files;
     // Distinct index roots (many files often share one index), each with the
     // view's files in it.
@@ -838,11 +883,11 @@ dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
     merged.emplace("dur",
                    dftracer::utils::trace::index::store::ColumnType::Int64);
 
+    ColTypeMap twins;
     if (!roots.empty()) {
         const auto n = static_cast<std::int64_t>(roots.size());
         std::mutex failure_mu;
         dstd::Optional<dstd::Error> failure;
-        ColTypeMap twins;
         auto reduced = default_runtime().parallel_reduce<ColTypeMap>(
             n, 1, ColTypeMap{},
             [&](std::int64_t begin, std::int64_t end) {
@@ -866,38 +911,17 @@ dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
                             fail(found.error());
                             return local;
                         }
-                        const auto& file = *found;
-                        if (!file) continue;
-                        auto types =
-                            file_types(scanned.get(), *f, *snapshot, *file);
+                        auto types = file_types(scanned.get(), *f, *snapshot,
+                                                *found, from);
                         if (!types) {
                             fail(types.error());
                             return local;
                         }
-                        ColTypeMap one;
-                        ColTypeMap root_types;
-                        for (auto& [path, t] : *types) {
-                            dstd::StringView name(path.data(), path.size());
-                            const bool arg = name.starts_with("args.");
-                            if (arg) name.remove_prefix(5);
-                            if (!arg) root_types.emplace(dstd::String(name), t);
-                            auto [at, fresh] =
-                                one.emplace(dstd::String(name), t);
-                            if (!fresh)
-                                at->second =
-                                    trace::index::store::merge_column_type(
-                                        at->second, t);
-                        }
-                        // A root value and its args twin of another kind
-                        // share a name, so the data decides its type.
-                        using CT = trace::index::store::ColumnType;
-                        for (const auto& [name, t] : root_types)
-                            if (const auto it = one.find(name);
-                                it != one.end() && it->second == CT::Json &&
-                                t != CT::Json) {
+                        const ColTypeMap one =
+                            named_columns(*types, [&](const auto& twin) {
                                 std::lock_guard<std::mutex> lock(failure_mu);
-                                twins.emplace(name, t);
-                            }
+                                twins.insert(twin);
+                            });
                         fold_col_map(local, one);
                     }
                 }
@@ -910,10 +934,9 @@ dstd::Result<ColTypeMap> harvest_column_types(const ViewPlan& plan) {
         if (failure) return *failure;
         if (!reduced) return reduced.error();
         fold_col_map(merged, *reduced);
-        for (const auto& [name, t] : twins)
-            merged.insert_or_assign(name,
-                                    trace::index::store::ColumnType::Unknown);
     }
+    for (const auto& [name, t] : twins)
+        merged.insert_or_assign(name, trace::index::store::ColumnType::Unknown);
     return merged;
 }
 
@@ -947,13 +970,16 @@ void overlay_declared(
 // columns: from the path catalog, which an Indexer build writes. A file whose
 // index has none is scanned for it first; a file with no index yet is left to
 // its first query.
-dstd::Result<ColTypeMap> harvest_plan_types(const ScanPlan& plan) {
+dstd::Result<ColTypeMap> harvest_plan_types(
+    const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
-    if (auto ensured = ensure_catalog(plan, CatalogFiles::Indexed); !ensured)
-        return ensured.error();
-    if (!detail::plan_by_path(*plan)) return harvest_column_types(*plan);
-    auto m = harvest_path_types(*plan);
+    if (from == ColumnsFrom::Scan)
+        if (auto ensured = ensure_catalog(plan, CatalogFiles::Indexed);
+            !ensured)
+            return ensured.error();
+    if (!detail::plan_by_path(*plan)) return harvest_column_types(*plan, from);
+    auto m = harvest_path_types(*plan, from);
     if (!m) return m;
     overlay_declared(*m, detail::plan_record_schema(*plan));
     return m;
@@ -961,8 +987,9 @@ dstd::Result<ColTypeMap> harvest_plan_types(const ScanPlan& plan) {
 
 }  // namespace
 
-dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan) {
-    auto m = harvest_plan_types(plan);
+dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan,
+                                                 ColumnsFrom from) {
+    auto m = harvest_plan_types(plan, from);
     if (!m) return m.error();
     dstd::Vector<dstd::String> out;
     out.reserve(m->size());
@@ -1124,14 +1151,14 @@ dstd::Result<void> ensure_catalog(const ScanPlan& plan, CatalogFiles files) {
         kept.insert_or_assign(dstd::String(file),
                               ScannedCatalog{*read, fold.file_paths(file)});
     }
-    return keep_scanned_catalogs(plan, std::move(kept));
+    return keep_scanned_catalogs(*plan, std::move(kept));
 }
 
-dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
+dstd::Result<void> keep_scanned_catalogs(const ViewPlan& plan,
                                          ScannedCatalogs kept) {
     if (kept.empty()) return {};
     dstd::Optional<dstd::Error> failed;
-    plan->scanned_catalogs->update(
+    plan.scanned_catalogs->update(
         [&](const dstd::SharedPtr<const ScannedCatalogs>& current)
             -> dstd::SharedPtr<const ScannedCatalogs> {
             auto next = current ? dstd::make_shared<ScannedCatalogs>(*current)
@@ -1141,24 +1168,24 @@ dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
             for (auto& [file, entry] : kept) {
                 const auto held = next->find(file);
                 const auto f =
-                    std::find_if(plan->files.begin(), plan->files.end(),
+                    std::find_if(plan.files.begin(), plan.files.end(),
                                  [&](const ViewFile& known) {
                                      return known.file_path.str() == file;
                                  });
-                if (held != next->end() && f != plan->files.end()) {
+                if (held != next->end() && f != plan.files.end()) {
                     const auto found = find_file_index(nullptr, fresh, *f);
                     if (!found) {
                         failed = found.error();
                         return current;
                     }
-                    const auto is_current =
-                        [&](const trace::index::SourceStat& revision) {
-                            return found->file &&
-                                   found->snapshot->holds_members(
-                                       found->file->path(), revision);
-                        };
-                    if (is_current(held->second.revision) &&
-                        !is_current(entry.revision))
+                    const auto is_current = [&](const ScannedCatalog& read) {
+                        return is_of_revision(read, *f, *found->snapshot,
+                                              found->file);
+                    };
+                    const bool loses_paths =
+                        entry.is_partial && !held->second.is_partial;
+                    if (is_current(held->second) &&
+                        (loses_paths || !is_current(entry)))
                         continue;
                 }
                 next->insert_or_assign(file, std::move(entry));
@@ -1192,7 +1219,7 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan,
             continue;
         }
         auto listed = for_each_catalog_path(
-            scanned.get(), f, *found->snapshot, *found->file,
+            scanned.get(), f, *found->snapshot, found->file,
             [&](dstd::StringView path,
                 const trace::index::store::PathStat& stat) {
                 trace::index::extensions::add_path_stat(merged, path, stat);
@@ -1285,19 +1312,18 @@ dstd::Result<dstd::SharedPtr<const detail::JsonColumns>> json_columns(
             field->type == dftracer::utils::trace::index::FieldType::Json;
         // A dftracer catalog names args bare, so a top-level field of the
         // same name merges in; only the args column is JSON.
-        if (by_path)
-            out->emplace(detail::column_name_of(name), text);
-        else
-            out->emplace(detail::arg_column_name(name), text);
+        out->emplace(by_path ? detail::column_name_of(name)
+                             : detail::listed_column_name(name),
+                     text);
     }
     if (out->empty()) return dstd::SharedPtr<const detail::JsonColumns>();
     return dstd::SharedPtr<const detail::JsonColumns>(std::move(out));
 }
 
 dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
-    const ScanPlan& plan) {
+    const ScanPlan& plan, ColumnsFrom from) {
     using CT = dftracer::utils::trace::index::store::ColumnType;
-    auto harvested = harvest_plan_types(plan);
+    auto harvested = harvest_plan_types(plan, from);
     if (!harvested) return harvested.error();
     dstd::HashMap<dstd::String, dataframe::DataType> out;
     out.reserve(harvested->size());

@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/nested_cells.h>
@@ -15,6 +16,8 @@
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
+#include <dftracer/utils/dataframe/udaf.h>
+#include <dftracer/utils/dataframe/udf.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -140,6 +143,27 @@ class MorselsCursor : public Cursor {
     std::size_t at_ = 0;
 };
 
+dstd::Vector<dstd::Pair<dstd::String, TypeId>> columns_of(const DataFrame& df) {
+    dstd::Vector<dstd::Pair<dstd::String, TypeId>> out;
+    for (std::size_t c = 0; c < df.names.size(); ++c)
+        out.emplace_back(dstd::String(df.names[c].view()),
+                         df.columns[c].type());
+    return out;
+}
+
+LazyFrame windowed(const LazyFrame& plan, dftu_window_func func) {
+    dstd::Vector<dftu_window_spec> specs(1);
+    specs[0] = dftu_window_spec{};
+    specs[0].func = func;
+    specs[0].value = "n";
+    specs[0].out = "w";
+    const char* const partition[] = {"k"};
+    const char* const order[] = {"n"};
+    OpArgs args;
+    args.strlist(1, partition).strlist(2, order).winlist(3, specs);
+    return plan.frame_op("dftu.frame.window", args, {}, {"k", "n", "w"});
+}
+
 // The first `rows` rows of make_nested in one morsel, or the given ones, with
 // the list first and its type left out of the schema.
 class UnknownListSource : public Source {
@@ -169,6 +193,54 @@ class UnknownListSource : public Source {
     dstd::Vector<DataFrame> frames_;
 };
 
+int g_bind_count = 0;
+
+// A function and an aggregate that count how often they are bound.
+struct CountedPlus {
+    static constexpr const char* NAME = "lazy_ops_counted_plus";
+    static dstd::Result<dstd::UniquePtr<CountedPlus>> bind(UdfBind& bind) {
+        ++g_bind_count;
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<CountedPlus>();
+    }
+    dstd::Result<Column> exec(UdfBatch& batch) const {
+        dstd::Vector<std::int64_t> out;
+        const auto values = batch.arg(0).values<std::int64_t>();
+        for (const std::int64_t v : values) out.push_back(v + 1);
+        return Column::from_int64(std::move(out));
+    }
+};
+
+struct CountedSum {
+    static constexpr const char* NAME = "lazy_ops_counted_sum";
+    struct State {
+        std::int64_t total = 0;
+    };
+    static dstd::Result<dstd::UniquePtr<CountedSum>> bind(UdfBind& bind) {
+        ++g_bind_count;
+        bind.result(TypeId::Int64);
+        return dstd::make_unique<CountedSum>();
+    }
+    dstd::Result<void> update(UdafStateSet<State>& states,
+                              const UdfBatch& batch) const {
+        const auto in = batch.arg(0).values<std::int64_t>();
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            if (State* s = states[i])
+                s->total += in[static_cast<std::size_t>(i)];
+        return {};
+    }
+    dstd::Result<void> combine(State& into, const State& from) const {
+        into.total += from.total;
+        return {};
+    }
+    dstd::Result<Column> finalize(UdafStateSet<State>& states) const {
+        dstd::Vector<std::int64_t> out;
+        for (std::uint64_t i = 0; i < states.size(); ++i)
+            out.push_back(states[i]->total);
+        return Column::from_int64(std::move(out));
+    }
+};
+
 int g_keep_alive_destroyed = 0;
 
 struct KeepAlive {
@@ -187,6 +259,38 @@ struct ReenteringKeepAlive {
 // A user frame op with no native lazy twin: the first row of its input.
 dftu_dataframe* first_row(const dftu_dataframe* df) {
     return dftu_dataframe_head(df, 1);
+}
+
+dstd::Optional<DataFrame> shape_of(const LazyFrame& plan) {
+    return dftu_utils_test::ok(plan.no_rows().get());
+}
+
+int g_counted_calls = 0;
+
+// User ops that give their input and count their calls.
+dftu_dataframe* counted_copy(const dftu_dataframe* df) {
+    ++g_counted_calls;
+    return dftu_dataframe_head(df, dftu_dataframe_num_rows(df));
+}
+dftu_series* counted_series(const dftu_series* c) {
+    ++g_counted_calls;
+    return dftu_series_share(c);
+}
+
+// `column` through the column op `op`, which reads that column only.
+LazyFrame with_series_op(const DataFrame& df, dstd::StringView column,
+                         dstd::StringView op) {
+    dftu_scalar zero{};
+    zero.kind = DFTU_SCALAR_TAG_I64;
+    OpArgs args;
+    args.str(1, column)
+        .str(2, op)
+        .str(3, "")
+        .scalar(4, Scalar{zero})
+        .scalar(5, Scalar{zero})
+        .str(6, "");
+    return scan(df.share())
+        .frame_op("dftu.frame.column_op", args, {}, dstd::to_strings(df.names));
 }
 
 }  // namespace
@@ -274,6 +378,58 @@ TEST_SUITE("lazy frame ops") {
             CHECK(i64_col(parts[0], "a") == dstd::Vector<I>{1});
             CHECK(i64_col(parts[1], "b") == dstd::Vector<I>{2});
         }
+    }
+
+    TEST_CASE("an op over no rows gives the columns it gives over rows") {
+        const auto same = [](const auto& op) {
+            const auto want = columns_of(
+                dftu_utils_test::ok(default_runtime()
+                                        .submit(op(scan(make_base())).collect())
+                                        .get()));
+            const LazyFrame none =
+                scan(make_base()).filter(col(0) > std::int64_t{9});
+            for (const auto budget : {std::uint64_t{0}, std::uint64_t{1} << 20})
+                for (const std::int64_t batch : {0, 1, 64}) {
+                    CAPTURE(budget);
+                    CAPTURE(batch);
+                    const DataFrame got = dftu_utils_test::ok(
+                        default_runtime()
+                            .submit(
+                                op(budget ? none.memory_budget(budget) : none)
+                                    .collect(batch))
+                            .get());
+                    CHECK(got.num_rows() == 0);
+                    CHECK(columns_of(got) == want);
+                }
+        };
+        for (const dftu_window_func func :
+             {DFTU_WINDOW_ROW_NUMBER, DFTU_WINDOW_RUNNING_SUM,
+              DFTU_WINDOW_DELTA, DFTU_WINDOW_FIRST_VALUE,
+              DFTU_WINDOW_FILL_FORWARD}) {
+            CAPTURE(static_cast<int>(func));
+            same([&](const LazyFrame& lf) { return windowed(lf, func); });
+            same([&](const LazyFrame& lf) {
+                return windowed(lf, func)
+                    .filter(col(0) > std::int64_t{9})
+                    .sort_by("w");
+            });
+        }
+        same([](const LazyFrame& lf) {
+            return lf.asof(scan(make_variant()), "n", {},
+                           AsofDirection::Backward);
+        });
+        same([](const LazyFrame& lf) {
+            return lf.asof(scan(make_variant()), "n", {"k"},
+                           AsofDirection::Nearest);
+        });
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Left})
+            same([&](const LazyFrame& lf) {
+                return lf.join(
+                    windowed(
+                        scan(make_variant()).filter(col(0) > std::int64_t{9}),
+                        DFTU_WINDOW_RUNNING_SUM),
+                    dstd::Vector<dstd::String>{"k"}, how);
+            });
     }
 
     TEST_CASE("unnest: schema names the struct fields, streams per morsel") {
@@ -1256,5 +1412,195 @@ TEST_SUITE("lazy frame ops") {
             register_op(desc, dstd::make_shared<ReenteringKeepAlive>()));
         CHECK(g_reentered);
         REQUIRE(dftu_op_unregister("mymod.taken") == 0);
+    }
+
+    TEST_CASE("a user op does not run to find the columns of no rows") {
+        const dftu_op_desc desc{
+            "mymod.counted", DFTU_OP_SIG(FRAME, FRAME, NONE, NONE),
+            reinterpret_cast<dftu_op_generic_fn>(&counted_copy)};
+        REQUIRE(register_op(desc, nullptr));
+        DataFrame one = make_base().slice(0, 1);
+        const LazyFrame none = scan(one.share())
+                                   .frame_op("mymod.counted", {})
+                                   .filter(col(1) < std::int64_t{0});
+        g_counted_calls = 0;
+        const DataFrame out = run(none.collect(1));
+        CHECK(out.num_rows() == 0);
+        CHECK(out.names.size() == one.names.size());
+        CHECK(g_counted_calls == 1);
+
+        g_counted_calls = 0;
+        shape_of(scan(one.slice(0, 0)).frame_op("mymod.counted", {}));
+        CHECK(g_counted_calls == 0);
+        // The op may give "n" another type, so the names alone say too little.
+        CHECK_FALSE(
+            shape_of(
+                scan(one.share()).frame_op("mymod.counted", {}, {}, {"k", "n"}))
+                .has_value());
+        REQUIRE(dftu_op_unregister("mymod.counted") == 0);
+    }
+
+    TEST_CASE("a user op with the name of a built-in one does not run either") {
+        REQUIRE(register_op(
+            {"dftu.frame.counted", DFTU_OP_SIG(FRAME, FRAME, NONE, NONE),
+             reinterpret_cast<dftu_op_generic_fn>(&counted_copy)},
+            nullptr));
+        REQUIRE(register_op(
+            {"dftu.series.counted", DFTU_OP_SIG(SERIES, SERIES, NONE, NONE),
+             reinterpret_cast<dftu_op_generic_fn>(&counted_series)},
+            nullptr));
+        g_counted_calls = 0;
+        CHECK_FALSE(
+            shape_of(scan(make_base()).frame_op("dftu.frame.counted", {}))
+                .has_value());
+        CHECK_FALSE(
+            shape_of(with_series_op(make_base(), "n", "dftu.series.counted"))
+                .has_value());
+        CHECK(g_counted_calls == 0);
+        // The library's own column op does run.
+        CHECK(shape_of(with_series_op(make_base(), "n", "dftu.series.abs"))
+                  .has_value());
+        REQUIRE(dftu_op_unregister("dftu.frame.counted") == 0);
+        REQUIRE(dftu_op_unregister("dftu.series.counted") == 0);
+    }
+
+    TEST_CASE("no_rows of a plan that failed gives its error") {
+        const LazyFrame bad = scan(make_base()).frame_op("mymod.none", {});
+        REQUIRE_FALSE(bad.status().has_value());
+        const auto shape = bad.no_rows().get();
+        REQUIRE_FALSE(shape.has_value());
+        CHECK(shape.error().message() == bad.status().error().message());
+    }
+
+    TEST_CASE("an answer with no rows lets its input go") {
+        const auto free =
+            +[](void* freed) { *static_cast<bool*>(freed) = true; };
+        const dstd::Vector<std::int64_t> cells(1000, 7);
+        const auto is_freed = [&](const auto& answer_of) {
+            bool freed = false;
+            dstd::Optional<DataFrame> answer;
+            {
+                DataFrame in;
+                in.names.emplace_back("v");
+                in.columns.push_back(Series::from_borrowed(
+                    TypeId::Int64, cells.data(), 1000, nullptr, free, &freed));
+                answer = answer_of(scan(std::move(in)));
+            }
+            REQUIRE(answer.has_value());
+            CHECK(answer->num_rows() == 0);
+            REQUIRE(answer->columns.size() == 1);
+            CHECK(answer->columns[0].type() == TypeId::Int64);
+            return freed;
+        };
+        CHECK(is_freed([](const LazyFrame& lf) { return shape_of(lf); }));
+        CHECK(is_freed([](const LazyFrame& lf) {
+            return dstd::Optional<DataFrame>(
+                run(lf.filter(col(0) < std::int64_t{0}).collect(64)));
+        }));
+        CHECK(is_freed([](const LazyFrame& lf) {
+            return shape_of(lf.sort_by("v").with_column("v", col(0)));
+        }));
+    }
+
+    TEST_CASE("an answer with no rows holds no value of a wide type") {
+        constexpr std::int32_t WIDTH = 1 << 20;
+        const auto wide = [] {
+            const dstd::String cell(WIDTH, 'x');
+            return test_types::frame({"v", "b"}, i64s({1}),
+                                     make_fixed_size_binary({&cell, 1}, WIDTH));
+        };
+        const auto check = [&](const DataFrame& none) {
+            CHECK(none.num_rows() == 0);
+            REQUIRE(none.columns.size() == 2);
+            CHECK(none.columns[1].data_type() == wide().columns[1].data_type());
+            const auto& block = none.columns[1].handle()->data.block();
+            CHECK((!block || block.size() < WIDTH));
+        };
+        const auto none = shape_of(scan(wide()));
+        REQUIRE(none.has_value());
+        check(*none);
+        check(run(scan(wide()).head(0).collect(1)));
+        check(run(scan(wide()).filter(col(0) < std::int64_t{0}).collect(1)));
+        check(run(scan(wide())
+                      .filter(col(0) > std::int64_t{0})
+                      .filter(col(0) < std::int64_t{0})
+                      .sort_by("v")
+                      .collect(1)));
+    }
+
+    TEST_CASE("a query with rows binds no function for the shape of no rows") {
+        const auto plus = make_udf<CountedPlus>();
+        REQUIRE(plus);
+        const auto total = make_udaf<CountedSum>();
+        REQUIRE(total);
+        GroupAgg sum{Agg::Udaf, "n", "n"};
+        sum.fn = CountedSum::NAME;
+        const auto base = [] { return scan(make_base()); };
+        const auto plused = [&] {
+            return base().with_column("n", (*plus)(col(1)));
+        };
+        const auto summed = [&] {
+            return base().group_by(dstd::Vector<dstd::String>{"k"}, {sum});
+        };
+        // The binds that a run adds to those of building its plan.
+        const auto binds = [](const LazyFrame& plan) {
+            g_bind_count = 0;
+            CHECK(run(plan.collect(1)).num_rows() > 0);
+            return g_bind_count;
+        };
+        // A scalar function is bound to run and to size its column, and a join
+        // asks its side for the types once.
+        CHECK(binds(plused()) == 2);
+        CHECK(binds(plused().filter(col(1) > std::int64_t{0}).sort_by("k")) ==
+              2);
+        CHECK(binds(base().concat(plused())) == 2);
+        CHECK(binds(plused().concat(base())) == 2);
+        CHECK(binds(base().join(plused(), {"k"})) == 3);
+        CHECK(binds(summed()) == 1);
+        CHECK(binds(base().concat(summed())) == 1);
+    }
+
+    TEST_CASE("the columns of an answer with no rows have their names") {
+        const auto check = [](const DataFrame& none) {
+            CHECK(none.num_rows() == 0);
+            REQUIRE(none.columns.size() == 2);
+            for (std::size_t i = 0; i < none.columns.size(); ++i)
+                CHECK(none.columns[i].name() == none.names[i].view());
+        };
+        const auto none_in = [](const LazyFrame& lf) {
+            return lf.filter(col(1) < std::int64_t{-100});
+        };
+        const auto total = make_udaf<CountedSum>();
+        REQUIRE(total);
+        GroupAgg sum{Agg::Udaf, "n", "n"};
+        sum.fn = CountedSum::NAME;
+        // Of a frame that is read, and of the types that a function declares.
+        for (const LazyFrame& plan :
+             {scan(make_base()).select({"n", "k"}),
+              scan(make_base())
+                  .group_by(dstd::Vector<dstd::String>{"k"}, {sum})}) {
+            const auto shape = shape_of(plan);
+            REQUIRE(shape.has_value());
+            check(*shape);
+        }
+        check(run(none_in(scan(make_base()).select({"k", "n"})).collect(64)));
+        const auto renamed =
+            shape_of(make_base().lazy().select({"k", "n"}).rename({"a", "b"}));
+        REQUIRE(renamed.has_value());
+        check(*renamed);
+    }
+
+    TEST_CASE("no_rows owns its plan and never has a row") {
+        auto task = make_base().lazy().no_rows();
+        const auto shape = dftu_utils_test::ok(task.get());
+        REQUIRE(shape.has_value());
+        CHECK(shape->num_rows() == 0);
+        CHECK(shape->names.size() == make_base().names.size());
+
+        const dstd::Vector<GroupAgg> count{{Agg::Count, "n", "c", 0.0}};
+        const auto counted = shape_of(
+            make_base().lazy().group_by(dstd::Vector<dstd::String>{}, count));
+        REQUIRE(counted.has_value());
+        CHECK(counted->num_rows() == 0);
     }
 }

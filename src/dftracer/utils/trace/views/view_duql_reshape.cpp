@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dataframe/internal/sink_plan.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/mask.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -125,6 +126,7 @@ Status Applier::stage(const duql::PipelinePlugin& p) {
     }
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     next[at].type = type;
+    dstd::Vector<dataframe::Field> made{{dstd::String(p.arg.name), type, true}};
     map_rows(
         [name = p.arg.name, held = std::move(*found), second, a, b,
          str = p.str](
@@ -132,7 +134,8 @@ Status Applier::stage(const duql::PipelinePlugin& p) {
             return run_column_op(std::move(f), dstd::String(name), held.get(),
                                  second, a, b, str);
         },
-        std::move(next), dstd::fmt<"plugin {} over {}">(p.op, p.arg.name));
+        std::move(next), dstd::fmt<"plugin {} over {}">(p.op, p.arg.name),
+        typed_columns(std::move(made)));
     return {};
 }
 
@@ -355,8 +358,17 @@ Status Applier::stage(const duql::PipelineExpand& e) {
     const dstd::String name = dstd::String(e.name);
     const dstd::String idx = dstd::String(e.index);
     const bool keep_empty = e.keep_empty;
+    // What the elements of a batch with no list are.
+    dstd::Vector<dataframe::Field> planned;
+    if (is_struct)
+        for (const auto& f : elem.fields)
+            planned.push_back(
+                {dstd::String(name).append(".").append(f.name), f.type, true});
+    else
+        planned.push_back({name, elem, true});
     map_rows(
-        [at, replaced, name, idx, keep_empty](
+        [at, replaced, name, idx, keep_empty, json,
+         planned = std::move(planned)](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
             const std::int64_t n = f.num_rows();
             dataframe::Series lists;
@@ -406,9 +418,17 @@ Status Applier::stage(const duql::PipelineExpand& e) {
                     out.names.emplace_back(name);
                     out.columns.push_back(lists.child(0).take(element));
                 } else {
-                    out.names.emplace_back(name);
-                    out.columns.push_back(
-                        dataframe::Series::nulls(dataframe::TypeId::String, m));
+                    for (const auto& field : planned) {
+                        auto column = dataframe::lazy_internal::null_column_of(
+                            field, m, "expand", "no row holds a list");
+                        dataframe::Series nulls =
+                            column ? std::move(*column)
+                                   : dataframe::Series::nulls(
+                                         dataframe::TypeId::String, m);
+                        out.names.emplace_back(field.name);
+                        out.columns.push_back(json ? nulls.as_json()
+                                                   : std::move(nulls));
+                    }
                 }
                 if (idx.empty()) return;
                 dstd::Vector<std::uint8_t> valid(

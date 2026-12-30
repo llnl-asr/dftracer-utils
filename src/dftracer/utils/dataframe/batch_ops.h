@@ -31,6 +31,8 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts);
 /// and, for a nested type, its child types. An invalid Series for a type with
 /// no null column.
 Series null_column_like(const Series& like, std::int64_t n);
+/// Field `f` of the struct column `c`, in the layout of `c` and on its buffers.
+Series field_rows(const dftu_series& c, std::size_t f);
 
 /// The FLAT column that holds the type of `c`: `c` itself, or what lies behind
 /// its chunks, selections and dictionaries.
@@ -307,6 +309,36 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
 /// `b` has none. Each series has the name of its column, so frames of equal
 /// types give equal bytes.
 DataFrame type_rows(const DataFrame& b);
+
+/// `b` with none of its rows, which keeps no buffer of `b` alive.
+DataFrame no_rows_of(const DataFrame& b);
+
+/// The @ref type_rows of the batches of a stream, found a batch at a time. It
+/// holds no value of a batch, and reads a column only for what the batches
+/// before did not show.
+class StreamTypes {
+   public:
+    StreamTypes();
+    StreamTypes(const StreamTypes&) = delete;
+    StreamTypes& operator=(const StreamTypes&) = delete;
+    ~StreamTypes();
+
+    /// Starts over, for batches with the types of `columns`. A column marked
+    /// in `is_fixed` has its type in every batch: none is read and each counts
+    /// as full. The fields of the struct column `spread` stand as columns of
+    /// their own in the frame; a place past the columns means none does.
+    void reset(dstd::Span<const Series> columns,
+               dstd::Span<const std::uint8_t> is_fixed, std::size_t spread);
+    /// Whether the batch says something new about the types.
+    bool add(dstd::Span<const Series> columns);
+    /// The rows that stand for all batches since reset(). `like` has the types
+    /// of a batch.
+    dstd::Vector<Series> rows(dstd::Span<const Series> like) const;
+
+   private:
+    struct Column;
+    dstd::Vector<Column> columns_;
+};
 
 /// Rows of the types of `like` with a zero or empty value at each level, but -1
 /// in an Int64 column and the greatest UInt64 in a UInt64 column. In front of a

@@ -89,6 +89,10 @@ void apply_index_drop(const DataFrame& in, DataFrame& out);
 /// index: the operand of an op that drops the index.
 DataFrame without_index_columns(const DataFrame& in,
                                 dstd::Span<const dstd::String> keep);
+/// `in` without each column that `names` has, by position, so columns of one
+/// name stay apart. The index stays while its columns do.
+DataFrame without_columns(const DataFrame& in,
+                          dstd::Span<const dstd::String> names);
 /// Whether `name` is a hidden default label, `__index_level_<digits>__`.
 bool is_hidden_index_name(dstd::StringView name);
 /// `in` without the hidden default label columns (`__index_level_<i>__`) of

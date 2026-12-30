@@ -2963,6 +2963,97 @@ TEST_SUITE("vec") {
         }
     }
 
+    TEST_CASE("StreamTypes keeps no value and tells of a new batch once") {
+        const std::int64_t values[] = {5, 6, -7};
+        const std::uint8_t none[] = {0};
+        const std::int32_t codes[] = {0, 0};
+        const auto text = Series::strings(
+            dftu_utils_test::span_of<dstd::StringView>({"long text", "b"}));
+        // The columns of one batch: a number, a text behind codes, a struct
+        // whose fields are columns, and rows of two texts.
+        const auto batch = [&](std::int64_t at, bool is_null) {
+            const std::uint8_t* valid = is_null ? none : nullptr;
+            dstd::Vector<Series> out;
+            out.push_back(Series::flat_i64(values + at, 1, valid));
+            Series coded = Series::flat(TypeId::Int32, codes, 1, valid);
+            coded.handle()->type = TypeId::String;
+            coded.handle()->encoding = Encoding::Dictionary;
+            coded.handle()->set_child(adopt_series(text.share().release()));
+            out.push_back(std::move(coded));
+            dstd::Vector<Series> fields;
+            fields.push_back(Series::flat_i64(values + at, 1, valid));
+            out.push_back(Series::structs({"f"}, std::move(fields)));
+            Series pair{new dftu_series()};
+            pair.handle()->type = TypeId::FixedSizeList;
+            pair.handle()->encoding = Encoding::Flat;
+            pair.handle()->length = 1;
+            pair.handle()->set_fixed_size(2);
+            pair.handle()->set_child(adopt_series(text.share().release()));
+            out.push_back(std::move(pair));
+            return out;
+        };
+        const std::uint8_t is_fixed[] = {0, 0, 0, 0};
+        dataframe::StreamTypes types;
+        types.reset(batch(0, false), is_fixed, 2);
+        CHECK(types.add(batch(0, true)));
+        CHECK(types.rows(batch(0, true))[0].is_null(0));
+        CHECK(types.add(batch(0, false)));
+        CHECK_FALSE(types.add(batch(1, false)));
+        CHECK(types.add(batch(2, false)));
+        CHECK_FALSE(types.add(batch(2, true)));
+
+        const dstd::Vector<Series> rows = types.rows(batch(0, false));
+        REQUIRE(rows.size() == 4);
+        CHECK(rows[0].data<std::int64_t>()[0] == -1);
+        CHECK(rows[1].is_flat());
+        CHECK_FALSE(rows[1].is_null(0));
+        CHECK(rows[1].string_at(0) == "");
+        CHECK(rows[2].child(0).data<std::int64_t>()[0] == -1);
+        CHECK(rows[3].data_type() == batch(0, false)[3].data_type());
+        CHECK(rows[3].child(0).string_at(0) == "");
+
+        // A column of one type in every batch is a null with no look at it.
+        const std::uint8_t all_fixed[] = {1, 1, 1, 1};
+        types.reset(batch(2, true), all_fixed, 2);
+        CHECK(types.add(batch(2, true)));
+        CHECK_FALSE(types.add(batch(2, false)));
+        const dstd::Vector<Series> typed = types.rows(batch(2, false));
+        for (std::size_t i = 0; i < typed.size(); ++i) {
+            CHECK(typed[i].is_null(0));
+            CHECK(typed[i].data_type() == batch(2, false)[i].data_type());
+        }
+    }
+
+    TEST_CASE("StreamTypes makes no value of a wide type it is sure of") {
+        constexpr std::int32_t WIDTH = 1 << 20;
+        const dstd::String cell(WIDTH, 'x');
+        dstd::Vector<Series> like;
+        like.push_back(test_types::make_fixed_size_binary({&cell, 1}, WIDTH));
+        dstd::Vector<Series> fields;
+        fields.push_back(like[0].share());
+        like.push_back(Series::structs({"f"}, std::move(fields)));
+        const std::uint8_t is_fixed[] = {1, 1};
+        dataframe::StreamTypes types;
+        types.reset(like, is_fixed, like.size());
+        CHECK(types.add(like));
+        CHECK_FALSE(types.add(like));
+        const dstd::Vector<Series> rows = types.rows(like);
+        REQUIRE(rows.size() == 2);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].length() == 1);
+            CHECK(rows[i].data_type() == like[i].data_type());
+        }
+        // Two of them join to one of the same type.
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].is_null(0));
+            CHECK(dataframe::held_bytes(rows[i]) < WIDTH);
+            const Series* const parts[] = {&rows[i], &rows[i]};
+            const Series both = dftu_utils_test::ok(concat_columns(parts));
+            CHECK(both.length() == 2);
+            CHECK(both.data_type() == like[i].data_type());
+        }
+    }
+
     TEST_CASE("hash_partition co-locates equal keys and preserves rows") {
         DataFrame b = test_types::frame(
             {"cat", "dur"},

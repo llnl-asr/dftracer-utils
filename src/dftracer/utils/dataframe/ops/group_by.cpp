@@ -514,8 +514,8 @@ bool GroupByOp::admit_finalize(memory::Reservation& room, const AggState& state,
 // A morsel of no row with the typed key and value columns, or false when the
 // plan gives one of them no type.
 bool GroupByOp::empty_input(Morsel& out) const {
-    if (!in_.typed) return false;
-    const dstd::Vector<Field> fields = in_.typed();
+    const dstd::Vector<Field>& fields = in_.typed;
+    if (fields.empty()) return false;
     out.rows = 0;
     out.columns.resize(in_.columns.size());
     const auto bind = [&](int i) {

@@ -72,6 +72,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -2023,13 +2024,19 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
     if (auto ok = all_converted(mats); !ok) return ok.error();
 
     // A part with no values takes the type of the parts that have some. When no
-    // part has one, text gives way: a column of nulls with no type is text.
+    // part has one, a part of no type gives way first and text next, since a
+    // caller can name no type but text for a column of nulls.
     auto all_null = [](const Series& m) {
         return m.length() > 0 && m.null_count() == m.length();
     };
     const bool none_valued = std::all_of(mats.begin(), mats.end(), all_null);
+    const auto rank = [](const Series& m) {
+        if (m.data_type().is_untyped()) return 0;
+        return is_text(m.type()) ? 1 : 2;
+    };
+    const int best = std::ranges::max(mats | std::views::transform(rank));
     const auto gives_way = [&](const Series& m) {
-        return all_null(m) && (!none_valued || is_text(m.type()));
+        return all_null(m) && (!none_valued || rank(m) < best);
     };
     // Parts of different number types meet as in the diagonal concat; any
     // other mix of types stays an error.

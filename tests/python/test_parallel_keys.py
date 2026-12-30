@@ -107,19 +107,16 @@ def test_per_key_cumprod_over_a_long_float_column_matches_pandas():
 
 
 def test_per_key_float_cumprod_and_cumsum_at_the_float_limits():
-    import math
-
     n = 400_000
     keys = [0] * n
     zeros = DataFrame.from_dict({"k": keys, "v": [0.0] + [2.0] * (n - 1)})
     assert set(zeros.groupby("k")["v"].cumprod().to_list()) == {0.0}
     # A first chunk that sums to inf and a second that sums to -inf: chunk
-    # totals added as carries would give NaN where the row order keeps inf.
+    # totals added as carries would give NaN. A sum is infinite only where the
+    # exact one is past the largest double, as in the sum of a group.
     vals = [1e308] * 65536 + [-1e308] * 65536 + [0.0] * (n - 131072)
     big = DataFrame.from_dict({"k": keys, "v": vals})
     got = big.groupby("k")["v"].cumsum().to_list()
-    want, acc = [], 0.0
-    for x in vals:
-        acc += x
-        want.append(acc)
-    assert all((math.isnan(a) and math.isnan(b)) or a == b for a, b in zip(got, want))
+    counts = [*range(1, 65537), *range(65535, -1, -1), *[0] * (n - 131072)]
+    want = [c * 1e308 for c in counts]
+    assert all(a == b or abs(a - b) < 1e298 for a, b in zip(got, want, strict=True))

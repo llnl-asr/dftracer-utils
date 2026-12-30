@@ -361,6 +361,7 @@ def _exprs():
         "_StrReplaceCol": s.str.replace(col("t"), "y"),
         "ColumnOpNode": a.cum_sum(),
         "Select": _expr.when(a > 1).then(1).otherwise(2),
+        "PandasFill": a.ffill(),
         "Agg": a.sum().alias("t"),
         "Named": a.alias("o"),
         "ColumnOp": a.rolling_sum(3).spec,

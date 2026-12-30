@@ -262,6 +262,11 @@ def in_each_state(tmp_path, blocks, make, is_ordered=False):
     return whole["v"], want, got
 
 
+# In some orders of the blocks a window holds 7 and BIG, whose sum is past
+# uint64.
+SOME_ORDERS_REFUSE = {("rolling_sum", "unsigned, list")}
+
+
 @pytest.mark.parametrize("field", FIELDS)
 @pytest.mark.parametrize("step", STEPS)
 def test_each_step_is_the_step_over_the_whole_column(tmp_path, step, field):
@@ -273,7 +278,9 @@ def test_each_step_is_the_step_over_the_whole_column(tmp_path, step, field):
     refusal = (NOT_A_LIST if field == "nulls" else REFUSED[dtype]).get(step)
     if refusal is None:
         assert {s: g for s, g in got.items() if g not in want} == {}, want
-        assert not isinstance(want[0], str), want
+        refused = [w for w in want if isinstance(w, str)]
+        assert bool(refused) == ((step, field) in SOME_ORDERS_REFUSE), want
+        assert len(refused) < len(want), want
     else:
         said = [*want, *got.values()]
         assert [g for g in said if not (isinstance(g, str) and re.search(refusal, g))] == []

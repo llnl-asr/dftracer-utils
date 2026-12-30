@@ -548,6 +548,15 @@ def test_a_list_above_int64_keeps_the_same_rows_on_both_ways(tmp_path):
             assert got["args.r"].to_list() == rows, values
 
 
+def test_a_list_of_a_float_and_the_largest_int64_filters_on_both_ways(tmp_path):
+    _lines(tmp_path / "a.pfw.gz", [0.5, 2.0])
+    viewer = TraceViewer(str(tmp_path))
+    form = _X.is_in([2**63 - 1, 0.5])
+    assert viewer.filter(form).select("args.r").collect()["args.r"].to_list() == [0]
+    plan = viewer.lazy().select("args.r", "args.x")
+    assert plan.filter(form).collect()["args.r"].to_list() == [0]
+
+
 @pytest.mark.parametrize("scanned", [False, True])
 def test_a_filter_finds_a_text_that_holds_a_nul(tmp_path, scanned):
     cells = ["a\x00b", "a", "a_b", "\x00", "a\x00", None]

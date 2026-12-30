@@ -56,8 +56,18 @@ inline void literal_to_string(dstd::String& os, const LiteralNode& lit) {
             } else if constexpr (std::is_same_v<T, double>) {
                 // The shortest text that reads back as `v`. The language has no
                 // literal for the others, whose text would read as a field.
-                os += std::isfinite(v) ? dstd::double_text(v)
-                                       : dstd::String("null");
+                if (!std::isfinite(v)) {
+                    os += "null";
+                    return;
+                }
+                const dstd::String text = dstd::double_text(v);
+                os += text;
+                // Digits alone would read as an integer above the int64 range,
+                // which is an error.
+                constexpr double INT64_END = 9223372036854775808.0;
+                if (std::abs(v) >= INT64_END &&
+                    text.find_first_of(".e") == dstd::String::npos)
+                    os += ".0";
             }
         },
         lit.value);

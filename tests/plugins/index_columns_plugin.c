@@ -232,7 +232,9 @@ static dftu_status compile_like(dftu_ctx* ctx, void* self,
     dftu_index_leaf equal = *leaf;
     (void)self;
     *out = NULL;
-    if (leaf->op != DFTU_INDEX_LIKE || strpbrk(leaf->value->as.str, "%_"))
+    if (leaf->op != DFTU_INDEX_LIKE ||
+        memchr(leaf->value->as.str, '%', leaf->value->count) ||
+        memchr(leaf->value->as.str, '_', leaf->value->count))
         return DFTU_OK;
     equal.op = DFTU_INDEX_EQ;
     return compile_bloom_of(ctx, "args.s", &equal, out);

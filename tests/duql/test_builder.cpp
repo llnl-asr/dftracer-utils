@@ -113,6 +113,18 @@ TEST_CASE("C++ builder refuses a double that has no literal") {
     }
 }
 
+TEST_CASE("the text of a double past int64 parses again") {
+    const double end = std::ldexp(1.0, 63);
+    for (const double v : {end, -end, 2 * end, 0.5, 2.0}) {
+        CAPTURE(v);
+        const auto built = field_lt("x", v).build();
+        REQUIRE(built.has_value());
+        const auto parsed = Query::from_string(built->to_string());
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->to_string() == built->to_string());
+    }
+}
+
 TEST_CASE("C++ builder combinators match parse") {
     auto built = (field_eq("cat", "POSIX") && field_gt("dur", 50)).build();
     REQUIRE(built.has_value());

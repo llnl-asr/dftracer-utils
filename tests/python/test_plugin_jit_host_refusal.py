@@ -6,6 +6,7 @@ order of threads decides which one fails."""
 
 import ctypes
 import os
+import re
 import sys
 from dataclasses import dataclass
 
@@ -60,13 +61,19 @@ _EFFECTS = (
 
 
 def _expose_dataframe_abi() -> None:
-    """On Linux the dataframe library that the extension pulled in sits in its
-    local scope, so a plugin opened here, before the host opens it, would not
-    find the dataframe ABI. Promote it as the host does before its dlopen."""
+    """On Linux the library with the dataframe ABI that the extension pulled in
+    sits in its local scope, so a plugin opened here, before the host opens it,
+    would not find the ABI. Promote it as the host does before its dlopen. A
+    build with DFTRACER_UTILS_SINGLE_LIBRARY has the ABI in libdftracer_utils."""
     if not sys.platform.startswith("linux"):
         return
     with open("/proc/self/maps") as maps:
-        paths = {line.split()[-1] for line in maps if "libdftracer_utils_dataframe" in line}
+        paths = {
+            line.split()[-1]
+            for line in maps
+            if re.search(r"/libdftracer_utils(_dataframe)?[.-][^/]*$", line)
+        }
+    assert paths
     for path in paths:
         ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
 

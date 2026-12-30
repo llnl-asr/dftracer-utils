@@ -201,6 +201,7 @@
       "description": "C++ tests as WebAssembly programs that Node runs with the real file system",
       "inherits": "wasm",
       "cacheVariables": {
+        "CMAKE_CROSSCOMPILING_EMULATOR": "$env{EMSDK_NODE}",
         "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-O1",
         "CMAKE_EXE_LINKER_FLAGS": "-sNODERAWFS=1 -sPROXY_TO_PTHREAD=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=8GB -sINITIAL_MEMORY=256MB -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=1MB",
         "DFTRACER_UTILS_TESTS": "ON",
@@ -340,10 +341,10 @@
       },
       "filter": {
         "include": {
-          "name": "^(dstd|common|coro|runtime|comm|store|fileio|domains|trace|json|yaml|duql|dataframe|memory|layout)/"
+          "name": "^(dstd|common|coro|runtime|comm|store|fileio|domains|trace|arrow|json|yaml|duql|dataframe|memory|layout)/"
         },
         "exclude": {
-          "name": "^(trace/index/(test_input_syscalls|test_indexer_abi_c)|memory/test_heap_interposed)$"
+          "name": "^(trace/index/(test_input_syscalls|test_indexer_abi_c)|trace/views/test_dynamic_prune_t224|memory/test_heap_interposed)$"
         }
       },
       "execution": {

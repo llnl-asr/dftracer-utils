@@ -64,13 +64,17 @@ TEST_CASE("Thread runs its body, joins in its destructor and sets its name") {
         dstd::Thread t(
             [&] {
                 ran.fetch_add(1);
+#if !defined(__EMSCRIPTEN__)  // which sets a name but cannot read it
                 pthread_getname_np(pthread_self(), seen, sizeof seen);
+#endif
             },
             "dftu-test-thread-long-name");
         CHECK(t.joinable());
     }
     CHECK(ran.load() == 1);
+#if !defined(__EMSCRIPTEN__)
     CHECK(dstd::StringView(seen) == "dftu-test-threa");
+#endif
 }
 
 TEST_CASE("Thread move assignment joins the thread it held") {

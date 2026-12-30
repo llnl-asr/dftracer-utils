@@ -1031,8 +1031,10 @@ TEST_CASE("the variables pick what is written") {
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE", "/dev/full"}),
               "rows are missing: No space"));
 #endif
+#if !defined(__EMSCRIPTEN__)  // which cannot fork
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE",
                         dstd::String(dir.file("none/run.csv").str())},
                        "fork at start"),
               "cannot write"));
+#endif
 }

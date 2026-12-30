@@ -11,7 +11,7 @@ if(NOT DEFINED SOURCE_DIR)
 endif()
 
 set(non_library_folders binaries python layout layering tsan ubsan valgrind
-                        zdefs bench cmake package_consumer)
+                        wasm zdefs bench cmake package_consumer)
 
 file(GLOB library_dirs LIST_DIRECTORIES true RELATIVE
      "${SOURCE_DIR}/src/dftracer/utils" "${SOURCE_DIR}/src/dftracer/utils/*")

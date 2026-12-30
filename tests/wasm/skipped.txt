@@ -1,0 +1,283 @@
+# Test cases that cannot run as WebAssembly in Node: <test>: <case>, or * for each case.
+
+# A process that forks, or a child that a signal or _exit ends at once
+common/test_filesystem_info: a dead build leaves its space to one that needs it
+common/test_filesystem_info: a scratch session is of the process and folder that made it
+common/test_filesystem_info: a scratch session removes what dead processes of this host left
+common/test_spill_dir: a child forked while the free space is read can spill
+common/test_spill_dir: a forked child leaves the directory of its parent
+common/test_spill_dir: a forked child leaves the spill folder that its parent made
+common/test_spill_dir: a forked child spills and counts from zero
+common/test_spill_dir: the sweep removes dead directories of this host only
+common/test_spill_file: a forked child neither uses nor removes the file of its parent
+common/test_spill_file: old folders of dead processes go from each spill folder
+coro/test_monitor: a forked child ends while a worker of its parent prints
+coro/test_monitor: a forked child writes no report and no row
+coro/test_process_timers: a fork beside the first use leaves the child its own timers
+coro/test_process_timers: a fork during the shutdown leaves the child stopped timers
+coro/test_process_timers: a fork inside a callback leaves the child its own timers
+coro/test_process_timers: a forked child's process timers fire and stop
+coro/test_process_timers: a shutdown inside the first use leaves the timers stopped
+coro/test_process_timers: first use after shutdown starts nothing
+coro/test_process_timers: the timer thread stays stopped once shutdown stopped it
+dataframe/test_holder: a fork leaves an open holder usable in both processes
+dataframe/test_op_peak_memory: each op stays within its bound at a small budget
+dataframe/test_spill_full_disk: a forked child leaves the run files of its parent
+dstd/test_fs: weakly_canonical ends when the current directory is gone
+dstd/test_process: process_is_alive tells a running process from a gone one
+dstd/test_run_program: *
+dstd/test_shutdown: a child of a fork can add a hook while threads of its parent did
+memory/test_allocator: reallocate with the wrong old size aborts in a checked build
+memory/test_cache_slots: a child forked while a cache gives can use the table
+memory/test_cache_slots: a forked child starts with an empty table
+memory/test_cap_charge: a charge for a cached run that another took is given back
+memory/test_cap_charge: a cold thread at a full cap waits for bytes on their way out
+memory/test_cap_charge: a cold thread takes the free heap that a trim held
+memory/test_cap_charge: a fallible request never waits for bytes on their way out
+memory/test_cap_charge: a fork at the first use leaves the child free to reserve
+memory/test_cap_charge: a fork during a pool update leaves the child free to reserve
+memory/test_cap_charge: a fork during a purge leaves the child nothing to wait for
+memory/test_cap_charge: a fork in a change to the automatic budget keeps it automatic
+memory/test_cap_charge: a forked child's cap wait ignores the parent's waits and bytes
+memory/test_cap_charge: a forked child's own reservations keep its cap wait
+memory/test_cap_charge: a give-back that starts or ends inside one attempt is seen
+memory/test_cap_charge: a large request waits once
+memory/test_cap_charge: a purge that never ends does not hold a request for ever
+memory/test_cap_charge: a purged run that another thread takes at once is counted once
+memory/test_cap_charge: a refused request never hides the cached run from another
+memory/test_cap_charge: a refused request takes the room of a thread that just ended
+memory/test_cap_charge: a refused request that loses the cached run names the cap
+memory/test_cap_charge: a request finds the young entries a decay pass moves to old
+memory/test_cap_charge: a request past a lowered cap is refused without a wait
+memory/test_cap_charge: a request takes the cached run that a purge held
+memory/test_cap_charge: a request that waits keeps the cap it read when it is lowered
+memory/test_cap_charge: a request with no other thread is refused without a wait
+memory/test_cap_charge: a run freed by a thread with no heap stays mapped
+memory/test_cap_charge: a wait in a forked child is not behind the parent's waiters
+memory/test_cap_charge: an allocation inside a purge never waits for that purge
+memory/test_cap_charge: no reader or fork child sees the cap off while it resolves
+memory/test_cap_charge: two requests that wait for room for one: one gets it
+memory/test_heap_threads: a fork child allocates and frees
+memory/test_held: a forked child gives inherited held bytes back in the tree
+memory/test_lent_heap: a child of a fork uses the lent heaps of its parent
+memory/test_lent_heap: a fork in the middle of a trim leaves the child nothing to await
+memory/test_lent_heap: a refused request takes the room that another trim gives back
+memory/test_lent_heap: a request that waits finds a heap that is lent meanwhile
+memory/test_lent_heap: an allocation or a free on a lent heap ends the process
+memory/test_lent_heap: the thread that trims a lent heap can fork
+memory/test_pool_threads: a forked child can use the slot of a close that the fork cut
+memory/test_pool_threads: a handle that ends in a forked child reports no leak there
+memory/test_system_backend: a child forks again after a fork that copied a raised move flag
+memory/test_system_backend: a fork before the manager exists gives back lost credit
+memory/test_system_backend: a fork waits for a chunk draw in flight
+memory/test_system_backend: a fork waits for a credit return in flight
+memory/test_system_backend: a fork waits for a high-water credit return in flight
+memory/test_system_backend: a fork waits for a refused draw's credit return in flight
+memory/test_system_backend: a forked child gives back the credit of threads it lost
+memory/test_system_backend: a thread exit waits for a fork that holds the lock
+runtime/scheduler/test_runtime_elasticity: the env decides the mode of a new runtime
+runtime/test_coro_scope_join: a joined scope is destroyed without terminating
+runtime/test_coro_scope_join: an un-joined scope terminates
+runtime/test_frame_heap: a resumed destroyed frame crashes in debug mode
+runtime/test_io_op: io op: waitid waits for a forked child and reads its status
+runtime/test_process_runtime: the child of a fork after the shutdown makes its own runtime
+runtime/test_process_runtime: the child of a fork makes its own runtime
+runtime/test_reserve_async: a fork beside a listed cap wait leaves the child its own waits
+runtime/test_reserve_async: a forked child's cap wait is looked at by its own timers
+store/test_processes: processes: eight writers on one root read back once
+store/test_publish_fence: *
+store/test_store_api: a reader of an older store takes the id a writer made later
+store/test_store_api: a store has one marker, shared by every process that opens it
+store/test_store_fork: a child of a fork during a fence takes its own fence
+store/test_store_fork: a child skips an inherited handle at close and when it drops it
+store/test_store_fork: a child that removes a store looks at no state of its parent
+store/test_store_fork: a plain namespace keeps the newest writer of a scope
+store/test_store_fork: a shared namespace keeps the keys of every process
+store/test_store_fork: an inherited handle refuses every call and the child opens its own
+store/test_store_fork: pack keeps a shared scope whole and a later writer adds to it
+store/test_store_fork: refresh shows what another process just wrote
+store/test_store_fork: the newest copy wins and pack and a drop keep that order
+store/test_store_id: processes and threads that make one store at once agree
+trace/index/extensions/test_extension_registry: a fork child can use a process table held by another thread
+trace/index/test_agg_partials_store: a build killed while it writes through leaves whole rows
+trace/index/test_concurrent_build: a child builds an index while a parent thread holds its lock
+trace/index/test_concurrent_build: a child frees the index locks that no one held at the fork
+trace/index/test_exit_shutdown: index: a process that wrote an index and a cache exits clean
+trace/index/test_index_api: a child can reopen an index while its store is opening
+trace/index/test_index_api: a child of a fork opens a retained root without waiting
+trace/index/test_index_fence: a remove drops a copy another process published after the last read
+trace/index/test_parser_cache: a child forked before the shutdown hook is added adds it
+trace/index/test_parser_cache: a fork and its own fork under a lease exit clean
+trace/index/test_parser_cache: a forked child has no parser in use and a right count
+trace/index/test_parser_cache: a lease held at a fork ends well in the child
+trace/index/test_parser_cache: the shutdown frees the idle parsers and keeps none after it
+trace/reader/test_member_cache_integration: cached reads match uncached, and coalesce decodes
+trace/views/test_sharded_view: a merge that died between two data files hides no row
+trace/views/test_sharded_view: a new process finishes a merge that died after its copy
+trace/writer/test_output_writer: the next write removes leftover staging siblings only
+trace/writer/test_output_writer: the next write removes the container of a stopped removal
+trace/writer/test_output_writer: the sweep keeps the staging of a live process, takes a dead one
+trace/writer/test_output_writer: the sweep takes only ids of the form digits-digits
+
+# A limit on open files or on the size of a file (setrlimit)
+common/test_spill_file: a file size limit gives more files in the same folder
+common/test_spill_file: a file with no name has a bound on its open parts
+common/test_spill_file: a reader goes over the border of two parts
+common/test_spill_file: many kept files that are closed need few open files
+common/test_spill_file: past the file size limit a full folder sends the file to the next
+common/test_spill_file: the copies of a reader need one handle for a part
+dataframe/test_cap_gaps: a compressed merge of wide rows fits a budget of one MiB
+dataframe/test_frame_window: window - hundreds of results on disk open a few files
+dataframe/test_frame_window: window - small results of a large partition open no file
+dataframe/test_group_dynamic: a write that fails gives its error and leaves no file
+dataframe/test_group_op: a group-by on disk opens few files
+dataframe/test_group_op: a large group whose disk fails is an error and leaves no file
+dataframe/test_group_op: a part file that cannot be written is an error
+dataframe/test_join_spill: a join on disk opens few files
+dataframe/test_sort_memory: a sort with few open files merges in small groups
+dataframe/test_spill: a sort of more runs than a process may open files ends
+dataframe/test_spill: a sort of nearly as many runs as files leaves some free
+dataframe/test_spill: a sort of runs in more files than a process may open ends
+dataframe/test_spill: a sort that merges leaves files for the steps beside it
+dataframe/test_spill: a sort whose runs can all be open writes none again
+dataframe/test_spill: a sort writes again only the runs that are too many to open
+dataframe/test_spill: a unique on disk opens few files
+dataframe/test_spill: an aggregate drains more runs than files it may open
+dataframe/test_spill: sorts that open their runs at once share the files
+dataframe/test_spill: two sorts at once share the files a process may open
+dataframe/test_spill_full_disk: a file size limit is an error and not the end of the process
+dstd/test_random: random bits need no open file
+dstd/test_random: unique bits differ for each call and need no open file
+fileio/parallel/test_padded_striped_writer: PaddedStripedWriter - the first error stays
+fileio/parallel/test_sharded_writer: ShardedWriter - a chunk that fits in part is an error
+fileio/parallel/test_sharded_writer: merge_shards - joins the shards in order
+fileio/test_file_decompressor: decompression reports the cause of a buffered write failure
+fileio/test_gzip_line_writer: gzip reports the cause of open and write failures
+fileio/test_streaming_file_writer: streaming reports the cause of open and write failures
+runtime/io/test_async_io: AsyncIO - a short sequential write moves the position by its count
+runtime/test_fs: find_all - a folder is never left out for lack of open files
+runtime/test_fs_inputs: a lack of open files at the first of two globs is an error
+store/test_snapshot: a file that lacks a descriptor is an error, a cut one a skip
+trace/test_trace_config: a view that failed gives its cause, not a default
+trace/views/test_live_view: a call for new rows that fails returns none of them
+trace/views/test_open_file_limit: a count is right or names the lack of open files
+trace/views/test_unreadable_columns: a plan builds again when files can open again
+trace/views/test_unreadable_columns: a view tells no answer about ops it cannot place
+trace/views/test_unreadable_columns: a view that failed does not say if it aggregates
+trace/writer/test_trace_writer: every call gives the first error
+
+# A result that goes to a mapped file: wasm keeps it in memory
+dataframe/test_collect_spill: a single oversized part and an eager sort need a spill file
+dataframe/test_collect_spill: an unusable directory fails naming it and the variable
+dataframe/test_eager_budget: a direct call before any runtime reads the memory settings
+dataframe/test_eager_budget: a filtering join past the budget keeps its rows
+dataframe/test_eager_budget: a join past the budget keeps its rows and their order
+dataframe/test_eager_budget: a list of structs past the budget leaves as columns
+dataframe/test_eager_budget: a sample of a column in chunks does not join it
+dataframe/test_eager_budget: an explode of empty lists counts the rows it makes
+dataframe/test_eager_budget: an explode of uneven lists cuts its pieces by the rows they make
+dataframe/test_eager_budget: an unpivot counts its values in their common type
+dataframe/test_eager_budget: an unpivot of uneven text cuts its pieces by their bytes
+dataframe/test_eager_budget: one long list among short ones is cut out of its slice
+dataframe/test_eager_budget: the dummies of many values stay whole columns
+dataframe/test_eager_budget: the ops that make rows go past the budget to disk
+dataframe/test_eager_budget: the unmatched right rows of a join past the budget leave in order
+dataframe/test_join_spill: a join counts each retained text buffer up to its largest extent
+dataframe/test_join_spill: a spill stores a repeated text view once per part
+dataframe/test_join_spill: small parts of a collect lie side by side on disk
+dataframe/test_sort_room: a spilled sort writes repeated long strings in small batches
+dataframe/test_sort_room: eager sort spills rows larger than its room and keeps ties in order
+dataframe/test_spill_full_disk: a collect goes on in the next folder and keeps what it needs
+dataframe/test_spill_full_disk: a collected frame holds its spill bytes until it is destroyed
+dataframe/test_spill_full_disk: a full disk is the error of a collect past its budget
+dataframe/test_spill_full_disk: the spill limit is the error of each step that spills
+
+# The memory of the process: the page heap, resident bytes, /proc and the debug heap
+memory/test_cap_charge: a request takes the cached span that a purge held
+memory/test_cap_charge: the default cap is in force before any configure
+memory/test_debug: a planted leak in a scratch pool reports its path and sites
+memory/test_global_new: a std::string past the small string size is counted
+memory/test_global_new: a std::vector is served and counted by the heap
+memory/test_global_new: global new bytes are not counted again as external bytes
+memory/test_global_new: the debug mode names the code that called new
+memory/test_global_new: the debug mode ranks sites by allocation count
+memory/test_global_new: the peak table holds the sites live at the peak
+memory/test_heap: a freed run at or above the purge size leaves the resident set at once
+memory/test_heap: a huge block grows again after it had to move
+memory/test_heap: a huge block grows and keeps its contents
+memory/test_heap: a sized free with the right size and an unsized free do not abort
+memory/test_heap: a sized free with the wrong size aborts in a checked build
+memory/test_heap: an alignment that is not served aborts
+memory/test_heap_thread_footprint: a freshly cached span does not hide idle spans from the cap
+memory/test_heap_thread_footprint: a job budget lowers the freed memory the heap keeps backed
+memory/test_heap_thread_footprint: freed memory that stays backed is bounded, not a share per thread
+memory/test_heap_threads: threads exit with live blocks that others free later
+memory/test_heap_trim: decay purges after the delay with no trim call
+memory/test_heap_trim: freed memory past the idle cap is purged once it has sat idle
+memory/test_heap_trim: trim lowers the resident bytes after a large working set is freed
+memory/test_heap_trim: trim of decayed memory keeps what is not yet idle long enough
+memory/test_pressure: measured grows after touching 64 MiB of plain malloc memory
+memory/test_pressure: measured is this process while another process allocates
+memory/test_pressure: the last readings stay while no file can be opened
+trace/index/test_big_member_reads: an indexed stream reads and checks exactly one member
+
+# A socket
+domains/server/test_cancel: connected peer with no data is not cancelled
+domains/server/test_cancel: token detects peer disconnect via socket probe
+domains/server/test_http_connection: Connection: close ends the connection after the first response
+domains/server/test_http_connection: a stream that cannot be sent ends the connection
+domains/server/test_http_connection: an answer larger than the socket buffer arrives whole
+domains/server/test_http_connection: pipelined keep-alive requests are served
+domains/server/test_http_connection: two keep-alive requests in one write are both answered
+domains/server/test_tcp_listener: a signal ends an idle connection before the scope is joined
+runtime/io/test_socket: a connection gets every byte in both directions
+runtime/io/test_socket: a listener names a wrong address and a taken port
+runtime/io/test_socket: a listener that another thread ends stops the wait
+runtime/io/test_socket: a send on a socket of the caller raises no signal
+runtime/io/test_socket: a send to a closed peer is an error and no signal
+runtime/io/test_socket: an empty address listens on every one
+runtime/test_io_op: io op: a socket connects, sends, receives and sees a shutdown
+
+# A file time in nanoseconds: Node keeps milliseconds
+dstd/test_fs: set_mtime_ns sets the time that mtime_ns reports
+trace/views/test_view_mv: MV - a trace that changes while it is saved leaves no view
+trace/views/test_view_mv: MV - a trace written twice in one second has a view each
+
+# A named pipe, a link to a file, a file with no name, preallocate, punch_hole, fadvise or madvise
+dataframe/test_spill: opening a run file that blocks leaves the worker to other tasks
+dstd/test_file: preallocate reserves space and keeps the file size
+dstd/test_file: punch_hole zeroes the range and keeps the file size
+dstd/test_file: stat of an open file matches the path stat
+dstd/test_file: temporary storage and buffered positional IO
+dstd/test_file: vectored writes cross the batch limit and keep file size on allocation
+fileio/test_gzip_line_writer: a merge that fails keeps a pipe or a link and removes a file
+fileio/test_gzip_line_writer: a write follows its directory to another name
+fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file
+runtime/test_io_op: io op: madvise gives zero, and -EINVAL for an advice it lacks
+trace/index/test_schema_registry: a schema file that is slow to read holds up no other load
+
+# The error text of glibc and macOS: musl says "I/O error"
+fileio/lines/sources/test_async_streaming_gz_line_generator: a missing file is an Io error
+trace/reader/test_read_errors: a failed read of a cached member gives its cause
+trace/reader/test_read_errors: a failed read of a member reader gives its cause
+trace/reader/test_read_errors: a failed read of a split member is not the end of the data
+trace/reader/test_read_errors: a failed read of the rest of a line is not the end of it
+
+# A command line tool, a symbol by name, or Vectorscan
+comm/test_observe: the trace holds one event per call and a trace reader counts them
+coro/test_monitor: a coroutine started before the first wait has its true parent
+coro/test_monitor: a coroutine that is live at exit has its row
+coro/test_monitor: a frame that comes again is another coroutine
+coro/test_monitor: a task that fails is one coroutine each time
+coro/test_monitor: a task that is stopped ends when it is stopped
+coro/test_monitor: the summary counts each coroutine once
+coro/test_monitor: the tree puts each coroutine under the one that started it
+coro/test_monitor: the tree shows who awaits each task of a combinator
+dataframe/test_op_parity: every .def row's function is an exported C ABI symbol
+domains/analysis/comparator/test_agg_parity: comparator report
+domains/analysis/comparator/test_agg_parity: dlio config
+duql/test_patterns: a catastrophic pattern retries on Vectorscan at any length
+trace/index/test_index_skip: a second dftracer_index skips files that did not change
+
+# Two seconds natively, but over two minutes here
+dataframe/test_join_spill: a skewed anti join keeps no state for each left row

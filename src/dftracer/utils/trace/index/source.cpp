@@ -120,6 +120,7 @@ duql::Roles duql_roles(const RecordSchema& s) {
     r.schema = s.id;
     if (const FieldSpec* t = s.field_at(s.roles.time))
         r.time_text = t->type == FieldType::String;
+    if (s.decoder != Decoder::Path) r.made = {"io_cat", "acc_pat"};
     auto add = [&](dstd::StringView key, std::int64_t ns) {
         if (!key.empty()) r.fields.emplace(key, ns);
     };

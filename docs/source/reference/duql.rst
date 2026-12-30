@@ -941,6 +941,8 @@ also skips a list or object value, so a field that holds only lists counts
      - ``e`` at the row with the greatest or least ``by``, the first such
        row on a tie. Rows where ``by`` is null are skipped; ``by`` orders
        bools, then numbers, then strings.
+       Whole numbers of a field compare by all their digits, also where the
+       column is Float64 because other records hold other numbers.
    * - ``sketch(e)``
      - A DDSketch of the numbers as base64 text, the form trace summaries
        store. It has the same range as ``quantile``.
@@ -1199,7 +1201,8 @@ entry.
        of ``e``.
    * - ``arg_max(e, by)``, ``arg_min(e, by)``
      - The ``e`` of the row with the largest or smallest ``by``, over the
-       whole partition or a frame.
+       whole partition or a frame, in the order that the aggregate of that
+       name uses in a ``group``.
    * - ``var(e)``, ``std(e)``, ``quantile(e, q)``
      - Over the whole partition or a frame, the same value the aggregate of
        that name gives in a ``group`` (see `Aggregates`_).

@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/lost_digits.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -18,7 +19,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/fmt.h>
@@ -105,6 +105,7 @@ constexpr dstd::StringView OWN_PREFIX = "[own]";
 constexpr dstd::StringView MEMBER_PREFIX = "[own_in]";
 constexpr dstd::StringView LIST_MARK_PREFIX = "[is_list]";
 constexpr dstd::StringView ITEM_MARK_PREFIX = "[is_item]";
+constexpr dstd::StringView LOST_PREFIX = "[lost]";
 
 // "[list]<spec>:<path>", as list_token writes it.
 bool parse_list_sel(dstd::StringView sel, dstd::StringView& spec,
@@ -678,19 +679,43 @@ std::uint64_t arg_uint(const FoldEvent::ArgValue& v) {
     return static_cast<std::uint64_t>(std::get<std::int64_t>(v));
 }
 
-// Whether `v` is an integer that no double equals.
-bool is_inexact(const FoldEvent::ArgValue& v) {
+// What a double loses of `v`: 0 for a double, a text and an integer that a
+// double equals.
+std::int64_t lost_digits(const FoldEvent::ArgValue& v) {
     return std::visit(
-        [](auto x) {
+        [](auto x) -> std::int64_t {
             using T = decltype(x);
             if constexpr (std::is_same_v<T, double> ||
                           std::is_same_v<T, std::uint32_t>)
-                return false;
+                return 0;
             else
-                return duql::compare_numbers(x, static_cast<double>(x))
-                           .value_or(1) != 0;
+                return dataframe::lost_by_double(x);
         },
         v);
+}
+
+bool is_inexact(const FoldEvent::ArgValue& v) { return lost_digits(v) != 0; }
+
+// The column of a lost_token over `vals`, one per row, null when absent.
+dataframe::Series lost_column(dstd::Span<const FoldEvent::ArgValue* const> vals,
+                              ArgKinds kinds) {
+    const auto n = static_cast<std::int64_t>(vals.size());
+    constexpr std::uint32_t INTEGERS = ArgKinds::INT_BIT | ArgKinds::UINT_BIT;
+    dstd::Vector<std::int64_t> lost;
+    if (kinds.mask & INTEGERS)
+        for (std::size_t r = 0; r < vals.size(); ++r) {
+            const std::int64_t v = vals[r] ? lost_digits(*vals[r]) : 0;
+            if (v == 0) continue;
+            if (lost.empty()) lost.resize(vals.size());
+            lost[r] = v;
+        }
+    if (lost.empty())
+        return dataframe::Series::nulls(dataframe::TypeId::Int64, n);
+    dstd::Vector<std::uint8_t> vbits((vals.size() + 7) / 8, 0);
+    for (std::size_t r = 0; r < lost.size(); ++r)
+        if (lost[r] != 0)
+            vbits[r >> 3] |= static_cast<std::uint8_t>(1u << (r & 7));
+    return dataframe::Series::flat_i64(lost.data(), n, vbits.data());
 }
 
 // Adds to `cuts` the rows where a double column of `vals` must be cut so that
@@ -773,6 +798,7 @@ dataframe::Series typed_arg_column(
     const dftracer::utils::dstd::StringIntern& intern,
     dstd::Vector<std::size_t>* cuts) {
     using Kind = ArgType::Kind;
+    if (form == CatalogForm::Lost) return lost_column(vals, kinds);
     if (form == CatalogForm::Int) kinds.mask |= ArgKinds::INT_BIT;
     if (form == CatalogForm::Float) kinds.mask |= ArgKinds::DOUBLE_BIT;
     if (form == CatalogForm::Text) kinds.mask |= ArgKinds::TEXT_BIT;
@@ -1280,12 +1306,20 @@ bool is_value_or_list(dstd::StringView sel) {
     return parse_list_sel(sel, spec, path) && spec == VALUE_OR_LIST;
 }
 
+namespace {
+
+bool is_lost(dstd::StringView inner) { return inner.starts_with(LOST_PREFIX); }
+
+}  // namespace
+
 dstd::StringView select_source_field(dstd::StringView sel) {
     sel = window_inner(sel);
     if (is_clip_token(sel)) return {};
     dstd::StringView spec;
     dstd::StringView path;
     if (parse_list_sel(sel, spec, path)) return path;
+    if (const dstd::StringView own = window_inner(sel); is_lost(own))
+        return own.substr(LOST_PREFIX.size());
     for (const dstd::StringView mark : {LIST_MARK_PREFIX, ITEM_MARK_PREFIX})
         if (sel.starts_with(mark)) return sel.substr(mark.size());
     dstd::StringView f;
@@ -1314,6 +1348,10 @@ dstd::String item_mark_token(dstd::StringView path) {
     return dstd::fmt<"{}{}{}">(OWN_PREFIX, ITEM_MARK_PREFIX, path);
 }
 
+dstd::String lost_token(dstd::StringView path) {
+    return dstd::fmt<"{}{}{}">(OWN_PREFIX, LOST_PREFIX, path);
+}
+
 namespace {
 
 bool is_item_mark(dstd::StringView sel) {
@@ -1323,10 +1361,18 @@ bool is_item_mark(dstd::StringView sel) {
 
 }  // namespace
 
+namespace {
+
 bool is_list_mark(dstd::StringView sel) {
-    return is_item_mark(sel) ||
-           (sel.starts_with(OWN_PREFIX) &&
-            sel.substr(OWN_PREFIX.size()).starts_with(LIST_MARK_PREFIX));
+    return sel.starts_with(OWN_PREFIX) &&
+           sel.substr(OWN_PREFIX.size()).starts_with(LIST_MARK_PREFIX);
+}
+
+}  // namespace
+
+bool is_mark(dstd::StringView sel) {
+    return is_item_mark(sel) || is_list_mark(sel) ||
+           (sel.starts_with(OWN_PREFIX) && is_lost(window_inner(sel)));
 }
 
 bool is_own_token(dstd::StringView sel) {
@@ -1374,6 +1420,10 @@ dstd::Vector<dstd::String> row_fold_extra_captures(
         const dstd::StringView sel =
             object.empty() ? window_inner(token) : object;
         if (is_clip_token(sel)) continue;
+        if (is_lost(window_inner(sel))) {
+            add(select_source_field(sel));
+            continue;
+        }
         if (is_item_mark(token)) {
             const dstd::StringView path = select_source_field(token);
             add(path);
@@ -1455,6 +1505,10 @@ dstd::String column_name_of(dstd::StringView key) {
     return out;
 }
 
+bool is_made_field(dstd::StringView name) {
+    return is_iocat_field(name) || is_accpat_field(name);
+}
+
 dstd::String arg_key_of(dstd::StringView name) { return flat_key(name); }
 
 dstd::String column_key(dstd::StringView name) {
@@ -1496,7 +1550,7 @@ dataframe::TypeId row_column_type(dstd::StringView sel, bool by_path) {
         return w.rest.empty() ? dataframe::TypeId::Int64
                               : row_column_type(w.rest, by_path);
     if (parse_window_sel(sel, CLIP_PREFIX, w)) return dataframe::TypeId::Uint64;
-    if (is_list_mark(sel)) return dataframe::TypeId::Int64;
+    if (is_mark(sel)) return dataframe::TypeId::Int64;
     dstd::StringView spec;
     dstd::StringView path;
     if (parse_list_sel(sel, spec, path))
@@ -1551,6 +1605,9 @@ dataframe::Series select_column(
     if (is_list_mark(sel))
         return list_mark_column(evs, intern, select_source_field(sel));
     if (is_own_token(sel)) sel = window_inner(sel);
+    if (is_lost(sel))
+        return select_column(evs, intern, select_source_field(sel), time_scale,
+                             by_path, CatalogForm::Lost, nullptr);
     dstd::StringView list_spec;
     dstd::StringView list_path;
     if (parse_list_sel(sel, list_spec, list_path)) {
@@ -1655,7 +1712,7 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
 dstd::String value_or_list_token(dstd::StringView sel, bool by_path) {
     const bool is_own = sel.starts_with(OWN_PREFIX);
     const dstd::StringView field = is_own ? window_inner(sel) : sel;
-    if (is_list_mark(sel) ||
+    if (is_mark(sel) ||
         row_key_source(field, by_path).kind != RowKeySource::Kind::Arg)
         return dstd::String(sel);
     dstd::String token = list_token(VALUE_OR_LIST, field);

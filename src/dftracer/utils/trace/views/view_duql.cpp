@@ -55,6 +55,7 @@ Applier::Applier(
       arrays_(std::move(reads.arrays)),
       scalars_(std::move(reads.scalars)),
       objects_(std::move(reads.objects)),
+      ordered_(std::move(reads.ordered)),
       joined_(std::move(joined)),
       closed_(reads.closed),
       pivots_(reads.pivots) {
@@ -322,8 +323,8 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
         Reads later =
             referenced_fields(share.later, added, by_path, fields.defined);
         if (records.args_fallback)
-            for (auto* names :
-                 {&later.fields, &later.arrays, &later.scalars, &later.objects})
+            for (auto* names : {&later.fields, &later.arrays, &later.scalars,
+                                &later.objects, &later.ordered})
                 for (dstd::String& f : *names)
                     if (f != "args")
                         f = detail::canonical_row_column_name(f, by_path);
@@ -359,6 +360,15 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
                           dstd::String(f)) != fields.arrays.end();
             if (p.stages.empty() && !is_list && columns.size() > 1)
                 columns = {dstd::String(f)};
+            // The column of a bare name also holds the values of the root.
+            const bool is_arg_only =
+                !records.args_fallback || common::has_args_prefix(f) ||
+                !lists_field(*tree, f, false, records.args_fallback);
+            if (columns.size() == 1 && !is_list && is_arg_only &&
+                std::find(fields.ordered.begin(), fields.ordered.end(), f) !=
+                    fields.ordered.end())
+                columns.push_back(detail::lost_token(
+                    detail::canonical_row_column_name(columns[0], by_path)));
             for (auto& c : columns)
                 if (std::find(select.begin(), select.end(), c) == select.end())
                     select.push_back(std::move(c));

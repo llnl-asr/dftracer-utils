@@ -1977,6 +1977,16 @@ dstd::Result<void> unread_values(const AggState& st,
                 "no numbers">(common::ErrorCode::InvalidArgument, sp.out,
                               type_name(type_of(sp.by_col)));
         }
+        if ((sp.op == AggOp::ArgMax || sp.op == AggOp::ArgMin) &&
+            !sp.args.empty()) {
+            const Series& lost =
+                *values[static_cast<std::size_t>(sp.args.front())];
+            if (sp.args.size() > 1 || (lost.type() != TypeId::Int64 &&
+                                       lost.null_count() < lost.length()))
+                return common::make_error<
+                    "group_by: aggregate '{}' takes one int64 column of lost "
+                    "digits">(common::ErrorCode::InvalidArgument, sp.out);
+        }
         const bool is_read =
             st.spec_field[s] >= 0
                 ? sp.op != AggOp::CountValid
@@ -4295,7 +4305,15 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     exact[static_cast<std::size_t>(st.arg_by_col[slot])];
                 if (byc->is_null(i)) continue;
                 const FieldStatDomain d = col_domain(byc->type());
-                const OrderKey by = order_key(d, read_bits(*byc, i, d));
+                const Series* lost = st.arg_lost_col[slot] < 0
+                                         ? nullptr
+                                         : values[static_cast<std::size_t>(
+                                               st.arg_lost_col[slot])];
+                const std::uint64_t bits = read_bits(*byc, i, d);
+                const OrderKey by =
+                    lost && d == FieldStatDomain::F64 && !lost->is_null(i)
+                        ? order_key_of_lost(bits, lost->data<std::int64_t>()[i])
+                        : order_key(d, bits);
                 const std::size_t as = abase + slot;
                 const dstd::Vector<int>& reprs = st.arg_slot_reprs[slot];
                 // A missing value at the winning row reprs as "" (matches the

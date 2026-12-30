@@ -222,6 +222,28 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
         if (!known(aggregated, base)) aggregated.emplace_back(base);
         return true;
     };
+    // The field that each column of `defined` shows, for a column of one field.
+    dstd::Map<dstd::String, dstd::String> shown;
+    const auto shown_field =
+        [&](dstd::StringView n) -> dstd::Optional<dstd::String> {
+        if (const auto it = shown.find(n); it != shown.end()) return it->second;
+        if (known(defined, n) ||
+            known(defined, n.substr(0, n.find_first_of(".["))))
+            return dstd::nullopt;
+        return dstd::String(n);
+    };
+    auto define_one = [&](const duql::PipelineItem& it) {
+        const duql::TField* f = whole_field(it.term);
+        const auto from = f ? shown_field(f->base) : dstd::nullopt;
+        shown.erase(dstd::String(it.name));
+        if (from) shown.emplace(dstd::String(it.name), *from);
+        defined.push_back(dstd::String(it.name));
+    };
+    auto order_by = [&](const duql::TermRef& by) {
+        const duql::TField* f = whole_field(by);
+        const auto from = f ? shown_field(f->base) : dstd::nullopt;
+        if (from && !known(out.ordered, *from)) out.ordered.push_back(*from);
+    };
     auto add = [&](const duql::TermRef& t) {
         if (!t) return;
         duql::for_each_term(*t, [&](const duql::Term& x) {
@@ -241,13 +263,13 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
         });
     };
     auto define = [&](dstd::Span<const duql::PipelineItem> v) {
-        for (const auto& it : v) defined.push_back(dstd::String(it.name));
+        for (const auto& it : v) define_one(it);
     };
     // An item of these stages reads the items before it.
     auto add_in_order = [&](dstd::Span<const duql::PipelineItem> v) {
         for (const auto& it : v) {
             add(it.term);
-            defined.push_back(dstd::String(it.name));
+            define_one(it);
         }
     };
     bool whole_rows = false;
@@ -277,6 +299,7 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     duql::for_each_sort_term(s.order, add);
                     for (const auto& c : s.calls) {
                         duql::for_each_call_term(c, add);
+                        order_by(c.by);
                         defined.push_back(dstd::String(c.column));
                     }
                     add_in_order(s.items);
@@ -285,12 +308,15 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     for (const auto& a : s.aggs) {
                         if (!agg_field(a)) add(a.arg);
                         add(a.by);
+                        order_by(a.by);
                         for (const auto& r : a.rest) add(r);
                     }
                 } else if constexpr (std::is_same_v<T, duql::PipelineDerive>) {
                     add_in_order(s.items);
                 } else {
                     duql::for_each_stage_term(s, add);
+                    if constexpr (std::is_same_v<T, duql::PipelinePivot>)
+                        for (const auto& a : s.aggs) order_by(a.by);
                 }
                 if constexpr (std::is_same_v<T, duql::PipelineSelect> ||
                               std::is_same_v<T, duql::PipelineDistinct>) {
@@ -300,8 +326,17 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         if (!carried) field(pair.second, false);
                         std::erase(defined, dstd::StringView(pair.second));
                     }
+                    dstd::Vector<dstd::Optional<dstd::String>> from;
                     for (const auto& pair : s.pairs)
-                        defined.push_back(dstd::String(pair.first));
+                        from.push_back(shown_field(pair.second));
+                    for (const auto& pair : s.pairs)
+                        shown.erase(dstd::String(pair.second));
+                    for (std::size_t i = 0; i < s.pairs.size(); ++i) {
+                        const dstd::String name(s.pairs[i].first);
+                        shown.erase(name);
+                        if (from[i]) shown.emplace(name, *from[i]);
+                        defined.push_back(name);
+                    }
                 } else if constexpr (std::is_same_v<T, duql::PipelineDrop>) {
                     for (const auto& n : s.names)
                         std::erase(defined, dstd::StringView(n));
@@ -366,6 +401,8 @@ void Reads::add(const Reads& later) {
     for (const dstd::String& f : later.arrays)
         if (!has(arrays, f)) arrays.push_back(f);
     objects.insert(objects.end(), later.objects.begin(), later.objects.end());
+    for (const dstd::String& f : later.ordered)
+        if (!has(ordered, f)) ordered.push_back(f);
     closed = closed || (later.closed && !compares_rows);
     pivots = pivots || later.pivots;
     is_shaped = is_shaped || later.is_shaped;

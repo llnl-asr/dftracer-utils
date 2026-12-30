@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/lost_digits.h>
+#include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
@@ -225,6 +228,109 @@ TEST_CASE("arg_max skips NaN and compares an integer with a double exactly") {
     const auto out = dftu_utils_test::ok(g.finish({"winner"}));
     REQUIRE(out.num_rows() == 1);
     CHECK(out.columns[0].data<std::int64_t>()[0] == 3);
+}
+
+TEST_CASE("an order column sorts its bytes as arg_max orders the values") {
+    constexpr std::uint64_t top = std::uint64_t{1} << 63;
+    const std::int64_t low[] = {-5, std::numeric_limits<std::int64_t>::min(),
+                                std::numeric_limits<std::int64_t>::min() + 1,
+                                std::numeric_limits<std::int64_t>::max() - 1,
+                                std::numeric_limits<std::int64_t>::max()};
+    const std::uint64_t high[] = {top, top + 1, ~std::uint64_t{0} - 1,
+                                  ~std::uint64_t{0}};
+    dstd::Vector<double> by;
+    dstd::Vector<std::int64_t> lost;
+    const auto add = [&](auto v) {
+        by.push_back(static_cast<double>(v));
+        lost.push_back(dataframe::lost_by_double(v));
+    };
+    for (const auto v : low) add(v);
+    for (const auto v : high) add(v);
+    const auto n = static_cast<std::int64_t>(by.size());
+    const auto doubles = dataframe::Series::flat_f64(by.data(), n);
+    const auto digits = dataframe::Series::flat_i64(lost.data(), n);
+    const auto split = dataframe::query::order_column(doubles, &digits);
+    const auto signs = dataframe::query::order_column(ints({-5}), nullptr);
+    const auto whole = dataframe::query::order_column(
+        dataframe::Series::flat(dataframe::TypeId::Uint64, high, 4), nullptr);
+    CHECK(split.string_at(0) == signs.string_at(0));
+    for (int i = 0; i < 4; ++i)
+        CHECK(split.string_at(5 + i) == whole.string_at(i));
+    CHECK(split.string_at(1) < split.string_at(2));
+    CHECK(split.string_at(2) < split.string_at(0));
+    CHECK(split.string_at(0) < split.string_at(3));
+    for (std::int64_t i = 3; i + 1 < n; ++i)
+        CHECK(split.string_at(i) < split.string_at(i + 1));
+
+    const auto kinds = dataframe::query::order_column(
+        strs({"false", "true", "-2.5", "0", "7", "\"\"", "\"-9\"", "[1]", "{}",
+              dstd::nullopt})
+            .as_json(),
+        nullptr);
+    for (int i = 0; i < 6; ++i)
+        CHECK(kinds.string_at(i) < kinds.string_at(i + 1));
+    for (int i = 7; i < 10; ++i) CHECK(kinds.is_null(i));
+
+    const double zeros[] = {-0.0, 0.0,
+                            std::numeric_limits<double>::quiet_NaN()};
+    const auto zero = dataframe::query::order_column(
+        dataframe::Series::flat_f64(zeros, 3), nullptr);
+    CHECK(zero.string_at(0) == zero.string_at(1));
+    CHECK(zero.is_null(2));
+}
+
+TEST_CASE("a frame groups arg_max by doubles and the digits they lost") {
+    constexpr std::int64_t rows = 5000;
+    constexpr std::int64_t top = std::numeric_limits<std::int64_t>::max();
+    dstd::Vector<std::int64_t> k, v, by, lost;
+    dstd::Vector<double> doubles;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        const std::int64_t near = top - (i * 7919) % 1000;
+        k.push_back(i % 37);
+        v.push_back(i);
+        by.push_back(i % 3 ? near : -near);
+        doubles.push_back(static_cast<double>(by.back()));
+        lost.push_back(dataframe::lost_by_double(by.back()));
+    }
+    const auto frame = [&](bool split) {
+        dataframe::DataFrame f;
+        f.names = dstd::make_shared_strings({"k", "v", "by", "lost"});
+        f.columns.push_back(dataframe::Series::flat_i64(k.data(), rows));
+        f.columns.push_back(dataframe::Series::flat_i64(v.data(), rows));
+        f.columns.push_back(
+            split ? dataframe::Series::flat_f64(doubles.data(), rows)
+                  : dataframe::Series::flat_i64(by.data(), rows));
+        f.columns.push_back(dataframe::Series::flat_i64(lost.data(), rows));
+        return f;
+    };
+    const auto specs = [](bool split) {
+        dstd::Vector<dataframe::GroupAgg> out;
+        for (const auto op : {dataframe::Agg::ArgMax, dataframe::Agg::ArgMin}) {
+            dataframe::GroupAgg g{op, "v", dataframe::to_string(op)};
+            g.by = "by";
+            if (split) g.args.emplace_back("lost");
+            out.push_back(std::move(g));
+        }
+        return out;
+    };
+    const dstd::Vector<dstd::String> keys{"k"};
+    const auto want =
+        dftu_utils_test::ok(frame(false).group_by(keys, specs(false)));
+    const auto same = [&](const dataframe::DataFrame& got) {
+        dataframe::test_types::check_cell_texts(got, want);
+    };
+    same(dftu_utils_test::ok(frame(true).group_by(keys, specs(true))));
+    auto wrong = specs(true);
+    wrong[0].args = {"by"};
+    CHECK(!frame(true).group_by(keys, wrong).has_value());
+    wrong[0].args = {"lost", "lost"};
+    CHECK(!frame(true).group_by(keys, wrong).has_value());
+    same(dftu_utils_test::ok(frame(true)
+                                 .lazy()
+                                 .group_by(keys, specs(true))
+                                 .sort_by("k")
+                                 .collect()
+                                 .get()));
 }
 
 TEST_CASE("a float key groups every NaN together and -0.0 with 0.0") {

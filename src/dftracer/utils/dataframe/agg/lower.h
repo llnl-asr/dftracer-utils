@@ -163,6 +163,11 @@ dstd::Result<AggSpec> lower_group_agg(const GroupAgg& a, Resolve&& resolve) {
         const dstd::Result<std::int32_t> by = resolve(a.by, false);
         if (!by) return by.error();
         sp.by_col = *by;
+        for (const dstd::String& arg : a.args) {
+            const dstd::Result<std::int32_t> at = index(arg);
+            if (!at) return at.error();
+            sp.args.push_back(*at);
+        }
     }
     return sp;
 }

@@ -6156,7 +6156,7 @@ dstd::Optional<AggregateSpec> aggregate_spec(
     }
     spec.aggs.reserve(g.aggs.size());
     for (const GroupAgg& a : g.aggs) {
-        if (a.op == Agg::Udaf) return dstd::nullopt;
+        if (!a.args.empty() || a.op == Agg::Udaf) return dstd::nullopt;
         AggregateExpr e;
         e.op = a.op;
         e.param = a.param;

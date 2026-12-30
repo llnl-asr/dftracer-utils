@@ -1531,3 +1531,149 @@ def test_a_choice_nested_thirty_deep_is_compiled_once(tmp_path):
         deep = f"if(args.r == {k + 1}, {'pid' if k % 2 else 'args.x'}, {deep})"
     got = _ask(tmp_path / "t", [TRACES["signs"]], f"derive c = {deep} | select c", True)
     assert got == {"c": [None, 1]}
+
+
+# Whole numbers that one double stands for, or that stand beside a double, with
+# the row of the greatest and of the least.
+TOP = 2**63
+CLOSE = {
+    "signed": ([TOP - 2, TOP - 1, 5, 1 - TOP, -TOP], 1, 4),
+    "unsigned": ([2 * TOP - 2, 2 * TOP - 1, TOP + 1, TOP], 1, 3),
+    "mixed": ([TOP - 1, TOP + 1, TOP + 2, -5, 1 - TOP, -TOP], 2, 5),
+    "doubles": ([TOP - 2, TOP - 1, 1.5, 1 - TOP, -TOP], 1, 4),
+}
+BY = "a = arg_max(ts, args.s), b = arg_min(ts, args.s)"
+OF_X = "a = arg_max(ts, x), b = arg_min(ts, x)"
+IN_FRAME = "a = arg_max(ts, args.s) over {0}, b = arg_min(ts, args.s) over {0}"
+
+
+def _close_rows(name):
+    return [[_event(i, s=v, k=None if i % 2 else 7)] for i, v in enumerate(CLOSE[name][0])]
+
+
+@pytest.mark.parametrize("name", CLOSE)
+@pytest.mark.parametrize(
+    "program",
+    [
+        f"group {{ {BY} }}",
+        "group { a = arg_max(ts, s), b = arg_min(ts, s) }",
+        f"group name {{ {BY} }}",
+        f"group args.none {{ {BY} }}",
+        f"group args.none, cat {{ {BY} }}",
+        f"sort -ts | group args.none {{ {BY} }}",
+        f"sort args.s | group {{ {BY} }}",
+        f"where args.s != 0 | group args.none {{ {BY} }}",
+        f"let r = where ts >= 0; union (from r) | group args.none {{ {BY} }}",
+        f"let r = where ts >= 0 | select ts, x = args.s; from r | group {{ {OF_X} }}",
+        f"select ts, args.s | group {{ {BY} }}",
+        f"select ts, x = args.s | group {{ {OF_X} }}",
+        f"derive y = args.s | derive x = y | drop y | group args.none {{ {OF_X} }}",
+        f"rename x = args.s | group {{ {OF_X} }}",
+        f"distinct args.s, ts | group {{ {BY} }}",
+        f"bucket 1s | group name {{ {BY} }}",
+        f"from all | group name {{ {BY} }}",
+        f"window {{ {BY} }} | where ts == 1",
+        f"window name, args.none {{ {BY} }} | where ts == 1",
+        f"rename x = args.s | window name {{ {OF_X} }} | where ts == 1",
+        f"window name sort ts {{ {IN_FRAME.format('100 rows')} }} | sort -ts | where args.r > 2",
+        f"window name sort ts {{ {IN_FRAME.format('1s')} }} | sort -ts | where args.r > 2",
+    ],
+)
+def test_arg_max_tells_whole_numbers_apart_that_one_double_stands_for(tmp_path, name, program):
+    _, most, least = CLOSE[name]
+    for at, got in _answers(tmp_path / "t", _close_rows(name), program).items():
+        assert (got["a"][0], got["b"][0]) == (most, least), at
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_arg_max_keeps_the_digits_under_two_keys_and_in_a_pivot(tmp_path, warm):
+    rows = _close_rows("mixed")
+    want = {7: (2, 4), None: (1, 5)}
+    two = _ask(tmp_path / "two", [rows], f"group args.k, name {{ {BY} }}", warm)
+    assert dict(zip(two["args.k"], zip(two["a"], two["b"]))) == want
+    pivot = "select ts, name, args.s, args.k | pivot args.k in [7] "
+    got = _ask(tmp_path / "pivot", [rows], pivot + f"{{ {BY} }}", warm)
+    assert (got["a.7"], got["b.7"]) == ([2], [4])
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("keys", [(), ("name",), ("args.none",), ("name", "args.none")])
+@pytest.mark.parametrize("name", CLOSE)
+def test_the_viewer_argmax_tells_close_whole_numbers_apart(tmp_path, warm, keys, name):
+    from dftracer.utils.index import Indexer
+    from dftracer.utils.trace import TraceViewer
+
+    _, most, _ = CLOSE[name]
+    rows = _close_rows(name)
+    for shape, blocks in {"one": [sum(rows, [])], "many": rows}.items():
+        path = tmp_path / shape / "t.pfw.gz"
+        path.parent.mkdir()
+        path.write_bytes(_gzip_blocks(blocks))
+        if warm:
+            with Indexer(files=[str(path)]) as indexer:
+                indexer.ensure()
+        for budget in (0, 1 << 20):
+            trace = TraceViewer(str(path)).memory_budget(budget)
+            got = trace.group_by(*keys).agg("argmax:ts:args.s").collect().to_dict()
+            assert list(got.values())[-1] == [str(most)], (shape, budget)
+
+
+@pytest.mark.parametrize(
+    "values, most, least",
+    [(["10", 9, "x", 100], 2, 1), ([5, [1], 3, {"a": 1}, 7], 4, 2), ([True, 5, "a", 0.5], 2, 3)],
+)
+def test_a_window_orders_a_mixed_field_as_a_group_does(tmp_path, values, most, least):
+    blocks = [[_event(i, s=v)] for i, v in enumerate(values)]
+    for i, stage in enumerate(("group name", "window name")):
+        program = f"{stage} {{ {BY} }} | select a, b | distinct"
+        for at, got in _answers(tmp_path / str(i), blocks, program).items():
+            assert got == {"a": [most], "b": [least]}, at
+
+
+MADE = [
+    [_event(0) | {"name": "read"}],
+    [_event(1) | {"name": "write", "ph": "C"}],
+    [_event(2) | {"name": "read", "ph": 1}, _event(3) | {"name": "open"}],
+    [_event(4) | {"name": "n", "ph": 2}],
+]
+
+
+@pytest.mark.parametrize(
+    "program, want",
+    [
+        ("where io_cat == 1 | select ts, io_cat", {"ts": [0, 2], "io_cat": [1, 1]}),
+        ("select ts, io_cat | where io_cat == 1", {"ts": [0, 2], "io_cat": [1, 1]}),
+        ("where io_cat in [1, 3] | select ts", {"ts": [0, 2, 3]}),
+        ("where not (io_cat == 1) | select ts", {"ts": [1, 3, 4]}),
+        ("where io_cat == 1 or ts == 1 | select ts", {"ts": [0, 1, 2]}),
+        ("where io_cat + 0 == 1 and ts > 0 | select ts", {"ts": [2]}),
+        ("where ts > 0 | where io_cat == 1 | where ts < 9 | select ts", {"ts": [2]}),
+        ("where name == 'read' and io_cat == 1 | group { n = count() }", {"n": [2]}),
+        ("where io_cat == 1 | group io_cat { n = count() }", {"io_cat": [1], "n": [2]}),
+        ("where acc_pat == '0' | group { n = count() }", {"n": [5]}),
+        ("where args.io_cat == 1 | select ts", {"ts": []}),
+        ("let r = where io_cat == 1; from r | select ts", {"ts": [0, 2]}),
+        ("from all | where io_cat == 1 | select ts", {"ts": [0, 2]}),
+        (
+            "from all | sort -ts | select ts, io_cat",
+            {"ts": [4, 3, 2, 1, 0], "io_cat": [6, 3, 1, 2, 1]},
+        ),
+        (
+            "from all | where ts > 2 | derive x = args.none | select ts, x",
+            {"ts": [3, 4], "x": [None] * 2},
+        ),
+        ("group ph { n = count() } | sort ph", {"ph": [1, 2], "n": [3, 2]}),
+        ("sort ts | group ph { n = count() } | sort ph", {"ph": [1, 2], "n": [3, 2]}),
+        (
+            "group ph, io_cat { n = count() } | group ph { n = sum(n) } | sort ph",
+            {"ph": [1, 2], "n": [3, 2]},
+        ),
+        ("where ph == 'X' | group ph { n = sum(dur) }", {"ph": [1], "n": [2]}),
+        ("group { m = max(ph), s = sum(ph) }", {"m": [2], "s": [7]}),
+    ],
+)
+def test_a_column_that_the_scan_makes_reads_the_same_before_and_after_a_stage(
+    tmp_path, program, want
+):
+    for at, got in _answers(tmp_path / "t", MADE, program).items():
+        assert got == want, at

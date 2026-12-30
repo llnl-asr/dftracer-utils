@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -356,19 +357,29 @@ Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
     auto by = source({"", c.by, c.text}, dstd::fmt<"[duql]by_{}">(i));
     if (!by) return by.error();
     s.by = std::move(*by);
-    // A list or object compares as no value, as in a group.
+    // The window compares columns of one type, so numbers that lost digits and
+    // values of mixed kinds compare by a column in the order of a group.
     const dataframe::TypeId t = type_of(s.by).id;
-    if (t == dataframe::TypeId::List || t == dataframe::TypeId::Struct) {
-        s.by = dstd::fmt<"[duql]skip_by_{}">(i);
-        if (auto done = with_column(
-                s.by, dataframe::expr_lit_null(dataframe::TypeId::Int64),
-                c.text);
-            !done)
-            return done.error();
-    } else if (t == dataframe::TypeId::Unknown) {
-        dstd::String skipped = dstd::fmt<"[duql]skip_by_{}">(i);
-        skip_nested_rows(s.by, skipped, c.text);
-        s.by = std::move(skipped);
+    if (const auto lost = lost_column(s.by);
+        lost || t == dataframe::TypeId::Unknown ||
+        t == dataframe::TypeId::String || t == dataframe::TypeId::List ||
+        t == dataframe::TypeId::Struct) {
+        dstd::Vector<dataframe::query::VectorColumn> next = cols_;
+        dstd::String out = dstd::fmt<"[duql]order_{}">(i);
+        next.push_back(
+            {out, dataframe::scalar(dataframe::TypeId::Binary), false});
+        map_rows(
+            [at = *index(s.by), lost = lost ? index(*lost) : dstd::nullopt,
+             out](
+                dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+                f.columns.push_back(dataframe::query::order_column(
+                    f.columns[at], lost ? &f.columns[*lost] : nullptr));
+                f.names.emplace_back(out);
+                return f;
+            },
+            std::move(next),
+            dstd::fmt<"per batch {} = order of {}">(out, s.by));
+        s.by = std::move(out);
     }
     return window_framed(p, std::move(s), c);
 }

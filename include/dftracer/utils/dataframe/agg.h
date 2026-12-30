@@ -227,7 +227,8 @@ struct AggSpec {
     dstd::String fn{};  ///< Udaf: the registered name of the aggregate
     dstd::Vector<std::int32_t> args{};  ///< Udaf: the arguments after
                                         ///< `value_col`, which is argument 0
-                                        ///< (-1 when the UDAF takes none)
+                                        ///< (-1 when the UDAF takes none);
+                                        ///< ArgMax, ArgMin: as GroupAgg::args
 };
 
 /// One reduction applied to every auto-discovered dyn (per-argument) column.

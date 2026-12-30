@@ -1663,7 +1663,7 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
     };
     // What the column that `sel` reads is, once a scan has ended.
     auto noted = [&](dstd::StringView sel) {
-        if (detail::is_list_mark(sel))
+        if (detail::is_mark(sel))
             return dataframe::scalar(dataframe::TypeId::Int64);
         if (detail::is_own_token(sel)) sel = detail::window_inner(sel);
         if (detail::row_column_type(sel, by_path) != dataframe::TypeId::List)

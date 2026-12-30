@@ -169,6 +169,9 @@ dstd::Result<dstd::String> Applier::trace_refusal(
                    c->type.id != dataframe::TypeId::Uint64))
             return dstd::fmt<"key '{}' is not a string or integer field">(
                 k.text);
+        // A record holds a letter or a number, the column the number of both.
+        if (c->name == "ph")
+            return dstd::fmt<"key '{}' is a letter in some records">(k.text);
         for (const auto& s : seen)
             if (s == c->name) return dstd::String("a field is a key twice");
         seen.push_back(c->name);
@@ -738,6 +741,7 @@ void Applier::fold_group(dstd::Span<const dstd::String> keys,
     for (std::size_t i = 0; i < fold.size(); ++i) {
         if (!specs[i].column.empty()) fold[i].in = at(specs[i].column);
         if (!by[i].empty()) fold[i].by = at(by[i]);
+        if (const auto lost = lost_column(by[i])) fold[i].lost = at(*lost);
         for (const auto& arg : specs[i].args) fold[i].args.push_back(at(arg));
     }
     dataframe::Schema schema;

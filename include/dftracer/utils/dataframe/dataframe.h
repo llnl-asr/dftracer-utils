@@ -114,7 +114,10 @@ struct GroupAgg {
     dstd::String fn{};   ///< Udaf: the registered name of the aggregate
     dstd::Vector<dstd::String> args{};  ///< Udaf: the columns after `column`,
                                         ///< which is argument 0 (empty for a
-                                        ///< UDAF that takes no argument)
+                                        ///< UDAF that takes no argument);
+                                        ///< ArgMax, ArgMin: empty, or an Int64
+                                        ///< column of what the doubles of `by`
+                                        ///< lost of the integers they hold
     Interpolation interp = Interpolation::Linear;   ///< Quantile: the result
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula

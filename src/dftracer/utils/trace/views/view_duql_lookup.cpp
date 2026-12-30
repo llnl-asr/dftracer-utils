@@ -855,7 +855,7 @@ void Applier::add_hidden(
             if (std::any_of(others.begin(), others.end(),
                             [&](const auto& c) { return c.name == bare; }))
                 reads.push_back(std::move(bare));
-            else if (!detail::is_list_mark(name))
+            else if (!detail::is_mark(name))
                 reads = hidden_reads(path, others);
         }
         for (dstd::String& hidden : reads) {

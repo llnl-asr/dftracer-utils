@@ -487,7 +487,7 @@ duql::PipelineItem Applier::column_item(dstd::StringView name) {
 
 bool Applier::is_pivot_key(const dataframe::query::VectorColumn& c) const {
     const dstd::String field(detail::window_inner(c.name));
-    return detail::is_own_token(c.name) && !detail::is_list_mark(c.name) &&
+    return detail::is_own_token(c.name) && !detail::is_mark(c.name) &&
            detail::member_object(c.name).empty() &&
            c.type.id != dataframe::TypeId::List &&
            (index(dstd::fmt<"args.{}">(field)) ||

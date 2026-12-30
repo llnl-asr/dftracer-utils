@@ -105,8 +105,17 @@ dstd::String list_mark_token(dstd::StringView path);
 /// elsewhere. The root and the args may hold an array and an object there.
 dstd::String item_mark_token(dstd::StringView path);
 
-/// Whether `sel` is a list_mark_token or an item_mark_token.
-bool is_list_mark(dstd::StringView sel);
+/// An own token of an Int64 column that is null where the column `path` holds
+/// no integer or one that a double equals, and elsewhere the integer less the
+/// double that it converts to.
+dstd::String lost_token(dstd::StringView path);
+
+/// Whether `name` is a column that the scan makes from other fields (io_cat,
+/// acc_pat), which no record holds.
+bool is_made_field(dstd::StringView name);
+
+/// Whether `sel` is a list_mark_token, an item_mark_token or a lost_token.
+bool is_mark(dstd::StringView sel);
 
 /// Calls `fn` with each path above `path` that holds it as an item, if that is
 /// a list.
@@ -148,6 +157,7 @@ enum class CatalogForm : std::uint8_t {
     Float,
     Text,
     Number,  ///< numbers of which each batch has the type of its own
+    Lost,    ///< read as @ref lost_token says, not as the values
 };
 /// The columns of a plan with a form, by name.
 using CatalogForms = dstd::HashMap<dstd::String, CatalogForm>;

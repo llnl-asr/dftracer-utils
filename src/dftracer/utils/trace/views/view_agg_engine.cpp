@@ -94,6 +94,15 @@ dstd::String value_select_token(dstd::StringView field, bool by_path) {
     return token;
 }
 
+// The token of what the doubles of the `by` column of `field` lost, empty for a
+// column whose type every row has.
+dstd::String lost_by_token(dstd::StringView field, bool by_path) {
+    const bool is_arg =
+        !is_derived_field(field, by_path) &&
+        row_key_source(field, by_path).kind == RowKeySource::Kind::Arg;
+    return is_arg ? lost_token(field) : dstd::String();
+}
+
 std::int64_t bucket_offset(const ViewPlan& plan) {
     return plan.time_bucket_us
                ? static_cast<std::int64_t>(plan.bucket_origin_us %
@@ -742,6 +751,10 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
                     mask_col(s.field, g.column);
                     mask_col(s.by, g.by);
                 }
+                if (s.op == AggOp::ArgMax && !computed_name(s.by))
+                    if (const auto lost = lost_by_token(s.by, by_path);
+                        !lost.empty())
+                        g.args.push_back(masked(lost));
             }
             if (s.op == AggOp::ArgMax || s.op == AggOp::SetUnion)
                 text_gaggs.push_back(std::move(g));
@@ -787,6 +800,9 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
             else
                 add_field(masked(value_select_token(*f, by_path)));
         }
+        if (s.op == AggOp::ArgMax && !is_computed(s.by))
+            if (const auto lost = lost_by_token(s.by, by_path); !lost.empty())
+                add_select(masked(lost));
     }
     if (has_bucket) add_field(clip_ts);
     if (has_occ) {

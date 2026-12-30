@@ -3,6 +3,8 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/lost_digits.h>
+#include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
@@ -297,7 +299,11 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
             }
             case FoldOp::Argmax:
             case FoldOp::Argmin:
-                arg(a, in, batch.columns[static_cast<std::size_t>(f.by)], gid);
+                arg(a, in, batch.columns[static_cast<std::size_t>(f.by)],
+                    f.lost < 0
+                        ? nullptr
+                        : &batch.columns[static_cast<std::size_t>(f.lost)],
+                    gid);
                 break;
             case FoldOp::Sketch:
             case FoldOp::Merge:
@@ -345,8 +351,98 @@ dstd::Vector<std::int64_t> GroupFold::collect_members(
     return rows;
 }
 
+namespace {
+
+// The values that arg_max and arg_min compare: the rows of `by`, where `lost`
+// gives an integer that a double of `by` rounds its digits back.
+class OrderReader {
+   public:
+    OrderReader(const dataframe::Series& by, const dataframe::Series* lost)
+        : by_(by),
+          lost_(lost && by.type() == TypeId::Float64 &&
+                        lost->null_count() != lost->length()
+                    ? lost
+                    : nullptr) {}
+
+    dstd::Optional<duql::Ordered> at(std::int64_t r,
+                                     dstd::Deque<dstd::String>& owned) const {
+        if (lost_ && !lost_->is_null(r) && !by_.is_null(r)) {
+            const RestoredInteger v(by_.data<double>()[r],
+                                    lost_->data<std::int64_t>()[r]);
+            if (v.is_unsigned) return duql::Ordered{v.bits};
+            return duql::Ordered{static_cast<std::int64_t>(v.bits)};
+        }
+        if (!owned.empty()) owned.clear();
+        return ordered_of(by_, r, owned);
+    }
+
+   private:
+    const dataframe::Series& by_;
+    const dataframe::Series* lost_;
+};
+
+void append_big_endian(dstd::String& out, std::uint64_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i)
+        out += static_cast<char>(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+
+// A tag for the kind, then the value: false, true, numbers and texts, in the
+// order of their bytes.
+void append_order(dstd::String& out, const duql::Ordered& value) {
+    std::visit(
+        [&](auto v) {
+            using T = decltype(v);
+            if constexpr (std::is_same_v<T, bool>) {
+                out += v ? '\1' : '\0';
+            } else if constexpr (std::is_same_v<T, dstd::StringView>) {
+                out += '\3';
+                out.append(v);
+            } else {
+                std::int64_t lost = 0;
+                if constexpr (!std::is_same_v<T, double>)
+                    lost = lost_by_double(v);
+                out += '\2';
+                // Adding 0 makes -0 a 0.
+                append_big_endian(
+                    out, sortable_key(static_cast<double>(v) + 0.0), 8);
+                // A double loses at most 1024 of an integer of 64 bits.
+                append_big_endian(out,
+                                  static_cast<std::uint64_t>(lost + 0x8000), 2);
+            }
+        },
+        value);
+}
+
+}  // namespace
+
+dataframe::Series order_column(const dataframe::Series& by,
+                               const dataframe::Series* lost) {
+    const dataframe::Series b = by.type() == TypeId::Float16
+                                    ? by.cast(TypeId::Float64)
+                                : by.is_flat() ? by.share()
+                                               : by.materialize();
+    const OrderReader reader(b, lost);
+    const auto n = static_cast<std::size_t>(b.length());
+    dstd::String bytes;
+    dstd::Vector<std::size_t> ends(n);
+    dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
+    dstd::Deque<dstd::String> owned;
+    for (std::size_t r = 0; r < n; ++r) {
+        if (const auto value = reader.at(static_cast<std::int64_t>(r), owned)) {
+            append_order(bytes, *value);
+            valid[r >> 3] |= static_cast<std::uint8_t>(1u << (r & 7));
+        }
+        ends[r] = bytes.size();
+    }
+    dstd::Vector<dstd::StringView> rows(n);
+    for (std::size_t r = 0, at = 0; r < n; at = ends[r++])
+        rows[r] = dstd::StringView(bytes).substr(at, ends[r] - at);
+    return dataframe::text_column<dstd::StringView>(TypeId::Binary, rows,
+                                                    valid.data());
+}
+
 void GroupFold::arg(std::size_t a, const dataframe::Series& in,
-                    const dataframe::Series& by,
+                    const dataframe::Series& by, const dataframe::Series* lost,
                     dstd::Span<const std::int64_t> gid) {
     auto& state = args_[a];
     state.resize(static_cast<std::size_t>(group_count_));
@@ -369,12 +465,11 @@ void GroupFold::arg(std::size_t a, const dataframe::Series& in,
         for (std::int64_t r = 0; r < n; ++r)
             if (!b.is_null(r)) consider(r, b.string_at(r));
     } else {
+        const OrderReader reader(b, lost);
         dstd::Deque<dstd::String> owned;
-        for (std::int64_t r = 0; r < n; ++r) {
-            if (!owned.empty()) owned.clear();
-            if (const auto value = ordered_of(b, r, owned))
+        for (std::int64_t r = 0; r < n; ++r)
+            if (const auto value = reader.at(r, owned))
                 std::visit([&](auto v) { consider(r, v); }, *value);
-        }
     }
     if (touched.empty()) return;
     dstd::Vector<std::int64_t> rows;

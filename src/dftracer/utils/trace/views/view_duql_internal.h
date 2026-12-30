@@ -127,12 +127,14 @@ dstd::Vector<dstd::String> pivot_columns(const duql::PipelinePivot& p);
 // distinct keys) and no earlier stage compares whole rows, so the scan need
 // read only `fields`. `scalars`: the fields only group aggregates that skip a
 // list or object value read, each whole. `objects`: the fields keys() or
-// values() reads. `pivots`: a pivot keys on the columns of the scan.
+// values() reads. `ordered`: the fields that an arg_min or arg_max orders its
+// rows by. `pivots`: a pivot keys on the columns of the scan.
 struct Reads {
     dstd::Vector<dstd::String> fields;
     dstd::Vector<dstd::String> arrays;
     dstd::Vector<dstd::String> scalars;
     dstd::Vector<dstd::String> objects;
+    dstd::Vector<dstd::String> ordered;
     bool closed = false;
     // Whether a stage sets the columns, and whether a pivot comes before one.
     bool is_shaped = false;
@@ -497,6 +499,7 @@ class Applier {
     dstd::Vector<dstd::String> arrays_;
     dstd::Vector<dstd::String> scalars_;
     dstd::Vector<dstd::String> objects_;
+    dstd::Vector<dstd::String> ordered_;
     // Named scan columns that read a list or object value as null.
     dstd::Vector<dstd::String> scalar_reads_;
     // The bare fields with a hidden column and no column of the arg, as in a
@@ -733,6 +736,10 @@ class Applier {
     Status keep(dstd::Vector<dstd::String> keep, bool rest = true);
 
     void rename(dstd::Vector<dstd::String> to);
+
+    // The lost_token column of the column `name`, if there is one. A stage that
+    // gives `name` other values takes it away.
+    dstd::Optional<dstd::String> lost_column(dstd::StringView name) const;
 
     // The column `it` names when it is its own column, else a hidden column
     // `tmp` computed from it.

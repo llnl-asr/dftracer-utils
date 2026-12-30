@@ -279,31 +279,32 @@ class Lowering {
         return std::move(prog_);
     }
 
+    // Whether `n` reads the field `name`.
+    static bool reads_field(const duql::detail::QueryNode& n,
+                            dstd::StringView name) {
+        if (duql::collect_fields(n).contains(name)) return true;
+        bool found = false;
+        duql::for_each_leaf(n, [&](const auto& x) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>,
+                                         duql::detail::ExprLeaf>)
+                duql::for_each_term_field(*x.term, [&](const duql::TField& f) {
+                    found = found || f.base == name;
+                });
+        });
+        return found;
+    }
+
     // Whether `n` reads an ISO-8601 time role, which the raw record holds as
     // text.
     bool reads_text_time(const duql::detail::QueryNode& n) const {
-        if (!roles_ || !roles_->time_text) return false;
-        if (duql::collect_fields(n).contains(roles_->time)) return true;
-        return std::visit(
-            [&](const auto& x) -> bool {
-                using T = std::decay_t<decltype(x)>;
-                if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                              std::is_same_v<T, duql::detail::OrNode>)
-                    return reads_text_time(*x.left) ||
-                           reads_text_time(*x.right);
-                else if constexpr (std::is_same_v<T, duql::detail::NotNode>)
-                    return reads_text_time(*x.operand);
-                else if constexpr (std::is_same_v<T, duql::detail::ExprLeaf>) {
-                    bool found = false;
-                    duql::for_each_term_field(
-                        *x.term, [&](const duql::TField& f) {
-                            found = found || f.base == roles_->time;
-                        });
-                    return found;
-                } else
-                    return false;
-            },
-            n.data);
+        return roles_ && roles_->time_text && reads_field(n, roles_->time);
+    }
+
+    bool reads_made(const duql::detail::QueryNode& n) const {
+        return roles_ &&
+               std::ranges::any_of(roles_->made, [&](dstd::StringView f) {
+                   return reads_field(n, f);
+               });
     }
 
     // One pipeline over `in`: `steps` in order, each a stage or a union
@@ -323,7 +324,8 @@ class Lowering {
         // Rows of a row set are no scan: every stage runs on them.
         const bool scan = out.input.kind != duql::InputKind::Side;
         std::size_t i = 0;
-        // A term that joins a sub-query's side runs after the scan; the
+        // A term that joins a sub-query's side or reads a column that the scan
+        // makes runs after the scan; the
         // other terms of the leading `where`s filter the scan, a top-level
         // `k in (...)` from the side's distinct rows.
         dstd::Vector<duql::PipelineStage> joined;
@@ -348,6 +350,10 @@ class Lowering {
                 auto n = condition(*t);
                 key_set_ = false;
                 if (!n) return dstd::Unexpected(n.error());
+                if (reads_made(**n)) {
+                    after.push_back(t);
+                    continue;
+                }
                 node = node ? duql::detail::make_node(duql::detail::AndNode{
                                   std::move(node), std::move(*n)})
                             : std::move(*n);

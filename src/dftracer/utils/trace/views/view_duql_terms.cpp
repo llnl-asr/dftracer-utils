@@ -47,7 +47,7 @@ void Applier::columns_from_view(bool records) {
     for (const auto& f : view_schema().fields) {
         dataframe::DataType type = f.type;
         const dstd::StringView field = detail::window_inner(f.name);
-        if (detail::is_list_mark(f.name))
+        if (detail::is_mark(f.name))
             type = dataframe::scalar(detail::row_column_type(f.name));
         else if (detail::is_own_token(f.name) && schema_.args_fallback &&
                  !common::has_args_prefix(field))
@@ -144,6 +144,23 @@ void Applier::leave_scan(dstd::StringView stage) {
     const auto has = [](dstd::Span<const dstd::String> v, dstd::StringView n) {
         return std::find(v.begin(), v.end(), n) != v.end();
     };
+    // Rows of another trace can make the integers of this one doubles.
+    const bool meets_rows = !joined_.traces.empty();
+    const auto add_lost = [&](dstd::StringView r) {
+        const dstd::String column =
+            detail::canonical_row_column_name(r, by_path);
+        const dstd::StringView path = detail::window_inner(column);
+        const auto i = index(column);
+        const auto type = i ? cols_[*i].type.id : dataframe::TypeId::Unknown;
+        if (!detail::member_object(r).empty() ||
+            detail::row_key_source(path, by_path).kind !=
+                detail::RowKeySource::Kind::Arg ||
+            type == dataframe::TypeId::String ||
+            (is_integer(type) && !meets_rows))
+            return;
+        only.add(detail::lost_token(path));
+        read.add(detail::lost_token(path));
+    };
     // Reads only list-skipping aggregates take, and the reads others take.
     dstd::Vector<dstd::String> scalar;
     dstd::Vector<dstd::String> whole;
@@ -164,6 +181,7 @@ void Applier::leave_scan(dstd::StringView stage) {
                                                       : arg;
             only.add(r);
             read.add(r);
+            if (has(ordered_, f)) add_lost(r);
             continue;
         }
         // A field the index does not list may still be in the events.
@@ -189,6 +207,7 @@ void Applier::leave_scan(dstd::StringView stage) {
                               : detail::own_token(path);
             if (!is_listed && !is_object && !is_array(f)) unlisted.push_back(r);
             only.add(r);
+            if (has(ordered_, f) && !is_object && !is_array(f)) add_lost(r);
             read.add(std::move(r));
         }
     }
@@ -210,6 +229,8 @@ void Applier::leave_scan(dstd::StringView stage) {
         dstd::Vector<dstd::String> select = std::move(read).take();
         for (auto& r : select) {
             if (index(detail::canonical_row_column_name(r, by_path))) continue;
+            // The scan makes it, so there is no field of a record to read.
+            if (!by_path && detail::is_made_field(r)) continue;
             const bool may_hold_lists =
                 has(unlisted, r) && !has(scalar, detail::window_inner(r));
             if (!detail::is_own_token(r)) r = detail::own_token(r);
@@ -221,7 +242,7 @@ void Applier::leave_scan(dstd::StringView stage) {
     }
     for (const auto& c : cols_) {
         const dstd::StringView field = detail::window_inner(c.name);
-        if (detail::is_own_token(c.name) && !detail::is_list_mark(c.name) &&
+        if (detail::is_own_token(c.name) && !detail::is_mark(c.name) &&
             schema_.args_fallback && detail::member_object(c.name).empty() &&
             !common::has_args_prefix(field) &&
             detail::column_name_of(detail::arg_key_of(field)) == field &&
@@ -243,13 +264,15 @@ bool Applier::name_paths(dstd::Span<const dstd::String> read,
                          dstd::Vector<dstd::String> scalar) {
     if (!v_.filters_events()) return false;
     const bool by_path = schema_.decoder == trace::index::Decoder::Path;
+    // A scan of every record takes its columns from its rows, not from names.
+    if (!by_path && detail::scan_plan_of(v_)->all_records) return false;
     dstd::Vector<dataframe::Field> named;
     dstd::Vector<dstd::String> scalar_reads;
     for (std::size_t i = cols_.size(); i < read.size(); ++i) {
         // The scan names a column by its flat key, so `a[0]` comes as `a.0`.
         const bool is_own = detail::is_own_token(read[i]);
         const dstd::StringView field = detail::window_inner(read[i]);
-        if (detail::is_list_mark(read[i])) {
+        if (detail::is_mark(read[i])) {
             named.push_back(dataframe::Field{
                 read[i], dataframe::scalar(detail::row_column_type(read[i])),
                 true});
@@ -789,7 +812,7 @@ Status Applier::object_fields(const duql::TField& f, dstd::StringView text,
     auto list = index(detail::list_mark_token(f.base));
     if (!list) list = field_index(f.base);
     const bool has_lists =
-        list && (detail::is_list_mark(cols_[*list].name) ||
+        list && (detail::is_mark(cols_[*list].name) ||
                  cols_[*list].type.id == dataframe::TypeId::List ||
                  cols_[*list].type.id == dataframe::TypeId::LargeList);
     auto done =
@@ -1553,6 +1576,13 @@ Status Applier::keep(dstd::Vector<dstd::String> keep, bool rest) {
     return {};
 }
 
+dstd::Optional<dstd::String> Applier::lost_column(dstd::StringView name) const {
+    if (!detail::member_object(name).empty()) return dstd::nullopt;
+    dstd::String lost = detail::lost_token(detail::window_inner(name));
+    if (!index(lost)) return dstd::nullopt;
+    return lost;
+}
+
 void Applier::rename(dstd::Vector<dstd::String> to) {
     for (std::size_t i = 0; i < to.size(); ++i) cols_[i].name = to[i];
     lines.push_back("rename " + joined(to));
@@ -1590,11 +1620,15 @@ dstd::Result<dstd::String> Applier::source(const duql::PipelineItem& it,
 Status Applier::project(dstd::Span<const duql::PipelineItem> items) {
     dstd::Vector<dstd::String> sources;
     dstd::Vector<dstd::String> final_names;
+    // The lost columns of the items that are columns, and their new names.
+    dstd::Vector<dstd::Pair<dstd::String, dstd::String>> lost;
     for (std::size_t i = 0; i < items.size(); ++i) {
         const dstd::String tmp = "[duql]" + dstd::to_string(i);
         auto found = source(items[i], tmp);
         if (!found) return found.error();
         dstd::String from = std::move(*found);
+        if (auto l = lost_column(from))
+            lost.emplace_back(std::move(*l), detail::lost_token(items[i].name));
         if (std::find(sources.begin(), sources.end(), from) != sources.end()) {
             if (auto done =
                     with_column(tmp, col(from), dstd::String(items[i].text));
@@ -1604,6 +1638,15 @@ Status Applier::project(dstd::Span<const duql::PipelineItem> items) {
         }
         sources.push_back(std::move(from));
         final_names.push_back(dstd::String(items[i].name));
+    }
+    for (auto& [from, to] : lost) {
+        if (std::find(sources.begin(), sources.end(), from) != sources.end()) {
+            const dstd::String tmp = "[duql]" + dstd::to_string(sources.size());
+            if (auto done = with_column(tmp, col(from), to); !done) return done;
+            from = tmp;
+        }
+        sources.push_back(from);
+        final_names.push_back(to);
     }
     if (auto done = keep(std::move(sources), false); !done) return done;
     if (names() != final_names) rename(std::move(final_names));
@@ -1638,30 +1681,46 @@ Status Applier::stage(const duql::PipelineDerive& d) {
     for (const auto& it : d.items) {
         auto compiled = compile(it.term, dstd::String(it.text));
         if (!compiled) return compiled.error();
+        const auto* f = whole_field(it.term);
+        const auto from = f ? field_index(f->base) : dstd::nullopt;
+        const auto lost = from ? lost_column(cols_[*from].name) : dstd::nullopt;
         if (auto done = with_column(dstd::String(it.name), *compiled,
                                     dstd::String(it.text));
             !done)
             return done;
+        const dstd::String own = detail::lost_token(it.name);
+        if (lost && *lost != own) {
+            if (auto done = with_column(own, col(*lost), own); !done)
+                return done;
+        } else if (!lost && index(own)) {
+            if (auto done = with_column(
+                    own, dataframe::expr_lit_null(dataframe::TypeId::Int64),
+                    own);
+                !done)
+                return done;
+        }
     }
     return {};
 }
 
 Status Applier::stage(const duql::PipelineDrop& d) {
     leave_scan("drop");
-    cols_.erase(std::remove_if(cols_.begin(), cols_.end(),
-                               [&](const dataframe::query::VectorColumn& c) {
-                                   return std::any_of(
-                                       d.names.begin(), d.names.end(),
-                                       [&](dstd::StringView n) {
-                                           return dstd::StringView(n) == c.name;
-                                       });
-                               }),
-                cols_.end());
+    dstd::Vector<dstd::String> names = strings_of(d.names);
+    for (const dstd::StringView n : d.names)
+        if (auto lost = lost_column(n)) names.push_back(std::move(*lost));
+    cols_.erase(
+        std::remove_if(cols_.begin(), cols_.end(),
+                       [&](const dataframe::query::VectorColumn& c) {
+                           return std::any_of(
+                               names.begin(), names.end(),
+                               [&](dstd::StringView n) { return n == c.name; });
+                       }),
+        cols_.end());
     for (const dstd::StringView n : d.names)
         if (common::has_args_prefix(n))
             std::erase(only_hidden_, common::strip_args_prefix(n));
     lines.push_back(dstd::fmt<"drop {}">(joined(d.names)));
-    v_ = v_.with_lazy(v_.lazy().drop(std_strs(strings_of(d.names))));
+    v_ = v_.with_lazy(v_.lazy().drop(std_strs(names)));
     return {};
 }
 
@@ -1677,6 +1736,10 @@ Status Applier::stage(const duql::PipelineRename& r) {
             std::erase(only_hidden_, common::strip_args_prefix(old));
         from.push_back(is_read ? detail::own_token(old) : dstd::String(old));
         to.push_back(dstd::String(next));
+        if (auto lost = lost_column(from.back())) {
+            from.push_back(std::move(*lost));
+            to.push_back(detail::lost_token(next));
+        }
     }
     dstd::Vector<dstd::String> after = names();
     for (std::size_t k = 0; k < from.size(); ++k)

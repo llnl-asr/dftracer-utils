@@ -5,6 +5,8 @@
  *     chunk and per file (the extension that index_minmax.range is for lines);
  *   "index_columns.bloom": a bit set of the host's canonical hashes of the
  *     string column "args.s", from hash_series, tagged with the hash version.
+ *   "index_columns.like": the same bit set, for a whole file. It judges a like
+ *     with no wildcard.
  *   "index_columns.name": the same bit set of the column "name".
  *   "index_columns.arg_name": the same bit set of the column "args.name".
  *   "index_columns.never": a flag, per chunk, that the column "dur.sketch" was
@@ -31,6 +33,7 @@ enum { BITS = 4096, BLOOM_BYTES = 1 + BITS / 8 };
 typedef struct {
     dftu_test_ranges range;
     uint8_t bloom[BLOOM_BYTES];
+    uint8_t file_bloom[BLOOM_BYTES];
 } builder;
 
 static const dftu_svc_index* g_index;
@@ -46,6 +49,7 @@ static dftu_index_extension g_star;
 static dftu_index_extension g_bare;
 static dftu_index_extension g_range;
 static dftu_index_extension g_bloom;
+static dftu_index_extension g_like;
 static dftu_index_extension g_name;
 static dftu_index_extension g_arg_name;
 static const char* const RANK_COLUMNS[] = {"args.rank", NULL};
@@ -58,6 +62,7 @@ static dftu_status make_builder(dftu_ctx* ctx, void* self, void** out) {
     const dftu_status st = dftu_test_calloc(ctx, sizeof(builder), out);
     if (st < 0) return st;
     ((builder*)*out)->bloom[0] = (uint8_t)g_index->hash_version;
+    ((builder*)*out)->file_bloom[0] = (uint8_t)g_index->hash_version;
     return DFTU_OK;
 }
 
@@ -94,6 +99,7 @@ static dftu_status bloom_column(dftu_ctx* ctx, void* b, const char* name,
         uint64_t bit = hashes[i] % BITS;
         if (dftu_series_is_null(col, (int64_t)i)) continue;
         bl->bloom[1 + bit / 8] |= (uint8_t)(1u << (bit % 8));
+        bl->file_bloom[1 + bit / 8] |= (uint8_t)(1u << (bit % 8));
     }
     free(hashes);
     return DFTU_OK;
@@ -106,6 +112,13 @@ static dftu_status finish_bloom(dftu_ctx* ctx, void* b, uint64_t granule,
     (void)granule;
     out->append(out->self, bl->bloom, BLOOM_BYTES);
     memset(bl->bloom + 1, 0, BLOOM_BYTES - 1);
+    return DFTU_OK;
+}
+
+static dftu_status finish_bloom_file(dftu_ctx* ctx, void* b,
+                                     const dftu_index_out* out) {
+    (void)ctx;
+    out->append(out->self, ((builder*)b)->file_bloom, BLOOM_BYTES);
     return DFTU_OK;
 }
 
@@ -212,6 +225,17 @@ static dftu_status compile_bloom(dftu_ctx* ctx, void* self,
                                  const dftu_index_leaf* leaf, void** out) {
     (void)self;
     return compile_bloom_of(ctx, "args.s", leaf, out);
+}
+
+static dftu_status compile_like(dftu_ctx* ctx, void* self,
+                                const dftu_index_leaf* leaf, void** out) {
+    dftu_index_leaf equal = *leaf;
+    (void)self;
+    *out = NULL;
+    if (leaf->op != DFTU_INDEX_LIKE || strpbrk(leaf->value->as.str, "%_"))
+        return DFTU_OK;
+    equal.op = DFTU_INDEX_EQ;
+    return compile_bloom_of(ctx, "args.s", &equal, out);
 }
 
 static dftu_status compile_name(dftu_ctx* ctx, void* self,
@@ -326,6 +350,14 @@ DFTU_PLUGIN_EXPORT dftu_status dftracer_plugin(dftu_ctx* ctx,
     g_bloom.columns = BLOOM_COLUMNS;
     g_bloom.step_column = bloom_column;
     st = g_index->register_extension(ctx, h->h, "index_columns.bloom", &g_bloom,
+                                     NULL);
+    if (st < 0) return st;
+
+    g_like = g_bloom;
+    g_like.compile = compile_like;
+    g_like.finish_file = finish_bloom_file;
+    g_like.file_may_match = judge_bloom;
+    st = g_index->register_extension(ctx, h->h, "index_columns.like", &g_like,
                                      NULL);
     if (st < 0) return st;
 

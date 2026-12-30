@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/sink_plan.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -22,6 +23,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -42,6 +44,8 @@ dstd::String sink_choices() {
 // and never alongside finalize().
 struct Output {
     dstd::UniquePtr<SinkWriter> writer;
+    // The columns the writer is bound to.
+    dstd::Vector<dstd::String> names;
 
     Output() = default;
     Output(Output&&) = default;
@@ -65,6 +69,7 @@ struct Target {
         if (!bound) return bound.error();
         Output output;
         output.writer = std::move(*bound);
+        output.names.assign(names.begin(), names.end());
         return output;
     }
 
@@ -88,6 +93,24 @@ struct Target {
         return bind(dstd::to_strings(frame.names), types);
     }
 };
+
+// An error when `frame` has other columns than `bound`: a writer puts each
+// column under the name it was bound to, by place.
+dstd::Result<void> check_columns(dstd::StringView sink,
+                                 dstd::Span<const dstd::String> bound,
+                                 const DataFrame& frame) {
+    const auto [want, got] = std::ranges::mismatch(
+        bound, frame.names,
+        [](dstd::StringView a, dstd::StringView b) { return a == b; });
+    if (want == bound.end() && got == frame.names.end()) return {};
+    return common::make_error<
+        "sink {}: the output has {} columns and a part of the data has "
+        "{}, which differ at '{}'; select the columns to write before the "
+        "sink">(common::ErrorCode::InvalidArgument, sink, bound.size(),
+                frame.names.size(),
+                got != frame.names.end() ? dstd::StringView(*got)
+                                         : dstd::StringView(*want));
+}
 
 // Writes what the plan below streams, then the one summary row. The whole run
 // happens inside the first next(), because a sink has no rows to hand out
@@ -117,7 +140,10 @@ class SinkRows final : public Cursor {
 
    private:
     coro::CoroTask<dstd::Result<void>> drain() {
-        auto stream = inner_.stream(batch_size_);
+        // An output not bound yet needs a frame, also when there are no rows.
+        auto stream = output_.writer
+                          ? inner_.stream(batch_size_)
+                          : lazy_internal::stream_typed(inner_, batch_size_);
         for (;;) {
             auto pulling = stream.next();
             auto frame = co_await std::move(pulling);
@@ -127,6 +153,11 @@ class SinkRows final : public Cursor {
                 auto bound = target_.bind(**frame);
                 if (!bound) co_return bound.error();
                 output_ = std::move(*bound);
+                if ((*frame)->num_rows() == 0) continue;
+            } else if (auto same = check_columns(target_.sink->name(),
+                                                 output_.names, **frame);
+                       !same) {
+                co_return same.error();
             }
             dstd::Result<void> wrote = output_.writer->write(**frame);
             if (!wrote) co_return wrote.error();
@@ -134,7 +165,8 @@ class SinkRows final : public Cursor {
             totals_.rows += (*frame)->num_rows();
         }
         if (!output_.writer) {
-            // The stream gave no frame, so only a collect names the columns.
+            // Only a run can name the columns of a function that does not
+            // declare them.
             auto collecting = inner_.collect(batch_size_);
             auto empty = co_await std::move(collecting);
             if (!empty) co_return empty.error();

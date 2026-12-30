@@ -986,10 +986,11 @@ class LazyFrame {
     /// `options` are the sink's own name/value pairs, in the order given.
     /// `batch_size` is the scan chunk size, as for @ref collect.
     ///
-    /// Any error - an unknown sink name, a failed bind, a failed read, a
-    /// failed write - aborts the output exactly once and comes back as this
-    /// result; so does the end of a cancelled task, because the output is
-    /// released on every path that does not reach finalize.
+    /// Any error - an unknown sink name, a failed bind, a failed read, a frame
+    /// with other columns than the bound ones, a failed write - aborts the
+    /// output exactly once and comes back as this result; so does the end of a
+    /// cancelled task, because the output is released on every path that does
+    /// not reach finalize.
     coro::CoroTask<dstd::Result<SinkSummary>> sink(
         dstd::StringView name,
         dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options = {},

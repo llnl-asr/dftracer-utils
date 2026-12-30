@@ -5,6 +5,7 @@
 // clean error.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/hooked_source.h>
 #include <dftracer/utils/common/error.h>
@@ -12,6 +13,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/file_format_registry.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -63,6 +65,8 @@ class NamesSink final : public SinkFactory {
    public:
     dstd::Vector<dstd::String> bound;
     dstd::Vector<dstd::Vector<dstd::String>> frames;
+    int finalized = 0;
+    int aborted = 0;
 
     dstd::StringView name() const override { return "test.names"; }
 
@@ -81,10 +85,41 @@ class NamesSink final : public SinkFactory {
             to_.frames.push_back(dstd::to_strings(batch.names));
             return {};
         }
-        dstd::Result<void> finalize() override { return {}; }
-        void abort() override {}
+        dstd::Result<void> finalize() override {
+            ++to_.finalized;
+            return {};
+        }
+        void abort() override { ++to_.aborted; }
         NamesSink& to_;
     };
+};
+
+// Declares the columns of its first part and streams them all, each part with
+// the columns it has.
+class PartsSource final : public Source {
+   public:
+    explicit PartsSource(dstd::Vector<DataFrame> parts)
+        : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
+              std::move(parts))) {}
+
+    Schema schema() const override {
+        Schema s;
+        const DataFrame& first = parts_->front();
+        for (std::size_t c = 0; c < first.columns.size(); ++c)
+            s.fields.push_back(Field{dstd::String(first.names[c]),
+                                     first.columns[c].data_type(), true});
+        return s;
+    }
+    bool undeclared_columns() const override { return true; }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.filters.assign(req.filters.size(), Pushed::No);
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(parts_);
+        return r;
+    }
+
+   private:
+    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
 };
 
 DataFrame collected(const LazyFrame& plan) {
@@ -815,6 +850,90 @@ TEST_SUITE("run_first") {
             CHECK(wrote);
             CHECK(sink->bound == names_of(collected(plan)));
             for (const auto& names : sink->frames) CHECK(names == sink->bound);
+        }
+        CHECK(unregister_sink("test.names"));
+    }
+
+    TEST_CASE("a sink refuses a frame with other columns than its output") {
+        auto sink = dstd::make_shared<NamesSink>();
+        REQUIRE(register_sink(sink));
+        const auto a = [] { return frame({"a"}, i64s({1, 2})); };
+        const auto ab = [] { return frame({"a", "b"}, i64s({3}), i64s({4})); };
+        const auto run = [&](const LazyFrame& plan) {
+            sink->frames.clear();
+            sink->finalized = sink->aborted = 0;
+            return default_runtime().submit(plan.sink("test.names", {})).get();
+        };
+        const auto scan = [](DataFrame first, DataFrame second) {
+            dstd::Vector<DataFrame> parts;
+            parts.push_back(std::move(first));
+            parts.push_back(std::move(second));
+            return LazyFrame::scan(
+                dstd::make_shared<PartsSource>(std::move(parts)));
+        };
+
+        CHECK(run(scan(ab(), ab())));
+        CHECK(sink->frames.size() == 2);
+        CHECK(sink->finalized == 1);
+
+        const auto wrote = run(scan(a(), ab()));
+        REQUIRE(!wrote);
+        const dstd::String error(wrote.error().message());
+        CAPTURE(error);
+        CHECK(error.find("'b'") != dstd::String::npos);
+        CHECK(error.find("select the columns") != dstd::String::npos);
+        CHECK(sink->frames.size() == 1);
+        CHECK(sink->finalized == 0);
+        CHECK(sink->aborted == 1);
+
+        CHECK(run(scan(a(), ab()).select({"a"})));
+        CHECK(sink->bound == dstd::Vector<dstd::String>{"a"});
+        CHECK(sink->frames.size() == 2);
+        CHECK(unregister_sink("test.names"));
+    }
+
+    TEST_CASE("a sink over no rows runs its plan once") {
+        auto sink = dstd::make_shared<NamesSink>();
+        REQUIRE(register_sink(sink));
+        int runs = 0;
+        std::int64_t rows = 0;
+        const auto counter = dstd::make_shared<dataframe::detail::Tap>();
+        counter->open = [&] {
+            ++runs;
+            return dataframe::detail::TapRun{
+                [&](const DataFrame& df) -> dstd::Result<void> {
+                    rows += df.num_rows();
+                    return {};
+                },
+                [] { return dstd::Result<void>{}; }};
+        };
+        const LazyFrame table = dataframe::detail::tap(
+            lazy(frame({"k", "on", "w"}, i64s({0, 0, 1}), i64s({0, 1, 0}),
+                       i64s({5, 6, 7}))),
+            counter);
+        const LazyFrame numbered =
+            table.pivot("k", "on", "w", "sum").with_row_index("n");
+        const LazyFrame plans[] = {
+            numbered.slice(9, 1),
+            numbered.filter(col(0) > std::int64_t{9}),
+            table.filter(col(0) > std::int64_t{9}),
+        };
+        for (const LazyFrame& plan : plans) {
+            const dstd::Vector<dstd::String> want = names_of(collected(plan));
+            runs = 0;
+            rows = 0;
+            sink->finalized = 0;
+            sink->frames.clear();
+            const auto wrote =
+                default_runtime().submit(plan.sink("test.names", {})).get();
+            REQUIRE(wrote);
+            CHECK(wrote->rows == 0);
+            CHECK(wrote->batches == 0);
+            CHECK(sink->frames.empty());
+            CHECK(sink->finalized == 1);
+            CHECK(sink->bound == want);
+            CHECK(runs == 1);
+            CHECK(rows == 3);
         }
         CHECK(unregister_sink("test.names"));
     }

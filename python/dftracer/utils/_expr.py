@@ -971,8 +971,8 @@ class Expr(_Namespaces):
         return self.fullmatch("[\\x00-\\x7f]*")
 
     def is_in(self, values: Sequence[Value]) -> Expr:
-        """Membership predicate: the value is one of ``values`` (all ints or all
-        strings)."""
+        """Membership predicate: the value is one of ``values`` (all numbers or
+        all strings). A bool among them is the number 0 or 1."""
         return _IsIn(self, values, negate=False)
 
     def not_in(self, values: Sequence[Value]) -> Expr:

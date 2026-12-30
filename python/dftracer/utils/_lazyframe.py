@@ -1849,8 +1849,11 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         every = parts[0].concat(*parts[1:]) if len(parts) > 1 else parts[0]
         sums = LazyGroupBy(every, self._keys, dropna=False)
         out = self._source._new(sums.agg(*[Agg("sum", Col(c), c) for c in cols]), self._keys)
-        # The keys are the index of a group-by over an indexed plan.
-        return out.set_index(self._keys) if self._keys and self._plan.index_names() else out
+        # The keys are the index of a group-by over an indexed plan. A concat
+        # drops it, and one part alone has it already.
+        if self._keys and self._plan.index_names() and out.index_names() != self._keys:
+            return out.set_index(self._keys)
+        return out
 
     def sem(self) -> LazyFrame:
         """Standard error of the mean per group: ``std / sqrt(count)``."""

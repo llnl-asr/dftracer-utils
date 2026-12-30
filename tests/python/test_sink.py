@@ -7,6 +7,9 @@ The example plugin ``csv`` (examples/plugins/csv_sink.cpp) registers the sink
 took, not what a frame held, so the test reads the file back.
 """
 
+import gzip
+import json
+
 import pytest
 
 pa = pytest.importorskip("pyarrow")
@@ -14,6 +17,7 @@ pa = pytest.importorskip("pyarrow")
 import dftracer.utils as dft  # noqa: E402
 from dftracer.utils import DataFrame, SinkSummary, col  # noqa: E402
 from dftracer.utils.plugins import Plugins  # noqa: E402
+from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 from .common import installed_plugin  # noqa: E402
 
@@ -156,3 +160,19 @@ def test_session_sink_takes_every_shared_argument_of_the_viewer_sink():
     viewer = set(inspect.signature(TraceViewer.sink).parameters) - {"lazy"}
     session = set(inspect.signature(Session.sink).parameters) - {"viewer"}
     assert session == viewer
+
+
+def test_a_trace_whose_fields_change_asks_for_a_select(tmp_path, plugin):
+    path = tmp_path / "a.pfw.gz"
+    with open(path, "wb") as f:
+        for at, key in enumerate("ab"):
+            event = {"id": at, "name": "n", "cat": "c", "pid": 1, "tid": 1, "ts": at, "dur": 1}
+            line = json.dumps({**event, "ph": "X", "args": {key: at}}) + "\n"
+            f.write(gzip.compress(line.encode()))
+    plan = TraceViewer(str(path)).lazy()
+    with pytest.raises(dft.errors.DFTUtilsValueError, match="select the columns"):
+        plan.sink(tmp_path / "all.csv", format="csv.write")
+    out = tmp_path / "some.csv"
+    assert plan.select("ts", "args.a").sink(out, format="csv.write").rows == 2
+    assert out.read_text().splitlines()[:2] == ["ts,args.a", "0,0"]
+    assert plugin is not None

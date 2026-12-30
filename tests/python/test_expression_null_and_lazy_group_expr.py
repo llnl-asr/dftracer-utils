@@ -305,3 +305,27 @@ def test_a_lazy_nunique_of_an_indexed_plan_has_the_index_of_a_sum():
         grouped = f.set_index(index).lazy().group_by("k", dropna=False)
         assert grouped.nunique().index_names() == grouped.sum().index_names() == ["k"]
         assert grouped.nunique().collect().to_dict() == {"i": [2, 1], "v": [2, 1]}
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("values", [["v"], ["v", "w"]])
+@pytest.mark.parametrize("index", ["k", "v", "j", ["k", "j"], ["j", "k"], ["k", "v"], ["v", "j"]])
+def test_a_lazy_nunique_of_an_indexed_frame_is_the_eager_one(index, values, dropna):
+    data = {
+        "k": [1, 1, 2, None],
+        "j": [1, 2, 2, 2],
+        "v": [10, 20, 10, None],
+        "w": [1.5, 1.5, None, 2.5],
+    }
+    levels = [index] if isinstance(index, str) else index
+    names = [n for n in data if n in ["k", *values] or n in levels]
+    f = DataFrame({n: data[n] for n in names}).set_index(index)
+    # A level that is no key is a value column on both ways.
+    for keys in (["k"], [n for n in levels if n != "v"] or ["k"]):
+        if not set(names) - set(keys):
+            continue
+        want = f.group_by(keys, dropna=dropna).nunique().set_index(keys)
+        plan = f.lazy().group_by(keys, dropna=dropna).nunique()
+        got = plan.collect()
+        assert plan.index_names() == got.index_names() == want.index_names() == keys
+        assert got.reset_index().to_dict() == want.reset_index().to_dict()

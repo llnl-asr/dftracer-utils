@@ -79,7 +79,8 @@ process fails the load. ``dftu_index_extension`` holds:
      - Prepare a ``dftu_index_leaf`` (path, ``any``, operator, literal as a
        ``dftu_value``, and ``type``, the dtype of the column the leaf targets
        or ``DFTU_TYPE_UNKNOWN``), or return NULL when the extension has no
-       evidence for it.
+       evidence for it. The host does not pass a pattern that uses an escape
+       character.
    * - ``may_match`` / ``file_may_match``
      - 0 only when the payload proves that no record satisfies the leaf.
        ``file_may_match`` may be NULL.

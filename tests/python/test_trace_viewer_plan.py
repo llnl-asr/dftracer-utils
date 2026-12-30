@@ -472,3 +472,140 @@ def test_a_viewer_filter_keeps_the_rows_the_plan_and_the_frame_keep(tmp_path, ki
             want = rows(held.filter(form))
             assert rows(viewer.filter(form).select(*names).collect()) == want, (name, at)
             assert rows(viewer.lazy().select(*names).filter(form).collect()) == want, (name, at)
+
+
+def _lines(path, cells, **event):
+    base = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "dur": 5, **event}
+    with gzip.open(path, "wt") as f:
+        for i, cell in enumerate(cells):
+            f.write(json.dumps({"id": i, "ts": i, **base, "args": {"r": i, "x": cell}}) + "\n")
+
+
+@pytest.mark.parametrize("cells", [[1, 2, 3, 0, None, -1], [1.0, 2.5, 3.0, 0.0, None]])
+def test_a_bool_in_a_list_is_a_number_as_in_the_engine(tmp_path, cells):
+    _lines(tmp_path / "a.pfw.gz", cells)
+    viewer = TraceViewer(str(tmp_path))
+    held = viewer.lazy().select("args.r", "args.x").collect()
+    lists = (
+        [True, 2],
+        [2, True],
+        [False, 3],
+        [True, 2.5],
+        [2.5, False],
+        [True],
+        [False],
+        [True, False],
+        [True, False, 2, 2.5],
+    )
+    for values in lists:
+        for name, form in {
+            "in": _X.is_in(values),
+            "not": ~_X.is_in(values),
+            "not in": _X.not_in(values),
+            "not not in": ~_X.not_in(values),
+        }.items():
+            want = held.filter(form)["args.r"].to_list()
+            pushed = viewer.lazy().select("args.r", "args.x").filter(form).collect()
+            assert pushed["args.r"].to_list() == want, (values, name)
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == want, (values, name)
+
+
+def test_a_viewer_keeps_the_true_and_false_of_a_record_for_a_bool_in_a_list(tmp_path):
+    cells = [True, False, None, 1, 0, 2]
+    _lines(tmp_path / "a.pfw.gz", cells)
+    viewer = TraceViewer(str(tmp_path))
+
+    def rows(form):
+        return viewer.filter(form).select("args.r").collect()["args.r"].to_list()
+
+    for values in ([True], [False], [True, 2], [2, True], [True, False], [False, 2.5]):
+        want = [i for i, x in enumerate(cells) if x is not None and x in values]
+        rest = [i for i in range(len(cells)) if i not in want]
+        assert rows(_X.is_in(values)) == want, values
+        assert rows(~_X.is_in(values)) == rows(_X.not_in(values)) == rest, values
+
+
+def test_a_list_of_numbers_and_text_is_refused_on_both_ways():
+    for values in ([1, "a"], ["a", 1], [True, "a"], [2.5, "a"]):
+        with pytest.raises(TypeError, match="all numbers .* or all strings"):
+            _X.is_in(values)
+
+
+def test_a_list_above_int64_keeps_the_same_rows_on_both_ways(tmp_path):
+    big = 2**63 + 5
+    _lines(tmp_path / "a.pfw.gz", [1, 2, big, big + 1, 2**64 - 1, 0])
+    viewer = TraceViewer(str(tmp_path))
+    plan = viewer.lazy().select("args.r", "args.x")
+    # No duql text holds such a number, so the engine filters, which needs the
+    # types that the first scan finds.
+    assert plan.collect().height == 6
+    for values, want in (([big], [2]), ([1, big], [0, 2]), ([True, 2**64 - 1], [0, 4])):
+        rest = [i for i in range(6) if i not in want]
+        for form, rows in ((_X.is_in(values), want), (~_X.is_in(values), rest)):
+            assert plan.filter(form).collect()["args.r"].to_list() == rows, values
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == rows, values
+
+
+@pytest.mark.parametrize("scanned", [False, True])
+def test_a_filter_finds_a_text_that_holds_a_nul(tmp_path, scanned):
+    cells = ["a\x00b", "a", "a_b", "\x00", "a\x00", None]
+    _lines(tmp_path / "a.pfw.gz", cells)
+    if scanned:
+        TraceViewer(str(tmp_path)).collect()
+    viewer = TraceViewer(str(tmp_path))
+    texts = [c for c in cells if c is not None]
+    for text in texts:
+        at = cells.index(text)
+        others = [i for i in range(len(cells)) if i != at]
+        for form, want in (
+            (_X == text, [at]),
+            (_X.is_in([text]), [at]),
+            (_X.is_in(["none", text]), [at]),
+            (~_X.is_in([text]), others),
+            (_X.not_in([text]), others),
+            (_X.starts_with(text), [i for i, c in enumerate(cells) if c and c.startswith(text)]),
+        ):
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == want, (text, want)
+            lazy = viewer.lazy().select("args.r", "args.x").filter(form).collect()
+            assert lazy["args.r"].to_list() == want, (text, want)
+        got = viewer.duql("where args.x == $t", t=text).select("args.r").collect()
+        assert got["args.r"].to_list() == [at]
+        got = viewer.duql("where args.x in $t", t=[text]).select("args.r").collect()
+        assert got["args.r"].to_list() == [at]
+
+
+def test_a_viewer_filters_the_fields_as_the_record_holds_them(tmp_path):
+    _lines(tmp_path / "a.pfw.gz", [1, 2, 3])
+    viewer = TraceViewer(str(tmp_path))
+    scaled = viewer.time_scale(2)
+
+    def rows(v, form):
+        return v.filter(form).select("args.r").collect()["args.r"].to_list()
+
+    every = [0, 1, 2]
+    ph, dur, ts = col("ph"), col("dur"), col("ts")
+    for form, want in (
+        (ph == "X", every),
+        (ph.is_in(["X"]), every),
+        (ph == 1, []),
+        (ph.is_in([1]), []),
+        (~ph.is_in([1]), every),
+        (dur == 5, every),
+        (dur.is_in([5]), every),
+        (dur.is_in([5.0, 7.5]), every),
+        (dur == 10, []),
+        (dur.is_in([10]), []),
+        (dur < 7, every),
+        (ts == 2, [2]),
+        (ts.is_in([2]), [2]),
+        (ts < 2, [0, 1]),
+    ):
+        assert rows(scaled, form) == want
+    # The rows of the plan have the number of the phase and the scaled time.
+    plan = scaled.lazy().select("ph", "dur", "ts", "args.r")
+    assert plan.filter(ph == 1).collect().height == 3
+    assert plan.filter(dur.is_in([10])).collect().height == 3
+    assert plan.filter(dur < 7).collect().height == 0

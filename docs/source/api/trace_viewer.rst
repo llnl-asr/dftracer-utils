@@ -228,6 +228,26 @@ A ``select`` of names after ``group_by`` / ``agg`` projects the aggregated outpu
    * - ``memory_budget(nbytes)`` / ``auto_spill()``
      - Bound in-memory aggregation state, spilling to disk past the budget. ``nbytes`` takes bytes or a unit string.
 
+A filter of the viewer that is pushed to the index reads each record as it is written.
+A filter after ``.lazy()``, and one that filters the plan's rows, reads the columns.
+The two differ in these fields, for ``==``, ``<``, ``is_in`` and every other operator:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 40 40
+
+   * - Field
+     - ``view.filter(...)``
+     - ``view.lazy().filter(...)``
+   * - ``ph``
+     - The value in the record, such as the letter ``"X"``.
+     - The number of the phase, such as ``1``.
+   * - ``ts`` and ``dur``
+     - The number in the record, with no ``time_scale``.
+     - The number after ``time_scale``.
+
+A comparison with NaN or infinity always filters the plan's rows.
+
 Group keys accept the raw event dimensions:
 
 - ``name``, ``cat``, ``pid`` and ``tid``

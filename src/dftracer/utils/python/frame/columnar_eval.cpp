@@ -493,6 +493,10 @@ bool build_expr_from_ast(PyObject* ast, dataframe::Expr* out) {
     return build_expr(ast, out);
 }
 
+bool is_in_series(PyObject* list, dataframe::Series* out) {
+    return py_values_series(list, out);
+}
+
 // udf_lookup(name) -> capsule holding a dataframe::Udf. The capsule keeps the
 // UDF, and so its plugin library, alive for as long as an expression holds it.
 static PyObject* udf_lookup(PyObject* /*self*/, PyObject* arg) {

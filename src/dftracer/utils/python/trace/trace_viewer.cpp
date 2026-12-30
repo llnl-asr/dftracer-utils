@@ -32,6 +32,7 @@
 #include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/agg_helpers.h>
+#include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/dataframe.h>
 #include <dftracer/utils/python/frame/lazyframe.h>
 #include <dftracer/utils/python/plugins/plugin_host.h>
@@ -554,9 +555,10 @@ bool duql_param(PyObject* v, dftracer::utils::duql::LiteralValue& out) {
     } else if (PyFloat_Check(v)) {
         out = PyFloat_AsDouble(v);
     } else if (PyUnicode_Check(v)) {
-        const char* s = as_utf8(v);
+        Py_ssize_t n = 0;
+        const char* s = PyUnicode_AsUTF8AndSize(v, &n);
         if (!s) return false;
-        out = dftracer::utils::dstd::String(s);
+        out = dftracer::utils::dstd::String(s, static_cast<std::size_t>(n));
     } else {
         PyErr_Format(PyExc_TypeError,
                      "a duql parameter must be bool, int, float or str, not %s",
@@ -1358,14 +1360,26 @@ PyObject* duql_in_list_py(PyObject*, PyObject* args) {
         return nullptr;
     const char* field = as_utf8(field_arg);
     if (!field) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::duql::LiteralNode> values;
-    values.reserve(static_cast<std::size_t>(PyList_GET_SIZE(list)));
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i)
-        if (!duql_param(PyList_GET_ITEM(list, i), values.emplace_back().value))
-            return nullptr;
+    dataframe::Series column;
+    if (!python::frame::is_in_series(list, &column)) return nullptr;
+    auto values = trace::internal::literals_of(column);
+    if (!values) {
+        PyErr_SetString(PyExc_TypeError,
+                        "a NaN, an infinity or an integer above the int64 "
+                        "range has no duql literal");
+        return nullptr;
+    }
+    // A record can hold a bool as true or false, which equals no number.
+    for (PyObject* flag : {Py_False, Py_True})
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i)
+            if (PyList_GET_ITEM(list, i) == flag) {
+                values->push_back(
+                    dftracer::utils::duql::detail::literal(flag == Py_True));
+                break;
+            }
     return guard([&]() -> PyObject* {
         const dftracer::utils::dstd::String out =
-            trace::internal::in_list(field, std::move(values), negated != 0)
+            trace::internal::in_list(field, std::move(*values), negated != 0)
                 .to_string();
         return PyUnicode_FromStringAndSize(out.data(),
                                            static_cast<Py_ssize_t>(out.size()));

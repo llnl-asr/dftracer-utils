@@ -54,7 +54,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <limits>
 #include <utility>
 
 namespace dftracer::utils::trace::views {
@@ -250,31 +249,6 @@ dstd::Optional<Pushable> translate_str_pred(
     return dstd::nullopt;
 }
 
-// The integer value set of `values` as int64, for any integer width; nullopt
-// for a non-integer type or a Uint64 the int64 domain cannot hold.
-dstd::Optional<dstd::Vector<std::int64_t>> int_values(
-    const dataframe::Series& column) {
-    const dataframe::Series values =
-        column.is_flat() ? column.share() : column.materialize();
-    const dataframe::TypeId type = values.type();
-    if (!dataframe::is_signed_int_id(type) &&
-        !dataframe::is_unsigned_int_id(type))
-        return dstd::nullopt;
-    if (type == dataframe::TypeId::Uint64) {
-        const std::uint64_t* u = values.data<std::uint64_t>();
-        for (std::int64_t i = 0; i < values.length(); ++i)
-            if (u[i] > static_cast<std::uint64_t>(
-                           std::numeric_limits<std::int64_t>::max()))
-                return dstd::nullopt;
-    }
-    dataframe::Series as64 = values.type() == dataframe::TypeId::Int64
-                                 ? values.share()
-                                 : values.cast(dataframe::TypeId::Int64);
-    if (!as64.valid() || as64.null_count() != 0) return dstd::nullopt;
-    return dstd::Vector<std::int64_t>(
-        as64.data<std::int64_t>(), as64.data<std::int64_t>() + as64.length());
-}
-
 // A `col is_in values` leaf: exact for an integer or String value set.
 dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
                                          dstd::Span<const dstd::String> fnames,
@@ -285,21 +259,12 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
     if (!dataframe::expr_as_col_is_in(e, &ci, &values)) return dstd::nullopt;
     const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
-    if (values.null_count() != 0) return dstd::nullopt;
-    dstd::Vector<duql::LiteralNode> items;
-    items.reserve(static_cast<std::size_t>(values.length()));
-    if (const auto ints = int_values(values)) {
-        for (const std::int64_t v : *ints)
-            items.push_back(duql::detail::literal(v));
-    } else if (values.type() == dataframe::TypeId::String ||
-               values.type() == dataframe::TypeId::LargeString) {
-        for (std::int64_t i = 0; i < values.length(); ++i)
-            items.push_back(duql::detail::literal(values.string_at(i)));
-    } else {
-        return dstd::nullopt;
-    }
-    return Pushable{trace::internal::in_list(*field, std::move(items), negated),
-                    true};
+    // The engine compares with a list of floats as floats, whatever the column.
+    if (dataframe::is_float_id(values.type())) return dstd::nullopt;
+    auto items = trace::internal::literals_of(values);
+    if (!items) return dstd::nullopt;
+    return Pushable{
+        trace::internal::in_list(*field, std::move(*items), negated), true};
 }
 
 // Translate a `col <cmp> scalar` LazyFrame predicate into an index-pushable

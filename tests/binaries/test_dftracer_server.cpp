@@ -436,8 +436,9 @@ struct ServerProcess {
 
         if (pid == 0) {
             ::execl(binary.c_str(), binary.c_str(), data_dir.c_str(), "-p",
-                    port_str.c_str(), "--bind", "127.0.0.1",
-                    "--executor-threads", "2", "--io-threads", "2", nullptr);
+                    port_str.c_str(), "--bind", "127.0.0.1", "--allow-origin",
+                    "https://my.site", "--executor-threads", "2",
+                    "--io-threads", "2", nullptr);
             ::_exit(127);
         }
 
@@ -656,9 +657,14 @@ TEST_CASE("DFTracer Server - start and respond to endpoints") {
     // -- GET / serves the embedded viewer page --
     check_has(checked_response(port, "GET", "/"), "text/html");
 
-    // -- responses carry an open CORS header (for the webview client) --
-    check_has(checked_response(port, "GET", "/api/viz/layers"),
-              "Access-Control-Allow-Origin: *");
+    // -- a VS Code page may read the API, another website may not --
+    check_has(checked_response(port, "GET", "/api/viz/layers", 200,
+                               "Origin: vscode-webview://x\r\n"),
+              "Access-Control-Allow-Origin: vscode-webview://x");
+    checked_response(port, "GET", "/api/viz/layers", 403,
+                     "Origin: https://evil.example\r\n");
+    checked_response(port, "GET", "/api/viz/layers", 200,
+                     "Origin: https://my.site\r\n");
 
     // -- CORS preflight is answered (browsers omit Authorization from it) --
     check_has(checked_response(port, "OPTIONS", "/api/info", 204,

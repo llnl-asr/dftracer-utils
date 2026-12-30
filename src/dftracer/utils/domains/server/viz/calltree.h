@@ -22,7 +22,8 @@ namespace dftracer::utils::domains::server {
 using dataframe::deserialize_flame_arena;
 using dataframe::FlameNode;
 
-// Emit one arena node (and its subtree) as JSON, children sorted by total.
+// Emit one arena node (and its subtree) as JSON, children sorted by total,
+// then by name.
 inline void serialize_flame_node(simdjson::builder::string_builder& sb,
                                  dstd::Vector<FlameNode>& arena,
                                  std::uint32_t idx) {
@@ -37,7 +38,10 @@ inline void serialize_flame_node(simdjson::builder::string_builder& sb,
     sb.append_key_value("count", n.count);
     std::sort(n.children.begin(), n.children.end(),
               [&arena](std::uint32_t a, std::uint32_t b) {
-                  return arena[a].total > arena[b].total;
+                  const FlameNode& x = arena[a];
+                  const FlameNode& y = arena[b];
+                  return x.total != y.total ? x.total > y.total
+                                            : x.name < y.name;
               });
     sb.append_comma();
     sb.escape_and_append_with_quotes("children");

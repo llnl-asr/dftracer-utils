@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/domains/server/http_connection.h>
+#include <dftracer/utils/domains/server/origin_policy.h>
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/signal_handler.h>
 #include <dftracer/utils/domains/server/tcp_listener.h>
@@ -17,6 +18,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 
@@ -40,6 +42,8 @@ class ServerArgParse : public cli::ArgParse {
     dstd::PathView index_dir;
     dstd::StringView bind_addr = "127.0.0.1";
     dstd::StringView auth_token;
+    dstd::Vector<dstd::StringView> allowed_origins;
+    OriginPolicy origins;
     std::uint16_t port = 8080;
     std::size_t checkpoint_size =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
@@ -71,6 +75,14 @@ class ServerArgParse : public cli::ArgParse {
             "Optional access token; when set, every request must supply it "
             "via ?token= or an 'Authorization: Bearer <token>' header");
 
+        parser().option(
+            allowed_origins, {"--allow-origin"},
+            "Also let the web pages of this origin read the server, such as "
+            "https://my.site. One * stands for any text, as in "
+            "'http://localhost:*', and '*' alone allows every page. "
+            "Repeatable. "
+            "Pages of the server itself and VS Code are always allowed");
+
         parser().bytes(
             checkpoint_size, {"--checkpoint-size"},
             "Decompression checkpoint interval for auto-indexing "
@@ -100,6 +112,13 @@ class ServerArgParse : public cli::ArgParse {
 
     dstd::Result<void> post_parse() override {
         timeout_seconds = static_cast<std::uint64_t>(timeout_raw);
+        for (const auto origin : allowed_origins) {
+            auto allowed = origins.allow(origin);
+            if (!allowed) return allowed.error();
+        }
+        origins.allow_machine_names(auth_token.empty() &&
+                                    bind_addr != "127.0.0.1" &&
+                                    bind_addr != "localhost");
         return {};
     }
 };
@@ -152,6 +171,7 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
 
     Router router;
     router.set_auth_token(dstd::String(cli->auth_token));
+    router.set_origin_policy(cli->origins);
     register_trace_api(router, trace_index);
     register_viz_api(router, trace_index);
     register_viz_ui(router);

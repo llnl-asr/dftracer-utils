@@ -62,6 +62,10 @@ Server flags
    * - ``--token``
      - ``""``
      - Access token. When set, every request must present it.
+   * - ``--allow-origin``
+     - (none)
+     - Also let the web pages of this origin read the server. Repeatable, see
+       :ref:`server-web-pages`.
    * - ``--checkpoint-size``
      - build default
      - Decompression checkpoint interval (bytes) for auto-indexing. Smaller
@@ -90,7 +94,31 @@ When you expose it beyond localhost, set an access token:
 
 With ``--token`` set, every request must present the token as a ``?token=<TOKEN>`` query parameter or an ``Authorization: Bearer <TOKEN>`` header.
 Requests without a valid token receive ``401 Unauthorized``.
-Responses carry an open CORS header (``Access-Control-Allow-Origin: *``) so browser and editor webview clients can query the API cross-origin.
+
+.. _server-web-pages:
+
+Web pages that may read the server
+----------------------------------
+
+A web page can read the server only when it is a page of the server itself or a webview of desktop VS Code.
+A page of any other website gets ``403 Forbidden``.
+Tools that are not a browser, such as ``curl`` and Python, send no page address, so only the host name rule below applies to them.
+
+Allow more pages with ``--allow-origin``, once for each origin:
+
+.. code-block:: bash
+
+   dftracer_server ./traces --allow-origin https://my.site
+   dftracer_server ./traces --allow-origin 'http://localhost:*'
+
+An origin is the scheme, the host and the port, with no path.
+One ``*`` in it stands for any text.
+``--allow-origin '*'`` allows every website, so use it only with a token.
+
+Without a token the server also checks the name in the address.
+It answers for an IP address, ``localhost``, the names of the machine and the hosts of ``--allow-origin``, and gives ``403 Forbidden`` for any other name.
+For a reverse proxy, pass its address, such as ``--allow-origin https://proxy.my.site``.
+For VS Code in a browser, pass the address of its webviews.
 
 Walkthrough: create, serve, and query with curl
 -----------------------------------------------
@@ -325,6 +353,9 @@ The server returns standard HTTP status codes with a JSON error body:
      - Invalid query parameter or filter syntax.
    * - ``401 Unauthorized``
      - Missing or invalid token when ``--token`` is set.
+   * - ``403 Forbidden``
+     - A web page or a host name that the server does not allow, see
+       :ref:`server-web-pages`.
    * - ``404 Not Found``
      - Requested file or endpoint does not exist.
    * - ``500 Internal Server Error``

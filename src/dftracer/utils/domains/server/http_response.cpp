@@ -40,11 +40,6 @@ dstd::String HttpResponse::serialize_headers() const {
     out += status_text;
     out += "\r\n";
 
-    // Loopback-bound (and optionally token-gated), so allow any origin: this
-    // lets the VS Code webview, hosted at a vscode-webview:// origin, read the
-    // API cross-origin.
-    out += "Access-Control-Allow-Origin: *\r\n";
-
     for (const auto &[name, value] : headers) {
         out += name;
         out += ": ";
@@ -80,25 +75,28 @@ HttpResponse HttpResponse::ok(dstd::String body, dstd::String content_type) {
                         .body = std::move(body)};
 }
 
-HttpResponse HttpResponse::not_found() {
-    return HttpResponse{.status_code = 404,
-                        .status_text = "Not Found",
+static HttpResponse plain_text(int code, dstd::String status,
+                               dstd::String msg) {
+    return HttpResponse{.status_code = code,
+                        .status_text = std::move(status),
                         .headers = {{"Content-Type", "text/plain"}},
-                        .body = "Not Found"};
+                        .body = std::move(msg)};
+}
+
+HttpResponse HttpResponse::not_found() {
+    return plain_text(404, "Not Found", "Not Found");
+}
+
+HttpResponse HttpResponse::forbidden(dstd::String msg) {
+    return plain_text(403, "Forbidden", std::move(msg));
 }
 
 HttpResponse HttpResponse::bad_request(dstd::String msg) {
-    return HttpResponse{.status_code = 400,
-                        .status_text = "Bad Request",
-                        .headers = {{"Content-Type", "text/plain"}},
-                        .body = std::move(msg)};
+    return plain_text(400, "Bad Request", std::move(msg));
 }
 
 HttpResponse HttpResponse::internal_error(dstd::String msg) {
-    return HttpResponse{.status_code = 500,
-                        .status_text = "Internal Server Error",
-                        .headers = {{"Content-Type", "text/plain"}},
-                        .body = std::move(msg)};
+    return plain_text(500, "Internal Server Error", std::move(msg));
 }
 
 HttpResponse HttpResponse::from_error(const dstd::Error &error) {

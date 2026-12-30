@@ -19,6 +19,21 @@
 
 namespace dftracer::utils::domains::server {
 
+namespace {
+
+// One send may take only a part of the bytes, so it repeats until all are out.
+coro::CoroTask<bool> send_all(int fd, dstd::StringView bytes) {
+    while (!bytes.empty()) {
+        const ssize_t sent =
+            co_await runtime::io::send(fd, bytes.data(), bytes.size(), 0);
+        if (sent <= 0) co_return false;
+        bytes.remove_prefix(static_cast<std::size_t>(sent));
+    }
+    co_return true;
+}
+
+}  // namespace
+
 coro::CoroTask<void> handle_connection(int client_fd,
                                        struct sockaddr_in /*addr*/,
                                        Router& router) {
@@ -48,8 +63,7 @@ coro::CoroTask<void> handle_connection(int client_fd,
                 // Buffer full but still no complete request.
                 auto resp = HttpResponse::bad_request("Request too large");
                 auto out = resp.serialize();
-                co_await runtime::io::send(client_fd, out.data(), out.size(),
-                                           0);
+                co_await send_all(client_fd, out);
                 break;
             }
             continue;
@@ -57,7 +71,7 @@ coro::CoroTask<void> handle_connection(int client_fd,
         if (parsed < 0) {
             auto resp = HttpResponse::bad_request("Malformed HTTP request");
             auto out = resp.serialize();
-            co_await runtime::io::send(client_fd, out.data(), out.size(), 0);
+            co_await send_all(client_fd, out);
             break;
         }
 
@@ -76,11 +90,8 @@ coro::CoroTask<void> handle_connection(int client_fd,
         HttpResponse resp = co_await router.handle(req);
         if (resp.is_streaming()) {
             auto hdrs = resp.serialize_headers();
-            auto hdr_rc = co_await runtime::io::send(client_fd, hdrs.data(),
-                                                     hdrs.size(), 0);
-            if (hdr_rc < 0) goto stream_done;
-
-            {
+            bool sent = co_await send_all(client_fd, hdrs);
+            if (sent) {
                 static constexpr char NEWLINE_CH = '\n';
                 static constexpr char crlf[] = "\r\n";
                 char hex[24];
@@ -115,16 +126,20 @@ coro::CoroTask<void> handle_connection(int client_fd,
                     if (rc < 0) {
                         DFTRACER_UTILS_LOG_ERROR(
                             "Streaming write failed; closing connection");
-                        token.cancel();
-                        goto stream_done;
+                        sent = false;
+                        break;
                     }
                 }
             }
-            co_await runtime::io::send(client_fd, "0\r\n\r\n", 5, 0);
-        stream_done:;
+            if (sent) sent = co_await send_all(client_fd, "0\r\n\r\n");
+            if (!sent) {
+                token.cancel();
+                break;
+            }
         } else {
             auto out = resp.serialize();
-            co_await runtime::io::send(client_fd, out.data(), out.size(), 0);
+            const bool sent = co_await send_all(client_fd, out);
+            if (!sent) break;
         }
 
         // Decide before the shift: req holds views into buf.

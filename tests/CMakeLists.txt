@@ -704,6 +704,7 @@ set(TEST_CPP_SOURCES
     # Server unit tests
     domains/server/test_http_parser.cpp
     domains/server/test_http_response.cpp
+    domains/server/test_origin_policy.cpp
     domains/server/test_http_request.cpp
     domains/server/test_query_params.cpp
     domains/server/test_trace_index.cpp

@@ -1198,7 +1198,16 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         std::sort(summary->columns.begin(), summary->columns.end());
     }
 
-    // Merge the per-worker Analyze aggregates and sort each by total desc.
+    // By total desc, then by key, so equal totals keep one order.
+    auto sort_rows = [](dstd::Vector<VizSummary::GroupRow>& rows) {
+        std::sort(rows.begin(), rows.end(),
+                  [](const VizSummary::GroupRow& lhs,
+                     const VizSummary::GroupRow& rhs) {
+                      return lhs.total != rhs.total ? lhs.total > rhs.total
+                                                    : lhs.key < rhs.key;
+                  });
+    };
+    // Merge the per-worker Analyze aggregates.
     auto finalize_group = [](dstd::Vector<NameMap>& parts) {
         NameMap merged;
         for (auto& p : parts) {
@@ -1215,11 +1224,6 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         for (auto& kv : merged)
             rows.push_back({dstd::String(kv.first), kv.second.count,
                             kv.second.total, kv.second.min, kv.second.max});
-        std::sort(rows.begin(), rows.end(),
-                  [](const VizSummary::GroupRow& lhs,
-                     const VizSummary::GroupRow& rhs) {
-                      return lhs.total > rhs.total;
-                  });
         return rows;
     };
     summary->by_name = finalize_group(b.g_name);
@@ -1235,6 +1239,9 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         auto it = fh.find(r.key);
         if (it != fh.end()) r.key = it->second;
     }
+    for (auto* rows : {&summary->by_name, &summary->by_cat, &summary->by_pid,
+                       &summary->by_fhash})
+        sort_rows(*rows);
     summary->total_files = fh.size();
 
     {

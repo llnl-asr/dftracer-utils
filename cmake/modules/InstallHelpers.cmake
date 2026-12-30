@@ -29,11 +29,15 @@ function(create_pkgconfig_file)
 
   # Generate pkg-config file content
   set(PC_CONTENT "")
-  string(APPEND PC_CONTENT "prefix=${CMAKE_INSTALL_PREFIX}\n")
+  foreach(dir PREFIX FULL_INCLUDEDIR)
+    file(RELATIVE_PATH PC_${dir} "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig"
+         "${CMAKE_INSTALL_${dir}}")
+    string(REGEX REPLACE "/$" "" PC_${dir} "${PC_${dir}}")
+  endforeach()
+  string(APPEND PC_CONTENT "prefix=\${pcfiledir}/${PC_PREFIX}\n")
   string(APPEND PC_CONTENT "exec_prefix=\${prefix}\n")
-  string(APPEND PC_CONTENT "libdir=\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}\n")
-  string(APPEND PC_CONTENT
-         "includedir=\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}\n")
+  string(APPEND PC_CONTENT "libdir=\${pcfiledir}/..\n")
+  string(APPEND PC_CONTENT "includedir=\${pcfiledir}/${PC_FULL_INCLUDEDIR}\n")
   string(APPEND PC_CONTENT "\n")
   string(APPEND PC_CONTENT "Name: ${PKG_NAME}\n")
   string(APPEND PC_CONTENT "Description: ${PKG_DESCRIPTION}\n")

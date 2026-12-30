@@ -42,7 +42,7 @@ The shape
 3. Execute the session once. Every branch resolves together; then read each
    handle.
 
-In C++, a handle read before execution throws, because the value is not there yet.
+In C++, a handle read before execution ends the process, because the value is not there yet.
 In Python, the first ``handle.result()`` executes the session.
 A plan added after the session has executed is an error.
 Python raises ``RuntimeError``, and C++ ends the process.
@@ -131,13 +131,13 @@ view with ``collect()`` (each call returns a ``Deferred<T>`` handle). Then
            .call_tree({"pid", "tid"});
    auto tree = run.collect(tree_plan);
 
-   run.execute().get();          // the single shared scan
+   run.execute().get().value();  // the single shared scan
 
    const df::DataFrame& cat_df = *by_cat;   // Deferred<T>::get() / operator* / ->
    std::size_t total  = small->n;
    const df::DataFrame& tree_df = *tree;
 
-Reading a ``Deferred`` before ``execute()`` resolves it throws.
+Reading a ``Deferred`` before ``execute()`` resolves it ends the process.
 
 Combining two branches: join and compare
 ----------------------------------------

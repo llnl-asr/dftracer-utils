@@ -28,8 +28,6 @@
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/fileio/compress/zero_run.h>
-#include <dftracer/utils/fileio/compress/zng_stream.h>
 #include <dftracer/utils/fileio/hash/hasher_utility.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -40,6 +38,7 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/record_schema_yaml.h>
 #include <dftracer/utils/trace/index/source.h>
+#include <dftracer/utils/trace/internal/head_lines.h>
 #include <fcntl.h>
 #include <simdjson.h>
 #include <sys/stat.h>
@@ -49,7 +48,6 @@
 #include <array>
 #include <cerrno>
 #include <cstdlib>
-#include <limits>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -59,116 +57,8 @@ namespace dftracer::utils::trace::index {
 
 namespace {
 
-constexpr std::size_t CHUNK = 64 * 1024;
-// Detection stops starting new lines past this many bytes of text.
-constexpr std::size_t MAX_TEXT = 16u * 1024 * 1024;
-// A longer line ends detection; no sample record is this large.
-constexpr std::size_t MAX_RECORD = 256u * 1024 * 1024;
-
-// Feeds `emit` the lines from the start of a gzip or plain file, the last one
-// without its newline too, until it returns false or MAX_TEXT bytes were
-// read.
-template <typename Emit>
-dstd::Result<void> for_each_head_line(const dstd::File& file,
-                                      dstd::StringView path, Emit&& emit) {
-    dstd::Vector<char> comp(CHUNK);
-    std::uint64_t offset = 0;
-    // Returns the byte count, 0 at the end and -1 on error.
-    auto read_chunk = [&](std::size_t n) -> ssize_t {
-        const auto got = file.read_at(
-            offset, dstd::Span<std::uint8_t>(
-                        reinterpret_cast<std::uint8_t*>(comp.data()), n));
-        if (!got) return -1;
-        offset += *got;
-        return static_cast<ssize_t>(*got);
-    };
-    const auto opens_gzip = [&] {
-        return read_chunk(2) == 2 &&
-               static_cast<unsigned char>(comp[0]) == 0x1f &&
-               static_cast<unsigned char>(comp[1]) == 0x8b;
-    };
-    std::uint64_t start = 0;
-    bool gz = opens_gzip();
-    if (!gz && comp[0] == 0) {
-        DFTRACER_UTILS_TRY(
-            start, fileio::compress::skip_zeros(
-                       file, 0, std::numeric_limits<std::uint64_t>::max()));
-        offset = start;
-        gz = opens_gzip();
-    }
-    offset = gz ? start : 0;
-    dstd::String text;
-    std::size_t consumed = 0;
-    bool done = false;
-    auto feed = [&](dstd::StringView data) {
-        // The text held from before has no newline.
-        const std::size_t from = text.size();
-        text.append(data);
-        std::size_t pos = 0;
-        for (;;) {
-            const auto nl = text.find('\n', std::max(pos, from));
-            if (nl == dstd::String::npos) break;
-            consumed += nl + 1 - pos;
-            if (!emit(dstd::StringView(text).substr(pos, nl - pos)) ||
-                consumed >= MAX_TEXT) {
-                done = true;
-                return;
-            }
-            pos = nl + 1;
-        }
-        text.erase(0, pos);
-        if (text.size() > MAX_RECORD) done = true;
-    };
-    if (!gz) {
-        for (ssize_t got; !done && (got = read_chunk(CHUNK)) > 0;)
-            feed(dstd::StringView(comp.data(), static_cast<std::size_t>(got)));
-    } else {
-        zng_stream zs{};
-        // Concatenated members decode as one stream (inflateReset at each
-        // member end).
-        if (fileio::compress::open_inflate_stream(zs, 16 + MAX_WBITS) != Z_OK)
-            return common::make_error<"cannot inflate trace: {}">(
-                common::ErrorCode::Io, path);
-        dstd::Vector<char> out(CHUNK);
-        bool eof = false;
-        bool is_between_members = false;
-        while (!done) {
-            if (zs.avail_in == 0 && !eof) {
-                const ssize_t got = read_chunk(CHUNK);
-                eof = got <= 0;
-                zs.next_in = reinterpret_cast<const std::uint8_t*>(comp.data());
-                zs.avail_in = eof ? 0 : static_cast<std::uint32_t>(got);
-            }
-            if (is_between_members) {
-                const std::size_t zeros = fileio::compress::leading_zeros(
-                    dstd::Span<const std::uint8_t>(zs.next_in, zs.avail_in));
-                zs.next_in += zeros;
-                zs.avail_in -= static_cast<std::uint32_t>(zeros);
-                if (zs.avail_in == 0 && !eof) continue;
-                is_between_members = false;
-            }
-            zs.next_out = reinterpret_cast<std::uint8_t*>(out.data());
-            zs.avail_out = static_cast<std::uint32_t>(out.size());
-            const int rc = fileio::compress::run_inflate_stream(zs, Z_NO_FLUSH);
-            const std::size_t got = out.size() - zs.avail_out;
-            feed(dstd::StringView(out.data(), got));
-            if (rc == Z_STREAM_END) {
-                if ((eof && zs.avail_in == 0) ||
-                    fileio::compress::reset_inflate_stream(zs) != Z_OK)
-                    break;
-                is_between_members = true;
-            } else if ((rc != Z_OK && rc != Z_BUF_ERROR) ||
-                       (eof && zs.avail_in == 0 && got == 0)) {
-                break;
-            }
-        }
-        fileio::compress::close_inflate_stream(zs);
-    }
-    if (!done && !text.empty()) emit(dstd::StringView(text));
-    return {};
-}
-
 constexpr std::size_t NO_COND = static_cast<std::size_t>(-1);
+constexpr std::size_t MAX_HEAD_TEXT = 16u * 1024 * 1024;
 
 struct SchemaCond {
     dstd::String text;
@@ -1165,9 +1055,9 @@ dstd::Result<SchemaDetection> explain_file_schema(dstd::PathView file_path,
         return *hit;
     const auto plan = (*reg)->plan();
     Detector d(plan);
-    if (auto read = for_each_head_line(
-            file, file_path,
-            [&](dstd::StringView line) { return d.add(line); });
+    if (auto read = trace::internal::for_each_head_line(
+            file, file_path, [&](dstd::StringView line) { return d.add(line); },
+            MAX_HEAD_TEXT);
         !read)
         return read.error();
     SchemaDetection out = d.finish();

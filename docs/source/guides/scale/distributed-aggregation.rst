@@ -46,6 +46,7 @@ No rank rescans the trace files to produce the combined result.
 
          #include <dftracer/utils/trace/views/view.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::trace::views;
 
          // Each rank builds the same group_by/agg plan over its own shard of
@@ -55,19 +56,19 @@ No rank rescans the trace files to produce the combined result.
                                 .agg({{AggOp::Count, "", "count"},
                                       {AggOp::Sum, "dur", "sum_dur"}});
 
-         dftracer::utils::dataframe::LazyResult<std::string> partial_plan =
+         dftracer::utils::dataframe::LazyResult<dstd::String> partial_plan =
              shard_view.aggregate_partial();
-         std::string partial = partial_plan.collect().get();
+         dstd::String partial = partial_plan.collect().get().value();
          // send `partial` to the coordinator over your transport (MPI, etc.)
 
          // On the coordinator, once every rank's partial has arrived:
-         std::vector<std::string_view> partials = /* gathered from every rank */;
+         dstd::Vector<dstd::StringView> partials = /* gathered from every rank */;
          View merger = View::from_files(my_rank_files)   // same plan shape
                            .group_by({GroupKey::name()})
                            .agg({{AggOp::Count, "", "count"},
                                  {AggOp::Sum, "dur", "sum_dur"}});
          dftracer::utils::dataframe::DataFrame table =
-             merger.merge_partials(partials);
+             merger.merge_partials(partials).value();
 
       For the streamed counter-trace form, merge into an ``ExportSink`` instead.
       ``ExportSink`` is abstract with a single ``write(std::string_view)``
@@ -82,7 +83,7 @@ No rank rescans the trace files to produce the combined result.
              void write(std::string_view chunk) override { data.append(chunk); }
          };
          StringSink sink;
-         ExportStats stats = merger.merge_counter_partials(partials, sink);
+         ExportStats stats = merger.merge_counter_partials(partials, sink).value();
 
    .. tab-item:: Python
 
@@ -135,10 +136,10 @@ instead of a plain in-memory merge:
                       .group_by({GroupKey::name()})
                       .agg({{AggOp::Count, "", "count"}});
 
-         if (auto cached = v.reconstruct_if_cached()) {
+         if (auto cached = v.reconstruct_if_cached().value()) {
              use(*cached);          // served from the rollup, no scan
          } else {
-             v.materialize_partials(partials).get();   // coordinator only
+             v.materialize_partials(partials).get().value();   // coordinator only
          }
 
    .. tab-item:: Python

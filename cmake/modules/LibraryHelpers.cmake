@@ -4,6 +4,7 @@
 
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
+include(${CMAKE_CURRENT_LIST_DIR}/InstallHelpers.cmake)
 
 # Version, output location, Mach-O versions and undefined-symbol check of a
 # shared library target.
@@ -371,6 +372,7 @@ function(create_library)
   # here as INTERFACE.
   macro(setup_variant_target TARGET_NAME VARIANT)
     set_target_properties(${TARGET_NAME} PROPERTIES LINKER_LANGUAGE CXX)
+    target_compile_features(${TARGET_NAME} INTERFACE cxx_std_20)
 
     if(LIB_PUBLIC_LINK_LIBRARIES)
       target_link_libraries(${TARGET_NAME} PUBLIC ${LIB_PUBLIC_LINK_LIBRARIES})
@@ -659,42 +661,23 @@ function(_create_library_package_configs)
   # ============================================================================
   # Create pkg-config file
   # ============================================================================
-  set(PC_CONTENT "")
-  string(APPEND PC_CONTENT "prefix=${CMAKE_INSTALL_PREFIX}\n")
-  string(APPEND PC_CONTENT "exec_prefix=\${prefix}\n")
-  string(APPEND PC_CONTENT "libdir=\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}\n")
-  string(APPEND PC_CONTENT
-         "includedir=\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}\n\n")
-  string(APPEND PC_CONTENT "Name: ${PKG_NAME}\n")
-  string(APPEND PC_CONTENT "Description: ${PKG_DESCRIPTION}\n")
-  string(APPEND PC_CONTENT "Version: ${PKG_VERSION}\n")
-
-  if(PKG_URL)
-    string(APPEND PC_CONTENT "URL: ${PKG_URL}\n")
-  endif()
-
-  if(PKG_PKG_CONFIG_REQUIRES)
-    string(APPEND PC_CONTENT "Requires: ${PKG_PKG_CONFIG_REQUIRES}\n")
-  endif()
-
-  # pkg-config 0.29 prints Libs.private before Libs, so an archive that reads
-  # once needs the library named first here too.
-  if(PKG_PKG_CONFIG_LIBS_PRIVATE)
-    string(APPEND PC_CONTENT
-           "Libs.private: -l${PKG_OUTPUT_NAME} ${PKG_PKG_CONFIG_LIBS_PRIVATE}\n")
-  endif()
-
-  if(PKG_PKG_CONFIG_CFLAGS_PRIVATE)
-    string(APPEND PC_CONTENT
-           "Cflags.private: ${PKG_PKG_CONFIG_CFLAGS_PRIVATE}\n")
-  endif()
-
-  string(APPEND PC_CONTENT "Libs: -L\${libdir} -l${PKG_OUTPUT_NAME}\n")
-  string(APPEND PC_CONTENT "Cflags: -I\${includedir}\n")
-
-  set(PC_FILE "${CMAKE_CURRENT_BINARY_DIR}/${PKG_NAME}.pc")
-  file(WRITE ${PC_FILE} ${PC_CONTENT})
-  install(FILES ${PC_FILE} DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+  create_pkgconfig_file(
+    TARGET
+    ${PKG_OUTPUT_NAME}
+    NAME
+    ${PKG_NAME}
+    VERSION
+    ${PKG_VERSION}
+    DESCRIPTION
+    ${PKG_DESCRIPTION}
+    URL
+    ${PKG_URL}
+    REQUIRES
+    ${PKG_PKG_CONFIG_REQUIRES}
+    LIBS_PRIVATE
+    ${PKG_PKG_CONFIG_LIBS_PRIVATE}
+    CFLAGS_PRIVATE
+    ${PKG_PKG_CONFIG_CFLAGS_PRIVATE})
 
   # ============================================================================
   # Create CMake config file programmatically

@@ -297,7 +297,7 @@ result frames equi-join on the shared group key.
                          .agg({{AggOp::Count, "", "n"}});
 
          LazyFrame plan = base.lazy().join(vary.lazy(), {"cat"}, JoinHow::Outer);
-         DataFrame joined = plan.collect().get();
+         DataFrame joined = plan.collect().get().value();
 
    .. tab-item:: Python
 

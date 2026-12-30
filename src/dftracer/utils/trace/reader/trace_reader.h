@@ -17,7 +17,6 @@
 #include <dftracer/utils/json/parser.h>
 #include <dftracer/utils/trace/reader/internal/reader.h>
 #include <dftracer/utils/trace/reader/internal/stream_type.h>
-#include <dftracer/utils/trace/time_metric.h>
 
 #include <atomic>
 #include <cstddef>
@@ -107,13 +106,6 @@ class TraceReader {
     /// Read raw byte chunks.
     coro::AsyncGenerator<dstd::Result<dstd::Span<const char>>> read_raw(
         ReadConfig config = {});
-
-    /// Resolve the file's native time unit from its leading `CM` time_metric
-    /// metadata by scanning up to `max_lines` header lines. Returns US when no
-    /// `CM` is declared. Independent of any query filter. Gives the error of a
-    /// failed read.
-    coro::CoroTask<dstd::Result<trace::TimeMetric>> read_time_metric(
-        std::size_t max_lines = 256);
 
     /// True if a `.dftindex` database was found at construction time.
     bool has_index() const;

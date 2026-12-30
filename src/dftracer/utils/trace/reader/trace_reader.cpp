@@ -35,7 +35,6 @@
 #include <dftracer/utils/trace/reader/internal/stream_type.h>
 #include <dftracer/utils/trace/reader/internal/trace_reader_shared.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
-#include <dftracer/utils/trace/time_metric_event.h>
 #include <simdjson.h>
 
 #include <algorithm>
@@ -594,37 +593,6 @@ dstd::Result<void> TraceReader::ensure_metadata_cached() {
     }
     metadata_cached_ = true;
     return {};
-}
-
-coro::CoroTask<dstd::Result<trace::TimeMetric>> TraceReader::read_time_metric(
-    std::size_t max_lines) {
-    using trace::DFTracerEvent;
-    using trace::TimeMetric;
-
-    ReadConfig probe;
-    probe.end_line = max_lines;
-    auto gen = read_lines(probe);
-    dftracer::utils::json::RecordParser parser;
-    TimeMetric metric = TimeMetric::Us;
-    for (;;) {
-        auto line_opt = co_await gen.next();
-        if (!line_opt) break;
-        if (!line_opt->has_value()) co_return line_opt->error();
-        const Line& line = **line_opt;
-        dstd::StringView trimmed;
-        if (!json::trim_and_validate_with_comma(line.content, trimmed))
-            continue;
-        auto doc = parser.parse(trimmed.data(), trimmed.size());
-        if (doc.error()) doc = json::parse_refused(parser, trimmed);
-        if (doc.error()) continue;
-        DFTracerEvent event;
-        if (!DFTracerEvent::parse(json::JsonValue(doc.value_unsafe()), event))
-            continue;
-        if (trace::extract_time_metric(event, metric)) break;
-        // CM precedes timeline events; stop once past the metadata header.
-        if (event.is_event()) break;
-    }
-    co_return metric;
 }
 
 dstd::Result<std::size_t> TraceReader::max_bytes() {

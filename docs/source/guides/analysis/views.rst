@@ -30,7 +30,7 @@ They return a new view and do no I/O until a terminal runs.
 Creating a view is the exception.
 ``from_file``, ``from_files`` and ``from_directory`` check each file's index (mtime, size and checkpoint size) and rebuild a stale one.
 So the view never reads an outdated index.
-If the rebuild fails, the call throws an error that names the file.
+If the rebuild fails, the error names the file.
 
 ``.record_schema(id)`` reads the files as another registered record schema instead of the one detected from them.
 
@@ -73,8 +73,8 @@ If the rebuild fails, the call throws an error that names the file.
 
 ``filter`` and ``fold`` accept the unified ``F`` expression
 (``<dftracer/utils/dataframe/field.h>``) or a ``Query`` built from a duql
-string. A predicate that mixes in value ops is not pushable, so ``filter``
-throws. Plugins use the predicate-only ``duql::F``. See :doc:`../core/duql` for
+string. A predicate that mixes in value ops is not pushable, so a terminal
+of the filtered view gives an error. Plugins use the predicate-only ``duql::F``. See :doc:`../core/duql` for
 the builder surface.
 
 These builders shape the rows.
@@ -156,8 +156,9 @@ terminal that runs everything built so far is ``.collect()``:
                        .group_by({GroupKey::name()})
                        .agg({{AggOp::Count, "", "count"},
                              {AggOp::Sum, "dur", "sum_dur"}})
-                       .collect()      // coro::CoroTask<DataFrame>
-                       .get();         // block until done (non-coroutine caller)
+                       .collect()      // coro::CoroTask<dstd::Result<DataFrame>>
+                       .get()          // block until done (non-coroutine caller)
+                       .value();       // the table, or end with the error
 
    .. tab-item:: Python
 
@@ -281,7 +282,8 @@ Example of ``sink_counters``:
        .group_by({GroupKey::name()})
        .agg_numeric_args()
        .sink_counters(sink)
-       .get();
+       .get()
+       .value();
 
 In Python, two terminals write files, and both return a ``SinkSummary``:
 
@@ -304,7 +306,7 @@ These folds read raw events, so the view may carry only event filters and trace 
 - A trailing ``head(n)`` (or the ``limit`` argument) caps the scan between batches, so the last batch may carry more than ``n`` events.
   The same cap applies to ``branch()`` and ``flamegraph_partial()``.
 - ``call_tree()``, ``flamegraph()`` and ``containment()`` reject a ``head``.
-- Any other op before these terminals (a sort, a ``with_column``, an aggregation) throws ``INVALID_ARGUMENT`` naming it.
+- Any other op before these terminals (a sort, a ``with_column``, an aggregation) is an ``INVALID_ARGUMENT`` error that names it.
 
 Sharing one scan: sessions
 -------------------------------
@@ -317,7 +319,7 @@ In C++, ``View::session()`` returns a ``TraceSession``:
 1. Register each plan with ``collect()``, which returns a ``Deferred<T>`` handle.
 2. Call ``execute()``.
 
-Reading a ``Deferred`` before ``execute()`` throws.
+Reading a ``Deferred`` before ``execute()`` ends the process.
 A fold with its own per-event accumulator, or a join of two branches, goes through ``View::branch()``.
 
 From Python the same fused scan is ``TraceViewer.session()``.
@@ -341,7 +343,7 @@ A view of a part of the rows, after ``.head`` or a skip, is refused with an erro
 A Dask save waits for another save of the same view, but on a file system with no file locks it cannot, so save a view from one process at a time there.
 A trace with a hole that changed in the last seconds is refused with an error, because a writer can still fill the hole.
 A save that cannot make the folder of the view or open its lock is an error, and one that meets another save of the same view leaves the work to that one.
-``.materialize`` returns a ``coro::CoroTask<ExportStats>``.
+``.materialize`` returns a ``coro::CoroTask<dstd::Result<ExportStats>>``.
 ``co_await`` it, or call ``.get()`` outside a coroutine.
 
 A row view is its own index root under ``<dir>/.dftindex/views/``.
@@ -385,24 +387,27 @@ Either way it is the folder that ``materialize()`` fills, and ``materialize()`` 
    // Coordinator: full file set, same query plan every rank will export.
    View coordinator =
        View::from_files(all_files).filter(q).saved_records();
-   std::string mv_dir = coordinator.materialize_dir();   // shared directory
+   dstd::Path mv_dir = coordinator.materialize_dir().value();  // shared directory
+   auto shard_dir = [&](int rank) {
+       return mv_dir / "parts" / dstd::fmt<"shard-{}">(rank);
+   };
 
    // Each rank (files_for_rank is that rank's slice of all_files):
    View::from_files(files_for_rank)
        .filter(q)
        .saved_records()
        .sink_trace(TraceWriteOptions{
-           .output_path = mv_dir + "/parts/shard-" + std::to_string(rank) +
-                          "/part.pfw.gz",
+           .output_path = shard_dir(rank) / "part.pfw.gz",
            .build_index = true,
        })
-       .get();
+       .get()
+       .value();
 
    // Coordinator, after every rank has finished exporting:
-   dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> written;
+   dstd::Vector<dstd::Path> written;
    for (int rank = 0; rank < rank_count; ++rank)
-       written.emplace_back(mv_dir + "/parts/shard-" + std::to_string(rank));
-   coordinator.register_materialized(mv_dir, written);
+       written.push_back(shard_dir(rank));
+   coordinator.register_materialized(mv_dir, written).value();
 
 In Python the same steps are ``TraceViewer.materialize_dir()``,
 ``TraceViewer.sink_trace(path)`` and

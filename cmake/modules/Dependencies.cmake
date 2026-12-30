@@ -613,7 +613,8 @@ function(need_nanoarrow)
       target_link_libraries(nanoarrow_static PRIVATE zstd::libzstd_static)
       set_target_properties(
         nanoarrow_static
-        PROPERTIES VERSION ${PROJECT_VERSION}
+        PROPERTIES POSITION_INDEPENDENT_CODE ON
+                   VERSION ${PROJECT_VERSION}
                    SOVERSION ${NANOARROW_SOVERSION}
                    OUTPUT_NAME nanoarrow
                    ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)

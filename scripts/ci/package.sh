@@ -30,8 +30,10 @@ cmake --preset release -B "${build}" \
 	-DDFTRACER_UTILS_DEPS_BUILD_TYPE=Release \
 	-DDFTRACER_UTILS_TESTS=OFF \
 	-DCMAKE_INSTALL_PREFIX="${prefix}" \
+	-DCMAKE_INSTALL_LIBDIR=lib \
 	${launcher[@]+"${launcher[@]}"}
 cmake --build "${build}"
 cmake --install "${build}"
 tar -czf "${out}" -C "${prefix}" .
+"${root}/scripts/ci/check_package.sh" "${out}" "shared;static"
 echo "packed ${out} ($(du -h "${out}" | cut -f1))"

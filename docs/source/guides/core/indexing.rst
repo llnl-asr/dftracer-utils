@@ -105,8 +105,8 @@ build does nothing, so you can call it at the top of every script.
          // Args fields indexed by name, besides the automatic ones.
          options.bloom->fields = {"io.off"};
 
-         Indexer indexer = Indexer::open({"trace.pfw.gz"}, options);
-         IndexStatus status = indexer.build();  // blocks on the default runtime
+         Indexer indexer = Indexer::open({"trace.pfw.gz"}, options).value();
+         IndexStatus status = indexer.build().value();  // blocks on the default runtime
          // status.indexed is 0 when every file was already fresh.
 
       ``build`` skips fresh files, so it is idempotent like the Python and CLI
@@ -228,8 +228,9 @@ index as a byproduct, for any record schema:
          View view = View::from_directory(dstd::Path("traces/")).get().value();
          auto df = view.group_by({GroupKey::cat()})
                        .agg({AggSpec(AggOp::Count)})
-                       .collect()   // -> coro::CoroTask<DataFrame>
-                       .get();
+                       .collect()   // -> coro::CoroTask<dstd::Result<DataFrame>>
+                       .get()
+                       .value();
 
 This bootstrap only fires for that clean-first-touch case. Once an index
 exists, every View checks it when the View is created.
@@ -301,16 +302,17 @@ The default is all four.
 
          IndexerOptions options;
          options.extensions = {"zonemap", "bloom", "postings"};
-         Indexer indexer = Indexer::open({"traces/"}, options);
-         indexer.build();
+         Indexer indexer = Indexer::open({"traces/"}, options).value();
+         indexer.build().value();
 
-         for (const FileExplain& f : indexer.explain(R"(name == "read")"))
+         const auto files = indexer.explain(R"(name == "read")").value();
+         for (const FileExplain& f : files)
              for (const ExtensionPrune& e : f.extensions)
                  std::printf("%s: %s rules out %zu chunks\n", f.path.c_str(),
                              e.name.c_str(), e.removed.size());
 
-         indexer.rebuild_extension("bloom");
-         std::string json = to_json(indexer.manifest());
+         indexer.rebuild_extension("bloom").value();
+         dstd::String json = to_json(indexer.manifest().value());
 
    .. tab-item:: CLI
 
@@ -365,8 +367,8 @@ A path that is only ever compared keeps ranges and no bloom filter:
 
          IndexerOptions options;
          options.summaries = {{"args.fhash", {"bloom"}}, {"size", {"zonemap"}}};
-         Indexer indexer = Indexer::open({"traces/"}, options);
-         indexer.build();
+         Indexer indexer = Indexer::open({"traces/"}, options).value();
+         indexer.build().value();
 
 A path is named as in a filter (``size``, ``args.size`` or a nested ``io.size``).
 A path that is not a fixed field is indexed by name like a ``BloomConfig.fields`` entry.
@@ -434,9 +436,9 @@ chunks. Detection is per file; set the schema to skip it or to override it:
 
          IndexerOptions options;
          options.schema = "generic";  // empty detects each file's
-         Indexer indexer = Indexer::open({"requests.ndjson.gz"}, options);
-         indexer.build();
-         std::string schema = indexer.files().front().schema;
+         Indexer indexer = Indexer::open({"requests.ndjson.gz"}, options).value();
+         indexer.build().value();
+         dstd::String schema = indexer.files().value().front().schema;
 
    .. tab-item:: CLI
 
@@ -607,7 +609,7 @@ budget; a build that spills is slower. See
 
          IndexerOptions options;
          options.memory_budget = 2ULL << 30;
-         Indexer::open({"traces/"}, options).build();
+         Indexer::open({"traces/"}, options).value().build().value();
 
    .. tab-item:: CLI
 

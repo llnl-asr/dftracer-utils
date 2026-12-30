@@ -441,6 +441,7 @@ set(DFTRACER_UTILS_TRACE_SOURCES
     ${DFTRACER_UTILS_INDEX_SOURCES}
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/metadata_collector_utility.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/reader/indexed_file_reader_utility.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/internal/head_lines.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/internal/index_root.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/internal/utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/event.cpp
@@ -2651,6 +2652,21 @@ if(DFTRACER_UTILS_PREFERRED_TYPE)
     string(APPEND UNIFIED_CONFIG_CONTENT "  endif()\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "endif()\n\n")
   endif()
+
+  string(
+    APPEND
+    UNIFIED_CONFIG_CONTENT
+    [[
+# dftracer::utils: shared, or static when that is the only one
+if(NOT TARGET dftracer::utils)
+  if(TARGET dftracer_utils::dftracer_utils_shared)
+    add_library(dftracer::utils ALIAS dftracer_utils::dftracer_utils_shared)
+  elseif(TARGET dftracer_utils::dftracer_utils_static)
+    add_library(dftracer::utils ALIAS dftracer_utils::dftracer_utils_static)
+  endif()
+endif()
+
+]])
 
   string(APPEND UNIFIED_CONFIG_CONTENT
          "check_required_components(dftracer_utils)\n")

@@ -60,7 +60,7 @@ Start from a field, compare it, and combine.
          auto df = View::from_file(dstd::Path("trace.pfw.gz"))
                        .filter((F("cat") == "POSIX") && (F("dur") > 1000))
                        .group_by({}).agg({{AggOp::Count, "", "n"}})
-                       .collect().get();
+                       .collect().get().value();
          // Or a duql string directly: View::from_file(...).duql(str)
 
          // The same F builds a value column, evaluated in memory on a
@@ -70,7 +70,7 @@ Start from a field, compare it, and combine.
          Series mask = (F("dur") > 1000).apply(frame);   // a comparison is a mask
 
          // A predicate that mixes in value ops cannot push down, so
-         // View::filter throws. Evaluate it with .apply() instead:
+         // collect() on the filtered view fails. Evaluate it with .apply() instead:
          Series m2 = ((F("a") + F("b")) > 3).apply(frame);
 
       Plugins link the duql layer only and use ``duql::F``

@@ -16,9 +16,10 @@ add_subdirectory(memory)
 
 find_package(dftracer_utils_duql REQUIRED)
 find_package(dftracer_utils REQUIRED)
+find_package(dftracer_utils_arrow REQUIRED)
 
-# One program per package and variant that the installed tree has.
-foreach(variant shared static)
+# One program per package and requested variant.
+foreach(variant ${VARIANTS})
   if(TARGET dftracer_utils_duql::${variant})
     add_executable(filter_consumer_${variant} filter_consumer.cpp)
     target_link_libraries(filter_consumer_${variant}
@@ -28,5 +29,11 @@ foreach(variant shared static)
     add_executable(bundle_consumer_${variant} filter_consumer.cpp)
     target_link_libraries(bundle_consumer_${variant}
                           PRIVATE dftracer_utils::${variant})
+  endif()
+  if(TARGET dftracer_utils_arrow::${variant})
+    add_executable(arrow_consumer_${variant} ../arrow/package_consumer.cpp)
+    target_link_libraries(
+      arrow_consumer_${variant} PRIVATE dftracer_utils::${variant}
+                                        dftracer_utils_arrow::${variant})
   endif()
 endforeach()

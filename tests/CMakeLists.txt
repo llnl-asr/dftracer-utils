@@ -1874,6 +1874,22 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
         "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}"
         "-DLINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}" -P
         ${CMAKE_CURRENT_SOURCE_DIR}/package_consumer/run.cmake)
+    add_test(
+      NAME docs_cpp_examples
+      COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/package_consumer/docs_examples.py --docs
+        ${CMAKE_SOURCE_DIR}/docs/source --work
+        ${CMAKE_BINARY_DIR}/docs_cpp_examples --cmake ${CMAKE_COMMAND} -- -G
+        ${CMAKE_GENERATOR} -DCMAKE_PREFIX_PATH=${TEST_INSTALL_PREFIX}
+        -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+        -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+        "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+        "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}")
+    # The default runtime outlives main, so the leak check does not apply.
+    set_tests_properties(
+      docs_cpp_examples
+      PROPERTIES TIMEOUT 900 ENVIRONMENT "DFTRACER_UTILS_MEMORY_EXIT_CHECK=0")
     # A plugin project outside this build: `dftracer_plugin new` writes one per
     # kind, each is built against the installed packages and then checked with
     # the golden test it comes with. Reuses the install fixture above.
@@ -1909,7 +1925,8 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
           ${CMAKE_COMMAND}
           -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/package_consumer
           -DWORK_DIR=${CMAKE_BINARY_DIR}/test_pkgconfig_static_consumer
-          -DPREFIX=${TEST_INSTALL_PREFIX} -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+          -DPREFIX=${TEST_INSTALL_PREFIX} -DLIBDIR=${CMAKE_INSTALL_LIBDIR}
+          -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
           "-DCXX_FLAGS=${pkgconfig_consumer_flags}" -P
           ${CMAKE_CURRENT_SOURCE_DIR}/package_consumer/run_pkgconfig_static.cmake)
       set_tests_properties(
@@ -1938,6 +1955,7 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
       APPEND
       PACKAGE_DISCOVERY_TESTS
       test_package_consumer
+      docs_cpp_examples
       test_pkgconfig_discovery_memory
       test_cmake_discovery_memory
       test_pkgconfig_discovery_dstd

@@ -49,13 +49,15 @@ available on the Python viewer too.
              .group_by({GroupKey::cat()})
              .agg({{AggOp::Sum, "dur", "sum_dur"}})
              .collect()
-             .get();
+             .get()
+             .value();
 
          auto spilled = view.auto_spill()
                             .group_by({GroupKey::cat()})
                             .agg({{AggOp::Count, "", "count"}})
                             .collect()
-                            .get();
+                            .get()
+                            .value();
 
    .. tab-item:: Python
 

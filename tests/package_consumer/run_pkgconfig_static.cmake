@@ -8,9 +8,10 @@ if(NOT PKG_CONFIG)
   message(STATUS "pkgconfig_static: skipped, no pkg-config")
   return()
 endif()
-set(ENV{PKG_CONFIG_PATH} "${PREFIX}/lib/pkgconfig:${PREFIX}/lib64/pkgconfig")
+get_filename_component(libdir "${LIBDIR}" ABSOLUTE BASE_DIR "${PREFIX}")
+set(ENV{PKG_CONFIG_PATH} "${libdir}/pkgconfig")
 execute_process(
-  COMMAND "${PKG_CONFIG}" "--define-variable=prefix=${PREFIX}" --static --libs
+  COMMAND "${PKG_CONFIG}" --static --libs
           --cflags dftracer_utils_domains_static
   OUTPUT_VARIABLE flags
   OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -22,13 +23,17 @@ separate_arguments(flags NATIVE_COMMAND "${flags}")
 # Each -l<name> with an archive in the install becomes that archive, in the
 # order pkg-config gave, so a shared library cannot stand in for it and a wrong
 # order fails on a linker that reads archives once.
+set(libdirs ${flags})
+list(FILTER libdirs INCLUDE REGEX "^-L")
+list(TRANSFORM libdirs REPLACE "^-L" "")
 set(args)
 foreach(flag IN LISTS flags)
   set(archive)
   if(flag MATCHES "^-l(.+)$")
-    foreach(libdir lib lib64)
-      if(EXISTS "${PREFIX}/${libdir}/lib${CMAKE_MATCH_1}.a")
-        set(archive "${PREFIX}/${libdir}/lib${CMAKE_MATCH_1}.a")
+    foreach(libdir ${libdirs})
+      if(EXISTS "${libdir}/lib${CMAKE_MATCH_1}.a")
+        set(archive "${libdir}/lib${CMAKE_MATCH_1}.a")
+        break()
       endif()
     endforeach()
   endif()

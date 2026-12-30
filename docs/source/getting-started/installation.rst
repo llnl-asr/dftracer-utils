@@ -76,6 +76,25 @@ aarch64) and macOS (arm64). Unpack it, and use it from your own CMake project:
 On Linux, the shared libraries work with GCC 12 or later. The static libraries
 need GCC 14 or later.
 
+The file ``dftracer-utils-<version>-wasm.tar.gz`` has the headers and static libraries for a
+browser or Node, as 64-bit WebAssembly with threads and SIMD. It has no tools.
+Build your program with the Emscripten version that
+`install_emsdk.sh <https://github.com/llnl-asr/dftracer-utils/blob/develop/scripts/ci/install_emsdk.sh>`_
+names, because another version can break the link:
+
+.. code-block:: bash
+
+   emcmake cmake -S . -B build \
+     -DCMAKE_PREFIX_PATH="$PWD/dftracer-utils" -DCMAKE_FIND_ROOT_PATH="$PWD/dftracer-utils" \
+     -DCMAKE_C_FLAGS="-pthread -m64" -DCMAKE_CXX_FLAGS="-pthread -m64" \
+     -DCMAKE_EXE_LINKER_FLAGS="-sPROXY_TO_PTHREAD=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB"
+
+For a program in Node, add ``-sNODERAWFS=1 -sEXIT_RUNTIME=1`` to the linker flags, so it
+sees the files of the host and ends when ``main()`` returns.
+A page needs the headers ``Cross-Origin-Opener-Policy: same-origin`` and
+``Cross-Origin-Embedder-Policy: require-corp``, or the browser gives it no threads.
+:ref:`webassembly` lists what differs from a native build.
+
 To use your own build instead, build as described in :doc:`../developers`, install it
 (``cmake --install build/build-dev``) and point ``CMAKE_PREFIX_PATH`` at the
 install folder.

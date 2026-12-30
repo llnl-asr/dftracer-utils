@@ -3,17 +3,21 @@
 # Build the C and C++ install layout (bin, lib, include, CMake package files)
 # with Release dependencies and pack it.
 #
-#   package.sh <deps directory> <output tarball>
+#   package.sh <deps directory> <output tarball> [wasm]
 #
 # The deps directory holds the dependency installs the wheels use, so the
-# build links the same libraries as the wheels.
+# build links the same libraries as the wheels. The wasm package
+# has static libraries only and needs emsdk_env.sh.
 
 set -euo pipefail
 
 deps="$(cd "${1:?deps directory}" && pwd)"
 out="$(mkdir -p "$(dirname "${2:?output tarball}")" && cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-build="${root}/build/package"
+kind="${3:-native}"
+preset=release variants="shared;static"
+if [ "$kind" = wasm ]; then preset=wasm variants=static; fi
+build="${root}/build/package-${preset}"
 prefix="${build}/prefix"
 
 export DFTRACER_UTILS_DEPS_PREFIX="${deps}"
@@ -25,7 +29,7 @@ if command -v sccache >/dev/null 2>&1; then
 fi
 
 rm -rf "${prefix}"
-cmake --preset release -B "${build}" \
+cmake --preset "${preset}" -B "${build}" \
 	-DDFTRACER_UTILS_LOCAL_PACKAGES=OFF \
 	-DDFTRACER_UTILS_DEPS_BUILD_TYPE=Release \
 	-DDFTRACER_UTILS_TESTS=OFF \
@@ -35,5 +39,5 @@ cmake --preset release -B "${build}" \
 cmake --build "${build}"
 cmake --install "${build}"
 tar -czf "${out}" -C "${prefix}" .
-"${root}/scripts/ci/check_package.sh" "${out}" "shared;static"
+"${root}/scripts/ci/check_package.sh" "${out}" "${variants}" "$kind"
 echo "packed ${out} ($(du -h "${out}" | cut -f1))"

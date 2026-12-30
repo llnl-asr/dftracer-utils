@@ -1,0 +1,79 @@
+name: WebAssembly
+
+on:
+  workflow_call:
+    inputs:
+      quick:
+        description: Leave out the test cases that repeat for a long time.
+        type: boolean
+        default: false
+
+jobs:
+  wasm:
+    permissions:
+      contents: read
+    name: WebAssembly (C++ tests in Node)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_IDLE_TIMEOUT: "0"
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
+      DFTRACER_UTILS_QUICK_TESTS: ${{ inputs.quick && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Emscripten
+        run: scripts/ci/install_emsdk.sh "$RUNNER_TEMP/emsdk"
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      # A slow first answer of the remote cache fails the build, so retry here.
+      - name: Start sccache
+        run: |
+          for _ in 1 2 3; do
+            if sccache --start-server || sccache --show-stats >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "sccache did not start; the build starts it again"
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          key: cpmsource-lite-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-lite-v1-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Build the tests
+        run: |
+          . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          cmake --preset wasm-tests
+          cmake --build --preset wasm-tests
+
+      - name: Run the tests
+        run: ctest --preset wasm-tests
+
+      - name: List the tests near the time limit
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/ci/slow_tests.py build/build-wasm-tests 600
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true

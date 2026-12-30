@@ -113,6 +113,15 @@ jobs:
     with:
       os: macos-latest
 
+  # Only a warning: neither lane needs it until it was green for 10 nights in a row.
+  wasm:
+    needs: check
+    if: needs.check.outputs.tests == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/wasm.yml
+    secrets: inherit
+
   wheel-linux:
     needs: [check, web]
     if: needs.check.outputs.run == 'true'
@@ -195,6 +204,19 @@ jobs:
       name: macos-arm64
       version: ${{ needs.check.outputs.version }}
 
+  # The mac lane waits for it and goes on without it.
+  package-wasm:
+    needs: [check, web]
+    if: needs.check.outputs.run == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+    secrets: inherit
+    with:
+      os: ubuntu-24.04
+      name: wasm
+      version: ${{ needs.check.outputs.version }}
+
   sdist:
     name: Source distribution (${{ matrix.project }})
     needs: [check, web]
@@ -273,7 +295,7 @@ jobs:
 
   mac-lane:
     name: Mac lane
-    needs: [check, wheel-macos, package-macos, sdist, test-macos]
+    needs: [check, wheel-macos, package-macos, package-wasm, sdist, test-macos]
     if: >-
       ${{ !cancelled() && needs.wheel-macos.result == 'success' && needs.package-macos.result == 'success' && needs.sdist.result == 'success'
       && (needs.check.outputs.tests != 'true' || needs.test-macos.result == 'success') }}
@@ -298,7 +320,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: package-macos-*
+          pattern: package-{macos-*,wasm}
           path: dist/package
           merge-multiple: true
       - name: Check that no file is missing
@@ -306,6 +328,8 @@ jobs:
           for package in main ${{ needs.check.outputs.native-published != 'true' && 'native' || '' }}; do
             python3 scripts/ci/packaging.py check "dist/$package" --lane mac
           done
+      - if: needs.package-wasm.result != 'success'
+        run: echo "::warning::This build has no wasm package. Rerun the job package-wasm to add it."
       - uses: actions/attest@v4.2.2
         if: needs.check.outputs.upload == 'true'
         with:
@@ -480,7 +504,7 @@ jobs:
     secrets: inherit
 
   report:
-    needs: [check, web, linux-tests, test-macos, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
+    needs: [check, web, linux-tests, test-macos, wasm, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, package-wasm, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
     if: always() && github.ref == 'refs/heads/develop' && (needs.check.result != 'success' || needs.check.outputs.run == 'true')
     name: Report on the develop issue
     runs-on: ubuntu-latest

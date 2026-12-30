@@ -787,10 +787,12 @@ function(need_highway)
       set_target_properties(hwy_contrib PROPERTIES SOURCES "${_hwy_kept}")
       if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         if(DFTRACER_UTILS_ENABLE_ASAN)
-          # GCC is far too slow on these files with inline checks at -O1.
+          # GCC is far too slow on these files with inline checks at -O1, and
+          # the fake stack of each small call makes a sort 4 times slower.
           target_compile_options(
             hwy_contrib
-            PRIVATE -O0 --param=asan-instrumentation-with-call-threshold=0)
+            PRIVATE -O0 --param=asan-instrumentation-with-call-threshold=0
+                    --param=asan-use-after-return=0)
         elseif(DFTRACER_UTILS_ENABLE_TSAN)
           # GCC 13 at -O1 reads a saved AVX-512 mask back too wide here.
           target_compile_options(hwy_contrib PRIVATE -O0)

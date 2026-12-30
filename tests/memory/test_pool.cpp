@@ -508,6 +508,55 @@ TEST_CASE("pool table full scenario" * doctest::skip()) {
     CHECK(none.status() == Status::PoolTableFull);
 }
 
+// Each query closes its pool before its result is freed, so its slot is found
+// only by a search. The next search must not start again at the pools that
+// still hold memory.
+TEST_CASE("a full table looks for a slot from the last one it took") {
+    auto result = fresh_process::run("pool slot search scenario");
+    CHECK(result.ok());
+}
+
+TEST_CASE("pool slot search scenario" * doctest::skip()) {
+    fresh_process::announce();
+    const auto query = [](std::uint16_t& id) -> void* {
+        PoolHandle pool = root().child("query", PoolKind::Results);
+        if (!pool) return nullptr;
+        id = PoolAccess::id(*pool);
+        Scope scope{*pool};
+        return allocate(64, 16);
+    };
+    std::uint16_t id = 0;
+    std::vector<void*> results;
+    results.reserve(POOL_SLOTS);
+    while (void* result = query(id)) results.push_back(result);
+    REQUIRE(results.size() == POOL_SLOTS - 2);
+
+    constexpr std::size_t KEPT = 100;
+    constexpr std::size_t FIRST_TAKEN = 10;
+    for (std::size_t i = KEPT; i < results.size(); ++i) deallocate(results[i]);
+    std::vector<void*> again;
+    again.reserve(POOL_SLOTS);
+    std::uint16_t before = 0;
+    for (std::size_t i = 0; i < FIRST_TAKEN; ++i) {
+        again.push_back(query(id));
+        REQUIRE(again.back() != nullptr);
+        CHECK(id > before);
+        before = id;
+    }
+
+    // The search goes round the end of the table.
+    for (std::size_t i = 0; i < KEPT; ++i) deallocate(results[i]);
+    std::size_t rounds = 0;
+    while (void* result = query(id)) {
+        again.push_back(result);
+        if (id < before) ++rounds;
+        before = id;
+    }
+    CHECK(again.size() == results.size());
+    CHECK(rounds == 1);
+    for (void* result : again) deallocate(result);
+}
+
 TEST_CASE("a tag follows the scope and goes stale when its slot is reused") {
     PoolTag first;
     std::uint16_t id = 0;

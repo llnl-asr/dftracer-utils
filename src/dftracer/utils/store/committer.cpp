@@ -35,6 +35,11 @@ std::atomic<bool>& sync_failure_armed() {
     return armed;
 }
 
+std::atomic<bool>& record_task_held() {
+    static std::atomic<bool> held{false};
+    return held;
+}
+
 std::atomic<std::uint64_t>& batch_count() {
     static std::atomic<std::uint64_t> count{0};
     return count;
@@ -206,6 +211,9 @@ coro::detail::Coro Committer::run() {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (stopping_) break;
         }
+#if DFTRACER_UTILS_TEST_PROBES
+        if (record_task_held().load(std::memory_order_acquire)) continue;
+#endif
         if (gate_.request == nullptr) {
             coro::BlockingRegion blocking;
             // A failure latches; the next flush or close reports it.
@@ -892,6 +900,11 @@ void CommitterTestHook::reset() {
     sync_calls().store(0, std::memory_order_relaxed);
     record_failure_armed().store(false, std::memory_order_relaxed);
     sync_failure_armed().store(false, std::memory_order_relaxed);
+    record_task_held().store(false, std::memory_order_release);
+}
+
+void CommitterTestHook::hold_record_task(bool hold) {
+    record_task_held().store(hold, std::memory_order_release);
 }
 
 void CommitterTestHook::fail_next_sync(bool fail) {

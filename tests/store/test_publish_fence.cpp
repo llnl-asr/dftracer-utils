@@ -819,17 +819,17 @@ constexpr internal::FencePoint AFTER_DRAIN[] = {
 constexpr internal::FencePoint AFTER_RECORD[] = {
     internal::FencePoint::FlushRecorded, internal::FencePoint::FenceLeft};
 
-/// A flush that stops at `point` once it wrote its own record: the record
-/// task of the commit interval may record the batch first, each time on a
-/// machine under load, so it tries again with a new batch for a minute.
+/// A flush that stops at `point` once it wrote its own record. The record
+/// task is held, but a record it asked for before may take the first batch,
+/// so the flush tries a few times, each with a new batch.
 struct OwnFlush {
     dstd::Optional<dstd::Thread> thread;
     std::atomic<int> result{-1};
 
     bool start(Store& store, const Namespace& ns, internal::FencePoint point,
                dstd::Span<const internal::FencePoint> after) {
-        const auto end = dstd::steady_now() + std::chrono::minutes(1);
-        for (int round = 0; dstd::steady_now() < end; ++round) {
+        engine::CommitterTestHook::hold_record_task(true);
+        for (int round = 0; round < 8; ++round) {
             put_one(store, ns, "/d", dstd::fmt<"k{}">(round), "v");
             result.store(-1);
             arm_pause(point, after);
@@ -850,6 +850,7 @@ struct OwnFlush {
             thread.reset();
             internal::set_fence_probe(nullptr);
         }
+        engine::CommitterTestHook::hold_record_task(false);
         return false;
     }
 
@@ -858,6 +859,7 @@ struct OwnFlush {
         thread->join();
         thread.reset();
         internal::set_fence_probe(nullptr);
+        engine::CommitterTestHook::hold_record_task(false);
         return result.load();
     }
 };

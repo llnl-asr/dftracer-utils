@@ -50,8 +50,12 @@ Build a predicate with the unified ``F``:
 - The same ``F`` also builds value/derived columns (see step 5).
 
 ``View`` derives from ``dataframe::LazyOps<View>``, so it is itself a ``LazyFrame`` over the trace scan.
-Its own ``collect()`` runs the scan and returns the ``coro::CoroTask<DataFrame>`` that ``.get()`` drives to completion.
-Hence the ``.collect().get()`` chain below.
+Its own ``collect()`` returns a coroutine task, and ``.get()`` runs it to completion.
+That gives a ``dstd::Result<DataFrame>``, which holds the table or an error such as a missing file.
+
+``.value()`` takes the table out.
+On an error it ends the program with the message, which is enough for these short programs.
+In a real tool, test the result first with ``if (!result)`` and read ``result.error()``.
 
 .. code-block:: cpp
 
@@ -72,7 +76,8 @@ Hence the ``.collect().get()`` chain below.
                      .agg({AggSpec(AggOp::Count), AggSpec(AggOp::Sum, "dur")})
                      .sort_by("cat")
                      .collect()
-                     .get();  // blocks; a dataframe::DataFrame
+                     .get()  // blocks
+                     .value();
 
        auto cat = df.column("cat");
        const auto count = df.column("count").materialize();
@@ -110,7 +115,7 @@ The input JSON's casing does not survive into the result.
 -------------------------------
 
 A ``Series`` has its own reducers (``sum()``, ``min()`` and ``max()``), each
-returning a ``Scalar`` (header ``dftracer/utils/dataframe/scalar.h``). Read it
+returning a ``Result`` of a ``Scalar`` (header ``dftracer/utils/dataframe/scalar.h``). Read it
 back typed with ``.f64()`` or ``.i64()``:
 
 .. code-block:: cpp
@@ -127,10 +132,10 @@ back typed with ``.f64()`` or ``.i64()``:
                      .group_by({GroupKey::cat()})
                      .agg({AggSpec(AggOp::Sum, "dur")})
                      .collect()
-                     .get();
+                     .get().value();
 
        auto sum_dur = df.column("sum_dur");
-       double grand_total = sum_dur.sum().f64();
+       double grand_total = sum_dur.sum().value().f64();
        std::printf("total dur across both categories: %.1f\n", grand_total);
    }
 
@@ -168,7 +173,7 @@ read as one query. The ``duql::Pipe`` builder (header
                                         {"total", fn("sum", {c("dur")})}})
                        .sort({c("cat")});
 
-       auto df = View::from_file(dstd::Path("trace.pfw.gz")).duql(pipe).collect().get();
+       auto df = View::from_file(dstd::Path("trace.pfw.gz")).duql(pipe).collect().get().value();
 
        auto cat = df.column("cat");
        const auto n = df.column("n").materialize();
@@ -233,7 +238,7 @@ Here is an example:
                    [](double&& a, double&& b) { return a + b; });
            });
 
-       double posix_dur_sum = posix_dur_sum_plan.collect().get();
+       double posix_dur_sum = posix_dur_sum_plan.collect().get().value();
        std::printf("POSIX dur sum: %.1f\n", posix_dur_sum);
    }
 
@@ -250,8 +255,8 @@ So its case sensitivity is unaffected by the lowercasing ``group_by({GroupKey::c
 
 - ``fold`` accepts the ``F`` predicate directly.
   It derives the pushdown ``Query`` via ``.to_duql()``.
-- A predicate that mixes in value ops is not pushable and throws.
-- Reading the ``Deferred<P>`` the callback returns (via ``get()``, ``*`` or ``->``) before the branch's scan has run throws.
+- A predicate that mixes in value ops is not pushable, so ``session.fold`` keeps an error and ``.collect().get()`` returns it.
+- Reading the ``Deferred<P>`` the callback returns (via ``get()``, ``*`` or ``->``) before the branch's scan has run ends the process.
 - ``posix_dur_sum_plan.collect()`` is what runs that scan and resolves it.
   So the ``.collect()`` above is a hard prerequisite, not an optimization.
 
@@ -262,10 +267,10 @@ What you learned
   ``F("field")`` (``dftracer/utils/dataframe/field.h``) builds a predicate that
   ``View::filter`` / ``fold`` take directly (pushdown), and the same ``F`` builds
   value/derived columns via ``.apply(df)``.
-- ``group_by`` + ``agg`` + ``collect().get()`` gives a ``DataFrame``; read a
+- ``group_by`` + ``agg`` + ``collect().get()`` gives a ``Result<DataFrame>``; read a
   column with ``df.column(name)`` and reduce it with ``Series::sum()`` /
-  ``min()`` / ``max()``, each returning a ``Scalar`` read back with ``.f64()``
-  / ``.i64()``.
+  ``min()`` / ``max()``, each returning a ``Result<Scalar>`` read back with
+  ``.value().f64()`` / ``.value().i64()``.
 - ``View::duql(text)`` or ``View::duql(duql::Pipe)`` runs a whole filter,
   group and sort query, and the duql ``group`` keeps the key as stored.
 - For a one-off computation the built-in ``AggOp`` set does not cover, use

@@ -63,8 +63,8 @@ To warm the index ahead of queries, index explicitly with ``Indexer``:
          #include <dftracer/utils/trace/index/indexer.h>
          using namespace dftracer::utils::trace::index;
 
-         Indexer indexer = Indexer::open({"app.pfw.gz"});
-         indexer.build();
+         Indexer indexer = Indexer::open({"app.pfw.gz"}).value();
+         indexer.build().value();
 
 See :doc:`../guides/core/indexing` for full indexing details.
 
@@ -120,7 +120,7 @@ by name so the output is stable.
                                  AggSpec(AggOp::Mean, "dur")})
                            .sort_by("name")
                            .collect()
-                           .get();
+                           .get().value();
 
              auto name = df.column("name");
              const auto count = df.column("count").materialize();
@@ -249,7 +249,7 @@ duration is at least 100 microseconds.
                                  AggSpec(AggOp::Mean, "dur")})
                            .sort_by("name")
                            .collect()
-                           .get();
+                           .get().value();
 
              auto name = df.column("name");
              const auto count = df.column("count").materialize();
@@ -359,7 +359,7 @@ see it match.
                                  AggSpec(AggOp::Sum, "dur")})
                            .sort_by("name")
                            .collect()
-                           .get();
+                           .get().value();
 
              Series avg = df.column("sum_dur").cast(TypeId::Float64)
                               .div(df.column("count").cast(TypeId::Float64));
@@ -448,7 +448,7 @@ total duration in milliseconds.
                                  AggSpec(AggOp::Sum, "dur")})
                            .sort_by("name")
                            .collect()
-                           .get();
+                           .get().value();
 
              Series sum_f = df.column("sum_dur").cast(TypeId::Float64);
              Series avg_dur = sum_f.div(df.column("count").cast(TypeId::Float64));
@@ -513,27 +513,46 @@ by total duration, largest first, then reduce a single column to one number.
    .. tab-item:: C++
 
       ``sort_by`` takes a ``descending`` flag; the ``Series`` reducers return a
-      typed ``Scalar``. Read it with ``.i64()`` / ``.f64()`` / ``.as<T>()``,
+      ``Result`` of a typed ``Scalar``. Read the scalar with ``.i64()`` / ``.f64()`` / ``.as<T>()``,
       never a raw union member.
 
       .. code-block:: cpp
 
-         // Continues from step 5, with avg_dur and total_ms attached to df.
-         DataFrame ranked = df.sort_by("sum_dur", /*descending=*/true);
+         #include <dftracer/utils/dataframe/dataframe.h>
+         #include <dftracer/utils/trace/views/view.h>
 
-         auto name = ranked.column("name");
-         const auto sum_dur = ranked.column("sum_dur").materialize();
-         for (std::int64_t i = 0; i < ranked.num_rows(); ++i)
-             std::printf("%-6.*s %8llu\n",
-                         static_cast<int>(name.string_at(i).size()),
-                         name.string_at(i).data(),
-                         static_cast<unsigned long long>(
-                             sum_dur.data<std::uint64_t>()[i]));
+         #include <cstdint>
+         #include <cstdio>
 
-         std::printf("events: %lld\n",
-                     static_cast<long long>(df.column("count").sum().i64()));
-         std::printf("slowest mean: %.1f\n",
-                     df.column("avg_dur").max().f64());
+         using namespace dftracer::utils;
+         using namespace dftracer::utils::trace::views;
+         using dftracer::utils::dataframe::DataFrame;
+
+         int main() {
+             DataFrame df = View::from_file(dstd::Path("app.pfw.gz"))
+                                .group_by({GroupKey::name()})
+                                .agg({AggSpec(AggOp::Count),
+                                      AggSpec(AggOp::Sum, "dur"),
+                                      AggSpec(AggOp::Mean, "dur")})
+                                .collect()
+                                .get()
+                                .value();
+             DataFrame ranked = df.sort_by("sum_dur", /*descending=*/true).value();
+
+             auto name = ranked.column("name");
+             const auto sum_dur = ranked.column("sum_dur").materialize();
+             for (std::int64_t i = 0; i < ranked.num_rows(); ++i)
+                 std::printf("%-6.*s %8llu\n",
+                             static_cast<int>(name.string_at(i).size()),
+                             name.string_at(i).data(),
+                             static_cast<unsigned long long>(
+                                 sum_dur.data<std::uint64_t>()[i]));
+
+             std::printf("events: %lld\n",
+                         static_cast<long long>(df.column("count").sum().value().i64()));
+             std::printf("slowest mean: %.1f\n",
+                         df.column("mean_dur").max().value().f64());
+         }
 
       Expected output:
 

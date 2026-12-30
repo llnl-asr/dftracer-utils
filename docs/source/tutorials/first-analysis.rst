@@ -129,8 +129,10 @@ spec: ``count``, ``sum_dur``, ``mean_dur``.
       ``dftracer::utils::trace::views``). The builder methods chain the same
       way; ``View`` is itself a ``LazyFrame`` over the trace scan
       (``dataframe::LazyOps<View>``), so its own ``collect()`` runs the scan
-      directly and returns a ``coro::CoroTask<DataFrame>``. ``.get()`` drives
-      that to completion for a non-coroutine caller like ``main()``.
+      directly and returns a coroutine task. ``.get()`` drives that to completion
+      for a non-coroutine caller such as ``main()`` and gives a
+      ``dstd::Result<DataFrame>``. ``.value()`` takes the table out, or ends the
+      program with the error.
 
       .. code-block:: cpp
 
@@ -150,7 +152,8 @@ spec: ``count``, ``sum_dur``, ``mean_dur``.
                                  AggSpec(AggOp::Mean, "dur")})
                            .sort_by("cat")
                            .collect()
-                           .get();  // blocks; a dataframe::DataFrame
+                           .get()  // blocks
+                           .value();
 
              auto cat = df.column("cat");
              const auto count = df.column("count").materialize();
@@ -242,7 +245,7 @@ the same predicate reads almost identically in Python and C++. Keep only the
                            .agg({AggSpec(AggOp::Count),
                                  AggSpec(AggOp::Mean, "dur")})
                            .collect()
-                           .get();
+                           .get().value();
 
              auto cat = df.column("cat");
              const auto count = df.column("count").materialize();
@@ -309,8 +312,9 @@ Now read the folder.
    .. tab-item:: C++
 
       ``View::from_directory`` scans the tree in parallel. It is self-contained,
-      so it returns a ``coro::CoroTask<View>``; drive it with ``.get()`` (or
-      ``co_await`` it in async code) to get the ``View``, then chain as usual.
+      so it returns a coroutine task; drive it with ``.get()`` (or
+      ``co_await`` it in async code), take the ``View`` with ``.value()``, then
+      chain as usual.
 
       .. code-block:: cpp
 
@@ -328,7 +332,7 @@ Now read the folder.
                            .agg({AggSpec(AggOp::Count)})
                            .sort_by("cat")
                            .collect()
-                           .get();
+                           .get().value();
 
              auto cat = df.column("cat");
              const auto count = df.column("count").materialize();

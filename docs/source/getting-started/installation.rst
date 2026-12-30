@@ -56,9 +56,9 @@ ABI.
 Link against dftracer-utils
 ---------------------------
 
-Build the libraries as described in :doc:`../developers`. Install them
-(``cmake --install build/build-dev``), or point ``CMAKE_PREFIX_PATH`` at the
-build tree, then consume them from your own CMake project with ``find_package``:
+Each `GitHub release <https://github.com/llnl-asr/dftracer-utils/releases>`_ has a
+package with the libraries, the headers and the tools for Linux (x86_64 and
+aarch64) and macOS (arm64). Unpack it, and use it from your own CMake project:
 
 .. code-block:: cmake
 
@@ -67,13 +67,29 @@ build tree, then consume them from your own CMake project with ``find_package``:
    add_executable(my_tool main.cpp)
    target_link_libraries(my_tool PRIVATE dftracer::utils)
 
+.. code-block:: bash
+
+   mkdir dftracer-utils
+   tar -xzf dftracer-utils-<version>-linux-x86_64.tar.gz -C dftracer-utils
+   cmake -S . -B build -DCMAKE_PREFIX_PATH="$PWD/dftracer-utils"
+
+On Linux, the shared libraries work with GCC 12 or later. The static libraries
+need GCC 14 or later.
+
+To use your own build instead, build as described in :doc:`../developers`, install it
+(``cmake --install build/build-dev``) and point ``CMAKE_PREFIX_PATH`` at the
+install folder.
+
 The exported targets are:
 
 - ``dftracer::utils`` (the default alias: shared, falling back to static).
 - ``dftracer_utils::shared``.
 - ``dftracer_utils::static``.
+- ``dftracer_utils_arrow::shared`` and ``dftracer_utils_arrow::static``, from
+  ``find_package(dftracer_utils_arrow REQUIRED)``, for the Arrow headers in
+  ``dftracer/utils/arrow/``.
 
-Linking any of them pulls in all the component libraries and their include directories transitively, so no manual ``-I`` / ``-l`` is needed.
+Linking any of the first three pulls in all the component libraries and their include directories transitively, so no manual ``-I`` / ``-l`` is needed.
 The stable C ABI (``dftu_dataframe_*``, ``dftu_duql_*`` and the plugin ``abi.h``) ships in the same libraries.
 A C consumer links the same target and includes the C headers.
 
@@ -84,7 +100,7 @@ under ``<prefix>/lib/pkgconfig``:
 
    $ pkg-config --cflags --libs dftracer_utils_domains
 
-Each file requires the libraries of ours that it needs. For a static link, add
+Compile with ``-std=c++20``. Each file requires the libraries of ours that it needs. For a static link, add
 ``--static`` to get the archives of the bundled third-party libraries too.
 
 The install holds only our own headers under ``<prefix>/include``. A static build

@@ -73,7 +73,7 @@ Call it
 .. code-block:: cpp
 
    // A frame or a whole plan, streamed in batches of batch_size (here 65536).
-   auto summary = plan.sink("csv.write", {{"path", "out.csv"}}, 65536).get();
+   auto summary = plan.sink("csv.write", {{"path", "out.csv"}}, 65536).get().value();
    // summary.rows, summary.batches
 
 .. code-block:: c

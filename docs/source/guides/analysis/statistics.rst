@@ -32,7 +32,8 @@ field from a DDSketch; a histogram aggregate emits the raw sketch bins.
                              {AggOp::Pct, "dur", "p99", "", 0.99},
                              {AggOp::Hist, "dur", "hist"}})
                        .collect()
-                       .get();
+                       .get()
+                       .value();
 
       The ``Pct`` spec's fifth field is the quantile ``q`` in (0,1). ``Hist``
       emits a ``list<struct<lo,hi,count>>`` column.
@@ -121,7 +122,8 @@ plus the timestamp range.
                              {AggOp::Min, "ts", "min_timestamp_us"},
                              {AggOp::Max, "ts", "max_timestamp_us"}})
                        .collect()
-                       .get();
+                       .get()
+                       .value();
 
    .. tab-item:: Python
 

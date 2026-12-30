@@ -35,7 +35,8 @@ From a query, via :doc:`TraceViewer <../../api/trace_viewer>`:
       The C++ trace-query entry point is ``View``
       (``dftracer/utils/trace/views/view.h``); group keys are ``GroupKey`` and
       aggregates are ``AggSpec``. ``collect()`` is a coroutine, and ``.get()``
-      drives it to completion for a non-coroutine caller.
+      drives it to completion for a non-coroutine caller. ``.value()`` takes the
+      table out of the ``dstd::Result``, or ends the process with the error.
 
       .. code-block:: cpp
 
@@ -47,8 +48,9 @@ From a query, via :doc:`TraceViewer <../../api/trace_viewer>`:
                        .group_by({GroupKey::cat()})
                        .agg({{AggOp::Count, "", "count"},
                              {AggOp::Sum, "dur", "sum_dur"}})
-                       .collect()   // -> coro::CoroTask<DataFrame>
-                       .get();
+                       .collect()   // -> coro::CoroTask<dstd::Result<DataFrame>>
+                       .get()
+                       .value();
 
       See :doc:`../analysis/aggregation` for the full group-key and aggregate
       vocabulary.

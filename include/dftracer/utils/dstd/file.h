@@ -132,6 +132,10 @@ class File {
     Expected<void, Error> write_all_at(std::uint64_t offset,
                                        ByteView data) const;
 
+    /// The bytes one positional call moves at most. macOS refuses more than
+    /// INT_MAX.
+    static constexpr std::size_t MAX_IO_BYTES = std::size_t{1} << 30;
+
     /// The buffers one @ref read_vectored_at call fills at most.
     static constexpr std::size_t MAX_VECTORED_BUFFERS = 1024;
 

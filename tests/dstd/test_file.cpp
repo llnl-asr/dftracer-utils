@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
 
@@ -311,6 +312,31 @@ TEST_CASE("temporary storage and buffered positional IO") {
     REQUIRE(reader.view(3));
     auto path = dir->release();
     CHECK(*dstd::fs::remove_all(path) == 1);
+}
+
+TEST_CASE("one write or read may hold more than 2 GiB") {
+    constexpr std::size_t SIZE = (std::size_t{1} << 31) + 4096;
+    // Mapped and never touched, so it takes no memory.
+    void* const mapped = ::mmap(nullptr, SIZE, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+    REQUIRE(mapped != MAP_FAILED);
+    const dstd::Span<std::uint8_t> block(static_cast<std::uint8_t*>(mapped),
+                                         SIZE);
+    const auto null =
+        dstd::File::open("/dev/null", {.access = dstd::Access::ReadWrite});
+    REQUIRE(null);
+    const dstd::ByteView bytes(reinterpret_cast<const std::byte*>(mapped),
+                               SIZE);
+    const dstd::Span<const dstd::ByteView> parts(&bytes, 1);
+    CHECK(null->write_at(0, bytes).value_or(0) == dstd::File::MAX_IO_BYTES);
+    CHECK(null->write_vectored_at(0, parts).value_or(0) ==
+          dstd::File::MAX_IO_BYTES);
+    CHECK(null->write_all_at(0, bytes).has_value());
+    CHECK(null->write_all_vectored_at(0, parts).has_value());
+    CHECK(null->read_at(0, block).value_or(1) == 0);
+    const dstd::Span<const dstd::Span<std::uint8_t>> blocks(&block, 1);
+    CHECK(null->read_vectored_at(0, blocks).value_or(1) == 0);
+    ::munmap(mapped, SIZE);
 }
 
 TEST_CASE(

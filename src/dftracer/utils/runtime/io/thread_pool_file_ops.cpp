@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <sys/xattr.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -163,18 +165,21 @@ constexpr int SEND_FLAGS = 0;
 
 ssize_t run_blocking(const IoOp& op) noexcept {
     ssize_t result = 0;
+    const auto length = [&op] {
+        return std::min<std::size_t>(op.length, dstd::File::MAX_IO_BYTES);
+    };
     switch (op.kind) {
         case IoOpKind::Read:
-            result = ::read(op.handle, op.buffer, op.length);
+            result = ::read(op.handle, op.buffer, length());
             break;
         case IoOpKind::Write:
-            result = ::write(op.handle, op.buffer, op.length);
+            result = ::write(op.handle, op.buffer, length());
             break;
         case IoOpKind::Pread:
-            result = ::pread(op.handle, op.buffer, op.length, op.offset);
+            result = ::pread(op.handle, op.buffer, length(), op.offset);
             break;
         case IoOpKind::Pwrite:
-            result = ::pwrite(op.handle, op.buffer, op.length, op.offset);
+            result = ::pwrite(op.handle, op.buffer, length(), op.offset);
             break;
         case IoOpKind::Open:
             result = ::open(op.path, op.flags, op.mode);

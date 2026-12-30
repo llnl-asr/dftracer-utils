@@ -131,14 +131,17 @@ bool PosixExecutor::execute_read(const Trace& trace,
     std::size_t n = 0;
     if (OpenFile* file = prepare_io(trace, config, n)) {
         OpenFile& open = *file;
-        const auto bytes_read = open.file.read_at(
-            open.position,
-            dstd::Span<std::uint8_t>(
-                reinterpret_cast<std::uint8_t*>(io_buffer_.data()), n));
-        if (bytes_read) open.position += *bytes_read;
-        DFTRACER_UTILS_LOG_DEBUG(
-            "Read {} bytes",
-            bytes_read ? static_cast<ssize_t>(*bytes_read) : ssize_t{-1});
+        const dstd::Span<std::uint8_t> out(
+            reinterpret_cast<std::uint8_t*>(io_buffer_.data()), n);
+        std::size_t done = 0;
+        while (done < n) {
+            const auto got =
+                open.file.read_at(open.position + done, out.subspan(done));
+            if (!got || *got == 0) break;
+            done += *got;
+        }
+        open.position += done;
+        DFTRACER_UTILS_LOG_DEBUG("Read {} bytes", done);
     }
 
     return true;
@@ -152,12 +155,16 @@ bool PosixExecutor::execute_write(const Trace& trace,
     std::size_t write_size = 0;
     if (OpenFile* file = prepare_io(trace, config, write_size)) {
         OpenFile& open = *file;
-        const auto bytes_written = open.file.write_at(
-            open.position, dstd::ByteView(io_buffer_.data(), write_size));
-        if (bytes_written) open.position += *bytes_written;
-        DFTRACER_UTILS_LOG_DEBUG(
-            "Wrote {} bytes",
-            bytes_written ? static_cast<ssize_t>(*bytes_written) : ssize_t{-1});
+        const dstd::ByteView data(io_buffer_.data(), write_size);
+        std::size_t done = 0;
+        while (done < write_size) {
+            const auto put =
+                open.file.write_at(open.position + done, data.subspan(done));
+            if (!put || *put == 0) break;
+            done += *put;
+        }
+        open.position += done;
+        DFTRACER_UTILS_LOG_DEBUG("Wrote {} bytes", done);
     }
 
     return true;

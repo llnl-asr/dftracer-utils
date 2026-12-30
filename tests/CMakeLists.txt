@@ -1359,6 +1359,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
   target_include_directories(comm_mpi_exit_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(comm_mpi_exit_probe PRIVATE dftracer_utils)
   target_set_warnings(comm_mpi_exit_probe)
+  target_enable_coroutine(comm_mpi_exit_probe)
   target_add_rpath(comm_mpi_exit_probe)
   add_dependencies(comm_mpi_exit_probe ${_comm_mpi_shared})
   set_target_properties(
@@ -1372,6 +1373,17 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
                      ${mode})
     set_tests_properties(comm/mpi/exit_probe_${mode}_np2 PROPERTIES TIMEOUT 120)
   endforeach()
+  if(DFTRACER_UTILS_TEST_PROBES)
+    # The completion thread still holds the split when the exit hook stops the
+    # progress thread, so its last job comes too late to run.
+    add_test(NAME comm/mpi/exit_probe_split_np2
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:comm_mpi_exit_probe> split)
+    set_tests_properties(
+      comm/mpi/exit_probe_split_np2
+      PROPERTIES TIMEOUT 120 ENVIRONMENT
+                 "DFTRACER_UTILS_COMM_MPI_TEST_DELIVER_LINGER_MS=300;DFTRACER_UTILS_MEMORY_EXIT_CHECK=1")
+  endif()
   # leak and exit end the process with the communicator alive on purpose, so
   # the memory exit check would report it; scope keeps the check.
   set_tests_properties(comm/mpi/exit_probe_leak_np2 comm/mpi/exit_probe_exit_np2

@@ -64,11 +64,12 @@ class Context {
         return node_leaders_;
     }
 
-    /// Runs @p job on the progress thread.
+    /// Runs @p job on the progress thread. A job that comes after this thread
+    /// ended is dropped.
     void submit(Job job);
 
     /// Runs @p job on the completion thread; the progress thread only enqueues
-    /// it.
+    /// it. A job that comes after the completion thread ended is dropped.
     void complete(Job job);
 
     /// Watches @p request: @p done runs on the progress thread once MPI says
@@ -100,10 +101,11 @@ class Context {
     }
 
     /// Stops both threads and waits for them, except the one this call runs
-    /// on, which the next context start or the shutdown joins. A context with
-    /// native requests still pending waits a short while for them, and then
-    /// ends the job with MPI_Abort and one line on stderr instead of finalizing
-    /// MPI, so the job never hangs on a collective that a peer never matched.
+    /// on, which the next context start or the shutdown joins. First it waits a
+    /// short while for the jobs in the queues, which a peer may wait for, and
+    /// for the requests in flight. With a native request still pending it ends
+    /// the job with MPI_Abort and one line on stderr instead of finalizing MPI,
+    /// so the job never hangs on a collective that a peer never matched.
     /// @p force ends the progress thread with requests still watched, which
     /// only the end of the process may do. Does nothing for a context that
     /// already stopped.
@@ -123,6 +125,9 @@ class Context {
     Context() = default;
 
    private:
+    /// Whether a queue holds a job, a thread is at work or a request is in
+    /// flight.
+    bool has_work() const;
     void progress_loop();
     void completion_loop();
 
@@ -150,6 +155,10 @@ class Context {
     };
     dstd::Vector<Poller> pollers_;
     std::uint64_t next_poller_ = 0;
+    bool is_progress_busy_ = false;
+    bool is_completion_busy_ = false;
+    bool jobs_closed_ = false;
+    bool finished_closed_ = false;
     bool stopping_ = false;
     bool forced_ = false;
     bool completion_stopping_ = false;

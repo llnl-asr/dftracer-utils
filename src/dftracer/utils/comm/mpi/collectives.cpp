@@ -5,6 +5,7 @@
 #include <dftracer/utils/comm/mpi/detacher.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -149,11 +150,8 @@ struct Delivering {
 thread_local const Delivering* t_delivering = nullptr;
 
 #ifdef DFTRACER_UTILS_TEST_PROBES
-void linger_after_create() {
-    const std::uint64_t ms =
-        common::Env::get<std::uint64_t>(
-            common::constants::comm_settings::MPI_TEST_CREATE_LINGER_MS_ENV)
-            .value_or(0);
+void linger(dstd::CStringView env) {
+    const std::uint64_t ms = common::Env::get<std::uint64_t>(env).value_or(0);
     if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 #endif
@@ -459,7 +457,8 @@ class Impl : public backend::Collectives,
                     self->created(group, comm, rc);
                 });
 #ifdef DFTRACER_UTILS_TEST_PROBES
-                linger_after_create();
+                linger(common::constants::comm_settings::
+                           MPI_TEST_CREATE_LINGER_MS_ENV);
 #endif
             },
             "comm_mpi_create");
@@ -1103,6 +1102,10 @@ class Impl : public backend::Collectives,
             t_delivering = &delivering;
             run->slot->done(end);
             t_delivering = outer;
+#ifdef DFTRACER_UTILS_TEST_PROBES
+            linger(common::constants::comm_settings::
+                       MPI_TEST_DELIVER_LINGER_MS_ENV);
+#endif
             if (splits)
                 self->context_->submit([self, run] {
                     run->group->hold.fetch_sub(1, std::memory_order_acq_rel);

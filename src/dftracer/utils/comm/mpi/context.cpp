@@ -307,24 +307,22 @@ void Context::shutdown(bool force) {
         life.lock();
     }
     if (!stopped_) {
+        if (!on_progress && !on_completion) {
+            const std::uint64_t stop =
+                dstd::steady_now_ns() +
+                common::constants::comm_settings::MPI_NATIVE_DRAIN_MS *
+                    1'000'000;
+            while (has_work() && dstd::steady_now_ns() < stop)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         if (native_pending() > 0) {
-            if (!on_progress && !on_completion) {
-                const std::uint64_t stop =
-                    dstd::steady_now_ns() +
-                    common::constants::comm_settings::MPI_NATIVE_DRAIN_MS *
-                        1'000'000;
-                while (native_pending() > 0 && dstd::steady_now_ns() < stop)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if (native_pending() > 0) {
-                std::fprintf(stderr,
-                             "comm_mpi: %zu native collective requests are "
-                             "still pending at shutdown and cannot be "
-                             "cancelled; ending the job with MPI_Abort\n",
-                             native_pending());
-                std::fflush(stderr);
-                MPI_Abort(MPI_COMM_WORLD, 1);
-            }
+            std::fprintf(stderr,
+                         "comm_mpi: %zu native collective requests are "
+                         "still pending at shutdown and cannot be "
+                         "cancelled; ending the job with MPI_Abort\n",
+                         native_pending());
+            std::fflush(stderr);
+            MPI_Abort(MPI_COMM_WORLD, 1);
         }
         stopped_ = true;
         {
@@ -360,6 +358,12 @@ void Context::shutdown(bool force) {
     }
 }
 
+bool Context::has_work() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return is_progress_busy_ || is_completion_busy_ || !jobs_.empty() ||
+           !finished_.empty() || watched() > 0 || native_pending() > 0;
+}
+
 void Context::shutdown_all() {
     dstd::Vector<dstd::SharedPtr<Context>> live;
     {
@@ -392,7 +396,7 @@ void Context::run_helper(Job body, dstd::StringView name) {
 void Context::submit(Job job) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        jobs_.push_back(std::move(job));
+        if (!jobs_closed_) jobs_.push_back(std::move(job));
     }
     wake_.notify_one();
 }
@@ -400,7 +404,7 @@ void Context::submit(Job job) {
 void Context::complete(Job job) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        finished_.push_back(std::move(job));
+        if (!finished_closed_) finished_.push_back(std::move(job));
     }
     finished_wake_.notify_one();
 }
@@ -448,6 +452,7 @@ void Context::progress_loop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             jobs.swap(jobs_);
+            is_progress_busy_ = true;
             stop = stopping_;
             forced = forced_;
             for (const Poller& poller : pollers_) pollers.push_back(poller.run);
@@ -480,7 +485,16 @@ void Context::progress_loop() {
                 if ((*poller)()) progressed = true;
             }
         }
-        if (stop && (forced || (watched_.empty() && jobs.empty()))) return;
+        if (stop && (forced || (watched_.empty() && jobs.empty()))) {
+            // A job left in the queue can hold the last handle, and then the
+            // context keeps itself alive.
+            jobs.clear();
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!forced && !jobs_.empty()) continue;
+            jobs_closed_ = true;
+            jobs.swap(jobs_);
+            return;
+        }
         if (progressed) {
             idle = std::chrono::microseconds(0);
             quiet = 0;
@@ -497,6 +511,7 @@ void Context::progress_loop() {
         if (idle < std::chrono::microseconds(1000))
             idle += std::chrono::microseconds(20);
         std::unique_lock<std::mutex> lock(mutex_);
+        is_progress_busy_ = false;
         if (jobs_.empty() && !stopping_) wake_.wait_for(lock, idle);
     }
 }
@@ -507,12 +522,17 @@ void Context::completion_loop() {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mutex_);
+            is_completion_busy_ = false;
             finished_wake_.wait(lock, [this] {
                 return !finished_.empty() || completion_stopping_;
             });
-            if (finished_.empty()) return;
+            if (finished_.empty()) {
+                finished_closed_ = true;
+                return;
+            }
             job = std::move(finished_.front());
             finished_.pop_front();
+            is_completion_busy_ = true;
         }
         job();
     }

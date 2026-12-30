@@ -299,8 +299,8 @@ dstd::Path TestEnvironment::create_dft_test_file(int event_count) {
     ofs << "[\n";
     for (int i = 1; i <= event_count; ++i) {
         std::uint64_t timestamp_us =
-            1000000000ULL + static_cast<std::uint64_t>(i * 100000);
-        int size = 1024 * i;
+            1000000000ULL + static_cast<std::uint64_t>(i) * 100000;
+        const std::int64_t size = std::int64_t{1024} * i;
         const char* op_name = io_names[i % name_count];
         const char* op_cat = io_cats[i % name_count];
 

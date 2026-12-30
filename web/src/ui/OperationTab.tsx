@@ -17,11 +17,9 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
           const metric = () => (props.analysis.bottomTab() === "bottomup" ? "self" : "total");
           const grand = createMemo(() => {
             const key = metric();
-            return Math.max(
-              1,
-              props.analysis.flame.fns().reduce((s2, n) => s2 + n[key], 0),
-            );
+            return props.analysis.flame.fns().reduce((s2, n) => s2 + n[key], 0) || 1;
           });
+          const share = () => `${metric()} share`;
           return (
             <table class="kv stats analyze-table op-table">
               <thead>
@@ -34,8 +32,8 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
                   <th class="num" {...props.tips.help("total")}>
                     total
                   </th>
-                  <th class="bar-col" {...props.tips.help("wall share")}>
-                    {props.analysis.bottomTab() === "bottomup" ? "self share" : "wall share"}
+                  <th class="bar-col" {...props.tips.help(share())}>
+                    {share()}
                   </th>
                 </tr>
               </thead>
@@ -50,7 +48,7 @@ export function OperationTab(props: { tips: Tips; analysis: Analysis; names: Nam
                           "row-click": true,
                           active: props.analysis.distKey() === n.name,
                         }}
-                        onClick={() => props.analysis.loadDist(n.name)}
+                        onClick={() => props.analysis.loadDist("name", n.name)}
                       >
                         <td class="analyze-name op-name" title={n.name} style={{ color: col }}>
                           {n.name}

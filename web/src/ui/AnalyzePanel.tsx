@@ -36,7 +36,7 @@ export function AnalyzePanel(props: {
                 analyze whole trace
               </button>
             </Show>
-            <button class="ghost sm" onClick={() => props.analysis.setSidebarOpen(false)}>
+            <button class="ghost sm" onClick={() => props.analysis.toggleSidebar()}>
               x
             </button>
           </div>

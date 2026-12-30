@@ -42,7 +42,7 @@ export function createViewer() {
   const query = createQuery({
     onApplied: () => {
       data.loadOverview();
-      analysis.loadUntimed();
+      analysis.onQueryApplied();
       if (shell.view() === "flamegraph" || shell.view() === "sandwich") flame.loadFlame();
       data.refetchViewport();
     },

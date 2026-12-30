@@ -1091,7 +1091,6 @@ export class Timeline {
     }
     info.sort((a, c) => a.name.localeCompare(c.name));
     this.counterSeries = series;
-    this.counterSelected = this.counterSelected.filter((n) => series.has(n));
     this.cb.onCounterSeries?.(info);
     this.invalidate();
   }
@@ -2600,7 +2599,7 @@ export class Timeline {
   // the selection or mode changes which lanes exist, so both relayout.
 
   setCounterSelection(names: string[]): void {
-    this.counterSelected = names.filter((n) => this.counterSeries.has(n));
+    this.counterSelected = names;
     this.layoutLanes();
     this.invalidate();
   }
@@ -2620,11 +2619,11 @@ export class Timeline {
     return srcs.filter((s) => (scope === "node" ? s.pid === 0 : s.pid === scope));
   }
 
-  // Per-source stats of the selected counters over a real-time range. Used by
+  // Per-source stats of the named counters over a real-time range. Used by
   // the analysis panel; a source with no samples in range is omitted.
-  counterRangeStats(t0: number, t1: number): CounterRangeStat[] {
+  counterRangeStats(names: string[], t0: number, t1: number): CounterRangeStat[] {
     const out: CounterRangeStat[] = [];
-    for (const name of this.counterSelected) {
+    for (const name of names) {
       const srcs = this.counterSeries.get(name);
       if (!srcs) continue;
       for (const s of srcs) {

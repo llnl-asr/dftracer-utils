@@ -2,7 +2,7 @@
 import { createMemo, createSignal, flush } from "solid-js";
 import { fetchHistogram, fetchUntimed, fetchViz, fetchVizStats } from "../data/api";
 import { createLatest } from "../data/latest";
-import type { HistogramResponse, SelectionStats, TraceEvent, UntimedResponse } from "../data/types";
+import type { HistogramResponse, NameStat, TraceEvent, UntimedResponse } from "../data/types";
 import type { CounterRangeStat } from "../timeline/timeline";
 import type { ThemeMode } from "../timeline/theme";
 import { createPanelFlame } from "./analysis-flame";
@@ -13,6 +13,11 @@ import type { Shell } from "./shell";
 
 type AnGroup = "name" | "file" | "pid" | "cat" | null;
 type AnalyzeTab = NonNullable<AnGroup>;
+// The tab changes before its rows arrive, so the rows carry the tab they belong to.
+interface AnalyzeRows {
+  tab: AnalyzeTab;
+  names: NameStat[];
+}
 export const BOTTOM_TABS = [
   ["summary", "summary", "name"],
   ["bottlenecks", "bottlenecks", "name"],
@@ -36,16 +41,15 @@ interface AnalysisDeps {
 export function createAnalysis(deps: AnalysisDeps) {
   const { shell, query, counters } = deps;
   const [sidebarOpen, setSidebarOpen] = createSignal(false);
-  const [analyzeTab, setAnalyzeTab] = createSignal<AnalyzeTab>("name");
   const [bottomTab, setBottomTab] = createSignal("summary");
   const scope = createScope(query, shell.span);
   const flame = createPanelFlame(shell, scope, deps.theme, bottomTab);
   const isFlameTab = () => bottomTab() === "bottlenecks" || bottomTab() === "bottomup";
 
   const statsRequest = createLatest();
-  const [analyzeStats, setAnalyzeStats] = createSignal<SelectionStats | null>(null);
+  const [analyzeStats, setAnalyzeStats] = createSignal<AnalyzeRows | null>(null);
   // Cache Analyze results per (query, tab); the whole-trace scan is expensive.
-  const analyzeCache = new Map<string, SelectionStats>();
+  const analyzeCache = new Map<string, AnalyzeRows>();
   const untimedRequest = createLatest();
   const [untimed, setUntimed] = createSignal<UntimedResponse | null>(null);
   const logRequest = createLatest();
@@ -56,12 +60,12 @@ export function createAnalysis(deps: AnalysisDeps) {
   const [distHist, setDistHist] = createSignal<HistogramResponse | null>(null);
 
   function closeDist() {
+    distRequest.stop();
     setDistKey(null);
     setDistHist(null);
   }
 
   function loadAnalyze(tab: AnalyzeTab) {
-    setAnalyzeTab(tab);
     closeDist();
     const cacheKey = `${query.appliedDuql()}|${tab}|${scope.scopeKey()}`;
     const cached = analyzeCache.get(cacheKey);
@@ -76,9 +80,10 @@ export function createAnalysis(deps: AnalysisDeps) {
         const [b, e] = scope.scopeRange();
         return fetchVizStats(b, e, scope.scopedDuql(), group, signal);
       },
-      (res) => {
-        analyzeCache.set(cacheKey, res);
-        setAnalyzeStats(res);
+      ({ names }) => {
+        const rows = { tab, names };
+        analyzeCache.set(cacheKey, rows);
+        setAnalyzeStats(rows);
       },
       (err) => shell.setError(err.message),
     );
@@ -103,8 +108,8 @@ export function createAnalysis(deps: AnalysisDeps) {
     );
   }
 
-  function loadDist(raw: string) {
-    const pred = distPredicate(analyzeTab(), raw);
+  function loadDist(tab: AnalyzeTab, raw: string) {
+    const pred = distPredicate(tab, raw);
     if (!pred) return;
     setDistKey(raw);
     void distRequest.run(
@@ -130,19 +135,14 @@ export function createAnalysis(deps: AnalysisDeps) {
   }
 
   function selectBottomTab(id: string, group: AnGroup) {
+    closeDist();
     setBottomTab(id);
     if (id === "untimed") return;
     if (id === "eventlog") {
       loadEventLog();
       return;
     }
-    if (id === "bottlenecks" || id === "bottomup") {
-      setAnalyzeTab("name"); // rows key on operation name (for the dist drill-down)
-      closeDist();
-      flame.load();
-      return;
-    }
-    if (id === "calltree") {
+    if (id === "bottlenecks" || id === "bottomup" || id === "calltree") {
       flame.load();
       return;
     }
@@ -150,6 +150,7 @@ export function createAnalysis(deps: AnalysisDeps) {
   }
 
   function reloadBottom() {
+    closeDist();
     const tab = bottomTab();
     if (tab === "untimed") return;
     if (tab === "eventlog") return loadEventLog();
@@ -159,13 +160,20 @@ export function createAnalysis(deps: AnalysisDeps) {
     if (group) loadAnalyze(group);
   }
 
+  function onQueryApplied() {
+    loadUntimed();
+    if (sidebarOpen()) reloadBottom();
+  }
+
   function toggleSidebar() {
     const open = !sidebarOpen();
     setSidebarOpen(open);
-    if (open) loadAnalyze(analyzeTab());
+    if (open) reloadBottom();
+    else closeDist();
   }
 
   function showUntimed() {
+    closeDist();
     setSidebarOpen(true);
     setBottomTab("untimed");
   }
@@ -202,19 +210,18 @@ export function createAnalysis(deps: AnalysisDeps) {
   // the bottom "counters" tab. Recomputes on selection/scope change.
   const counterStats = createMemo<CounterRangeStat[]>(() => {
     if (bottomTab() !== "counters") return [];
-    counters.selectedCounters();
+    const names = counters.selectedCounters();
     counters.counterSeries();
     const s = scope.anScope();
-    return shell.timeline()?.counterRangeStats(s ? s.t0 : -Infinity, s ? s.t1 : Infinity) ?? [];
+    const [t0, t1] = s ? [s.t0, s.t1] : [-Infinity, Infinity];
+    return shell.timeline()?.counterRangeStats(names, t0, t1) ?? [];
   });
 
   return {
     flame,
     anScope: scope.anScope,
     sidebarOpen,
-    setSidebarOpen,
     toggleSidebar,
-    analyzeTab,
     bottomTab,
     selectBottomTab,
     showUntimed,
@@ -224,6 +231,7 @@ export function createAnalysis(deps: AnalysisDeps) {
     untimedRequest,
     untimed,
     loadUntimed,
+    onQueryApplied,
     logRequest,
     eventLog,
     eventLogTruncated,

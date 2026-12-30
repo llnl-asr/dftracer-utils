@@ -17,7 +17,7 @@ from dftracer.utils import dftracer_utils_ext as _ext
 from dftracer.utils.index import Indexer, IndexStatus
 from dftracer.utils.runtime import Runtime, TaskHandle
 
-from .common import Environment, valgrind_scale
+from .common import UNDER_VALGRIND, Environment, valgrind_scale
 
 pytest.importorskip("pyarrow")
 
@@ -221,7 +221,7 @@ class TestCollectAsync:
 
 class TestCancel:
     def test_cancel_build_async_gives_cancelled_error(self):
-        with Environment(lines=300_000) as env:
+        with Environment(lines=valgrind_scale(300_000)) as env:
             gz = env.create_test_gzip_file()
             handle = Indexer(files=[gz]).build_async()
             handle.cancel()
@@ -414,7 +414,7 @@ class TestHandleCycles:
 
     def test_every_one_of_many_cycles_is_freed(self):
         refs = []
-        for _ in range(20):
+        for _ in range(5 if UNDER_VALGRIND else 20):
             called = threading.Event()
             ref = _pending_cycle(called)
             ref().handle.cancel()
@@ -445,12 +445,13 @@ class TestAwait:
         assert second.to_arrow().equals(b.collect().to_arrow())
 
     def test_many_awaits_start_no_threads(self):
-        # The pool may grow under 200 queued tasks; awaiting them must add no
+        # The pool may grow under many queued tasks; awaiting them must add no
         # thread of its own beyond that growth.
+        count = 40 if UNDER_VALGRIND else 200
         frame = _big_frame(valgrind_scale(500_000)).lazy().sort_by("a").sort_by("b")
         frame.collect_async().get()
         before = _os_thread_count()
-        plain = [frame.collect_async() for _ in range(200)]
+        plain = [frame.collect_async() for _ in range(count)]
         time.sleep(0.05)
         pool_growth = _os_thread_count() - before
         for handle in plain:
@@ -459,12 +460,12 @@ class TestAwait:
         peak = [before]
 
         async def run():
-            gathered = asyncio.gather(*[frame.collect_async() for _ in range(200)])
+            gathered = asyncio.gather(*[frame.collect_async() for _ in range(count)])
             await asyncio.sleep(0)
             peak[0] = _os_thread_count()
             return await gathered
 
-        assert len(asyncio.run(run())) == 200
+        assert len(asyncio.run(run())) == count
         assert peak[0] - before <= max(pool_growth, 0) + 8
 
     def test_group_by_fork_join_adds_few_threads(self):

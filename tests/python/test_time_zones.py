@@ -12,7 +12,7 @@ import pytest
 
 pd = pytest.importorskip("pandas")
 
-from .common import skip_below_pandas3  # noqa: E402
+from .common import UNDER_VALGRIND, skip_below_pandas3  # noqa: E402
 
 zoneinfo = pytest.importorskip("zoneinfo")
 
@@ -38,7 +38,11 @@ def _valgrind_first(values):
     return [pytest.param(values[0], marks=pytest.mark.valgrind), *values[1:]]
 
 
-def _transitions(zone, first=2018, last=2027):
+# Two years hold each kind of change, and Python steps slowly under Valgrind.
+YEARS = (2024, 2026) if UNDER_VALGRIND else (2018, 2027)
+
+
+def _transitions(zone, first=YEARS[0], last=YEARS[1]):
     """The UTC seconds at which the offset of ``zone`` changes, found by an
     hourly scan and a bisection."""
     info = zoneinfo.ZoneInfo(zone)
@@ -76,7 +80,7 @@ def transitions(zone):
 NEAR = (-86400, -7200, -3601, -3600, -1800, -1, 0, 1, 1799, 1800, 3599, 3600, 7200, 86400)
 
 
-def instants(zone, randoms=120, seed=7):
+def instants(zone, randoms=20 if UNDER_VALGRIND else 120, seed=7):
     """UTC microseconds at, before and after each transition, random ones, one
     before 1970 and one past the last listed transition."""
     rng = random.Random(seed)
@@ -367,9 +371,11 @@ def test_naive_and_utc_parts_are_unchanged(zone):
 
 
 def year_ticks(zone):
-    """The instants of one year around the 2024 changes, so a bin grid stays small."""
-    low = pd.Timestamp("2023-12-15", tz="UTC").value // 1000
-    high = pd.Timestamp("2025-01-15", tz="UTC").value // 1000
+    """The instants of one year around the 2024 changes, so a bin grid stays small.
+    Under Valgrind, which runs New York only, the weeks around its change of March."""
+    first, last = ("2024-02-25", "2024-03-20") if UNDER_VALGRIND else ("2023-12-15", "2025-01-15")
+    low = pd.Timestamp(first, tz="UTC").value // 1000
+    high = pd.Timestamp(last, tz="UTC").value // 1000
     rng = random.Random(11)
     own = [t for t in instants(zone) if low <= t < high]
     return sorted(set(own + [rng.randrange(low, high) for _ in range(150)]))

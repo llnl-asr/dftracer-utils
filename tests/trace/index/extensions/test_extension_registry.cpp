@@ -203,7 +203,10 @@ void check_chunks_zero_and_two_stored(const PluginData& data) {
 
 }  // namespace
 
-#if DFTRACER_UTILS_TEST_PROBES
+// GCC 13's ASan does not free its own locks in the child of a fork, so a child
+// of a process with busy threads can wait on one forever.
+#if DFTRACER_UTILS_TEST_PROBES && \
+    (defined(__clang__) || !defined(__SANITIZE_ADDRESS__))
 TEST_CASE("a fork child can use a process table held by another thread") {
     Registered reg;
     dftu_utils_test::TestEnvironment env;

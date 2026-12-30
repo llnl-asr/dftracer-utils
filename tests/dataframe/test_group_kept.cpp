@@ -294,9 +294,9 @@ test_types::DiskTurns disk_turns;
 // `run` groups by computed keys, which only the probe keeps off the disk: a
 // build with no probes, such as Valgrind's, takes it at every refusal.
 template <class Run>
-Tight note_disk(Run run) {
+Tight note_disk(Run run, test_types::DiskTurns& turns = disk_turns) {
     const std::uint64_t before = ops::group_columns_runs();
-    dstd::Result<DataFrame> result = disk_turns.run([&](bool disk) {
+    dstd::Result<DataFrame> result = turns.run([&](bool disk) {
         allow_disk(disk);
         dstd::Result<DataFrame> out = run();
         allow_disk(true);
@@ -3022,8 +3022,10 @@ struct AwayGroup {
                               false),
                 "n")};
             const dstd::Vector<dstd::String> names{"k"};
+            test_types::DiskTurns turns;
             const Tight inner = note_disk(
-                [&] { return group_agg_expr(keys, specs, inputs, names); });
+                [&] { return group_agg_expr(keys, specs, inputs, names); },
+                turns);
             AWAY_REFUSED = inner.result ? inner.on_disk
                                         : inner.result.error().condition() ==
                                               dstd::Condition::OutOfMemory;

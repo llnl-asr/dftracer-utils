@@ -12,9 +12,8 @@
 
 namespace dftracer::utils::dataframe::test_types {
 
-// Picks the refused rooms of a cap sweep that go through disk: every one, and
-// under Valgrind, where a disk run takes minutes, the 1st alone since the last
-// fold in memory.
+// Allows one disk run between two folds in memory: a run in every refused room
+// of a cap sweep wrote over 100 GB.
 class DiskTurns {
    public:
     // Runs `op(disk)`, where `disk` says whether a refusal may go to disk.
@@ -22,8 +21,10 @@ class DiskTurns {
     dstd::Result<DataFrame> run(Op&& op) {
         const std::uint64_t before = ops::group_columns_runs();
         dstd::Result<DataFrame> result = op(takes_disk());
-        const bool folded = result && ops::group_columns_runs() == before;
-        refused_ = folded ? 0 : refused_ + 1;
+        if (ops::group_columns_runs() != before)
+            has_run_ = true;
+        else if (result)
+            has_run_ = false;
         return result;
     }
 
@@ -33,14 +34,10 @@ class DiskTurns {
         // rooms where it needs minutes.
         if (memory::detail::active_backend() == memory::Backend::System)
             return false;
-#ifdef DFTRACER_UTILS_VALGRIND_MODE
-        return refused_ == 0;
-#else
-        return true;
-#endif
+        return !has_run_;
     }
 
-    std::uint64_t refused_ = 0;
+    bool has_run_ = false;
 };
 
 }  // namespace dftracer::utils::dataframe::test_types

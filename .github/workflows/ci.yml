@@ -22,10 +22,11 @@ on:
         type: boolean
         default: false
 
-# Forks can reuse a branch name.
+# Forks can reuse a branch name. A new pull request and its label wait for each other: a
+# cancelled job stays red on the commit.
 concurrency:
   group: ci-${{ github.event.pull_request.head.repo.fork && github.ref || github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' && !contains(fromJSON('["opened","ready_for_review","labeled"]'), github.event.action) }}
 
 jobs:
   changes:
@@ -109,9 +110,18 @@ jobs:
               - '!docs/**'
               - '!examples/jit/**'
               - '!**/*.md'
+      # The event of a new pull request comes before its labels.
+      - name: Leave it to the run of the label ci:full
+        id: label
+        if: ${{ !inputs.full && contains(fromJSON('["opened","ready_for_review"]'), github.event.action) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELS: repos/${{ github.repository }}/issues/${{ github.event.number }}/labels
+        run: echo "full=$(gh api "$LABELS" --jq 'any(.[]; .name == "ci:full")')" | tee -a "$GITHUB_OUTPUT"
       - name: Pick the tier
         id: tier
         env:
+          LEFT: ${{ steps.label.outputs.full }}
           FULL: ${{ inputs.full || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
           CODE: ${{ steps.filter.outputs.code }}
           WEB: ${{ steps.filter.outputs.web }}
@@ -119,7 +129,9 @@ jobs:
           RISKY: ${{ steps.filter.outputs.risky }}
           PACKAGING: ${{ steps.filter.outputs.packaging }}
         run: |
-          if [ "$FULL" = true ]; then
+          if [ "$LEFT" = true ]; then
+            FULL=false CODE=false WEB=false NATIVE=false RISKY=false PACKAGING=false
+          elif [ "$FULL" = true ]; then
             CODE=true WEB=true NATIVE=true RISKY=true
           elif [ "$GITHUB_EVENT_NAME" = push ]; then
             CODE=true WEB=false NATIVE=false RISKY=false

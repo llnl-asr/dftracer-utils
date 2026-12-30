@@ -63,6 +63,10 @@ jobs:
         continue-on-error: true
         run: scripts/ci/slow_tests.py build/build-wasm-tests 600
 
+      - name: Run the browser tests
+        if: ${{ !inputs.spill-only }}
+        run: scripts/ci/jobs/wasm.sh browser
+
       - name: sccache stats
         if: always()
         run: sccache --show-stats || true

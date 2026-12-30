@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/file_lock.h>
 #include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/rename.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -46,7 +47,7 @@ Error direct_refused(StringView path) {
 
 /// The error of a space call, where a file system that cannot do it is
 /// Unsupported.
-Error space_error(int error, StringView what) {
+[[maybe_unused]] Error space_error(int error, StringView what) {
     if (error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP)
         return Error(
             Condition::Unsupported,
@@ -402,7 +403,8 @@ Expected<void, Error> File::remove_at(StringView name) const {
 Expected<void, Error> File::rename_at(StringView from, StringView to) const {
     const internal::PathCString c_from(from);
     const internal::PathCString c_to(to);
-    if (::renameat(handle_, c_from.c_str(), handle_, c_to.c_str()) != 0) {
+    if (internal::rename_at(handle_, c_from.view(), handle_, c_to.view()) !=
+        0) {
         return Unexpected(internal::errno_error(errno, from));
     }
     return {};

@@ -93,6 +93,22 @@ For a program in Node, add ``-sNODERAWFS=1 -sEXIT_RUNTIME=1`` to the linker flag
 sees the files of the host and ends when ``main()`` returns.
 A page needs the headers ``Cross-Origin-Opener-Policy: same-origin`` and
 ``Cross-Origin-Embedder-Policy: require-corp``, or the browser gives it no threads.
+
+A page keeps its files in memory and loses them when it closes. To keep an index or a
+trace, add ``-sWASMFS=1`` to the linker flags and mount the storage of the browser before
+the first file call, off the main thread of the page:
+
+.. code-block:: cpp
+
+   #include <dftracer/utils/dstd/browser_storage.h>
+
+   auto mounted = dftracer::utils::dstd::mount_browser_storage("/data");
+   if (!mounted) fail(mounted.error());  // such as a second tab of the website
+
+Files under ``/data`` are there again on the next visit. The browser can still delete
+them when the disk is full, unless ``await navigator.storage.persist()`` in the page
+returns ``true``.
+
 :ref:`webassembly` lists what differs from a native build.
 
 To use your own build instead, build as described in :doc:`../developers`, install it

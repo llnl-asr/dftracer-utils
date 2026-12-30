@@ -171,12 +171,14 @@ def test_runtime_payload_present(wheel_names, required):
 def test_full_include_tree_bundled(wheel_names):
     """The wheel ships the complete include/dftracer/utils tree, not a
     hand-picked subset: every source header must have a matching wheel
-    entry."""
+    entry, except the one that only Emscripten installs."""
     wheel, names = wheel_names
     shipped = {n[len("native/include/dftracer/utils/") :] for n in _include_tree_names(names)}
     expected = _source_tree_headers(REPO_ROOT)
     missing = expected - shipped
-    assert not missing, f"{wheel} is missing headers: {sorted(missing)[:20]}"
+    assert missing == {"dstd/browser_storage.h"}, (
+        f"{wheel} is missing headers: {sorted(missing)[:20]}"
+    )
 
 
 @pytest.mark.parametrize("wheel", WHEELS)

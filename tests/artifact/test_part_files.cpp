@@ -794,11 +794,12 @@ TEST_CASE("a drop counts from the end of the change") {
     }
     SUBCASE("a compact") {
         want = COUNT;
-        // The second file that it makes is the new artifact.
+        // The first write goes to the new artifact, after the lock has its
+        // files.
         drop([&] { return artifact::compact(path); },
              [&](IoStep step) {
                  created += step == IoStep::Create ? 1 : 0;
-                 return created == 2 && step == IoStep::Write;
+                 return created >= 2 && step == IoStep::Write;
              });
     }
     CHECK(is_shifted);

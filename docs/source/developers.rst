@@ -325,7 +325,16 @@ system:
    cmake --build --preset wasm-tests
    ctest --preset wasm-tests
 
-``tests/wasm/skipped.txt`` lists the test cases that cannot run there.
+Tests that need the storage of a browser run in Chromium, through Playwright:
+
+.. code-block:: bash
+
+   (cd tests/wasm && npm ci && npx playwright install chromium)
+   cmake --build --preset wasm-tests --target browser_tests
+   ctest --preset wasm-browser-tests
+
+``tests/wasm/skipped.txt`` lists the test cases that cannot run as WebAssembly, and
+``tests/wasm/browser_skipped.txt`` those that cannot run in a browser.
 Four things differ from a native build:
 
 - A program must call ``dstd::shutdown()`` once, on the thread of ``main()``, after

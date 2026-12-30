@@ -12,6 +12,11 @@ namespace dftracer::utils::dstd::internal {
 int rename_exclusive(int from_dir, CStringView from, int to_dir,
                      CStringView to) noexcept;
 
+/// renameat: 0, or -1 with errno. Every rename goes through it, because in
+/// WebAssembly a plain one can block a lookup in another thread for good.
+int rename_at(int from_dir, CStringView from, int to_dir,
+              CStringView to) noexcept;
+
 /// Swaps two entries in one step, with the errors of @ref rename_exclusive.
 int rename_swap(CStringView a, CStringView b) noexcept;
 

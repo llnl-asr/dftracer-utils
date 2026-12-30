@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# wasm.sh <install|build|run>
+# wasm.sh <install|build|run|browser>
 # WASM_SPILL_ONLY=1 builds and runs only the tests of the spill code.
 source "$(dirname "$0")/common.sh"
 
@@ -38,4 +38,12 @@ run() {
   fi
 }
 
-run_step "${1:-}" install build run
+browser() {
+  use_emsdk
+  npm --prefix tests/wasm ci
+  (cd tests/wasm && npx playwright install --with-deps --only-shell chromium)
+  cmake --build --preset wasm-tests --target browser_tests
+  ctest --preset wasm-browser-tests
+}
+
+run_step "${1:-}" install build run browser

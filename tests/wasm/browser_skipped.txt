@@ -1,0 +1,42 @@
+# Test cases that cannot run in a browser, beside those of skipped.txt.
+
+# A symbolic or a hard link
+artifact/test_changes: a change stays with the file that it was opened for
+artifact/test_changes: a file with two names cannot change
+artifact/test_lock: a second name that a crash left does no harm
+artifact/test_part_files: a drop gives no new time to what a link names
+artifact/test_part_files: a parts folder that is a link is read and never cleaned
+common/test_spill_dir: a TMPDIR that is only /tmp is nobody's choice
+dstd/test_fs: Dir lists names and kinds without a stat
+dstd/test_fs: Dir opens its own descriptor and refuses a symlink when asked
+dstd/test_fs: Dir renames and links by descriptor without replacing an entry
+dstd/test_fs: a trailing separator never follows a symlinked directory
+dstd/test_fs: absolute and canonical
+dstd/test_fs: copy_file refuses to copy a file onto itself
+dstd/test_fs: copy_tree copies files, directories and symlinks
+dstd/test_fs: create_symlink makes a link to a target that need not exist
+dstd/test_fs: is_directory and is_regular_file are false for a missing entry
+dstd/test_fs: remove_all counts what it removed and never follows a link
+dstd/test_fs: stat reports size, kind and mtime
+dstd/test_fs: walk does not follow a symlinked directory
+dstd/test_fs: weakly_canonical resolves the existing prefix and appends the rest
+trace/views/test_sharded_view: a cleanup leaves a folder that only looks like one of a run
+trace/views/test_sharded_view: a discard never follows a link that it finds in a run
+trace/views/test_sharded_view: a discard of a set keeps a store that a link leads to
+trace/views/test_sharded_view: a discard sees through links and parent steps
+trace/views/test_sharded_view: a manifest that cannot be looked up keeps every run
+trace/views/test_sharded_view: a run on another file system than the index is refused
+trace/views/test_sharded_view: a shard index that is a link to a folder elsewhere is merged
+trace/views/test_sharded_view: a shards folder that cannot be resolved is an error
+trace/views/test_sharded_view: a shards folder that is a link works and stays
+trace/views/test_sharded_view: a sweep leaves what the manifest names and a link to it
+trace/views/test_sharded_view: two roots with one scratch folder keep the runs of each other
+
+# A new process
+common/test_spill_dir: an empty spill folder of the working directory goes at the end
+common/test_spill_dir: the gauge of the spill bytes starts with the first spill
+dataframe/test_spill: a plan made before any runtime reads the budget of the process
+dataframe/test_spill: a spool that takes a morsel after a reader is fatal
+
+# A name that is too long: WasmFS has another error for it
+dstd/test_fs: a failure carries the errno text and its condition

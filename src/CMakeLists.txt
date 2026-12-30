@@ -131,6 +131,21 @@ set(DFTRACER_UTILS_DSTD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/simd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/string_intern.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread.cpp)
+if(EMSCRIPTEN)
+  list(REMOVE_ITEM DFTRACER_UTILS_DSTD_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp)
+  set(wasmfs_sources
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/browser_storage.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename_wasm.cpp)
+  list(APPEND DFTRACER_UTILS_DSTD_SOURCES ${wasmfs_sources})
+  # The classes of WasmFS have no public header, and their inline functions pass
+  # a std::unique_ptr as the library does.
+  set_source_files_properties(
+    ${wasmfs_sources}
+    PROPERTIES
+      COMPILE_OPTIONS
+      "-isystem${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs;-U__trivial_abi__")
+endif()
 
 # -----------------------------------------
 # Common library sources
@@ -2967,6 +2982,11 @@ endif()
   endif()
 endif()
 
+set(emscripten_headers "")
+if(NOT EMSCRIPTEN)
+  set(emscripten_headers PATTERN "browser_storage.h" EXCLUDE)
+endif()
+
 # Install headers: <includedir>/dftracer/utils/<subpath>, so a consumer includes
 # <dftracer/utils/...>. A wheel sets the includedir to dftracer/include (beside
 # dftracer/lib and dftracer/bin), so the same rule serves both.
@@ -2974,7 +2994,8 @@ install(
   DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../include/dftracer/utils/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dftracer/utils
   FILES_MATCHING
-  PATTERN "*.h")
+  PATTERN "*.h"
+  ${emscripten_headers})
 
 install(
   DIRECTORY ${CMAKE_BINARY_DIR}/include/dftracer/utils/

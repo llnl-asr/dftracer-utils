@@ -410,9 +410,8 @@ class PivotCursor : public EndingCursor {
         const dstd::String v_name = "__dftu_pivot_value__";
         auto reader = spool_.reader();
         if (!reader) co_return reader.error();
-        // first and last take a cell's row as it is, null or not, as the
-        // eager op does: the stable sort keeps each index value's rows in
-        // input order and widen picks the row. A group-by first skips nulls.
+        // first and last take a cell's present row as it is: the stable sort
+        // keeps each index value's rows in input order and widen picks the row.
         first_only_ = agg_ == "first";
         // From here on each column has one type, the one of the eager op.
         dstd::Vector<JoinedColumn> columns;
@@ -502,7 +501,7 @@ class PivotCursor : public EndingCursor {
                     prev = std::move(key);
                 }
             }
-            if (oc.is_null(i)) continue;
+            if (oc.is_null(i) || vc.is_null(i)) continue;
             auto it = col_of_.find(row_key(cone, i, refusal));
             if (it == col_of_.end()) continue;
             std::int64_t& slot =

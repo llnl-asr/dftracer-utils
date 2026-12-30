@@ -3292,7 +3292,8 @@ Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code) {
     BoolCells c(a->length);
     if (!order_rows(
             a, b, [&](std::int64_t i, dftracer::utils::dstd::Optional<int> o) {
-                if (o) c.set(i, apply_cmp(op, *o));
+                // A NaN has no order: only `!=` is true, as IEEE.
+                c.set(i, o ? apply_cmp(op, *o) : op == CmpOp::Ne);
             }))
         return {};
     return c.finish();

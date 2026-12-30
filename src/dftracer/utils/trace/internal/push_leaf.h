@@ -35,9 +35,9 @@ inline duql::CompareOp compare_of(dataframe::CmpOp op) {
 }
 
 /// The duql literal of `rhs`; none for a scalar of a type the index cannot
-/// compare. With @p finite_only, a double that is not finite gives none too.
+/// compare and for a double that is not finite, which has no duql text.
 inline dstd::Optional<duql::LiteralNode> literal_of(
-    const dataframe::Scalar& rhs, bool finite_only) {
+    const dataframe::Scalar& rhs) {
     switch (rhs.tag()) {
         case DFTU_SCALAR_TAG_I64:
             return duql::LiteralNode{rhs.i64()};
@@ -46,7 +46,7 @@ inline dstd::Optional<duql::LiteralNode> literal_of(
         case DFTU_SCALAR_TAG_STR:
             return duql::LiteralNode{dstd::String(rhs.str())};
         case DFTU_SCALAR_TAG_F64:
-            if (finite_only && !std::isfinite(rhs.f64())) return dstd::nullopt;
+            if (!std::isfinite(rhs.f64())) return dstd::nullopt;
             return duql::LiteralNode{rhs.f64()};
         default:
             return dstd::nullopt;

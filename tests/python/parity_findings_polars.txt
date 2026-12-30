@@ -68,7 +68,6 @@ series.value_counts#3[F] | shape | [type] ours Series (series), library DataFram
 series.value_counts#3[S] | shape | [type] ours Series (series), library DataFrame (frame)
 series.mode#1[I] | shape | [shape] length 1 vs 2
 series.mode#1[F] | shape | [shape] length 1 vs 6
-series.mode#1[S] | shape | [dtype] int64 vs str
 series.arg_sort#1[I] | semantics | [dtype] int64 vs uint32
 series.arg_sort#1[F] | semantics | [dtype] int64 vs uint32
 series.arg_sort#2[I] | semantics | [dtype] int64 vs uint32

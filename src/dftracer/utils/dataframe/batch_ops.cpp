@@ -1918,9 +1918,14 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     }
     if (auto ok = all_converted(mats); !ok) return ok.error();
 
-    // A part with no values takes the type of the parts that have some.
+    // A part with no values takes the type of the parts that have some. When no
+    // part has one, text gives way: a column of nulls with no type is text.
     auto all_null = [](const Series& m) {
         return m.length() > 0 && m.null_count() == m.length();
+    };
+    const bool none_valued = std::all_of(mats.begin(), mats.end(), all_null);
+    const auto gives_way = [&](const Series& m) {
+        return all_null(m) && (!none_valued || is_text(m.type()));
     };
     // Parts of different number types meet as in the diagonal concat; any
     // other mix of types stays an error.
@@ -1929,7 +1934,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         bool differ = false;
         const Series* first = nullptr;
         for (const Series& m : mats) {
-            if (all_null(m)) continue;
+            if (gives_way(m)) continue;
             numbers = numbers && !m.is_json() && widens_to_double(m.type());
             if (first && m.type() != first->type()) differ = true;
             if (!first) first = &m;
@@ -1950,14 +1955,14 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     }
     const auto typed =
         std::find_if(mats.begin(), mats.end(),
-                     [&](const Series& m) { return !all_null(m); });
-    // Nulls alone take the type of the first part.
-    const Series like = (typed == mats.end() ? mats.front() : *typed).share();
+                     [&](const Series& m) { return !gives_way(m); });
+    const Series& like = typed == mats.end() ? mats.front() : *typed;
     TypeId t = like.type();
     const bool nested = is_nested(t);
-    if (!nested && !like.is_json())
+    if (!like.is_json())
         for (Series& m : mats)
             if (m.type() != t && all_null(m) &&
+                (!nested || is_text(m.type())) &&
                 !wide_type_of({m.type(), m.is_json()}, {t, false})) {
                 m = null_column_like(like, m.length());
                 if (!m.valid())
@@ -3251,7 +3256,24 @@ static dstd::Result<DataFrame> concat_raw(
     dstd::Span<const DataFrame* const> parts, ConcatHow how) {
     DataFrame out;
     if (parts.empty()) return out;
-    const dstd::Result<ConcatPlan> plan = ConcatPlan::make(parts, how);
+    // Parts of one index may store its columns at other places.
+    const DataFrame& first = *parts.front();
+    dstd::Vector<const DataFrame*> aligned(parts.begin(), parts.end());
+    dstd::Vector<DataFrame> moved;
+    moved.reserve(parts.size());
+    if (how == ConcatHow::Vertical && first.row_index)
+        for (const DataFrame*& p : aligned) {
+            if (p->names == first.names ||
+                !index_same(p->index_names(), first.index_names()) ||
+                !same_beside_index<dstd::SharedString, dstd::SharedString>(
+                    p->names, first.names, first.index_names()))
+                continue;
+            const dstd::Vector<dstd::String> names(first.names.begin(),
+                                                   first.names.end());
+            DFTRACER_UTILS_TRY(DataFrame same, p->select(names));
+            p = &moved.emplace_back(std::move(same));
+        }
+    const dstd::Result<ConcatPlan> plan = ConcatPlan::make(aligned, how);
     if (!plan) return plan.error();
     out.names = plan->names();
     out.columns.reserve(out.names.size());
@@ -4800,7 +4822,7 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     }
 
     // For each output cell (r, c), the source row into `source` (or -1 = absent
-    // -> null). first/last take a row of `val_col` directly; the numeric modes
+    // -> null). first/last take a present row of `val_col`; the numeric modes
     // aggregate via group_agg, then take a row of the aggregate result. Both
     // reduce to a type-generic gather.
     Series source;
@@ -4840,7 +4862,8 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     } else {
         source = val_col.share();
         for (std::int64_t i = 0; i < n; ++i) {
-            if (idx_col.is_null(i) || col_col.is_null(i)) continue;
+            if (idx_col.is_null(i) || col_col.is_null(i) || val_col.is_null(i))
+                continue;
             dstd::String rk, ck;
             if (!try_append_cell(rk, idx_col, i, refused) ||
                 !try_append_cell(ck, col_col, i, refused))

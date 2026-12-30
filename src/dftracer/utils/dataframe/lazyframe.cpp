@@ -4379,9 +4379,16 @@ dstd::Result<dstd::Vector<Field>> join_fields(const JoinOp& join) {
                            join.left_on, join.right_on, join.how, join.suffix);
 }
 
+// The columns of the output of `plan`, or none when its data names some of
+// them: a schema of the others alone is not one to look a name up in.
+dstd::Vector<Field> declared_fields(const LazyFrame& plan) {
+    if (data_named(plan)) return {};
+    return plan.output_schema().fields;
+}
+
 // Reads what `join` keeps of its right plan.
 void read_right(JoinOp& join) {
-    join.right_fields = join.other.output_schema().fields;
+    join.right_fields = declared_fields(join.other);
     join.right_named = data_named(join.other);
     join.right_rest = can_carry_rest(join.other);
 }
@@ -4947,14 +4954,14 @@ dstd::Result<void> load_index(const LazyFrame& lf) {
     return source.load_schema();
 }
 
-// An error when the columns of `plan` cannot be read, or when it declares its
-// columns and lacks one of `cols`.
+// An error when the columns of `plan` cannot be read, or when it declares all
+// its columns and lacks one of `cols`.
 dstd::Result<void> check_held(const LazyFrame& plan,
                               dstd::Span<const dstd::String> cols,
                               dstd::StringView op) {
     if (auto loaded = detail::load_names(plan); !loaded) return loaded.error();
     const dstd::Vector<dstd::String> names = plan.schema();
-    if (names.empty()) return {};
+    if (names.empty() || data_named(plan)) return {};
     return require_cols(names, cols, op);
 }
 
@@ -7743,7 +7750,7 @@ LazyFrame LazyFrame::join(LazyFrame other, dstd::Vector<dstd::String> left_on,
     auto left_fields = joined_schema(*this);
     const bool can_keep = left_fields || !has_named_aggregate(*this);
     if (!left_fields)
-        left_fields = dstd::make_shared<JoinSchema>(output_schema().fields);
+        left_fields = dstd::make_shared<JoinSchema>(declared_fields(*this));
     JoinOp join{std::move(other),
                 std::move(left_on),
                 std::move(right_on),
@@ -8210,6 +8217,16 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         if (bare_left.schema().size() != left_names.size() ||
             bare_right.schema().size() != right_names.size())
             return bare_left.concat(bare_right);
+    } else if (const IndexList index = plan_index(*this); !index.empty()) {
+        // Plans of one index may hold its columns at other places.
+        if (auto loaded = load_both(detail::load_names, *this, other); !loaded)
+            return failed(loaded.error());
+        dstd::Vector<dstd::String> names = schema();
+        const dstd::Vector<dstd::String> other_names = other.schema();
+        if (names != other_names && !data_named(*this) && !data_named(other) &&
+            same_beside_index<dstd::String, dstd::String>(other_names, names,
+                                                          index))
+            other = other.select(std::move(names));
     }
     // A plan named by its data is joined by name when it runs, also one that
     // holds a pivot, to_dummies or describe earlier than its last op: the run

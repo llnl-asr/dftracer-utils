@@ -2402,6 +2402,8 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``reverse=True``), best first; a null never ranks (polars ``top_k``).
         Several ``by`` columns rank lexicographically."""
         if isinstance(by, str):
+            # topk ranks the nulls last, so a smaller k leaves them out.
+            k = min(k, self[by].count())
             return _bound(_ext.DataFrame.topk(self, by, k, not reverse))
         cols = list(by)
         present = self[cols[0]].is_not_null()

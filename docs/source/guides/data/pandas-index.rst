@@ -41,6 +41,7 @@ Every frame op has one rule, in ``frame_op_index_rules.def``.
 - ``group_by``, ``group_by_dynamic`` and ``pivot`` index the result by their key, time columns when the input was indexed.
 - ``join`` keeps the left key names when both sides are indexed on exactly their join keys.
 - ``concat`` and ``union`` keep the shared names when every input has the same ones.
+  They find an index column by its name, wherever the frame stores it.
 - ``describe``, ``reduce``, ``with_row_index``, ``unpivot`` and the like give no index.
   The pandas ``melt`` gives a ``RangeIndex``.
 

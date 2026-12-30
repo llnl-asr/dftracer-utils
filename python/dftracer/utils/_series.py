@@ -1481,8 +1481,10 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
 
     def mode(self) -> Series[Scalar]:
         """The most frequent value as a one-element Series (pandas returns every
-        mode; the engine keeps one)."""
-        return Series([super().mode()])
+        mode; the engine keeps one), empty when no value counts. A null and a NaN
+        do not count, as in pandas."""
+        value = super().mode()
+        return self.head(0) if value is None else Series([value])
 
     def gather(self, indices: Series | Sequence[int]) -> Self:
         """The rows at ``indices`` (a Series or a list; any order, repeats

@@ -268,12 +268,11 @@ dstd::String set_text(const Series& c, std::int64_t i, bool typed) {
             return text;
         }
         case TypeId::Float16:
-            return dftracer::utils::dstd::double_text(read_f64(c, i));
+            return dstd::double_text(read_f64(c, i));
         case TypeId::Float32:
-            return dftracer::utils::dstd::float_text(
-                static_cast<float>(read_f64(c, i)));
+            return dstd::float_text(static_cast<float>(read_f64(c, i)));
         case TypeId::Float64:
-            return dftracer::utils::dstd::double_text(read_f64(c, i));
+            return dstd::double_text(read_f64(c, i));
         default:
             return cell_repr(c, i);
     }
@@ -281,16 +280,22 @@ dstd::String set_text(const Series& c, std::int64_t i, bool typed) {
 
 // False, with the value left out, for an untyped value that holds the
 // separator; the caller reports it after the row loop.
-bool set_insert(AggState::StringSet& set, dstd::String v, bool typed) {
+bool set_insert(AggState::StringSet& set, dstd::String v, bool typed,
+                bool floats) {
     if (!typed && v.find(AGG_SET_SEP) != dstd::String::npos) return false;
+    if (floats && holds_other_zero(set, v)) return true;
     set.insert(std::move(v));
     return true;
 }
 
 // KMV element hash. XXH3 avalanches, which makes the bottom-k order (and the
 // [0,1) normalization the estimator divides by) uniform.
-std::uint64_t kmv_hash(dstd::StringView v) {
-    return dftracer::utils::dstd::hash::xxh3_64(v);
+// The two zeros of a float column (`floats`) have one hash.
+std::uint64_t kmv_hash(dstd::StringView v, bool floats) {
+    if (floats && !v.empty() && v.front() == '-')
+        if (const dstd::StringView zero = other_zero(v); !zero.empty())
+            v = zero;
+    return dstd::hash::xxh3_64(v);
 }
 
 }  // namespace
@@ -2800,9 +2805,9 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
         const bool full = counts[slot] && m.size() >= st.kmv_k[slot];
         KmvMap next;
         for (dstd::String& v : retext(m, second, false)) {
-            const std::uint64_t h = kmv_hash(v);
+            const std::uint64_t h = kmv_hash(v, holds_floats(to));
             lost = lost || (full && !m.contains(h));
-            next.insert_or_assign(h, std::move(v));
+            next.try_emplace(h, std::move(v));
         }
         kmv_trim(next, st.kmv_k[slot]);
         m = std::move(next);
@@ -4382,12 +4387,13 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 if (vc->is_null(i)) continue;
                 dstd::String v = cell_repr(*vc, i);
                 KmvMap& m = st.kmv[kbase + slot];
-                const std::uint64_t h = kmv_hash(v);
+                const std::uint64_t h =
+                    kmv_hash(v, st.float_texts(st.kmv_val_col[slot]));
                 // Past the k-th smallest hash the element cannot enter, so the
                 // common case costs one compare and no allocation.
                 if (m.size() >= st.kmv_k[slot] && h >= m.rbegin()->first)
                     continue;
-                m.insert_or_assign(h, std::move(v));
+                m.try_emplace(h, std::move(v));
                 kmv_trim(m, st.kmv_k[slot]);
             }
         }
@@ -4424,7 +4430,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     values[static_cast<std::size_t>(st.ss_val_col[slot])];
                 if (vc->is_null(i)) continue;
                 space_saving_offer(st.ss_counters[sbase + slot], st.ss_k[slot],
-                                   cell_repr(*vc, i), 1);
+                                   cell_repr(*vc, i), 1,
+                                   st.float_texts(st.ss_val_col[slot]));
             }
         }
         if (st.has_co) {
@@ -4448,9 +4455,9 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 AggState::StringSet& set =
                     st.sets[static_cast<std::size_t>(g) * st.n_set + slot];
                 if (!set_is_list(vc->type())) {
-                    if (!set_insert(set,
-                                    set_text(*vc, i, set_slot_typed[slot] != 0),
-                                    set_slot_typed[slot] != 0))
+                    if (!set_insert(
+                            set, set_text(*vc, i, set_slot_typed[slot] != 0),
+                            set_slot_typed[slot] != 0, st.float_set(slot)))
                         if (separator_group == static_cast<std::size_t>(-1))
                             separator_group = static_cast<std::size_t>(g);
                     continue;
@@ -4466,7 +4473,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     if (!elems.is_null(k) &&
                         !set_insert(
                             set, set_text(elems, k, set_slot_typed[slot] != 0),
-                            set_slot_typed[slot] != 0))
+                            set_slot_typed[slot] != 0, st.float_set(slot)))
                         if (separator_group == static_cast<std::size_t>(-1))
                             separator_group = static_cast<std::size_t>(g);
             }

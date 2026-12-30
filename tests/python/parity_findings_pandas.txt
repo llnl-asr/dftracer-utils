@@ -64,7 +64,6 @@ pandas3:series.value_counts#1[S] | semantics | pandas 3 only: [dtype] int64 vs i
 pandas3:series.value_counts#2[S] | semantics | pandas 3 only: [dtype] int64 vs int64[pyarrow]
 pandas3:series.value_counts#3[S] | semantics | pandas 3 only: [dtype] float64 vs double[pyarrow]
 pandas3:series.value_counts#4[S] | semantics | pandas 3 only: [dtype] int64 vs int64[pyarrow]
-series.mode#1[S] | semantics | [dtype] int64 vs str
 series.mode#2[I] | semantics | [error] ours raised TypeError: Series.mode() got an unexpected keyword argument 'dropna'
 series.head#3[I] | shape | [shape] length 0 vs 6
 series.head#3[F] | shape | [shape] length 0 vs 5

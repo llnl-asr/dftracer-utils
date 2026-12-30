@@ -173,7 +173,8 @@ dstd::Result<void> check_field_types(
     for (const dstd::String& n : by) {
         const Field* l = field_named(lf, n);
         const Field* r = field_named(rf, n);
-        if (known(l) && known(r) && l->type.id != r->type.id)
+        if (known(l) && known(r) &&
+            !ops::key_types_match(l->type.id, r->type.id))
             return invalid_argument<"{}: equi column types differ">(who);
         for (const Field* f : {l, r})
             if (known(f) && !ColumnReader::supports(f->type.id))
@@ -420,7 +421,7 @@ class OrderedJoin : public EndingCursor {
 
     bool same_group(const LeftBlock& L, std::int64_t r, const Seg& s,
                     std::int64_t j) const {
-        return ops::compare_keys(L.by, r, s.keys, j) == 0;
+        return ops::keys_match(L.by, r, s.keys, j);
     }
 
     // Whether right row `j` of `s` is of left row `r`'s group, has a time, and
@@ -506,7 +507,7 @@ class OrderedJoin : public EndingCursor {
         if (s.hi && L.t->type() != s.hi->type())
             return invalid_argument<"{}: point/lo/hi types differ">(who_);
         for (std::size_t k = 0; k < L.by.size(); ++k)
-            if (L.by[k].type() != s.keys[k].type())
+            if (!ops::key_types_match(L.by[k].type(), s.keys[k].type()))
                 return invalid_argument<"{}: equi column types differ">(who_);
         if (L.t->is_bytes())
             return invalid_argument<"{}: time columns must be numeric">(who_);

@@ -346,7 +346,7 @@ dstd::Optional<duql::Expr> as_leaf(const dataframe::Expr& e,
         const dstd::String& field = columns[static_cast<std::size_t>(ci)].name;
         if (op == dataframe::CmpOp::Ne) return dstd::nullopt;
         const duql::CompareOp qop = trace::internal::compare_of(op);
-        auto lit = trace::internal::literal_of(rhs, true);
+        auto lit = trace::internal::literal_of(rhs);
         if (!lit) return dstd::nullopt;
         return duql::field_cmp(field, qop, std::move(*lit));
     }

@@ -3503,7 +3503,8 @@ TEST_SUITE("vec") {
 
         dstd::Vector<dstd::String> names{"a", "b", "b"};
         Series sc = Series::strings(names);
-        CHECK(sc.mode().str().empty());
+        CHECK(sc.mode().str() == "b");
+        CHECK(ic.mode().str().empty());
     }
 
     TEST_CASE("A1 rounding + sign/negate elementwise") {

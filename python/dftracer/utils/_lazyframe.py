@@ -977,10 +977,10 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
                 and rest[0] in names
             ):
                 keys.append(rest.pop(0))
+        if not rest:
+            return self._grouped_by(keys, dropna)
         undeclared = _has_undeclared(self)
         plan = self._with_scan_names(keys) if undeclared else self
-        if not rest:
-            return LazyGroupBy(plan, keys, dropna=dropna)
         # With no key a bare op ("count", "sum") is the pandas form, an
         # aggregate of every column, which the group-by reads from the schema.
         is_spec = bool(keys)
@@ -994,6 +994,11 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
             plan = plan._with_scan_names(_agg_columns(rest))
         out = plan._new(_ext.LazyFrame.group_by(plan, keys, rest), keys)
         return _drop_null_key_groups(out, keys) if dropna else out
+
+    def _grouped_by(self, keys: list[str], dropna: bool) -> LazyGroupBy:
+        """The group-by of a step that names each column it reads. No column is
+        picked by its type, so it does not wait for the types as ``group_by``."""
+        return LazyGroupBy(self._with_scan_names(keys), keys, dropna=dropna)
 
     @_after_input("reduce", typed=True)
     def reduce(self, agg: str) -> LazyFrame:
@@ -1675,6 +1680,11 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         out = self._source._new(native, self._keys)
         return _drop_null_key_groups(out, self._keys) if self._dropna else out
 
+    def _over(self, plan: LazyFrame, *more_keys: str) -> LazyGroupBy:
+        """This group-by over the rows of ``plan``, with ``more_keys`` as
+        further keys: a method that groups again keeps a null key as this does."""
+        return LazyGroupBy(plan, [*self._keys, *more_keys], dropna=self._dropna)
+
     @property
     def keys(self) -> list[str]:
         return list(self._keys)
@@ -1737,9 +1747,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         """The exact ``q`` quantile of each numeric column per group; the
         interpolation (``linear``, ``nearest``, ``lower``, ``higher`` or
         ``midpoint``) is linear by default (pandas ``GroupBy.quantile``)."""
-        return group_quantile(
-            self._plan, self._keys, self._value_columns(), float(q), interpolation
-        )
+        return group_quantile(self, self._value_columns(), float(q), interpolation)
 
     def ffill(self) -> LazyFrame:
         """:meth:`GroupBy.ffill` as a plan step; ``bfill`` likewise."""
@@ -1762,7 +1770,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         position, concatenated, deduplicated and sorted back to input order."""
         row = free_name("__dftu_group_row__", self._plan.columns)
         indexed = self._plan.with_row_index(row)
-        picked = [LazyGroupBy(indexed, self._keys).nth(int(i)) for i in indices]
+        picked = [self._over(indexed).nth(int(i)) for i in indices]
         if not picked:
             return self._plan.head(0)
         out = picked[0].concat(*picked[1:]) if len(picked) > 1 else picked[0]
@@ -1777,7 +1785,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         indexed = self._plan.with_row_index(row)
         hashed = indexed.with_column(key, (Col(row) + int(seed)).mix64())
         ordered = hashed.sort_by_multi(self._keys + [key])
-        picked = LazyGroupBy(ordered, self._keys).head(int(n))
+        picked = self._over(ordered).head(int(n))
         return picked.sort_by(row).select(*self._plan.columns)
 
     def resample(self, rule: int | str, on: str | None = None, unit: str = "us") -> GroupResample:
@@ -1791,7 +1799,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
             raise ValueError(f"resample: {time!r} is a group key")
         every = rule_to_units(rule, unit)
         bucket = ((Col(time) / every).floor() * every).cast("int64")
-        grouped = LazyGroupBy(self._plan.with_column(time, bucket), self._keys + [time])
+        grouped = self._over(self._plan.with_column(time, bucket), time)
         return GroupResample(grouped, self._keys + [time])
 
     # -- the rest of the pandas GroupBy surface, as streaming compositions ----
@@ -1814,16 +1822,11 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         return self._plan.set_index(self._keys).loc[key, :]
 
     def nunique(self) -> LazyFrame:
-        """Distinct present values per group and non-key column, exact: a
-        group-by over the keys plus the column, then a count per key."""
-        out: LazyFrame | None = None
-        for c in [n for n in self._plan.columns if n not in self._keys]:
-            pairs = LazyGroupBy(self._plan.filter(col(c).is_not_null()), self._keys + [c]).size()
-            counts = pairs.group_by(self._keys).agg(f"count::{c}")
-            out = counts if out is None else out.join(counts, on=self._keys)
-        if out is None:
+        """Distinct present values per group and non-key column, exact."""
+        cols = [n for n in self._plan.columns if n not in self._keys]
+        if not cols:
             raise ValueError("nunique: no columns besides the keys")
-        return out
+        return self.agg(*[col(c).n_unique().alias(c) for c in cols])
 
     def sem(self) -> LazyFrame:
         """Standard error of the mean per group: ``std / sqrt(count)``."""
@@ -1848,7 +1851,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         plan = self._plan
         for c in cols:
             plan = plan.with_column(c, (col(c).cast("float64") != 0).cast("int64"))
-        out = plan.group_by(self._keys).agg(*[f"{agg}:{c}:{c}" for c in cols])
+        out = self._over(plan).agg(*[f"{agg}:{c}:{c}" for c in cols])
         for c in cols:
             out = out.with_column(c, col(c) != 0)
         return out
@@ -1871,7 +1874,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         else:
             plan = plan.with_row_index(label)
         cols = self._value_columns("sum")
-        out = plan.group_by(self._keys).agg(*[f"{op}:{label}:{c}:{c}" for c in cols])
+        out = self._over(plan).agg(*[f"{op}:{label}:{c}:{c}" for c in cols])
         # The arg aggregates report the label's repr (a string); a row
         # position parses back to Int64 (a set index keeps its own type only
         # when it is numeric, which the collect-time cast decides).
@@ -1912,7 +1915,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         out = self.agg(*specs)
         for q in (0.25, 0.5, 0.75):
             names = {c: f"{c}_{int(q * 100)}%" for c in cols}
-            out = out.join(self.quantile(q).rename(names), on=self._keys)
+            out = out.join(self.quantile(q).rename(names), on=self._keys, nulls_equal=True)
         order = [*self._keys]
         for c in cols:
             order += [
@@ -1929,7 +1932,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         plan = self._plan
         for c in cols:
             plan = plan.filter(col(c).is_not_null())
-        out = LazyGroupBy(plan, self._keys + cols).agg(Agg("count", None, "count"))
+        out = self._over(plan, *cols).agg(Agg("count", None, "count"))
         return out.sort_values(
             self._keys + ["count"], ascending=[True] * len(self._keys) + [ascending]
         )
@@ -1946,9 +1949,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         )
         held = dict(zip(cols, temps))
         indexed = self._plan.with_row_index(row)
-        grouped = indexed.group_by(self._keys, dropna=self._dropna).agg(
-            *[f"{agg}:{c}:{held[c]}" for c in cols]
-        )
+        grouped = self._over(indexed).agg(*[f"{agg}:{c}:{held[c]}" for c in cols])
         if not self._keys:
             raise ValueError("transform: the group-by has no keys; use reduce")
         # A null key is a group of its own when dropna is off, as in pandas.
@@ -1985,7 +1986,7 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
             )
         row = free_name("__dftu_row__", [*self._plan.columns, *(a.out for a in aggs)])
         indexed = self._plan.with_row_index(row)
-        grouped = LazyGroupBy(indexed, self._keys, dropna=self._dropna).agg(*aggs)
+        grouped = self._over(indexed).agg(*aggs)
         joined = indexed.join(grouped, on=self._keys, nulls_equal=True).sort_by(row)
         return joined.with_column("value", rewritten).select("value")
 

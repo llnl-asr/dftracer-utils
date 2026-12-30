@@ -1116,7 +1116,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             quant = GroupBy.quantile(self, q)
             names = {c: f"{c}_{int(q * 100)}%" for c in cols}
             if self._keys:
-                out = out.join(quant.rename(names), on=self._keys)
+                out = out.join(quant.rename(names), on=self._keys, nulls_equal=True)
             else:
                 out = out.with_columns(**{names[c]: self._col(quant, c) for c in cols})
         order = [*self._keys]
@@ -1835,8 +1835,7 @@ def trace_group(
 
 
 def group_quantile(
-    plan: LazyFrame,
-    keys: list[str],
+    grouped: LazyGroupBy,
     columns: list[str],
     q: float,
     interpolation: str = "linear",
@@ -1848,7 +1847,8 @@ def group_quantile(
     check_quantile(q, interpolation)
     if not columns:
         raise ValueError("quantile: no numeric column to reduce")
-    out = cast("LazyGroupBy", plan.group_by(keys)).agg(
+    keys = grouped.keys
+    out = grouped.agg(
         *[Agg("quantile", Col(c), c, param=float(q), interpolation=interpolation) for c in columns]
     )
     return out.sort_by_multi(keys) if keys else out

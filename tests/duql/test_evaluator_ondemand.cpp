@@ -217,10 +217,10 @@ TEST_CASE("the on-demand evaluator equals the DOM evaluator") {
 
 TEST_CASE("a field read twice in one evaluation gives the same value") {
     auto q = duql::Query::from_string(
-        R"(dur > 1000 and dur < 3000 and args.size > 1 and args.size < 9999 and name == "read" and name != "write")");
+        R"(dur > 1000 and dur < 3000 and args.size > 1 and args.size < 9999 and name == "read" and name != "write" and (name == "read") is not null and (dur ?? 0) == 2000 and args.none is null and args.none is not missing and len(args.l) == 2 and len(args.l) < 3)");
     REQUIRE(q.has_value());
-    const simdjson::padded_string text(
-        dstd::String(R"({"name":"read","dur":2000,"args":{"size":4096}})"));
+    const simdjson::padded_string text(dstd::String(
+        R"({"name":"read","dur":2000,"args":{"size":4096,"none":null,"l":[1,2]}})"));
     simdjson::ondemand::parser parser;
     simdjson::ondemand::document doc;
     REQUIRE(parser.iterate(text).get(doc) == simdjson::SUCCESS);

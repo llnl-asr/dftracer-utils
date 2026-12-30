@@ -1091,8 +1091,10 @@ DFTU_EXPORT int32_t dftu_series_any(const dftu_series* v);
 DFTU_EXPORT int64_t dftu_series_arg_min(const dftu_series* v);
 DFTU_EXPORT int64_t dftu_series_arg_max(const dftu_series* v);
 
-/** Most frequent non-null value (hash-based; first-seen wins on ties). Read
- * with scalar_value<T>(). */
+/** Most frequent non-null value (hash-based; the value whose count reaches the
+ * top first wins a tie). A NaN does not count. A text column gives a STR scalar
+ * borrowed from it, a Bool column 0 or 1. A NULL scalar when no value counts,
+ * an ERR scalar, as from dftu_series_reduce, for another type. */
 DFTU_EXPORT dftu_scalar dftu_series_mode(const dftu_series* v);
 
 /** Group `values` by `keys` (equal length) in one pass. `op_mask` is a

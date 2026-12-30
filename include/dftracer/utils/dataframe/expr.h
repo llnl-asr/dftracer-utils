@@ -244,9 +244,10 @@ Expr expr_arith(ArithOp op, const Expr& a, const Expr& b);
 Expr expr_neg(const Expr& a);
 
 /// `a <cmp> b` for two expressions of one domain (numeric, String or Bool),
-/// Bool; null where either side is null. Integers and doubles compare exactly
-/// (2^53 + 1 is not equal to 2^53.0). @ref eval and @ref infer_type fail for
-/// two domains that do not compare.
+/// Bool; null where either side is null. A NaN compares as in IEEE 754: only
+/// Ne is true. Integers and doubles compare exactly (2^53 + 1 is not equal to
+/// 2^53.0). @ref eval and @ref infer_type fail for two domains that do not
+/// compare.
 Expr expr_cmp_expr(CmpOp cmp, const Expr& a, const Expr& b);
 
 /// A call of the plugin UDF registered under `name` (see

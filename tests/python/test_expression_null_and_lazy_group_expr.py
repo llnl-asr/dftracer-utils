@@ -239,3 +239,33 @@ def test_lazy_group_by_hidden_value_names_never_hide_a_missing_column():
         f.group_by("k").agg(*aggs)
     with pytest.raises((KeyError, ValueError)):
         f.lazy().group_by("k").agg(*aggs).collect()
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("budget", [None, 1])
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda g: g.nunique(),
+        lambda g: g.median(),
+        lambda g: g.quantile(0.5),
+        lambda g: g.describe(),
+        lambda g: g.std(),
+        lambda g: g.first(),
+        lambda g: g.sum(),
+        lambda g: g.value_counts(),
+    ],
+    ids=["nunique", "median", "quantile", "describe", "std", "first", "sum", "value_counts"],
+)
+def test_a_lazy_group_method_keeps_the_null_key_as_the_eager_one(step, budget, dropna):
+    keys = pa.array([1, None, 1, None, 2, 2], pa.int64())
+    f = DataFrame.from_arrow(pa.table({"k": keys, "v": [1.0, 2.0, 3.0, 5.0, None, None]}))
+    plan = f.lazy() if budget is None else f.lazy().memory_budget(budget)
+    want = step(f.group_by("k", dropna=dropna)).to_arrow().to_pydict()
+    got = step(plan.group_by("k", dropna=dropna)).collect().to_arrow().to_pydict()
+    assert sorted(got) == sorted(want)
+    assert (None in got["k"]) is not dropna
+    order = sorted(got)
+    assert sorted(zip(*[got[c] for c in order]), key=repr) == sorted(
+        zip(*[want[c] for c in order]), key=repr
+    )

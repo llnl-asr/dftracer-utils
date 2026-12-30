@@ -206,13 +206,12 @@ TEST_CASE("typed set_union of floats, unsigned integers and bools") {
         dftu_utils_test::ok(typed_of(fc, {"a", "a", "a", "a", "a", "a"}));
     CHECK(rf.column("u").child(0).type() == dataframe::TypeId::Float64);
     const dstd::Vector<double> got = list_cell<double>(rf, 0);
-    REQUIRE(got.size() == 5);
-    CHECK(std::signbit(got[0]));  // negative zero before zero
+    REQUIRE(got.size() == 4);
+    CHECK(std::signbit(got[0]));  // the zero seen first
     CHECK(got[0] == 0.0);
-    CHECK(got[1] == 0.0);
-    CHECK(got[2] == 0.1);
-    CHECK(got[3] == 1e300);
-    CHECK(std::isnan(got[4]));  // NaN last
+    CHECK(got[1] == 0.1);
+    CHECK(got[2] == 1e300);
+    CHECK(std::isnan(got[3]));  // NaN last
 
     dstd::Vector<std::uint64_t> u{18446744073709551615ull, 3, 3};
     Series uc = Series::flat(dataframe::TypeId::Uint64, u.data(), 3);
@@ -280,6 +279,31 @@ TEST_CASE("typed set_union merges with a serialized partial") {
         auto d = list_cell<std::int64_t>(direct, r);
         CHECK(m == d);
         CHECK(std::is_sorted(m.begin(), m.end()));
+    }
+}
+
+TEST_CASE("a zero of the other sign in a serialized partial is no new value") {
+    const std::int64_t k[4] = {0, 0, 0, 0};
+    const Series key = Series::flat_i64(k, 4);
+    const dstd::Vector<AggSpec> specs{{AggOp::SetUnion, 0, "u", 1.0},
+                                      {AggOp::Distinct, 0, "n"},
+                                      {AggOp::Sample, 0, "m", 8.0},
+                                      {AggOp::ApproxTopK, 0, "t", 8.0}};
+    for (const double first : {0.0, -0.0}) {
+        const double v[4] = {first, 1.5, -first, 1.5};
+        const Series val = Series::flat_f64(v, 4);
+        const dstd::Vector<const Series*> vals{&val};
+        const DataFrame merged = merged_across_blob(specs, key, vals, 2, 4);
+        const dstd::Vector<double> set = list_cell<double>(merged, 0);
+        REQUIRE(set.size() == 2);
+        CHECK(set[0] == 0.0);
+        CHECK(std::signbit(set[0]) == std::signbit(first));
+        CHECK(merged.column("n").data<std::int64_t>()[0] == 2);
+        CHECK(merged.column("m").offsets()[1] == 2);
+        CHECK(merged.column("t").offsets()[1] == 2);
+        const Series count = merged.column("t").child(0).child(1);
+        CHECK(count.data<std::uint64_t>()[0] == 2);
+        CHECK(count.data<std::uint64_t>()[1] == 2);
     }
 }
 

@@ -361,3 +361,41 @@ class TestRuntimeAndStream:
     def test_directory_input(self, trace):
         viewer = TraceViewer(os.path.dirname(trace))
         assert viewer.collect().height == 32
+
+
+@pytest.fixture
+def sparse_trace(tmp_path):
+    """Events whose ``args.x`` is a number, null or missing."""
+    path = str(tmp_path / "sparse.pfw.gz")
+    cells = [{"x": 5}, {}, {"x": None}, {"x": 7}, {"x": 5}]
+    with gzip.open(path, "wt") as f:
+        for i, cell in enumerate(cells):
+            event = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "ts": i, "dur": 1}
+            f.write(json.dumps({"id": i, **event, "args": {"r": i, **cell}}) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("scanned", [False, True])
+def test_a_pushed_filter_keeps_the_rows_the_engine_keeps(sparse_trace, scanned):
+    if scanned:
+        TraceViewer(sparse_trace).collect()
+    x, r = col("args.x"), col("args.r")
+    inf = float("inf")
+    cases = {
+        "not in": (~x.is_in([5]), [1, 2, 3]),
+        "not in nothing": (~x.is_in([]), [0, 1, 2, 3, 4]),
+        "in nothing": (x.is_in([]), []),
+        "not in and": (~(x.is_in([5]) & (r >= 0)), [1, 2, 3]),
+        "not in or": (~(x.is_in([5]) | (r > 3)), [1, 2, 3]),
+        "not not in": (~~x.is_in([5]), [0, 4]),
+        "not equal": (~(x == 5), [3]),
+        "below inf": (x < inf, [0, 3, 4]),
+        "above -inf": (x > -inf, [0, 3, 4]),
+        "not inf": (x != inf, [0, 3, 4]),
+        "inf": (x == inf, []),
+    }
+    for name, (predicate, want) in cases.items():
+        plan = TraceViewer(sparse_trace).lazy().select("args.r", "args.x")
+        assert sorted(plan.filter(predicate).collect()["args.r"].to_list()) == want, name
+        held = plan.collect().lazy().filter(predicate).collect()
+        assert sorted(held["args.r"].to_list()) == want, name

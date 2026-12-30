@@ -52,7 +52,7 @@ def positions(n: int, start: int = 0) -> Series:
     from ._series import Series
 
     if n <= _WINDOW:
-        return Series.from_list(list(range(start, start + n)))
+        return Series.from_list(list(range(start, start + n)), DType.INT64)
     from ._dataframe import DataFrame
 
     nulls = _ext._series_nulls(int(DType.INT64), n)

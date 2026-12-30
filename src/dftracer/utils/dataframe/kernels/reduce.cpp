@@ -189,6 +189,12 @@ void store_domain(dftu_scalar& out, T value) {
     }
 }
 
+void store_domain(dftu_scalar& out, dftracer::utils::dstd::StringView value) {
+    out.kind = DFTU_SCALAR_TAG_STR;
+    out.len = static_cast<std::uint32_t>(value.size());
+    out.value.s = value.data() != nullptr ? value.data() : "";
+}
+
 // Integer sums accumulate in the widest same-signedness type (no overflow of a
 // narrow input); a float sum adds in its own type, as numpy and pandas do.
 template <class T>
@@ -510,7 +516,7 @@ void mode_serial(dftracer::utils::dstd::Span<const T> vals, dftu_scalar& out) {
             best = x;
         }
     }
-    store_domain<T>(out, best);
+    store_domain(out, best);
 }
 
 // The valid values of `v` in row order, each chunk of a CHUNKED column read
@@ -547,7 +553,7 @@ void mode_one(const dftu_series& v, dftu_scalar& out) {
     const std::int64_t m = static_cast<std::int64_t>(vals.size());
 
     if (m == 0) {
-        store_domain<T>(out, T{});
+        out.kind = DFTU_SCALAR_TAG_NULL;
         return;
     }
     if (!dftracer::utils::dataframe::parallel_backend_installed() ||
@@ -574,7 +580,7 @@ void mode_one(const dftu_series& v, dftu_scalar& out) {
             candidates.insert(vals[static_cast<std::size_t>(j)]);
 
     if (candidates.size() == 1) {
-        store_domain<T>(out, *candidates.begin());
+        store_domain(out, *candidates.begin());
         return;
     }
 
@@ -582,6 +588,49 @@ void mode_one(const dftu_series& v, dftu_scalar& out) {
     for (const T x : vals)
         if (candidates.count(x) != 0) tied.push_back(x);
     mode_serial<T>(tied, out);
+}
+
+// The mode of a text column, borrowed from it.
+void collect_mode_texts(
+    const dftu_series& v,
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView>& vals) {
+    if (v.is_chunked()) {
+        for (const auto& chunk : v.nested)
+            if (chunk.series) collect_mode_texts(*chunk.series, vals);
+        return;
+    }
+    dftracer::utils::dstd::StringView cur;
+    for (std::int64_t i = 0; i < v.length; ++i)
+        if (dftracer::utils::dataframe::str_at(&v, i, cur)) vals.push_back(cur);
+}
+
+dftu_scalar mode_text(const dftu_series& v) {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView> vals;
+    vals.reserve(static_cast<std::size_t>(v.length));
+    collect_mode_texts(v, vals);
+    dftu_scalar out{};
+    out.kind = DFTU_SCALAR_TAG_NULL;
+    if (!vals.empty())
+        mode_serial<dftracer::utils::dstd::StringView>(vals, out);
+    return out;
+}
+
+// The mode of a Bool column as 0 or 1; the value whose count first reaches the
+// top wins a tie, as in mode_serial.
+dftu_scalar mode_bool(const dftu_series& v) {
+    dftu_scalar out{};
+    out.kind = DFTU_SCALAR_TAG_NULL;
+    const dftracer::utils::dataframe::Series column{dftu_series_share(&v)};
+    std::int64_t counts[2] = {0, 0};
+    std::int64_t best = 0;
+    for (std::int64_t i = 0; i < v.length; ++i) {
+        if (dftu_series_is_null(&v, i)) continue;
+        const bool bit = dftracer::utils::dataframe::read_i64(column, i) != 0;
+        if (++counts[bit] <= best) continue;
+        best = counts[bit];
+        store_domain(out, std::int64_t{bit});
+    }
+    return out;
 }
 
 const char* reduce_op_name(std::int32_t op) {
@@ -1441,19 +1490,19 @@ dftu_scalar dftu_series_mode(const dftu_series* v) {
     using dftracer::utils::dataframe::is_temporal_type;
     using dftracer::utils::dataframe::physical_type;
     using dftracer::utils::dataframe::promote_for_arithmetic;
-    using dftracer::utils::dataframe::type_name;
+    using dftracer::utils::dataframe::TypeId;
     dftu_scalar out{};
     out.kind = DFTU_SCALAR_TAG_I64;
+    if (v->type == TypeId::String || v->type == TypeId::LargeString)
+        return mode_text(*v);
+    if (v->type == TypeId::Bool) return mode_bool(*v);
     if (is_temporal_type(v->type)) {
         DFTRACER_UTILS_NUMERIC_DISPATCH(physical_type(v->type), mode_one, *v,
                                         out)
         return out;
     }
-    if (!is_arithmetic_type(v->type)) {
-        DFTRACER_UTILS_LOG_ERROR("mode: no meaning for type '{}'",
-                                 type_name(v->type));
-        return out;
-    }
+    if (!is_arithmetic_type(v->type))
+        return dftracer::utils::dataframe::refused_reduction("mode", v->type);
     dftu_series* promoted = nullptr;
     v = promote_for_arithmetic(v, promoted);
     DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, mode_one, *v, out)

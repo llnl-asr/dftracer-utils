@@ -117,3 +117,28 @@ def test_cross_lookup_and_nest_refuse_the_option(how):
     on = None if how == "cross" else "k"
     with pytest.raises(ValueError, match=how):
         ul.join(ur, on=on, how=how, suffix="n", nulls_equal=True)
+
+
+@pytest.mark.parametrize("run", ["eager", "lazy", "spill"])
+@pytest.mark.parametrize("direction", ["backward", "forward", "nearest"])
+def test_an_asof_join_matches_no_null_group_key(run, direction):
+    left = DataFrame({"t": [5, 5], "k": [None, 1], "g": [1, None]})
+    right = DataFrame({"t": [5, 5], "k": [None, 1], "g": [1, 1], "v": [7, 8]})
+    for by, want in ((["k"], {None: None, 1: 8}), (["k", "g"], {None: None, 1: None})):
+        if run == "eager":
+            out = left.asof(right, on="t", by=by, direction=direction)
+        else:
+            plan = left.lazy() if run == "lazy" else left.lazy().memory_budget(1)
+            out = plan.asof(right.lazy(), on="t", by=by, direction=direction).collect()
+        assert dict(zip(out["k"].to_list(), out["v"].to_list())) == want
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_an_interval_join_matches_no_null_group_key(lazy):
+    left = DataFrame({"p": [5, 5], "k": [None, 1]})
+    right = DataFrame({"lo": [0, 0], "hi": [9, 9], "k": [None, 1], "v": [7, 8]})
+    if lazy:
+        out = left.lazy().interval(right.lazy(), "p", "lo", "hi", by=["k"]).collect()
+    else:
+        out = left.interval(right, "p", "lo", "hi", by=["k"])
+    assert out["v"].to_list() == [8]

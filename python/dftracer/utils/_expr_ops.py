@@ -41,7 +41,7 @@ from ._groupby import GroupBy
 from ._series import Series
 
 if TYPE_CHECKING:
-    from ._lazyframe import LazyFrame, LazyGroupBy
+    from ._lazyframe import LazyFrame
 
 
 def _tokens(op: str) -> tuple[list[str], str]:
@@ -363,7 +363,7 @@ def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
         indexed = indexed.with_column(value, _within(cast("Expr", agg.value), keys))
         agg = copy.copy(agg)
         agg.value = Col(value)
-    grouped = cast("LazyGroupBy", indexed.group_by(keys, dropna=False)).agg(agg.alias(name))
+    grouped = indexed._grouped_by(keys, dropna=False).agg(agg.alias(name))
     joined = indexed.join(grouped, on=keys, how="left", nulls_equal=True).sort_by(row)
     return joined.drop(row, *([value] if computed else []))
 
@@ -376,9 +376,8 @@ def _lazy_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
     indexed = plan.with_row_index(row)
     part = indexed.select(*(keys + [row, name]))
     # Null keys stay a group: the result lines up with the input by position.
-    valued = cast(
-        "LazyGroupBy", part.select(*(keys + [name])).group_by(keys, dropna=False)
-    )._transform(spec.kind, spec.n, _rank_name(spec), _ascending(spec))
+    grouped = part.select(*(keys + [name]))._grouped_by(keys, dropna=False)
+    valued = grouped._transform(spec.kind, spec.n, _rank_name(spec), _ascending(spec))
     # The transform keeps input order, so the row index lines up positionally.
     valued = valued.with_row_index(row)
     joined = indexed.drop(name).join(valued.select(row, name), on=row, how="left")

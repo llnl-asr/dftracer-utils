@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udaf_states.h>
@@ -80,6 +81,46 @@ inline bool raw_int(RawForm f) {
 /// Whether `f` is the form of a number.
 inline bool raw_number(RawForm f) {
     return raw_int(f) || f == RawForm::Float || f == RawForm::Float32;
+}
+
+/// Whether texts of form `f` can be floats, whose zeros of either sign are one
+/// value.
+inline bool holds_floats(RawForm f) {
+    return f == RawForm::Float || f == RawForm::Float32 || f == RawForm::Json;
+}
+
+/// The text of the float zero of the other sign when `v` is the text of a
+/// zero, in any of the forms a state writes ("0", "0.0" and "0.000000"), else
+/// empty.
+inline dstd::StringView other_zero(dstd::StringView v) {
+    constexpr dstd::StringView ZERO = "-0.000000";
+    if (v.empty() || v.back() != '0' || v.size() > ZERO.size()) return {};
+    if (v.front() == '-')
+        return v.size() > 1 && ZERO.starts_with(v)
+                   ? ZERO.substr(1, v.size() - 1)
+                   : dstd::StringView{};
+    return ZERO.substr(1).starts_with(v) ? ZERO.substr(0, v.size() + 1)
+                                         : dstd::StringView{};
+}
+
+/// Whether `held`, a set or a map by text, has the zero of the other sign of
+/// the float text `v`, which then is no new value.
+template <class Held>
+bool holds_other_zero(const Held& held, dstd::StringView v) {
+    const dstd::StringView zero = other_zero(v);
+    return !zero.empty() && held.find(zero) != held.end();
+}
+
+/// Adds the texts of `src` to the set `dst`. A float set (`floats`) keeps the
+/// zero it has.
+template <class Set>
+void set_take(Set& dst, const Set& src, bool floats) {
+    if (!floats) {
+        dst.insert(src.begin(), src.end());
+        return;
+    }
+    for (const auto& v : src)
+        if (!holds_other_zero(dst, v)) dst.insert(v);
 }
 
 /// The sign flags of a bitwise slot's integer parts (@ref AggState::bw_sign).
@@ -621,13 +662,16 @@ using SpaceSavingMap = dstd::Map<dstd::String, std::uint64_t>;
 /// existing counter, take a free one, else evict the smallest counter and
 /// inherit its count. std::map orders by value, so the evicted minimum is the
 /// lexicographically smallest of the tied minima and the summary stays a pure
-/// function of the multiset of offers.
+/// function of the multiset of offers. The two zeros of a float column
+/// (`floats`) share the counter of the first one offered.
 ///
 /// Metwally, Agrawal, El Abbadi, "Efficient Computation of Frequent and Top-k
 /// Elements in Data Streams", ICDT 2005.
 inline void space_saving_offer(SpaceSavingMap& m, std::size_t k,
-                               dstd::StringView value, std::uint64_t count) {
+                               dstd::StringView value, std::uint64_t count,
+                               bool floats) {
     if (k == 0) return;
+    if (floats && holds_other_zero(m, value)) value = other_zero(value);
     auto it = m.find(value);
     if (it != m.end()) {
         it->second += count;
@@ -1136,6 +1180,15 @@ class AggState : public dstd::HeapObject {
     using StringSet = dstd::HashSet<dstd::String>;
     dstd::Vector<StringSet> sets;    // groups * n_set
     dstd::Vector<RawForm> raw_form;  // value column -> form of its texts
+    // Whether the texts of value column `vc`, or of a set's elements, can be
+    // floats.
+    bool float_texts(std::int32_t vc) const {
+        return holds_floats(raw_form[static_cast<std::size_t>(vc)]);
+    }
+    bool float_set(std::size_t slot) const {
+        return is_float_id(set_elem_type[slot].id) ||
+               float_texts(set_val_col[slot]);
+    }
     // Value column -> the type its first value came in, Unknown before one. Not
     // in a serialized state, whose raw texts then meet without a unit check.
     dstd::Vector<DataType> value_type;
@@ -2658,7 +2711,7 @@ class AggState : public dstd::HeapObject {
             for (std::size_t slot = 0; slot < n_ss; ++slot)
                 for (const auto& [v, c] : other.ss_counters[sss + slot])
                     space_saving_offer(ss_counters[dss + slot], ss_k[slot], v,
-                                       c);
+                                       c, float_texts(ss_val_col[slot]));
         }
         if (has_co) {
             const std::size_t dc = static_cast<std::size_t>(g) * n_co;
@@ -2670,8 +2723,8 @@ class AggState : public dstd::HeapObject {
             const std::size_t ds = static_cast<std::size_t>(g) * n_set;
             const std::size_t ss = static_cast<std::size_t>(j) * n_set;
             for (std::size_t slot = 0; slot < n_set; ++slot)
-                sets[ds + slot].insert(other.sets[ss + slot].begin(),
-                                       other.sets[ss + slot].end());
+                set_take(sets[ds + slot], other.sets[ss + slot],
+                         float_set(slot));
         }
         if (has_occ) {
             const std::size_t ds = static_cast<std::size_t>(g) * n_occ;

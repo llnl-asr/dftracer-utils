@@ -240,10 +240,28 @@ dstd::Optional<dstd::Vector<std::int64_t>> int_values(
         as64.data<std::int64_t>(), as64.data<std::int64_t>() + as64.length());
 }
 
+// `field in values`. The engine's is_in is false for a null and the duql one is
+// unknown, which differs only under a `not`. There `and` makes an unknown
+// false, and only a row whose value is in `values` costs one compare more.
+template <class T>
+duql::Expr in_list(dstd::StringView field, dstd::Span<const T> values,
+                   bool negated) {
+    duql::Expr in = duql::field_in(field, values);
+    if (!negated) return in;
+    dstd::String known =
+        values.empty() ? dstd::String("false")
+                       : dstd::fmt<"({}) is not null">(
+                             duql::field_eq(field, values.front()).to_string());
+    return std::move(in) &&
+           duql::detail::QueryAccess::expr(duql::detail::make_node(
+               duql::detail::ExprLeaf{nullptr, std::move(known)}));
+}
+
 // A `col is_in values` leaf: exact for an integer or String value set.
 dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
                                          dstd::Span<const dstd::String> fnames,
-                                         const detail::ViewPlan& plan) {
+                                         const detail::ViewPlan& plan,
+                                         bool negated) {
     std::int32_t ci = -1;
     dataframe::Series values;
     if (!dataframe::expr_as_col_is_in(e, &ci, &values)) return dstd::nullopt;
@@ -251,14 +269,16 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
     if (!field) return dstd::nullopt;
     if (values.null_count() != 0) return dstd::nullopt;
     if (dstd::Optional<dstd::Vector<std::int64_t>> v = int_values(values))
-        return Pushable{duql::field_in(*field, *v), true};
+        return Pushable{
+            in_list(*field, dstd::Span<const std::int64_t>(*v), negated), true};
     if (values.type() == dataframe::TypeId::String ||
         values.type() == dataframe::TypeId::LargeString) {
         dstd::Vector<dstd::String> v;
         v.reserve(static_cast<std::size_t>(values.length()));
         for (std::int64_t i = 0; i < values.length(); ++i)
             v.emplace_back(values.string_at(i));
-        return Pushable{duql::field_in(*field, v), true};
+        return Pushable{
+            in_list(*field, dstd::Span<const dstd::String>(v), negated), true};
     }
     return dstd::nullopt;
 }
@@ -273,7 +293,7 @@ dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
     dataframe::CmpOp op{};
     dataframe::Scalar rhs;
     if (!dataframe::expr_as_col_cmp(e, &ci, &op, &rhs)) return dstd::nullopt;
-    auto lit = trace::internal::literal_of(rhs, false);
+    auto lit = trace::internal::literal_of(rhs);
     if (!lit) return dstd::nullopt;
     const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
@@ -290,14 +310,17 @@ dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
 //         other side keeps.
 //   NOT - the operand must translate EXACTLY. Negating a superset yields a
 //         subset, which drops rows.
+//
+// `negated` says that `e` stands under an odd number of NOTs.
 dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
                                         dstd::Span<const dstd::String> fnames,
-                                        const detail::ViewPlan& plan) {
+                                        const detail::ViewPlan& plan,
+                                        bool negated = false) {
     dataframe::LogicalOp lop{};
     dataframe::Expr lhs, rhs;
     if (dataframe::expr_as_logical(e, &lop, &lhs, &rhs)) {
-        dstd::Optional<Pushable> a = translate_pred(lhs, fnames, plan);
-        dstd::Optional<Pushable> b = translate_pred(rhs, fnames, plan);
+        dstd::Optional<Pushable> a = translate_pred(lhs, fnames, plan, negated);
+        dstd::Optional<Pushable> b = translate_pred(rhs, fnames, plan, negated);
         if (lop == dataframe::LogicalOp::And) {
             if (a && b)
                 return Pushable{
@@ -314,13 +337,14 @@ dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
 
     dataframe::Expr inner;
     if (dataframe::expr_as_not(e, &inner)) {
-        dstd::Optional<Pushable> a = translate_pred(inner, fnames, plan);
+        dstd::Optional<Pushable> a =
+            translate_pred(inner, fnames, plan, !negated);
         if (!a || !a->exact) return dstd::nullopt;
         return Pushable{duql::negate(std::move(a->expr)), true};
     }
 
     if (auto sp = translate_str_pred(e, fnames, plan)) return sp;
-    if (auto in = translate_is_in(e, fnames, plan)) return in;
+    if (auto in = translate_is_in(e, fnames, plan, negated)) return in;
     dstd::Optional<duql::Expr> leaf = translate_leaf(e, fnames, plan);
     if (!leaf) return dstd::nullopt;
     return Pushable{std::move(*leaf), true};

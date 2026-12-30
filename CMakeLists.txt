@@ -227,7 +227,6 @@ set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} ${CMAKE_BINARY_DIR}
                       ${CMAKE_INSTALL_PREFIX})
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/CompilerWarnings.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/LibraryHelpers.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/InstallHelpers.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/CPM.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/Dependencies.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/Utils.cmake)

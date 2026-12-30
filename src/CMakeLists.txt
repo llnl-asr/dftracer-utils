@@ -2653,6 +2653,21 @@ if(DFTRACER_UTILS_PREFERRED_TYPE)
     string(APPEND UNIFIED_CONFIG_CONTENT "endif()\n\n")
   endif()
 
+  string(
+    APPEND
+    UNIFIED_CONFIG_CONTENT
+    [[
+# dftracer::utils: shared, or static when that is the only one
+if(NOT TARGET dftracer::utils)
+  if(TARGET dftracer_utils::dftracer_utils_shared)
+    add_library(dftracer::utils ALIAS dftracer_utils::dftracer_utils_shared)
+  elseif(TARGET dftracer_utils::dftracer_utils_static)
+    add_library(dftracer::utils ALIAS dftracer_utils::dftracer_utils_static)
+  endif()
+endif()
+
+]])
+
   string(APPEND UNIFIED_CONFIG_CONTENT
          "check_required_components(dftracer_utils)\n")
 

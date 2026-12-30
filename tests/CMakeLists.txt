@@ -1908,7 +1908,8 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
           ${CMAKE_COMMAND}
           -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/package_consumer
           -DWORK_DIR=${CMAKE_BINARY_DIR}/test_pkgconfig_static_consumer
-          -DPREFIX=${TEST_INSTALL_PREFIX} -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+          -DPREFIX=${TEST_INSTALL_PREFIX} -DLIBDIR=${CMAKE_INSTALL_LIBDIR}
+          -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
           "-DCXX_FLAGS=${pkgconfig_consumer_flags}" -P
           ${CMAKE_CURRENT_SOURCE_DIR}/package_consumer/run_pkgconfig_static.cmake)
       set_tests_properties(

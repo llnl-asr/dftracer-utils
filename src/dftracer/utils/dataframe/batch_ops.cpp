@@ -156,12 +156,17 @@ dstd::Result<void> all_converted(dstd::Span<const Series> parts) {
     return {};
 }
 
+// Whether the column of `parts`, one of `type`, is untyped: a part is, and no
+// part has a type of its own. Nulls beside weak lists have none.
+bool are_untyped(dstd::Span<const Series* const> parts, TypeId type);
+
 }  // namespace
 
 // The parts of one column as a CHUNKED column, or joined when they do not
 // share one type and parameters. Nested parts stay chunks when their whole
 // types (children and field names included) are equal, and every chunk of a
-// nested column is FLAT; concat reconciles the rest.
+// nested column is FLAT; concat reconciles the rest. The chunks are untyped
+// only when the column is.
 dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
     if (auto ok = all_converted(parts); !ok) return ok.error();
     if (parts.size() == 1) return std::move(parts.front());
@@ -175,28 +180,35 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
                 "chunked_column: a nested part cannot be made flat">();
         p = std::move(flat);
     }
-    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
-    chunks.reserve(parts.size());
+    const dstd::Vector<const Series*> ptrs = lazy_internal::column_ptrs(parts);
     const dftu_series& first = *parts.front().handle();
     const bool nested = is_nested(first.type);
     const DataType whole = nested ? parts.front().data_type() : DataType{};
     for (Series& p : parts) {
         const dftu_series* h = p.handle();
         if (h->type != first.type || !h->params.same(h->type, first.params) ||
-            (nested && p.data_type() != whole)) {
-            dstd::Vector<const Series*> ptrs;
-            for (const Series& q : parts) ptrs.push_back(&q);
+            (nested && p.data_type() != whole))
             return concat_columns(ptrs);
-        }
     }
+    const bool is_untyped = are_untyped(ptrs, first.type);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+    chunks.reserve(parts.size());
+    const auto add = [&](dstd::SharedPtr<dftu_series> chunk) {
+        if (!is_untyped && chunk->params.is_untyped(chunk->type)) {
+            // Another column can hold this chunk too.
+            chunk = adopt_series(new dftu_series(*chunk));
+            chunk->params.set_untyped(chunk->type, false);
+        }
+        chunks.push_back(std::move(chunk));
+    };
     for (Series& p : parts) {
         if (p.length() == 0) continue;
         dftu_series* h = p.release();
         if (h->is_chunked()) {
-            for (const dftu_nested& n : h->nested) chunks.push_back(n.series);
+            for (const dftu_nested& n : h->nested) add(n.series);
             dftu_series_free(h);
         } else {
-            chunks.push_back(adopt_series(h));
+            add(adopt_series(h));
         }
     }
     if (chunks.empty()) return std::move(parts.front());
@@ -1821,19 +1833,21 @@ Series weak_lists(Series lists) {
 
 namespace {
 
-// `out`, the concat of `parts`, untyped when a part is and no part has a type
-// of its own. Nulls beside weak lists have none.
-Series untyped_as(Series out, dstd::Span<const Series* const> parts) {
+bool are_untyped(dstd::Span<const Series* const> parts, TypeId type) {
     const auto is_untyped = [](const Series* p) {
         return p->handle()->params.is_untyped(p->type());
     };
-    const TypeId type = out.type();
-    out.handle()->params.set_untyped(
-        type, std::ranges::any_of(parts, is_untyped) &&
-                  std::ranges::all_of(parts, [&](const Series* p) {
-                      return p->length() == 0 || is_untyped(p) ||
-                             (type == TypeId::List && !has_values(*p));
-                  }));
+    return std::ranges::any_of(parts, is_untyped) &&
+           std::ranges::all_of(parts, [&](const Series* p) {
+               return p->length() == 0 || is_untyped(p) ||
+                      (type == TypeId::List && !has_values(*p));
+           });
+}
+
+// `out`, the concat of `parts`, with their mark.
+Series untyped_as(Series out, dstd::Span<const Series* const> parts) {
+    out.handle()->params.set_untyped(out.type(),
+                                     are_untyped(parts, out.type()));
     return out;
 }
 
@@ -3434,9 +3448,12 @@ bool JoinedColumn::add(const Series& part) {
             valued_vary_ |= type != valued_;
     }
     const ColumnJoin::Change change = join_->add(part, false);
+    if (is_first_other || (varies_ && change.is_new_type))
+        like_ = join_->like.share();
+    if (has_untyped_ && is_typed())
+        like_.handle()->params.set_untyped(like_.type(), false);
     // Parts of one type need no join.
     if (!varies_) return false;
-    if (is_first_other || change.is_new_type) like_ = join_->like.share();
     const bool is_clash = join_->is_clash();
     if (!is_clash || clash_ == TypeId::Unknown)
         clash_ = is_clash ? part.type() : TypeId::Unknown;

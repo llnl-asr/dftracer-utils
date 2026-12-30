@@ -10,6 +10,7 @@
 #include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/selection_over.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -96,10 +97,16 @@ struct OpenParts : test_types::PartsSource {
     bool undeclared_columns() const override { return true; }
 };
 
-// Counts how often a plan over it asks for its columns and for their types.
+// Counts how often a plan over it asks for its columns and for their types, and
+// how often it is read. Its types are in `typed`, which it gives once for each
+// of the first `faults` asks that fail.
 struct AskedSource : test_types::UntypedSource {
-    AskedSource(dstd::Span<const DataFrame> parts, bool is_open)
-        : UntypedSource(parts, 1), is_open(is_open) {}
+    AskedSource(dstd::Span<const DataFrame> parts, bool is_open, int faults = 0)
+        : UntypedSource(parts, parts.front().columns.size()),
+          is_open(is_open),
+          faults(faults) {
+        if (is_open) typed = dstd::make_shared<AskedSource>(parts, false);
+    }
     bool has_open_columns() const override {
         ++opens;
         return is_open;
@@ -107,11 +114,20 @@ struct AskedSource : test_types::UntypedSource {
     bool can_learn_types() const override { return true; }
     coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>> with_types()
         const override {
-        ++reads;
-        co_return dstd::SharedPtr<const Source>();
+        if (reads++ < faults)
+            co_return common::make_error<"the read {} failed">(
+                common::ErrorCode::Io, reads.load());
+        co_return dstd::SharedPtr<const Source>(typed);
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ++scans;
+        return UntypedSource::scan(req);
     }
 
     bool is_open;
+    int faults;
+    dstd::SharedPtr<const AskedSource> typed;
+    mutable std::atomic<int> scans{0};
     mutable std::atomic<int> opens{0};
     mutable std::atomic<int> reads{0};
 };
@@ -269,12 +285,77 @@ TEST_CASE("a plan that reads a source in many places asks it once") {
     const auto open = dstd::make_shared<AskedSource>(number_and_text(), true);
     const DataFrame out = ok(
         default_runtime().submit(doubled(open).sort_by("v").collect()).get());
-    CHECK(out.num_rows() == 2 << DOUBLINGS);
+    REQUIRE(out.num_rows() == 2 << DOUBLINGS);
+    const Series v = out.columns.front().materialize();
+    CHECK(v.type() == TypeId::String);
+    // A text beside a number is JSON.
+    CHECK(v.string_at(0) == "\"x\"");
+    CHECK(v.string_at(out.num_rows() - 1) == "7");
     CHECK(open->reads.load() == 1);
+    // Each place reads the source with the types.
+    CHECK(open->scans.load() == 0);
+    CHECK(open->typed->scans.load() == 1 << DOUBLINGS);
 
     const auto closed =
         dstd::make_shared<AskedSource>(number_and_text(), false);
     const auto rows = doubled(closed).stream();
     CHECK(closed->opens.load() < 1 << DOUBLINGS);
     CHECK(closed->reads.load() == 0);
+}
+
+TEST_CASE("a cursor gives the first error of its types at its first pull") {
+    const LazyFrame plan = LazyFrame::scan(dstd::make_shared<AskedSource>(
+                                               number_and_text(), true, 1))
+                               .sort_by("v");
+    const auto cursor = ok(plan.open_cursor());
+    const bool is_narrowed =
+        ok(default_runtime()
+               .submit(cursor->narrow(col(0) > std::int64_t{1}))
+               .get());
+    CHECK_FALSE(is_narrowed);
+    for (int i = 0; i < 2; ++i) {
+        CAPTURE(i);
+        const auto m = default_runtime().submit(cursor->next(64)).get();
+        REQUIRE_FALSE(m.has_value());
+        CHECK(m.error().message().find("the read 1 failed") !=
+              dstd::StringView::npos);
+    }
+}
+
+TEST_CASE("a cursor that learned its types names its columns at its end") {
+    const auto source = dstd::make_shared<AskedSource>(number_and_text(), true);
+    const auto cursor =
+        ok(LazyFrame::scan(source).to_dummies("v").open_cursor());
+    for (;;) {
+        const auto m = ok(default_runtime().submit(cursor->next(64)).get());
+        if (!m) break;
+    }
+    CHECK(source->reads.load() == 1);
+    const auto names = cursor->out_names();
+    REQUIRE(names);
+    CHECK(*names == dstd::Vector<dstd::String>{"v_\"x\"", "v_7"});
+}
+
+TEST_CASE("rows that wait for their type keep the row ids that they have") {
+    const std::int64_t key[] = {1}, whole[] = {3};
+    const double half[] = {0.5};
+    dstd::Vector<DataFrame> parts;
+    for (const bool is_whole : {true, true, false})
+        parts.push_back(frame(
+            {"k", "v"}, Series::flat_i64(key, 1),
+            is_whole ? Series::flat_i64(whole, 1) : Series::flat_f64(half, 1)));
+    // The last row by its id comes before the one at the end.
+    const LazyFrame plan =
+        LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(
+            parts, 2, dstd::Vector<std::int64_t>{-1, 20, 10}));
+    const DataFrame out =
+        ok(default_runtime()
+               .submit(plan.group_by(dstd::Vector<dstd::String>{"k"},
+                                     {GroupAgg{Agg::Last, "v", "v"}})
+                           .collect())
+               .get());
+    REQUIRE(out.num_rows() == 1);
+    const Series v = out.columns.back().materialize();
+    REQUIRE(v.type() == TypeId::Float64);
+    CHECK(v.data<double>()[0] == 3.0);
 }

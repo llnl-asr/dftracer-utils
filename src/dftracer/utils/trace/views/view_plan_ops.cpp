@@ -713,25 +713,45 @@ struct ColTypeMap : dftracer::utils::dstd::StringViewMap<
     bool is_whole = true;
 };
 
-void fold_col_type(ColTypeMap& into, dstd::StringView name,
-                   dftracer::utils::trace::index::store::ColumnType t) {
-    auto [pos, inserted] = into.emplace(name, t);
-    if (!inserted)
-        pos->second = dftracer::utils::trace::index::store::merge_column_type(
-            pos->second, t);
-}
+// The catalog stats of many files by path or column name.
+struct PathStats
+    : dftracer::utils::dstd::StringViewMap<trace::index::store::PathStat> {
+    /// Whether the catalog of every file is in it.
+    bool is_whole = true;
+};
 
-void fold_col_map(ColTypeMap& into, const ColTypeMap& from) {
-    for (const auto& [name, t] : from) fold_col_type(into, name, t);
+void add_stats(PathStats& into, const PathStats& from) {
+    for (const auto& [name, stat] : from)
+        trace::index::extensions::add_path_stat(into, name, stat);
     into.is_whole = into.is_whole && from.is_whole;
 }
 
-struct FileTypes {
-    dstd::Vector<dstd::Pair<dstd::String,
-                            dftracer::utils::trace::index::store::ColumnType>>
-        paths;
-    bool is_whole = false;
-};
+// The type of each column of `stats`.
+ColTypeMap typed(PathStats stats, ColumnsFrom from) {
+    using trace::index::store::ColumnType;
+    using trace::index::store::PathType;
+    // An object or a list with items has only the paths of those.
+    for (const auto& entry : stats) {
+        const dstd::StringView path = entry.first;
+        for (auto dot = path.find('.'); dot != dstd::StringView::npos;
+             dot = path.find('.', dot + 1))
+            if (const auto holder = stats.find(path.substr(0, dot));
+                holder != stats.end())
+                merge(holder->second, {PathType::Object});
+    }
+    ColTypeMap out;
+    out.is_whole = stats.is_whole;
+    out.reserve(stats.size());
+    for (const auto& [path, stat] : stats) {
+        auto type = trace::index::store::column_type(stat);
+        // A path of only nulls can be an item of a list too.
+        if (type == ColumnType::Unknown &&
+            (stat.type >= PathType::Mixed || from == ColumnsFrom::Scan))
+            type = ColumnType::List;
+        if (type != ColumnType::Unknown) out.emplace(path, type);
+    }
+    return out;
+}
 
 // Whether `entry` is of the revision of `f` that the index holds as `file`. It
 // may come from a read before the index held the file, or of one that no index
@@ -796,45 +816,19 @@ bool is_file_past_pin(const ViewFile& f, const trace::index::FileRef& file) {
            (f.pinned_uc_begin > 0 || file.stat().size != f.pinned_c_end);
 }
 
-// The column types of the catalog of `f` that a schema call reads.
-dstd::Result<FileTypes> file_types(
+// Calls `each(path, stat)` for each path of the catalog of `f` that a schema
+// call reads. Whether these are all the paths of its records.
+template <class Each>
+dstd::Result<bool> for_each_column_path(
     const ScannedCatalogs* scanned, const ViewFile& f,
     const trace::index::Snapshot& snapshot,
-    const dstd::Optional<trace::index::FileRef>& file, ColumnsFrom from) {
-    FileTypes out;
+    const dstd::Optional<trace::index::FileRef>& file, ColumnsFrom from,
+    Each&& each) {
     const bool is_past_pin = file && is_file_past_pin(f, *file);
-    if (is_past_pin && from == ColumnsFrom::Pinned) return out;
-    auto listed = for_each_catalog_path(
-        scanned, f, snapshot, file,
-        [&](dstd::StringView path, const trace::index::store::PathStat& stat) {
-            using trace::index::store::ColumnType;
-            using trace::index::store::PathType;
-            const auto has = [&](PathType t) {
-                return ((stat.seen >> static_cast<unsigned>(t)) & 1U) != 0;
-            };
-            auto type = trace::index::store::seen_column_type(stat.seen);
-            // An integer past 64 bits is a null here and text in a block.
-            const bool is_open = has(PathType::NullValue);
-            if (type == ColumnType::Int64 && is_open)
-                type = ColumnType::Integer;
-            if (type == ColumnType::Float64 &&
-                (is_open || has(PathType::Bool) || has(PathType::Int) ||
-                 has(PathType::Uint)))
-                // An empty list makes the type of the path Mixed.
-                type = is_open || stat.type >= PathType::Mixed
-                           ? ColumnType::OpenNumber
-                           : ColumnType::Number;
-            // A path of only nulls can be an item of a list too.
-            if (type == ColumnType::Unknown &&
-                (stat.type >= PathType::Mixed || from == ColumnsFrom::Scan))
-                type = ColumnType::List;
-            if (type != ColumnType::Unknown)
-                out.paths.emplace_back(dstd::String(path), type);
-        },
-        from);
-    if (!listed.has_value()) return listed.error();
-    out.is_whole = *listed && !is_past_pin;
-    return out;
+    if (is_past_pin && from == ColumnsFrom::Pinned) return false;
+    auto listed = for_each_catalog_path(scanned, f, snapshot, file, each, from);
+    if (listed.has_value()) *listed = *listed && !is_past_pin;
+    return listed;
 }
 
 bool has_read_catalog(const ScannedCatalogs* scanned, const ViewFile& f,
@@ -848,7 +842,7 @@ bool has_read_catalog(const ScannedCatalogs* scanned, const ViewFile& f,
 // Path-decoded files: the union of each file's catalog paths as written.
 dstd::Result<ColTypeMap> harvest_path_types(
     const ViewPlan& plan, ColumnsFrom from = ColumnsFrom::Scan) {
-    ColTypeMap merged;
+    PathStats merged;
     Snapshots snapshots;
     const auto scanned = plan.scanned_catalogs->get();
     for (const auto& f : plan.files) {
@@ -858,38 +852,15 @@ dstd::Result<ColTypeMap> harvest_path_types(
         }
         const auto found = find_file_index(&plan, snapshots, f);
         if (!found) return found.error();
-        auto types =
-            file_types(scanned.get(), f, *found->snapshot, found->file, from);
-        if (!types) return types.error();
-        ColTypeMap one;
-        one.is_whole = types->is_whole;
-        for (auto& [path, t] : types->paths)
-            one.emplace(dstd::String(path.data(), path.size()), t);
-        fold_col_map(merged, one);
+        auto listed = for_each_column_path(
+            scanned.get(), f, *found->snapshot, found->file, from,
+            [&](dstd::StringView path, const auto& stat) {
+                trace::index::extensions::add_path_stat(merged, path, stat);
+            });
+        if (!listed.has_value()) return listed.error();
+        merged.is_whole = merged.is_whole && *listed;
     }
-    return merged;
-}
-
-// The columns that the paths of one dftracer file give: an arg by its listed
-// name, a root value by its own. A root value and its args twin of another kind
-// share a name, so the data decides its type; `twin` gets each of them.
-template <class Twin>
-ColTypeMap named_columns(const FileTypes& types, Twin&& twin) {
-    using CT = trace::index::store::ColumnType;
-    ColTypeMap one;
-    one.is_whole = types.is_whole;
-    ColTypeMap root_types;
-    for (const auto& [path, t] : types.paths) {
-        const bool arg = path.starts_with(common::ARGS_PREFIX);
-        if (!arg) root_types.emplace(path, t);
-        fold_col_type(one, arg ? detail::listed_arg_name(path) : path, t);
-    }
-    for (const auto& entry : root_types)
-        if (const auto it = one.find(entry.first); it != one.end() &&
-                                                   it->second == CT::Json &&
-                                                   entry.second != CT::Json)
-            twin(entry);
-    return one;
+    return typed(std::move(merged), from);
 }
 
 // Union the column types of the view's own files, reading each distinct index
@@ -902,7 +873,7 @@ dstd::Result<ColTypeMap> harvest_column_types(
     // view's files in it.
     dstd::Vector<dstd::Path> roots;
     dstd::Vector<dstd::Vector<const ViewFile*>> root_files;
-    ColTypeMap merged;
+    PathStats merged;
     for (const auto& f : files) {
         if (f.index_path.empty()) {
             merged.is_whole = false;
@@ -919,24 +890,29 @@ dstd::Result<ColTypeMap> harvest_column_types(
     const auto scanned = plan.scanned_catalogs->get();
 
     // Base axis fields are always present and not harvested as columns.
-    merged.emplace("pid",
-                   dftracer::utils::trace::index::store::ColumnType::Int64);
-    merged.emplace("tid",
-                   dftracer::utils::trace::index::store::ColumnType::Int64);
-    merged.emplace("ts",
-                   dftracer::utils::trace::index::store::ColumnType::Int64);
-    merged.emplace("dur",
-                   dftracer::utils::trace::index::store::ColumnType::Int64);
+    using trace::index::store::PathStat;
+    using trace::index::store::PathType;
+    for (const dstd::StringView axis : {"pid", "tid", "ts", "dur"})
+        merged.emplace(
+            axis,
+            PathStat{PathType::Int,
+                     std::uint8_t{1U << static_cast<unsigned>(PathType::Int)}});
 
-    ColTypeMap twins;
+    // A root value and its args twin of another kind share a name, so the data
+    // decides its type.
+    dstd::StringViewSet twins;
+    const auto is_json = [](const PathStat& stat) {
+        return trace::index::store::column_type(stat) ==
+               trace::index::store::ColumnType::Json;
+    };
     if (!roots.empty()) {
         const auto n = static_cast<std::int64_t>(roots.size());
         std::mutex failure_mu;
         dstd::Optional<dstd::Error> failure;
-        auto reduced = default_runtime().parallel_reduce<ColTypeMap>(
-            n, 1, ColTypeMap{},
+        auto reduced = default_runtime().parallel_reduce<PathStats>(
+            n, 1, PathStats{},
             [&](std::int64_t begin, std::int64_t end) {
-                ColTypeMap local;
+                PathStats local;
                 auto fail = [&](dstd::Error error) {
                     std::lock_guard<std::mutex> lock(failure_mu);
                     if (!failure) failure = std::move(error);
@@ -956,33 +932,46 @@ dstd::Result<ColTypeMap> harvest_column_types(
                             fail(found.error());
                             return local;
                         }
-                        auto types = file_types(scanned.get(), *f, *snapshot,
-                                                *found, from);
-                        if (!types) {
-                            fail(types.error());
+                        // An arg has its listed name, a root value its own.
+                        PathStats one, root;
+                        auto listed = for_each_column_path(
+                            scanned.get(), *f, *snapshot, *found, from,
+                            [&](dstd::StringView path, const PathStat& stat) {
+                                const bool arg =
+                                    path.starts_with(common::ARGS_PREFIX);
+                                if (!arg) root.emplace(path, stat);
+                                trace::index::extensions::add_path_stat(
+                                    one,
+                                    arg ? detail::listed_arg_name(path) : path,
+                                    stat);
+                            });
+                        if (!listed.has_value()) {
+                            fail(listed.error());
                             return local;
                         }
-                        const ColTypeMap one =
-                            named_columns(*types, [&](const auto& twin) {
+                        one.is_whole = *listed;
+                        for (const auto& [name, stat] : root)
+                            if (is_json(one.at(name)) && !is_json(stat)) {
                                 std::lock_guard<std::mutex> lock(failure_mu);
-                                twins.insert(twin);
-                            });
-                        fold_col_map(local, one);
+                                twins.insert(name);
+                            }
+                        add_stats(local, one);
                     }
                 }
                 return local;
             },
-            [](ColTypeMap a, ColTypeMap b) {
-                fold_col_map(a, b);
+            [](PathStats a, PathStats b) {
+                add_stats(a, b);
                 return a;
             });
         if (failure) return *failure;
         if (!reduced) return reduced.error();
-        fold_col_map(merged, *reduced);
+        add_stats(merged, *reduced);
     }
-    for (const auto& [name, t] : twins)
-        merged.insert_or_assign(name, trace::index::store::ColumnType::Unknown);
-    return merged;
+    ColTypeMap out = typed(std::move(merged), from);
+    for (const dstd::String& name : twins)
+        out.insert_or_assign(name, trace::index::store::ColumnType::Unknown);
+    return out;
 }
 
 // Declared fields override the observed types of their paths and are columns
@@ -1390,10 +1379,11 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
                                     : Form::Json;
         // A row that no catalog tells of can still widen these.
         if ((m.is_whole || (by_path && field)) && form == Form::None)
-            form = t == CT::Int64     ? Form::Int
-                   : t == CT::Float64 ? Form::Float
-                   : t == CT::String  ? Form::Text
-                                      : Form::None;
+            form = t == CT::Int64                      ? Form::Int
+                   : t == CT::Float64                  ? Form::Float
+                   : t == CT::String                   ? Form::Text
+                   : t == CT::List || t == CT::Unknown ? Form::None
+                                                       : Form::Number;
         if (form == Form::None) continue;
         // A dftracer catalog names args bare, so a top-level field of the
         // same name merges in; only the args column is JSON.

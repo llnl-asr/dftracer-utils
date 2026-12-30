@@ -185,7 +185,8 @@ class PartsBody final : public StreamBody {
 };
 
 coro::CoroTask<void> drain_query(
-    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan);
+    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan,
+    bool one_type);
 
 /**
  * @brief A stream over a plan: a background task drains the plan into a bounded
@@ -313,7 +314,8 @@ LazyBody::LazyBody(LazyFrame plan, Runtime& runtime)
         declared_error_ = loaded.error();
     else if (!open_)
         declared_ = plan.output_schema();
-    coro::CoroTask<void> drain = drain_query(channel_, std::move(plan));
+    // The reconciler takes a column that changes its type.
+    coro::CoroTask<void> drain = drain_query(channel_, std::move(plan), !open_);
     drain.handle().promise().cancel_source = &cancel_;
     task_.emplace(runtime_->submit(std::move(drain), "arrow-to-stream"));
 }
@@ -401,8 +403,9 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
 }
 
 coro::CoroTask<void> drain_query(
-    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan) {
-    auto chunks = dataframe::lazy_internal::stream_typed(plan);
+    dstd::SharedPtr<coro::Channel<QueryBatch>> channel, LazyFrame plan,
+    bool one_type) {
+    auto chunks = dataframe::lazy_internal::stream_typed(plan, 0, one_type);
     for (;;) {
         auto settled = co_await chunks.settled_next();
         if (settled.stopped) {

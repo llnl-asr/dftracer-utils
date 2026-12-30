@@ -501,7 +501,8 @@ class PartsWithIds : public Source {
     }
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         ScanResult r;
-        r.cursor = dstd::make_unique<Rows>(parts_, ids_);
+        r.cursor =
+            dstd::make_unique<test_types::FramePartsCursor>(parts_, ids_);
         if (req.ordered && ordered_) ++*ordered_;
         if (req.ordered && *std::min_element(ids_.begin(), ids_.end()) >= 0) {
             dstd::Vector<std::size_t> at(ids_.size());
@@ -515,7 +516,7 @@ class PartsWithIds : public Source {
                 parts.push_back((*parts_)[i].slice(0, (*parts_)[i].num_rows()));
                 ids.push_back(ids_[i]);
             }
-            r.cursor = dstd::make_unique<Rows>(
+            r.cursor = dstd::make_unique<test_types::FramePartsCursor>(
                 dstd::make_shared<const dstd::Vector<DataFrame>>(
                     std::move(parts)),
                 std::move(ids));
@@ -525,23 +526,6 @@ class PartsWithIds : public Source {
     }
 
    private:
-    class Rows : public Cursor {
-       public:
-        Rows(dstd::SharedPtr<const dstd::Vector<DataFrame>> parts,
-             dstd::Vector<std::int64_t> ids)
-            : parts_(std::move(parts)), ids_(std::move(ids)) {}
-        coro::CoroTask<MorselResult> next(std::int64_t rows) override {
-            auto m = co_await parts_.next(rows);
-            if (m && *m && ids_[at_++] >= 0) (*m)->set_row_id(ids_[at_ - 1]);
-            co_return m;
-        }
-
-       private:
-        test_types::FramePartsCursor parts_;
-        dstd::Vector<std::int64_t> ids_;
-        std::size_t at_ = 0;
-    };
-
     dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
     dstd::Vector<std::int64_t> ids_;
     dstd::SharedPtr<std::atomic<int>> ordered_;

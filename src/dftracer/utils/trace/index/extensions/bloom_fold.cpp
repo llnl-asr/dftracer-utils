@@ -1113,9 +1113,9 @@ BloomFold::Lane BloomFold::open(const trace::views::detail::FoldBatch& batch,
     lane.chunk_ = &it->second;
     lane.auto_chunk_ = &fs.auto_chunks[cp];
 
+    dstd::Vector<SchemaLeaf> both;
     for (const auto& e : batch.events)
-        if (e.phase != trace::RecordPhase::Metadata)
-            observe_shape(fs, e.schema_leaves);
+        observe_shape(fs, catalog_leaves(e, both));
     return lane;
 }
 

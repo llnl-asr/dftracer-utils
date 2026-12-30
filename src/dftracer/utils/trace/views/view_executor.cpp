@@ -1614,9 +1614,7 @@ class DistinctRowFold : public UnitlessFold {
         }
         for (const FoldEvent& ev : batch.events) {
             const Position pos{seq, row_in_unit_++};
-            if (ev.phase == RecordPhase::Unknown ||
-                (!keep_metadata_ && ev.phase == RecordPhase::Metadata))
-                continue;
+            if (leaves_out(ev.phase, keep_metadata_)) continue;
             scratch_.clear();
             append_key(ev);
             auto [it, inserted] = index_.try_emplace(scratch_, entries_.size());

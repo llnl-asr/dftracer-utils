@@ -489,3 +489,53 @@ TEST_CASE("lists that give way are nulls beside a value and lists alone") {
     CHECK(out.null_count() == 1);
     CHECK(out.child(0).length() == 2);
 }
+
+TEST_CASE("a typed part of the same type gives the joined column a type") {
+    for (const bool has_value : {false, true}) {
+        CAPTURE(has_value);
+        const Series typed =
+            has_value ? i64s({7}) : Series::nulls(TypeId::Int64, 1);
+        const Series none = untyped_nulls(1);
+        for (const bool is_first : {false, true}) {
+            CAPTURE(is_first);
+            JoinedColumn column("v");
+            column.add(is_first ? typed : none);
+            column.add(is_first ? none : typed);
+            CHECK_FALSE(column.like().data_type().is_untyped());
+            for (const Series& part : {untyped_nulls(0), untyped_nulls(1)})
+                CHECK_FALSE(ok(column.cells(part)).data_type().is_untyped());
+        }
+    }
+}
+
+TEST_CASE("nulls with no type take the type of the column they are chunks of") {
+    for (const bool is_first : {false, true}) {
+        CAPTURE(is_first);
+        dstd::Vector<Series> pair;
+        pair.push_back(is_first ? untyped_nulls(2) : i64s({7}));
+        pair.push_back(is_first ? i64s({7}) : untyped_nulls(2));
+        dstd::Vector<Series> more;
+        more.push_back(untyped_nulls(1));
+        more.push_back(ok(chunked_column(std::move(pair))));
+        const Series column = ok(chunked_column(std::move(more)));
+        REQUIRE(column.length() == 4);
+        CHECK_FALSE(column.data_type().is_untyped());
+        for (std::int64_t i = 0; i < column.length(); ++i)
+            CHECK_FALSE(column.slice(i, 1).data_type().is_untyped());
+    }
+    dstd::Vector<Series> nulls;
+    for (int i = 0; i < 2; ++i) nulls.push_back(untyped_nulls(1));
+    const Series held = nulls.front().share();
+    const Series column = ok(chunked_column(std::move(nulls)));
+    CHECK(column.data_type().is_untyped());
+    dstd::Vector<Series> typed;
+    typed.push_back(column.share());
+    typed.push_back(i64s({7}));
+    CHECK_FALSE(ok(chunked_column(std::move(typed)))
+                    .slice(0, 1)
+                    .data_type()
+                    .is_untyped());
+    // The column that gave its chunks keeps its own mark.
+    CHECK(column.slice(0, 1).data_type().is_untyped());
+    CHECK(held.data_type().is_untyped());
+}

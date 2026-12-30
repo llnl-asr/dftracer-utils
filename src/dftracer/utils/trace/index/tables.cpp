@@ -30,33 +30,6 @@ using store::layout::Ext;
 
 namespace store {
 
-ColumnType merge_column_type(ColumnType a, ColumnType b) {
-    if (a == b) return a;
-    if (a == ColumnType::Unknown) return b;
-    if (b == ColumnType::Unknown || b == ColumnType::List) return a;
-    if (a == ColumnType::List) return b;
-    const auto is_integer = [](ColumnType t) {
-        return t == ColumnType::Int64 || t == ColumnType::Uint64 ||
-               t == ColumnType::Integer;
-    };
-    const auto is_number = [&](ColumnType t) {
-        return is_integer(t) || t == ColumnType::Float64 ||
-               t == ColumnType::Number || t == ColumnType::OpenNumber;
-    };
-    // The nulls beside a Uint64 are not told.
-    const auto has_no_null = [](ColumnType t) {
-        return t == ColumnType::Int64 || t == ColumnType::Float64 ||
-               t == ColumnType::Number;
-    };
-    if (!is_number(a) || !is_number(b)) return ColumnType::Json;
-    if (!is_integer(a) || !is_integer(b))
-        return has_no_null(a) && has_no_null(b) ? ColumnType::Number
-                                                : ColumnType::OpenNumber;
-    return a == ColumnType::Uint64 || b == ColumnType::Uint64
-               ? ColumnType::Uint64
-               : ColumnType::Integer;
-}
-
 const char* column_type_name(ColumnType t) {
     switch (t) {
         case ColumnType::Int64:
@@ -92,6 +65,22 @@ ColumnType seen_column_type(std::uint8_t seen) {
     if (has(PathType::Uint)) return ColumnType::Uint64;
     if (has(PathType::Bool) || has(PathType::Int)) return ColumnType::Int64;
     return ColumnType::Unknown;
+}
+
+ColumnType column_type(const PathStat& stat) {
+    const auto has = [&](PathType t) {
+        return ((stat.seen >> static_cast<unsigned>(t)) & 1U) != 0;
+    };
+    // An integer past 64 bits is a null in the catalog, and an object or a list
+    // makes the type Mixed.
+    const bool is_open =
+        has(PathType::NullValue) || stat.type >= PathType::Mixed;
+    const ColumnType type = seen_column_type(stat.seen);
+    if (type == ColumnType::Int64 && is_open) return ColumnType::Integer;
+    if (type != ColumnType::Float64) return type;
+    if (is_open) return ColumnType::OpenNumber;
+    return has(PathType::Int) || has(PathType::Uint) ? ColumnType::Number
+                                                     : type;
 }
 
 }  // namespace store

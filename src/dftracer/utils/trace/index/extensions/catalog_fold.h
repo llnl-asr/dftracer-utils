@@ -34,6 +34,13 @@ namespace dftracer::utils::trace::index::extensions {
 void observe_catalog_path(trace::index::store::PathStat& stat,
                           std::uint8_t tag);
 
+/// The leaves of `event` for a catalog, none of a metadata record. A scan for
+/// rows can leave out other records too. A path of one of those also gets a
+/// null, in `both`, because its values there tell no sure type of the rows.
+dstd::Span<const trace::views::detail::FoldEvent::SchemaLeaf> catalog_leaves(
+    const trace::views::detail::FoldEvent& event,
+    dstd::Vector<trace::views::detail::FoldEvent::SchemaLeaf>& both);
+
 /// Adds `stat` to the entry of `path` in `paths`.
 void add_path_stat(
     dstd::HashMap<dstd::String, trace::index::store::PathStat>& paths,

@@ -35,6 +35,7 @@ FIELDS = {
     "lists of two signs": ([[[-1]], [[SIGN]]], [[-1.0], [2.0**63]], LIST),
     "text, numbers": ([["x"], [0.5, PAST]], ["x", 0.5, PAST], TEXT),
     "unsigned, list": ([[7], [BIG], [[5]]], [7, BIG, None], UINT),
+    "nulls, int": ([[None], [None], [1]], [None, None, 1], INT),
     "lists, int": ([[[5]], [[6]], [1]], [None, None, 1], INT),
     "two past 2^53, double": ([[PAST], [PAST - 1], [0.5]], [2.0**53, 2.0**53, 0.5], FLOAT),
     "a double, null": ([[0.5, None], [None], [PAST]], [0.5, None, None, 2.0**53], FLOAT),

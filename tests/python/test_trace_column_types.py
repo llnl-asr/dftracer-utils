@@ -4,6 +4,7 @@ each block are, with no scan before the query and with one."""
 
 import gzip
 import json
+from itertools import combinations
 
 import pytest
 
@@ -587,7 +588,13 @@ def test_a_late_filter_on_one_block_of_lists_keeps_the_row(tmp_path, scanned):
 @pytest.mark.parametrize("first", ["", "select args.r, args.v | where args.r >= 0 | ", "take 9 | "])
 @pytest.mark.parametrize(
     "blocks, want",
-    [([[1], ["x"]], [1, 3]), ([[[1]], ["x"]], [None, 1]), ([[[1]], [2]], [None] * 2)],
+    [
+        ([[1], ["x"]], [1, 3]),
+        ([[[1]], ["x"]], [None, 1]),
+        ([[[1]], [2]], [None] * 2),
+        ([[[1]], [None], [2]], [None] * 3),
+        ([[2], [0.5], [[1]]], [None] * 3),
+    ],
 )
 def test_a_term_reads_each_block_in_the_type_of_the_field(tmp_path, blocks, want, first, scanned):
     path = write(tmp_path / "t.pfw.gz", blocks)
@@ -788,3 +795,84 @@ def test_a_null_or_a_long_integer_beside_floats(tmp_path, blocks, want, dtype, f
     assert got.dtype == dtype
     if want is not None:
         assert sorted(got.to_list(), key=str) == sorted(want, key=str)
+
+
+@each_state
+@pytest.mark.parametrize("step", ["sort", "aggregate", "computed"])
+def test_a_float_of_an_event_that_is_no_row_leaves_the_integers(tmp_path, step, scanned):
+    path = tmp_path / "t.pfw.gz"
+    events = [("X", PAST), ("B", 0.5), ("E", 0.5)]
+    with path.open("wb") as out:
+        for row, (ph, value) in enumerate(events):
+            event = {"name": "n", "ph": ph, "ts": row, "dur": 1, "args": {"r": row, "v": value}}
+            out.write(gzip.compress((json.dumps(event) + "\n").encode()))
+    lazy = plan(str(path), scanned)
+    got = {
+        "sort": lambda: lazy.sort("r"),
+        "aggregate": lambda: lazy.group_by("r").agg(v=("v", "max")),
+        "computed": lambda: lazy.with_column("w", col("v") + 1).filter(col("w") > 0),
+    }[step]()
+    assert cells(got.collect(), "v") == ([PAST], INT)
+
+
+ITEMS = [None, 10**30 + 1, [], {}, 1, 0.5, SIGN, True, "x", [1]]
+NUMBERS = dftu.DataFrame({"args.v": [1.0, 0.5], "k": [1, 2]})
+
+
+def rows_of(frame, *names):
+    return str(frame[names[-1]].dtype), sorted(zip(*(map(repr, frame[n].to_list()) for n in names)))
+
+
+def table_of(lazy):
+    table = pytest.importorskip("pyarrow").table(lazy)
+    names = ("args.r", "args.v")
+    values = sorted(zip(*(map(repr, table[n].to_pylist()) for n in names)))
+    return str(table.schema.field("args.v").type), values
+
+
+ANSWERS = {
+    "collect": lambda view, z: rows_of(z.collect(), "args.r", "args.v"),
+    "sort": lambda view, z: rows_of(z.sort("args.v").collect(), "args.r", "args.v"),
+    "join": lambda view, z: rows_of(z.join(NUMBERS.lazy(), on="args.v").collect(), "k", "args.v"),
+    "group": lambda view, z: rows_of(
+        z.group_by("args.v").agg(n=("args.r", "sum")).collect(), "n", "args.v"
+    ),
+    "duql": lambda view, z: rows_of(
+        view.duql("group args.v { n = sum(args.r) }").collect(), "n", "args.v"
+    ),
+    "term": lambda view, z: rows_of(
+        view.duql("select args.r, c = len(args.v)").collect(), "args.r", "c"
+    ),
+    "table": lambda view, z: table_of(z),
+}
+
+
+@pytest.mark.parametrize(
+    "blocks", [*combinations(ITEMS, 2), ([], 1, 0.5), (10**30 + 1, 1, 0.5)], ids=str
+)
+def test_blocks_of_two_files_are_read_as_those_of_one(tmp_path, blocks):
+    """The answer, or the error, is the same for each cut into files."""
+    members = []
+    for row, value in enumerate(blocks):
+        event = {"name": "n", "ph": "X", "ts": row, "dur": 1, "args": {"r": row, "v": value}}
+        members.append(gzip.compress((json.dumps(event) + "\n").encode()))
+    cuts = {"one": [members], "two": [members[:-1], members[-1:]]}
+    cuts["turned"] = cuts["two"][::-1]
+    for name, answer in ANSWERS.items():
+        got = {}
+        for cut, files in cuts.items():
+            for scanned in (False, True):
+                paths = []
+                for i, file in enumerate(files):
+                    path = tmp_path / f"{name}_{cut}_{scanned}_{i}.pfw.gz"
+                    path.write_bytes(b"".join(file))
+                    paths.append(str(path))
+                if scanned:
+                    TraceViewer(paths).collect()
+                view = TraceViewer(paths)
+                try:
+                    out = answer(view, view.lazy().select("args.r", "args.v"))
+                except (ValueError, OSError) as error:
+                    out = str(error).replace(str(tmp_path), "")
+                got[cut, scanned] = out
+        assert all(out == got["one", False] for out in got.values()), (name, got)

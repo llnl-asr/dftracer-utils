@@ -336,8 +336,7 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
                     fe, jv, *slot->intern,
                     /*needs_args=*/true, slot->cache.get(), captures.get(),
                     false, &slot->hints);
-            if (fe.phase == RecordPhase::Unknown ||
-                (!keep_metadata && fe.phase == RecordPhase::Metadata))
+            if (leaves_out(fe.phase, keep_metadata))
                 slot->events->discard_last();
         };
     };

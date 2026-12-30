@@ -247,8 +247,8 @@ bool metadata_rows(const ViewPlan& plan) {
 }
 
 bool reads_each_record(const ViewPlan& plan) {
-    if (plan.query || plan.time_range || plan.offset || plan.limit ||
-        plan.phase != Phase::Any)
+    if (plan.query || plan.time_range || plan.timed || plan.offset ||
+        plan.limit || plan.phase != Phase::Any)
         return false;
     const dstd::String& data = plan_record_schema(plan).data;
     return plan.all_records || data.empty() ||

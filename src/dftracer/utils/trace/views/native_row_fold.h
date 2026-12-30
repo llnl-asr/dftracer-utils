@@ -118,6 +118,7 @@ enum class CatalogForm : std::uint8_t {
     Int,
     Float,
     Text,
+    Number,  ///< numbers of which each batch has the type of its own
 };
 /// The columns of a plan with a form, by name.
 using CatalogForms = dstd::HashMap<dstd::String, CatalogForm>;
@@ -287,9 +288,7 @@ class NativeRowFold : public UnitlessFold {
 
     dstd::Result<void> step(const FoldBatch& batch) override {
         for (const FoldEvent& ev : batch.events) {
-            if (ev.phase == RecordPhase::Unknown ||
-                (!keep_metadata_ && ev.phase == RecordPhase::Metadata))
-                continue;
+            if (leaves_out(ev.phase, keep_metadata_)) continue;
             events_.push_back(ev);
         }
         return {};

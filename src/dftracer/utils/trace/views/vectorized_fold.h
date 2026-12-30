@@ -73,9 +73,7 @@ class VectorizedFold : public UnitlessFold {
     dstd::Result<void> step(const FoldBatch& batch) override {
         scratch_.clear();
         for (const FoldEvent& ev : batch.events) {
-            if (ev.phase == RecordPhase::Metadata ||
-                ev.phase == RecordPhase::Unknown)
-                continue;
+            if (leaves_out(ev.phase, false)) continue;
             scratch_.push_back(ev);
         }
         if (scratch_.empty()) return {};

@@ -84,6 +84,19 @@ void observe_catalog_path(trace::index::store::PathStat& stat,
     trace::index::store::merge(stat, {type, seen, type != PathType::NullValue});
 }
 
+dstd::Span<const trace::views::detail::FoldEvent::SchemaLeaf> catalog_leaves(
+    const trace::views::detail::FoldEvent& event,
+    dstd::Vector<trace::views::detail::FoldEvent::SchemaLeaf>& both) {
+    using trace::index::store::PathType;
+    if (event.phase == trace::RecordPhase::Metadata) return {};
+    if (!trace::leaves_out(event.phase, false)) return event.schema_leaves;
+    both.assign(event.schema_leaves.begin(), event.schema_leaves.end());
+    for (const auto& leaf : event.schema_leaves)
+        both.emplace_back(leaf.first,
+                          static_cast<std::uint8_t>(PathType::NullValue));
+    return both;
+}
+
 void add_path_stat(
     dstd::HashMap<dstd::String, trace::index::store::PathStat>& paths,
     dstd::StringView path, const trace::index::store::PathStat& stat) {
@@ -154,11 +167,10 @@ dstd::Result<void> CatalogFold::step(
     FileState& fs = it->second;
     if (fs.index_path.empty()) fs.index_path = batch.unit.index_path;
     fs.members.read(batch.unit.members);
-    for (const auto& e : batch.events) {
-        if (e.phase == trace::RecordPhase::Metadata) continue;
-        for (const auto& [leaf_id, tag] : e.schema_leaves)
+    dstd::Vector<trace::views::detail::FoldEvent::SchemaLeaf> both;
+    for (const auto& e : batch.events)
+        for (const auto& [leaf_id, tag] : catalog_leaves(e, both))
             observe_catalog_path(fs.paths[leaf_id], tag);
-    }
     return {};
 }
 

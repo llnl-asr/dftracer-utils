@@ -812,7 +812,8 @@ dataframe::Series typed_arg_column(
             return interned_column(ids, intern);
         }
         case Kind::Dbl:
-            if (cuts != nullptr && form == CatalogForm::None)
+            if (cuts != nullptr &&
+                (form == CatalogForm::None || form == CatalogForm::Number))
                 add_cuts(vals, *cuts);
             return numeric_arg_column<Kind::Dbl>(vals, n, valid);
         case Kind::Uint:

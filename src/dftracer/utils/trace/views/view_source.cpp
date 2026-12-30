@@ -1602,14 +1602,6 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
                            : dataframe::scalar(dataframe::TypeId::Unknown);
         return item;
     };
-    // A list and an object have only the paths of their items.
-    const auto has_items = [&](dstd::StringView key) {
-        return std::ranges::any_of(harvested, [&](const auto& entry) {
-            const dstd::StringView path = entry.first;
-            return path.size() > key.size() && path.starts_with(key) &&
-                   path[key.size()] == '.';
-        });
-    };
     auto resolve = [&](dstd::StringView name) {
         const dataframe::TypeId id = detail::row_column_type(name, by_path);
         if (id != dataframe::TypeId::Unknown) return dataframe::scalar(id);
@@ -1622,14 +1614,15 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         if (!is_whole &&
             !(by_path && detail::plan_record_schema(*plan_).field_at(key)))
             return dataframe::scalar(id);
-        if (it != harvested.end()) {
-            dataframe::DataType type = it->second;
-            if (type.is_number() && has_items(key)) type.set_number(false);
-            return type;
-        }
-        const bool is_absent = detail::row_key_source(name, by_path).kind ==
-                                   detail::RowKeySource::Kind::Arg &&
-                               !has_items(key);
+        if (it != harvested.end()) return it->second;
+        // A list and an object have only the paths of their items.
+        const auto item = dstd::fmt<"{}.">(key);
+        const bool is_absent =
+            detail::row_key_source(name, by_path).kind ==
+                detail::RowKeySource::Kind::Arg &&
+            std::ranges::none_of(harvested, [&](const auto& entry) {
+                return dstd::StringView(entry.first).starts_with(item);
+            });
         return is_absent ? dataframe::scalar(dataframe::TypeId::Int64)
                                .set_untyped(true)
                          : dataframe::scalar(id);

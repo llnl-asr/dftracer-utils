@@ -9600,13 +9600,12 @@ class JoinTypesCursor final : public EndingCursor {
         }
         for (std::size_t c = 0; c < joined_.size(); ++c)
             joined_[c].add(m.columns[c]);
-        if (spool_.rows() == 0) has_ids_ = m.numbered;
-        if (has_ids_) {
+        if (m.numbered) {
             dstd::Vector<std::int64_t> ids(static_cast<std::size_t>(m.rows));
             std::iota(ids.begin(), ids.end(), m.row_id());
-            m.columns.push_back(m.numbered
-                                    ? Series::flat_i64(ids.data(), m.rows)
-                                    : Series::nulls(TypeId::Int64, m.rows));
+            m.columns.push_back(Series::flat_i64(ids.data(), m.rows));
+        } else {
+            m.columns.push_back(Series::nulls(TypeId::Int64, m.rows));
         }
         auto added = spool_.add(std::move(m.columns), m.rows);
         const bool can_spill =
@@ -9634,7 +9633,6 @@ class JoinTypesCursor final : public EndingCursor {
     }
 
     void take_row_id(Morsel& m) const {
-        if (!has_ids_) return;
         const Series ids = std::move(m.columns.back());
         m.columns.pop_back();
         if (!ids.is_null(0)) m.set_row_id(ids.data<std::int64_t>()[0]);
@@ -9653,7 +9651,6 @@ class JoinTypesCursor final : public EndingCursor {
     dstd::UniquePtr<Cursor> out_;  // reads spool_
     std::uint64_t budget_;
     JoinedFor use_;
-    bool has_ids_ = false;
     dstd::Optional<dstd::Vector<dstd::String>> names_;
     dstd::Vector<JoinedColumn> joined_;
     dstd::Optional<Morsel> empty_;
@@ -11226,13 +11223,13 @@ class TypedQueryCursor final : public EndingCursor {
     explicit TypedQueryCursor(LazyFrame plan) : plan_(std::move(plan)) {}
 
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return in_ ? in_->out_names() : dstd::nullopt;
+        return in_ ? in_->out_names() : names_;
     }
     std::uint64_t resident_bytes() const override {
         return in_ ? in_->resident_bytes() : 0;
     }
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
-        // An error comes again at the first pull.
+        // The first pull gives the error.
         auto opening = open();
         const auto opened = co_await std::move(opening);
         if (!opened || !in_) co_return false;
@@ -11256,25 +11253,34 @@ class TypedQueryCursor final : public EndingCursor {
         return in_ && in_->try_next(max_rows, out);
     }
     void close() override {
+        if (in_) names_ = in_->out_names();
         plan_.reset();
         in_.reset();
     }
 
    private:
+    // Opens the plan once; each later call gives the same end.
     coro::CoroTask<dstd::Result<void>> open() {
-        if (in_ || !plan_) co_return dstd::Result<void>{};
-        auto learning = with_types(*plan_);
-        auto known = co_await std::move(learning);
-        if (!known) co_return known.error();
-        auto opened = open_query(*known);
-        if (!opened) co_return opened.error();
-        in_ = std::move(*opened);
-        plan_.reset();
+        if (plan_) {
+            auto learning = with_types(*plan_);
+            const auto known = co_await std::move(learning);
+            plan_.reset();
+            if (!known) {
+                unopened_ = known.error();
+            } else if (auto opened = open_query(*known); opened) {
+                in_ = std::move(*opened);
+            } else {
+                unopened_ = opened.error();
+            }
+        }
+        if (unopened_) co_return *unopened_;
         co_return dstd::Result<void>{};
     }
 
     dstd::Optional<LazyFrame> plan_;
+    dstd::Optional<dstd::Error> unopened_;
     dstd::UniquePtr<Cursor> in_;
+    dstd::Optional<dstd::Vector<dstd::String>> names_;
 };
 
 }  // namespace

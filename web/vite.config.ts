@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { defineConfig } from "vite";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 import { viteSingleFile } from "vite-plugin-singlefile";
 
 // Emit self-contained pages (all JS/CSS inlined) that the C++ build embeds into
@@ -23,7 +23,7 @@ export default defineConfig({
     cssCodeSplit: false,
     assetsInlineLimit: 100000000,
     chunkSizeWarningLimit: 100000,
-    rollupOptions: {
+    rolldownOptions: {
       input: page === "api" ? "api.html" : "index.html",
     },
   },

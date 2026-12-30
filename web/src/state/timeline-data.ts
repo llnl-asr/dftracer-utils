@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createSignal, flush, untrack } from "solid-js";
 import { fetchVizCounters, fetchVizDensity } from "../data/api";
 import { createLatest } from "../data/latest";
 import type { DensityBlock, VizDensityResponse } from "../data/types";
@@ -67,6 +67,7 @@ export function createTimelineData(deps: TimelineDataDeps) {
 
   function toggleFullDetail(on: boolean) {
     setFullDetail(on);
+    flush(); // the request reads the choice
     refetchViewport();
   }
 
@@ -76,22 +77,18 @@ export function createTimelineData(deps: TimelineDataDeps) {
 
   function requestData(begin: number, end: number) {
     lastRange = [begin, end];
+    shell.setError(null);
+    const params = {
+      begin,
+      end,
+      summary: summary(),
+      duql: query.appliedDuql(),
+      lookback: maxDurSeen,
+      width: shell.timeline()?.viewportWidth(),
+      groupBy: lanes.flatColumns().map(groupKeyColumn).join(",") || undefined,
+    };
     void request.run(
-      (signal) => {
-        shell.setError(null);
-        return fetchVizDensity(
-          {
-            begin,
-            end,
-            summary: summary(),
-            duql: query.appliedDuql(),
-            lookback: maxDurSeen,
-            width: shell.timeline()?.viewportWidth(),
-            groupBy: lanes.flatColumns().map(groupKeyColumn).join(",") || undefined,
-          },
-          signal,
-        );
-      },
+      (signal) => fetchVizDensity(params, signal),
       (res) => showData(begin, end, res),
       (err) => {
         loaded.summary = -1; // invalidate buffer so we retry on next change
@@ -157,18 +154,25 @@ export function createTimelineData(deps: TimelineDataDeps) {
   }
 
   let prevCols = "";
-  createEffect(() => {
-    const cols = lanes.flatColumns();
-    shell.timeline()?.setLaneGrouping(lanes.laneSpec(), cols.join(","), lanes.colGroupSizes());
-    // group_by (the flattened column list, order-sensitive) drives the server
-    // response, so refetch only when it changes; re-nesting/merging the same
-    // columns is a pure client relayout.
-    const key = cols.join(",");
-    if (key !== prevCols) {
-      prevCols = key;
-      if (lastRange) requestData(lastRange[0], lastRange[1]);
-    }
-  });
+  createEffect(
+    () => ({
+      spec: lanes.laneSpec(),
+      cols: lanes.flatColumns().join(","),
+      sizes: lanes.colGroupSizes(),
+    }),
+    ({ spec, cols, sizes }) => {
+      shell.timeline()?.setLaneGrouping(spec, cols, sizes);
+      // group_by (the flattened column list, order-sensitive) drives the server
+      // response, so refetch only when it changes; re-nesting/merging the same
+      // columns is a pure client relayout.
+      if (cols !== prevCols) {
+        prevCols = cols;
+        // A request takes the query and the detail of the moment it starts.
+        const range = lastRange;
+        if (range) untrack(() => requestData(range[0], range[1]));
+      }
+    },
+  );
 
   return {
     request,

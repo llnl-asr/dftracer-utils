@@ -38,13 +38,7 @@ export function createLegend(shell: Shell, names: Names, lanes: Lanes) {
     return colorFor(colorSlot(f, eventGroupValue(ev, f)));
   };
 
-  createEffect(() => {
-    // Read the signal unconditionally: `timeline?.setColorBy(colorBy())` would
-    // short-circuit the argument on the first run (timeline still undefined) and
-    // never subscribe to colorBy.
-    const cb = colorBy();
-    shell.timeline()?.setColorBy(cb);
-  });
+  createEffect(colorBy, (field) => shell.timeline()?.setColorBy(field));
 
   // Legend for the active color dimension. Palette keys match the timeline's
   // (via colorSlot) so swatches equal the drawn bars. Folded density blocks are

@@ -32,11 +32,11 @@ export function AnalyzePanel(props: {
           </b>
           <div class="head-actions">
             <Show when={props.analysis.anScope()}>
-              <button class="ghost sm" onClick={props.analysis.clearSelection}>
+              <button class="ghost sm" onClick={() => props.analysis.clearSelection()}>
                 analyze whole trace
               </button>
             </Show>
-            <button class="ghost sm" onClick={() => props.analysis.setSidebarOpen(false)}>
+            <button class="ghost sm" onClick={() => props.analysis.toggleSidebar()}>
               x
             </button>
           </div>
@@ -45,8 +45,7 @@ export function AnalyzePanel(props: {
           <For each={BOTTOM_TABS}>
             {([id, label, group]) => (
               <button
-                class="ghost sm"
-                classList={{ active: props.analysis.bottomTab() === id }}
+                class={["ghost sm", { active: props.analysis.bottomTab() === id }]}
                 onClick={() => props.analysis.selectBottomTab(id, group)}
               >
                 {label}

@@ -10,14 +10,14 @@ export function CountersBar(props: { counters: Counters }) {
         <span class="counters-title">COUNTERS</span>
         <div class="counters-modes">
           <button
-            classList={{ active: props.counters.counterMode() === "multiples" }}
+            class={{ active: props.counters.counterMode() === "multiples" }}
             onClick={() => props.counters.setCounterMode("multiples")}
             title="One auto-scaled row per counter"
           >
             Small multiples
           </button>
           <button
-            classList={{ active: props.counters.counterMode() === "overlay" }}
+            class={{ active: props.counters.counterMode() === "overlay" }}
             onClick={() => props.counters.setCounterMode("overlay")}
             title="All lines overlaid, each normalized to its window"
           >
@@ -53,7 +53,7 @@ export function CountersBar(props: { counters: Counters }) {
                 <button
                   class="counters-bulk"
                   disabled={props.counters.filteredCounterSeries().length === 0}
-                  onClick={props.counters.addAllFiltered}
+                  onClick={() => props.counters.addAllFiltered()}
                   title={`Select up to ${ADD_ALL_CAP} matching`}
                 >
                   + add {Math.min(props.counters.filteredCounterSeries().length, ADD_ALL_CAP)}
@@ -61,7 +61,7 @@ export function CountersBar(props: { counters: Counters }) {
                 <button
                   class="counters-bulk"
                   disabled={props.counters.filteredCounterSeries().length === 0}
-                  onClick={props.counters.removeAllFiltered}
+                  onClick={() => props.counters.removeAllFiltered()}
                 >
                   − remove
                 </button>
@@ -97,8 +97,7 @@ export function CountersBar(props: { counters: Counters }) {
                           />
                           <span class="counters-cname">{s.name}</span>
                           <span
-                            class="counters-cbadge"
-                            classList={{ node: s.nodeLevel, proc: !s.nodeLevel }}
+                            class={["counters-cbadge", { node: s.nodeLevel, proc: !s.nodeLevel }]}
                           >
                             {s.nodeLevel ? "node" : `${s.sources} proc`}
                           </span>

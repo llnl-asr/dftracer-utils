@@ -24,17 +24,17 @@ export function Toolbar(props: {
 }) {
   return (
     <header class="toolbar">
-      <form class="query" onSubmit={props.query.applyDuql}>
+      <form class="query" onSubmit={(e) => props.query.applyDuql(e)}>
         <input
           type="text"
           placeholder='duql, e.g.  dur >= 1000 and cat == "POSIX"'
           value={props.query.duqlText()}
           onInput={(e) => props.query.setDuqlText(e.currentTarget.value)}
-          spellcheck={false}
+          spellcheck="false"
         />
         <button type="submit">Apply</button>
         <Show when={props.query.appliedDuql()}>
-          <button type="button" class="ghost" onClick={props.query.clearDuql}>
+          <button type="button" class="ghost" onClick={() => props.query.clearDuql()}>
             Clear
           </button>
         </Show>
@@ -47,8 +47,8 @@ export function Toolbar(props: {
             placeholder="find (Ctrl+F)"
             value={props.search.searchTerm()}
             onInput={(e) => props.search.doSearch(e.currentTarget.value)}
-            onKeyDown={props.search.onSearchKey}
-            spellcheck={false}
+            onKeyDown={(e) => props.search.onSearchKey(e)}
+            spellcheck="false"
           />
           <Show when={props.search.searchTerm()}>
             <span class="match-count">
@@ -78,18 +78,16 @@ export function Toolbar(props: {
         </div>
         <button
           type="button"
-          class="ghost"
-          classList={{ active: props.legend.showLegend() }}
+          class={["ghost", { active: props.legend.showLegend() }]}
           onClick={() => props.legend.setShowLegend(!props.legend.showLegend())}
         >
           Legend
         </button>
         <button
           type="button"
-          class="ghost"
-          classList={{ active: !props.lanes.isDefaultLaneGroups() }}
+          class={["ghost", { active: !props.lanes.isDefaultLaneGroups() }]}
           title="Group timeline lanes (order and levels)"
-          onClick={props.lanes.toggleLanePanel}
+          onClick={() => props.lanes.toggleLanePanel()}
         >
           Lanes
         </button>
@@ -97,8 +95,7 @@ export function Toolbar(props: {
         <span class="export-wrap">
           <button
             type="button"
-            class="ghost"
-            classList={{ active: props.display.showExport() }}
+            class={["ghost", { active: props.display.showExport() }]}
             title="Export the timeline as a PNG image"
             onClick={() => props.display.setShowExport(!props.display.showExport())}
           >
@@ -119,19 +116,17 @@ export function Toolbar(props: {
       <Show when={props.shell.view() === "flamegraph"}>
         <button
           type="button"
-          class="ghost"
-          classList={{ active: props.flame.byProcess() }}
+          class={["ghost", { active: props.flame.byProcess() }]}
           title="Split the tree by process instead of merging all processes"
-          onClick={props.flame.toggleByProcess}
+          onClick={() => props.flame.toggleByProcess()}
         >
           Group by process
         </button>
       </Show>
       <button
         type="button"
-        class="ghost"
-        classList={{ active: props.analysis.sidebarOpen() }}
-        onClick={props.analysis.toggleSidebar}
+        class={["ghost", { active: props.analysis.sidebarOpen() }]}
+        onClick={() => props.analysis.toggleSidebar()}
       >
         Analyze
       </button>

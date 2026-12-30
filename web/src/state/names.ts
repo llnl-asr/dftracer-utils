@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createSignal } from "solid-js";
+import { createSignal, flush } from "solid-js";
 import { fetchRowset } from "../data/api";
 import { setEntityLabels } from "../data/fields";
 import type { ProcTreeNode, TraceEvent } from "../data/types";
@@ -11,7 +11,7 @@ export function createNames(shell: Shell) {
   const [hostByHash, setHostByHash] = createSignal<Map<string, string>>(new Map());
   const [fileByHash, setFileByHash] = createSignal<Map<string, string>>(new Map());
   const [procRank, setProcRank] = createSignal<Map<string, string>>(new Map());
-  const hostByPid = new Map<string, string>();
+  const [hostByPid, setHostByPid] = createSignal<Map<string, string>>(new Map());
   // Real name -> category from /viz/layers; empty until it loads.
   let layerMap: Record<string, string> = {};
 
@@ -51,10 +51,9 @@ export function createNames(shell: Shell) {
       .then((r) => {
         const entries = Object.entries(r.names);
         if (!entries.length) return;
-        const m = new Map(type === "file" ? fileByHash() : hostByHash());
-        for (const [h, n] of entries) m.set(h, n);
-        if (type === "file") setFileByHash(m);
-        else setHostByHash(m);
+        const add = (known: Map<string, string>) => new Map([...known, ...entries]);
+        if (type === "file") setFileByHash(add);
+        else setHostByHash(add);
       })
       .catch(() => {
         for (const h of fresh) resolvePending.delete(type + ":" + h);
@@ -68,7 +67,7 @@ export function createNames(shell: Shell) {
   function showHosts(): void {
     const hh = hostByHash();
     const hosts = new Map<number, string>();
-    for (const [pid, hash] of hostByPid) {
+    for (const [pid, hash] of hostByPid()) {
       const host = hh.get(hash);
       if (host) hosts.set(Number(pid), host);
     }
@@ -76,18 +75,24 @@ export function createNames(shell: Shell) {
   }
 
   function noteHosts(events: TraceEvent[]) {
+    const known = hostByPid();
+    const added = new Map<string, string>();
     for (const ev of events) {
+      const pid = String(ev.pid);
       const args = (ev.args ?? {}) as Record<string, unknown>;
-      if (args.hhash != null && !hostByPid.has(String(ev.pid))) {
-        hostByPid.set(String(ev.pid), String(args.hhash));
+      if (args.hhash != null && !known.has(pid) && !added.has(pid)) {
+        added.set(pid, String(args.hhash));
       }
     }
+    if (!added.size) return;
+    setHostByPid(new Map([...known, ...added]));
+    flush(); // refreshHosts reads the map
   }
 
   // Label the lanes with the hosts known now, then again once the rest resolve.
   function refreshHosts() {
     showHosts();
-    const unnamed = [...new Set(hostByPid.values())].filter((h) => !hostByHash().has(h));
+    const unnamed = [...new Set(hostByPid().values())].filter((h) => !hostByHash().has(h));
     if (unnamed.length) void resolveHashes(unnamed, "host").then(showHosts);
   }
 
@@ -112,7 +117,7 @@ export function createNames(shell: Shell) {
   function analyzeLabel(tab: string, raw: string): string {
     if (tab === "file") return fileByHash().get(raw) ?? raw;
     if (tab === "pid") {
-      const host = hostByHash().get(hostByPid.get(raw) ?? "");
+      const host = hostByHash().get(hostByPid().get(raw) ?? "");
       return host ? `${host} / P${raw}` : `Process ${raw}`;
     }
     return raw;

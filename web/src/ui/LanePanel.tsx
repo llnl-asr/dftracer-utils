@@ -54,7 +54,7 @@ export function LanePanel(props: { lanes: Lanes }) {
                 )}
               </For>
               <Show when={!props.lanes.isDefaultLaneGroups()}>
-                <button class="ghost sm lane-group-reset" onClick={props.lanes.resetLanes}>
+                <button class="ghost sm lane-group-reset" onClick={() => props.lanes.resetLanes()}>
                   reset to host / process / thread
                 </button>
               </Show>
@@ -96,8 +96,7 @@ export function LanePanel(props: { lanes: Lanes }) {
               <For each={props.lanes.laneColumnOptions()}>
                 {(c) => (
                   <button
-                    class="ghost sm lane-cand"
-                    classList={{ active: props.lanes.activeColumnSet().has(c) }}
+                    class={["ghost sm lane-cand", { active: props.lanes.activeColumnSet().has(c) }]}
                     title={
                       props.lanes.activeColumnSet().has(c)
                         ? "remove this column from grouping"

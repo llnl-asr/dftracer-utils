@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createRoot } from "solid-js";
+import { createRoot, flush } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 import { FIELDS } from "../data/fields";
 import { createScope, distPredicate } from "./analysis-scope";
@@ -23,6 +23,7 @@ describe("analysis scope", () => {
     expect(scope.scopedDuql()).toBe("");
     expect(scope.scopeKey()).toBe("all");
     query.setDuqlText("dur > 1");
+    flush();
     query.applyDuql();
     expect(scope.scopedDuql()).toBe("(dur > 1)");
   });
@@ -30,6 +31,7 @@ describe("analysis scope", () => {
   it("joins the query with the selected lanes and names", () => {
     const { query, scope } = make();
     query.setDuqlText("dur > 1");
+    flush();
     query.applyDuql();
     scope.setAnScope({
       t0: 10.5,
@@ -40,6 +42,7 @@ describe("analysis scope", () => {
       ],
       names: ["read", "write"],
     });
+    flush();
     expect(scope.scopeRange()).toEqual([10.5, 20.5]);
     expect(scope.scopedDuql()).toBe(
       '(dur > 1) and (((pid == 1 and tid == 2) or pid == 3)) and ((name == "read" or name == "write"))',
@@ -53,6 +56,7 @@ describe("analysis scope", () => {
     const { scope } = make();
     Object.assign(FIELDS, { pid: "", name: "" });
     scope.setAnScope({ t0: 0, t1: 1, lanes: [{ pid: "1", tid: "" }], names: ["read"] });
+    flush();
     expect(scope.scopedDuql()).toBe("");
   });
 

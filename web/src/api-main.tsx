@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import { ApiExplorer } from "./api/ApiExplorer";
 import "./styles.css";
 

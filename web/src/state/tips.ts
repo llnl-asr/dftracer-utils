@@ -20,7 +20,8 @@ const METRIC_HELP: Record<string, string> = {
   total: "Total inclusive time spent in this operation across the scope.",
   active:
     "Wall-clock time this operation was running (union of its intervals), so concurrent copies are not double-counted the way total is.",
-  "wall share": "This operation's total time as a share of the scope's wall time.",
+  "total share": "This row's total time as a share of the total time of all rows.",
+  "self share": "This row's self time as a share of the self time of all rows.",
   self: "Time spent in this operation excluding nested child operations.",
   start: "Offset from the trace start when this event began.",
   duration: "Wall-clock time this event took.",

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import type { FlameNode } from "../data/types";
 import { Flamegraph } from "./flamegraph";
 import { calleesTree, callersTree, functionList, type FnRow } from "./sandwich";
@@ -20,7 +20,6 @@ export function SandwichView(props: {
   let callersFg: Flamegraph | undefined;
   let calleesFg: Flamegraph | undefined;
 
-  const [selected, setSelected] = createSignal<string | null>(null);
   const [sortKey, setSortKey] = createSignal<"self" | "total">("self");
   const [hover, setHover] = createSignal<FlameHover | null>(null);
   const [ready, setReady] = createSignal(false);
@@ -48,46 +47,42 @@ export function SandwichView(props: {
   });
 
   // Keep a valid selection (default to the heaviest function).
-  createEffect(() => {
+  const [selected, setSelected] = createSignal<string | null>((cur: string | null = null) => {
     const r = rows();
-    const cur = selected();
-    if (r.length && (cur === null || !r.some((x) => x.name === cur))) {
-      setSelected(r[0].name);
-    }
+    return r.length && !r.some((x) => x.name === cur) ? r[0].name : cur;
   });
 
   const onHover = (n: FlameNode | null, pct: number, x: number, y: number) => {
     setHover(n ? { node: n, pct, x, y } : null);
   };
 
-  onMount(() => {
+  onSettled(() => {
     callersFg = new Flamegraph(callersCanvas, { onHover });
     calleesFg = new Flamegraph(calleesCanvas, { onHover });
     setReady(true);
+    return () => {
+      callersFg?.destroy();
+      calleesFg?.destroy();
+    };
   });
 
-  createEffect(() => {
-    if (!ready()) return;
-    callersFg?.setTheme(props.mode);
-    calleesFg?.setTheme(props.mode);
-  });
-  onCleanup(() => {
-    callersFg?.destroy();
-    calleesFg?.destroy();
-  });
+  createEffect(
+    () => ({ ready: ready(), mode: props.mode }),
+    ({ mode }) => {
+      callersFg?.setTheme(mode);
+      calleesFg?.setTheme(mode);
+    },
+  );
 
-  createEffect(() => {
-    if (!ready()) return;
-    const r = roots();
-    const name = selected();
-    if (!r.length || !name) {
-      callersFg?.setTree(null);
-      calleesFg?.setTree(null);
-      return;
-    }
-    callersFg?.setTree(callersTree(r, name));
-    calleesFg?.setTree(calleesTree(r, name));
-  });
+  createEffect(
+    () => ({ ready: ready(), roots: roots(), name: selected() }),
+    ({ ready, roots, name }) => {
+      if (!ready) return;
+      const known = roots.length > 0 && name;
+      callersFg?.setTree(known ? callersTree(roots, name) : null);
+      calleesFg?.setTree(known ? calleesTree(roots, name) : null);
+    },
+  );
 
   return (
     <div class="sandwich">
@@ -103,15 +98,13 @@ export function SandwichView(props: {
         </Show>
         <div class="sw-thead">
           <button
-            class="sw-h num"
-            classList={{ active: sortKey() === "self" }}
+            class={["sw-h num", { active: sortKey() === "self" }]}
             onClick={() => setSortKey("self")}
           >
             self
           </button>
           <button
-            class="sw-h num"
-            classList={{ active: sortKey() === "total" }}
+            class={["sw-h num", { active: sortKey() === "total" }]}
             onClick={() => setSortKey("total")}
           >
             total
@@ -122,8 +115,7 @@ export function SandwichView(props: {
           <For each={rows()}>
             {(r) => (
               <button
-                class="sw-row"
-                classList={{ active: selected() === r.name }}
+                class={["sw-row", { active: selected() === r.name }]}
                 onClick={() => setSelected(r.name)}
               >
                 <span class="num">{formatTime(r.self)}</span>

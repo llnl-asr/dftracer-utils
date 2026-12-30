@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { For, Show } from "solid-js";
+import { For, Show, createMemo } from "solid-js";
 import { distPredicate } from "../state/analysis-scope";
 import { colorFor } from "../timeline/color";
 import { formatTime } from "../timeline/format";
@@ -8,40 +8,25 @@ import type { Analysis } from "../state/analysis";
 import type { Names } from "../state/names";
 
 export function SummaryTab(props: { tips: Tips; analysis: Analysis; names: Names }) {
+  const shown = () => ["summary", "ranks", "files"].includes(props.analysis.bottomTab());
   return (
     <>
-      <Show when={props.analysis.statsRequest.loading() && !props.analysis.analyzeStats()}>
+      <Show
+        when={shown() && props.analysis.statsRequest.loading() && !props.analysis.analyzeStats()}
+      >
         <div class="muted">aggregating...</div>
       </Show>
-      <Show
-        when={
-          props.analysis.analyzeStats() &&
-          props.analysis.bottomTab() !== "eventlog" &&
-          props.analysis.bottomTab() !== "untimed" &&
-          props.analysis.bottomTab() !== "calltree" &&
-          props.analysis.bottomTab() !== "counters" &&
-          !props.analysis.isFlameTab()
-        }
-      >
-        {(_stats) => {
-          const rows = () => props.analysis.analyzeStats()!.names;
-          const grand = () =>
-            Math.max(
-              1,
-              rows().reduce((s2, n) => s2 + n.total, 0),
-            );
-          const isName = () =>
-            props.analysis.analyzeTab() === "name" || props.analysis.analyzeTab() === "pid";
+      <Show when={shown() && props.analysis.analyzeStats()}>
+        {(stats) => {
+          const tab = () => stats().tab;
+          const grand = createMemo(() => stats().names.reduce((s2, n) => s2 + n.total, 0) || 1);
+          const isName = () => tab() === "name" || tab() === "pid";
           return (
             <table class="kv stats analyze-table op-table">
               <thead>
                 <tr>
                   <th {...props.tips.help("operation")}>
-                    {props.analysis.analyzeTab() === "file"
-                      ? "file"
-                      : props.analysis.analyzeTab() === "pid"
-                        ? "process"
-                        : "operation"}
+                    {tab() === "file" ? "file" : tab() === "pid" ? "process" : "operation"}
                   </th>
                   <th {...props.tips.help("layer")}>layer</th>
                   <th class="num" {...props.tips.help("active")}>
@@ -50,46 +35,42 @@ export function SummaryTab(props: { tips: Tips; analysis: Analysis; names: Names
                   <th class="num" {...props.tips.help("total")}>
                     total
                   </th>
-                  <th class="bar-col" {...props.tips.help("wall share")}>
-                    wall share
+                  <th class="bar-col" {...props.tips.help("total share")}>
+                    total share
                   </th>
                 </tr>
               </thead>
               <tbody>
-                <For each={rows()}>
+                <For each={stats().names}>
                   {(n) => {
-                    const label = props.names.analyzeLabel(props.analysis.analyzeTab(), n.name);
-                    const clickable = distPredicate(props.analysis.analyzeTab(), n.name) !== null;
-                    const pct = (n.total / grand()) * 100;
+                    const label = () => props.names.analyzeLabel(tab(), n.name);
+                    const pct = () => (n.total / grand()) * 100;
                     const col = colorFor(n.name);
                     return (
                       <tr
-                        classList={{
-                          "row-click": clickable,
+                        class={{
+                          "row-click": distPredicate(tab(), n.name) !== null,
                           active: props.analysis.distKey() === n.name,
                         }}
-                        onClick={() => props.analysis.loadDist(n.name)}
+                        onClick={() => props.analysis.loadDist(tab(), n.name)}
                       >
                         <td
-                          class="analyze-name op-name"
-                          classList={{ path: props.analysis.analyzeTab() === "file" }}
-                          title={label}
+                          class={["analyze-name op-name", { path: tab() === "file" }]}
+                          title={label()}
                           style={{ color: isName() ? col : undefined }}
                         >
-                          <Show when={props.analysis.analyzeTab() === "file"} fallback={label}>
-                            <div class="path-scroll">{label}</div>
+                          <Show when={tab() === "file"} fallback={label()}>
+                            <div class="path-scroll">{label()}</div>
                           </Show>
                         </td>
                         <td class="op-layer">
-                          {props.analysis.analyzeTab() === "name"
-                            ? props.names.layerOf(n.name)
-                            : "-"}
+                          {tab() === "name" ? props.names.layerOf(n.name) : "-"}
                         </td>
                         <td class="num">{n.coverage ? formatTime(n.coverage) : "-"}</td>
                         <td class="num">{formatTime(n.total)}</td>
                         <td class="bar-col op-share">
-                          <span class="bar" style={{ width: `${pct}%`, background: col }} />
-                          <span class="op-pct">{pct.toFixed(0)}%</span>
+                          <span class="bar" style={{ width: `${pct()}%`, background: col }} />
+                          <span class="op-pct">{pct().toFixed(0)}%</span>
                         </td>
                       </tr>
                     );

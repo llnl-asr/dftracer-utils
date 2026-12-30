@@ -997,3 +997,118 @@ def test_null_lists_of_arrow_beside_lists_of_a_trace_give_way_to_a_number(
     lists = dftu.concat(parts[::-1] if null_first else parts).collect()
     got = lists.concat(dftu.DataFrame({"args.v": [9]}), how="diagonal")
     assert cells(got, "args.v") == ([None, None, 9], INT)
+
+
+def join_sides(tmp_path, blocks, scanned, budget):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    left = dftu.DataFrame({"p": list(range(200)), "x": list(range(200))}).lazy()
+    return left if budget is None else left.memory_budget(budget), TraceViewer(path).lazy()
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("how", ["right", "outer"])
+def test_a_shared_key_of_a_join_has_one_type(tmp_path, how, budget, scanned):
+    pa = pytest.importorskip("pyarrow")
+    path = write(tmp_path / "t.pfw.gz", [[1] * 100, [2.5] * 100])
+    if scanned:
+        TraceViewer(path).collect()
+    left = dftu.DataFrame({"args.v": [1, 2, 3], "x": [10, 20, 30]}).lazy()
+    left = left if budget is None else left.memory_budget(budget)
+    right = TraceViewer(path).lazy().select("args.r", "args.v")
+    joined = left.join(right, on="args.v", how=how)
+    want = [1.0] * 100 + ([2.0] if how == "outer" else []) + [2.5] * 100
+    want += [3.0] if how == "outer" else []
+    assert cells(joined.sort("args.v").collect(), "args.v") == (want, FLOAT)
+    assert sorted(pa.table(joined)["args.v"].to_pylist()) == want
+
+
+@each_state
+@each_budget
+def test_a_step_after_a_join_finds_one_type_in_an_undeclared_column(tmp_path, budget, scanned):
+    left, right = join_sides(tmp_path, [[None] + [1] * 99, ["x"] * 100], scanned, budget)
+    joined = left.join(right.head(200), left_on="p", right_on="ts", how="inner")
+    got = joined.fill_null(0.25).sort("p").collect()
+    assert cells(got, "args.v") == ([None] + [1] * 99 + ["x"] * 100, TEXT)
+
+
+@each_state
+@each_budget
+def test_the_rows_of_a_nest_join_have_one_type(tmp_path, budget, scanned):
+    pa = pytest.importorskip("pyarrow")
+    left, right = join_sides(tmp_path, [[1] * 100, [0.5] * 100], scanned, budget)
+    right = right.select("args.r", "args.v")
+    table = pa.table(left.join(right, left_on="p", right_on="args.r", how="nest"))
+    rows = sorted(zip(table["p"].to_pylist(), table["_right"].to_pylist(), strict=True))
+    assert [r[0]["args.v"] for _, r in rows] == [1.0] * 100 + [0.5] * 100
+
+
+@each_state
+def test_each_value_of_a_json_column_of_the_arrow_stream_is_json(tmp_path, scanned):
+    pa = pytest.importorskip("pyarrow")
+    path = write(tmp_path / "t.pfw.gz", [[2, "x"], ["abc"]])
+    if scanned:
+        TraceViewer(path).collect()
+    table = pa.table(TraceViewer(path).lazy().head(3))
+    assert "json" in str(table.schema.field("args.v"))
+    late = [json.loads(extra or "{}") for extra in table["_extra"].to_pylist()]
+    values = [None if v is None else json.loads(v) for v in table["args.v"].to_pylist()]
+    got = [more.get("args.v", value) for value, more in zip(values, late, strict=True)]
+    assert got == [2, "x", "abc"]
+
+
+@each_budget
+@pytest.mark.parametrize("how", ["right", "outer"])
+def test_a_shared_key_of_two_frames_has_one_type(how, budget):
+    left = dftu.DataFrame({"k": [2**53 + 1] + [1, 2, 3] * 50}).lazy()
+    left = left if budget is None else left.memory_budget(budget)
+    joined = left.join(dftu.DataFrame({"k": [2.0, 2.5] * 50}).lazy(), on="k", how=how)
+    want = joined.memory_budget(0).sort("k").collect()
+    assert cells(joined.sort("k").collect(), "k") == cells(want, "k")
+    assert cells(want, "k")[1] == FLOAT
+    assert len(joined.filter(col("k") - 2**53 > 0).collect()) == 0
+
+
+def test_keys_of_two_names_keep_their_types_and_stream(tmp_path, monkeypatch):
+    monkeypatch.setenv("DFTRACER_UTILS_SPILL_DIR", str(tmp_path / "none" / "sub"))
+    path = write(tmp_path / "t.pfw.gz", [[1], [2.5]])
+    (tmp_path / "none").write_text("")
+    rows = list(range(20000))
+    left = dftu.DataFrame({"p": rows, "x": rows}).lazy().memory_budget(65536)
+    right = TraceViewer(path).lazy().select("args.v")
+    joined = left.join(right, left_on="p", right_on="args.v", how="outer")
+    for key in ("x", "p"):
+        assert len(joined.with_column("w", col(key) + 1).head(1).collect()) == 1
+
+
+@each_budget
+def test_a_mixed_key_of_an_inner_plan_has_one_type(budget):
+    pa = pytest.importorskip("pyarrow")
+
+    def frame(values):
+        plan = dftu.DataFrame({"k": values}).lazy()
+        return plan if budget is None else plan.memory_budget(budget)
+
+    joined = frame([2**53 + 1]).join(frame([2.5]), on="k", how="outer")
+    assert sorted(pa.table(joined)["k"].to_pylist()) == [2.5, 2.0**53]
+    for both in (frame([7]).concat(joined), joined.concat(frame([7]))):
+        assert cells(both.sort("k").collect(), "k") == ([2.5, 7.0, 2.0**53], FLOAT)
+        assert len(both.filter(col("k") - 2**53 > 0).collect()) == 0
+
+
+@each_state
+@each_budget
+def test_a_mixed_key_of_two_traces_has_one_type(tmp_path, budget, scanned):
+    pa = pytest.importorskip("pyarrow")
+    paths = [write(tmp_path / f"{i}.pfw.gz", [[v]]) for i, v in enumerate([2**53 + 1, 2.5])]
+    if scanned:
+        for path in paths:
+            TraceViewer(path).collect()
+    left, right = (TraceViewer(path).lazy() for path in paths)
+    left = left if budget is None else left.memory_budget(budget)
+    joined = left.join(right, on="args.v", how="outer").select("args.v", "args.r_right")
+    assert sorted(pa.table(joined)["args.v"].to_pylist()) == [2.5, 2.0**53]
+    assert cells(joined.sort("args.v").collect(), "args.v") == ([2.5, 2.0**53], FLOAT)
+    assert len(joined.filter(col("args.v") - 2**53 > 0).collect()) == 0

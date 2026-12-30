@@ -561,6 +561,9 @@ struct PlanFlags {
     bool should_run_first = false;
     /// A mask step is in the plan or in a plan it concatenates.
     bool has_mask_step = false;
+    /// A join of the plan, or of a plan it reads, can give a key column in the
+    /// types of both sides.
+    bool mixes_types = false;
     SchemaState schema = SchemaState::Source;
 };
 }  // namespace detail

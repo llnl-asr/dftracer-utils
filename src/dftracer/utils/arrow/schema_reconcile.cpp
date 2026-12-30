@@ -197,11 +197,13 @@ bool append_json_value(const ArrowArrayView *view, const ArrowSchema *schema,
 }
 
 // Whether two columns have the same type down to the last child and dictionary:
-// formats and, under a struct, field names. An array of one type read under the
-// other's schema would be misread, so a mismatch at any depth counts.
+// formats, whether a text is JSON and, under a struct, field names. An array of
+// one type read under the other's schema would be misread, so a mismatch at any
+// depth counts.
 bool same_format(const ArrowSchema *a, const ArrowSchema *b) {
     if (!a || !b || !a->format || !b->format ||
         dstd::StringView(a->format) != dstd::StringView(b->format) ||
+        detail::is_json_extension(*a) != detail::is_json_extension(*b) ||
         a->n_children != b->n_children ||
         (a->dictionary == nullptr) != (b->dictionary == nullptr))
         return false;

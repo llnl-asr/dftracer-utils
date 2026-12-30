@@ -121,13 +121,6 @@ dstd::Result<const Series*> named_column(const DataFrame& df,
     return &df.columns[*at];
 }
 
-// The error a running or frame sum reports when `step` overflowed `type`.
-dstd::Unexpected<dstd::Error> overflow_error(dstd::StringView func,
-                                             dstd::StringView type) {
-    return common::make_error(common::ErrorCode::InvalidArgument,
-                              steps::overflow_message(func, type));
-}
-
 // The extreme (min when `smallest`) present row of a running or frame scan.
 bool better(const ColumnReader& v, std::int64_t candidate, std::int64_t current,
             bool smallest) {
@@ -263,11 +256,10 @@ Series positional(const Layout& lay, const Series& column,
 
 // One pass per partition with a fresh `Step`: `feed(step, g)` takes the value
 // of each non-null source row `g`, and what the step has so far is written for
-// every row, a null before the first value. True when a step overflowed.
+// every row, a null before the first value.
 template <class Step, class T, class Feed>
-bool running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
+void running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
                   Feed&& feed) {
-    bool overflowed = false;
     for (const auto& [p, q] : lay.parts) {
         Step step;
         std::int64_t r = p;
@@ -276,11 +268,10 @@ bool running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
             const std::int64_t g = lay.row(r);
             if (!v.is_null(g)) feed(step, g);
             out.set(r, static_cast<T>(steps::value_of(step)));
+            if (!steps::has_value_of(step)) [[unlikely]]
+                out.null(r);
         }
-        if constexpr (requires { step.overflowed; })
-            overflowed |= step.overflowed;
     }
-    return overflowed;
 }
 
 // A float running pass writes the column's own width. A Float32 column steps
@@ -346,19 +337,16 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                     [&](auto& s, std::int64_t g) { s.add(v.get_double(g)); });
             if (v.kind() == Kind::Unsigned) {
                 Column<std::uint64_t> out(lay.n);
-                if (running_pass<steps::SumU64>(
-                        lay, v, out, [&](steps::SumU64& s, std::int64_t g) {
-                            s.add(v.get_uint(g));
-                        }))
-                    return overflow_error("RUNNING_SUM", "uint64");
+                running_pass<steps::SumU64>(
+                    lay, v, out, [&](steps::SumU64& s, std::int64_t g) {
+                        s.add(v.get_uint(g));
+                    });
                 return out.series(TypeId::Uint64);
             }
             Column<std::int64_t> out(lay.n);
-            if (running_pass<steps::SumI64>(
-                    lay, v, out, [&](steps::SumI64& s, std::int64_t g) {
-                        s.add(v.get_int(g));
-                    }))
-                return overflow_error("RUNNING_SUM", "int64");
+            running_pass<steps::SumI64>(
+                lay, v, out,
+                [&](steps::SumI64& s, std::int64_t g) { s.add(v.get_int(g)); });
             if (column.type() != TypeId::Duration)
                 return out.series(TypeId::Int64);
             // A Duration sums its ticks and stays a Duration of its unit.
@@ -448,7 +436,7 @@ dstd::Result<Series> delta(const Layout& lay, const Series& column) {
     if (out == TypeId::Float64)
         return delta_column<double>(lay, v, out, overflowed);
     Series ticks = delta_column<std::int64_t>(lay, v, out, overflowed);
-    if (overflowed) return overflow_error("DELTA", "int64");
+    if (overflowed) return invalid_argument<"window: DELTA overflows int64">();
     return ticks;
 }
 
@@ -654,7 +642,6 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
     const bool unsigned_sum =
         w.func == WindowFunc::FrameSum && vv->kind() == Kind::Unsigned;
     Column<std::uint64_t> uints(unsigned_sum ? lay.n : 0);
-    bool overflowed = false;
     steps::FrameFold<steps::FrameSum> sum_d(f.preceding == WINDOW_UNBOUNDED);
 
     for (const auto& [p, q] : lay.parts) {
@@ -728,16 +715,14 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
                        } else if (sum_double) {
                            doubles.set(r, sum.total());
                        } else if (unsigned_sum) {
-                           if (!sum_i.fits_u64()) overflowed = true;
                            uints.set(r, sum_i.u64());
+                           if (!sum_i.fits_u64()) uints.null(r);
                        } else {
-                           if (!sum_i.fits_i64()) overflowed = true;
                            ints.set(r, sum_i.i64());
+                           if (!sum_i.fits_i64()) ints.null(r);
                        }
                    });
     }
-    if (overflowed)
-        return overflow_error("FRAME_SUM", unsigned_sum ? "uint64" : "int64");
     if (min_max) return pass_through(column, source);
     if (unsigned_sum) return uints.series(TypeId::Uint64);
     return as_double ? doubles.series(TypeId::Float64)

@@ -943,8 +943,9 @@ class Applier {
     // The rows of `l`'s side joined to the rows.
     Status join_side(const duql::PipelineLookup& l);
 
-    // The type an as-of pair shares: the type itself, else the number type
-    // both convert to.
+    // The type an as-of pair shares. Unknown leaves the columns as they are:
+    // the join compares two integer types, or a type told by the rows, by
+    // value.
     dstd::Result<dataframe::DataType> asof_type(
         dstd::StringView what, dstd::StringView side,
         const dataframe::DataType& rows,

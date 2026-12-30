@@ -132,6 +132,26 @@ struct Layout {
     dstd::Vector<Field> rfields;
 };
 
+// The keys and the time that an asof join compares as doubles, once blocks of
+// both sides told their types. Empty compares the columns as they are.
+struct AsDoubles {
+    dstd::Vector<bool> keys;
+    bool time = false;
+
+    dstd::Result<ColumnReader> key(const Series& c, std::size_t k,
+                                   dstd::StringView who) const {
+        return read(c, k < keys.size() && keys[k], who);
+    }
+
+    static dstd::Result<ColumnReader> read(const Series& c, bool as_double,
+                                           dstd::StringView who) {
+        if (!ColumnReader::supports(c.type()))
+            return invalid_argument<"{}: a column of type {} has no order">(
+                who, dstd::String(type_name(c.type())));
+        return ColumnReader(as_double ? c.cast(TypeId::Float64) : c.share());
+    }
+};
+
 struct LeftBlock {
     Morsel m;
     dstd::Vector<ColumnReader> by;
@@ -157,7 +177,11 @@ dstd::Result<void> check_field_types(
     };
     const Field* lt = field_named(lf, lt_name);
     const Field* rt = field_named(rf, rt_name);
-    if (known(lt) && known(rt) && lt->type.id != rt->type.id)
+    // The interval join has a second time, and compares no integers of
+    // different types.
+    const bool is_asof = right_also.empty();
+    if (known(lt) && known(rt) && lt->type.id != rt->type.id &&
+        !(is_asof && ops::asof_as_is(lt->type.id, rt->type.id)))
         return invalid_argument<"{}: point/ts column types differ">(who);
     for (const dstd::String& n : right_also) {
         const Field* f = field_named(rf, n);
@@ -168,7 +192,8 @@ dstd::Result<void> check_field_types(
         const Field* l = field_named(lf, n);
         const Field* r = field_named(rf, n);
         if (known(l) && known(r) &&
-            !ops::key_types_match(l->type.id, r->type.id))
+            !ops::key_types_match(l->type.id, r->type.id) &&
+            !(is_asof && ops::asof_as_is(l->type.id, r->type.id)))
             return invalid_argument<"{}: equi column types differ">(who);
         for (const Field* f : {l, r})
             if (known(f) && !ColumnReader::supports(f->type.id))
@@ -236,7 +261,9 @@ class RightFeed {
                     add_proto(cols[c].take(dstd::Vector<std::int64_t>{}));
             }
             if (df->num_rows() == 0) continue;
-            seg_ = make_seg(std::move(cols), df->num_rows());
+            auto made = make_seg(std::move(cols), df->num_rows());
+            if (!made) co_return made.error();
+            seg_ = std::move(*made);
             i_ = 0;
             ++morsels_;
         }
@@ -251,6 +278,11 @@ class RightFeed {
     std::uint64_t null_row() const { return null_row_; }
     // The morsels read so far, which names the one in seg().
     std::int64_t morsels() const { return morsels_; }
+    // Reads the keys and the time that `doubles` names so from now on.
+    dstd::Result<void> meet(AsDoubles doubles) {
+        doubles_ = std::move(doubles);
+        return seg_ ? read_keys(*seg_, seg_->cols) : dstd::Result<void>{};
+    }
     // Lets the plan, its stream and its files go. No row comes after it.
     void close() {
         gen_.reset();
@@ -280,12 +312,25 @@ class RightFeed {
         return cols;
     }
 
-    SegPtr make_seg(dstd::Vector<Series> cols, std::int64_t rows) const {
+    dstd::Result<void> read_keys(Seg& s, dstd::Span<const Series> cols) const {
+        s.keys.clear();
+        for (std::size_t k = 0; k < lay_.rby.size(); ++k) {
+            auto key = doubles_.key(cols[lay_.rby[k]], k, "asof");
+            if (!key) return key.error();
+            s.keys.push_back(std::move(*key));
+        }
+        auto time = AsDoubles::read(cols[lay_.rt], doubles_.time, "asof");
+        if (!time) return time.error();
+        s.t = std::move(*time);
+        return {};
+    }
+
+    dstd::Result<SegPtr> make_seg(dstd::Vector<Series> cols,
+                                  std::int64_t rows) const {
         auto s = dstd::make_shared<Seg>();
         s->rows = rows;
         count_bytes(*s, cols);
-        for (std::size_t c : lay_.rby) s->keys.emplace_back(cols[c]);
-        s->t.emplace(cols[lay_.rt]);
+        if (auto read = read_keys(*s, cols); !read) return read.error();
         if (lay_.has_hi) s->hi.emplace(cols[lay_.rhi]);
         for (std::size_t c : lay_.rout) s->width.add(cols[c]);
         s->cols = std::move(cols);
@@ -310,6 +355,7 @@ class RightFeed {
 
     // The right plan, until it is read.
     dstd::Optional<LazyFrame> plan_;
+    AsDoubles doubles_;
     Layout lay_;
     dstd::Vector<dstd::String> rsch_;
     dstd::Vector<std::size_t> map_;
@@ -423,7 +469,7 @@ class OrderedJoin : public EndingCursor {
     bool right_due(const LeftBlock& L, std::int64_t r, const Seg& s,
                    std::int64_t j) const {
         return same_group(L, r, s, j) && !s.t->is_missing(j) &&
-               s.t->compare(j, *L.t, r) <= 0;
+               ops::compare_values(*s.t, j, *L.t, r) <= 0;
     }
 
     // Doubles the room of the output index. Under the hard cap the room is
@@ -475,10 +521,9 @@ class OrderedJoin : public EndingCursor {
             if (!m) co_return false;
             if (m->rows == 0) continue;
             auto b = dstd::make_shared<LeftBlock>();
-            for (std::size_t c : lay_.lby) b->by.emplace_back(m->columns[c]);
-            b->t.emplace(m->columns[lay_.lt]);
             for (const Series& c : m->columns) b->width.add(c);
             b->m = std::move(*m);
+            if (auto read = read_keys(*b); !read) co_return read.error();
             lb_ = std::move(b);
             li_ = 0;
             bool filled = false;
@@ -487,6 +532,7 @@ class OrderedJoin : public EndingCursor {
                 filled = co_await std::move(filling).or_fail();
             }
             if (filled) {
+                if (auto met = meet_types(); !met) co_return met.error();
                 auto typed = check_types(*lb_, *feed_.seg());
                 if (!typed) co_return typed.error();
                 checked_ = true;
@@ -495,13 +541,51 @@ class OrderedJoin : public EndingCursor {
         }
     }
 
+    dstd::Result<void> read_keys(LeftBlock& b) const {
+        b.by.clear();
+        for (std::size_t k = 0; k < lay_.lby.size(); ++k) {
+            auto key = doubles_.key(b.m.columns[lay_.lby[k]], k, who_);
+            if (!key) return key.error();
+            b.by.push_back(std::move(*key));
+        }
+        auto time = AsDoubles::read(b.m.columns[lay_.lt], doubles_.time, who_);
+        if (!time) return time.error();
+        b.t = std::move(*time);
+        return {};
+    }
+
+    // Only an asof join compares numbers of different types.
+    dstd::Result<void> meet_types() {
+        if (lay_.has_hi) return {};
+        const dstd::Vector<Series>& l = lb_->m.columns;
+        const dstd::Vector<Series>& r = feed_.seg()->cols;
+        const auto meets = [&](std::size_t lc, std::size_t rc) {
+            return ops::asof_as_doubles(l[lc].data_type(), r[rc].data_type());
+        };
+        AsDoubles doubles;
+        doubles.time = meets(lay_.lt, lay_.rt);
+        bool any = doubles.time;
+        for (std::size_t k = 0; k < lay_.lby.size(); ++k) {
+            doubles.keys.push_back(meets(lay_.lby[k], lay_.rby[k]));
+            any = any || doubles.keys.back();
+        }
+        if (!any) return {};
+        doubles_ = doubles;
+        if (auto read = read_keys(*lb_); !read) return read;
+        return feed_.meet(std::move(doubles));
+    }
+
+    bool types_fit(TypeId l, TypeId r) const {
+        return lay_.has_hi ? ops::key_types_match(l, r) : ops::asof_as_is(l, r);
+    }
+
     dstd::Result<void> check_types(const LeftBlock& L, const Seg& s) const {
-        if (L.t->type() != s.t->type())
+        if (!types_fit(L.t->type(), s.t->type()))
             return invalid_argument<"{}: point/ts column types differ">(who_);
         if (s.hi && L.t->type() != s.hi->type())
             return invalid_argument<"{}: point/lo/hi types differ">(who_);
         for (std::size_t k = 0; k < L.by.size(); ++k)
-            if (!ops::key_types_match(L.by[k].type(), s.keys[k].type()))
+            if (!types_fit(L.by[k].type(), s.keys[k].type()))
                 return invalid_argument<"{}: equi column types differ">(who_);
         if (L.t->is_bytes())
             return invalid_argument<"{}: time columns must be numeric">(who_);
@@ -761,6 +845,7 @@ class OrderedJoin : public EndingCursor {
     std::uint64_t share_;
     std::int64_t max_rows_ = 0;
 
+    AsDoubles doubles_;
     dstd::SharedPtr<LeftBlock> lb_;
     std::int64_t li_ = 0;
     dstd::SharedPtr<LeftBlock> rep_;
@@ -822,8 +907,8 @@ class AsofCursor final : public OrderedJoin {
         }
         Held fwd;
         if (direction_ != AsofDirection::Backward) {
-            if (have_back_ &&
-                back_last_.seg->t->compare(back_last_.i, lt, r) == 0) {
+            if (have_back_ && ops::compare_values(*back_last_.seg->t,
+                                                  back_last_.i, lt, r) == 0) {
                 fwd = back_first_;
             } else {
                 auto filling = feed_.fill(max_rows_);

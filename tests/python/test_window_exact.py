@@ -35,9 +35,9 @@ def test_frame_sum_slides_exactly():
     assert out["s"].to_list() == [BIG, BIG + 5, 11, 13]
 
 
-def test_a_sum_outside_the_type_is_an_error():
-    with pytest.raises(Exception, match="RUNNING_SUM.*uint64"):
-        _frame([(1 << 64) - 1, 1]).window(["k"], ["ts"], [("running_sum", "v", "s")])
+def test_a_sum_outside_the_type_is_null():
+    out = _frame([(1 << 64) - 1, 1]).window(["k"], ["ts"], [("running_sum", "v", "s")])
+    assert out["s"].to_list() == [(1 << 64) - 1, None]
 
 
 def test_delta_is_exact_then_one_float():

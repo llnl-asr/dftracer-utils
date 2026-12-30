@@ -4,7 +4,10 @@
 
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
+#include <dftracer/utils/dstd/int128.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -54,6 +57,21 @@ inline void set_null(dstd::Vector<std::uint8_t>& bits, std::size_t i) {
     bits[i >> 3] &= static_cast<std::uint8_t>(~(1U << (i & 7)));
 }
 
+/// The value of row `i` of an integer column.
+inline dstd::int128_t int_at(const ColumnReader& c, std::int64_t i) {
+    return c.kind() == ColumnReader::Kind::Unsigned
+               ? static_cast<dstd::int128_t>(c.get_uint(i))
+               : static_cast<dstd::int128_t>(c.get_int(i));
+}
+
+/// ColumnReader::compare, which takes a signed beside an unsigned column too.
+inline int compare_values(const ColumnReader& left, std::int64_t a,
+                          const ColumnReader& right, std::int64_t b) {
+    if (left.kind() == right.kind()) return left.compare(a, right, b);
+    const dstd::int128_t x = int_at(left, a), y = int_at(right, b);
+    return (x > y) - (x < y);
+}
+
 /// The order of the key tuple of row `a` of `left` against row `b` of `right`
 /// (each a run of ColumnReaders of equal kinds): a null sorts after every value
 /// and equals a null.
@@ -66,7 +84,7 @@ inline int compare_keys(dstd::Span<const ColumnReader> left, std::int64_t a,
             if (na && nb) continue;
             return na ? 1 : -1;
         }
-        const int c = left[k].compare(a, right[k], b);
+        const int c = compare_values(left[k], a, right[k], b);
         if (c != 0) return c;
     }
     return 0;
@@ -78,7 +96,7 @@ inline bool keys_match(dstd::Span<const ColumnReader> left, std::int64_t a,
                        dstd::Span<const ColumnReader> right, std::int64_t b) {
     for (std::size_t k = 0; k < left.size(); ++k)
         if (left[k].is_null(a) || right[k].is_null(b) ||
-            left[k].compare(a, right[k], b) != 0)
+            compare_values(left[k], a, right[k], b) != 0)
             return false;
     return true;
 }
@@ -89,11 +107,39 @@ inline bool key_types_match(TypeId a, TypeId b) {
     return narrow_varwidth_type(a) == narrow_varwidth_type(b);
 }
 
+/// Whether an asof join compares columns of types `a` and `b` as they are: of
+/// one type, or two integers.
+inline bool asof_as_is(TypeId a, TypeId b) {
+    const auto is_int = [](TypeId t) {
+        return is_signed_int_id(t) || is_unsigned_int_id(t);
+    };
+    return key_types_match(a, b) || (is_int(a) && is_int(b));
+}
+
+/// Whether other numbers of types `a` and `b` (a JSON column can hold them)
+/// compare as doubles in an asof join.
+bool asof_as_doubles(const DataType& a, const DataType& b);
+
+/// asof() for a plan, whose columns can get their types from the rows: an
+/// integer beside a float compares as doubles.
+dstd::Result<DataFrame> asof_of_rows(const DataFrame& left,
+                                     const DataFrame& right,
+                                     dstd::StringView on,
+                                     dstd::Span<const dstd::String> by,
+                                     AsofDirection direction,
+                                     dstd::Optional<double> tolerance);
+
 // |left - right| <= tol in the column's own units; a negative tol rejects.
 // Integer distances compare against floor(tol), exact for any tol.
 inline bool within(const ColumnReader& l, std::int64_t il,
                    const ColumnReader& r, std::int64_t ir, double tol) {
     if (!(tol >= 0)) return false;
+    if (l.kind() != r.kind()) {
+        const dstd::int128_t d = int_at(l, il) - int_at(r, ir);
+        // No distance of two 64-bit integers reaches 2^66.
+        return tol >= 0x1p66 ||
+               (d < 0 ? -d : d) <= static_cast<dstd::int128_t>(std::floor(tol));
+    }
     const bool unbounded = tol >= 18446744073709551616.0;
     const std::uint64_t itol =
         unbounded ? 0 : static_cast<std::uint64_t>(std::floor(tol));
@@ -119,6 +165,13 @@ inline bool within(const ColumnReader& l, std::int64_t il,
 inline bool closer_or_equal(const ColumnReader& l, std::int64_t il,
                             const ColumnReader& ra, std::int64_t a,
                             const ColumnReader& rb, std::int64_t b) {
+    if (l.kind() != ra.kind()) {
+        const auto d = [&](dstd::int128_t y) {
+            const dstd::int128_t x = int_at(l, il);
+            return x >= y ? x - y : y - x;
+        };
+        return d(int_at(ra, a)) <= d(int_at(rb, b));
+    }
     switch (l.kind()) {
         case ColumnReader::Kind::Unsigned: {
             const std::uint64_t x = l.get_uint(il);
@@ -144,20 +197,23 @@ inline bool closer_or_equal(const ColumnReader& l, std::int64_t il,
     }
 }
 
-/// Checks that the equi columns `by` of `left` and `right` agree in type and
-/// adds the right ones to `skip`; an error names `who`.
+/// Checks that the equi columns `by` of `left` and `right` agree in type (two
+/// integer types do with `mixes_ints`) and adds the right ones to `skip`; an
+/// error names `who`.
 inline dstd::Result<void> add_equi_columns(const DataFrame& left,
                                            const DataFrame& right,
                                            dstd::Span<const dstd::String> by,
                                            dstd::StringView who,
-                                           dstd::Vector<std::size_t>& skip) {
+                                           dstd::Vector<std::size_t>& skip,
+                                           bool mixes_ints = false) {
     for (const dstd::String& n : by) {
         const dstd::Result<std::size_t> lc = column_named(left, n, who);
         if (!lc) return lc.error();
         const dstd::Result<std::size_t> rc = column_named(right, n, who);
         if (!rc) return rc.error();
-        if (!key_types_match(left.columns[*lc].type(),
-                             right.columns[*rc].type()))
+        const TypeId l = left.columns[*lc].type();
+        const TypeId r = right.columns[*rc].type();
+        if (!(mixes_ints ? asof_as_is(l, r) : key_types_match(l, r)))
             return invalid_argument<"{}: equi column types differ">(who);
         skip.push_back(*rc);
     }

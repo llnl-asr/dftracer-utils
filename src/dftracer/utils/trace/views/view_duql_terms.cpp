@@ -169,6 +169,12 @@ void Applier::leave_scan(dstd::StringView stage) {
     // An object that no catalog lists.
     dstd::Optional<dstd::StringView> open_object;
     for (const auto& f : fields_) {
+        // The scan makes it, also when an arg has the name.
+        if (!by_path && detail::is_made_field(f)) {
+            only.add(f);
+            read.add(f);
+            continue;
+        }
         const dstd::String arg = dstd::fmt<"args.{}">(f);
         const bool is_object = has(objects_, f);
         // A name whose column is an arg's, which its root value stays out of.

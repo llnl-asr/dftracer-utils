@@ -43,6 +43,10 @@ dstd::Result<dftracer::utils::dataframe::DataFrame> finalize_engine_result(
 coro::CoroTask<dstd::Result<dftracer::utils::dataframe::DataFrame>>
 finalize_scan_result(dftracer::utils::dataframe::AggState& state,
                      const ViewPlan& plan);
+/// The answer of an aggregation of `plan` with no row. It reads no event: the
+/// types are those that the scans of the plan noted.
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> aggregated_no_rows(
+    const ViewPlan& plan);
 /// Aggregate the scan itself, without using cached aggregates.
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
     const ViewPlan& plan);

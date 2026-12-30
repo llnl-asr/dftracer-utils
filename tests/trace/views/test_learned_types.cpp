@@ -253,3 +253,23 @@ TEST_CASE("a cancelled read of the types ends the query and keeps nothing") {
     test_view_common::run(fields(t.plan).sort_by("args.v").collect());
     CHECK(taken(t.plan) == 2 * ROWS);
 }
+
+TEST_CASE("a field no record holds is a column before and after a scan") {
+    Trace t;
+    const LazyFrame both = views::detail::scan::collect(
+        views::detail::scan::select(t.plan, {"args.r", "args.none"}));
+    for (int scan = 0; scan < 2; ++scan) {
+        const auto none = test_view_common::run(
+            both.filter(dataframe::col(0) > std::int64_t{100000}).collect());
+        CHECK(none.num_rows() == 0);
+        REQUIRE(none.columns.size() == 2);
+        CHECK(none.names[1] == dstd::SharedString("args.none"));
+        CHECK(test_view_common::run(
+                  both.filter(dataframe::col(1) > std::int64_t{5}).collect())
+                  .num_rows() == 0);
+        CHECK(test_view_common::run(
+                  both.filter(dataframe::expr_is_null(dataframe::col(1)))
+                      .collect())
+                  .num_rows() == ROWS);
+    }
+}

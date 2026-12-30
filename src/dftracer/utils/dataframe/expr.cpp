@@ -170,7 +170,7 @@ Expr make(ExprKind k, std::int32_t i, dftu_scalar s,
 Expr expr_col(std::int32_t index) {
     return make(ExprKind::Col, index, {}, nullptr, nullptr);
 }
-Expr expr_col(std::int32_t index, TypeId type) {
+Expr expr_typed_col(std::int32_t index, TypeId type) {
     auto n = dstd::make_shared<ExprNode>();
     n->kind = ExprKind::Col;
     n->i = index;
@@ -1216,7 +1216,8 @@ class Compiler {
                       dstd::Span<const Series* const> inputs = {})
         : input_types_(input_types), inputs_(inputs) {}
 
-    // A root that folded to a scalar, as a column of that value in every row.
+    // A value that folded to a scalar, as a column of it in every row. A block
+    // of nulls folds `x ?? 5` to its 5.
     Val column(const Val& v) {
         if (!v.is_scalar) return v;
         return broadcast(
@@ -1271,7 +1272,7 @@ class Compiler {
             case ExprKind::Prim: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "prim");
+                Val a = column(a0);
                 if (a.type != TypeId::Int64 && a.type != TypeId::Uint64)
                     a = cast(a, TypeId::Int64);
                 return {false,
@@ -1284,7 +1285,7 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 const bool half = is_half(a0);
-                Val a = widen_half(as_col(a0, "unary"));
+                Val a = widen_half(column(a0));
                 // is_nan/is_finite/is_infinite yield a Bool mask; log/sqrt/exp
                 // widen to Float64; the rest keep the input type (integer
                 // floor/ceil/round/trunc are identities).
@@ -1321,13 +1322,13 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 if (is_half(a0)) {
-                    Val a = widen_half(as_col(a0, "clip"));
+                    Val a = widen_half(column(a0));
                     return narrow_half(col_val(
                         emit(OpClip, a.slot, -1, 0, scalar_as_half(n->scalar),
                              scalar_as_half(n->scalar2)),
                         a.type));
                 }
-                Val a = as_col(a0, "clip");
+                Val a = column(a0);
                 if (!int_fits(n->scalar, a.type) ||
                     !int_fits(n->scalar2, a.type))
                     return fail(
@@ -1343,7 +1344,7 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 const dftu_scalar fill = n->scalar;
-                Val a = as_scalar_type(as_col(a0, "fillna"), fill);
+                Val a = as_scalar_type(column(a0), fill);
                 if (is_text_type(a.type) ? fill.kind != DFTU_SCALAR_TAG_STR &&
                                                fill.kind != DFTU_SCALAR_TAG_NULL
                                          : fill.kind == DFTU_SCALAR_TAG_STR)
@@ -1360,7 +1361,7 @@ class Compiler {
             case ExprKind::Cmp: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "compare");
+                Val a = column(a0);
                 if (n->wide &&
                     (is_int_type(a.type) || a.type == TypeId::Float16 ||
                      a.type == TypeId::Float32))
@@ -1373,10 +1374,12 @@ class Compiler {
                         scalar(TypeId::Bool)};
             }
             case ExprKind::Logical: {
-                Val a;
-                Val b;
-                if (!operands(n, a, b, &Compiler::as_col, "logical"))
-                    return unknown_val();
+                Val a0 = compile(n->a.get());
+                Val b0 = compile(n->b.get());
+                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
+                Val a = column(a0);
+                Val b = column(b0);
+                meet(a, b);
                 return {false,
                         emit(OpLogical, a.slot, b.slot, n->i, {}),
                         TypeId::Bool,
@@ -1386,7 +1389,7 @@ class Compiler {
             case ExprKind::Not: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "not");
+                Val a = column(a0);
                 return {false,
                         emit(OpNot, a.slot, -1, 0, {}),
                         TypeId::Bool,
@@ -1403,7 +1406,7 @@ class Compiler {
                     if (is_unknown(c)) return c;
                     return typed_null(static_cast<TypeId>(n->i));
                 }
-                Val a = as_col(compile(n->a.get()), "cast");
+                Val a = column(compile(n->a.get()));
                 return cast(a, static_cast<TypeId>(n->i));
             }
             case ExprKind::StrPred: {
@@ -1482,7 +1485,7 @@ class Compiler {
             case ExprKind::IsIn: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "is_in");
+                Val a = column(a0);
                 if (!n->values.valid())
                     return fail("expr: is_in needs a values column");
                 a = untyped_as(a, is_text_type(n->values.type())
@@ -1762,7 +1765,7 @@ class Compiler {
             case ExprKind::IsNull: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "is_null");
+                Val a = column(a0);
                 return {false,
                         emit(OpIsNull, a.slot, -1, n->i, {}),
                         TypeId::Bool,
@@ -1839,12 +1842,7 @@ class Compiler {
     // duql kernels read; a literal broadcasts.
     Val num(Val v, dstd::StringView who) {
         v = untyped_as(v, TypeId::Int64);
-        if (v.is_scalar)
-            return broadcast(v.scalar, v.scalar.kind == DFTU_SCALAR_TAG_F64
-                                           ? TypeId::Float64
-                                       : v.scalar.kind == DFTU_SCALAR_TAG_U64
-                                           ? TypeId::Uint64
-                                           : TypeId::Int64);
+        if (v.is_scalar) return column(v);
         if (!is_num_type(v.type))
             return fail(dstd::fmt<"expr: {} needs a numeric operand, got {}">(
                 who, type_name(v.type)));
@@ -2078,15 +2076,9 @@ class Compiler {
         dstd::fatal("expr: unknown string method");
     }
 
-    Val as_col(Val v, dstd::StringView who) {
-        if (v.is_scalar)
-            return fail(dstd::fmt<"expr: {} needs a column operand">(who));
-        return v;
-    }
-
     // A string operand: String always; Binary too when `binary_ok`.
     Val as_str(Val v, dstd::StringView who, bool binary_ok) {
-        Val a = untyped_as(as_col(v, who), TypeId::String);
+        Val a = untyped_as(column(v), TypeId::String);
         // The kernels read 32-bit offsets: a large column casts to its small
         // type first, which fails only past 2 GiB of text.
         if (a.type == TypeId::LargeString) a = cast(a, TypeId::String);
@@ -2406,10 +2398,10 @@ class Compiler {
             return unknown_val();
         // An untyped null arm is a null column of the other arm's full type.
         if (null_a) {
-            b = typed_col(b);
+            b = column(b);
             a = null_like(b);
         } else if (null_b) {
-            a = typed_col(a);
+            a = column(a);
             b = null_like(a);
         }
         meet(a, b);
@@ -2522,7 +2514,7 @@ class Compiler {
     Val select_cond(const ExprNode* n) {
         Val c0 = compile(n);
         if (is_unknown(c0)) return c0;
-        Val c = as_col(c0, "select");
+        Val c = column(c0);
         if (c.type != TypeId::Bool)
             return fail(
                 dstd::fmt<"expr: select needs a Bool condition, got {}">(
@@ -2537,15 +2529,6 @@ class Compiler {
                 dstd::fmt<"expr: no null literal of type {}">(type_name(t)));
         return col_val(
             emit(OpConstNull, -1, -1, static_cast<std::int32_t>(t), {}), t);
-    }
-
-    // A scalar as the column of its literal type.
-    Val typed_col(const Val& v) {
-        if (!v.is_scalar) return v;
-        const TypeId t = v.scalar.kind == DFTU_SCALAR_TAG_F64 ? TypeId::Float64
-                         : v.scalar.kind == DFTU_SCALAR_TAG_U64 ? TypeId::Uint64
-                                                                : TypeId::Int64;
-        return broadcast(v.scalar, t);
     }
 
     // A null column of the full type of column `v`.

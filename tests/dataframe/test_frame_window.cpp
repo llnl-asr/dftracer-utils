@@ -1572,13 +1572,6 @@ UCol uints(const DataFrame& d, dstd::StringView name) {
     return out;
 }
 
-dstd::String overflow_of(const dstd::Result<DataFrame>& result) {
-    if (result.has_value()) return {};
-    CHECK(dftracer::utils::common::errorcode_of(result.error()) ==
-          dftracer::utils::common::ErrorCode::InvalidArgument);
-    return result.error().c_str();
-}
-
 constexpr std::uint64_t BIG = std::uint64_t{1} << 63;
 
 }  // namespace
@@ -1591,31 +1584,24 @@ TEST_CASE("window - running_sum of uint64 values past 2^63 is exact") {
     CHECK(uints(out, "s") == UCol{BIG, BIG + 1, BIG + 3});
 }
 
-TEST_CASE("window - integer sums outside the type are errors, not wraps") {
+TEST_CASE("window - an integer sum outside the type is a null of its row") {
+    const auto sums = {
+        spec(WindowFunc::RunningSum, "v", "s"),
+        frame_spec(WindowFunc::FrameSum, "v", "f", WINDOW_UNBOUNDED, 0)};
     const DataFrame u =
-        make3u(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({1, 2}),
-               span_of<std::uint64_t>({UINT64_MAX, 1}));
-    const dstd::String run = overflow_of(dataframe::window(
-        u, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-        span_of<dftracer::utils::dataframe::WindowColumn>(
-            {spec(WindowFunc::RunningSum, "v", "s")})));
-    CHECK(run.find("RUNNING_SUM") != dstd::String::npos);
-    CHECK(run.find("uint64") != dstd::String::npos);
-
-    const DataFrame i = make3(span_of<std::int64_t>({1, 1}),
-                              span_of<std::int64_t>({1, 2}), {INT64_MAX, 1});
-    CHECK(overflow_of(dataframe::window(
-                          i, span_of<dstd::String>({"p"}),
-                          span_of<dstd::String>({"o"}),
-                          span_of<dftracer::utils::dataframe::WindowColumn>(
-                              {spec(WindowFunc::RunningSum, "v", "s")})))
-              .find("int64") != dstd::String::npos);
-    CHECK(overflow_of(
-              dataframe::window(
-                  i, span_of<dstd::String>({"p"}), span_of<dstd::String>({"o"}),
-                  span_of<dftracer::utils::dataframe::WindowColumn>({frame_spec(
-                      WindowFunc::FrameSum, "v", "s", WINDOW_UNBOUNDED, 0)})))
-              .find("FRAME_SUM") != dstd::String::npos);
+        win_po(make3u(span_of<std::int64_t>({1, 1, 2}),
+                      span_of<std::int64_t>({1, 2, 3}),
+                      span_of<std::uint64_t>({UINT64_MAX, 1, 4})),
+               sums);
+    const DataFrame i = win_po(make3(span_of<std::int64_t>({1, 1, 1, 1}),
+                                     span_of<std::int64_t>({1, 2, 3, 4}),
+                                     {INT64_MAX, 1, dstd::nullopt, -2}),
+                               sums);
+    for (const char* name : {"s", "f"}) {
+        CHECK(uints(u, name) == UCol{UINT64_MAX, dstd::nullopt, 4});
+        CHECK(ints(i, name) ==
+              Col{INT64_MAX, dstd::nullopt, dstd::nullopt, INT64_MAX - 1});
+    }
 }
 
 TEST_CASE("window - frame_sum of uint64 values past 2^63 slides exactly") {
@@ -3167,8 +3153,6 @@ TEST_CASE("window - errors of a large partition are those of the kernel") {
         CHECK(dstd::String(got.error().c_str()) ==
               dstd::String(want.error().c_str()));
     };
-    same_error({lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", ALL, 0)});
-    same_error({lazy_spec(DFTU_WINDOW_RUNNING_SUM, "v")});
     same_error(
         {lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", ALL, 0, false, 0, 1.5)});
     same_error({lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", -7, 0)});
@@ -3833,4 +3817,69 @@ TEST_CASE("window - a planned column that changes its type is refused") {
             .get();
     REQUIRE_FALSE(got);
     CHECK(got.error().message() == "concat: columns must share a type");
+}
+
+TEST_CASE("window - a sum past its type is a null in a large partition") {
+    const std::int64_t n = 6000;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n), 1), o(p.size()),
+        v(p.size(), std::numeric_limits<std::int64_t>::max() / 8);
+    std::iota(o.begin(), o.end(), std::int64_t{0});
+    // The sums leave the type and come back.
+    for (std::size_t i = p.size() / 2; i < p.size(); ++i) v[i] = -v[i];
+    const DataFrame df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(v));
+    dstd::Vector<dftu_window_spec> specs{
+        lazy_frame(DFTU_WINDOW_FRAME_SUM, "v", ALL, 0),
+        lazy_spec(DFTU_WINDOW_RUNNING_SUM, "v"),
+        lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "o", ALL, ALL)};
+    specs[0].out = "f";
+    specs[1].out = "s";
+    specs[2].out = "q";
+    const DataFrame want = eager_window(df, "o", specs);
+    const std::uint64_t before = window_spills();
+    const DataFrame got = test_types::run(
+        lazy_window(df, "o", specs).memory_budget(4096).collect(64));
+    CHECK(window_spills() - before == 1);
+    const Col sums = ints(want, "s");
+    CHECK(sums[7] == Opt{v[0] * 8});
+    CHECK_FALSE(sums[8].has_value());
+    CHECK(sums.back() == Opt{0});
+    for (const DataFrame* d : {&want, &got}) {
+        CHECK(ints(*d, "s") == sums);
+        CHECK(ints(*d, "f") == sums);
+    }
+}
+
+TEST_CASE("window - a rank beside a frame is the same in any budget") {
+    const std::int64_t n = 40;
+    dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n)), o(p.size()),
+        v(p.size());
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        p[i] = i < 13 ? 1 : 2;
+        o[i] = static_cast<std::int64_t>(i / 2);
+        v[i] = static_cast<std::int64_t>(i % 5);
+    }
+    const DataFrame df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(v));
+    for (const auto rank :
+         {DFTU_WINDOW_ROW_NUMBER, DFTU_WINDOW_RANK, DFTU_WINDOW_DENSE_RANK})
+        for (const auto frame :
+             {DFTU_WINDOW_FRAME_COLLECT, DFTU_WINDOW_FRAME_SUM})
+            for (const bool range : {false, true})
+                for (const std::uint64_t budget : {1, 4096}) {
+                    CAPTURE(static_cast<int>(rank));
+                    CAPTURE(static_cast<int>(frame));
+                    CAPTURE(range);
+                    CAPTURE(budget);
+                    dstd::Vector<dftu_window_spec> specs{
+                        lazy_spec(rank, ""),
+                        lazy_frame(frame, "v", 2, 0, range)};
+                    specs[0].out = "a";
+                    const DataFrame got =
+                        test_types::run(lazy_window(df, "o", specs)
+                                            .memory_budget(budget)
+                                            .collect());
+                    const DataFrame want = eager_window(df, "o", specs);
+                    CHECK(ints(got, "a") == ints(want, "a"));
+                }
 }

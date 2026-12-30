@@ -14,6 +14,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from dftracer.utils import DataFrame, Series, col, collect_all, scan_file  # noqa: E402
+from dftracer.utils.errors import DFTUtilsValueError  # noqa: E402
 from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 RUNS: dict[str, Callable[[Any], DataFrame]] = {
@@ -509,3 +510,103 @@ def test_an_arrow_stream_of_no_rows_has_the_metadata_of_one_with_rows(name: str)
     assert none.schema == some.schema
     assert none.schema.metadata == some.schema.metadata
     assert none.read_all().num_rows == 0
+
+
+LISTS: tuple[dict[str, object], ...] = (
+    {"r": 1, "l": [1, 2], "t": "x"},
+    {"r": 2, "l": [3], "t": "y"},
+)
+MAX_OF = "lookup (from data | group {0} = args.r {{ {1} = max(args.r) }}) on args.r == {0}"
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    ("made", "want"),
+    [
+        ("first(args.l)", "int64"),
+        ("last(args.l)", "int64"),
+        ("first(args.none)", "int64"),
+        ("first(args.l) + 1", "int64"),
+        ("first(args.l) == 1", "bool"),
+        ("first(args.none) == 1", "bool"),
+    ],
+)
+def test_an_item_of_no_list_is_an_integer(
+    made: str, want: str, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    got = TraceViewer(path).duql(f"where args.r > 9 | select c = {made}").collect()
+    assert _types(got) == {"c": want}
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    ("steps", "want"),
+    [
+        (
+            f"{MAX_OF.format('k', 'v')} | {MAX_OF.format('m', 'w')} | select args.r, v, w",
+            {"args.r": "int64", "v": "int64", "w": "int64"},
+        ),
+        (
+            "lookup (from data | group k = args.r { t = max(args.t) }) on args.r == k "
+            "| select args.r, t",
+            {"args.r": "int64", "t": "string"},
+        ),
+        (
+            "lookup (from data | group k = args.r { v = max(args.r) }) on args.r == k "
+            "| agg { n = count(), s = sum(v) } | select n, s",
+            {"n": "int64", "s": "int64"},
+        ),
+    ],
+    ids=["two sides", "text", "agg"],
+)
+def test_a_grouped_side_of_no_row_keeps_its_columns(
+    steps: str, want: dict[str, str], scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    assert _types(TraceViewer(path).duql(f"where args.r > 9 | {steps}").collect()) == want
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("rows", ["none", "all"])
+def test_a_plan_names_a_field_no_record_holds(rows: str, scanned: bool, tmp_path: Path) -> None:
+    viewer = TraceViewer(_write(tmp_path / "t.pfw.gz", *LISTS))
+    if scanned:
+        viewer.lazy().collect()
+    keep = col("args.r") > (9 if rows == "none" else 0)
+    plan = viewer.lazy().select("args.r", "args.a")
+    got = plan.filter(keep).collect()
+    assert got.to_dict() == {
+        "args.r": [] if rows == "none" else [1, 2],
+        "args.a": [] if rows == "none" else [None, None],
+    }
+    assert plan.filter(col("args.a") > 5).collect().to_dict() == {"args.r": [], "args.a": []}
+    assert plan.filter(col("args.a").is_null()).collect()["args.r"].to_list() == [1, 2]
+
+
+def test_a_concat_of_a_tail_and_a_frame_keeps_both() -> None:
+    rows = DataFrame({"i": [1, 2], "on": ["x", "x"], "v": [5, 6]})
+    other = DataFrame({"i": [3]})
+    eager = rows.tail(1).pivot("i", "on", "v", "first").select("i")
+    assert eager.concat(other).to_dict() == {"i": [2, 3]}
+    assert other.concat(eager).to_dict() == {"i": [3, 2]}
+    lazy = rows.lazy().tail(1).pivot("i", "on", "v", "first").select("i").concat(other.lazy())
+    assert lazy.collect().to_dict() == {"i": [2, 3]}
+    wide = rows.tail(1).pivot("i", "on", "v", "first")
+    assert wide.concat(rows.pivot("i", "on", "v", "first")).to_dict() == {
+        "i": [2, 1, 2],
+        "x": [6, 5, 6],
+    }
+    assert wide.head(1).select("i").concat(other.tail(1)).to_dict() == {"i": [2, 3]}
+    assert wide.concat(wide).index_names() == ["i"]
+    with pytest.raises(DFTUtilsValueError, match="must share a schema"):
+        rows.set_index("i").concat(rows)
+    assert rows.tail(1).concat(rows.head(1)).to_dict() == {
+        "i": [2, 1],
+        "on": ["x", "x"],
+        "v": [6, 5],
+    }

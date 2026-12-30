@@ -344,6 +344,7 @@ columns by name:
 Unmatched left rows get null right values.
 A null ``by`` key matches nothing in both joins, where pandas ``merge_asof`` matches two null keys.
 Text keys match whatever the width of their offsets, as in the equi-join.
+In ``asof``, integer times and keys of two types, such as ``int64`` and ``uint64``, compare by value.
 
 ``interval`` matches each left row's ``point`` to every right row whose closed
 span ``[lo, hi]`` contains it, one output row per match.

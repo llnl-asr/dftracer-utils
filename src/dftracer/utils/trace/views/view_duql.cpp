@@ -476,8 +476,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
     if (!bare) return none(bare.error());
     if (held_only && *bare) return dstd::nullopt;
     if (*bare && !at_right.empty()) return dstd::nullopt;
-    // An index built since `src` listed its columns lists them now, and a
-    // name it does not hold is no column, as on the indexed scan.
+    // An index built since `src` listed its columns lists them now.
     dataframe::Schema now;
     if (!*bare) {
         const ViewSource listed(plan);
@@ -510,7 +509,13 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
             }
             // A base the left side lacks is renamed by nothing.
             if (is_base) continue;
-            return dstd::nullopt;
+            if (plan->refuses_unlisted) return dstd::nullopt;
+            // A field of only lists, or one no record holds: only the rows
+            // tell its type, as without an index.
+            named.push_back(dataframe::Field{
+                name, dataframe::scalar(dataframe::TypeId::Unknown), true});
+            left_names.push_back(name);
+            continue;
         }
         named.push_back(*listed);
         left_names.push_back(name);

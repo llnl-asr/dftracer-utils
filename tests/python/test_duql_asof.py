@@ -124,3 +124,59 @@ def test_asof_refusals(tmp_path):
             'let s = where name == "smp" | select pid, t = name, v = dur; '
             'where name == "ev" | lookup s on pid asof ts == t'
         ).collect()
+
+
+NEAR = "let s = select k0 = {key}, t0 = {time}, v0 = args.r; lookup s on {on} == k0 asof {t} == t0 "
+
+
+def _numbers(tmp_path, *rows):
+    event = {"name": "read", "cat": "c", "pid": 1, "tid": 1, "dur": 1, "ph": "X"}
+    return _trace(tmp_path, [{**event, "ts": ts, "args": args} for ts, args in rows])
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    ("value", "direction", "want"),
+    [
+        (-3, "forward", 0),
+        (-3, "backward", None),
+        (-3, "nearest", 0),
+        (5000.5, "forward", 1),
+        (5000.5, "backward", 0),
+        (2**63 + 5, "backward", 1),
+        (2**63 + 5, "forward", None),
+    ],
+)
+def test_asof_compares_times_of_two_number_types(tmp_path, value, direction, want, scanned):
+    tv = _numbers(tmp_path, (5000, {"a": value, "r": 0}), (5001, {"a": None, "r": 1}))
+    if scanned:
+        tv.collect()
+    ask = NEAR.format(key="pid", time="ts", on="pid", t="args.a") + direction
+    got = tv.duql(ask + " | select args.a, v0").collect().to_dict()
+    assert got == {"args.a": [value, None], "v0": [want, None]}
+
+
+@pytest.mark.parametrize(("key", "on"), [("args.u", "args.a"), ("args.a", "args.u")])
+def test_asof_and_equal_keys_keep_a_negative_apart_from_its_unsigned_bits(tmp_path, key, on):
+    rows = [(1, {"a": -3, "u": 2**64 - 3, "r": 0}), (2, {"a": 7, "u": 7, "r": 1})]
+    tv = _numbers(tmp_path, *rows)
+    ask = NEAR.format(key=key, time="ts", on=on, t="ts") + "nearest | select v0"
+    assert tv.duql(ask).collect()["v0"].to_list() == [None, 1]
+    ask = f"let s = select k0 = {key}, v0 = args.r; lookup s on {on} == k0 | select v0"
+    assert tv.duql(ask).collect()["v0"].to_list() == [None, 1]
+
+
+def test_an_overlap_lookup_keeps_a_negative_key_apart_from_its_unsigned_bits(tmp_path):
+    rows = [(1, {"a": -3, "u": 2**64 - 3, "r": 0}), (1, {"a": 7, "u": 7, "r": 1})]
+    ask = (
+        "let s = select k0 = args.u, ts, dur, v0 = args.r; "
+        "lookup s on args.a == k0 overlap | select v0"
+    )
+    assert _numbers(tmp_path, *rows).duql(ask).collect()["v0"].to_list() == [None, 1]
+
+
+def test_asof_takes_the_row_of_equal_times_by_the_side_it_comes_from(tmp_path):
+    rows = [{"ph": 1, "name": "smp", "pid": 1, "tid": 0, "ts": 16, "dur": d} for d in (1, 2)]
+    rows += [{"ph": 1, "name": "ev", "pid": 1, "tid": t, "ts": t} for t in (12, 16, 20)]
+    got = _trace(tmp_path, rows).duql(QUERY.format(clause="nearest")).collect().to_dict()
+    assert got["v"] == [1, 2, 2]

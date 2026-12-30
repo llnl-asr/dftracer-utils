@@ -638,7 +638,14 @@ void register_trace_reader() {
         [](dstd::PathView path, dstd::PathView index_dir) {
             dstd::Path file(path);
             dstd::Path index = internal::determine_index_path(file, index_dir);
-            return View::from_file(std::move(file), std::move(index)).lazy();
+            const dataframe::LazyFrame lf =
+                View::from_file(std::move(file), std::move(index)).lazy();
+            const auto* src = dynamic_cast<const ViewSource*>(
+                dataframe::detail::plan_source(lf).get());
+            if (!src) return lf;
+            return dataframe::detail::rebase(
+                lf, dstd::make_shared<ViewSource>(
+                        detail::scan::refuse_unlisted(src->scan_plan())));
         });
 }
 

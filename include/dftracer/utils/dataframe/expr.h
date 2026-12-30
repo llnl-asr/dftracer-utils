@@ -51,10 +51,6 @@ enum class BinaryOp { Add = 0, Sub = 1, Mul = 2, Div = 3 };
 
 Expr expr_col(std::int32_t index);
 
-/// @ref expr_col of a column known to be String or Bool (`type`): an input
-/// that holds only nulls may have another type and reads as nulls of `type`.
-Expr expr_col(std::int32_t index, TypeId type);
-
 /// If `e` is a bare column reference, its column index; otherwise -1. Lets a
 /// caller take the input column directly (e.g. a string group key) instead of
 /// routing it through the numeric evaluator.
@@ -344,9 +340,6 @@ Expr expr_list_size(const Expr& a);
 Expr expr_list_get(const Expr& a, std::int64_t index);
 Expr expr_list_sum(const Expr& a);
 Expr expr_list_contains(const Expr& a, Scalar value);
-/// As expr_list_contains with an expression for the value: null where the list
-/// or the value is null.
-Expr expr_list_contains_col(const Expr& a, const Expr& value);
 
 /// Short aliases: reference input column `index`, or a literal.
 inline Expr col(std::int32_t index) { return expr_col(index); }

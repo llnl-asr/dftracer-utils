@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -128,18 +129,18 @@ dstd::Result<OutputOptions> options_of(
                 ErrorCode::InvalidArgument, key);
         }
     }
-    const bool is_file = is_file_output(path);
-    const bool natural = path.str().ends_with(".gz");
+    const bool is_file = is_file_output(o.path);
+    const bool natural = o.path.str().ends_with(".gz");
     if (is_file) {
         if (compress && *compress != natural)
             return common::make_error<
                 "compress contradicts the extension of {}">(
-                ErrorCode::InvalidArgument, path.str());
+                ErrorCode::InvalidArgument, o.path.str());
         o.compress = natural;
     } else {
         if (compress && !*compress)
             return common::make_error<"{} is a folder of parts, which is gzip">(
-                ErrorCode::InvalidArgument, path.str());
+                ErrorCode::InvalidArgument, o.path.str());
         o.compress = true;
     }
     if (build_index) {
@@ -152,7 +153,7 @@ dstd::Result<OutputOptions> options_of(
     }
     if (rows == OutputRows::Records) {
         if (name.empty()) {
-            dstd::StringView stem = path.view().filename();
+            dstd::StringView stem = o.path.view().filename();
             for (const dstd::StringView suffix : {".pfw.gz", ".pfw"})
                 if (stem.ends_with(suffix) && stem.size() > suffix.size()) {
                     stem.remove_suffix(suffix.size());
@@ -174,8 +175,11 @@ dstd::Result<OutputOptions> options_of(
 }
 
 coro::CoroTask<dstd::Result<OutputSummary>> write_frames(
-    const LazyFrame& plan, OutputWriter& out, std::int64_t* batches) {
-    auto stream = plan.stream(0);
+    const LazyFrame& plan, OutputWriter& out, bool is_table,
+    std::int64_t* batches) {
+    // The header of a table gives each column one type.
+    auto stream = is_table ? dataframe::lazy_internal::stream_typed(plan)
+                           : plan.stream(0);
     for (;;) {
         auto pulling = stream.next();
         auto frame = co_await std::move(pulling);
@@ -191,8 +195,9 @@ coro::CoroTask<dstd::Result<OutputSummary>> write_frames(
 }
 
 coro::CoroTask<dstd::Result<OutputSummary>> write_or_abort(
-    const LazyFrame& plan, OutputWriter& out, std::int64_t* batches) {
-    auto writing = write_frames(plan, out, batches);
+    const LazyFrame& plan, OutputWriter& out, bool is_table,
+    std::int64_t* batches) {
+    auto writing = write_frames(plan, out, is_table, batches);
     auto settled = co_await coro::settle(std::move(writing));
     if (settled.error || settled.stopped || !*settled.value) {
         auto aborting = out.abort();
@@ -289,13 +294,14 @@ coro::CoroTask<dstd::Result<OutputSummary>> write_plan(LazyFrame plan,
                                                        std::int64_t* batches) {
     options.memory_budget = memory::resolve_spill_budget(options.memory_budget);
     plan = plan.memory_budget(split_sink_budget(options.memory_budget).scan);
+    const bool is_table = options.rows == OutputRows::Records;
     auto opening = OutputWriter::open(std::move(options));
     if (!opening) co_return opening.error();
     // The tasks of the scope read the writer, so it goes after the join.
     OutputWriter out = std::move(*opening);
     const auto body = [&](coro::Scope& scope) {
         out.bind_scope(scope);
-        return write_or_abort(plan, out, batches);
+        return write_or_abort(plan, out, is_table, batches);
     };
     auto running = coro::with_scope(body);
     co_return co_await std::move(running);

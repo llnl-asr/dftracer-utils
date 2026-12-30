@@ -140,6 +140,9 @@ struct RowIndex {
     /// Built on the first @ref DataFrame::locate; null in an index made by
     /// hand, which then looks up without keeping a hash.
     dstd::SharedPtr<LabelCache> cache;
+    /// Whether an op made the index by its keys from rows that had only the
+    /// hidden labels of their positions, so no caller asked for it.
+    bool is_made = false;
 
     /// An index over `names` with a fresh, empty hash.
     static RowIndex make(dstd::Vector<dstd::SharedString> names);

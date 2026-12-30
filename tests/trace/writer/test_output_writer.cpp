@@ -1223,4 +1223,40 @@ TEST_SUITE("trace.writer.output_writer") {
         keyed.part_bytes = 100;
         CHECK_FALSE(OutputWriter::open(std::move(keyed)).has_value());
     }
+
+    TEST_CASE("a plan with a column of no known type writes event lines") {
+        TestEnvironment env(0);
+        const dstd::Path plain = env.dir() / "in.pfw";
+        const dstd::StringView values[] = {"1", "2.5", "[1,2]", "null"};
+        {
+            FileOut o(plain);
+            for (std::size_t i = 0; i < 4; ++i)
+                o << dstd::fmt<
+                    "{\"name\":\"r\",\"cat\":\"c\",\"pid\":1,\"tid\":1,"
+                    "\"ts\":{},\"dur\":1,\"ph\":1,\"args\":{\"a\":{}}}"
+                    "\n">(i, values[i]);
+        }
+        const dstd::Path gz = test_view_common::gzip_pfw(plain);
+        for (const char* name : {"out.pfw.gz", "parts"}) {
+            CAPTURE(name);
+            const auto scan = trace::views::View::from_file(
+                                  gz, trace::internal::determine_index_path(gz))
+                                  .lazy();
+            const dstd::Path target = env.dir() / name;
+            const auto plan = ok(trace::writer::output_sink_plan(
+                scan, OutputRows::Events, target, {}));
+            const auto done = ok(default_runtime().block_on(
+                coro::named("mixed_plan", plan.collect())));
+            CHECK(test_view_common::cell_text(done, 0, "rows") == "4");
+            const auto back = lines_of(dstd::StringView(name) == "parts"
+                                           ? target / "part-00000.pfw.gz"
+                                           : target);
+            REQUIRE(back.size() == 4);
+            const dstd::StringView args[] = {
+                ",\"args\":{\"a\":1.0}}", ",\"args\":{\"a\":2.5}}",
+                ",\"args\":{\"a.0\":1,\"a.1\":2}}", ",\"ph\":1}"};
+            for (std::size_t i = 0; i < 4; ++i)
+                CHECK(dstd::StringView(back[i]).ends_with(args[i]));
+        }
+    }
 }

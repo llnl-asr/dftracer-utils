@@ -178,6 +178,10 @@ std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
 inline constexpr std::size_t GROUP_KEY_BYTES = 56;
 inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
 
+/// Reads just the base64 header of a sketch for memory planning. A short or
+/// invalid header needs room for both signs.
+bool sketch_may_have_negative_bins(dstd::StringView encoded,
+                                   dstd::String& scratch);
 /// Extra bytes when a sketch with few keys writes every bin between them.
 std::size_t agg_sketch_spill_bytes(const AggState& st);
 

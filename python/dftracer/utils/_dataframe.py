@@ -2917,6 +2917,12 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         requires a shared schema; ``how='diagonal'`` unions columns, null-filling
         those absent from a part and promoting a mixed-numeric column to float."""
         parts = [self, *others]
+        if len({tuple(_ext.DataFrame.index_names(p)) for p in parts}) > 1:
+            # The index that a pivot made of kept rows is a column beside others.
+            parts = [
+                _bound(_ext.DataFrame.with_index(p, [])) if _ext.DataFrame._index_is_made(p) else p
+                for p in parts
+            ]
         if any(_ext.DataFrame.index_names(p) for p in parts):
             parts = [p._labelled() for p in parts]
         return _joined_marks(

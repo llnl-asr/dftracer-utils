@@ -163,7 +163,8 @@ Supported spec shapes:
   - Each but ``running_count`` is null until the first present value.
   - ``running_min`` and ``running_max`` take a number before a NaN.
   - ``running_sum`` over an integer column is exact, Int64, or UInt64 over an unsigned one.
-    A sum outside the type is an error, not a wrapped number.
+    A sum outside the type is null, not a wrapped number, as in a group.
+    A later sum that fits again is not null.
 
 - ``("delta", value_col, out)``.
   Over an integer column it is a Float64, or a Float32 over an Int8 or Int16 one, as in pandas, so a difference past 2**53 is rounded.

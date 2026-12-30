@@ -9,18 +9,15 @@
 //
 // Every step is a small state struct fed one row at a time: no virtual call,
 // no allocation per row. A null is not fed to a running step (the running
-// functions skip nulls); the caller decides what a null row outputs. A step
-// that overflows never throws: it records that in a flag or a return value and
-// the caller reports it once, after its loop.
+// functions skip nulls); the caller decides what a null row outputs. A sum that
+// does not fit its type is a null of that row (has_value_of).
 
 #include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
-#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/int128.h>
-#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
@@ -34,13 +31,6 @@ namespace dftracer::utils::dataframe::steps {
 
 using Wide = ::dftracer::utils::dstd::int128_t;
 
-/// The message of a step that overflowed its type: `func` names the window
-/// function and `type` the integer type it overflowed.
-inline dstd::String overflow_message(dstd::StringView func,
-                                     dstd::StringView type) {
-    return dstd::fmt<"window: {} overflows {}">(func, type);
-}
-
 inline bool fits_int64(Wide v) {
     return v >= std::numeric_limits<std::int64_t>::min() &&
            v <= std::numeric_limits<std::int64_t>::max();
@@ -51,25 +41,34 @@ inline bool fits_uint64(Wide v) {
            v <= static_cast<Wide>(std::numeric_limits<std::uint64_t>::max());
 }
 
-/// RUNNING_SUM of integers: one checked add. The narrow unsigned types sum as
-/// int64, so only a 64-bit unsigned column uses SumU64. An add past the type
-/// sets `overflowed` (the sum is then meaningless); the caller reads it once
-/// after its loop and reports @ref overflow_message.
+/// RUNNING_SUM of integers, exact: the sum is `acc + wraps * 2^64`. The narrow
+/// unsigned types sum as int64, so only a 64-bit unsigned column uses SumU64. A
+/// row whose sum does not fit the type is null, as the group-by sum is.
 struct SumI64 {
     std::int64_t acc = 0;
-    bool overflowed = false;
+    std::int64_t wraps = 0;
     void add(std::int64_t v) {
         if (dstd::bits::add_overflow(acc, v, &acc)) [[unlikely]]
-            overflowed = true;
+            wraps += v < 0 ? -1 : 1;
     }
+    void merge(const SumI64& o) {
+        add(o.acc);
+        wraps += o.wraps;
+    }
+    bool fits() const { return wraps == 0; }
 };
 struct SumU64 {
     std::uint64_t acc = 0;
-    bool overflowed = false;
+    std::uint64_t wraps = 0;
     void add(std::uint64_t v) {
         if (dstd::bits::add_overflow(acc, v, &acc)) [[unlikely]]
-            overflowed = true;
+            ++wraps;
     }
+    void merge(const SumU64& o) {
+        add(o.acc);
+        wraps += o.wraps;
+    }
+    bool fits() const { return wraps == 0; }
 };
 /// A sum of doubles that may pass the largest double on the way: the sum is
 /// `acc + hi * 2^64`, kept as FieldStat keeps a wide sum, so the sum and the
@@ -224,6 +223,15 @@ auto value_of(const Step& s) {
         return s.total();
     else
         return s.acc;
+}
+
+/// Whether value_of() is what the step has so far; else that is a null.
+template <class Step>
+bool has_value_of(const Step& s) {
+    if constexpr (requires { s.fits(); })
+        return s.fits();
+    else
+        return true;
 }
 
 /// RUNNING_MIN and RUNNING_MAX: the extreme value so far. The first of equal

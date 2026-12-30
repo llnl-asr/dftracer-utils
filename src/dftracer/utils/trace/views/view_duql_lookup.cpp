@@ -316,12 +316,13 @@ dstd::Result<dataframe::DataType> Applier::asof_type(
             "'lookup {} ... asof': {} has no known type; convert it with "
             "int(), float() or string()">(side, what);
     if (rows == other) return rows;
-    if (rows.id == dataframe::TypeId::Unknown) return other;
-    if (other.id == dataframe::TypeId::Unknown) return rows;
+    const auto open = dataframe::scalar(dataframe::TypeId::Unknown);
+    if (rows.id == dataframe::TypeId::Unknown ||
+        other.id == dataframe::TypeId::Unknown)
+        return open;
+    if (is_integer(rows.id) && is_integer(other.id)) return open;
     if (is_number(rows.id) && is_number(other.id))
-        return dataframe::scalar(is_integer(rows.id) && is_integer(other.id)
-                                     ? dataframe::TypeId::Int64
-                                     : dataframe::TypeId::Float64);
+        return dataframe::scalar(dataframe::TypeId::Float64);
     return refuse<"'lookup {} ... asof': {} is {} in the rows and {} in '{}'">(
         side, what, dataframe::type_name(rows.id),
         dataframe::type_name(other.id), side);
@@ -368,7 +369,9 @@ dstd::Result<Applier::SideValues> Applier::side_values(
 
 namespace {
 
-// `e` as `to`, the type that asof_type gives; as it is when that one is open.
+// `e` as `to`, the type that asof_type gives; as it is when that one is open,
+// as the asof op compares integers of two types, and columns of a type that
+// only the rows tell, by value.
 dataframe::Expr as_shared(dataframe::TypeId to, dataframe::Expr e) {
     return to == dataframe::TypeId::Unknown ? e : dataframe::expr_cast(to, e);
 }

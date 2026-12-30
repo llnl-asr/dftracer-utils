@@ -412,8 +412,8 @@ std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
             (v->type() != TypeId::String && v->type() != TypeId::LargeString);
         if (!has_negative)
             for (std::int64_t i = 0; i < v->length(); ++i)
-                if (!v->is_null(i) && DDSketch::may_have_negative_bins(
-                                          v->string_at(i), scratch)) {
+                if (!v->is_null(i) &&
+                    sketch_may_have_negative_bins(v->string_at(i), scratch)) {
                     has_negative = true;
                     break;
                 }

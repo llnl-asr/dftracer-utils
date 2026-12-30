@@ -1232,3 +1232,56 @@ def test_a_duql_trace_or_table_sink_writes_what_the_verbs_write(tmp_path):
     assert TraceViewer(tab).collect().num_rows == 4
     with pytest.raises(Exception, match="unknown sink option"):
         TraceViewer(src).duql(f'from "{src}" | sink table "{tmp_path}/z" nope "1"').collect()
+
+
+MIXED = {
+    "null": [1, None],
+    "float": [1, 2.5],
+    "past int64": [2**63 + 5, 1],
+    "past int64 and negative": [2**63 + 5, -1],
+    "object": [1, {"b": 1}],
+    "list": [1, [1, 2]],
+    "text": ["x", 1],
+    "bool": [True, 1],
+    "only null": [None, None],
+}
+
+
+@pytest.mark.parametrize("name", MIXED)
+def test_a_trace_with_a_field_of_no_known_type_is_written(tmp_path, name):
+    src = str(tmp_path / "in.pfw.gz")
+    event = {"name": "read", "cat": "c", "pid": 1, "tid": 1, "dur": 1, "ph": "X"}
+    want = [{**event, "ts": i, "args": {"a": v, "i": i}} for i, v in enumerate(MIXED[name])]
+    with gzip.open(src, "wt") as fh:
+        fh.writelines(json.dumps(e) + "\n" for e in want)
+
+    def held(target):
+        files = [target]
+        if os.path.isdir(target):
+            files = [os.path.join(target, f) for f in sorted(os.listdir(target))]
+        return [json.loads(line) for f in files if f.endswith((".gz", ".pfw")) for line in lines(f)]
+
+    for k, (target, options) in enumerate(
+        [("a.pfw.gz", {}), ("b.pfw", {}), ("parts", {"part_size": 1}), ("one", {})]
+    ):
+        out = str(tmp_path / f"{k}" / target)
+        os.mkdir(tmp_path / f"{k}")
+        TraceViewer(src).sink_trace(out, **options)
+        assert held(out) == want
+    for k, plan in enumerate((TraceViewer(src).lazy(), TraceViewer(src).lazy().sort("ts"))):
+        out = str(tmp_path / f"lazy{k}.pfw.gz")
+        plan.sink_trace(out)
+        assert [e["args"]["i"] for e in held(out)] == [0, 1]
+
+
+def test_a_table_of_a_field_of_two_number_types_is_written(tmp_path):
+    src = str(tmp_path / "in.pfw.gz")
+    event = {"name": "read", "cat": "c", "pid": 1, "tid": 1, "dur": 1, "ph": "X"}
+    with gzip.open(src, "wt") as fh:
+        fh.writelines(
+            json.dumps({**event, "ts": i, "args": {"a": v}}) + "\n" for i, v in enumerate([1, 2.5])
+        )
+    out = str(tmp_path / "t.pfw.gz")
+    TraceViewer(src).lazy().select("args.a").sink_table(out)
+    assert TraceViewer(out).collect().num_rows == 2
+    assert header_of(out)["fields"] == [{"name": "args.a", "dtype": "Float64"}]

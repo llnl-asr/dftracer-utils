@@ -151,10 +151,6 @@ class BasicDDSketch {
         buf.resize(serialized_size());
         write_to(buf.data());
     }
-    /// Reads just the base64 header for memory planning. A short or invalid
-    /// header needs room for both signs.
-    static bool may_have_negative_bins(dstd::StringView encoded,
-                                       dstd::String& scratch);
     /// Returns no value for corrupt input, including a corrupt empty sketch.
     static dstd::Optional<BasicDDSketch> try_deserialize(
         const std::uint8_t* data, std::size_t len);

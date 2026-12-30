@@ -60,10 +60,6 @@ PyObject* rolling_of(PyObject* series, Roll kind, std::int64_t window,
     Series* a = held_a.get();
     if (!a) return nullptr;
     Series out = kernel(*a, [&] { return roll(*a, kind, window, q); });
-    if (kind == Roll::Sum && holds_integers(*a))
-        return series_or_error(
-            named_like(std::move(out), *a),
-            "rolling_sum: a sum leaves the 64-bit type of the integers");
     return make_series(named_like(std::move(out), *a));
 }
 

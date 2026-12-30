@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -192,7 +193,7 @@ class Vectorizer {
         const auto index = static_cast<std::int32_t>(i);
         const TypeId type = columns_[i].type.id;
         return type == TypeId::String || type == TypeId::Bool
-                   ? dataframe::expr_col(index, type)
+                   ? dataframe::expr_typed_col(index, type)
                    : dataframe::expr_col(index);
     }
     static Expr as_bool(const V& v) {
@@ -1091,6 +1092,13 @@ bool holds(const VectorColumn& c, const duql::Term& t) {
            is(c.list) || c.term == &t;
 }
 
+// Whether `t` is an item of a list, which has the type of a field no record
+// holds when nothing tells the type of the items.
+static bool is_item(const duql::Term& t) {
+    const auto* c = std::get_if<duql::TCall>(&t.node);
+    return c && (c->fn == duql::Fn::First || c->fn == duql::Fn::Last);
+}
+
 dstd::Result<dataframe::Expr> vectorize(const duql::Term& t,
                                         dstd::Span<const VectorColumn> columns,
                                         bool args_fallback) {
@@ -1098,7 +1106,8 @@ dstd::Result<dataframe::Expr> vectorize(const duql::Term& t,
     V v = vz.whole(t);
     if (vz.failed()) return unsupported(vz.error());
     if (v.k == K::Nul && !v.e.valid())
-        return dataframe::expr_lit_null(TypeId::Bool);
+        return dataframe::expr_lit_null(is_item(t) ? TypeId::Int64
+                                                   : TypeId::Bool);
     return std::move(v.e);
 }
 

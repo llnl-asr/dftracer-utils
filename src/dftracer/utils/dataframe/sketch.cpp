@@ -3,6 +3,7 @@
 // sketch.h. Modified from the originals (Apache-2.0, Copyright 2020-2021
 // Datadog, Inc.), see THIRD-PARTY-NOTICES.md.
 #include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -448,9 +449,8 @@ void BasicDDSketch<BINS>::write_to(std::uint8_t* p) const {
     }
 }
 
-template <int BINS>
-bool BasicDDSketch<BINS>::may_have_negative_bins(dstd::StringView encoded,
-                                                 dstd::String& scratch) {
+bool sketch_may_have_negative_bins(dstd::StringView encoded,
+                                   dstd::String& scratch) {
     constexpr auto header = SERIALIZED_HEADER_SIZE + STORE_HEADER_SIZE;
     static_assert(header % 3 == 0);
     if (!dstd::base64_decode_into(encoded.substr(0, header / 3 * 4), scratch) ||

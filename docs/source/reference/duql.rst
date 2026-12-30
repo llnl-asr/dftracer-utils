@@ -1168,7 +1168,8 @@ entry.
    * - ``running_sum(e)``
      - The sum of the non-null values so far; null until the first one. An
        integer sum is exact (``uint64`` over an unsigned column); a sum
-       outside the type is a query error.
+       outside the type is null, as in a group, and a later sum that fits
+       again is not.
    * - ``running_count()``
      - The number of rows so far.
    * - ``running_min(e)``, ``running_max(e)``, ``running_mean(e)``
@@ -1742,7 +1743,8 @@ the query, before the main scan, unless the index stores its rows (see
 
    Ties and nulls:
 
-   - Among rows of ``s`` with the same time, ``backward`` and ``nearest`` take the last and ``forward`` the first, in the row order of ``s``.
+   - Among rows of ``s`` with the same time, ``backward`` takes the last and ``forward`` the first, in the row order of ``s``.
+     ``nearest`` takes the last when that time is not after ``t``, else the first.
    - A row whose key or time is null or missing, or that has no candidate, gets nulls.
    - A row of ``s`` with a null key or time never matches.
 
@@ -1778,7 +1780,7 @@ the query, before the main scan, unless the index stores its rows (see
    - Intervals ``[a, a + d)`` and ``[b, b + e)`` overlap when ``b < a + d`` and ``a < b + e``.
    - So intervals that only touch do not overlap.
    - An interval of length 0 overlaps only the intervals it lies strictly inside.
-   - A null or negative time or duration, or a null key, on either side never matches.
+   - A null time, duration or key, or a negative duration, on either side never matches.
 
    Output:
 

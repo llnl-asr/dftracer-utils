@@ -2857,80 +2857,27 @@ TEST_SUITE("lazyframe") {
             }
         }
         const std::int64_t big = std::numeric_limits<std::int64_t>::max();
-        const DataFrame wide = frame({1.0, 1.0}, {big, 1});
-        dftu_utils_test::expect_error(
-            run_result(dftu_utils_test::ok(wide.lazy().group_by(keys).transform(
-                                               GroupwiseOp::CumSum, 0,
-                                               RankMethod::Average, true))
-                           .collect(64)),
-            dftracer::utils::common::ErrorCode::InvalidArgument);
-        // The window plan reports the same overflow, but through the op ABI,
-        // which drops the message.
-        CHECK_FALSE(run_result(dftu_utils_test::ok(
-                                   composed_group_transform(
-                                       wide.lazy(), keys, GroupwiseOp::CumSum,
-                                       0, RankMethod::Average, true))
-                                   .collect(64))
-                        .has_value());
+        const DataFrame wide = frame({1.0, 1.0, 1.0}, {big, 1, -1});
+        const DataFrame sums =
+            run(dftu_utils_test::ok(
+                    wide.lazy().group_by(keys).transform(
+                        GroupwiseOp::CumSum, 0, RankMethod::Average, true))
+                    .collect(64));
+        expect_frames_equal(
+            sums,
+            run(dftu_utils_test::ok(composed_group_transform(
+                                        wide.lazy(), keys, GroupwiseOp::CumSum,
+                                        0, RankMethod::Average, true))
+                    .collect(64)));
+        CHECK_FALSE(sums.columns.back().is_null(0));
+        CHECK(sums.columns.back().is_null(1));
+        CHECK_FALSE(sums.columns.back().is_null(2));
         // A transform the native step does not cover is composed.
         CHECK(dftu_utils_test::ok(
                   frames[2].lazy().group_by(keys).transform(
                       GroupwiseOp::Rank, 0, RankMethod::Min, true))
                   .explain()
                   .find("group_transform") == dstd::String::npos);
-    }
-
-    TEST_CASE(
-        "window op and native transform fail with the same overflow text") {
-        const std::int64_t big = std::numeric_limits<std::int64_t>::max();
-        const std::uint64_t ubig = std::numeric_limits<std::uint64_t>::max();
-        const dstd::Vector<std::int64_t> k = {1, 1}, ord = {0, 1};
-        struct Case {
-            const char* name;
-            DataFrame df;
-            WindowFunc func;
-            GroupwiseOp op;
-            const char* text;
-        };
-        auto frame = [&](TypeId t, const void* v) {
-            DataFrame df = test_types::frame(
-                {"k", "ord", "v"}, Series::flat_i64(k.data(), 2),
-                Series::flat_i64(ord.data(), 2), Series::flat(t, v, 2));
-            return df;
-        };
-        const dstd::Vector<std::int64_t> sum_i = {big, 1};
-        const dstd::Vector<std::uint64_t> sum_u = {ubig, 1};
-        dstd::Vector<Case> cases;
-        cases.push_back({"cumsum int64", frame(TypeId::Int64, sum_i.data()),
-                         WindowFunc::RunningSum, GroupwiseOp::CumSum,
-                         "window: RUNNING_SUM overflows int64"});
-        cases.push_back({"cumsum uint64", frame(TypeId::Uint64, sum_u.data()),
-                         WindowFunc::RunningSum, GroupwiseOp::CumSum,
-                         "window: RUNNING_SUM overflows uint64"});
-        for (const Case& c : cases) {
-            INFO(c.name);
-            WindowColumn w{};
-            w.func = c.func;
-            w.out = "out";
-            w.set_value("v");
-            dftu_utils_test::expect_error(
-                dftracer::utils::dataframe::window(
-                    c.df, dftu_utils_test::span_of<dstd::String>({"k"}),
-                    dftu_utils_test::span_of<dstd::String>({"ord"}),
-                    dftu_utils_test::span_of<
-                        dftracer::utils::dataframe::WindowColumn>({w})),
-                dftracer::utils::common::ErrorCode::InvalidArgument, c.text);
-            const LazyFrame fast = dftu_utils_test::ok(
-                c.df.lazy()
-                    .select({"k", "v"})
-                    .group_by(dstd::Vector<dstd::String>{"k"})
-                    .transform(c.op, 0, RankMethod::Average, true));
-            REQUIRE(fast.explain().find("group_transform") !=
-                    dstd::String::npos);
-            dftu_utils_test::expect_error(
-                run_result(fast.collect(64)),
-                dftracer::utils::common::ErrorCode::InvalidArgument, c.text);
-        }
     }
 
     TEST_CASE(

@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/syntax/lexer.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/parser.h>
 #include <dftracer/utils/memory/budget.h>
@@ -1474,7 +1475,48 @@ dstd::Result<TimeMetric> time_metric(const ScanPlan& plan) {
     return trace::read_time_metric(plan->files.front().file_path);
 }
 
+namespace {
+
+// `q` with each column that the scan of `plan` makes as an expression over the
+// fields of the event, which is what a filter of the scan reads.
+Query over_fields(const ScanPlan& plan, Query q) {
+    if (std::ranges::none_of(q.fields(), detail::is_made_field) ||
+        !detail::resolve_record_schema(*plan) || detail::plan_by_path(*plan))
+        return q;
+    using duql::syntax::Tok;
+    const dstd::String text = q.to_string();
+    const auto tokens = duql::syntax::lex(text);
+    if (!tokens) return q;
+    dstd::String out;
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i + 1 < tokens->size(); ++i) {
+        const auto& token = (*tokens)[i];
+        const Tok next = (*tokens)[i + 1].kind;
+        // One step of a longer path is no column.
+        if ((token.kind != Tok::Name && token.kind != Tok::Qname) ||
+            !detail::is_made_field(token.text) || next == Tok::Dot ||
+            next == Tok::Lbracket ||
+            (i > 0 && (*tokens)[i - 1].kind == Tok::Dot))
+            continue;
+        const std::size_t quotes = token.kind == Tok::Qname ? 2 : 0;
+        out.append(
+            dstd::StringView(text).substr(copied, token.offset - copied));
+        if (token.text == "io_cat")
+            out += trace::internal::io_category_duql();
+        else
+            out += "\"0\"";
+        copied = token.offset + token.text.size() + quotes;
+    }
+    if (copied == 0) return q;
+    out.append(dstd::StringView(text).substr(copied));
+    auto made = Query::from_string(out);
+    return made ? std::move(*made) : std::move(q);
+}
+
+}  // namespace
+
 ScanPlan filter(const ScanPlan& plan, Query q) {
+    q = over_fields(plan, std::move(q));
     auto next = clone(plan);
     if (next->query) {
         next->query = duql::conjoin(*next->query, q);
@@ -1734,6 +1776,12 @@ ScanPlan name_columns(const ScanPlan& plan,
     auto next = clone(plan);
     next->named_columns = std::move(columns);
     next->scalar_columns = std::move(scalar);
+    return next;
+}
+
+ScanPlan refuse_unlisted(const ScanPlan& plan) {
+    auto next = clone(plan);
+    next->refuses_unlisted = true;
     return next;
 }
 

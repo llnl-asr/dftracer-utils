@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
@@ -1848,6 +1849,47 @@ TEST_SUITE("View duql joins") {
                 CHECK(sizes == base);
                 CHECK(sv == d.plain);
             }
+        }
+    }
+
+    TEST_CASE("an as-of lookup compares a negative beside a uint64 by value") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "neg",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":5000,"dur":1,"args":{"a":-3,"r":0}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":5001,"dur":1,"args":{"a":null,"r":1}})"}));
+        const auto v0 = [&](dstd::StringView direction) {
+            return column_texts(
+                flat_frame(v.duql(
+                    dstd::fmt<"lookup (from data | select k0 = pid, t0 = "
+                              "ts, v0 = args.r) on pid == k0 asof args.a "
+                              "== t0 {} | select args.a, v0">(direction))),
+                "v0");
+        };
+        CHECK(v0("forward") == dstd::Vector<dstd::String>{"0", "null"});
+        CHECK(v0("backward") == dstd::Vector<dstd::String>{"null", "null"});
+        CHECK(v0("nearest") == dstd::Vector<dstd::String>{"0", "null"});
+    }
+
+    TEST_CASE("a query of no row keeps its columns and types") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "none",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1,"l":[1,2]}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2,"l":[3]}})"});
+        for (const char* text :
+             {"where args.r > 9 | lookup (from data | group k = args.r { v = "
+              "max(args.r) }) on args.r == k | lookup (from data | group m = "
+              "args.r { w = max(args.r) }) on args.r == m | select args.r, v, "
+              "w",
+              "where args.r > 9 | select c = first(args.l), d = last(args.l), "
+              "e = first(args.none)"}) {
+            CAPTURE(text);
+            const auto f = flat_frame(view_of(gz).duql(text));
+            CHECK(f.num_rows() == 0);
+            REQUIRE(f.columns.size() == 3);
+            for (const auto& c : f.columns)
+                CHECK(c.type() == dataframe::TypeId::Int64);
         }
     }
 }

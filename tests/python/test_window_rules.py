@@ -89,11 +89,58 @@ def test_the_rolling_object_gives_float64_as_pandas():
         assert getattr(rolling, name)().dtype == DType.FLOAT64
 
 
-def test_an_integer_rolling_sum_outside_its_type_is_an_error():
-    series = Series.from_list([HUGE, HUGE])
-    with pytest.raises(ValueError, match="64-bit type"):
-        series.rolling_sum(2)
-    assert series.rolling_mean(2).to_list() == [None, float(HUGE)]
+def test_an_integer_rolling_sum_outside_its_type_is_null():
+    series = Series.from_list([HUGE, HUGE, -5])
+    assert series.rolling_sum(2).to_list() == [None, None, HUGE - 5]
+    assert series.rolling_mean(2).to_list()[1] == float(HUGE)
+    assert over([HUGE, HUGE, -5], col("x").rolling_sum(2)).to_list() == [None, None, HUGE - 5]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "want"),
+    [
+        (DType.INT64, [HUGE, HUGE, -5, None, 4], [HUGE, None, 2**63 - 5, 2**63 - 5, 2**63 - 1]),
+        (DType.INT64, [-HUGE, -HUGE, -1, 1], [-HUGE, -(2**63), None, -(2**63)]),
+        (DType.UINT64, [2**64 - 1, 1, 0], [2**64 - 1, None, None]),
+    ],
+)
+def test_a_running_sum_past_its_type_is_the_null_of_the_group_sum(dtype, values, want):
+    rows = DataFrame({"r": list(range(len(values))), "x": Series.from_list(values, dtype=dtype)})
+    funcs = [("running_sum", "x", "a"), ("frame_sum", "x", None, 0, "b")]
+    plan = rows.lazy().window([], ["r"], funcs)
+    for got in (
+        rows.window([], ["r"], funcs),
+        plan.collect(),
+        plan.collect(1),
+        plan.memory_budget(1).collect(),
+    ):
+        assert got["a"].to_list() == got["b"].to_list() == want
+        assert got["a"].dtype == got["b"].dtype == dtype
+    grouped = [rows.head(n + 1).group_by([]).agg("sum:x") for n in range(len(values))]
+    assert [g[g.columns[-1]].to_list()[0] for g in grouped] == want
+
+
+RANKS = [
+    ("row_number", "a"),
+    ("rank", "a"),
+    ("dense_rank", "a"),
+    ("ntile", 3, "a"),
+    ("lag", "x", 1, "a"),
+    ("lead", "x", 1, "a"),
+]
+
+
+@pytest.mark.parametrize("mode", ["rows", "range"])
+@pytest.mark.parametrize("rank", RANKS, ids=lambda rank: rank[0])
+def test_a_rank_beside_a_frame_does_not_depend_on_the_budget(rank, mode):
+    rows = DataFrame({"o": [i // 2 for i in range(20)], "x": [i % 5 for i in range(20)]})
+    for op in ("frame_collect", "frame_sum", "frame_std"):
+        for lo, hi in ((2, 0), (0, 2), (None, 0), (None, None)):
+            funcs = [rank, (op, "x", lo, hi, "b", 0, mode)]
+            want = rows.window([], ["o"], funcs).to_dict()
+            for budget in (1, 8192):
+                got = rows.lazy().memory_budget(budget).window([], ["o"], funcs).collect()
+                assert got.to_dict() == want
 
 
 def test_a_huge_or_infinite_value_leaves_with_its_row():

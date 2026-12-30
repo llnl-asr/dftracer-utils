@@ -1600,3 +1600,45 @@ TEST_CASE(
                                             AsofDirection::Nearest, 4.0)),
                 eager);
 }
+
+TEST_CASE("asof compares two number types by value in any budget") {
+    dstd::Vector<I> ts, k;
+    dstd::Vector<std::uint64_t> rt, rk;
+    constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+    for (std::int64_t i = 0; i < 500; ++i) {
+        ts.push_back(i % 11 == 0 ? I{} : I{i - 250});
+        k.push_back(I{i % 4 - 2});
+        rt.push_back(i % 9 == 0 ? TOP - static_cast<std::uint64_t>(i)
+                                : static_cast<std::uint64_t>(i / 3));
+        rk.push_back(i % 2 ? static_cast<std::uint64_t>(i % 4 - 2)
+                           : static_cast<std::uint64_t>(i % 4));
+    }
+    const auto uints = [](dstd::Span<const std::uint64_t> v) {
+        return Series::flat(TypeId::Uint64, v.data(),
+                            static_cast<std::int64_t>(v.size()));
+    };
+    Inputs in;
+    in.left = frame({"g", "ts"}, i64s(k), i64s(ts));
+    in.right = frame({"g", "ts", "id"}, uints(rk), uints(rt), i64s(ts));
+    for (const bool turned : {false, true}) {
+        if (turned) {
+            const DataFrame left = in.left.share();
+            in.left = frame({"g", "ts"}, uints(rk), uints(rt));
+            in.right = frame({"g", "ts", "id"}, left.columns[0].share(),
+                             left.columns[1].share(), left.columns[1].share());
+        }
+        for (const AsofDirection dir :
+             {AsofDirection::Backward, AsofDirection::Forward,
+              AsofDirection::Nearest}) {
+            CAPTURE(turned);
+            CAPTURE(static_cast<int>(dir));
+            const DataFrame eager = dftu_utils_test::ok(
+                dataframe::asof(in.left, in.right, "ts",
+                                dftu_utils_test::span_of<dstd::String>({"g"}),
+                                dir, dstd::nullopt));
+            expect_same(run_asof(in, SMALL_BUDGET, {"g"}, dir, dstd::nullopt),
+                        eager);
+            expect_same(run_asof(in, 1, {"g"}, dir, dstd::nullopt), eager);
+        }
+    }
+}

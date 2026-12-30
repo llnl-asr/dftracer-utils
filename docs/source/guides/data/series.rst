@@ -364,7 +364,7 @@ This includes ``rolling_var``, ``rolling_std``, ``rolling_median`` and ``rolling
 A moving window gives what the same function gives for its rows alone.
 
 - ``rolling_sum``, ``rolling_min`` and ``rolling_max`` of an integer column are exact integers.
-  A sum that leaves the 64-bit type is an error.
+  A sum that leaves the 64-bit type is null.
   Every other column gives Float64.
   The ``rolling(n)`` object, of a column or of a group-by, gives Float64 for integers too, as pandas does.
 - ``rolling_min`` and ``rolling_max`` take a number before a ``NaN``, as ``min`` and ``max`` do.

@@ -42,6 +42,7 @@ Every frame op has one rule, in ``frame_op_index_rules.def``.
 - ``join`` keeps the left key names when both sides are indexed on exactly their join keys.
 - ``concat`` and ``union`` keep the shared names when every input has the same ones.
   They find an index column by its name, wherever the frame stores it.
+  An index that ``pivot`` made from rows with only position labels is a plain column beside a part with another index or none.
 - ``describe``, ``reduce``, ``with_row_index``, ``unpivot`` and the like give no index.
   The pandas ``melt`` gives a ``RangeIndex``.
 

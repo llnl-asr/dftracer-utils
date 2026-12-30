@@ -83,15 +83,14 @@ def test_per_key_transforms_over_long_columns_match_pandas():
                 )
 
 
-def test_per_key_cumsum_still_reports_an_int64_overflow():
-    import numpy as np
-    import pytest
-
+def test_per_key_cumsum_past_int64_is_null_and_comes_back():
     n = 400_000
-    big = np.full(n, 2**62, dtype=np.int64)
-    frame = DataFrame.from_dict({"k": [i % 3 for i in range(n)], "v": big.tolist()})
-    with pytest.raises(Exception, match="overflow"):
-        frame.groupby("k")["v"].cumsum()
+    big = 2**62
+    # Each key sees big, big, -big, -big, ...: the sum 2**63 fits no int64.
+    values = [big if i // 3 % 4 < 2 else -big for i in range(n)]
+    frame = DataFrame.from_dict({"k": [i % 3 for i in range(n)], "v": values})
+    got = frame.groupby("k")["v"].cumsum().to_list()
+    assert got == [(big, None, big, 0)[i // 3 % 4] for i in range(n)]
 
 
 def test_per_key_cumprod_over_a_long_float_column_matches_pandas():

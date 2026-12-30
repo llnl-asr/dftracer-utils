@@ -153,6 +153,9 @@ inline IOCategory io_category(dstd::StringView name) {
     return IOCategory::Other;
 }
 
+/// @ref io_category of the field `name` as a duql expression.
+dstd::String io_category_duql();
+
 // The byte-size metric for one event, matching the reader's normalize rule so
 // the reader and the aggregator cannot drift: size_sum, else (posix/stdio
 // read|write) ret, else image_size (non-open). Args are the raw values

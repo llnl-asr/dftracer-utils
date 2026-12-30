@@ -1074,7 +1074,8 @@ dstd::Result<void> OutputWriter::Impl::prepare_batch(
     columns.reserve(ncols);
     for (std::size_t i = 0; i < ncols; ++i) {
         const dstd::StringView name(batch.names[i]);
-        auto c = prepare_column(batch, i, false);
+        auto c =
+            prepare_column(batch, i, batch.columns[i].data_type().is_json());
         if (!c) return c.error();
         const auto need_text = [&]() -> dstd::Result<void> {
             if (!is_string_type(c->type))

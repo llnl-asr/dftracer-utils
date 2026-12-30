@@ -1629,9 +1629,11 @@ class _Lowering:
         else:
             if isinstance(value, str):
                 text = self.constant(right)
-                if self.pandas and (isinstance(text, str) or self.is_list(right)):
-                    # pandas compares a list and a string by `==` and an array row by
-                    # row, so no one answer holds.
+                # Python and pandas refuse a number. pandas compares a list and a
+                # string by `==` and an array row by row, so no one answer holds.
+                if (text is not None and not isinstance(text, str)) or (
+                    self.pandas and (text is not None or self.is_list(right))
+                ):
                     raise DFTUtilsTranspileError(
                         "a string constant `in` a constant has no engine form"
                     )

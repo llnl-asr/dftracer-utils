@@ -402,7 +402,7 @@ TEST_CASE("a column of nulls reads as the type that is known of it") {
     const Series none = ints({dstd::nullopt, dstd::nullopt});
     const Series some = ints({dstd::nullopt, 1});
     const Series text = strs({"a", dstd::nullopt});
-    const Expr column = dataframe::expr_col(0, TypeId::String);
+    const Expr column = dataframe::expr_typed_col(0, TypeId::String);
     CHECK(dataframe::expr_col_index(column) == 0);
     const Expr args[] = {column, dataframe::expr_lit_str("z")};
     const Expr e = dataframe::expr_coalesce(args);

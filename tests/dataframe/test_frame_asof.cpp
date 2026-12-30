@@ -752,3 +752,51 @@ TEST_CASE("interval matches a nested-loop reference") {
                     CHECK(i64_col_checked(out, "rid") == rids);
                 }
 }
+
+TEST_CASE("asof - times and keys of two number types compare by value") {
+    constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+    const DataFrame l = frame({"ts", "k"}, i64s({-3, 7, NI}), i64s({-3, 7, 7}));
+    const DataFrame r = frame({"ts", "k", "val"}, u64s({5, 9, TOP - 2}),
+                              u64s({TOP - 2, 7, 7}), strs({"a", "b", "c"}));
+    const DataFrame times =
+        frame({"ts", "val"}, r.columns[0].share(), r.columns[2].share());
+    const auto pick = [&](AsofDirection dir) {
+        return str_col(asof_g(l, times, dir), "val");
+    };
+    CHECK(pick(AsofDirection::Forward) == dstd::Vector<S>{"a", "b", NS});
+    CHECK(pick(AsofDirection::Backward) == dstd::Vector<S>{NS, "a", NS});
+    CHECK(pick(AsofDirection::Nearest) == dstd::Vector<S>{"a", "a", NS});
+    const auto by = [&](const DataFrame& left, const DataFrame& right,
+                        AsofDirection dir) {
+        return dftu_utils_test::ok(dataframe::asof(
+            left, right, "ts", dftu_utils_test::span_of<dstd::String>({"k"}),
+            dir, dstd::nullopt));
+    };
+    const DataFrame keyed = by(l, r, AsofDirection::Forward);
+    CHECK(str_col(keyed, "val") == dstd::Vector<S>{NS, "b", NS});
+    CHECK(i64_col_checked(keyed, "k") == dstd::Vector<I>{-3, 7, 7});
+    const DataFrame turned =
+        by(frame({"ts", "k"}, r.columns[0].share(), r.columns[1].share()),
+           frame({"ts", "k", "val"}, i64s({-3, 7}), i64s({-3, 7}),
+                 strs({"x", "y"})),
+           AsofDirection::Backward);
+    CHECK(str_col(turned, "val") == dstd::Vector<S>{"y", "y", NS});
+    CHECK(turned.column("k").type() == TypeId::Uint64);
+    // A time past int64 keeps its own place and distance.
+    constexpr std::int64_t MOST = std::numeric_limits<std::int64_t>::max();
+    const DataFrame at_top = frame({"ts"}, i64s({MOST}));
+    const DataFrame past = frame(
+        {"ts", "val"}, u64s({std::uint64_t{1} << 63, TOP}), strs({"p", "q"}));
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Backward), "val") ==
+          dstd::Vector<S>{NS});
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Forward, 1.0), "val") ==
+          dstd::Vector<S>{"p"});
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Forward, 0.5), "val") ==
+          dstd::Vector<S>{NS});
+    const DataFrame least = frame(
+        {"ts", "val"}, i64s({std::numeric_limits<std::int64_t>::min(), MOST}),
+        strs({"l", "m"}));
+    CHECK(str_col(
+              asof_g(frame({"ts"}, u64s({TOP})), least, AsofDirection::Nearest),
+              "val") == dstd::Vector<S>{"m"});
+}

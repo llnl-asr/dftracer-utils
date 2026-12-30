@@ -663,10 +663,9 @@ struct SumWalk : FrameWalk {
         if (mean)
             return to->row(dstd::double_bits(
                 rounded_mean(sum_i.sum, static_cast<std::uint64_t>(count))));
-        if (is_unsigned ? !sum_i.fits_u64() : !sum_i.fits_i64())
-            overflow.set("FRAME_SUM", is_unsigned ? "uint64" : "int64");
-        return to->row(is_unsigned ? sum_i.u64()
-                                   : static_cast<std::uint64_t>(sum_i.i64()));
+        return to->row(
+            is_unsigned ? sum_i.u64() : static_cast<std::uint64_t>(sum_i.i64()),
+            is_unsigned ? sum_i.fits_u64() : sum_i.fits_i64());
     }
 
     const bool count_only, mean, is_unsigned;
@@ -675,7 +674,6 @@ struct SumWalk : FrameWalk {
     NumberOut* to = nullptr;
     std::int64_t count = 0;
     steps::FrameSumInt sum_i;
-    WindowOverflow overflow;
 };
 
 // The distinct values of a frame, from the rows before and after each row that
@@ -1601,7 +1599,6 @@ class LargePartition : public SpilledPartition {
         op.to = &out;
         auto walking = walk(w, op);
         co_await std::move(walking).or_fail();
-        if (op.overflow.hit()) co_return op.overflow.error();
         co_return out.flush();
     }
 
@@ -2161,10 +2158,10 @@ class LargePartition : public SpilledPartition {
     }
 
     template <class Step, class Feed>
-    coro::CoroTask<dstd::Result<bool>> run(int c, NumberOut& out, Feed feed) {
+    coro::CoroTask<dstd::Result<void>> run(int c, NumberOut& out, Feed feed) {
         Lane in;
         auto opened = in.open(column(c));
-        if (!opened) co_return opened.error();
+        if (!opened) co_return opened;
         Step step;
         bool any = false;  // no value so far is a null
         for (std::int64_t r = 0; r < rows_; ++r) {
@@ -2183,13 +2180,10 @@ class LargePartition : public SpilledPartition {
                 bits = dstd::double_bits(static_cast<double>(value));
             else
                 bits = static_cast<std::uint64_t>(value);
-            auto put = out.row(bits, any);
-            if (!put) co_return put.error();
+            auto put = out.row(bits, any && steps::has_value_of(step));
+            if (!put) co_return put;
         }
-        auto flushed = out.flush();
-        if (!flushed) co_return flushed.error();
-        if constexpr (requires { step.overflowed; }) co_return step.overflowed;
-        co_return false;
+        co_return out.flush();
     }
 
     // running_sum and running_prod, with the kernel's step for each type.
@@ -2211,7 +2205,7 @@ class LargePartition : public SpilledPartition {
                                   std::int64_t i) { take(s, v.get_int(i)); };
         const int c = w.value;
         const auto one =
-            [&](NumberOut& out) -> coro::CoroTask<dstd::Result<bool>> {
+            [&](NumberOut& out) -> coro::CoroTask<dstd::Result<void>> {
             switch (ColumnReader(like).kind()) {
                 case ColumnReader::Kind::Float:
                     if (like.type() == TypeId::Float32)
@@ -2247,14 +2241,7 @@ class LargePartition : public SpilledPartition {
         if (sum && like.type() == TypeId::Duration)
             out.as_duration(like.handle()->time_unit());
         auto stepping = one(out);
-        const bool overflowed = co_await std::move(stepping).or_fail();
-        if (sum && overflowed)
-            co_return common::make_error(
-                common::ErrorCode::InvalidArgument,
-                steps::overflow_message("RUNNING_SUM", cls == NumClass::Unsigned
-                                                           ? "uint64"
-                                                           : "int64"));
-        co_return dstd::Result<void>{};
+        co_return co_await std::move(stepping);
     }
 
     coro::CoroTask<dstd::Result<void>> sessions(const WindowSpecInfo& w,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
+#include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
@@ -65,7 +66,7 @@ dftu_dataframe* dftu_dataframe_asof(const dftu_dataframe* left,
         return nullptr;
     dftracer::utils::dstd::Optional<double> tol;
     if (tolerance >= 0) tol = tolerance;
-    return dataframe::dataframe_handle_wrap(dataframe::asof(
+    return dataframe::dataframe_handle_wrap(dataframe::ops::asof_of_rows(
         dataframe::dataframe_handle_view(left),
         dataframe::dataframe_handle_view(right), on,
         dataframe::key_names({by, static_cast<std::size_t>(n_by)}),

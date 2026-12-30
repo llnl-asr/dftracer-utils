@@ -573,6 +573,11 @@ dstd::String agg_value_base_field(dstd::StringView value_name) {
     return dstd::String(value_name);
 }
 
+static dataframe::AggStatePtr empty_state(const AggInputSpec& spec) {
+    return dataframe::agg_new(dataframe::lower_group_aggs(spec.gaggs).specs,
+                              spec.dyn_specs);
+}
+
 dstd::Optional<dataframe::Schema> aggregated_output_schema(
     const ViewPlan& plan_in) {
     if (plan_in.auto_numeric_metrics) return dstd::nullopt;
@@ -581,11 +586,7 @@ dstd::Optional<dataframe::Schema> aggregated_output_schema(
     ensure_schema(plan);
     auto made = make_agg_input_spec(plan);
     if (!made) return dstd::nullopt;
-    AggInputSpec& spec = *made;
-    dataframe::LoweredGroupAggs lowered =
-        dataframe::lower_group_aggs(spec.gaggs);
-    dataframe::AggStatePtr st =
-        dataframe::agg_new(std::move(lowered.specs), spec.dyn_specs);
+    const dataframe::AggStatePtr st = empty_state(*made);
     auto finalized = finalize_engine_result(*st, plan);
     if (!finalized) return dstd::nullopt;
     dataframe::DataFrame r = std::move(*finalized);
@@ -1371,6 +1372,20 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> finalize_scan_result(
         if (!bound) co_return bound.error();
     }
     co_return finalize_engine_result(state, plan);
+}
+
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> aggregated_no_rows(
+    const ViewPlan& plan) {
+    if (auto resolved = resolve_record_schema(plan); !resolved)
+        co_return resolved.error();
+    ensure_schema(plan);
+    auto spec = make_agg_input_spec(plan);
+    if (!spec) co_return spec.error();
+    const dataframe::AggStatePtr state = empty_state(*spec);
+    auto finalizing = finalize_scan_result(*state, plan);
+    auto made = co_await std::move(finalizing);
+    if (!made) co_return made;
+    co_return dataframe::no_rows_of(*made);
 }
 
 namespace {

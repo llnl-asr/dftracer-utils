@@ -1810,8 +1810,7 @@ dstd::Result<dataframe::DataFrame> ViewSource::frame_without_rows() const {
         auto made = dataframe::lazy_internal::null_column_of(
             f, 0, "collect", "no event has the field");
         dataframe::Series column =
-            made ? std::move(*made)
-                 : dataframe::Series::nulls(dataframe::TypeId::Int64, 0);
+            made ? std::move(*made) : dataframe::untyped_nulls(0);
         frame.names.emplace_back(f.name);
         frame.columns.push_back(f.type.is_json() ? column.as_json()
                                                  : std::move(column));
@@ -1835,7 +1834,12 @@ ViewSource::no_rows() const {
     const auto planned = planned_schema(detail::scan::ColumnsFrom::Notes);
     if (!planned) co_return planned.error();
     if (!*planned) co_return NoRows();
-    co_return dataframe::lazy_internal::frame_of_no_rows(**planned);
+    auto typed = dataframe::lazy_internal::frame_of_no_rows(**planned);
+    if (typed || output_ != TraceOutput::Events) co_return std::move(typed);
+    auto running = detail::aggregated_no_rows(*plan_);
+    auto made = co_await std::move(running);
+    if (!made) co_return made.error();
+    co_return NoRows(std::move(*made));
 }
 
 bool ViewSource::has_typed_empty() const {

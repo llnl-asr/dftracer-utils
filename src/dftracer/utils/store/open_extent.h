@@ -14,6 +14,7 @@
 #include <dftracer/utils/store/extent_codec.h>
 #include <dftracer/utils/store/record.h>
 #include <dftracer/utils/store/segment.h>
+#include <dftracer/utils/store/wait_round.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -137,16 +138,20 @@ class ExtentWriter {
     /// error, if any. Must not run on a thread of the owning executor.
     dstd::Expected<void, dstd::Error> wait_idle();
 
-    /// The same wait for a coroutine: suspends until no extent write is in
-    /// flight and resumes on the owning executor, returning the first write
-    /// error. Call it from a thread of that executor.
-    coro::CoroTask<dstd::Expected<void, dstd::Error>> wait_idle_async();
+    /// The same wait for a task of any executor, whose cancel does not end it.
+    /// Read failed() after it. False when that executor shut down first: writes
+    /// can still be in flight then, and each of them names this writer.
+    coro::CoroTask<bool> wait_idle_async();
 
     std::uint32_t extent_size() const noexcept { return extent_size_; }
 
     /// True while an extent write is in flight, whose completion releases
     /// bytes, so a caller under back pressure need not seal a partial extent.
     bool writing();
+    /// The segment bytes in extents whose write did not start.
+    std::uint64_t open_bytes() const noexcept {
+        return open_bytes_.load(std::memory_order_relaxed);
+    }
 
     /// True once a write failed. Every later append and seal reports error().
     bool failed() const noexcept {
@@ -162,7 +167,6 @@ class ExtentWriter {
     struct NamespaceSlot;
     struct PendingWrite;
     struct OpenSegment;
-    struct IdleWait;
 
     NamespaceSlot* find_slot(std::uint32_t namespace_id, PageCodec codec);
     OpenExtent* publish_extent(NamespaceSlot& slot, OpenExtent* expected);
@@ -214,10 +218,11 @@ class ExtentWriter {
     std::mutex retired_mutex_;
 
     std::atomic<int> latched_errno_{0};
+    std::atomic<std::uint64_t> open_bytes_{0};
 
     std::mutex idle_mutex_;
     std::condition_variable idle_cv_;
-    dstd::Vector<IdleWait*> idle_waiters_;
+    WaitRound idle_round_;
     std::uint64_t in_flight_ = 0;
 };
 

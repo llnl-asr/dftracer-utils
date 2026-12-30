@@ -33,6 +33,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/macros.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/plugins/host/global_plugins.h>
 #include <dftracer/utils/runtime/fs/inputs.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -387,18 +388,34 @@ struct ReaderArgs : CliSchema {
     }
 };
 
-/// --memory-budget, shared by every tool that bounds its memory. 0 means auto,
+/// --memory-budget, shared by every tool that bounds its memory. It is the
+/// budget of the process too, over DFTRACER_UTILS_MEM_BUDGET. 0 means auto,
 /// memory::resolve_spill_budget.
 struct MemoryArgs : CliSchema {
     std::uint64_t memory_budget = 0;
+    /// What the budget bounds in this tool, without a full stop.
     dstd::StringView help =
-        "Most memory the tool holds, with units (e.g. 64GB). Work beyond it "
-        "spills to DFTRACER_UTILS_SPILL_DIR. 0 means "
-        "DFTRACER_UTILS_MEM_BUDGET, else a third of the available memory";
+        "Most memory the tool holds. Work beyond it spills to "
+        "DFTRACER_UTILS_SPILL_DIR";
 
     void register_on(ArgParser& p) override {
         p.group("Memory");
-        p.bytes(memory_budget, {"--memory-budget"}, help, "0");
+        p.bytes(memory_budget, {"--memory-budget"},
+                dstd::fmt<"{}. The rest of the process follows it too. Accepts "
+                          "units, e.g. 512MB, 64GB. 0 means "
+                          "DFTRACER_UTILS_MEM_BUDGET, else a third of the "
+                          "available memory">(help),
+                "0");
+    }
+
+    dstd::Result<void> after_parse() override {
+        if (memory_budget == 0) return {};
+        memory::Config config = memory::config();
+        // A job may take less, but the process as a whole cannot run on it.
+        config.budget = std::max(static_cast<std::size_t>(memory_budget),
+                                 memory::MIN_MEMORY_BUDGET_BYTES);
+        memory::configure(config);
+        return {};
     }
 };
 

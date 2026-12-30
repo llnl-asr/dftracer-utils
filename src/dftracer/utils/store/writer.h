@@ -78,6 +78,9 @@ enum class WriterErrc : std::int32_t {
     /// The writer is closed or closing. Nothing changed, and the batch is
     /// whole for the next writer.
     Closed,
+    /// The runtime of a task that waited ended first. The writer goes on, so
+    /// the call can be made again on another runtime.
+    Stopped,
 };
 
 inline constexpr dstd::ErrorCodeInfo WRITER_ERROR_INFOS[] = {
@@ -85,6 +88,8 @@ inline constexpr dstd::ErrorCodeInfo WRITER_ERROR_INFOS[] = {
      dstd::Condition::Unknown, "BUSY"},
     {&ERROR_DOMAIN, static_cast<std::int32_t>(WriterErrc::Closed),
      dstd::Condition::InvalidArgument, "CLOSED"},
+    {&ERROR_DOMAIN, static_cast<std::int32_t>(WriterErrc::Stopped),
+     dstd::Condition::Cancelled, "STOPPED"},
 };
 
 constexpr const dstd::ErrorCodeInfo& error_info(WriterErrc code) noexcept {
@@ -98,8 +103,11 @@ struct WriterOptions {
     /// from extent_size_for().
     dstd::Optional<std::uint32_t> extent_size;
     /// The most extent bytes the writer holds while it holds any: the bytes
-    /// appended to an extent and not yet written. Unset means max(16, 4 * the
-    /// number of executor threads) extents. Zero is InvalidArgument.
+    /// appended to an extent and not yet written. Unset means one byte in
+    /// STORE_WRITER_BUDGET_SHARE of the memory budget that the process has when
+    /// the writer is made, from STORE_WRITER_EXTENTS extents of 1 MiB up to
+    /// STORE_WRITER_EXTENTS_PER_THREAD extents for each thread. Zero is
+    /// InvalidArgument.
     dstd::Optional<std::uint64_t> extent_quota_bytes;
     /// Pending segment bytes, raw, at which a group commit starts without
     /// waiting for commit_interval.
@@ -196,6 +204,9 @@ class OneOrMany {
 /// flush() and close() are coroutines of the writer's executor.
 class Writer {
    public:
+    /// The place in line of a retried commit larger than the quota.
+    using ByteClaim = WriterExtents::Claim;
+
     /// InvalidArgument when the executor has no I/O backend, and when
     /// `options.extent_size` is set but out of range. With `held`, the
     /// open directory that `dir` names, the data file is made in it.
@@ -269,16 +280,16 @@ class Writer {
 
     /// InvalidArgument on a closed writer, an unknown namespace, an invalid
     /// batch, or a copy with other params hash or sources than its first. The
-    /// committer's error once it failed. Busy leaves `batch` whole, so retry:
-    /// `while (commit(std::move(b)) is Busy) co_await space();`
+    /// committer's error once it failed. Busy leaves `batch` whole, so try
+    /// again in retry_busy().
     /// A plain batch picks its copy by `mode` under the same lock as the
     /// copy it joins; a copy it starts takes a generation above `floor`. A
     /// plain batch with no entries and no erases changes nothing.
     dstd::Expected<void, dstd::Error> commit(
         Batch&& batch, PlainCopy mode = PlainCopy::JoinOrStart,
-        std::uint64_t floor = 0) {
+        std::uint64_t floor = 0, ByteClaim* claim = nullptr) {
         return commit_group(dstd::Span<Batch>(&batch, 1), mode,
-                            dstd::Span<const std::uint64_t>(&floor, 1));
+                            dstd::Span<const std::uint64_t>(&floor, 1), claim);
     }
     /// commit() of every batch of `group` as one: one record shows all of
     /// them, or a failure shows none and changes no copy. `floors` is empty or
@@ -287,16 +298,17 @@ class Writer {
     /// when its segments together pass EXTENT_MAX_RAW_BYTES.
     dstd::Expected<void, dstd::Error> commit_group(
         dstd::Span<Batch> group, PlainCopy mode = PlainCopy::JoinOrStart,
-        dstd::Span<const std::uint64_t> floors = {});
+        dstd::Span<const std::uint64_t> floors = {},
+        ByteClaim* claim = nullptr);
 
     /// The segments of a group, built before its copies are picked: the keys
     /// sorted, the big values written and the bytes charged. A destroyed group
     /// that no commit took gives its charge back.
     class PreparedGroup;
     /// The first part of commit_group(), which picks no copy and changes no
-    /// copy state. Busy as in commit(): retry after space().
+    /// copy state. Busy as in commit().
     dstd::Expected<PreparedGroup, dstd::Error> prepare_group(
-        dstd::Span<const Batch> group);
+        dstd::Span<const Batch> group, ByteClaim* claim = nullptr);
     /// The rest of commit_group() for `group` with the segments that
     /// prepare_group() built from it. A nonzero `tag` puts them in an extent
     /// of their own, tagged for record_fenced().
@@ -373,7 +385,8 @@ class Writer {
     /// Waits for the writes of the extents tagged for a fenced change. With
     /// `building`, first waits for the batches admitted before this call and
     /// seals the open extents of building copies, which hold no batch of a
-    /// live copy.
+    /// live copy. A runtime that ends meanwhile ends the writer, since a later
+    /// record would show a part of the change.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> write_fenced(
         bool building);
     /// The record of a caller that holds the fence: the items `set` names,
@@ -424,7 +437,8 @@ class Writer {
     /// that records under a lock of its own: stops new commits, waits for
     /// the batches already admitted to append, seals the open extents, waits
     /// for their writes and syncs the data when a queued batch is durable.
-    /// close_records() then only writes the last record, with no sync.
+    /// close_records() then only writes the last record, with no sync. After
+    /// WriterErrc::Stopped, the writer is open again.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> close_prepare();
     /// Takes commits again after a close_prepare() whose close_records()
     /// did not run.
@@ -445,14 +459,32 @@ class Writer {
     dstd::Expected<void, dstd::Error> abandon_file();
     /// Stops the writer and records nothing more: the queued records are
     /// freed, and the data file stays as its last record left it, with no
-    /// footer.
+    /// footer. After WriterErrc::Stopped, the destructor does the rest.
     coro::CoroTask<dstd::Expected<void, dstd::Error>> discard();
 
-    /// Waits until a write that started after this call completed, the writer
-    /// holds no extent bytes, or it latched an error. A retry after a Busy
-    /// commit waits on it and reports the outcome itself. Seals the open
-    /// extents first. Runs on a thread of the writer's executor.
-    coro::CoroTask<void> space();
+    /// Waits until a retry of a Busy commit can succeed: a write that started
+    /// after this call completed, the writer holds no extent bytes, or it
+    /// latched an error. With a claim in line, waits until its turn comes.
+    /// Seals the open extents first. The task stops when it is cancelled or its
+    /// runtime ends.
+    coro::CoroTask<void> space(const ByteClaim* claim = nullptr);
+
+    /// Gives the result of `attempt(claim)`, which passes the claim to a
+    /// commit() or prepare_group(), and runs it again after space() while that
+    /// result is Busy. A task that stops here holds nothing of the writer.
+    template <class Attempt>
+    coro::CoroTask<std::invoke_result_t<Attempt&, ByteClaim*>> retry_busy(
+        Attempt attempt) {
+        ByteClaim claim(extent_bytes_);
+        for (;;) {
+            auto result = attempt(&claim);
+            if (result || !result.error().is_code(WriterErrc::Busy)) {
+                co_return result;
+            }
+            auto waiting = space(&claim);
+            co_await waiting;
+        }
+    }
 
     /// The group commit records this writer has written. It grows when a
     /// commit, flush or the commit interval makes entries readable.
@@ -607,14 +639,19 @@ class Writer {
     /// The live copy entry of a plain batch's scope, or null. Under the lock.
     CopyEntry* live_entry_locked(std::uint32_t namespace_id,
                                  const ScopeKey& scope);
-    /// seal_all() and wait_idle_async() of flush(), latching an error.
+    /// Waits until no extent write is in flight and latches the error of one
+    /// that failed. WriterErrc::Stopped, latching nothing, when the runtime of
+    /// the task ended first.
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> wait_written();
+    /// seal_all() and wait_written() of flush().
     coro::CoroTask<dstd::Expected<void, dstd::Error>> write_extents();
     /// Sizes every segment, charges their exact length to the extent count and
     /// only then seals them, so a Busy result (WriterErrc::Busy) comes before
     /// any big value is written. `out` holds the charge and the admission of
     /// the big values from then on.
     dstd::Expected<void, dstd::Error> build_group(dstd::Span<const Batch> group,
-                                                  PreparedGroup& out);
+                                                  PreparedGroup& out,
+                                                  ByteClaim* claim);
     /// Sorts the keys of `batch` and sizes its segment.
     static void size_segment(const Batch& batch, GroupMember& member);
     /// Writes the big values of `batch` and plans its sized segment.
@@ -623,6 +660,9 @@ class Writer {
     /// Seals the open extents, so the bytes a Busy commit waits for are in
     /// flight, then reports WriterErrc::Busy, or the seal error instead.
     dstd::Unexpected<dstd::Error> busy_error();
+    /// True when a commit that waits needs the open extents written: no write
+    /// is in flight to free bytes, or they hold most of the quota.
+    bool should_seal();
     void latch(const dstd::Error& error);
     /// The first error of a write, a record or a commit. Ends the writer when a
     /// background write failed. Under the lock.
@@ -647,13 +687,14 @@ class Writer {
     /// True when nothing that `wait` waits for is still to land. Under the
     /// lock.
     bool landed_locked(const LandWait& wait) const;
-    /// Waits until no admitted batch is still to land.
-    coro::CoroTask<void> wait_landed();
+    /// Waits until no admitted batch is still to land. WriterErrc::Stopped, as
+    /// from the two below, when the runtime of the task ended first.
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> wait_landed();
     /// Waits until every admission made before this call landed. Later
     /// admissions do not hold it up.
-    coro::CoroTask<void> wait_admitted();
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> wait_admitted();
     /// Registers `wait` and waits for it, unless it has nothing to wait for.
-    coro::CoroTask<void> wait_for(LandWait wait);
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> wait_for(LandWait wait);
     /// The generation a PlainCopy::Deferred copy records, decided once from
     /// `floors`. For the committer's GenerationSource.
     static dstd::Expected<std::uint64_t, dstd::Error> decide_generation(
@@ -810,12 +851,19 @@ class Writer::PreparedGroup {
     OneOrMany<GroupMember> members_;
 };
 
+/// The bytes one writer may hold when its options name no quota, on a runtime
+/// of `threads` threads.
+std::uint64_t default_extent_quota(std::uint32_t extent_size,
+                                   std::size_t threads);
+
 struct WriterTestHook {
     static DataFileWriter& file(Writer& writer);
     static WriterExtentsCounters extents(const Writer& writer);
     /// True while another thread holds the writer lock. Call it from a
     /// thread that does not hold it.
     static bool locked(const Writer& writer);
+    /// True once a close or a discard started.
+    static bool closed(const Writer& writer);
     /// The scopes the writer gave an id.
     static std::size_t scopes(const Writer& writer);
 

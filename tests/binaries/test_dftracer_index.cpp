@@ -251,6 +251,18 @@ TEST_SUITE("DFTracerIndex") {
                   .time_interval_us);
     }
 
+    TEST_CASE("--memory-budget is the budget of the process") {
+        dftu_utils_test::check_memory_budget_flag(find_index_binary(),
+                                                  "dftracer_index");
+    }
+
+    TEST_CASE("a memory budget of one byte still builds the index") {
+        auto binary = find_index_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");
+        CHECK(dftu_utils_test::index_build_cap(binary, "",
+                                               {"--memory-budget", "1"}) > 0);
+    }
+
     TEST_CASE("a plain trace makes the run fail and names the file") {
         auto binary = find_index_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");

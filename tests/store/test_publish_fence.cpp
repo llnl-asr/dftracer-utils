@@ -617,6 +617,172 @@ void put_one(Store& store, const Namespace& ns, dstd::StringView path,
     REQUIRE(run(store.commit(std::move(batch))).has_value());
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+void on_stopped_closes(internal::FencePoint point) {
+    on_teardown_point(point);
+    on_alias_point(point);
+}
+
+/// A store whose fence a flush holds, so a close of another runtime waits for
+/// it until that runtime ends.
+struct StoppedCloses {
+    using Outcome = TypedTaskHandle<dstd::Expected<void, dstd::Error>>;
+
+    struct Close {
+        dstd::UniquePtr<Runtime> runtime;
+        Outcome outcome;
+    };
+
+    explicit StoppedCloses(dstd::StringView name)
+        : root(name),
+          store(open_store(root.path())),
+          ns(make_ns(store, "dftu.fence.shared")) {
+        put_one(store, ns, "/s", "a", "1");
+        internal::hold_record_tasks(true);
+        AliasProbe& probe = alias_probe();
+        probe.arm();
+        internal::set_fence_probe(&on_stopped_closes);
+        holding = default_runtime().submit(store.flush());
+        std::unique_lock<std::mutex> lock(probe.mutex);
+        REQUIRE(probe.changed.wait_for(lock, std::chrono::seconds(60),
+                                       [&] { return probe.held; }));
+    }
+    ~StoppedCloses() {
+        leave_fence().discard();
+        release_pause();
+        internal::set_fence_probe(nullptr);
+        internal::hold_record_tasks(false);
+        teardown_armed().store(false);
+        engine::CommitterTestHook::reset();
+    }
+    StoppedCloses(const StoppedCloses&) = delete;
+    StoppedCloses& operator=(const StoppedCloses&) = delete;
+
+    /// Stops the next task at `point` until release_pause().
+    void pause_at(internal::FencePoint point) {
+        arm_pause(point);
+        internal::set_fence_probe(&on_stopped_closes);
+    }
+
+    /// Starts a close that waits for the fence. It is number `nth` since
+    /// pause_at().
+    Close start_close(int nth = 1) {
+        auto runtime = dstd::make_unique<Runtime>(
+            ExecutorConfig{.thread_count = 2}, false);
+        auto outcome = runtime->submit(store.close());
+        CHECK(wait_seen(internal::FencePoint::LocalWait, nth));
+        return Close{std::move(runtime), std::move(outcome)};
+    }
+
+    void stop(Close close) {
+        close.runtime.reset();
+        const auto stopped = close.outcome.get();
+        REQUIRE_FALSE(stopped.has_value());
+        CHECK(stopped.error().is(dstd::Condition::Cancelled));
+    }
+
+    /// Ends the flush that holds the fence, and gives its result.
+    dstd::Expected<void, dstd::Error> leave_fence() {
+        if (!holding) return {};
+        AliasProbe& probe = alias_probe();
+        {
+            std::lock_guard<std::mutex> lock(probe.mutex);
+            probe.released = true;
+        }
+        probe.changed.notify_all();
+        auto outcome = holding->get();
+        holding.reset();
+        return outcome;
+    }
+
+    /// Closes the writer with one batch more, and fails its record with
+    /// `fails`, once the writer left the store. Gives the error text.
+    dstd::String close_last(bool fails) {
+        CHECK(leave_fence().has_value());
+        put_one(store, ns, "/s", "b", "2");
+        teardown_armed().store(fails);
+        const auto closed = run(store.close());
+        CHECK(closed.has_value() == !fails);
+        return error_of(closed);
+    }
+
+    /// Empty when the call held.
+    static dstd::String error_of(
+        const dstd::Expected<void, dstd::Error>& outcome) {
+        return outcome.has_value() ? dstd::String() : outcome.error().format();
+    }
+
+    void check_whole() {
+        Helper reader(root.path());
+        CHECK(value_of(reader, "shared", "/s", "a") == "1");
+        CHECK(value_of(reader, "shared", "/s", "b") == "2");
+    }
+
+    dftu_utils_test::ScopedTestDir root;
+    Store store;
+    Namespace ns;
+    dstd::Optional<Outcome> holding;
+};
+
+/// 1: a teardown is about to discard a writer. 2: a flush took that writer.
+/// 3: the flush goes on.
+std::atomic<int>& discard_steps() {
+    static std::atomic<int> step{0};
+    return step;
+}
+
+bool wait_discard_step(int step) {
+    const auto until = dstd::steady_now() + std::chrono::seconds(60);
+    while (discard_steps().load() < step) {
+        if (dstd::steady_now() > until) return false;
+        ::usleep(1000);
+    }
+    return true;
+}
+
+void on_discard_step(internal::FencePoint point) {
+    if (point == internal::FencePoint::CloseDiscard) {
+        discard_steps().store(1);
+        wait_discard_step(2);
+    } else if (point == internal::FencePoint::FlushTook) {
+        discard_steps().store(2);
+        wait_discard_step(3);
+    }
+}
+
+/// A call that `point` stops while it holds the record of a close. `stops`
+/// closes stop, and the close after them holds or fails before the call goes
+/// on. The call has the result of that close.
+void check_follows(internal::FencePoint point, int stops, bool fails) {
+    CAPTURE(static_cast<int>(point));
+    CAPTURE(stops);
+    CAPTURE(fails);
+    StoppedCloses held("fence_follow_close");
+    held.pause_at(point);
+    const auto call = [&] {
+        auto task = point == internal::FencePoint::CloseWait
+                        ? held.store.close()
+                        : held.store.flush();
+        auto outcome = default_runtime().submit(std::move(task));
+        REQUIRE(wait_stopped());
+        return outcome;
+    };
+    // A flush at FlushTook has the record before a close takes it. The others
+    // wait for a close that runs.
+    dstd::Optional<StoppedCloses::Outcome> called;
+    if (point == internal::FencePoint::FlushTook) called = call();
+    for (int nth = 1; nth <= stops; ++nth) {
+        auto close = held.start_close(nth);
+        if (!called) called = call();
+        held.stop(std::move(close));
+    }
+    const dstd::String error = held.close_last(fails);
+    release_pause();
+    CHECK(StoppedCloses::error_of(called->get()) == error);
+    if (!fails) held.check_whole();
+}
+#endif
+
 /// A value of 2 MiB at `big` in `path`, which goes to the data file at
 /// commit. Its segment waits in an open extent as any other.
 const dstd::String BIG_VALUE(std::size_t{2} << 20, 'b');
@@ -5303,6 +5469,110 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(
             dstd::fs::exists((root.path() / dstd::StringView(*box)).view())
                 .value_or(true));
+    }
+
+    TEST_CASE("a close that stops with its runtime leaves the writer open") {
+        StoppedCloses held("fence_close_stopped");
+        held.pause_at(internal::FencePoint::Replaced);
+        auto close = held.start_close();
+        // Both wait for that close, and go on without it.
+        auto closing = default_runtime().submit(held.store.close());
+        auto flushing = default_runtime().submit(held.store.flush());
+        CHECK(wait_seen(internal::FencePoint::CloseWait));
+        CHECK(wait_seen(internal::FencePoint::FlushJoined));
+        held.stop(std::move(close));
+        CHECK(held.leave_fence().has_value());
+        CHECK(closing.get().has_value());
+        CHECK(flushing.get().has_value());
+        held.close_last(false);
+        held.check_whole();
+    }
+
+    TEST_CASE("a call that waited for a stopped close has the next result") {
+        for (const auto point : {internal::FencePoint::CloseWait,
+                                 internal::FencePoint::FlushJoined}) {
+            for (const int stops : {1, 2}) {
+                check_follows(point, stops, true);
+                check_follows(point, stops, false);
+            }
+        }
+    }
+
+    TEST_CASE("a flush that runs over a stopped close has the next result") {
+        for (const int stops : {1, 2}) {
+            check_follows(internal::FencePoint::FlushTook, stops, true);
+            check_follows(internal::FencePoint::FlushTook, stops, false);
+        }
+    }
+
+    TEST_CASE("a flush goes on when no close follows a stopped one") {
+        StoppedCloses held("fence_flush_unclaimed");
+        held.pause_at(internal::FencePoint::FlushTook);
+        auto flushing = default_runtime().submit(held.store.flush());
+        REQUIRE(wait_stopped());
+        held.stop(held.start_close());
+        CHECK(held.leave_fence().has_value());
+        release_pause();
+        CHECK(flushing.get().has_value());
+        held.close_last(false);
+        held.check_whole();
+    }
+
+    TEST_CASE("two closes that waited for a stopped close share the next one") {
+        StoppedCloses held("fence_close_race");
+        put_one(held.store, held.ns, "/s", "b", "2");
+        held.pause_at(internal::FencePoint::Replaced);
+        auto close = held.start_close();
+        auto one = default_runtime().submit(held.store.close());
+        auto other = default_runtime().submit(held.store.close());
+        CHECK(wait_seen(internal::FencePoint::CloseWait, 2));
+        // The record of the close that one of them owns fails.
+        teardown_armed().store(true);
+        held.stop(std::move(close));
+        // One of them owns the next close and waits for the fence.
+        CHECK(wait_seen(internal::FencePoint::LocalWait, 2));
+        // The flush had the record of the writer first, so it fails too.
+        CHECK_FALSE(held.leave_fence().has_value());
+        CHECK_FALSE(one.get().has_value());
+        CHECK_FALSE(other.get().has_value());
+    }
+
+    TEST_CASE("a flush has the error of a close that kept its writer") {
+        StoppedCloses held("fence_flush_kept_writer");
+        CHECK(held.leave_fence().has_value());
+        put_one(held.store, held.ns, "/s", "b", "2");
+        held.pause_at(internal::FencePoint::FlushTook);
+        auto flushing = default_runtime().submit(held.store.flush());
+        REQUIRE(wait_stopped());
+        // The close cannot take the fence, so the writer stays on the store,
+        // and the teardown discards it.
+        internal::set_lock_errno(ENOLCK);
+        internal::close_all_at_exit();
+        internal::set_lock_errno(0);
+        release_pause();
+        const auto flushed = flushing.get();
+        REQUIRE_FALSE(flushed.has_value());
+        CHECK(flushed.error().is(dstd::Condition::Timeout));
+    }
+
+    TEST_CASE("a flush of a writer that a teardown discards fails") {
+        StoppedCloses held("fence_flush_discarded");
+        CHECK(held.leave_fence().has_value());
+        put_one(held.store, held.ns, "/s", "b", "2");
+        discard_steps().store(0);
+        internal::set_fence_probe(&on_discard_step);
+        internal::set_lock_errno(ENOLCK);
+        dstd::Thread teardown([] { internal::close_all_at_exit(); });
+        // The teardown could not close the writer and discards it next. The
+        // flush takes the writer before that and goes on after it.
+        CHECK(wait_discard_step(1));
+        auto flushing = default_runtime().submit(held.store.flush());
+        teardown.join();
+        internal::set_lock_errno(0);
+        discard_steps().store(3);
+        const auto flushed = flushing.get();
+        REQUIRE_FALSE(flushed.has_value());
+        CHECK(flushed.error().is(dstd::Condition::Cancelled));
     }
 #endif
 }

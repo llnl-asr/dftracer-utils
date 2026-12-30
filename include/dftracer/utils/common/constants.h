@@ -168,6 +168,16 @@ inline constexpr std::uint32_t STORE_DEFAULT_EXTENT_BYTES = std::uint32_t{1}
                                                             << 20;
 inline constexpr std::uint32_t STORE_MIN_EXTENT_BYTES = 4096;
 inline constexpr std::uint32_t STORE_MAX_EXTENT_BYTES = std::uint32_t{16} << 20;
+/// A store writer holds bytes in open extents and in writes that did not end.
+/// The least bound of them, in extents of STORE_DEFAULT_EXTENT_BYTES (1 MiB)
+/// whatever the extent size. A commit that would pass the bound waits for a
+/// write to end, and a commit larger than all of it goes alone.
+inline constexpr std::uint64_t STORE_WRITER_EXTENTS = 16;
+/// The most of that bound, in extents of each thread.
+inline constexpr std::uint64_t STORE_WRITER_EXTENTS_PER_THREAD = 4;
+/// Between the two, a writer holds this part of the memory budget of the
+/// process: one byte in 4.
+inline constexpr std::uint64_t STORE_WRITER_BUDGET_SHARE = 4;
 /// 1 reads the closed data files of a store past the operating system's page
 /// cache (O_DIRECT on Linux, F_NOCACHE on macOS); 0, the default, reads
 /// through it. A file system that refuses direct reads gets cached reads.

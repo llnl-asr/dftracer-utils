@@ -44,6 +44,10 @@ class AsyncEvent {
 
         void await_resume();
 
+       protected:
+        /// Ends the wait. False when a shutdown ended it.
+        bool finish() noexcept;
+
        private:
         friend class AsyncEvent;
 
@@ -57,6 +61,22 @@ class AsyncEvent {
         bool queued_{false};
     };
 
+    /// As @ref WaitAwaitable, but the task goes on in place of a stop.
+    class ShieldedWait : public WaitAwaitable {
+       public:
+        static constexpr bool CANCEL_EXEMPT = true;
+
+        using WaitAwaitable::WaitAwaitable;
+
+        template <typename Promise>
+        bool await_suspend(std::coroutine_handle<Promise> h) {
+            detail::ParkOwnerScope no_owner({});
+            return WaitAwaitable::await_suspend(h);
+        }
+
+        [[nodiscard]] bool await_resume() noexcept { return finish(); }
+    };
+
     AsyncEvent() = default;
     explicit AsyncEvent(bool initially_set) noexcept : set_(initially_set) {}
 
@@ -64,6 +84,13 @@ class AsyncEvent {
     AsyncEvent& operator=(const AsyncEvent&) = delete;
 
     [[nodiscard]] WaitAwaitable wait() noexcept { return WaitAwaitable(*this); }
+
+    /// For a task that must not stop inside a change it began. A cancel of the
+    /// task does not end this wait. A shutdown of its executor resumes the task
+    /// with false, and true says that the event is set.
+    [[nodiscard]] ShieldedWait wait_shielded() noexcept {
+        return ShieldedWait(*this);
+    }
 
     void set();
 

@@ -239,7 +239,8 @@ Memory and kernels
        with a unit such as ``4GB``. It is also the budget of each query, view,
        index build and tool that sets none of its own (``memory_budget``,
        ``--memory-budget``), and of each operation on a ``DataFrame`` in
-       memory, so work past it spills. Unset or ``0`` uses a
+       memory, so work past it spills. ``--memory-budget`` of a tool replaces
+       it for that run. Unset or ``0`` uses a
        third of the available memory (the cgroup limit when there is one). A
        value that is not a byte size is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``

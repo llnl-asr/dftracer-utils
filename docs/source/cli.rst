@@ -225,6 +225,7 @@ dftracer_split
 - ``--memory-budget <bytes>``: Most memory the chunk writers hold, with units
   (e.g. 64GB). Chunk files are written in groups at once, and a group is
   admitted only while the budget holds its writer; one group always runs.
+  It is the budget of the whole :ref:`process <process-budget>` too.
   0 means ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the available memory (default: 0)
 - ``--verify``: Verify output chunks match input by comparing event IDs
 
@@ -517,8 +518,9 @@ dftracer_view
 - ``--time-scale <ratio>``: Scale timestamps/durations by this
   ns-per-unit ratio (0 = leave as stored)
 - ``--memory-budget <bytes>``: Spill aggregation to disk past N in-core
-  bytes (0 = ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available memory)
-- ``--no-spill``: Keep aggregation fully in memory (disable the default spill)
+  bytes (0 = ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available memory).
+  It is the budget of the whole :ref:`process <process-budget>` too.
+- ``--no-spill``: Keep aggregation fully in memory (disable the default spill). ``--memory-budget`` then has no effect
 - ``--agg-numeric-args``: Aggregate every numeric ``args.*`` field automatically
 - ``--index-records``: Dump the aggregation index's regular/aggregated/counters families (one pass)
 - ``--materialize``: Persist this aggregation as a rollup for instant reuse (needs ``--group-by``/``--agg``)
@@ -568,6 +570,7 @@ dftracer_index
 - ``--dimensions <dims>``: Comma-separated args fields to index by name, nested ones included (e.g., level,mode,io.size)
 - ``--schema <id>``: Record schema of every trace: a registered id, such as ``dftracer`` or ``generic`` (default: detected per file from its first lines)
 - ``--memory-budget <bytes>``: Bytes the build may hold at once.
+  It is the budget of the whole :ref:`process <process-budget>` too.
   A file starts when its expected bytes fit, so past the budget fewer files run at a time, and large files spill to disk.
   Each worker holds at least 8 MiB of the output it has not committed, in half of the budget.
   So a budget of 64 MB or less runs at most 4 workers (default: 0 = ``DFTRACER_UTILS_MEM_BUDGET``, else about a third of available memory; accepts units such as 512MB)
@@ -995,7 +998,7 @@ dftracer_genesis_gen_dist
   Discovery skips are reported by part 0 only.
   The parts concatenate into one file.
   An MPI build splits between its ranks by default and refuses ``--shard`` with more than one rank
-- ``--memory-budget <bytes>``: Most memory the tool holds (default ``0``: ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the memory available to the process, which respects a cgroup limit). Accepts units such as ``64GB``; must be at least 64 MB when set. Calls beyond the budget are written to ``DFTRACER_UTILS_SPILL_DIR``.
+- ``--memory-budget <bytes>``: Most memory the tool holds (default ``0``: ``DFTRACER_UTILS_MEM_BUDGET``, else a third of the memory available to the process, which respects a cgroup limit). Accepts units such as ``64GB``; must be at least 64 MB when set. It is the budget of the whole :ref:`process <process-budget>` too. Calls beyond the budget are written to ``DFTRACER_UTILS_SPILL_DIR``.
   When it is unset, the tool takes the first of these that it finds:
 
   1. the temp folder of the job (``FLUX_JOB_TMPDIR``, then ``TMPDIR`` unless it is ``/tmp``), when not RAM-backed

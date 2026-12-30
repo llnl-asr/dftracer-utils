@@ -28,6 +28,12 @@ void AsyncEvent::WaitAwaitable::await_resume() {
     park_.end_wait("event wait");
 }
 
+bool AsyncEvent::WaitAwaitable::finish() noexcept {
+    queued_ = false;
+    park_.leave();
+    return !park_.cancelled;
+}
+
 bool AsyncEvent::WaitAwaitable::cancel_thunk(void* self) noexcept {
     auto* waiter = static_cast<WaitAwaitable*>(self);
     {

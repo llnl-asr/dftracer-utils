@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -19,11 +22,13 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
+#include <dftracer/utils/runtime/io/backend.h>
+#include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/store/committer.h>
 #include <dftracer/utils/store/data_file.h>
 #include <dftracer/utils/store/fold.h>
-#include <dftracer/utils/store/io_fault.h>
 #include <dftracer/utils/store/open_extent.h>
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/writer.h>
@@ -38,10 +43,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -342,8 +349,7 @@ coro::CoroTask<void> hold_worker(std::atomic<int>* arrived,
 class WorkersHeld {
    public:
     WorkersHeld() {
-        constexpr int workers =
-            static_cast<int>(dftu_utils_test::pool_width(RUNTIME_THREADS));
+        const int workers = static_cast<int>(store_runtime().threads());
         for (int i = 0; i < workers; ++i) {
             handles_.push_back(
                 store_runtime().submit(hold_worker(&arrived_, &go_), "hold"));
@@ -1004,47 +1010,315 @@ TEST_CASE(
     CHECK(collect_scoped(cursor).size() == 1);
 }
 
+namespace {
+
+constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
+constexpr std::uint64_t SMALL_BUDGET = 64 * MIB;
+constexpr std::uint64_t LARGE_BUDGET = 64 * 1024 * MIB;
+constexpr std::uint64_t LEAST_BOUND = 16 * MIB;
+
+/// The memory budget of the process while it lives.
+class ProcessBudget {
+   public:
+    explicit ProcessBudget(std::uint64_t bytes) : before_(memory::config()) {
+        memory::Config config = before_;
+        config.budget = static_cast<std::size_t>(bytes);
+        memory::configure(config);
+    }
+    ~ProcessBudget() { memory::configure(before_); }
+    ProcessBudget(const ProcessBudget&) = delete;
+    ProcessBudget& operator=(const ProcessBudget&) = delete;
+
+   private:
+    memory::Config before_;
+};
+
+/// The writes of a disk that ends each one only when the test says so.
+class HeldDisk {
+   public:
+    void take(runtime::io::IoOp& op) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (op.kind == runtime::io::IoOpKind::Pwrite) {
+                ++writes_;
+                if (holds_) {
+                    ops_.push_back(&op);
+                    return;
+                }
+            }
+        }
+        end(op, 0);
+    }
+
+    /// Ends the held writes, with `error` when it is not 0, and holds no more.
+    void let_go(int error = 0) {
+        dstd::Deque<runtime::io::IoOp*> ops;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            holds_ = false;
+            ops.swap(ops_);
+        }
+        for (runtime::io::IoOp* op : ops) end(*op, error);
+    }
+
+    /// Ends the oldest held write.
+    void end_one() {
+        runtime::io::IoOp* op = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ops_.empty()) return;
+            op = ops_.front();
+            ops_.pop_front();
+        }
+        end(*op, 0);
+    }
+
+    std::size_t held() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ops_.size();
+    }
+
+    std::uint64_t writes() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return writes_;
+    }
+
+    /// Set when a runtime on this disk starts to shut down.
+    std::atomic<bool> cancelled{false};
+
+   private:
+    static void end(runtime::io::IoOp& op, int error) {
+        op.result = error != 0 ? -error : runtime::io::run_blocking(op);
+        op.complete(op);
+    }
+
+    std::mutex mutex_;
+    bool holds_ = true;
+    std::uint64_t writes_ = 0;
+    dstd::Deque<runtime::io::IoOp*> ops_;
+};
+
+class HeldBackend final : public runtime::io::IoBackend {
+   public:
+    explicit HeldBackend(HeldDisk& disk) : disk_(disk) {}
+    dstd::Result<void> start() override { return {}; }
+    void stop() override {}
+    void submit(runtime::io::IoOp& op) override { disk_.take(op); }
+    std::size_t poll(int) override { return 0; }
+    void cancel_pending() override { disk_.cancelled.store(true); }
+    dstd::String name() const override { return "held"; }
+
+   private:
+    HeldDisk& disk_;
+};
+
+dstd::UniquePtr<runtime::io::IoBackend> make_held(void* disk) {
+    return dstd::make_unique<HeldBackend>(*static_cast<HeldDisk*>(disk));
+}
+
+ExecutorConfig held_config(HeldDisk& disk, std::size_t threads) {
+    return ExecutorConfig{.thread_count = threads,
+                          .io_backend_factory = &make_held,
+                          .io_backend_context = &disk};
+}
+
+template <class Done>
+bool wait_until(Done done) {
+    const auto deadline = dstd::steady_now() + WAIT_LIMIT;
+    while (!done()) {
+        if (dstd::steady_now() > deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+struct HeldOptions {
+    std::uint64_t budget = SMALL_BUDGET;
+    std::uint32_t extent_size = EXTENT_BYTES;
+    /// 0 is the default quota.
+    std::uint64_t quota = 0;
+    int batches = 40;
+    std::size_t values = 4;
+    std::size_t value_bytes = std::size_t{256} << 10;
+    std::size_t threads = 32;
+};
+
+/// A writer of a runtime of many threads, on a disk that holds its writes.
+struct HeldWriter {
+    explicit HeldWriter(const HeldOptions& given = {}) : options(given) {
+        engine::WriterOptions made = manual_options(options.quota);
+        made.extent_size = options.extent_size;
+        if (options.quota == 0) made.extent_quota_bytes.reset();
+        const ProcessBudget budget(options.budget);
+        writer = dftu_utils_test::ok(
+            engine::Writer::create(dir.path(), *runtime.executor(), made));
+        space = require_ns(*writer, spec);
+    }
+    ~HeldWriter() { finish(); }
+    HeldWriter(const HeldWriter&) = delete;
+    HeldWriter& operator=(const HeldWriter&) = delete;
+
+    void start(coro::CoroTask<void> task) {
+        tasks.push_back(runtime.submit(std::move(task), "held"));
+    }
+
+    /// Ends the held writes and waits for every started task.
+    void finish(int error_number = 0) {
+        disk.let_go(error_number);
+        for (TaskHandle& task : tasks) await_handle(task, TASK_LIMIT);
+        tasks.clear();
+    }
+
+    dstd::Expected<void, dstd::Error> close() {
+        return runtime.submit(writer->close()).get();
+    }
+
+    static dstd::String key_of(int batch, std::size_t k) {
+        return dstd::fmt<"b{}-k{}">(batch, k);
+    }
+
+    Batch batch_of(int batch, std::size_t values) {
+        return raw_batch(
+            *writer, space, scope, values, options.value_bytes,
+            [batch](std::size_t k) { return key_of(batch, k); },
+            [batch](std::size_t k) { return key_of(batch, k); });
+    }
+
+    coro::CoroTask<void> commit_one(int batch, std::size_t values) {
+        auto op =
+            commit_retrying(*writer, batch_of(batch, values), RETRY_ATTEMPTS);
+        auto done = co_await op;
+        if (!done.has_value()) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!error.has_value()) error = done.error();
+            co_return;
+        }
+        committed.fetch_add(1);
+    }
+
+    dstd::Optional<dstd::Error> first_error() {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        return error;
+    }
+
+    coro::CoroTask<void> produce() {
+        for (int b = 0; b < options.batches && !first_error().has_value();
+             ++b) {
+            auto op = commit_one(b, options.values);
+            co_await op;
+        }
+        ended.store(true);
+    }
+
+    engine::WriterExtentsCounters counters() const {
+        return engine::WriterTestHook::extents(*writer);
+    }
+
+    /// Starts the producer and returns once a commit of it is parked.
+    void start_until_parked() {
+        start(produce());
+        CHECK(wait_until(
+            [this] { return counters().waiters == 1 || ended.load(); }));
+        CHECK(counters().waiters == 1);
+        CHECK_FALSE(ended.load());
+        CHECK(counters().peak_held <= LEAST_BOUND);
+        CHECK(disk.held() > 0);
+    }
+
+    void check_batches(int batches) {
+        RowsByScope expected;
+        for (int b = 0; b < batches; ++b) {
+            for (std::size_t k = 0; k < options.values; ++k) {
+                expected[{scope_path(0), key_of(b, k)}] =
+                    padded(key_of(b, k), options.value_bytes);
+            }
+        }
+        auto snapshot = open_snapshot(dir.path());
+        check_rows(*snapshot, spec, expected);
+    }
+
+    std::size_t rows() {
+        auto snapshot = open_snapshot(dir.path());
+        auto cursor = snapshot->scan_all(spec, {}, {});
+        return collect_scoped(cursor).size();
+    }
+
+    /// The producer is held back, then ends once the disk goes on.
+    void check_held_back_and_whole() {
+        start_until_parked();
+        finish();
+        CHECK_FALSE(first_error().has_value());
+        CHECK(committed.load() == options.batches);
+        CHECK(counters().peak_held <= LEAST_BOUND);
+        REQUIRE(close().has_value());
+        check_batches(options.batches);
+    }
+
+    HeldOptions options;
+    dftu_utils_test::ScopedTestDir dir{"store_backpressure_held"};
+    HeldDisk disk;
+    Runtime runtime{held_config(disk, options.threads), false};
+    NamespaceSpec spec = put_spec("held", 0);
+    ScopeKey scope = file_scope(scope_path(0));
+    dstd::UniquePtr<engine::Writer> writer;
+    engine::NamespaceId space;
+    std::atomic<int> committed{0};
+    std::atomic<bool> ended{false};
+    dstd::Vector<TaskHandle> tasks;
+
+   private:
+    std::mutex error_mutex;
+    /// The first error of a commit.
+    dstd::Optional<dstd::Error> error;
+};
+
+}  // namespace
+
 TEST_CASE("back pressure keeps extents full under steady load") {
-    // Many coroutines on one writer keep a waiter announced most of the time.
-    // Sealing on every Busy or every announced wait writes extents that are
-    // mostly empty. Sealing only when no write is in flight keeps them full.
+    // The disk ends a write only while a commit waits for space, so a waiter
+    // is announced all the time. Sealing on every Busy or every announced wait
+    // writes extents that are mostly empty. Sealing only when no write is in
+    // flight keeps them full.
     constexpr int COROS = SANITIZED ? 4 : 16;
     constexpr int ROUNDS = SANITIZED ? 10 : 40;
-    dftu_utils_test::ScopedTestDir dir("store_backpressure_full_extents");
-    auto writer = make_writer(dir, manual_options(4 * EXTENT_BYTES));
-    const engine::NamespaceId space = require_ns(*writer, put_spec("full", 0));
+    HeldWriter held(
+        {.quota = 4 * EXTENT_BYTES, .value_bytes = RAW_VALUE_BYTES});
 
-    engine::io_fault::start_counting();
     std::atomic<int> errors{0};
+    std::atomic<int> producers{COROS};
     auto body = [&](int t) -> coro::CoroTask<void> {
         for (int r = 0; r < ROUNDS; ++r) {
             const ScopeKey scope_key = file_scope(scope_path(t));
             Batch batch = raw_batch(
-                *writer, space, scope_key, RAW_KEYS, RAW_VALUE_BYTES,
+                *held.writer, held.space, scope_key, RAW_KEYS, RAW_VALUE_BYTES,
                 [t, r](std::size_t k) { return raw_key(t, r, k); },
                 [t, r](std::size_t k) { return raw_value("f", t, r, k); });
-            auto done = co_await commit_retrying(*writer, std::move(batch),
-                                                 RETRY_ATTEMPTS);
+            auto committing =
+                commit_retrying(*held.writer, std::move(batch), RETRY_ATTEMPTS);
+            auto done = co_await committing;
             if (!done.has_value()) errors.fetch_add(1);
         }
+        producers.fetch_sub(1);
     };
-    run_coros(COROS, body, "full extents");
-    close_ok(*writer);
-    const engine::io_fault::Counts counts = engine::io_fault::stop_counting();
+    for (int t = 0; t < COROS; ++t) held.start(body(t));
+    bool moves = true;
+    while (moves && producers.load() > 0) {
+        moves = wait_until([&] {
+            return producers.load() == 0 ||
+                   (held.disk.held() > 0 && held.counters().waiters > 0);
+        });
+        held.disk.end_one();
+    }
+    CHECK(moves);
+    held.finish();
+    REQUIRE(held.close().has_value());
     CHECK(errors.load() == 0);
+    CHECK(held.counters().busy > 0);
 
-    const auto extent =
-        static_cast<std::size_t>(engine::io_fault::WriteKind::Extent);
-    const std::uint64_t extents = counts.writes[extent];
-    const std::uint64_t bytes = counts.bytes[extent];
-    const std::uint64_t busy = engine::WriterTestHook::extents(*writer).busy;
-    INFO("extents " << extents << " bytes " << bytes << " busy " << busy);
-    REQUIRE(extents > 0);
-    if (!SANITIZED) CHECK(busy > 0);
     // Extents hold at least half an extent of raw segment bytes on average. The
     // stored extents are smaller, since they are compressed.
     auto reader =
-        store::engine::DataFileReader::open(dstd::Path(writer->path()));
+        store::engine::DataFileReader::open(dstd::Path(held.writer->path()));
     REQUIRE(reader.has_value());
     auto refs = reader->all_extent_refs();
     REQUIRE(refs.has_value());
@@ -1060,6 +1334,438 @@ TEST_CASE("back pressure keeps extents full under steady load") {
     }
     REQUIRE(written > 0);
     CHECK(raw / written >= EXTENT_BYTES / 2);
+}
+
+TEST_CASE("back pressure: the default quota follows the memory budget") {
+    struct Case {
+        std::uint64_t budget;
+        std::uint32_t extent_size;
+        std::size_t threads;
+        std::uint64_t quota;
+    };
+    const Case cases[] = {
+        {SMALL_BUDGET, EXTENT_BYTES, 32, 16 * MIB},
+        {256 * MIB, EXTENT_BYTES, 32, 64 * MIB},
+        {LARGE_BUDGET, EXTENT_BYTES, 32, 128 * MIB},
+        {LARGE_BUDGET, EXTENT_BYTES, 2, 16 * MIB},
+        {SMALL_BUDGET, 16 * MIB, 32, 16 * MIB},
+        {LARGE_BUDGET, 16 * MIB, 32, 2048 * MIB},
+        {LARGE_BUDGET, 16 * MIB, 2, 256 * MIB},
+    };
+    for (const Case& one : cases) {
+        CAPTURE(one.budget);
+        CAPTURE(one.extent_size);
+        CAPTURE(one.threads);
+        const ProcessBudget budget(one.budget);
+        CHECK(engine::default_extent_quota(one.extent_size, one.threads) ==
+              one.quota);
+    }
+}
+
+TEST_CASE("back pressure: a writer takes its quota from its runtime") {
+    HeldWriter held(HeldOptions{.budget = LARGE_BUDGET});
+    held.finish();
+    const ProcessBudget budget(LARGE_BUDGET);
+    CHECK(held.counters().quota ==
+          engine::default_extent_quota(EXTENT_BYTES,
+                                       held.runtime.executor()->concurrency()));
+    REQUIRE(held.close().has_value());
+}
+
+TEST_CASE("back pressure: a slow disk holds the producer, not the memory") {
+    HeldWriter held;
+    held.check_held_back_and_whole();
+}
+
+TEST_CASE("back pressure: a slow disk holds batches smaller than an extent") {
+    HeldWriter held(HeldOptions{
+        .extent_size = common::constants::store::STORE_DEFAULT_EXTENT_BYTES,
+        .batches = 160,
+        .values = 1});
+    held.check_held_back_and_whole();
+    CHECK(held.disk.writes() < 160);
+}
+
+TEST_CASE("back pressure: a slow disk holds extents as large as the quota") {
+    HeldWriter held(HeldOptions{.extent_size = 16 * MIB});
+    held.check_held_back_and_whole();
+}
+
+TEST_CASE("back pressure: a write that fails ends the commit that waits") {
+    HeldWriter held;
+    held.start_until_parked();
+    held.finish(EIO);
+    const dstd::Optional<dstd::Error> error = held.first_error();
+    REQUIRE(error.has_value());
+    CHECK(error->is(dstd::Condition::Io));
+    CHECK(held.counters().held == 0);
+    CHECK_FALSE(held.close().has_value());
+}
+
+TEST_CASE("back pressure: a close ends the commit that waits") {
+    HeldWriter held;
+    held.start_until_parked();
+    auto closing = held.runtime.submit(held.writer->close());
+    CHECK(wait_until(
+        [&] { return engine::WriterTestHook::closed(*held.writer); }));
+    CHECK_FALSE(held.ended.load());
+    held.finish();
+    REQUIRE(closing.get().has_value());
+    const dstd::Optional<dstd::Error> error = held.first_error();
+    REQUIRE(error.has_value());
+    CHECK(error->is_code(engine::WriterErrc::Closed));
+    held.check_batches(held.committed.load());
+}
+
+TEST_CASE("back pressure: a batch larger than the quota goes alone") {
+    constexpr std::size_t VALUES = 68;
+    HeldWriter held;
+    REQUIRE(held.writer->commit(held.batch_of(0, VALUES)).has_value());
+    CHECK(held.counters().held > LEAST_BOUND);
+    CHECK(held.counters().over_quota == 1);
+    held.start(held.commit_one(1, 1));
+    CHECK(wait_until([&] { return held.counters().waiters == 1; }));
+    held.finish();
+    CHECK(held.committed.load() == 1);
+    REQUIRE(held.close().has_value());
+    CHECK(held.rows() == VALUES + 1);
+}
+
+TEST_CASE("back pressure: the oldest large claim takes the next bytes") {
+    using Take = engine::WriterExtents::Take;
+    using Announce = engine::WriterExtents::WaitAnnounce;
+    memory::PoolHandle pool = child_pool("large take", 0);
+    REQUIRE(static_cast<bool>(pool));
+    engine::WriterExtents extents(100, *pool.get());
+    engine::WriterExtents::Claim small(extents);
+    CHECK(extents.take(40) == Take::Taken);
+    // One that only has to wait its turn holds back nobody, and neither does
+    // a large one that does not come back.
+    CHECK(extents.take(80, &small) == Take::Busy);
+    CHECK(extents.take(200) == Take::Busy);
+    CHECK(extents.take(10) == Take::Taken);
+    auto first = dstd::make_unique<engine::WriterExtents::Claim>(extents);
+    auto second = dstd::make_unique<engine::WriterExtents::Claim>(extents);
+    auto third = dstd::make_unique<engine::WriterExtents::Claim>(extents);
+    CHECK(extents.take(200, first.get()) == Take::Busy);
+    CHECK(extents.take(300, second.get()) == Take::Busy);
+    CHECK(extents.take(400, third.get()) == Take::Busy);
+    CHECK(first->in_line());
+    CHECK_FALSE(small.in_line());
+    extents.release(50);
+    CHECK(extents.counters().held == 0);
+    CHECK(extents.take(10, &small) == Take::Busy);
+    CHECK(extents.take(300, second.get()) == Take::Busy);
+    CHECK(Announce(extents, first.get()).event() == nullptr);
+    CHECK(Announce(extents, second.get()).event() != nullptr);
+    CHECK(extents.take(200, first.get()) == Take::TakenOverQuota);
+    CHECK_FALSE(first->in_line());
+    extents.release(200);
+    CHECK(extents.take(10, &small) == Take::Busy);
+    {
+        // One that gives up wakes those behind it.
+        Announce waiting(extents, third.get());
+        const coro::AsyncEvent* turn = waiting.event();
+        REQUIRE(turn != nullptr);
+        CHECK_FALSE(turn->is_set());
+        CHECK(extents.counters().waiters == 1);
+        second.reset();
+        CHECK(turn->is_set());
+    }
+    CHECK(Announce(extents, &small).event() != nullptr);
+    CHECK(extents.take(400, third.get()) == Take::TakenOverQuota);
+    extents.release(400);
+    CHECK(extents.take(10, &small) == Take::Taken);
+    extents.release(10);
+    CHECK(extents.counters().waiters == 0);
+}
+
+TEST_CASE("back pressure: large batches end beside many small producers") {
+    constexpr std::uint64_t LARGE = 2;
+    constexpr int PRODUCERS = 4;
+    constexpr int ROUNDS = 5;
+    // Each batch is an extent of its own, so its write is in flight at once.
+    HeldWriter held(
+        HeldOptions{.quota = 4 * EXTENT_BYTES, .value_bytes = EXTENT_BYTES});
+    std::atomic<int> active{PRODUCERS + static_cast<int>(LARGE)};
+    std::atomic<int> went_first{0};
+    REQUIRE(held.writer->commit(held.batch_of(0, 1)).has_value());
+    auto large = [&](int batch) -> coro::CoroTask<void> {
+        auto op = held.commit_one(batch, 6);
+        co_await op;
+        active.fetch_sub(1);
+    };
+    auto small = [&](int producer) -> coro::CoroTask<void> {
+        for (int round = 0; round < ROUNDS; ++round) {
+            auto op = held.commit_one(10 + producer * ROUNDS + round, 1);
+            co_await op;
+            if (held.counters().over_quota != LARGE) went_first.fetch_add(1);
+        }
+        active.fetch_sub(1);
+    };
+    for (std::uint64_t n = 0; n < LARGE; ++n) {
+        held.start(large(1 + static_cast<int>(n)));
+    }
+    CHECK(wait_until([&] { return held.counters().waiters == LARGE; }));
+    for (int p = 0; p < PRODUCERS; ++p) held.start(small(p));
+    CHECK(wait_until([&] {
+        held.disk.end_one();
+        return active.load() == 0;
+    }));
+    CHECK(went_first.load() == 0);
+    held.finish();
+    CHECK_FALSE(held.first_error().has_value());
+    REQUIRE(held.close().has_value());
+    CHECK(held.rows() == 1 + LARGE * 6 + PRODUCERS * ROUNDS);
+}
+
+TEST_CASE(
+    "back pressure: open extents that hold most of the quota are sealed") {
+    constexpr int SPACES = 10;
+    constexpr std::size_t PART = 40 * 1024;
+    HeldWriter held(
+        HeldOptions{.quota = 8 * EXTENT_BYTES, .value_bytes = EXTENT_BYTES});
+    for (int n = 0; n < SPACES; ++n) {
+        const engine::NamespaceId idle =
+            require_ns(*held.writer, put_spec(dstd::fmt<"idle-{}">(n), 0));
+        Batch part = held.writer->batch(idle, held.scope, 0);
+        const dstd::String value(PART, 'i');
+        part.put(view_of(dstd::String("part")), view_of(value));
+        commit_ok(*held.writer, std::move(part));
+    }
+    CHECK(held.disk.held() == 0);
+    REQUIRE(held.writer->commit(held.batch_of(0, 1)).has_value());
+    CHECK(held.disk.held() == 1);
+    held.start(held.commit_one(1, 1));
+    CHECK(wait_until([&] { return held.counters().waiters == 1; }));
+    CHECK(held.disk.held() == SPACES + 1);
+    held.finish();
+    REQUIRE(held.close().has_value());
+    CHECK(held.rows() == 2);
+}
+
+TEST_CASE("back pressure: a large batch gets its turn before a small one") {
+    constexpr int ROUNDS = 20;
+    // One worker, so the small commit of a round comes before the retry of the
+    // large one, which the same write wakes.
+    HeldWriter held(HeldOptions{
+        .quota = 4 * EXTENT_BYTES, .value_bytes = EXTENT_BYTES, .threads = 1});
+    REQUIRE(held.writer->commit(held.batch_of(0, 1)).has_value());
+    std::atomic<bool> large_ended{false};
+    auto large = [&]() -> coro::CoroTask<void> {
+        auto op = held.commit_one(1, 6);
+        co_await op;
+        large_ended.store(true);
+    };
+    held.start(large());
+    CHECK(wait_until([&] { return held.counters().waiters == 1; }));
+    std::atomic<int> went_first{0};
+    auto race = [&]() -> coro::CoroTask<void> {
+        for (int round = 0; round < ROUNDS; ++round) {
+            held.disk.end_one();
+            auto small = held.writer->commit(held.batch_of(2 + round, 1));
+            if (!small.has_value()) co_return;
+            went_first.fetch_add(1);
+            co_await coro::yield();
+        }
+    };
+    dftu_utils_test::ok(held.runtime.submit(race()).get());
+    CHECK(went_first.load() == 0);
+    held.finish();
+    CHECK(large_ended.load());
+    CHECK_FALSE(held.first_error().has_value());
+    REQUIRE(held.close().has_value());
+}
+
+TEST_CASE("back pressure: a large batch that gives up blocks nobody") {
+    HeldWriter held(
+        HeldOptions{.quota = 4 * EXTENT_BYTES, .value_bytes = EXTENT_BYTES});
+    REQUIRE(held.writer->commit(held.batch_of(0, 1)).has_value());
+    auto gives_up = [&]() -> coro::CoroTask<void> {
+        auto op = commit_retrying(*held.writer, held.batch_of(1, 6), 1);
+        auto done = co_await op;
+        CHECK_FALSE(done.has_value());
+    };
+    held.start(gives_up());
+    CHECK(wait_until([&] { return held.counters().waiters == 1; }));
+    held.start(held.commit_one(2, 5));
+    held.start(held.commit_one(3, 1));
+    CHECK(wait_until([&] { return held.counters().waiters == 3; }));
+    held.finish();
+    CHECK(held.committed.load() == 2);
+    CHECK_FALSE(held.first_error().has_value());
+    CHECK(held.counters().waiters == 0);
+    REQUIRE(held.close().has_value());
+    CHECK(held.rows() == 7);
+}
+
+namespace {
+
+/// A shutdown gives up on a wait after 2 s, and one that ends its waits is
+/// done in a few milliseconds.
+constexpr std::chrono::milliseconds PROMPT{1000};
+
+/// A runtime of a caller, apart from the one that the writer writes on.
+struct Caller {
+    /// Returns once a task of the runtime is in a wait.
+    void wait_parked() {
+        auto* pool = static_cast<ThreadPoolExecutor*>(runtime->executor());
+        CHECK(wait_until([&] { return pool->parked_waits() == 1; }));
+    }
+
+    /// Ends the runtime and frees it. Gives the time that took.
+    std::chrono::nanoseconds end() {
+        const auto start = dstd::steady_now();
+        runtime->shutdown();
+        const auto took = dstd::steady_now() - start;
+        runtime.reset();
+        return took;
+    }
+
+    dstd::UniquePtr<Runtime> runtime =
+        dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2}, false);
+};
+
+/// A writer with one batch in a write that the disk holds.
+struct OneHeldWrite : HeldWriter {
+    OneHeldWrite()
+        : HeldWriter(HeldOptions{.quota = 4 * EXTENT_BYTES,
+                                 .values = 1,
+                                 .value_bytes = EXTENT_BYTES}) {
+        REQUIRE(writer->commit(batch_of(0, 1)).has_value());
+        CHECK(disk.held() == 1);
+    }
+
+    /// The writer took no harm: it commits, flushes, closes and holds both
+    /// batches.
+    void check_whole() {
+        finish();
+        CHECK(counters().held == 0);
+        commit_ok(*writer, batch_of(1, 1));
+        dftu_utils_test::ok(runtime.submit(writer->flush()).get());
+        REQUIRE(close().has_value());
+        check_batches(2);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("back pressure: a commit that waits ends with its runtime") {
+    OneHeldWrite held;
+    Caller caller;
+    for (const std::size_t values : {std::size_t{4}, std::size_t{6}}) {
+        caller.runtime->submit(held.commit_one(2, values), "waits");
+    }
+    CHECK(wait_until([&] { return held.counters().waiters == 2; }));
+    CHECK(caller.end() < PROMPT);
+    CHECK(held.counters().waiters == 0);
+    CHECK(held.committed.load() == 0);
+    held.check_whole();
+    CHECK(held.committed.load() == 0);
+}
+
+TEST_CASE("back pressure: a flush that waits ends with its runtime") {
+    OneHeldWrite held;
+    Caller caller;
+    auto flushing = caller.runtime->submit(held.writer->flush());
+    caller.wait_parked();
+    CHECK(caller.end() < PROMPT);
+    auto flushed = flushing.get();
+    REQUIRE_FALSE(flushed.has_value());
+    CHECK(flushed.error().is(dstd::Condition::Cancelled));
+    held.check_whole();
+}
+
+TEST_CASE("back pressure: a close that waits ends with its runtime") {
+    OneHeldWrite held;
+    for (const bool prepare : {true, false}) {
+        CAPTURE(prepare);
+        Caller caller;
+        auto closing = caller.runtime->submit(
+            prepare ? held.writer->close_prepare() : held.writer->close());
+        caller.wait_parked();
+        CHECK(caller.end() < PROMPT);
+        auto closed = closing.get();
+        REQUIRE_FALSE(closed.has_value());
+        CHECK(closed.error().is(dstd::Condition::Cancelled));
+        CHECK_FALSE(engine::WriterTestHook::closed(*held.writer));
+    }
+    held.check_whole();
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("back pressure: a writer dropped after its close was stopped") {
+    auto held = dstd::make_unique<OneHeldWrite>();
+    const std::int64_t owned = engine::g_owned_copies.load();
+    Batch staged = held->writer->building_batch(held->space, held->scope, 7);
+    staged.put(view_of("k"), view_of("v"));
+    commit_ok(*held->writer, std::move(staged));
+    CHECK(engine::g_owned_copies.load() == owned + 1);
+    Caller caller;
+    auto discarding = caller.runtime->submit(held->writer->discard());
+    caller.wait_parked();
+    CHECK(caller.end() < PROMPT);
+    CHECK_FALSE(discarding.get().has_value());
+    // The drop waits for the write, which names the writer. It gives back the
+    // building copy first, so the count tells that it runs.
+    std::atomic<bool> dropped{false};
+    dstd::Thread dropper([&] {
+        held->writer.reset();
+        dropped.store(true);
+    });
+    CHECK(wait_until([&] { return engine::g_owned_copies.load() == owned; }));
+    CHECK_FALSE(dropped.load());
+    held->disk.let_go();
+    dropper.join();
+}
+#endif
+
+TEST_CASE("back pressure: a change that stops half way ends the writer") {
+    OneHeldWrite held;
+    Caller caller;
+    auto writing = caller.runtime->submit(held.writer->write_fenced(false));
+    caller.wait_parked();
+    CHECK(caller.end() < PROMPT);
+    CHECK_FALSE(writing.get().has_value());
+    held.finish();
+    // A later record would show the half of the change that was made.
+    CHECK_FALSE(held.writer->commit(held.batch_of(1, 1)).has_value());
+    CHECK_FALSE(held.close().has_value());
+}
+
+TEST_CASE("back pressure: a close that waits for the committer ends too") {
+    OneHeldWrite held;
+    held.finish();
+    // The committer task cannot run while every worker is taken.
+    const int workers = static_cast<int>(held.runtime.threads());
+    std::atomic<int> taken{0};
+    std::atomic<bool> go{false};
+    for (int i = 0; i < workers; ++i) held.start(hold_worker(&taken, &go));
+    CHECK(wait_until([&] { return taken.load() == workers; }));
+    Caller caller;
+    auto closing = caller.runtime->submit(held.writer->close_records());
+    caller.wait_parked();
+    CHECK(caller.end() < PROMPT);
+    auto closed = closing.get();
+    REQUIRE_FALSE(closed.has_value());
+    CHECK(closed.error().is(dstd::Condition::Cancelled));
+    go.store(true);
+    held.finish();
+    held.writer.reset();
+    held.check_batches(1);
+}
+
+TEST_CASE("back pressure: a destroyed frame that waits is not resumed") {
+    OneHeldWrite held;
+    {
+        REQUIRE(is_busy(held.writer->commit(held.batch_of(1, 6)).error()));
+        auto space = held.writer->space();
+        space.handle().resume();
+        CHECK_FALSE(space.done());
+        CHECK(held.counters().waiters == 1);
+    }
+    CHECK(held.counters().waiters == 0);
+    held.check_whole();
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -1163,15 +1869,7 @@ TEST_CASE("back pressure: bytes that a holder must first give back are taken") {
         std::size_t reclaimable() const override { return 32 << 20; }
         std::size_t reclaim(std::size_t) override { return 0; }
     };
-    struct Budget {
-        explicit Budget(std::size_t bytes) {
-            memory::Config config;
-            config.budget = bytes;
-            memory::configure(config);
-        }
-        ~Budget() { memory::configure(memory::Config{}); }
-    };
-    const Budget budget(std::size_t{64} << 20);
+    const ProcessBudget budget(SMALL_BUDGET);
     memory::PoolHandle holds = child_pool("holding", 0);
     memory::PoolHandle pool = child_pool("asking extents", 0);
     REQUIRE(static_cast<bool>(holds));
@@ -1340,7 +2038,6 @@ TEST_CASE("back pressure: a commit past the hard cap changes nothing") {
 
 TEST_CASE("back pressure: two rooms and a writer stay under their pool") {
     constexpr std::uint64_t QUOTA = 8 * EXTENT_BYTES;
-    constexpr std::size_t MIB = std::size_t{1} << 20;
     constexpr std::size_t ROOM = 64 * MIB;
     constexpr std::size_t STATE = 40 * MIB;
     constexpr std::size_t ROOMS = 2;

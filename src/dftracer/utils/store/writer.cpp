@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/varint.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_size.h>
@@ -55,16 +56,14 @@ dstd::Unexpected<dstd::Error> closed_error() {
         dstd::Error(WriterErrc::Closed, "store: the writer is closed"));
 }
 
-/// The bytes one writer may hold in extents when the caller names no quota: the
-/// commits of four executor threads, counted in extents of the default size at
-/// least, so a shrunk test extent size does not shrink the bound.
-std::uint64_t default_extent_quota(coro::Executor& executor,
-                                   std::uint32_t extent_size) {
-    const std::uint64_t threads =
-        std::max<std::uint64_t>(executor.concurrency(), 1);
-    const std::uint64_t unit = std::max<std::uint64_t>(
-        extent_size, common::constants::store::STORE_DEFAULT_EXTENT_BYTES);
-    return std::max<std::uint64_t>(16, 4 * threads) * unit;
+dstd::Unexpected<dstd::Error> stopped_error() {
+    return dstd::Unexpected<dstd::Error>(
+        dstd::Error(WriterErrc::Stopped,
+                    "store: the runtime of the task ended while it waited"));
+}
+
+bool was_stopped(const dstd::Expected<void, dstd::Error>& waited) {
+    return !waited && waited.error().is_code(WriterErrc::Stopped);
 }
 
 std::size_t encoded_entry_size(std::size_t key_size, std::uint64_t value_size) {
@@ -181,6 +180,22 @@ std::atomic<WriterTestHook::SpaceSealedFn>& space_sealed_hook() {
 
 }  // namespace
 
+std::uint64_t default_extent_quota(std::uint32_t extent_size,
+                                   std::size_t threads) {
+    constexpr std::uint64_t UNIT =
+        common::constants::store::STORE_DEFAULT_EXTENT_BYTES;
+    constexpr std::uint64_t EXTENTS =
+        common::constants::store::STORE_WRITER_EXTENTS;
+    const std::uint64_t most =
+        std::max<std::uint64_t>(
+            EXTENTS, common::constants::store::STORE_WRITER_EXTENTS_PER_THREAD *
+                         threads) *
+        std::max<std::uint64_t>(extent_size, UNIT);
+    return std::clamp(memory::resolve_spill_budget(0) /
+                          common::constants::store::STORE_WRITER_BUDGET_SHARE,
+                      EXTENTS * UNIT, most);
+}
+
 void Writer::latch(const dstd::Error& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!latched_error_) latched_error_ = error;
@@ -266,25 +281,26 @@ void Writer::land(std::uint64_t number) {
     for (const auto& event : wake) event->set();
 }
 
-coro::CoroTask<void> Writer::wait_landed() {
+coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::wait_landed() {
     LandWait wait;
     wait.through = UINT64_MAX;
     auto waiting = wait_for(std::move(wait));
-    co_await waiting;
+    co_return co_await waiting;
 }
 
-coro::CoroTask<void> Writer::wait_admitted() {
+coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::wait_admitted() {
     LandWait wait;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (admitted_numbers_.empty()) co_return;
+        if (admitted_numbers_.empty()) co_return {};
         wait.through = admit_number_;
     }
     auto waiting = wait_for(std::move(wait));
-    co_await waiting;
+    co_return co_await waiting;
 }
 
-coro::CoroTask<void> Writer::wait_for(LandWait wait) {
+coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::wait_for(
+    LandWait wait) {
     dstd::SharedPtr<coro::AsyncEvent> event;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -294,7 +310,7 @@ coro::CoroTask<void> Writer::wait_for(LandWait wait) {
             land_waits_.push_back(std::move(wait));
         }
     }
-    if (!event) co_return;
+    if (!event) co_return {};
 #if DFTRACER_UTILS_TEST_PROBES
     if (auto* probe = g_land_wait_probe.load(std::memory_order_acquire)) {
         probe();
@@ -302,8 +318,10 @@ coro::CoroTask<void> Writer::wait_for(LandWait wait) {
 #endif
     // A named awaitable: GCC 12.1 destroys a co_await temporary that has a
     // non-trivial destructor twice.
-    auto waiting = event->wait();
-    co_await waiting;
+    auto waiting = event->wait_shielded();
+    const bool landed = co_await waiting;
+    if (!landed) co_return stopped_error();
+    co_return {};
 }
 
 void Writer::settle_floor_locked(std::uint32_t namespace_id,
@@ -434,7 +452,8 @@ dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
                 dstd::Condition::InvalidArgument, "extent quota is zero"));
         }
     } else {
-        extent_quota = default_extent_quota(executor, extent_size);
+        extent_quota =
+            default_extent_quota(extent_size, executor.concurrency());
     }
 
     // Charged to the current pool, so a caller that builds a writer inside its
@@ -508,8 +527,10 @@ Writer::~Writer() {
     if (!closed_.load(std::memory_order_acquire)) {
         // A writer dropped without close has no caller to report to.
         extents_.seal_all().discard();
-        extents_.wait_idle().discard();
     }
+    // Also after a close or a discard whose runtime ended: a write in flight
+    // names this writer.
+    extents_.wait_idle().discard();
 }
 
 DataFileWriter& WriterTestHook::file(Writer& writer) { return writer.file_; }
@@ -525,6 +546,10 @@ WriterExtentsCounters WriterTestHook::extents(const Writer& writer) {
 bool WriterTestHook::locked(const Writer& writer) {
     std::unique_lock<std::mutex> lock(writer.mutex_, std::try_to_lock);
     return !lock.owns_lock();
+}
+
+bool WriterTestHook::closed(const Writer& writer) {
+    return writer.closed_.load(std::memory_order_acquire);
 }
 
 std::size_t WriterTestHook::scopes(const Writer& writer) {
@@ -1130,7 +1155,7 @@ dstd::Expected<void, dstd::Error> Writer::group_error(
 }
 
 dstd::Expected<void, dstd::Error> Writer::build_group(
-    dstd::Span<const Batch> group, PreparedGroup& out) {
+    dstd::Span<const Batch> group, PreparedGroup& out, ByteClaim* claim) {
     if (closed_.load(std::memory_order_acquire)) return closed_error();
     if (auto refused = group_error(group); !refused) return refused;
     if (group.empty()) return {};
@@ -1165,7 +1190,7 @@ dstd::Expected<void, dstd::Error> Writer::build_group(
 
     // Charged before the seal places big values and before any id is
     // assigned, so a Busy or OverCap commit changes no writer state.
-    const WriterExtents::Take took = extent_bytes_.take(charged);
+    const WriterExtents::Take took = extent_bytes_.take(charged, claim);
     if (took == WriterExtents::Take::Busy) return busy_error();
     if (took == WriterExtents::Take::OverCap) {
         return dstd::Unexpected<dstd::Error>(
@@ -1346,12 +1371,12 @@ dstd::Optional<NamespaceSpec> Writer::spec_when_no_copy(
 
 dstd::Expected<void, dstd::Error> Writer::commit_group(
     dstd::Span<Batch> group, PlainCopy mode,
-    dstd::Span<const std::uint64_t> floors) {
+    dstd::Span<const std::uint64_t> floors, ByteClaim* claim) {
     // The admission of the big values lasts until the rest of the group is
     // in an extent, so a close that comes between waits for all of it.
     PreparedGroup built;
     const dstd::Span<const Batch> batches(group.data(), group.size());
-    auto done = build_group(batches, built);
+    auto done = build_group(batches, built, claim);
     if (!done || group.empty()) return done;
 #if DFTRACER_UTILS_TEST_PROBES
     if (built.admission_ != 0) {
@@ -1364,9 +1389,9 @@ dstd::Expected<void, dstd::Error> Writer::commit_group(
 }
 
 dstd::Expected<Writer::PreparedGroup, dstd::Error> Writer::prepare_group(
-    dstd::Span<const Batch> group) {
+    dstd::Span<const Batch> group, ByteClaim* claim) {
     PreparedGroup built;
-    auto done = build_group(group, built);
+    auto done = build_group(group, built, claim);
     if (!done) return dstd::Unexpected<dstd::Error>(done.error());
     // The caller settles the writer before it commits the group, and that
     // waits for every admission.
@@ -1536,46 +1561,53 @@ dstd::Expected<void, dstd::Error> Writer::commit_built(
     // A waiter needs a release. A write in flight brings one. With none in
     // flight, this append's extent must be sealed or the waiter waits forever.
     // Sealing only then keeps extents full under steady back pressure.
-    if (extent_bytes_.waiting() && !extents_.writing()) {
+    if (extent_bytes_.waiting() && should_seal()) {
         latch_failure(extents_.seal_all()).discard();
     }
     return {};
+}
+
+bool Writer::should_seal() {
+    return !extents_.writing() ||
+           extents_.open_bytes() > extent_bytes_.quota() / 2;
 }
 
 dstd::Unexpected<dstd::Error> Writer::busy_error() {
     // With no write in flight, the held bytes sit in open extents nobody
     // writes: seal them, so threads that all hold a partial batch cannot
     // deadlock. With a write in flight its completion frees bytes, and a seal
-    // would only write a partial extent.
-    if (!extents_.writing()) {
+    // would only write a partial extent, unless open extents hold most bytes.
+    if (should_seal()) {
         auto sealed = latch_failure(extents_.seal_all());
         if (!sealed) return dstd::Unexpected<dstd::Error>(sealed.error());
     }
     return dstd::Unexpected<dstd::Error>(dstd::Error(WriterErrc::Busy));
 }
 
-coro::CoroTask<void> Writer::space() {
-    dstd::Optional<dstd::Error> latched_error = latched();
-    if (latched_error) {
-        extent_bytes_.latch();
-        co_return;
+coro::CoroTask<void> Writer::space(const ByteClaim* claim) {
+    for (;;) {
+        if (latched()) {
+            extent_bytes_.latch();
+            co_return;
+        }
+        if (closed_.load(std::memory_order_acquire) || committer_.failed()) {
+            co_return;
+        }
+        // Announced before the check, so the release this waits for comes
+        // either from a write in flight or from the seal here.
+        WriterExtents::WaitAnnounce announce(extent_bytes_, claim);
+        if (should_seal()) {
+            if (!latch_failure(extents_.seal_all())) co_return;
+        }
+        if (auto* hook = space_sealed_hook().load(std::memory_order_acquire)) {
+            hook(*this);
+        }
+        coro::AsyncEvent* released = announce.event();
+        if (released == nullptr) co_return;
+        auto wait = released->wait();
+        co_await wait;
+        if (claim == nullptr || !claim->in_line()) co_return;
     }
-    if (closed_.load(std::memory_order_acquire) || committer_.failed() ||
-        extent_bytes_.latched()) {
-        co_return;
-    }
-    // Announced before the check, so the release this waits for comes either
-    // from a write in flight or from the seal here.
-    WriterExtents::WaitAnnounce announce(extent_bytes_);
-    if (!extents_.writing()) {
-        if (!latch_failure(extents_.seal_all())) co_return;
-    }
-    if (auto* hook = space_sealed_hook().load(std::memory_order_acquire)) {
-        hook(*this);
-    }
-    auto wait = extent_bytes_.wait_release(announce.epoch());
-    co_await wait;
-    co_return;
 }
 
 dstd::Expected<void, dstd::Error> Writer::fail(NamespaceId namespace_id,
@@ -1726,17 +1758,24 @@ dstd::Expected<bool, dstd::Error> Writer::erase(
     return true;
 }
 
+coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::wait_written() {
+    const bool idle = co_await extents_.wait_idle_async();
+    if (!idle) co_return stopped_error();
+    if (!extents_.failed()) co_return {};
+    co_return latch_failure(dstd::Unexpected<dstd::Error>(extents_.error()));
+}
+
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::write_extents() {
     auto open = not_ended();
     if (!open) co_return open;
     // A batch admitted before this call appends before the seal, so the
     // seal covers every batch whose commit returned before it.
     auto admitted = wait_admitted();
-    co_await admitted;
+    auto landed = co_await admitted;
+    if (!landed) co_return landed;
     auto sealed = latch_failure(extents_.seal_all());
     if (!sealed) co_return sealed;
-    auto idle = co_await extents_.wait_idle_async();
-    co_return latch_failure(std::move(idle));
+    co_return co_await wait_written();
 }
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::flush() {
@@ -1748,16 +1787,21 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::flush() {
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::write_fenced(
     bool building) {
-    auto open = not_ended();
-    if (!open) co_return open;
+    auto done = not_ended();
+    if (!done) co_return done;
     if (building) {
         auto admitted = wait_admitted();
-        co_await admitted;
-        auto sealed = latch_failure(extents_.seal_lanes(BUILDING_LANE));
-        if (!sealed) co_return sealed;
+        done = co_await admitted;
+        if (done) done = latch_failure(extents_.seal_lanes(BUILDING_LANE));
     }
-    auto idle = co_await extents_.wait_idle_async();
-    co_return latch_failure(std::move(idle));
+    if (done) {
+        auto writing = wait_written();
+        done = co_await writing;
+    }
+    if (!was_stopped(done)) co_return done;
+    co_return latch_failure(dstd::Unexpected<dstd::Error>(
+        dstd::Error(dstd::Condition::Cancelled,
+                    "store: the runtime of a change ended before its record")));
 }
 
 dstd::Expected<void, dstd::Error> Writer::record_fenced(
@@ -1796,6 +1840,8 @@ dstd::Expected<void, dstd::Error> Writer::sync_recorded() {
 coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::close() {
     auto recording = close_records();
     auto recorded = co_await recording;
+    // The writer is open again.
+    if (was_stopped(recorded)) co_return recorded;
     dstd::Expected<void, dstd::Error> file_closed;
     {
         coro::BlockingRegion blocking;
@@ -1819,12 +1865,15 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::close_prepare() {
     if (was_closed) co_return status();
     // A batch admitted before the flag appends before the seal below.
     auto landing = wait_landed();
-    co_await landing;
-    auto sealed = latch_failure(extents_.seal_all());
-    if (!sealed) co_return sealed;
-    auto waited = co_await extents_.wait_idle_async();
-    auto idle = latch_failure(std::move(waited));
-    if (!idle) co_return idle;
+    auto written = co_await landing;
+    if (written) {
+        if (auto sealed = latch_failure(extents_.seal_all()); !sealed)
+            co_return sealed;
+        auto writing = wait_written();
+        written = co_await writing;
+    }
+    if (was_stopped(written)) reopen();
+    if (!written) co_return written;
 #if DFTRACER_UTILS_TEST_PROBES
     if (auto* probe = g_close_sync_probe.load(std::memory_order_acquire)) {
         probe();
@@ -1874,12 +1923,19 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::close_records(
         ended_.store(true, std::memory_order_release);
         // A batch admitted before the flag appends before the seal below.
         auto landing = wait_landed();
-        co_await landing;
-        auto sealed = latch_failure(extents_.seal_all());
-        if (!sealed) first = sealed.error();
-        auto waited = co_await extents_.wait_idle_async();
-        auto idle = latch_failure(std::move(waited));
-        if (!idle && !first) first = idle.error();
+        auto written = co_await landing;
+        if (written) {
+            auto sealed = latch_failure(extents_.seal_all());
+            if (!sealed) first = sealed.error();
+            auto writing = wait_written();
+            written = co_await writing;
+        }
+        if (was_stopped(written)) {
+            ended_.store(false, std::memory_order_release);
+            reopen();
+            co_return written;
+        }
+        if (!written && !first) first = written.error();
     }
     dstd::Expected<void, dstd::Error> committed;
     {
@@ -1930,13 +1986,13 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> Writer::discard() {
     }
     if (was_ended) co_return dstd::Expected<void, dstd::Error>{};
     auto landing = wait_landed();
-    co_await landing;
-    // The writes in flight end here, so no completion outlives the writer.
-    // Nothing is recorded: the records still queued are freed with the
-    // committer.
+    auto landed = co_await landing;
+    if (!landed) co_return landed;
+    // The writes in flight end here, so the data file can close. Nothing is
+    // recorded: the records still queued are freed with the committer.
     extents_.seal_all().discard();
-    auto idle = co_await extents_.wait_idle_async();
-    idle.discard();
+    auto written = co_await wait_written();
+    if (was_stopped(written)) co_return written;
     auto stopped = co_await committer_.stop();
     stopped.discard();
     {

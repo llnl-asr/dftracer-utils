@@ -355,20 +355,6 @@ struct ChildFailure {
     ::_exit(1);
 }
 
-coro::CoroTask<dstd::Expected<void, dstd::Error>> commit_retrying(
-    engine::Writer& writer, Batch batch, int attempts) {
-    for (int attempt = 0; attempt < attempts; ++attempt) {
-        auto committed = writer.commit(std::move(batch));
-        if (committed.has_value() ||
-            !committed.error().is_code(engine::WriterErrc::Busy)) {
-            co_return committed;
-        }
-        co_await writer.space();
-    }
-    co_return dstd::Unexpected<dstd::Error>(
-        dstd::Error(engine::WriterErrc::Busy, "the writer made no progress"));
-}
-
 /// Commits @p entries, retrying while the writer is busy. When that fails,
 /// notes "<what>: <error>" in @p failure and gives false.
 coro::CoroTask<bool> commit_noted(engine::Writer& writer, Batch entries,

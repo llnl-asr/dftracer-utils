@@ -111,6 +111,7 @@ using store::Batch;
 using store::NamespaceSpec;
 using store::ScopeKey;
 using store::engine::NamespaceId;
+using store::engine::PlainCopy;
 using store::engine::Snapshot;
 using store::engine::Writer;
 using store::engine::WriterErrc;
@@ -722,18 +723,21 @@ std::uint64_t scope_rows(const Workload& workload, std::uint64_t slot) {
            workload.keys_per_batch;
 }
 
-/// The commit of one batch with the retry the writer documents: the bytes of
-/// earlier commits are written, then the same batch commits again (a Busy
-/// commit left it whole).
+/// The commit of one batch, tried again while it is Busy.
 coro::CoroTask<bool> commit_retrying(Writer& writer, Batch batch,
                                      int attempts) {
-    for (int attempt = 0; attempt < attempts; ++attempt) {
-        auto committed = writer.commit(std::move(batch));
-        if (committed.has_value()) co_return true;
-        if (!committed.error().is_code(WriterErrc::Busy)) co_return false;
-        co_await writer.space();
-    }
-    co_return false;
+    const auto commit =
+        [&](Writer::ByteClaim* claim) -> dstd::Expected<void, dstd::Error> {
+        if (attempts-- == 0) {
+            return dstd::Unexpected<dstd::Error>(dstd::Error(
+                dstd::Condition::Timeout, "the writer made no progress"));
+        }
+        return writer.commit(std::move(batch), PlainCopy::JoinOrStart, 0,
+                             claim);
+    };
+    auto committing = writer.retry_busy(commit);
+    auto committed = co_await committing;
+    co_return committed.has_value();
 }
 
 struct WriteRow {

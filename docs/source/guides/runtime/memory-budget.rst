@@ -141,6 +141,21 @@ Set the variable on a fast local disk. On an HPC node ``/tmp`` is often a
 tmpfs held in RAM, so spilling there only moves the data from one part of
 memory to another and gives no relief.
 
+.. _process-budget:
+
+Budget of a job and of the process
+----------------------------------
+
+A ``memory_budget`` that a program sets on a view, a plan or an index build bounds that job.
+Parts that jobs share follow the budget of the process: ``DFTRACER_UTILS_MEM_BUDGET``, else about one third of available memory.
+One such part is the writer of the index store.
+It holds at most a quarter of that budget in writes that did not end, and never less than 16 MiB.
+So a library caller that wants a small process sets both.
+
+``--memory-budget`` of a command line tool sets both at once and wins over ``DFTRACER_UTILS_MEM_BUDGET``.
+Below 64 MB it still bounds the job, and the process gets 64 MB.
+With ``dftracer_view --no-spill`` it has no effect.
+
 Operations on a frame in memory
 -------------------------------
 

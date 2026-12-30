@@ -722,11 +722,10 @@ TEST_SUITE("index store snapshot") {
                 const dstd::String bytes = value(i);
                 batch.put(view_of(key), view_of(bytes));
             }
-            auto committed = writer->commit(std::move(batch));
-            REQUIRE_MESSAGE(
-                committed.has_value(),
-                (committed ? dstd::String()
-                           : dstd::String(committed.error().message())));
+            dftu_utils_test::ok(
+                store_runtime()
+                    .submit(commit_retrying(*writer, std::move(batch), 1000))
+                    .get());
             first += count;
         }
         flush_ok(*writer);

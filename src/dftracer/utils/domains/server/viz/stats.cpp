@@ -4,7 +4,8 @@
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
-#include <dftracer/utils/duql/evaluator.h>
+#include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/schema.h>
 
 namespace dftracer::utils::domains::server {
@@ -359,28 +360,30 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // Whole-run enclosers that opened before the scan-back window. The scan's
     // query filter did not see these, so re-apply it per event.
     if (s) {
-        dftracer::utils::json::RecordParser lp;
+        const auto fallback = index.record_schema().args_fallback
+                                  ? duql::ArgsFallback::On
+                                  : duql::ArgsFallback::Off;
+        json::Document document;
         for (const auto& sp : s->long_events) {
             // The scan covers the starts from `event_begin` on.
             if (!long_event_in(sp, begin, event_begin, 0)) continue;
-            auto pr = lp.parse(simdjson::padded_string(sp.json));
-            if (pr.error()) pr = json::parse_refused(lp, sp.json);
-            if (pr.error() || !pr.value_unsafe().is_object()) continue;
-            auto root = pr.value_unsafe();
-            // A path record's own fields are the event's args.
-            if (view.query &&
-                !duql::evaluate(
-                    duql::detail::QueryAccess::root(*view.query),
-                    json::JsonValue(fields.by_path ? root["args"].value_unsafe()
-                                                   : root)))
-                continue;
-            const double ts = json_number(root["ts"].value_unsafe());
-            const double dur = json_number(root["dur"].value_unsafe());
-            const double lo = std::max(begin, ts);
-            const double hi = std::min(end, ts + dur);
+            auto root = document.parse(sp.json);
+            if (!root) continue;
+            if (view.query) {
+                // A path record's own fields are the event's args.
+                const auto own =
+                    fields.by_path ? root->find("args") : dstd::nullopt;
+                if (fields.by_path && !own) continue;
+                if (!view.query->matches(own ? *own : *root, fallback))
+                    continue;
+            }
+            EventScalars span;
+            if (!parse_event_scalars(*root, span)) continue;
+            const double lo = std::max(begin, span.ts);
+            const double hi = std::min(end, span.ts + span.dur);
             if (hi <= lo) continue;
-            auto& a = by_key[extract_group_value(root, gcol)];
-            a.add(1.0, hi - lo, dur, dur);
+            auto& a = by_key[extract_group_value(*root, gcol)];
+            a.add(1.0, hi - lo, span.dur, span.dur);
             a.mark(lo, hi, begin, cov_bw);
         }
     }

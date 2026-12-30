@@ -29,12 +29,14 @@ struct Buffer {
     std::size_t size = 0;
     std::size_t capacity = 0;
 
-    static Buffer with_capacity(std::size_t n);
+    /// OutOfMemory when the memory is refused.
+    static dstd::Result<Buffer> with_capacity(std::size_t n);
     const char* text() const {
         return reinterpret_cast<const char*>(data.get());
     }
-    /// Grows to hold `n` bytes, keeping the first `size` bytes.
-    void reserve(std::size_t n);
+    /// Grows to hold `n` bytes, keeping the first `size` bytes. An
+    /// OutOfMemory error leaves the buffer as it was.
+    dstd::Result<void> reserve(std::size_t n);
     /// Zeroes the @ref PADDING bytes after `size`, which simdjson may read.
     void seal();
 };

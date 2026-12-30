@@ -10,6 +10,7 @@
 #include <memory/fresh_process.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -210,6 +211,80 @@ TEST_CASE("an error whose text cannot be stored names its condition") {
     const auto child =
         fresh_process::run("errors with no room for their text", 60000);
     CHECK_MESSAGE(child.ok(), child.output);
+}
+
+namespace {
+
+// Longer than the text a string or an error keeps in itself, and short enough
+// for the room that is kept back.
+constexpr std::size_t SHORT_TEXT = 500;
+
+// Takes the free blocks a short text could use. They stay held.
+void take_free_blocks() {
+    for (std::size_t size = 16; size <= 2048; size += 16)
+        while (memory::detail::try_allocate(size, 8) != nullptr) {
+        }
+}
+
+// Runs `test_case` on each heap, plain and in the debug mode.
+void check_on_each_heap(dstd::StringView test_case) {
+    for (const char* backend : {"page_heap", "system"}) {
+        for (const char* debug : {"0", "1"}) {
+            CAPTURE(backend);
+            CAPTURE(debug);
+            ::setenv("DFTRACER_UTILS_MEMORY_BACKEND", backend, 1);
+            ::setenv("DFTRACER_UTILS_MEMORY_DEBUG", debug, 1);
+            ::setenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK", "0", 1);
+            CHECK(fresh_process::run(test_case, 60000).ok());
+            ::unsetenv("DFTRACER_UTILS_MEMORY_BACKEND");
+            ::unsetenv("DFTRACER_UTILS_MEMORY_DEBUG");
+            ::unsetenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK");
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("a short error with no memory left at all" * doctest::skip()) {
+    fresh_process::announce();
+    const dstd::String text(SHORT_TEXT, 'x');
+    // More than the hard limit that comes next.
+    const dstd::String held(std::size_t{64} << 20, 'x');
+    dstd::Error stated;
+    {
+        memory::Config config;
+        config.hard_cap = std::size_t{1} << 20;
+        memory::configure(config);
+        take_free_blocks();
+        stated = dstd::Error{TestError::NotFound, text};
+        config.hard_cap = memory::NO_HARD_CAP;
+        memory::configure(config);
+    }
+    CHECK(stated.message() == "NOT_FOUND");
+    CHECK(held.size() == std::size_t{64} << 20);
+}
+
+TEST_CASE("a short error text that finds no memory is lost") {
+    check_on_each_heap("a short error with no memory left at all");
+}
+
+TEST_CASE("a short error with only the kept room left" * doctest::skip()) {
+    fresh_process::announce();
+    const dstd::String text(SHORT_TEXT, 'x');
+    dstd::Error stated;
+    void* block = nullptr;
+    {
+        const FallibleRefused refused(std::size_t{16} << 20);
+        take_free_blocks();
+        stated = dstd::Error{TestError::NotFound, text};
+        block = memory::detail::allocate(SHORT_TEXT, 8);
+    }
+    CHECK(stated.message() == text);
+    memory::detail::deallocate(block);
+}
+
+TEST_CASE("a short error text takes the room that is kept back") {
+    check_on_each_heap("a short error with only the kept room left");
 }
 
 TEST_CASE("an attachment goes with the last copy of its error") {

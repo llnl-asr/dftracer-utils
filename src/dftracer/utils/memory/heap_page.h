@@ -75,6 +75,8 @@ void* page_allocate_to(std::size_t size, std::size_t align, std::uint16_t pool);
 /// Like page_allocate and page_allocate_to, but null when the memory is not
 /// available. The others end the process.
 void* page_try_allocate(std::size_t size, std::size_t align);
+/// Like page_try_allocate within the hard cap, not the fallible one.
+void* page_try_allocate_kept(std::size_t size, std::size_t align);
 void* page_try_allocate_to(std::size_t size, std::size_t align,
                            std::uint16_t pool);
 void page_deallocate(void* p) noexcept;

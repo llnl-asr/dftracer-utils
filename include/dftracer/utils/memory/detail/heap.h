@@ -58,6 +58,15 @@ void* allocate_at(std::size_t size, std::size_t align, Pool& pool, void* site);
  */
 void* try_allocate(std::size_t size, std::size_t align) noexcept;
 
+/// A block of over 1 MiB can take 1 / LARGE_BLOCK_STEPS more than its size, as
+/// its class rounds it up.
+inline constexpr std::size_t LARGE_BLOCK_STEPS = 8;
+
+/// Like try_allocate(), but it may take the room the hard cap keeps back for
+/// allocate(). For a small block that is worth that room, such as the text of
+/// an error, when its caller can go on without it.
+void* try_allocate_kept(std::size_t size, std::size_t align) noexcept;
+
 /// Like try_allocate(size, align) and charged to @p pool and @p site as
 /// allocate_at() does.
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,

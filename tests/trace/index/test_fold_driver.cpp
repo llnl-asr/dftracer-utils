@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
@@ -65,7 +66,7 @@ TEST_SUITE("IndexFoldDriver") {
     // The carried line and another long line share a piece, but the parser
     // reads one line at a time: it grows to the longer of them, not to both.
     TEST_CASE("a carried line and a long line need the room of the longer") {
-        using trace::index::build::dom_parser_bytes;
+        using json::dom_parser_bytes;
         using trace::index::build::ParseGate;
         constexpr std::size_t CARRIED = std::size_t{2} << 20;
         constexpr std::size_t OTHER = std::size_t{896} << 10;

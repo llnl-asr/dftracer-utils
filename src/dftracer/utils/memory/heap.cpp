@@ -155,20 +155,22 @@ Dispatch dispatch() noexcept {
 
 // The page heap and system paths below are tail calls, so they run without a
 // frame of their own and keep the return address of the public entry as the
-// site.
-template <bool Fatal>
+// site. Kept allocations may take the room the cap keeps back.
+template <bool Fatal, bool Kept = Fatal>
 [[gnu::noinline]] void* allocate_other(std::size_t size, std::size_t align,
                                        void* site) {
     switch (dispatch()) {
         case Dispatch::PageHeap:
             if constexpr (Fatal) return page_allocate(size, align);
+            if constexpr (Kept) return page_try_allocate_kept(size, align);
             return page_try_allocate(size, align);
         case Dispatch::System:
             if constexpr (Fatal) return system_allocate(size, align);
+            if constexpr (Kept) return system_try_allocate_kept(size, align);
             return system_try_allocate(size, align);
         case Dispatch::DebugPageHeap:
         case Dispatch::DebugSystem: {
-            void* p = debug_allocate(size, align, site);
+            void* p = debug_allocate(size, align, site, Kept);
             if constexpr (Fatal) {
                 if (p == nullptr) out_of_memory(size);
             }
@@ -564,6 +566,11 @@ void* allocate(std::size_t size, std::size_t align, Pool& pool) {
 
 void* try_allocate(std::size_t size, std::size_t align) noexcept {
     return allocate_other<false>(size, align, __builtin_return_address(0));
+}
+
+void* try_allocate_kept(std::size_t size, std::size_t align) noexcept {
+    return allocate_other<false, true>(size, align,
+                                       __builtin_return_address(0));
 }
 
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,

@@ -116,7 +116,9 @@ std::uint64_t run_pgzip(dftracer::utils::dstd::StringView data,
             std::size_t off = i * CHUNK;
             std::size_t len = std::min(CHUNK, data.size() - off);
             dftracer::utils::dstd::String chunk(data.data() + off, len);
-            c.compress_member_into(scratch, chunk.data(), chunk.size());
+            require_ok(
+                c.compress_member_into(scratch, chunk.data(), chunk.size()),
+                "compress_member_into");
             dftracer::utils::dstd::String res(
                 reinterpret_cast<const char*>(scratch.data()), scratch.size());
             {

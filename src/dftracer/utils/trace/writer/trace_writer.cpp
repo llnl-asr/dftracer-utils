@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/trace/writer/trace_writer.h>
 
@@ -43,6 +44,21 @@ void write_value(json::Writer& w, const ArgValue& v) {
 
 void write_id(json::Writer& w, const RecordExtras& extras) {
     if (extras.has_id) w.member("id", extras.id);
+}
+
+constexpr dstd::StringView STEP = "trace writer, lines";
+
+// No fewer bytes than the line of a record takes.
+std::size_t record_bound(dstd::StringView name, dstd::StringView cat,
+                         Args args) {
+    std::size_t text = name.size() + cat.size();
+    for (const Arg& a : args) {
+        text += a.key.size();
+        if (a.value.kind == ArgValue::Kind::String ||
+            a.value.kind == ArgValue::Kind::Raw)
+            text += a.value.s.size();
+    }
+    return FRAME_BYTES + args.size() * NUMBER_BYTES + text * ESCAPED_BYTE;
 }
 
 void write_type(json::Writer& w, const RecordExtras& extras) {
@@ -109,13 +125,26 @@ dstd::Result<void> TraceWriter::drain() {
     return {};
 }
 
-dstd::Result<void> TraceWriter::begin_line() {
+// Room for `bytes` more in the buffer. A writer that lost lines removes its
+// file.
+dstd::Result<void> TraceWriter::make_room(std::size_t bytes) {
+    auto grown = dstd::grow(buf_, bytes, STEP);
+    if (grown) return {};
+    error_ = writer_->abort(grown.error());
+    return *error_;
+}
+
+dstd::Result<void> TraceWriter::begin_line(dstd::StringView name,
+                                           dstd::StringView cat, Args args) {
     if (error_) return *error_;
     if (closed_)
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   "trace writer is closed");
-    if (needs_drain()) return drain();
-    return {};
+    if (needs_drain()) {
+        if (auto drained = drain(); !drained) return drained;
+    }
+    if (!dstd::has_hard_limit()) return {};
+    return make_room(record_bound(name, cat, args));
 }
 
 void format_event(dstd::String& out, dstd::StringView name,
@@ -203,7 +232,7 @@ dstd::Result<void> TraceWriter::write_event(dstd::StringView name,
                                             std::uint64_t pid,
                                             std::uint64_t tid, Args args,
                                             RecordExtras extras) {
-    if (auto begun = begin_line(); !begun) return begun.error();
+    if (auto begun = begin_line(name, cat, args); !begun) return begun.error();
     format_event(buf_, name, cat, ts, dur, pid, tid, args, extras);
     return {};
 }
@@ -211,7 +240,7 @@ dstd::Result<void> TraceWriter::write_event(dstd::StringView name,
 dstd::Result<void> TraceWriter::write_counter(
     dstd::StringView name, dstd::StringView cat, std::uint64_t ts,
     std::uint64_t pid, std::uint64_t tid, Args args, RecordExtras extras) {
-    if (auto begun = begin_line(); !begun) return begun.error();
+    if (auto begun = begin_line(name, cat, args); !begun) return begun.error();
     format_counter(buf_, name, cat, ts, pid, tid, args, extras);
     return {};
 }
@@ -219,7 +248,7 @@ dstd::Result<void> TraceWriter::write_counter(
 dstd::Result<void> TraceWriter::write_aggregated(
     dstd::StringView name, dstd::StringView cat, std::uint64_t ts,
     std::uint64_t pid, std::uint64_t tid, Args args, RecordExtras extras) {
-    if (auto begun = begin_line(); !begun) return begun.error();
+    if (auto begun = begin_line(name, cat, args); !begun) return begun.error();
     format_aggregated(buf_, name, cat, ts, pid, tid, args, extras);
     return {};
 }
@@ -228,7 +257,7 @@ dstd::Result<void> TraceWriter::write_metadata(dstd::StringView name,
                                                std::uint64_t pid,
                                                std::uint64_t tid, Args args,
                                                RecordExtras extras) {
-    if (auto begun = begin_line(); !begun) return begun.error();
+    if (auto begun = begin_line(name, {}, args); !begun) return begun.error();
     format_metadata(buf_, name, pid, tid, args, extras);
     return {};
 }
@@ -243,6 +272,7 @@ dstd::Result<void> TraceWriter::write_raw(dstd::StringView lines) {
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   "raw lines must end with a newline");
     if (lines.size() < drain_size_) {
+        if (auto made = make_room(lines.size()); !made) return made;
         buf_ += lines;
         if (needs_drain()) return drain();
         return {};

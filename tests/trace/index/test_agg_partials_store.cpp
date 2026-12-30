@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -2164,8 +2165,8 @@ TEST_SUITE("AggPartialsStore") {
         using trace::index::build::IndexFoldDriver;
         using trace::index::build::ParseGate;
         constexpr std::uint64_t LINE = std::uint64_t{8} << 20;
-        const std::uint64_t room = ParseGate::piece_bytes(LINE) +
-                                   trace::index::build::dom_parser_bytes(LINE);
+        const std::uint64_t room =
+            ParseGate::piece_bytes(LINE) + json::dom_parser_bytes(LINE);
         dftu_utils_test::TestEnvironment env(10);
         // Made before the fold, whose pool the thread allocates in from then.
         dstd::String text =

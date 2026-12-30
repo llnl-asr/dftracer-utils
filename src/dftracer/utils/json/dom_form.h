@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_JSON_DOM_FORM_H
 #define DFTRACER_UTILS_JSON_DOM_FORM_H
 
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <simdjson.h>
 
@@ -31,6 +32,18 @@ bool dom_form(dstd::StringView line, dstd::String& out);
 /// by `parser`.
 simdjson::simdjson_result<simdjson::dom::element> parse_refused(
     simdjson::dom::parser& parser, dstd::StringView line);
+
+/// As @ref parse_refused, but under a hard memory limit it asks for the room
+/// first, and the result is OutOfMemory when `step` gets none.
+dstd::Result<simdjson::simdjson_result<simdjson::dom::element>>
+try_parse_refused(simdjson::dom::parser& parser, dstd::StringView line,
+                  dstd::StringView step);
+
+/// Parses `line` with `parser`, which copies it, and asks first for what the
+/// parser takes when it has to grow. OutOfMemory when `step` gets no room.
+dstd::Result<simdjson::simdjson_result<simdjson::dom::element>> try_parse(
+    simdjson::dom::parser& parser, dstd::StringView line,
+    dstd::StringView step);
 
 }  // namespace dftracer::utils::json
 

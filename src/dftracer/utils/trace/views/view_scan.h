@@ -170,6 +170,10 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
     const ViewPlan& plan, const ViewDefinition& vdef,
     std::uint64_t& skipped_out);
 
+/// Takes the events of one batch of a scan slot.
+using BatchFn = dstd::Function<dstd::Result<void>(
+    std::size_t, dstd::Span<const dstd::StringView>)>;
+
 // The shared scan driver: gather candidate chunks and scan them in parallel,
 // handing each decoded batch to `on_batch(slot, events)`. `slot_count` worker
 // coroutines round-robin the units (0 = one worker per unit); `limit`
@@ -181,13 +185,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
 // every fold, which is told which units were read end to end and finalized once
 // the fan-out joins. They can only ever slow the consumer by what they do per
 // batch, never by waiting. Returns artifacts_committed set if any fold wrote.
-// The first error of gather_units, a read or a fold step ends the scan and is
-// the result.
+// The first error of gather_units, a read, `on_batch` or a fold step ends the
+// scan and is the result.
 coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
     const ViewPlan& plan, const ViewDefinition& vdef, std::size_t slot_count,
-    std::uint64_t limit,
-    const dstd::Function<void(std::size_t, dstd::Span<const dstd::StringView>)>&
-        on_batch,
+    std::uint64_t limit, const BatchFn& on_batch,
     dstd::Span<Fold* const> folds = {},
     dftracer::utils::dstd::StringIntern* intern = nullptr);
 

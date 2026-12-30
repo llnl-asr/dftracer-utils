@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/yield.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/path.h>
@@ -65,6 +66,10 @@ coro::CoroTask<dstd::Result<void>> ChunkWriter::open() {
 
 coro::CoroTask<dstd::Result<void>> ChunkWriter::write_line(
     dstd::ByteView line) {
+    if (auto grown =
+            dstd::grow(pending_, line.size() + 1, "chunk writer, lines");
+        !grown)
+        co_return grown;
     pending_.append(line.as<char>(), line.size());
     pending_.push_back('\n');
     total_events_++;
@@ -83,17 +88,27 @@ coro::CoroTask<dstd::Result<void>> ChunkWriter::write_line(
 
 coro::CoroTask<dstd::Result<void>> ChunkWriter::close() {
     if (!open_) co_return dstd::Result<void>{};
-    open_ = false;
     if (!pending_.empty()) {
         co_await writer_->append(pending_).or_fail();
         pending_.clear();
     }
     auto closing = writer_->close();
     const WriteSummary summary = co_await std::move(closing).or_fail();
+    open_ = false;
     total_bytes_ = static_cast<std::size_t>(summary.c_bytes);
     peak_bytes_ = summary.peak_bytes;
     writer_.reset();
     co_return dstd::Result<void>{};
+}
+
+coro::CoroTask<dstd::Error> ChunkWriter::abort(dstd::Error error) {
+    if (!open_) co_return error;
+    open_ = false;
+    pending_.clear();
+    auto aborting = writer_->abort(std::move(error));
+    dstd::Error first = co_await std::move(aborting);
+    writer_.reset();
+    co_return first;
 }
 
 }  // namespace dftracer::utils::fileio

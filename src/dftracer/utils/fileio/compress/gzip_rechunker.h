@@ -214,7 +214,10 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
                 std::min<std::uint64_t>(in.size(), file_size - off));
             const ssize_t n =
                 co_await runtime::io::pread(in_fd, in.data(), want, off);
-            if (n < 0) co_return read_error();
+            if (n < 0) {
+                auto aborting = writer.abort(read_error());
+                co_return co_await std::move(aborting);
+            }
             if (n == 0) break;
             off += static_cast<std::uint64_t>(n);
             if (plain) {
@@ -249,9 +252,11 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     }
 
     if (!ok) {
-        co_return common::make_error<"decompression failed for {}">(
-            common::ErrorCode::Compression, in_path.str())
-            .error();
+        auto aborting =
+            writer.abort(common::make_error<"decompression failed for {}">(
+                             common::ErrorCode::Compression, in_path.str())
+                             .error());
+        co_return co_await std::move(aborting);
     }
     if (in_member) carry.clear();
     auto closed = co_await writer.close(carry);

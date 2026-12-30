@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -26,6 +28,17 @@ libdeflate_options tracked_options(void* (*malloc_func)(std::size_t)) {
     options.malloc_func = malloc_func;
     options.free_func = dftracer::utils::memory::detail::c_free;
     return options;
+}
+
+constexpr dstd::StringView COMPRESS_STEP = "gzip compression";
+
+// The size of the last allocation of this thread that libdeflate did not get.
+thread_local std::size_t t_refused_bytes = 0;
+
+void* allocate_or_note(std::size_t bytes) {
+    void* block = memory::detail::c_malloc(bytes);
+    if (block == nullptr) t_refused_bytes = bytes;
+    return block;
 }
 
 void resolve_dispatch() {
@@ -123,10 +136,12 @@ GzipMemberDecompressor::decompress_member(const void* comp,
 
 GzipMemberCompressor::GzipMemberCompressor(int level)
     : c_((resolve_dispatch(), [level] {
-          const libdeflate_options options =
-              tracked_options(memory::detail::c_malloc);
+          const libdeflate_options options = tracked_options(allocate_or_note);
+          t_refused_bytes = 0;
           return libdeflate_alloc_compressor_ex(level, &options);
-      }())) {}
+      }())) {
+    if (!c_) refused_bytes_ = t_refused_bytes;
+}
 
 GzipMemberCompressor::~GzipMemberCompressor() {
     if (c_) libdeflate_free_compressor(c_);
@@ -136,6 +151,7 @@ GzipMemberCompressor::GzipMemberCompressor(
     GzipMemberCompressor&& other) noexcept
     : scratch_(std::move(other.scratch_)),
       scratch_cap_(other.scratch_cap_),
+      refused_bytes_(other.refused_bytes_),
       c_(other.c_) {
     other.scratch_cap_ = 0;
     other.c_ = nullptr;
@@ -147,6 +163,7 @@ GzipMemberCompressor& GzipMemberCompressor::operator=(
         if (c_) libdeflate_free_compressor(c_);
         scratch_ = std::move(other.scratch_);
         scratch_cap_ = other.scratch_cap_;
+        refused_bytes_ = other.refused_bytes_;
         other.scratch_cap_ = 0;
         c_ = other.c_;
         other.c_ = nullptr;
@@ -166,22 +183,35 @@ dstd::Optional<std::size_t> GzipMemberCompressor::compress(
     return n;
 }
 
-bool GzipMemberCompressor::compress_member_into(dstd::Vector<std::uint8_t>& out,
-                                                const void* data,
-                                                std::size_t len) {
-    if (!c_) return false;
+dstd::Result<void> GzipMemberCompressor::compress_member_into(
+    dstd::Vector<std::uint8_t>& out, const void* data, std::size_t len) {
+    if (!c_) {
+        if (refused_bytes_ != 0)
+            return dstd::no_memory(COMPRESS_STEP, refused_bytes_);
+        return common::make_error(common::ErrorCode::Compression,
+                                  "gzip compression: no such level");
+    }
     // The worst-case buffer is a member's size again, and a vector would zero
     // fill and fault in all of it to keep a few percent. The scratch buffer is
     // reused across members and only its used part is written.
     const std::size_t cap = bound(len);
     if (scratch_cap_ < cap) {
-        scratch_ = dstd::make_unique_for_overwrite<std::uint8_t[]>(cap);
+        scratch_.reset();
+        scratch_cap_ = 0;
+        auto scratch = dstd::try_new_array<std::uint8_t>(cap, COMPRESS_STEP);
+        if (!scratch) return scratch.error();
+        scratch_ = std::move(*scratch);
         scratch_cap_ = cap;
     }
     auto n = compress(data, len, scratch_.get(), cap);
-    if (!n) return false;
+    if (!n)
+        return common::make_error(
+            common::ErrorCode::Compression,
+            "gzip compression: the member did not compress");
+    out.clear();
+    if (auto grown = dstd::grow(out, *n, COMPRESS_STEP); !grown) return grown;
     out.assign(scratch_.get(), scratch_.get() + *n);
-    return true;
+    return {};
 }
 
 dstd::Optional<dstd::Vector<std::uint8_t>>

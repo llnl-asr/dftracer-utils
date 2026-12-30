@@ -709,11 +709,17 @@ coro::CoroTask<int> run_gen_dist(coro::Scope& ctx, const GenDistArgParse* cli,
     const dstd::Path head_path(dstd::fmt<"{}.head">(output));
     auto head_opened = co_await open_writer(head_path, head_budget);
     if (!head_opened) co_return 1;
+    fileio::GzipLineWriter head_writer = std::move(*head_opened);
     const dstd::Path body_path(output);
     auto body_opened = co_await open_writer(body_path, writer_budget);
-    if (!body_opened) co_return 1;
+    if (!body_opened) {
+        auto aborting = head_writer.abort(
+            common::make_error<"cannot write {}">(common::ErrorCode::Io, output)
+                .error());
+        static_cast<void>(co_await std::move(aborting));
+        co_return 1;
+    }
     fileio::GzipLineWriter writer = std::move(*body_opened);
-    fileio::GzipLineWriter head_writer = std::move(*head_opened);
 
     std::uint64_t input_bytes = 0;
     for (const auto& g : discovery.groups) input_bytes += g.compressed_bytes;

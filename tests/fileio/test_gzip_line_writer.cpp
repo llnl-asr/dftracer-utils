@@ -489,6 +489,24 @@ TEST_CASE("GzipLineWriter - destroying without close aborts") {
     dstd::fs::remove_all(dir).discard();
 }
 
+TEST_CASE("GzipLineWriter - an abort after a good close keeps the file") {
+    const auto path = dftu_utils_test::make_unique_test_path("glw_kept.pfw.gz");
+    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+        GzipWriterOptions o;
+        auto wr = co_await GzipLineWriter::open(path, std::move(o));
+        REQUIRE(wr.has_value());
+        const auto wrote = co_await wr->append("{\"a\":1}\n");
+        REQUIRE(wrote.has_value());
+        const auto closed = co_await wr->close();
+        REQUIRE(closed.has_value());
+        dstd::Error late(common::ErrorCode::Internal, "late");
+        const auto given = co_await wr->abort(std::move(late));
+        CHECK(given.message() == "late");
+    });
+    CHECK(gunzip_all(path) == "{\"a\":1}\n");
+    dstd::fs::remove(path).discard();
+}
+
 TEST_CASE("GzipLineWriter - a moved writer closes once") {
     auto path = dftu_utils_test::make_unique_test_path("glw_move.pfw.gz");
     dstd::String all;

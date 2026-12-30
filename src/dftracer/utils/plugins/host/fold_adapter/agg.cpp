@@ -595,6 +595,14 @@ dstd::Result<void> PluginFold::agg_ask_room(AggAccum& acc, std::size_t bytes) {
                          dstd::Condition::OutOfMemory, bytes));
 }
 
+template <class Need>
+dstd::Result<void> PluginFold::agg_check_room(AggAccum& acc, const Need& need) {
+    if (memory::explicit_hard_cap() == 0) return {};
+    auto room = agg_ask_room(acc, need());
+    acc.room.release();
+    return room;
+}
+
 dstd::Result<void> PluginFold::agg_fold(AggAccum& acc,
                                         dataframe::AggState& into,
                                         const AggFrame& frame) {
@@ -637,16 +645,13 @@ dstd::Result<void> PluginFold::agg_fold_delta(AggAccum& acc,
     if (!acc.delta) {
         if (auto moved = agg_unstage(acc); !moved) return moved;
     }
-    if (memory::explicit_hard_cap() != 0) {
+    const auto need = [&] {
         const bool first = dataframe::agg_group_count(*acc.delta) == 0;
         const Incoming in{dstd::Span<const AggFrame>(&frame, 1)};
-        if (auto room = agg_ask_room(
-                acc, room_for(*acc.delta, first ? nullptr : &acc.delta_types,
-                              in, acc.key_names.size(), acc.summed));
-            !room)
-            return room;
-        acc.room.release();
-    }
+        return room_for(*acc.delta, first ? nullptr : &acc.delta_types, in,
+                        acc.key_names.size(), acc.summed);
+    };
+    if (auto room = agg_check_room(acc, need); !room) return room;
     if (auto folded = agg_fold(acc, *acc.delta, frame); !folded) return folded;
     acc.delta_types = types_in(*acc.delta, types_of(frame));
     return {};
@@ -658,19 +663,18 @@ dstd::Result<void> PluginFold::agg_make_room(AggAccum& acc, std::size_t extra) {
         return {};
     const std::size_t live = dataframe::agg_approx_bytes(*acc.state);
     if (dstd::bits::add_sat(live, extra) <= acc.budget) return {};
-    if (memory::explicit_hard_cap() != 0) {
+    const auto need = [&] {
         // The spill sorts the groups through index tables of a word for each,
         // frees those and then ends the short form of the state.
         constexpr std::size_t SORT_TABLES = 5;
         const auto groups =
             static_cast<std::size_t>(dataframe::agg_group_count(*acc.state));
-        const std::size_t need = std::max(
+        return std::max(
             dstd::bits::mul_sat(groups, SORT_TABLES * sizeof(std::int64_t)),
             dstd::bits::mul_sat(acc.state->settled_cells(),
                                 sizeof(dataframe::FieldStat)));
-        if (auto room = agg_ask_room(acc, need); !room) return room;
-        acc.room.release();
-    }
+    };
+    if (auto room = agg_check_room(acc, need); !room) return room;
     auto spilled = acc.spiller.maybe_spill(acc.state);
     if (!spilled.has_value()) return agg_error(acc, "spill", spilled.error());
     return {};

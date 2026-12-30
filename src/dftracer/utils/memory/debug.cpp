@@ -225,10 +225,12 @@ Slot* lookup(const void* p, bool insert) noexcept {
     return nullptr;
 }
 
-void* base_allocate(std::size_t size, std::size_t align) {
-    return active_backend() == Backend::PageHeap
-               ? page_try_allocate(size, align)
-               : system_try_allocate(size, align);
+void* base_allocate(std::size_t size, std::size_t align, bool may_use_kept) {
+    if (active_backend() == Backend::PageHeap)
+        return may_use_kept ? page_try_allocate_kept(size, align)
+                            : page_try_allocate(size, align);
+    return may_use_kept ? system_try_allocate_kept(size, align)
+                        : system_try_allocate(size, align);
 }
 
 void base_deallocate(void* p) noexcept {
@@ -310,14 +312,15 @@ std::uint64_t debug_allocation_count() noexcept {
     return g_allocations.load(std::memory_order_relaxed);
 }
 
-void* debug_allocate(std::size_t size, std::size_t align, void* site) {
+void* debug_allocate(std::size_t size, std::size_t align, void* site,
+                     bool may_use_kept) {
     const CapSnapshot snapshot;
     g_allocations.fetch_add(1, std::memory_order_relaxed);
     if (size > std::numeric_limits<std::size_t>::max() - DEBUG_REDZONE_BYTES) {
         note_refused(Refused::Size);
         return nullptr;
     }
-    void* p = base_allocate(size + DEBUG_REDZONE_BYTES, align);
+    void* p = base_allocate(size + DEBUG_REDZONE_BYTES, align, may_use_kept);
     if (p == nullptr) return nullptr;
     Slot* s = lookup(p, true);
     std::uint32_t expected = STATE_FREED;
@@ -379,7 +382,7 @@ void debug_drain_held(std::uint16_t pool) noexcept {
 // Always a new block: the redzone sits right behind the old size.
 void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                        std::size_t align, void* site) {
-    if (p == nullptr) return debug_allocate(new_size, align, site);
+    if (p == nullptr) return debug_allocate(new_size, align, site, true);
     Slot* s = lookup(p, false);
     if (s == nullptr ||
         s->state.load(std::memory_order_acquire) != STATE_LIVE) {
@@ -396,7 +399,7 @@ void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
         const CapSnapshot snapshot;
         ScopeOverride scope{attrib_local(new_size),
                             s->pool.load(std::memory_order_relaxed)};
-        moved = debug_allocate(new_size, align, site);
+        moved = debug_allocate(new_size, align, site, true);
     }
     if (moved == nullptr) return nullptr;
     std::memcpy(moved, p, std::min(old_size, new_size));

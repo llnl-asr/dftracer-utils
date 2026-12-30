@@ -37,21 +37,6 @@ inline std::atomic<void (*)()> g_parser_hook_probe{nullptr};
 /// parser outlives each build, so the pool lives for the process.
 memory::Pool& parse_scratch_pool();
 
-/// What a DOM parser of @p capacity bytes holds: its tape, its strings, the
-/// index of its structural bytes and its containers. simdjson sizes them so.
-constexpr std::uint64_t dom_parser_bytes(std::uint64_t capacity) noexcept {
-    constexpr std::uint64_t CONTAINERS = std::uint64_t{10} << 10;
-    return capacity == 0
-               ? 0
-               : 8 * capacity + 5 * capacity / 3 + 4 * capacity + CONTAINERS;
-}
-
-/// What an on-demand parser of @p capacity bytes holds: its strings and the
-/// index of its structural bytes.
-constexpr std::uint64_t document_bytes(std::uint64_t capacity) noexcept {
-    return 5 * capacity / 3 + 4 * capacity;
-}
-
 /// A parser grown past this by a long line drops its buffers.
 inline constexpr std::size_t PARSER_RETAIN_BYTES = 2 * trace::PARSE_BATCH_BYTES;
 

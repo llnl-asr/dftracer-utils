@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/task.h>
@@ -18,11 +19,15 @@
 #include <doctest/doctest.h>
 #include <fileio/gunzip.h>
 #include <fileio/parallel/writer_support.h>
+#include <memory/fresh_process.h>
+#include <no_file_growth.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <zlib.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -395,4 +400,47 @@ TEST_CASE(
     check_lands(path, payload);
     runtime.shutdown();
     dstd::fs::remove(path).discard();
+}
+
+TEST_CASE("PaddedStripedWriter - a refusal behind a failed write" *
+          doctest::skip()) {
+    fresh_process::announce();
+    const dstd::Path path = tmp_path("test_padded_first_error.gz");
+    const dstd::Vector<std::uint8_t> member(STRIPE * 3 / 4, 'x');
+    // More than the stripes in flight can give back.
+    const dstd::Vector<std::uint8_t> large(64 * STRIPE, 'x');
+    int refused_rc = 0;
+    int close_rc = 0;
+    bool names_memory = true;
+    dftu_utils_test::run_coro([&](coro::Scope& s) -> CoroTask<void> {
+        auto w = make_padded_striped_writer(STRIPE);
+        auto opening = w->open(dstd::Path(path), 1, true, &s);
+        const auto open_rc = co_await opening;
+        REQUIRE(open_rc == 0);
+        const NoFileGrowth full(STRIPE);
+        // Each member sends the stripe before it to the file, which is full.
+        // The packer keeps 16 stripes in flight, so it has met the end of the
+        // first one when it takes the last member.
+        for (int i = 0; i < 18; ++i) {
+            const auto rc = co_await w->write_chunk(0, as_bv(member));
+            REQUIRE(rc == 0);
+        }
+        {
+            const CapGuard cap(
+                cap_for(memory::detail::backed_total() + STRIPE));
+            refused_rc = co_await w->write_chunk(0, as_bv(large));
+            close_rc = co_await w->close();
+        }
+        names_memory = w->refusal().has_value();
+    });
+    CHECK(refused_rc == -EFBIG);
+    CHECK(close_rc == -EFBIG);
+    CHECK_FALSE(names_memory);
+    dstd::fs::remove(path).discard();
+}
+
+TEST_CASE("PaddedStripedWriter - the first error stays") {
+    CHECK(fresh_process::run(
+              "PaddedStripedWriter - a refusal behind a failed write", 60000)
+              .ok());
 }

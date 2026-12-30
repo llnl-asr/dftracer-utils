@@ -34,6 +34,11 @@ const StaticMessage* as_static(const void* context) noexcept {
         reinterpret_cast<std::uintptr_t>(context) & ~STATIC_TAG);
 }
 
+// The most bytes of a block that is taken from the room the hard cap keeps for
+// allocations that cannot fail, so an error that names refused memory keeps its
+// text.
+constexpr std::size_t SHORT_MESSAGE_BYTES = 1024;
+
 // Marks an error whose text had no memory. The condition gives its message.
 constexpr StaticMessage LOST_MESSAGE{0, ""};
 
@@ -125,7 +130,10 @@ Error::Context* Error::make_context_buffer(std::size_t capacity) noexcept {
         std::numeric_limits<std::size_t>::max() - sizeof(Context) - 1)
         return nullptr;
     const std::size_t size = sizeof(Context) + capacity + 1;
-    void* block = memory::detail::try_allocate(size, alignof(Context));
+    void* block =
+        size <= SHORT_MESSAGE_BYTES
+            ? memory::detail::try_allocate_kept(size, alignof(Context))
+            : memory::detail::try_allocate(size, alignof(Context));
     if (block == nullptr) return nullptr;
     auto* context = ::new (block) Context;
     context->refs.store(1, std::memory_order_relaxed);

@@ -71,7 +71,7 @@ dstd::String hex_lines(std::size_t bytes, std::uint32_t seed) {
 dstd::Vector<std::uint8_t> gzip_member(dstd::StringView text) {
     fileio::compress::GzipMemberCompressor c;
     dstd::Vector<std::uint8_t> out;
-    REQUIRE(c.compress_member_into(out, text.data(), text.size()));
+    REQUIRE(c.compress_member_into(out, text.data(), text.size()).has_value());
     return out;
 }
 
@@ -324,7 +324,8 @@ TEST_CASE("a gzip header with FHCRC and optional fields is accepted") {
     const dstd::String text = hex_lines(200000, 3);
     fileio::compress::GzipMemberCompressor c;
     dstd::Vector<std::uint8_t> plain;
-    REQUIRE(c.compress_member_into(plain, text.data(), text.size()));
+    REQUIRE(
+        c.compress_member_into(plain, text.data(), text.size()).has_value());
     constexpr std::size_t PLAIN_HEADER = 10;
     dstd::Vector<std::uint8_t> header = {0x1f, 0x8b, 8, 2 | 4 | 8 | 16, 0, 0, 0,
                                          0,    0,    3};

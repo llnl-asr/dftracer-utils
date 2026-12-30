@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -316,7 +317,11 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::lines(File& file,
     auto permitting = file.budget->permit(text.size());
     auto held = co_await permitting;
     auto message = dstd::make_unique<StageMessage>();
-    message->text = dstd::String(text);
+    if (auto grown =
+            dstd::grow(message->text, text.size(), "index of a write, lines");
+        !grown)
+        co_return grown;
+    message->text.assign(text);
     message->held.emplace(std::move(held));
     auto sending = file.producer->send(std::move(message));
     co_await sending;

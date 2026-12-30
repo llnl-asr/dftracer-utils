@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_generator.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
@@ -20,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 namespace dftracer::utils::fileio::compress {
 
@@ -46,6 +48,8 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
     bool recover_truncated = true, std::uint64_t start = 0) {
     constexpr std::size_t READ_CHUNK = 1u << 20;
     constexpr std::size_t INIT_OUT = 1u << 20;
+    constexpr dstd::StringView OUT_STEP = "read of a gzip member, text";
+    constexpr dstd::StringView COMP_STEP = "read of a gzip member, bytes";
     stream_above = std::max(stream_above, INIT_OUT);
 
     GzipMemberDecompressor dec;
@@ -57,6 +61,15 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
             co_return;
         }
     }
+
+    // The first MiB of a buffer may take the room that the hard limit keeps
+    // back. Only a size that follows the input is refused.
+    constexpr auto new_bytes = [](std::size_t size, dstd::StringView step)
+        -> dstd::Result<dstd::UniquePtr<unsigned char[]>> {
+        if (size <= INIT_OUT)
+            return dstd::make_unique_for_overwrite<unsigned char[]>(size);
+        return dstd::try_new_array<unsigned char>(size, step);
+    };
 
     // Both buffers grow without zero-filling: every byte is written by pread
     // or by the decoder before it is read. A member that does not fit is
@@ -80,7 +93,12 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                 std::min(std::max(out_cap, isize + isize / 16), stream_above);
         }
     }
-    auto out = dstd::make_unique_for_overwrite<unsigned char[]>(out_cap);
+    auto made_out = new_bytes(out_cap, OUT_STEP);
+    if (!made_out) {
+        co_yield dstd::Result<dstd::StringView>(made_out.error());
+        co_return;
+    }
+    dstd::UniquePtr<unsigned char[]> out = std::move(*made_out);
 
     // comp holds file bytes [comp_off, next_read) at comp[head, tail).
     std::size_t comp_cap = 0;
@@ -116,8 +134,12 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                     }
                     out_cap = std::min(out_cap * 2, stream_above);
                     out.reset();
-                    out = dstd::make_unique_for_overwrite<unsigned char[]>(
-                        out_cap);
+                    auto bigger = new_bytes(out_cap, OUT_STEP);
+                    if (!bigger) {
+                        co_yield dstd::Result<dstd::StringView>(bigger.error());
+                        co_return;
+                    }
+                    out = std::move(*bigger);
                     continue;
                 }
                 // BadData may just mean the member is not fully buffered yet;
@@ -165,12 +187,14 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                     std::memmove(comp.get(), comp.get() + head, held);
                 } else {
                     comp_cap = std::max(held + want, comp_cap * 2);
-                    auto bigger =
-                        dstd::make_unique_for_overwrite<unsigned char[]>(
-                            comp_cap);
+                    auto bigger = new_bytes(comp_cap, COMP_STEP);
+                    if (!bigger) {
+                        co_yield dstd::Result<dstd::StringView>(bigger.error());
+                        co_return;
+                    }
                     if (held > 0)
-                        std::memcpy(bigger.get(), comp.get() + head, held);
-                    comp = std::move(bigger);
+                        std::memcpy(bigger->get(), comp.get() + head, held);
+                    comp = std::move(*bigger);
                 }
                 head = 0;
                 tail = held;

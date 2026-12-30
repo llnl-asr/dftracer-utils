@@ -37,9 +37,9 @@ constexpr std::size_t CLASS_COUNT = 40;
 constexpr std::uint64_t ALL_PAGES_FREE = ~std::uint64_t{1};
 constexpr std::size_t REMOTE_BUFFER = 64;
 constexpr std::size_t USABLE_PAGES = PAGES_PER_SPAN - 1;
-// Eight large classes per doubling above MEDIUM_MAX. Class 0 is MEDIUM_MAX
-// itself, for a smaller block whose alignment sends it here.
-constexpr unsigned LARGE_STEPS_LOG = 3;
+// LARGE_BLOCK_STEPS large classes per doubling above MEDIUM_MAX. Class 0 is
+// MEDIUM_MAX itself, for a smaller block whose alignment sends it here.
+constexpr unsigned LARGE_STEPS_LOG = std::countr_zero(LARGE_BLOCK_STEPS);
 constexpr unsigned MEDIUM_SHIFT = std::countr_zero(MEDIUM_MAX);
 constexpr std::size_t LARGE_CLASS_COUNT =
     1 + ((std::size_t{std::countr_zero(LARGE_MAX)} - MEDIUM_SHIFT)
@@ -2109,10 +2109,10 @@ template <bool Fatal, bool To>
     return allocate_on<Fatal>(*hp, size, align);
 }
 
-template <bool Fatal>
+template <bool Fatal, bool Kept = Fatal>
 void* allocate_in(std::size_t size, std::size_t align) {
     check_align(align);
-    [[maybe_unused]] const Fallible<!Fatal> fallible;
+    [[maybe_unused]] const Fallible<!Kept> fallible;
     Heap* hp = t_heap;
     if (hp == nullptr) [[unlikely]]
         return allocate_cold<Fatal, false>(size, align, 0);
@@ -2143,6 +2143,10 @@ void* page_allocate(std::size_t size, std::size_t align) {
 
 void* page_try_allocate(std::size_t size, std::size_t align) {
     return allocate_in<false>(size, align);
+}
+
+void* page_try_allocate_kept(std::size_t size, std::size_t align) {
+    return allocate_in<false, true>(size, align);
 }
 
 void* page_allocate_to(std::size_t size, std::size_t align,

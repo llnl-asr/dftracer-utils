@@ -120,9 +120,9 @@ class [[nodiscard]] Error {
     Error() noexcept;
     template <ErrorEnum E>
     Error(E code) noexcept : info_(&error_info(code)) {}
-    /// When the message cannot be stored for lack of memory, the error has the
-    /// name of its condition as message, so only an error made without a text
-    /// has none.
+    /// When a message of more than about 1 KiB cannot be stored for lack of
+    /// memory, the error has the name of its condition as message, so only an
+    /// error made without a text has none.
     template <ErrorEnum E>
     Error(E code, StringView message) noexcept : info_(&error_info(code)) {
         if (!message.empty()) context_ = make_context(message);

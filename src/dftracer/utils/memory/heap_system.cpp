@@ -356,25 +356,25 @@ std::size_t system_thread_credit() noexcept {
                               : t_cache->credit.load(std::memory_order_relaxed);
 }
 
-template <bool Fatal>
+template <bool Fatal, bool Kept = Fatal>
 void* system_allocate_in(std::size_t size, std::size_t align);
 
 // A cold thread's cache page and its block meet one limit.
-template <bool Fatal>
+template <bool Fatal, bool Kept>
 [[gnu::noinline]] void* system_allocate_cold(std::size_t size,
                                              std::size_t align) {
     const CapSnapshot snapshot;
     if constexpr (Fatal) {
         local_cache(limit_for(false), size);
-    } else if (attach_cache(limit_for(true)) == nullptr) {
+    } else if (attach_cache(limit_for(!Kept)) == nullptr) {
         return nullptr;
     }
-    return system_allocate_in<Fatal>(size, align);
+    return system_allocate_in<Fatal, Kept>(size, align);
 }
 
 // posix_memalign, not aligned_alloc: aligned_alloc rounds the size up to the
 // alignment, and the slack would hide an overrun from ASan.
-template <bool Fatal>
+template <bool Fatal, bool Kept>
 void* system_allocate_in(std::size_t size, std::size_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
         abort_with("dftracer-utils memory: alignment is not a power of two\n");
@@ -393,9 +393,9 @@ void* system_allocate_in(std::size_t size, std::size_t align) {
     const std::size_t total = offset + size;
     SystemCache* cache = t_cache;
     if (cache == nullptr) [[unlikely]]
-        return system_allocate_cold<Fatal>(size, align);
+        return system_allocate_cold<Fatal, Kept>(size, align);
     BackCharge exact;
-    if (!charge_block(*cache, total, !Fatal, exact)) {
+    if (!charge_block(*cache, total, !Kept, exact)) {
         if constexpr (Fatal) out_of_memory(size);
         return nullptr;
     }
@@ -425,6 +425,10 @@ void* system_allocate(std::size_t size, std::size_t align) {
 
 void* system_try_allocate(std::size_t size, std::size_t align) {
     return system_allocate_in<false>(size, align);
+}
+
+void* system_try_allocate_kept(std::size_t size, std::size_t align) {
+    return system_allocate_in<false, true>(size, align);
 }
 
 // A free never needs a cache of its own: a cold thread maps one within the

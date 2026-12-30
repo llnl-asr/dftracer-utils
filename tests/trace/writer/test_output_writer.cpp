@@ -24,6 +24,8 @@
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/sink_plan.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -394,7 +396,7 @@ TEST_SUITE("trace.writer.output_writer") {
             dstd::String text(size, 'a');
             for (std::size_t i = 0; i < size; ++i)
                 text[i] = static_cast<char>('a' + i % 23);
-            const auto member = fileio::gzip_stored_member(text);
+            const auto member = ok(fileio::gzip_stored_member(text));
             dstd::String bytes(reinterpret_cast<const char*>(member.data()),
                                member.size());
             std::size_t end = 0;
@@ -525,6 +527,33 @@ TEST_SUITE("trace.writer.output_writer") {
         p.part_size = 2;
         CHECK_FALSE(run(std::move(p), one(ints(0, 1))).has_value());
         CHECK(names_in(env.dir().str()).empty());
+    }
+
+    TEST_CASE("a dropped write in a folder that is locked" * doctest::skip()) {
+        fresh_process::announce();
+        TestEnvironment env(0);
+        const dstd::Path out = env.dir() / "out";
+        const DataFrame frame = ints(0, 5);
+        ok(default_runtime().block_on(
+            coro::named("locked_drop", [&]() -> coro::CoroTask<void> {
+                OutputOptions options = records_to(out);
+                auto writer = OutputWriter::open(std::move(options));
+                REQUIRE(writer.has_value());
+                const auto wrote = co_await writer->write(frame);
+                REQUIRE(wrote.has_value());
+                REQUIRE(::chmod(env.dir().c_str(), 0555) == 0);
+            }())));
+        default_runtime().wait_all();
+        REQUIRE(::chmod(env.dir().c_str(), 0755) == 0);
+    }
+    TEST_CASE("a dropped write says which files it cannot remove") {
+        // Root removes them all the same.
+        if (::geteuid() == 0) return;
+        const auto child = fresh_process::run(
+            "a dropped write in a folder that is locked", 60000);
+        CHECK(child.ok());
+        CHECK(dstd::StringView(child.output).find("cannot remove") !=
+              dstd::StringView::npos);
     }
 
     TEST_CASE("rows formatted on many threads give the serial bytes") {

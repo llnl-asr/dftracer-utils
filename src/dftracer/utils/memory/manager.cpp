@@ -2145,6 +2145,23 @@ Admit PoolAccess::try_once(Reservation& r, std::size_t bytes,
     return admit;
 }
 
+Reservation PoolAccess::reserve_past_budget(Pool& p,
+                                            std::size_t bytes) noexcept {
+    struct Try {
+        Reservation room;
+        std::size_t bytes;
+        Admit admit;
+    } last{reserve(p, 0), bytes, {}};
+    const CapTry is_refused = [](void* context) noexcept {
+        Try& t = *static_cast<Try*>(context);
+        t.admit = try_once(t.room, t.bytes, AdmitMode::PastBudget);
+        return t.admit.status != Status::Ok;
+    };
+    if (is_refused(&last) && !retry_with_caches(bytes, is_refused, &last))
+        return Reservation{nullptr, 0, last.admit.status};
+    return std::move(last.room);
+}
+
 std::size_t PoolAccess::free_room(AdmitMode mode) noexcept {
     Manager& m = Manager::get();
     const auto left = [](std::size_t limit, std::size_t used) {

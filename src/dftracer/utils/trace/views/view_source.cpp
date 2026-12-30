@@ -1629,6 +1629,9 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> ViewSource::run_alone()
 
 const dftracer::utils::dataframe::DataFrame* ViewSource::as_frame() const {
     if (can_stream_rows()) return nullptr;
+    // A sink keeps what the work wrote before its error, so only scan()
+    // runs it.
+    if (has_output()) return nullptr;
     // No resident frame on an error: scan() runs the same work again and
     // returns it.
     auto held = buffer();

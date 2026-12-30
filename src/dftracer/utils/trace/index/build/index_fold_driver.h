@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/allocator.h>
@@ -818,7 +819,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         const std::size_t longest =
             std::max(partial_.size() + cut.first, cut.longest);
         if (longest <= trace::PARSE_BATCH_BYTES) return bytes;
-        const std::uint64_t parser = dom_parser_bytes(longest);
+        const std::uint64_t parser = json::dom_parser_bytes(longest);
         const std::uint64_t freed =
             partial_.capacity() > PARSE_PIECE_BYTES ? partial_.capacity() : 0;
         return bytes + parser - std::min(parser, freed);

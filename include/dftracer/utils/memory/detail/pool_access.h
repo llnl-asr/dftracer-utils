@@ -36,6 +36,10 @@ struct PoolAccess {
     /// One try to add @p bytes to @p r: it trims nothing and asks nobody.
     static Admit try_once(Reservation& r, std::size_t bytes,
                           AdmitMode mode) noexcept;
+    /// Reserves @p bytes past the budget and past the limit of each pool, and
+    /// takes room from the caches when the hard cap refuses them. The result is
+    /// empty when the cap still does.
+    static Reservation reserve_past_budget(Pool& p, std::size_t bytes) noexcept;
     /// Asks the holders that offer more than @p more_than for what @p refusal
     /// is short of. @p whole is the size that was refused. A request is void
     /// once there is room for it: @ref ReclaimSlot::valid_request. Returns the

@@ -10,6 +10,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
@@ -34,6 +35,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/index/build/chunk_indexer.h>
@@ -158,23 +160,28 @@ bool export_bootstrap_eligible(const ViewPlan& plan) {
     return all_files_fresh(plan);
 }
 
-// Project one NDJSON event to the selected paths, emitted flat as a JSON
-// object keyed by path - the raw-event form of project_columns. A path the
-// record lacks reads it under `args` when `args_fallback`. `parser` is
-// caller-owned: a thread_local parser is unsafe here because the export emit
-// runs on pooled coroutine threads.
-static dstd::String project_event(simdjson::dom::parser& parser,
-                                  dstd::StringView ev,
-                                  dstd::Span<const dstd::String> select,
-                                  bool args_fallback) {
-    simdjson::padded_string padded(ev);
+// Appends the selected paths of one NDJSON event to `out` as a flat JSON object
+// keyed by path. A path the record lacks is read under `args` when
+// `args_fallback`, and a line that cannot be read is appended as it is. An
+// export runs on pooled threads, so `parser` is the caller's.
+static dstd::Result<void> project_event(simdjson::dom::parser& parser,
+                                        dstd::StringView ev,
+                                        dstd::Span<const dstd::String> select,
+                                        bool args_fallback, dstd::String& out) {
+    constexpr dstd::StringView STEP = "write of a view, projected line";
+    auto parsed = json::try_parse(parser, ev, STEP);
+    if (parsed && parsed->error())
+        parsed = json::try_parse_refused(parser, ev, STEP);
+    if (!parsed) return parsed.error();
     simdjson::dom::element doc;
-    if (parser.parse(padded).get(doc) &&
-        json::parse_refused(parser, ev).get(doc))
-        return dstd::String(ev);
-    if (!doc.is_object()) return dstd::String(ev);
+    if (parsed->get(doc) || !doc.is_object()) {
+        if (auto grown = dstd::grow(out, ev.size(), STEP); !grown) return grown;
+        out += ev;
+        return {};
+    }
     const json::JsonValue root(doc);
-    dstd::String out = "{";
+    if (auto grown = dstd::grow(out, 1, STEP); !grown) return grown;
+    out += '{';
     bool first = true;
     dstd::String key;
     for (const auto& name : select) {
@@ -182,15 +189,23 @@ static dstd::String project_event(simdjson::dom::parser& parser,
         if (!val.exists() && args_fallback && !common::has_args_prefix(name))
             val = root.at_column("args." + name);
         if (!val.exists()) continue;
-        if (!first) out += ',';
+        const dstd::StringView shown = common::column_key_view(name, key);
+        constexpr dstd::StringView BEFORE = ",\"";
+        constexpr dstd::StringView AFTER = "\":";
+        auto grown = dstd::grow(
+            out, BEFORE.size() + json::escaped_json_size(shown) + AFTER.size(),
+            STEP);
+        if (!grown) return grown;
+        out += first ? BEFORE.substr(1) : BEFORE;
         first = false;
-        out += '"';
-        json::append_json_escaped(out, common::column_key_view(name, key));
-        out += "\":";
-        json::append_canonical_json(out, val.raw());
+        json::append_json_escaped(out, shown);
+        out += AFTER;
+        auto appended = json::try_append_canonical_json(out, val.raw(), STEP);
+        if (!appended) return appended;
     }
+    if (auto grown = dstd::grow(out, 1, STEP); !grown) return grown;
     out += '}';
-    return out;
+    return {};
 }
 
 bool collect_bootstrap_eligible(const ViewPlan& plan) {
@@ -584,9 +599,11 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export(const ViewPlan& base_plan,
     // (SQL-style), otherwise they are written verbatim. The scan driver owns
     // the gather + fan-out. The projection parser is used under sink_mtx.
     dftracer::utils::json::RecordParser proj_parser;
+    dstd::String projected;
     auto scanned = co_await for_each_scanned_batch(
         plan, vdef, /*slot_count=*/0, cap,
-        [&](std::size_t, dstd::Span<const dstd::StringView> events) {
+        [&](std::size_t,
+            dstd::Span<const dstd::StringView> events) -> dstd::Result<void> {
             std::lock_guard<std::mutex> lk(sink_mtx);
             for (const auto& ev : events) {
                 if (seen++ < plan.offset) continue;
@@ -594,12 +611,16 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export(const ViewPlan& base_plan,
                 if (plan.select.empty()) {
                     sink.write(ev);
                 } else {
-                    sink.write(project_event(proj_parser, ev, plan.select,
-                                             vdef.args_fallback));
+                    projected.clear();
+                    auto put = project_event(proj_parser, ev, plan.select,
+                                             vdef.args_fallback, projected);
+                    if (!put) return put;
+                    sink.write(projected);
                 }
                 sink.write("\n");
                 ++written;
             }
+            return {};
         },
         fold_ptrs, &intern);
     if (!scanned) co_return scanned.error();
@@ -677,6 +698,13 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     // the channel.
     dstd::Optional<decltype(ch->producer())> prod;
 
+    const auto fail_scan = [&](const dstd::Error& error) {
+        {
+            std::lock_guard<std::mutex> lk(scan_error_mu);
+            if (!scan_error) scan_error = error;
+        }
+        failed.store(true, std::memory_order_relaxed);
+    };
     const auto stopping = [&] {
         return is_cancelled(plan) || failed.load(std::memory_order_relaxed) ||
                filled.load(std::memory_order_relaxed);
@@ -697,11 +725,7 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
                 auto next = co_await gen.next();
                 if (!next) break;
                 if (!*next) {
-                    {
-                        std::lock_guard<std::mutex> lk(scan_error_mu);
-                        if (!scan_error) scan_error = next->error();
-                    }
-                    failed.store(true, std::memory_order_relaxed);
+                    fail_scan(next->error());
                     co_return;
                 }
                 auto& b = *next;
@@ -731,12 +755,23 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
                 if (begin == end) continue;
                 LineBatch batch{dstd::String(), hold};
                 for (std::size_t e = begin; e < end; ++e) {
+                    const dstd::StringView line = b->events[e];
+                    // The newline, and the line when it is not projected.
+                    std::size_t more = 1;
+                    dstd::Result<void> put;
                     if (plan.select.empty())
-                        batch.text.append(b->events[e]);
+                        more += line.size();
                     else
-                        batch.text.append(
-                            project_event(proj_parser, b->events[e],
-                                          plan.select, vdef.args_fallback));
+                        put = project_event(proj_parser, line, plan.select,
+                                            vdef.args_fallback, batch.text);
+                    if (put)
+                        put = dstd::grow(batch.text, more,
+                                         "write of a view, lines");
+                    if (!put) {
+                        fail_scan(put.error());
+                        co_return;
+                    }
+                    if (plan.select.empty()) batch.text.append(line);
                     batch.text.push_back('\n');
                 }
                 auto sending = prod->send(std::move(batch));
@@ -2032,8 +2067,14 @@ coro::CoroTask<dstd::Result<ExportStats>> run_scan_batches(
     if (!made) co_return made.error();
     ViewDefinition vdef = std::move(*made);
     // map_batches wants a fixed slot count; treat 0 as 1.
+    const BatchFn hand_on =
+        [&](std::size_t slot,
+            dstd::Span<const dstd::StringView> events) -> dstd::Result<void> {
+        on_batch(slot, events);
+        return {};
+    };
     auto scanned = co_await for_each_scanned_batch(
-        plan, vdef, slot_count ? slot_count : 1, limit, on_batch);
+        plan, vdef, slot_count ? slot_count : 1, limit, hand_on);
     if (!scanned) co_return scanned.error();
     ExportStats stats = *scanned;
     stats.served_from_mv = from_mv;

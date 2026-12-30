@@ -4,30 +4,33 @@
 
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/coro/reserve_async.h>
+#include <dftracer/utils/coro/async_event.h>
+#include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
 #include <dftracer/utils/trace/index/build/parse_gate.h>
 #include <dftracer/utils/trace/index/file_charge.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 
 namespace dftracer::utils::trace::index::build {
 
-/// Admits files by the bytes each holds in flight, in a pool of its own. A file
-/// that does not fit waits in order. A file over the budget holds all but
-/// 1 / PIECE_ROOM_DIVISOR of it and runs alone. Thread safe. It must outlive
-/// every Ticket and driver using its gate, and die on a thread that may close
-/// it.
+/// Admits files by the bytes each holds in flight, in a pool of its own, one at
+/// a time in the order they ask. A file that does not fit waits until a Ticket
+/// goes back. A file over the budget holds all but 1 / PIECE_ROOM_DIVISOR of it
+/// and runs alone. When no file is in flight and others hold the budget, one
+/// file goes past it at once, so at least one always runs, unless the hard cap
+/// refuses it. Thread safe. It must outlive every Ticket and driver using its
+/// gate, and die on a thread that may close it.
 class FileAdmission {
    public:
     /// A Ticket releases its reservation on destruction.
@@ -67,10 +70,10 @@ class FileAdmission {
        private:
         friend class FileAdmission;
         void reset() noexcept {
-            if (owner_ != nullptr) owner_->left();
-            owner_ = nullptr;
             res_.release();
             charge_.reset();
+            // Last: it wakes the file that waits for these bytes.
+            if (owner_ != nullptr) std::exchange(owner_, nullptr)->left();
         }
 
         FileAdmission* owner_ = nullptr;
@@ -143,7 +146,8 @@ class FileAdmission {
     }
 
     /// Stops the task when the executor shuts down first. Returns a
-    /// MemoryBudgetExceeded error when the file does not fit the budget.
+    /// MemoryBudgetExceeded error when the hard cap has no room for the file
+    /// and no file is in flight.
     coro::CoroTask<dstd::Result<Ticket>> admit(std::uint64_t plaintext) {
         Ticket ticket;
         if (!pool_) {
@@ -156,17 +160,18 @@ class FileAdmission {
             pool_cap_ /
                 common::constants::file_admission::ELASTIC_POOL_DIVISOR);
         const std::uint64_t want = std::min(est.total, hold_cap_);
-        auto got = co_await coro::reserve_async(
-            *pool_, want, std::chrono::steady_clock::time_point::max());
-        if (!got) {
-            if (got.error() == memory::Status::Cancelled) {
-                co_await coro::stop_here();
-            }
+        bool is_in = false;
+        {
+            auto turn = head_.permit();
+            const auto held = co_await turn;
+            auto taking = take(ticket, want);
+            is_in = co_await std::move(taking);
+        }
+        if (!is_in) {
             co_return common::make_error<
                 "a file does not fit the memory budget">(
                 common::ErrorCode::MemoryBudgetExceeded);
         }
-        ticket.res_ = std::move(*got);
         ticket.charge_ =
             dstd::make_shared<FileCharge>(ticket.res_.bytes(), build_charge_);
         const std::uint64_t base = est.total - est.elastic;
@@ -179,8 +184,6 @@ class FileAdmission {
                 ticket.elastic_ /
                     common::constants::file_admission::SPILL_WINDOW_DIVISOR,
                 common::constants::file_admission::MIN_SPILL_RUN_BYTES));
-        ticket.owner_ = this;
-        enter();
         co_return ticket;
     }
 
@@ -208,6 +211,36 @@ class FileAdmission {
 
    private:
     static constexpr std::size_t MAX_INFLATE_WAYS = 16;
+
+    // Puts @p bytes in @p ticket and counts the file in flight, or gives false
+    // when the hard cap refuses them. Only the holder of head_ calls it, so no
+    // other file comes in meanwhile.
+    coro::CoroTask<bool> take(Ticket& ticket, std::uint64_t bytes) {
+        using memory::detail::PoolAccess;
+        for (;;) {
+            // Before the try, so a ticket that goes back after it ends the
+            // wait below.
+            returned_.reset();
+            ticket.res_ = PoolAccess::reserve(*pool_, bytes);
+            if (ticket.res_) break;
+            // Past the whole cap.
+            if (ticket.res_.status() == memory::Status::OverCap)
+                co_return false;
+            // Pairs with left(): who sees 0 sees the bytes given back too.
+            if (in_flight_.load(std::memory_order_acquire) == 0) {
+                // The holder of the memory can be the task that waits for this
+                // build, so nothing may end a wait here.
+                ticket.res_ = PoolAccess::reserve_past_budget(*pool_, bytes);
+                if (!ticket.res_) co_return false;
+                break;
+            }
+            auto waiting = returned_.wait();
+            co_await waiting;
+        }
+        ticket.owner_ = this;
+        enter();
+        co_return true;
+    }
 
     memory::Pool* open(std::uint64_t budget, std::uint64_t sink_bytes) {
         if (budget == memory::NO_SPILL_BUDGET) return nullptr;
@@ -258,7 +291,8 @@ class FileAdmission {
     }
     void left() noexcept {
         gate_.file_out();
-        in_flight_.fetch_sub(1, std::memory_order_relaxed);
+        in_flight_.fetch_sub(1, std::memory_order_release);
+        returned_.set();
     }
 
    public:
@@ -282,6 +316,10 @@ class FileAdmission {
     std::atomic<std::size_t> started_{0};
     std::atomic<std::size_t> in_flight_{0};
     std::atomic<std::size_t> max_in_flight_{0};
+    // The turn of the one file that may reserve.
+    coro::AsyncSemaphore head_{1};
+    // Set when a ticket went back since the last try.
+    coro::AsyncEvent returned_;
 };
 
 }  // namespace dftracer::utils::trace::index::build

@@ -763,10 +763,7 @@ dstd::Result<dstd::UniquePtr<Fold>> select_catalog_fold(
 
 coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
     const ViewPlan& plan, const ViewDefinition& vdef, std::size_t slot_count,
-    std::uint64_t limit,
-    const dstd::Function<void(std::size_t, dstd::Span<const dstd::StringView>)>&
-        on_batch,
-    dstd::Span<Fold* const> folds,
+    std::uint64_t limit, const BatchFn& on_batch, dstd::Span<Fold* const> folds,
     dftracer::utils::dstd::StringIntern* intern) {
     std::uint64_t skipped = 0;
     auto gathered = co_await gather_units(plan, vdef, skipped);
@@ -782,8 +779,13 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
     dstd::Vector<ScanCounts> counts_v(slot_count);
     const std::size_t nworkers = std::min(slot_count, units.size());
     dstd::Vector<CoverageSet> covered_v(nworkers);
-    dstd::Vector<dstd::Optional<dstd::Error>> worker_errors(nworkers);
     std::atomic<bool> failed{false};
+    // The first error of the workers, read after they join.
+    dstd::Optional<dstd::Error> first_error;
+    const auto fail_scan = [&](dstd::Error error) {
+        if (!failed.exchange(true, std::memory_order_relaxed))
+            first_error = std::move(error);
+    };
 
     bool any_needs_args = false;
     bool any_wants_schema = false;
@@ -838,8 +840,7 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                         auto next = co_await gen.next();
                         if (!next) break;
                         if (!*next) {
-                            worker_errors[w] = next->error();
-                            failed.store(true, std::memory_order_relaxed);
+                            fail_scan(next->error());
                             complete = false;
                             break;
                         }
@@ -852,12 +853,17 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                             complete = false;
                             break;
                         }
-                        if (is_cancelled(plan)) {
+                        if (is_cancelled(plan) ||
+                            failed.load(std::memory_order_relaxed)) {
                             complete = false;
                             break;
                         }
                         counts_v[w].add(*b);
-                        on_batch(w, b->events);
+                        if (auto handed = on_batch(w, b->events); !handed) {
+                            fail_scan(std::move(handed).error());
+                            complete = false;
+                            break;
+                        }
                         if (!slices.empty()) {
                             fold_events.clear();
                             for (auto line : b->events) {
@@ -922,8 +928,7 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
                             for (auto& s : slices) {
                                 auto stepped = s->step(fb);
                                 if (stepped) continue;
-                                worker_errors[w] = stepped.error();
-                                failed.store(true, std::memory_order_relaxed);
+                                fail_scan(stepped.error());
                                 step_failed = true;
                                 break;
                             }
@@ -954,8 +959,7 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
         co_return;
     });
 
-    for (auto& e : worker_errors)
-        if (e) co_return *e;
+    if (first_error) co_return std::move(*first_error);
 
     CoverageSet covered;
     for (auto& c : covered_v) covered.absorb(std::move(c));

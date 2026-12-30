@@ -75,8 +75,11 @@ DebugPeak debug_top_sites_at_peak(std::size_t count, DebugTotalVisit visit,
 
 /// Allocate from the active backend with a redzone behind the block and record
 /// @p site, the caller address, and the size in a side table that takes no
-/// memory from this heap. Aborts when the table is full.
-void* debug_allocate(std::size_t size, std::size_t align, void* site);
+/// memory from this heap. Null when the memory is not available, with
+/// @p may_use_kept only past the room the hard cap keeps back. Aborts when the
+/// table is full.
+void* debug_allocate(std::size_t size, std::size_t align, void* site,
+                     bool may_use_kept);
 
 /// Abort on a double free, a pointer this library never gave out, a @p sized
 /// free of another size and a redzone that was written. The block is filled
@@ -95,7 +98,7 @@ void debug_drain_held(std::uint16_t pool) noexcept;
 
 /// Move a block to a new one of @p new_size bytes in the pool of the old one,
 /// recorded at @p site. The free of the old block is checked as a sized free
-/// of @p old_size.
+/// of @p old_size. It may use the room the hard cap keeps back.
 void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                        std::size_t align, void* site);
 

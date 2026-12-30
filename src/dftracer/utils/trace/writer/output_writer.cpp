@@ -7,6 +7,8 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
@@ -24,6 +26,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/writer.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/indexer.h>
@@ -60,6 +63,8 @@ constexpr dstd::StringView HEADER_PREFIX =
 constexpr dstd::StringView ARGS_OPEN = "{\"nrows\":";
 constexpr dstd::StringView ARGS_KEY = "args.";
 constexpr std::size_t LINES_FLUSH_BYTES = 1024 * 1024;
+constexpr dstd::StringView LINES_STEP = "write to a file, lines";
+constexpr dstd::StringView COLUMN_STEP = "write to a file, column";
 // Rows the serial loop formats at a time. A wave of the parallel loop holds at
 // most about WAVE_TEXT_BYTES of text, cut into about SLICES_PER_THREAD slices
 // per runtime thread of at least MIN_SLICE_ROWS rows, so the threads end
@@ -271,14 +276,53 @@ bool write_element(json::Writer& w, const dataframe::Series& e,
     return true;
 }
 
+// The most bytes the JSON text of elements [begin, end) of `e` takes with its
+// brackets.
+std::size_t elements_bound(const dataframe::Series& e, std::int64_t begin,
+                           std::int64_t end) {
+    // Three more for the quotes and the comma.
+    const std::size_t element_bytes =
+        e.type() == TypeId::Decimal128
+            ? dataframe::decimal_text_bytes(false,
+                                            e.data_type().decimal_scale()) +
+                  3
+            : NUMBER_BYTES;
+    std::size_t bytes =
+        2 + static_cast<std::size_t>(end - begin) * element_bytes;
+    if (is_string_type(e.type()))
+        for (std::int64_t j = begin; j < end; ++j)
+            bytes += e.string_at(j).size() * ESCAPED_BYTE;
+    return bytes;
+}
+
+dstd::Result<dataframe::Series> flat_column(const dataframe::Series& c) {
+    if (c.is_flat()) return c.share();
+    if (!dstd::has_hard_limit()) return c.materialize();
+    memory::Reservation room;
+    if (auto admitted =
+            dstd::admit(room, dataframe::spill::flat_bytes(c), COLUMN_STEP);
+        !admitted)
+        return admitted.error();
+    return c.materialize();
+}
+
 // A List column as the JSON text of each cell, the form a table stores for a
 // field with elem "list". The text is a copy: a record holds each cell as
 // JSON text.
 dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
                                           dstd::StringView name) {
-    dataframe::Series flat = list.is_flat() ? list.share() : list.materialize();
-    if (flat.type() == TypeId::LargeList)
+    auto decoded = flat_column(list);
+    if (!decoded) return decoded.error();
+    dataframe::Series flat = std::move(*decoded);
+    const auto rows = static_cast<std::size_t>(flat.length());
+    const std::size_t offset_bytes = (rows + 1) * sizeof(std::int32_t);
+    if (flat.type() == TypeId::LargeList) {
+        memory::Reservation room;
+        if (auto admitted = dstd::admit(room, offset_bytes, COLUMN_STEP);
+            !admitted)
+            return admitted.error();
         flat = dataframe::Series{dataframe::narrow_large_list(flat.handle())};
+    }
     if (!flat.valid())
         return common::make_error<"list column {} has more than 2^31 items">(
             ErrorCode::InvalidArgument, name);
@@ -289,18 +333,31 @@ dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
     // The element readers see a FLAT child's buffers only, so a dictionary
     // or run-length child is decoded first.
     const dataframe::Series raw_child = flat.child(0);
-    const dataframe::Series child =
-        raw_child.is_flat() ? raw_child.share() : raw_child.materialize();
+    auto decoded_child = flat_column(raw_child);
+    if (!decoded_child) return decoded_child.error();
+    const dataframe::Series child = std::move(*decoded_child);
     const std::int64_t n = flat.length();
     dstd::String data;
-    dstd::Vector<std::int32_t> offsets(static_cast<std::size_t>(n) + 1, 0);
-    dstd::Vector<std::uint8_t> validity(static_cast<std::size_t>((n + 7) / 8),
-                                        0xFF);
+    dstd::Vector<std::int32_t> offsets;
+    dstd::Vector<std::uint8_t> validity;
+    if (auto grown = dstd::grow(offsets, rows + 1, COLUMN_STEP); !grown)
+        return grown.error();
+    if (auto grown = dstd::grow(validity, (rows + 7) / 8, COLUMN_STEP); !grown)
+        return grown.error();
+    offsets.resize(rows + 1, 0);
+    validity.resize((rows + 7) / 8, 0xFF);
+    const bool capped = dstd::has_hard_limit();
     for (std::int64_t i = 0; i < n; ++i) {
         if (flat.is_null(i)) {
             validity[static_cast<std::size_t>(i >> 3)] &=
                 static_cast<std::uint8_t>(~(1u << (i & 7)));
         } else {
+            if (capped) {
+                auto grown =
+                    dstd::grow(data, elements_bound(child, off[i], off[i + 1]),
+                               COLUMN_STEP);
+                if (!grown) return grown.error();
+            }
             json::Writer w(data);
             w.begin_array();
             bool stored = true;
@@ -321,6 +378,11 @@ dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
         offsets[static_cast<std::size_t>(i) + 1] =
             static_cast<std::int32_t>(data.size());
     }
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room, data.size() + offset_bytes + validity.size(), COLUMN_STEP);
+        !admitted)
+        return admitted.error();
     return dataframe::Series{dftu_series_new_string(
         static_cast<dftu_dtype>(TypeId::String), offsets.data(), data.data(), n,
         flat.null_count() > 0 ? validity.data() : nullptr)};
@@ -336,10 +398,12 @@ dstd::Result<OutColumn> prepare_column(const dataframe::DataFrame& frame,
         if (!text) return text.error();
         c.series = std::move(*text);
         c.type = c.series.type();
+    } else if (is_string_type(c.type)) {
+        c.series = frame.columns[i].share();
     } else {
-        c.series = frame.columns[i].is_flat() || is_string_type(c.type)
-                       ? frame.columns[i].share()
-                       : frame.columns[i].materialize();
+        auto flat = flat_column(frame.columns[i]);
+        if (!flat) return flat.error();
+        c.series = std::move(*flat);
     }
     c.raw = raw;
     if (c.raw && !is_string_type(c.type))
@@ -557,17 +621,21 @@ struct CompressedMember {
     dstd::String text;
     dstd::Vector<std::uint8_t> bytes;
     std::uint64_t rows = 0;
+    // Not a Result: a write that stopped reads no more members.
+    dstd::Optional<dstd::Error> error;
 };
 
-coro::CoroTask<dstd::Result<CompressedMember>> compress_member(
+coro::CoroTask<CompressedMember> compress_member(
     dstd::SharedPtr<CompressState> state, dstd::String text,
     std::uint64_t rows) {
     CompressedMember out;
     auto compressor = state->take();
-    if (!compressor->valid() ||
-        !compressor->compress_member_into(out.bytes, text.data(), text.size()))
-        co_return common::make_error(ErrorCode::Compression,
-                                     "member compression failed");
+    auto compressed =
+        compressor->compress_member_into(out.bytes, text.data(), text.size());
+    if (!compressed) {
+        out.error = compressed.error();
+        co_return out;
+    }
     state->give(std::move(compressor));
     out.text = std::move(text);
     out.rows = rows;
@@ -644,7 +712,7 @@ struct OutputWriter::Impl {
     struct Inflight {
         Partition* part = nullptr;
         std::uint64_t held = 0;
-        coro::SpawnFuture<dstd::Result<CompressedMember>> future;
+        coro::SpawnFuture<CompressedMember> future;
     };
     dstd::SharedPtr<CompressState> compression;
     dstd::Deque<Inflight> inflight;
@@ -701,7 +769,10 @@ struct OutputWriter::Impl {
 
     ~Impl() {
         gz.reset();
-        if (!committed && !staging.empty()) (void)dstd::fs::remove_all(staging);
+        if (committed || staging.empty()) return;
+        if (auto removed = dstd::fs::remove_all(staging); !removed)
+            DFTRACER_UTILS_LOG_WARN("cannot remove {}: {}", staging,
+                                    removed.error().message());
     }
 
     bool gzip() const { return opts.compress; }
@@ -753,11 +824,13 @@ struct OutputWriter::Impl {
                                    std::size_t begin, std::size_t end,
                                    dstd::String& out, std::uint64_t first_row,
                                    std::uint64_t row_base,
-                                   dstd::Vector<Arg>& args) const {
-        return records() ? format_records(batch, begin, end, out, first_row,
-                                          row_base, args)
-                         : format_events(begin, end, out, args);
-    }
+                                   dstd::Vector<Arg>& args) const;
+    /// The most bytes the lines of rows [begin, end) take. `escaped` gives the
+    /// bytes that one text takes in JSON.
+    template <class Escaped>
+    std::size_t lines_bound(const dataframe::DataFrame& batch,
+                            std::size_t begin, std::size_t end,
+                            Escaped escaped) const;
     coro::CoroTask<dstd::Result<OutputSummary>> finish_all();
     coro::CoroTask<dstd::Result<void>> drain_feeds();
     coro::CoroTask<dstd::Result<void>> write_batch(
@@ -1134,6 +1207,67 @@ dstd::Result<void> OutputWriter::Impl::format_events(
     return {};
 }
 
+template <class Escaped>
+std::size_t OutputWriter::Impl::lines_bound(const dataframe::DataFrame& batch,
+                                            std::size_t begin, std::size_t end,
+                                            Escaped escaped) const {
+    std::size_t row_bound = FRAME_BYTES + table_name.size() * ESCAPED_BYTE;
+    std::size_t text = 0;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        const OutColumn& c = columns[i];
+        row_bound += NUMBER_BYTES + batch.names[i].size() * ESCAPED_BYTE;
+        if (!is_string_type(c.type)) continue;
+        for (std::size_t row = begin; row < end; ++row) {
+            const auto at = static_cast<std::int64_t>(row);
+            if (c.has_nulls && c.series.is_null(at)) continue;
+            const dstd::StringView cell = c.series.string_at(at);
+            text += c.raw ? cell.size() : escaped(cell);
+        }
+    }
+    return text + (end - begin) * row_bound;
+}
+
+dstd::Result<void> OutputWriter::Impl::format_rows(
+    const dataframe::DataFrame& batch, std::size_t begin, std::size_t end,
+    dstd::String& out, std::uint64_t first_row, std::uint64_t row_base,
+    dstd::Vector<Arg>& args) const {
+    const auto format = [&](std::size_t from, std::size_t to) {
+        return records() ? format_records(batch, from, to, out,
+                                          first_row + (from - begin),
+                                          row_base + (from - begin), args)
+                         : format_events(from, to, out, args);
+    };
+    if (!dstd::has_hard_limit()) return format(begin, end);
+    // Blocks of rows whose text has room before it is made. A refused block is
+    // cut in half, down to one row at its exact size.
+    const auto most = [](dstd::StringView s) {
+        return s.size() * ESCAPED_BYTE;
+    };
+    std::size_t block = end - begin;
+    for (std::size_t at = begin; at < end;) {
+        block = std::min(block, end - at);
+        const std::size_t bound = lines_bound(batch, at, at + block, most);
+        if (block > 1 && bound > LINES_FLUSH_BYTES) {
+            block /= 2;
+            continue;
+        }
+        auto grown = dstd::grow(out, bound, LINES_STEP);
+        if (!grown && block > 1) {
+            block /= 2;
+            continue;
+        }
+        if (!grown)
+            grown = dstd::grow(
+                out, lines_bound(batch, at, at + 1, json::escaped_json_size),
+                LINES_STEP);
+        if (!grown) return grown;
+        if (auto formatted = format(at, at + block); !formatted)
+            return formatted;
+        at += block;
+    }
+    return {};
+}
+
 fileio::GzipWriterOptions OutputWriter::Impl::gzip_options(
     std::size_t part_index) {
     fileio::GzipWriterOptions g;
@@ -1310,13 +1444,13 @@ dstd::Result<void> OutputWriter::Impl::write_empty_part(
         const std::int64_t known = known_part_rows(0);
         text = header_with(known >= 0 ? known : 0);
     }
-    dstd::String bytes;
+    dstd::Vector<std::uint8_t> member;
+    dstd::StringView bytes = text;
     if (gzip()) {
-        const auto member = fileio::gzip_stored_member(text);
-        bytes.assign(reinterpret_cast<const char*>(member.data()),
-                     member.size());
-    } else {
-        bytes = std::move(text);
+        auto made = fileio::gzip_stored_member(text);
+        if (!made) return made.error();
+        member = std::move(*made);
+        bytes = {reinterpret_cast<const char*>(member.data()), member.size()};
     }
     auto wrote = dstd::fs::write_file(path, bytes);
     if (!wrote) return io_error("cannot write", path, wrote.error());
@@ -1565,10 +1699,11 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::open_part_file(
         p.c_end = 0;
         if (records()) {
             const auto first = fileio::gzip_stored_member(header_with(-1));
+            if (!first) co_return first.error();
             auto wrote = p.file->write_all_at(
-                0, dstd::ByteView(first.data(), first.size()));
+                0, dstd::ByteView(first->data(), first->size()));
             if (!wrote) co_return io_error("cannot write", path, wrote.error());
-            p.c_end = first.size();
+            p.c_end = first->size();
         }
         if (feed) {
             auto added = begin_fed_file(final_path_of(dstd::fmt<"{}/{}">(
@@ -1635,25 +1770,25 @@ coro::CoroTask<dstd::Result<void>> OutputWriter::Impl::reap_oldest() {
     inflight.pop_front();
     Partition& p = *member.part;
     --p.in_flight;
-    auto compressed = co_await member.future;
+    CompressedMember compressed = co_await member.future;
     compression->bytes.release(member.held);
-    if (!compressed) co_return compressed.error();
+    if (compressed.error) co_return *compressed.error;
     auto opening = open_part_file(p);
     auto opened = co_await std::move(opening);
     if (!opened) co_return opened;
-    const dstd::Vector<std::uint8_t>& bytes = compressed->bytes;
+    const dstd::Vector<std::uint8_t>& bytes = compressed.bytes;
     auto wrote = p.file->write_all_at(
         p.c_end, dstd::ByteView(bytes.data(), bytes.size()));
     if (!wrote) co_return io_error("cannot write", p.dir, wrote.error());
     if (p.fed != nullptr) {
-        auto feeding = feed->lines(*p.fed, compressed->text, *scope);
+        auto feeding = feed->lines(*p.fed, compressed.text, *scope);
         auto fed = co_await std::move(feeding);
         if (!fed) co_return fed;
         auto ending = feed->end_member(*p.fed, *scope);
         auto ended = co_await std::move(ending);
         if (!ended) co_return ended;
         p.placed.push_back(
-            {p.c_end, bytes.size(), compressed->text.size(), compressed->rows});
+            {p.c_end, bytes.size(), compressed.text.size(), compressed.rows});
     }
     p.c_end += bytes.size();
     co_return dstd::Result<void>{};
@@ -2248,14 +2383,15 @@ coro::CoroTask<void> OutputWriter::abort() {
     while (!s.inflight.empty()) {
         Impl::Inflight member = std::move(s.inflight.front());
         s.inflight.pop_front();
-        auto compressed = co_await member.future;
-        (void)compressed;
+        co_await member.future;
     }
     if (s.gz) {
         // A writer destroyed unclosed is aborted by a detached task, which can
         // outlive this one.
-        auto closing = s.gz->close();
-        (void)co_await std::move(closing);
+        auto aborting = s.gz->abort(
+            dstd::Error(ErrorCode::Internal, "the write was aborted"));
+        const dstd::Error first = co_await std::move(aborting);
+        (void)first;
         s.gz.reset();
     }
     if (s.feed) {

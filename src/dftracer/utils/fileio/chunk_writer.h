@@ -77,6 +77,9 @@ class ChunkWriter {
     coro::CoroTask<dstd::Result<void>> open();
     coro::CoroTask<dstd::Result<void>> write_line(dstd::ByteView line);
     coro::CoroTask<dstd::Result<void>> close();
+    /// As GzipLineWriter::abort(). Await it before the writer goes when a call
+    /// failed or its input did. Does nothing on a writer that is not open.
+    coro::CoroTask<dstd::Error> abort(dstd::Error error);
 
     std::size_t total_bytes_written() const { return total_bytes_; }
     std::size_t total_events_written() const { return total_events_; }

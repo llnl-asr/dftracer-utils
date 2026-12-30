@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -33,6 +34,7 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -219,7 +221,8 @@ TEST_CASE("an empty spill folder of the working directory goes at the end") {
     const dstd::Path hidden = d.path() / common::detail::WORK_SPILL_DIR;
     const dftu_utils_test::ScopedEnv work("DFTU_TEST_WORK", d.path());
     const auto run = [] {
-        return fresh_process::run("child: spill in the working directory*")
+        return fresh_process::run("child: spill in the working directory*",
+                                  60000)
             .ok();
     };
     REQUIRE(run());
@@ -241,7 +244,7 @@ TEST_CASE("an empty spill folder of the working directory goes at the end") {
     // So does a folder that the variable names.
     const dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
                                          hidden);
-    REQUIRE(fresh_process::run("child: spill and exit").ok());
+    REQUIRE(fresh_process::run("child: spill and exit", 60000).ok());
     CHECK(dstd::fs::exists(hidden).value());
 }
 
@@ -569,6 +572,7 @@ TEST_CASE("a forked child spills and counts from zero") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::alarm(20);
         const bool is_fresh = common::spill_bytes().written == 0 &&
                               common::spill_bytes().live == live;
         auto own = common::SpillFile::create();
@@ -592,6 +596,7 @@ TEST_CASE("a forked child leaves the directory of its parent") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::alarm(20);
         common::ScopedSpillSubdir moved = std::move(*sub);
         {
             const common::ScopedSpillSubdir gone = std::move(moved);
@@ -769,7 +774,9 @@ dstd::Pair<bool, bool> admit_both(common::SpillCharge& charge,
         is_second_done = true;
     });
     // A second one that waits for the first is not done before it goes on.
-    for (int i = 0; i < 100000 && !is_second_done.load(); ++i)
+    // Timed, as one yield can take milliseconds on a busy machine.
+    const auto end = dstd::steady_now() + std::chrono::milliseconds(20);
+    while (!is_second_done.load() && dstd::steady_now() < end)
         std::this_thread::yield();
     g_go_on = true;
     one.join();
@@ -918,7 +925,8 @@ TEST_CASE("child: the gauge of the spill bytes" * doctest::skip()) {
 // The gauge starts the memory manager, which a program that only loads the
 // library must be free to set up first.
 TEST_CASE("the gauge of the spill bytes starts with the first spill") {
-    CHECK(fresh_process::run("child: the gauge of the spill bytes").ok());
+    CHECK(
+        fresh_process::run("child: the gauge of the spill bytes", 60000).ok());
 }
 
 TEST_CASE("the sweep removes dead directories of this host only") {

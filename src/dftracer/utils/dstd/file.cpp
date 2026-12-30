@@ -269,12 +269,14 @@ Expected<std::size_t, Error> pwritev_skip(int handle, std::uint64_t offset,
                                           std::size_t skip,
                                           Span<const ByteView> data) {
     struct iovec vecs[File::MAX_VECTORED_BUFFERS];
-    const auto count = std::min(data.size(), File::MAX_VECTORED_BUFFERS);
+    const auto most = std::min(data.size(), File::MAX_VECTORED_BUFFERS);
     std::size_t bytes = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const ByteView part = i == 0 ? data[i].subspan(skip) : data[i];
-        if (part.size() > MAX_OFFSET - bytes)
-            return Unexpected(internal::errno_error(EINVAL, "pwritev size"));
+    std::size_t count = 0;
+    for (; count < most && bytes < File::MAX_IO_BYTES; ++count) {
+        const std::size_t i = count;
+        ByteView part = i == 0 ? data[i].subspan(skip) : data[i];
+        part =
+            part.subspan(0, std::min(part.size(), File::MAX_IO_BYTES - bytes));
         vecs[i] = {const_cast<std::byte*>(part.data()), part.size()};
         bytes += part.size();
     }
@@ -291,6 +293,7 @@ Expected<std::size_t, Error> pwritev_skip(int handle, std::uint64_t offset,
 
 Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
                                            Span<std::uint8_t> out) const {
+    out = out.first(std::min(out.size(), MAX_IO_BYTES));
     return io_at(offset, out.size(), "pread", [&](off_t at) {
         return ::pread(handle_, out.data(), out.size(), at);
     });
@@ -298,6 +301,7 @@ Expected<std::size_t, Error> File::read_at(std::uint64_t offset,
 
 Expected<std::size_t, Error> File::write_at(std::uint64_t offset,
                                             ByteView data) const {
+    data = data.subspan(0, std::min(data.size(), MAX_IO_BYTES));
     return io_at(offset, data.size(), "pwrite", [&](off_t at) {
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
         if (!take_disk_room(data.size())) return ssize_t{-1};
@@ -339,12 +343,14 @@ Expected<void, Error> File::write_all_at(std::uint64_t offset,
 Expected<std::size_t, Error> File::read_vectored_at(
     std::uint64_t offset, Span<const Span<std::uint8_t>> buffers) const {
     struct iovec vecs[MAX_VECTORED_BUFFERS];
-    const std::size_t count = std::min(buffers.size(), MAX_VECTORED_BUFFERS);
+    const std::size_t most = std::min(buffers.size(), MAX_VECTORED_BUFFERS);
     std::size_t bytes = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        vecs[i].iov_base = buffers[i].data();
-        vecs[i].iov_len = buffers[i].size();
-        bytes += buffers[i].size();
+    std::size_t count = 0;
+    for (; count < most && bytes < MAX_IO_BYTES; ++count) {
+        const std::size_t size =
+            std::min(buffers[count].size(), MAX_IO_BYTES - bytes);
+        vecs[count] = {buffers[count].data(), size};
+        bytes += size;
     }
     auto at = to_offset(offset, bytes, "preadv");
     if (!at) return Unexpected(at.error());

@@ -39,6 +39,9 @@ class Snapshot;
 inline std::atomic<bool> g_fail_floor_reads{false};
 /// The count of Snapshot::highest_generation calls. For tests.
 inline std::atomic<std::uint64_t> g_floor_reads{0};
+/// Runs in Snapshot::open() after it listed the directory, before it opens the
+/// files. For tests.
+inline std::atomic<void (*)()> g_listed_probe{nullptr};
 #endif
 
 /// The highest generation a scope has in one directory, over copies and drops.

@@ -10,11 +10,13 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
 #include <store/test_support.h>
 #include <testing_utilities.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <utility>
@@ -269,6 +271,79 @@ TEST_SUITE("store pack") {
         CHECK(data_files(dir) == 1);
         CHECK(rows_of(store, ns, a) == Rows{{"k", "1"}});
         CHECK(rows_of(store, ns, c) == Rows{{"k", "2"}});
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a reader that listed the files before a pack sees every scope") {
+        dftu_utils_test::ScopedTestDir dir("store_pack_listed");
+        static dstd::Optional<Store> store;
+        store.emplace(open_store(dir));
+        const NamespaceSpec spec = spec_of("dftu.pack.listed");
+        const Namespace ns = register_ns(*store, spec);
+        const ScopeKey scopes[] = {scope_of("/t/one.pfw"),
+                                   scope_of("/t/two.pfw")};
+        for (const ScopeKey& scope : scopes) {
+            put_all(*store, ns, scope, {{"a", "1"}});
+            close_writer(*store);
+        }
+        REQUIRE(data_files(dir) == 2);
+        // An open reads only the files that the summary leaves out.
+        REQUIRE(dstd::fs::remove(dir.path() / engine::SUMMARY_FILE_NAME)
+                    .has_value());
+
+        engine::g_listed_probe.store([] {
+            engine::g_listed_probe.store(nullptr);
+            CHECK(run(store->pack(no_keep())).has_value());
+        });
+        const auto snapshot = engine::Snapshot::open(dir.path());
+        CHECK(engine::g_listed_probe.exchange(nullptr) == nullptr);
+        store.reset();
+        CHECK(data_files(dir) == 1);
+        REQUIRE(snapshot.has_value());
+        CHECK(snapshot->skipped().empty());
+        for (const ScopeKey& scope : scopes)
+            CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
+    }
+
+    TEST_CASE("a reader that listed a replaced directory reads the new one") {
+        dftu_utils_test::ScopedTestDir parent("store_pack_replaced");
+        static dstd::Path dir, next, old;
+        dir = parent.path() / "store";
+        next = parent.path() / "next";
+        old = parent.path() / "old";
+        const NamespaceSpec spec = spec_of("dftu.pack.replaced");
+        const auto fill = [&](const dstd::Path& at, const ScopeKey& scope) {
+            auto store = Store::open(at);
+            REQUIRE(store.has_value());
+            put_all(*store, register_ns(*store, spec), scope, {{"a", "1"}});
+            close_writer(*store);
+            REQUIRE(
+                dstd::fs::remove(at / engine::SUMMARY_FILE_NAME).has_value());
+        };
+        fill(dir, scope_of("/t/old.pfw"));
+        fill(next, scope_of("/t/new.pfw"));
+
+        engine::g_listed_probe.store([] {
+            engine::g_listed_probe.store(nullptr);
+            CHECK(dstd::fs::rename(dir, old).has_value());
+            CHECK(dstd::fs::rename(next, dir).has_value());
+        });
+        const auto snapshot = engine::Snapshot::open(dir);
+        CHECK(engine::g_listed_probe.exchange(nullptr) == nullptr);
+        REQUIRE(snapshot.has_value());
+        CHECK(snapshot->skipped().empty());
+        CHECK(snapshot->state(spec, scope_of("/t/new.pfw")) ==
+              ScopeState::Ready);
+    }
+#endif
+
+    TEST_CASE("a data file that cannot be found is an error") {
+        dftu_utils_test::ScopedTestDir dir("store_pack_away");
+        const dstd::Path away = dir.path() / "w-away.dfs";
+        REQUIRE(::symlink("no-such-file", away.c_str()) == 0);
+        const auto snapshot = engine::Snapshot::open(dir.path());
+        REQUIRE_FALSE(snapshot.has_value());
+        CHECK(snapshot.error().is(dstd::Condition::Io));
     }
 
     TEST_CASE("one small file alone stays as it is") {

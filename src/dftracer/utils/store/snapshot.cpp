@@ -333,8 +333,123 @@ dstd::Vector<std::uint8_t> prefix_end(ByteView prefix) {
     return out;
 }
 
+/// The sorted names of the data files in the open directory `handle`.
+dstd::Expected<dstd::Vector<dstd::String>, dstd::Error> data_file_names(
+    dstd::PathView dir, const dstd::Dir& handle) {
+    auto listing = handle.entries();
+    if (!listing) return open_error(dir, listing.error());
+    dstd::Vector<dstd::String> names;
+    for (const dstd::DirEntry& entry : *listing) {
+        if (has_data_file_suffix(entry.name)) names.emplace_back(entry.name);
+    }
+    if (listing->error() != 0) {
+        return open_error(
+            dir, dstd::internal::errno_error(listing->error(), "readdir"));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+/// The data files that one listing of a directory named, each open or with the
+/// error of its open. A file with neither holds no commit yet.
+struct OpenedFiles {
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<dstd::Optional<detail::FileData>> files;
+    dstd::Vector<dstd::Optional<dstd::Error>> errors;
+    dstd::Vector<std::uint8_t> from_summary;
+    double ms_list = 0;
+    double ms_open_files = 0;
+
+    /// The first file that was deleted after the listing named it.
+    dstd::Optional<std::size_t> gone() const {
+        for (std::size_t i = 0; i < errors.size(); ++i)
+            if (errors[i] && errors[i]->is(dstd::Condition::NotFound)) return i;
+        return dstd::nullopt;
+    }
+};
+
+/// How often an open lists a directory whose files go away before it opens
+/// them.
+constexpr int MAX_LISTINGS = 8;
+
 /// The fewest data files an open spreads over the default runtime.
 constexpr std::size_t PARALLEL_OPEN_FILES = 8;
+
+Runtime* open_runtime(std::size_t files) {
+    return files >= PARALLEL_OPEN_FILES ? fork_join_runtime() : nullptr;
+}
+
+/// Lists the directory `dir`, held open as `base` unless null, and opens each
+/// data file in it.
+dstd::Expected<OpenedFiles, dstd::Error> open_listed(
+    dstd::PathView dir, const dstd::SharedPtr<const dstd::Dir>& base) {
+    const auto start = dstd::steady_now();
+    dstd::Optional<dstd::Dir> by_path;
+    if (!base) {
+        auto opened = dstd::Dir::open(dir);
+        if (!opened) return open_error(dir, opened.error());
+        by_path.emplace(std::move(*opened));
+    }
+    auto names = data_file_names(dir, base ? *base : *by_path);
+    if (!names) return dstd::Unexpected<dstd::Error>(names.error());
+    OpenedFiles out;
+    out.names = std::move(*names);
+    out.files.resize(out.names.size());
+    out.errors.resize(out.names.size());
+    out.from_summary.resize(out.names.size());
+    // A summary that cannot be read only leaves every file to open as before.
+    const auto summary = read_summary(dir, base.get());
+    dstd::HashMap<dstd::String, const SummaryEntry*> summarized;
+    if (summary) {
+        for (const SummaryEntry& entry : *summary)
+            summarized.emplace(entry.name, &entry);
+    }
+    out.ms_list = ms_since(start);
+    const auto listed = dstd::steady_now();
+#if DFTRACER_UTILS_TEST_PROBES
+    if (auto* const probe = g_listed_probe.load(std::memory_order_relaxed))
+        probe();
+#endif
+    const auto keep = [&](std::size_t index, DataFileReader&& reader) {
+        detail::FileData& file = out.files[index].emplace(std::move(reader));
+        file.name = out.names[index];
+        file.writer_random = file.reader.index().writer_random;
+    };
+    const auto open_one = [&](std::size_t index) {
+        const dstd::Path path = dir / out.names[index];
+        const auto entry = summarized.find(out.names[index]);
+        if (entry != summarized.end()) {
+            auto reader =
+                DataFileReader::from_summary(path, *entry->second, base);
+            if (reader) {
+                keep(index, std::move(*reader));
+                out.from_summary[index] = 1;
+                return;
+            }
+        }
+        auto reader =
+            DataFileReader::open(path, FooterItems::Directory, base.get());
+        if (reader) {
+            keep(index, std::move(*reader));
+            return;
+        }
+        // Another process just created it and has not written its header, or
+        // crashed before that. Either way it holds no commit.
+        const auto size = base ? file_size_in(*base, out.names[index])
+                               : dstd::fs::file_size(path);
+        if (size && *size < FILE_HEADER_BYTES) return;
+        out.errors[index] = size ? reader.error() : size.error();
+    };
+    auto ran = for_each_index(open_runtime(out.names.size()), out.names.size(),
+                              1, open_one);
+    if (!ran) return dstd::Unexpected<dstd::Error>(ran.error());
+    for (const dstd::Optional<dstd::Error>& error : out.errors) {
+        if (error && dstd::is_out_of_resources(*error))
+            return dstd::Unexpected<dstd::Error>(*error);
+    }
+    out.ms_open_files = ms_since(listed);
+    return out;
+}
 
 constexpr std::int64_t COMMIT_GRAIN = 4;
 
@@ -568,80 +683,30 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
     pages_ = dstd::make_unique<PageCache>(cache_bytes);
     groups_ = dstd::make_unique<detail::GroupIndex>();
     const auto start = dstd::steady_now();
-    dstd::Vector<dstd::String> names;
-    dstd::Optional<dstd::Dir> by_path;
-    if (!base) {
-        auto opened = dstd::Dir::open(dir);
-        if (!opened) return open_error(dir, opened.error());
-        by_path.emplace(std::move(*opened));
-    }
-    const dstd::Dir& dir_handle = base ? *base : *by_path;
-    auto listing = dir_handle.entries();
-    if (!listing) return open_error(dir, listing.error());
-    for (const dstd::DirEntry& entry : *listing) {
-        if (has_data_file_suffix(entry.name)) names.emplace_back(entry.name);
-    }
-    if (listing->error() != 0) {
-        return open_error(
-            dir, dstd::internal::errno_error(listing->error(), "readdir"));
-    }
-    std::sort(names.begin(), names.end());
-    // A summary that cannot be read only leaves every file to open as before.
-    auto summary = read_summary(dir, base.get());
-    dstd::HashMap<dstd::String, const SummaryEntry*> summarized;
-    if (summary) {
-        for (const SummaryEntry& entry : *summary) {
-            summarized.emplace(entry.name, &entry);
+    // A pack of another process deletes the files that it merged, and their
+    // rows are then in a file that a listing made before it does not name.
+    dstd::Optional<OpenedFiles> found;
+    for (int listings = 1; !found; ++listings) {
+        auto listed = open_listed(dir, base);
+        if (!listed) return dstd::Unexpected<dstd::Error>(listed.error());
+        const dstd::Optional<std::size_t> gone = listed->gone();
+        if (!gone) {
+            found.emplace(std::move(*listed));
+        } else if (listings == MAX_LISTINGS) {
+            const dstd::Path path = dir / listed->names[*gone];
+            return dstd::Unexpected<dstd::Error>(
+                dstd::Error::from_format<
+                    "store: {} is in its directory but cannot be found">(
+                    dstd::Condition::Io, path.str()));
         }
     }
-    const auto listed = dstd::steady_now();
-
-    Runtime* const runtime =
-        names.size() >= PARALLEL_OPEN_FILES ? fork_join_runtime() : nullptr;
-
-    dstd::Vector<dstd::Optional<detail::FileData>> opened(names.size());
-    dstd::Vector<dstd::Optional<dstd::Error>> open_errors(names.size());
-    dstd::Vector<std::uint8_t> from_summary(names.size(), 0);
-    const auto open_one = [&](std::size_t index) {
-        const dstd::Path path = dir / names[index];
-        const auto listed_entry = summarized.find(names[index]);
-        if (listed_entry != summarized.end()) {
-            auto reader =
-                DataFileReader::from_summary(path, *listed_entry->second, base);
-            if (reader) {
-                detail::FileData& file =
-                    opened[index].emplace(std::move(*reader));
-                file.name = names[index];
-                file.writer_random = file.reader.index().writer_random;
-                from_summary[index] = 1;
-                return;
-            }
-        }
-        auto reader =
-            DataFileReader::open(path, FooterItems::Directory, base.get());
-        if (!reader) {
-            // Another process just created it and has not written its header,
-            // or crashed before that. Either way it holds no commit.
-            const auto size = base ? file_size_in(*base, names[index])
-                                   : dstd::fs::file_size(path);
-            if (!size || *size >= FILE_HEADER_BYTES) {
-                open_errors[index] = reader.error();
-            }
-            return;
-        }
-        detail::FileData& file = opened[index].emplace(std::move(*reader));
-        file.name = names[index];
-        file.writer_random = file.reader.index().writer_random;
-    };
-    if (auto ran = for_each_index(runtime, names.size(), 1, open_one); !ran) {
-        return dstd::Unexpected<dstd::Error>(ran.error());
-    }
+    auto& [names, opened, open_errors, from_summary, ms_list, ms_open_files] =
+        *found;
+    Runtime* const runtime = open_runtime(names.size());
     const auto open_done = dstd::steady_now();
 
     for (std::size_t index = 0; index < names.size(); ++index) {
         if (open_errors[index]) {
-            if (dstd::is_out_of_resources(*open_errors[index]))
-                return dstd::Unexpected<dstd::Error>(*open_errors[index]);
             warn_skipped(dir, names[index], *open_errors[index]);
             skipped_.push_back({names[index], *open_errors[index]});
             continue;
@@ -698,10 +763,8 @@ dstd::Expected<void, dstd::Error> Snapshot::load(
         open_stats_.commits += file.commits.size();
         open_stats_.extents += file.reader.index().extent_refs.size();
     }
-    open_stats_.ms_list =
-        std::chrono::duration<double, std::milli>(listed - start).count();
-    open_stats_.ms_open_files =
-        std::chrono::duration<double, std::milli>(open_done - listed).count();
+    open_stats_.ms_list = ms_list;
+    open_stats_.ms_open_files = ms_open_files;
     open_stats_.ms_tables =
         std::chrono::duration<double, std::milli>(built - open_done).count();
     open_stats_.ms_total = ms_since(start);

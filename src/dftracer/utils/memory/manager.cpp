@@ -185,16 +185,12 @@ struct CacheEntry {
 CacheEntry g_cache_entries[CACHE_SLOTS];
 std::uint64_t g_cache_ids = 0;
 std::atomic<std::uint32_t> g_cache_count{0};
-std::atomic<bool> g_cache_table_taken{false};
+// Asleep, not spinning: near a limit each thread can wait here while one frees.
+pthread_mutex_t g_cache_table_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct CacheTable {
-    CacheTable() noexcept {
-        while (g_cache_table_taken.exchange(true, std::memory_order_acquire))
-            ::sched_yield();
-    }
-    ~CacheTable() {
-        g_cache_table_taken.store(false, std::memory_order_release);
-    }
+    CacheTable() noexcept { ::pthread_mutex_lock(&g_cache_table_lock); }
+    ~CacheTable() { ::pthread_mutex_unlock(&g_cache_table_lock); }
     CacheTable(const CacheTable&) = delete;
     CacheTable& operator=(const CacheTable&) = delete;
 
@@ -216,7 +212,7 @@ struct CacheTable {
 void forget_caches() noexcept {
     for (CacheEntry& e : g_cache_entries) e = CacheEntry{};
     g_cache_count.store(0, std::memory_order_relaxed);
-    g_cache_table_taken.store(false, std::memory_order_relaxed);
+    ::pthread_mutex_init(&g_cache_table_lock, nullptr);
 }
 
 alignas(64) std::atomic<Manager*> g_manager{nullptr};

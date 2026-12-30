@@ -7,6 +7,8 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
 
+#include <cmath>
+
 namespace dftracer::utils::domains::server {
 
 using namespace dftracer::utils::trace;
@@ -113,18 +115,17 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         const auto ensured = co_await ensure_viz_summary(index);
         if (!ensured) co_return HttpResponse::from_error(ensured.error());
         const VizSummary* s = *ensured;
+        // The filter of the scan takes a whole duration, except on a path.
+        const double least = fields.by_path ? min_dur : std::floor(min_dur);
         if (s != nullptr && s->long_threshold_us > 0 &&
-            min_dur >= s->long_threshold_us) {
+            least >= s->long_threshold_us) {
             const auto [has_pid, has_tid, want_pid, want_tid] =
                 pid_tid_filter(params);
             dstd::Vector<const VizSummary::AppSpan*> hits;
             for (const auto& ev : s->long_events) {
-                if (static_cast<double>(ev.end - ev.begin) < min_dur) continue;
-                if (static_cast<double>(ev.end) <= begin ||
-                    static_cast<double>(ev.begin) >= end)
-                    continue;
                 if (has_pid && ev.pid != want_pid) continue;
                 if (has_tid && ev.tid != want_tid) continue;
+                if (!long_event_in(ev, begin, end, least)) continue;
                 hits.push_back(&ev);
             }
             // Keep the widest: a shallow zoom can match more of the list than

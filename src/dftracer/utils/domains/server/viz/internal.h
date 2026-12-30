@@ -23,7 +23,9 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace dftracer::utils::domains::server {
 
@@ -174,6 +176,39 @@ inline bool parse_event_scalars(dstd::StringView event, EventScalars& out) {
     thread_local json::Document document;
     auto parsed = document.parse(event);
     return parsed && parse_event_scalars(*parsed, out);
+}
+
+/// How far the listed length of @p sp can lie from that of its record: the list
+/// holds whole times, and the end of an event is a rounded sum past 2^53.
+inline double listed_error(const VizSummary::AppSpan& sp) {
+    const double stop = static_cast<double>(sp.end);
+    return 1 + (std::nextafter(stop, std::numeric_limits<double>::infinity()) -
+                stop);
+}
+
+/// True when the long event @p sp lasts at least @p min_dur, starts before
+/// @p end and is open after @p begin, by the times of its record. An event of
+/// no length counts at its start. Only an event that its listed times do not
+/// settle is parsed.
+inline bool long_event_in(const VizSummary::AppSpan& sp, double begin,
+                          double end, double min_dur) {
+    double ts = static_cast<double>(sp.begin);
+    double stop = static_cast<double>(sp.end);
+    double dur = static_cast<double>(sp.end - sp.begin);
+    const double error = listed_error(sp);
+    // A listed time is its record's rounded down, so less than 1 too early.
+    if (ts >= end || begin - stop >= 1 || min_dur - dur >= error) return false;
+    const auto inside = [&] {
+        return dur >= min_dur && ts < end && (stop > begin || ts >= begin);
+    };
+    if (end - ts >= 1 && (min_dur <= 0 || dur - min_dur >= error) && inside())
+        return true;
+    if (EventScalars s; parse_event_scalars(sp.json, s) && s.has_ts) {
+        ts = s.ts;
+        dur = std::max(0.0, s.dur);
+        stop = ts + dur;
+    }
+    return inside();
 }
 
 // Per-name (or per-group) duration aggregate, shared by the stats fold and the

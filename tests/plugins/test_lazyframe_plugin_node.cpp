@@ -6,6 +6,7 @@
 // test_provider_schema_types.cpp uses for dftu_source_vt.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <budget_guard.h>
 #include <coro/failing.h>
 #include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/coro/task.h>
@@ -463,10 +464,6 @@ void press_budget() {
         memory::detail::PoolAccess::reserve(memory::root_pool(), PROBE_BYTES);
     CHECK_FALSE(refused);
 }
-
-struct BudgetGuard {
-    ~BudgetGuard() { memory::detail::Manager::get().set_budget(0); }
-};
 
 // The probe's view of one cursor: the pressure it makes at its first next()
 // and the one it lifts at its second.
@@ -1484,7 +1481,7 @@ TEST_SUITE("lazyframe plugin node") {
         CHECK(out.num_rows() == 3);
     }
     TEST_CASE("a node cursor's reclaimer runs between two next() calls") {
-        BudgetGuard guard;
+        dftu_utils_test::BudgetGuard guard;
         auto memory = dstd::make_shared<plugins::host::PluginMemory>(
             "node_cursor_memory");
         MemoryProbe probe;
@@ -1494,7 +1491,7 @@ TEST_SUITE("lazyframe plugin node") {
     }
 
     TEST_CASE("a provider cursor's reclaimer runs between two next() calls") {
-        BudgetGuard guard;
+        dftu_utils_test::BudgetGuard guard;
         auto memory = dstd::make_shared<plugins::host::PluginMemory>(
             "provider_cursor_memory");
         MemoryProbe probe;
@@ -1503,7 +1500,7 @@ TEST_SUITE("lazyframe plugin node") {
     }
 
     TEST_CASE("a reservation a cursor leaves is released when it closes") {
-        BudgetGuard guard;
+        dftu_utils_test::BudgetGuard guard;
         auto memory = dstd::make_shared<plugins::host::PluginMemory>(
             "leaked_cursor_memory");
 

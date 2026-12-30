@@ -391,7 +391,7 @@ dftracer_server
   seeks, larger index
 - ``--member-cache-size <bytes>``: Bytes of decoded gzip members retained to
   share across concurrent queries (0 disables retention but still coalesces
-  in-flight decodes; default: 1073741824 B / 1 GB)
+  in-flight decodes; default: a quarter of the memory budget, at most 1 GB)
 - ``--timeout <s>``: Auto-shutdown after this much uptime (0 disables,
   default). Useful to stop lingering processes when a client such as the
   VSCode extension closes without killing the server

@@ -361,11 +361,8 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     if (s) {
         dftracer::utils::json::RecordParser lp;
         for (const auto& sp : s->long_events) {
-            double sb = static_cast<double>(sp.begin);
-            if (sb >= event_begin) continue;  // already covered by the scan
-            double lo = std::max(begin, sb);
-            double hi = std::min(end, static_cast<double>(sp.end));
-            if (hi <= lo) continue;
+            // The scan covers the starts from `event_begin` on.
+            if (!long_event_in(sp, begin, event_begin, 0)) continue;
             auto pr = lp.parse(simdjson::padded_string(sp.json));
             if (pr.error()) pr = json::parse_refused(lp, sp.json);
             if (pr.error() || !pr.value_unsafe().is_object()) continue;
@@ -377,7 +374,11 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                     json::JsonValue(fields.by_path ? root["args"].value_unsafe()
                                                    : root)))
                 continue;
-            double dur = static_cast<double>(sp.end - sp.begin);
+            const double ts = json_number(root["ts"].value_unsafe());
+            const double dur = json_number(root["dur"].value_unsafe());
+            const double lo = std::max(begin, ts);
+            const double hi = std::min(end, ts + dur);
+            if (hi <= lo) continue;
             auto& a = by_key[extract_group_value(root, gcol)];
             a.add(1.0, hi - lo, dur, dur);
             a.mark(lo, hi, begin, cov_bw);

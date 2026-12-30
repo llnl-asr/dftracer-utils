@@ -34,9 +34,12 @@ struct VizSummary {
     static constexpr std::size_t MAX_LANES = 16'384;
 
     /// Levels below level 0, each 4x finer. The build coarsens the pyramid
-    /// rather than exceed MAX_FINE_CELLS.
+    /// rather than exceed MAX_FINE_CELLS. A build with less than a full share
+    /// of the memory budget scales these limits down.
     static constexpr std::size_t EXTRA_LEVELS = 3;
     static constexpr std::size_t MAX_FINE_CELLS = 16'000'000;
+    static constexpr std::size_t MAX_FINE_BUCKETS = MAX_BUCKETS_PER_LANE
+                                                    << (2 * EXTRA_LEVELS);
 
     struct Cell {
         std::uint32_t count = 0;
@@ -59,7 +62,7 @@ struct VizSummary {
         double bucket_us = 0;
         dstd::Vector<Lane> lanes;
         /// I/O counter tracks at this resolution, size == nbuckets. Dense and
-        /// lane-independent, so the whole pyramid of them costs a few MB.
+        /// lane-independent.
         dstd::Vector<double> read_bytes;
         dstd::Vector<double> write_bytes;
         dstd::Vector<double> ops;
@@ -175,12 +178,13 @@ struct VizSummary {
     };
     dstd::Vector<AppSpan> app_spans;
 
-    /// Events at least `long_threshold_us` wide and events outside [@ref
-    /// t_begin, @ref t_end), kept whole and excluded from every level's cells.
-    /// A request serves the ones
-    /// at least one pixel wide as real spans and folds the rest back into
-    /// density blocks, which is what a live scan of the window would do.
-    /// Whole-trace records past the outside cap fold into the first cell.
+    /// Long events and events outside [@ref t_begin, @ref t_end), kept whole
+    /// and excluded from every level's cells. The list has every event at
+    /// least `long_threshold_us` wide, and can have narrower ones. A request
+    /// serves the ones at least one pixel wide as real spans and folds the
+    /// rest back into density blocks, which is what a live scan of the window
+    /// would do. Whole-trace records past the outside cap fold into the first
+    /// cell.
     dstd::Vector<AppSpan> long_events;  ///< ascending by begin
     /// In the trace's own time unit, as the summary reads ts and dur raw.
     double long_threshold_us = 0;

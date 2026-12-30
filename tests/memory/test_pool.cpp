@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <budget_guard.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/allocator.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -18,6 +19,8 @@ using namespace dftracer::utils;
 
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+
+using dftu_utils_test::BudgetGuard;
 
 namespace {
 
@@ -40,13 +43,6 @@ struct CaptureReports {
     }
     ~CaptureReports() { set_reporter(previous); }
     Reporter previous;
-};
-
-struct BudgetGuard {
-    explicit BudgetGuard(std::size_t bytes) {
-        Manager::get().set_budget(bytes);
-    }
-    ~BudgetGuard() { Manager::get().set_budget(0); }
 };
 
 Pool& root() { return Manager::get().root(); }

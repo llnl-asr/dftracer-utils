@@ -387,6 +387,52 @@ TEST_SUITE("ViewPartials") {
         }
     }
 
+    TEST_CASE("count and time bounds of the index equal those of the scan") {
+        // The first record ends after the last one starts, and the last one has
+        // no duration.
+        TestEnvironment env{10};
+        indexed_files_helpers::IndexedFiles fx;
+        fx.gz.push_back(indexed_files_helpers::write_gz_file(
+            env, 0, MEMBER_BYTES, [](dftu_utils_test::FileOut& o) {
+                for (int j = 0; j < READS; ++j)
+                    o << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":)"
+                      << (BASE_TS + j * 100) << R"(,"dur":)"
+                      << (j == 0 ? 30000 : 50) << "}\n";
+                o << R"({"ph":2,"name":"cpu","cat":"sys","pid":1,"tid":1,"ts":)"
+                  << (BASE_TS + 10000) << R"(,"args":{"load":3}})" << "\n";
+                o << R"({"ph":1,"name":"mark","cat":"POSIX","pid":1,"tid":1,"ts":)"
+                  << (BASE_TS + 20000) << "}\n";
+            }));
+        trace::index::IndexerOptions o;
+        o.index_dir = env.dir() / "idx";
+        o.checkpoint_size = MEMBER_BYTES;
+        fx.index_path = indexed_files_helpers::index_files(fx.gz, o);
+
+        const dstd::Vector<AggSpec> bounds{{AggOp::Count, "", "n"},
+                                           {AggOp::Min, "ts", "first"},
+                                           {AggOp::Max, "ts", "last"},
+                                           {AggOp::Max, "te", "end"}};
+        dstd::Vector<dataframe::DataFrame> expected;
+        for (const bool events_only : {false, true}) {
+            auto p = views::detail::scan::from_files(fx.files());
+            if (events_only) p = views::detail::scan::phase(p, Phase::Events);
+            expected.push_back(
+                full_scan_frame(views::detail::scan::agg(p, bounds)));
+        }
+        fx.delete_traces();
+        const View all = fx.view();
+        const View events = all.phase(Phase::Events);
+        same_rows(dftu_utils_test::ok(all.agg(bounds).collect().get()),
+                  expected[0], {});
+        const dataframe::DataFrame got =
+            dftu_utils_test::ok(events.agg(bounds).collect().get());
+        same_rows(got, expected[1], {});
+        CHECK(bnum(got, 0, "n") == READS + 1);
+        CHECK(bnum(got, 0, "first") == static_cast<double>(BASE_TS));
+        CHECK(bnum(got, 0, "last") == static_cast<double>(BASE_TS + 20000));
+        CHECK(bnum(got, 0, "end") == static_cast<double>(BASE_TS + 30000));
+    }
+
     TEST_CASE(
         "the stats rollup answers from the partials with the traces deleted") {
         // The aggregates dftracer_stats groups by category, pid and tid.

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arpa/inet.h>
 #include <binaries/cli_tool.h>
+#include <binaries/process_result.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -14,6 +15,8 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <doctest/doctest.h>
 #include <netinet/in.h>
+#include <read_child.h>
+#include <scoped_env.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -534,6 +537,26 @@ TEST_CASE("DFTracer Server - binary exists") {
         return;
     }
     CHECK(!binary.empty());
+}
+
+TEST_CASE("DFTracer Server - the decode cache follows the memory budget") {
+    const auto binary = find_server_binary();
+    if (binary.empty()) return;
+    const auto help_at = [&](dstd::CStringView budget) {
+        const dftu_utils_test::ScopedEnv env("DFTRACER_UTILS_MEM_BUDGET",
+                                             budget);
+        const dstd::Vector<dstd::String> args{"--help"};
+        const auto run = dftu_utils_test::run_process_result(
+            binary, args, dftu_utils_test::Capture::StdoutAndStderr);
+        CHECK(run.exit_code == 0);
+        return run.text;
+    };
+    CHECK(help_at("512MB").find("at most 1GB [default: \"134217728\"]") !=
+          dstd::String::npos);
+    // A 32-bit size cannot hold this budget.
+    if constexpr (sizeof(std::size_t) > 4)
+        CHECK(help_at("64GB").find("at most 1GB [default: \"1073741824\"]") !=
+              dstd::String::npos);
 }
 
 // All endpoint checks run against ONE server process (no SUBCASEs).

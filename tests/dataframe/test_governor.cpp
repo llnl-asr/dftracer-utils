@@ -481,11 +481,19 @@ TEST_CASE(
                                           4, ROWS, nullptr, false)),
                                       1);
             },
-            "query/compare_agg", false);
+            "query/compare_agg");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
         CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+    }
+    SUBCASE("the join of the types of each column") {
+        const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
+                                  "query/column types", false);
+        CHECK(r.before > 0);
+        CHECK(r.status == memory::Status::Pending);
+        CHECK(r.after == 0);
+        CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
     SUBCASE("window keeps its result; its chunk cannot leave memory") {
         const Asked r = run_asked(window_lag, "query/window");

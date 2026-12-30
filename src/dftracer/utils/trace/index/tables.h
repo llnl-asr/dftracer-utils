@@ -57,10 +57,17 @@ enum class ColumnType : std::uint8_t {
     Json = 4,
     /// Integers, some of them past INT64_MAX.
     Uint64 = 5,
+    /// Only lists or objects that the catalog keeps as one value, or only
+    /// nulls.
+    List = 6,
+    /// Integers in some records and floats in others.
+    Number = 7,
+    /// Int64, and in some records null or an integer past 64 bits.
+    Integer = 8,
 };
 
 /// Folds two observations of one column's type. Unknown yields to the other,
-/// Int64 and Uint64 widen to Uint64, either and Float64 to Float64, and any
+/// Int64 and Uint64 widen to Uint64, any integer and Float64 to Number, and any
 /// other mix is Json. Commutative and associative, so it merges across files.
 ColumnType merge_column_type(ColumnType a, ColumnType b);
 

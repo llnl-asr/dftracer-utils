@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_VIEWS_NATIVE_ROW_FOLD_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
@@ -66,12 +67,18 @@ dstd::StringView select_source_field(dstd::StringView sel);
 
 /// A select token for the array at `path` as a List column named as `path`
 /// is: `spec` is the element type, `i` (Int64), `f` (Float64), `s`
-/// (String), `b` (Bool), `j` (String of each element's JSON text), `a` (the
-/// type the batch's elements share, else `j`), or `{name=t,...}` (a struct
-/// of those fields of object elements, each typed by its letter). A missing,
-/// null or non-array value is a null row; an element of another type is a null
-/// element.
+/// (String), `b` (Bool), `u` (Uint64), `j` (String of each element's JSON
+/// text), `a` (the type the batch's elements share, else `j`), or
+/// `{name=t,...}` (a struct of those fields of object elements, each typed by
+/// its letter). A missing, null or non-array value is a null row; an element of
+/// another type is a null element. With `VALUE_OR_LIST` the column is that of
+/// the values at `path`, and the one of `a` for a batch that holds none.
+inline constexpr dstd::StringView VALUE_OR_LIST = "?";
 dstd::String list_token(dstd::StringView spec, dstd::StringView path);
+bool is_value_or_list(dstd::StringView sel);
+/// `sel`, a name or an own_token of one, read as `VALUE_OR_LIST` when it is an
+/// arg; any other token as it is.
+dstd::String value_or_list_token(dstd::StringView sel, bool by_path);
 
 /// A select token that reads `field`, a name or a list_token, into a column of
 /// its own, which no name a query can write reaches: a bare name reads the root
@@ -102,16 +109,43 @@ dataframe::Series interned_column(
     dstd::Span<const std::uint32_t> ids,
     const dftracer::utils::dstd::StringIntern& intern);
 
+/// What the catalog tells of a column that one batch of its values does not.
+enum class CatalogForm : std::uint8_t {
+    None,
+    JsonText,  ///< text that is already JSON (a declared json field)
+    Json,      ///< JSON that its values convert to (a field of mixed types)
+    Unsigned,  ///< integers, some of them past INT64_MAX
+    Int,
+    Float,
+    Text,
+};
+/// The columns of a plan with a form, by name.
+using CatalogForms = dstd::HashMap<dstd::String, CatalogForm>;
+inline CatalogForm form_of(const CatalogForms* forms, dstd::StringView name) {
+    if (forms == nullptr) return CatalogForm::None;
+    const auto it = forms->find(name);
+    return it == forms->end() ? CatalogForm::None : it->second;
+}
+
 /// Build one native DataFrame from `events`: top-level columns plus every arg
 /// (empty `select`) or a projected subset. Arg columns infer their type per key
 /// and null-fill absent rows. `fhash`/`hhash` resolve from their dedicated
 /// fields. With `by_path` (path-decoded records) every column is a field
-/// named by its exact path, with no fixed columns. Shared by the materialized
-/// collect and the streaming chunk builder.
+/// named by its exact path, with no fixed columns. `forms` gives columns their
+/// form. Shared by the materialized collect and the streaming chunk
+/// builder. When a double column rounds an integer, `cuts` gets rows, in no
+/// order, where the events must be cut so that no part of them does, or none
+/// when the parts would be too many and small.
 dataframe::DataFrame build_row_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     dstd::Span<const dstd::String> select, double time_scale = 1.0,
-    bool by_path = false);
+    bool by_path = false, const CatalogForms* forms = nullptr,
+    dstd::Vector<std::size_t>* cuts = nullptr);
+
+/// The first rows of the parts that `cuts` of build_row_frame make of `rows`
+/// rows, then `rows`.
+dstd::Vector<std::size_t> part_bounds(dstd::Vector<std::size_t> cuts,
+                                      std::size_t rows);
 
 /// The per-batch auto-numeric dyn value columns for `events`: one Float64
 /// column per discovered numeric arg (fold_numeric_args_t's rule - the

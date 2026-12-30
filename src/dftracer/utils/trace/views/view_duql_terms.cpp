@@ -49,6 +49,9 @@ void Applier::columns_from_view(bool records) {
             type = dataframe::scalar(root_first_type(field));
         else if (type.id == dataframe::TypeId::Unknown)
             type = dataframe::scalar(observed(field));
+        // A scan reads a boolean as 1 or 0.
+        if (type.id == dataframe::TypeId::Bool)
+            type = dataframe::scalar(dataframe::TypeId::Int64);
         cols_.push_back(
             {dstd::String(f.name), std::move(type), is_json(field), records});
     }
@@ -86,10 +89,14 @@ dataframe::TypeId Applier::root_first_type(dstd::StringView f) {
     using T = dataframe::TypeId;
     const T root = observed(f);
     const T arg = observed(dstd::fmt<"args.{}">(f));
-    const auto numeric = [](T t) { return t == T::Int64 || t == T::Float64; };
+    const auto numeric = [](T t) {
+        return t == T::Int64 || t == T::Uint64 || t == T::Float64;
+    };
+    const auto is_float = [](T t) { return t == T::Float64; };
     if (arg == T::Unknown || arg == root) return root;
     if (root == T::Unknown && !can_root_hold(f)) return arg;
-    return numeric(root) && numeric(arg) ? T::Float64 : T::Unknown;
+    if (!numeric(root) || !numeric(arg)) return T::Unknown;
+    return is_float(root) || is_float(arg) ? T::Float64 : T::Uint64;
 }
 
 bool Applier::can_root_hold(dstd::StringView f) {
@@ -179,10 +186,14 @@ void Applier::leave_scan(dstd::StringView stage) {
     if (!narrow && grows && name_paths(read, scalar)) {
         lines.push_back("scan names: " + joined(read));
     } else if (grows || (narrow && read.size() < cols_.size())) {
-        for (auto& r : read)
-            if (!detail::is_own_token(r) &&
-                !index(detail::canonical_row_column_name(r, by_path)))
-                r = detail::own_token(r);
+        for (auto& r : read) {
+            if (index(detail::canonical_row_column_name(r, by_path))) continue;
+            const bool is_scalar = has(scalar, r);
+            if (!detail::is_own_token(r)) r = detail::own_token(r);
+            // A field the catalog does not list may hold lists.
+            if (!is_scalar && !indexed(detail::window_inner(r)))
+                r = detail::value_or_list_token(r, by_path);
+        }
         lines.push_back("scan select: " + joined(read));
         v_ = v_.select(std::move(read));
         columns_from_view(true);
@@ -371,11 +382,28 @@ bool Applier::untyped(const duql::Term& t) const {
                  (schema_.args_fallback &&
                   c.name == dstd::String("args." + f.base)) ||
                  (f.base.size() > c.name.size() && f.base.starts_with(c.name) &&
-                  f.base[c.name.size()] == '.')))
+                  (f.base[c.name.size()] == '.' ||
+                   f.base[c.name.size()] == '['))))
                 out = true;
     });
     return out;
 }
+
+namespace {
+
+// `cols` with the types that the columns of one batch have where the plan
+// knows none.
+dstd::Vector<dataframe::query::VectorColumn> typed_by(
+    dstd::Span<const dataframe::query::VectorColumn> cols,
+    dstd::Span<const dataframe::Series> batch) {
+    dstd::Vector<dataframe::query::VectorColumn> out(cols.begin(), cols.end());
+    for (std::size_t i = 0; i < out.size(); ++i)
+        if (out[i].type.id == dataframe::TypeId::Unknown)
+            out[i].type = batch[i].data_type();
+    return out;
+}
+
+}  // namespace
 
 dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
                                                  dstd::StringView text,
@@ -388,23 +416,24 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
     next.back().term = t.get();
     struct Cache {
         std::mutex mu;
-        dstd::Map<dstd::Vector<dataframe::TypeId>, dataframe::Expr> exprs;
+        dstd::Vector<
+            dstd::Pair<dstd::Vector<dataframe::DataType>, dataframe::Expr>>
+            exprs;
     };
     map_rows(
         [t, text = dstd::String(text), condition, name, cols = term_columns(),
          fb = schema_.args_fallback, cache = dstd::make_shared<Cache>()](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            dstd::Vector<dataframe::query::VectorColumn> typed = cols;
-            dstd::Vector<dataframe::TypeId> types;
-            for (std::size_t i = 0; i < typed.size(); ++i) {
-                if (typed[i].type.id == dataframe::TypeId::Unknown)
-                    typed[i].type = f.columns[i].data_type();
-                types.push_back(typed[i].type.id);
-            }
+            const dstd::Vector<dataframe::query::VectorColumn> typed =
+                typed_by(cols, f.columns);
+            dstd::Vector<dataframe::DataType> types;
+            for (const auto& c : typed) types.push_back(c.type);
             dataframe::Expr e;
             {
                 std::lock_guard<std::mutex> lock(cache->mu);
-                auto it = cache->exprs.find(types);
+                auto it = std::ranges::find_if(
+                    cache->exprs,
+                    [&](const auto& built) { return built.first == types; });
                 if (it == cache->exprs.end()) {
                     auto built =
                         condition ? dataframe::query::vectorize_condition(
@@ -414,7 +443,9 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
                         return common::make_error<"{} in '{}'">(
                             common::ErrorCode::InvalidArgument,
                             built.error().message(), text);
-                    it = cache->exprs.emplace(types, std::move(*built)).first;
+                    cache->exprs.emplace_back(std::move(types),
+                                              std::move(*built));
+                    it = std::prev(cache->exprs.end());
                 }
                 e = it->second;
             }
@@ -766,15 +797,19 @@ dstd::Result<dataframe::DataFrame> batch_object_call(
 
 }  // namespace
 
-Status Applier::push_arg(const duql::Term& a, dstd::StringView text,
+Status Applier::push_arg(const duql::TermRef& root, const duql::Term& a,
+                         dstd::StringView text,
                          dstd::Vector<dataframe::Expr>& args) {
     if (const auto* inner = std::get_if<duql::TCall>(&a.node);
         inner && inner->fn == duql::Fn::ParseJson)
         return refuse<
             "'{}' reads a parse_json() value, which only a scan "
             "filter evaluates">(text);
-    auto e =
-        dataframe::query::vectorize(a, term_columns(), schema_.args_fallback);
+    // A term over a column of no known type has its type in each batch.
+    auto e = !whole_field(&a) && untyped(a)
+                 ? per_batch(duql::TermRef(root, &a), text, false)
+                 : dataframe::query::vectorize(a, term_columns(),
+                                               schema_.args_fallback);
     if (!e) return refuse<"{} in '{}'">(e.error().message(), text);
     args.push_back(std::move(*e));
     return {};
@@ -793,7 +828,7 @@ Status Applier::udf_call(const duql::TermRef& t, const duql::Term* term) {
     dstd::Vector<dataframe::DataType> arg_types;
     dstd::Vector<bool> per_batch;
     for (const auto& a : c.args) {
-        if (auto pushed = push_arg(*a, text, args); !pushed)
+        if (auto pushed = push_arg(t, *a, text, args); !pushed)
             return pushed.error();
         auto inferred = dataframe::infer_type(args.back(), types());
         if (!inferred) return inferred.error();
@@ -893,7 +928,7 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
         }
     } else {
         for (const auto* a : operands) {
-            if (auto pushed = push_arg(*a, text, args); !pushed)
+            if (auto pushed = push_arg(t, *a, text, args); !pushed)
                 return pushed.error();
             if (ls && dataframe::query::is_null_term(*a, term_columns(),
                                                      schema_.args_fallback)) {
@@ -1022,11 +1057,12 @@ void Applier::map_query_column(
          fb = schema_.args_fallback](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
             if (auto bound = ready(step); !bound) return bound.error();
+            const auto typed = typed_by(in, f.columns);
             return with_computed(
                 std::move(f), name,
                 [&](dstd::Span<const dataframe::Series* const> inputs,
                     std::int64_t) -> dstd::Result<dataframe::Series> {
-                    auto column = run(*node, inputs, in, fb);
+                    auto column = run(*node, inputs, typed, fb);
                     if (!column) return refuse<"{}">(column.error().message());
                     return column;
                 });

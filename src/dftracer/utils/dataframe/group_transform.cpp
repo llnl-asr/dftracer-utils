@@ -91,51 +91,6 @@ dftu_window_spec spec(dftu_window_func func,
     return s;
 }
 
-// The type the window kernel gives `s` over the plan's columns, or Unknown
-// for a function or a column type it does not cover here.
-DataType spec_type(const Schema& in, const dftu_window_spec& s) {
-    switch (s.func) {
-        case DFTU_WINDOW_ROW_NUMBER:
-        case DFTU_WINDOW_RANK:
-        case DFTU_WINDOW_DENSE_RANK:
-        case DFTU_WINDOW_FRAME_COUNT:
-            return scalar(TypeId::Int64);
-        default:
-            break;
-    }
-    const Field* f = nullptr;
-    for (const Field& c : in.fields)
-        if (s.value && c.name == s.value) f = &c;
-    if (!f) return scalar(TypeId::Unknown);
-    const TypeId t = f->type.id;
-    const bool flt = t == TypeId::Float32 || t == TypeId::Float64;
-    const bool uns = t == TypeId::Uint8 || t == TypeId::Uint16 ||
-                     t == TypeId::Uint32 || t == TypeId::Uint64;
-    const bool num = flt || uns || t == TypeId::Int8 || t == TypeId::Int16 ||
-                     t == TypeId::Int32 || t == TypeId::Int64;
-    switch (s.func) {
-        case DFTU_WINDOW_RUNNING_MIN:
-        case DFTU_WINDOW_RUNNING_MAX:
-        case DFTU_WINDOW_LAG:
-        case DFTU_WINDOW_LEAD:
-        case DFTU_WINDOW_FILL_FORWARD:
-            return f->type;
-        case DFTU_WINDOW_RUNNING_SUM:
-            if (t == TypeId::Duration) return f->type;
-            if (!num) break;
-            return scalar(running_type(t));
-        case DFTU_WINDOW_RUNNING_PROD:
-            if (!num) break;
-            return scalar(running_type(t));
-        case DFTU_WINDOW_DELTA:
-            if (!num) break;
-            return scalar(diff_type(t));
-        default:
-            break;
-    }
-    return scalar(TypeId::Unknown);
-}
-
 LazyFrame window(const LazyFrame& plan, dstd::Span<const dstd::String> part,
                  dstd::Span<const dstd::String> order,
                  dstd::Span<const dftu_window_spec> specs) {
@@ -147,16 +102,7 @@ LazyFrame window(const LazyFrame& plan, dstd::Span<const dstd::String> part,
     a.strlist(1, pc).strlist(2, oc).winlist(3, specs);
     dstd::Vector<dstd::String> names = plan.schema();
     for (const dftu_window_spec& s : specs) names.emplace_back(s.out);
-    LazyFrame out = plan.frame_op("dftu.frame.window", a, {}, std::move(names));
-    // Declared only when every appended column has a known type, so the
-    // schema never claims a type the kernel might not give.
-    const Schema in = plan.output_schema();
-    dstd::Vector<DataType> types;
-    for (const dftu_window_spec& s : specs) {
-        types.push_back(spec_type(in, s));
-        if (types.back().id == TypeId::Unknown) return out;
-    }
-    return declare_appended_types(out, types);
+    return plan.frame_op("dftu.frame.window", a, {}, std::move(names));
 }
 
 // A single-spec list for window(); the spec's value column is unset.
@@ -557,6 +503,82 @@ dstd::Result<LazyFrame> running(const LazyFrame& plan, const Scratch& s,
         });
 }
 
+// `plan` with the rank `value` of the column `c` in `out`: null for a null
+// value, NaN for a NaN one.
+LazyFrame with_rank(const LazyFrame& plan, dstd::StringView out,
+                    dstd::StringView c, const Expr& value) {
+    const Expr missing = is_temporal_column(plan, c)
+                             ? expr_lit_null(TypeId::Float64)
+                             : expr_cast(TypeId::Float64, ref(plan, c));
+    return plan.with_column(dstd::String(out),
+                            expr_select(expr_is_na(ref(plan, c)), missing,
+                                        expr_cast(TypeId::Float64, value)));
+}
+
+// `plan` with the rank of the column `c`, whose type the plan does not know, in
+// "res" of `i`. No expression reverses values of any type, so each rank comes
+// from the ascending one, the count of the equal values and that of all.
+LazyFrame ranked_by_order(LazyFrame plan, const Scratch& s,
+                          dstd::Span<const dstd::String> keys, std::size_t i,
+                          dstd::String c, RankMethod method, bool ascending) {
+    const Expr one = lit(std::int64_t{1});
+    const Expr two = lit(std::int64_t{2});
+    const dstd::String is_in = s.tmp("in", i);
+    const dstd::String rk = s.tmp("rk", i);
+    const dstd::String same = s.tmp("same", i);
+    const dstd::String all = s.tmp("n", i);
+    const dstd::Span<const dstd::String> by(&c, 1);
+    dstd::Vector<dstd::String> equal(keys.begin(), keys.end());
+    equal.push_back(c);
+    LazyFrame out =
+        plan.with_column(is_in, expr_select(expr_is_na(ref(plan, c)),
+                                            expr_lit_null(TypeId::Int64), one));
+    if (method == RankMethod::Dense) {
+        out = window(out, keys, by, one_spec(DFTU_WINDOW_DENSE_RANK, rk));
+        if (ascending) return with_rank(out, s.tmp("res", i), c, ref(out, rk));
+        const dstd::String held = s.tmp("held", i);
+        out = out.with_column(held, ref(out, rk) * ref(out, is_in));
+        const dftu_window_spec last = spec(DFTU_WINDOW_FRAME_MAX, held, all);
+        out =
+            window(out, keys, {}, dstd::Span<const dftu_window_spec>(&last, 1));
+        return with_rank(out, s.tmp("res", i), c,
+                         ref(out, all) - ref(out, rk) + one);
+    }
+    out = window(out, keys, by, one_spec(DFTU_WINDOW_RANK, rk));
+    const dftu_window_spec equals = spec(DFTU_WINDOW_FRAME_COUNT, is_in, same);
+    out =
+        window(out, equal, {}, dstd::Span<const dftu_window_spec>(&equals, 1));
+    Expr least = ref(out, rk);
+    if (!ascending) {
+        const dftu_window_spec count =
+            spec(DFTU_WINDOW_FRAME_COUNT, is_in, all);
+        out = window(out, keys, {},
+                     dstd::Span<const dftu_window_spec>(&count, 1));
+        least = ref(out, all) - ref(out, rk) - ref(out, same) + two;
+    }
+    Expr value = least;
+    switch (method) {
+        case RankMethod::Dense:
+        case RankMethod::Min:
+            break;
+        case RankMethod::Max:
+            value = least + ref(out, same) - one;
+            break;
+        case RankMethod::Average:
+            value = least + (ref(out, same) - one) / two;
+            break;
+        case RankMethod::Ordinal: {
+            const dstd::String at = s.tmp("at", i);
+            const dstd::String row = s.row();
+            out = window(out, equal, dstd::Span<const dstd::String>(&row, 1),
+                         one_spec(DFTU_WINDOW_ROW_NUMBER, at));
+            value = least + ref(out, at) - one;
+            break;
+        }
+    }
+    return with_rank(out, s.tmp("res", i), c, value);
+}
+
 dstd::Result<LazyFrame> ranked(const LazyFrame& plan, const Scratch& s,
                                dstd::Span<const dstd::String> keys,
                                RankMethod method, bool ascending) {
@@ -570,6 +592,11 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan, const Scratch& s,
     const dstd::String row = s.row();
     for (std::size_t i = 0; i < columns.size(); ++i) {
         const dstd::String& c = columns[i];
+        if (column_type(out, c) == TypeId::Unknown) {
+            out = ranked_by_order(std::move(out), s, keys, i, c, method,
+                                  ascending);
+            continue;
+        }
         dstd::String key = c;
         // A temporal column ranks by its ticks and a Bool by 0 and 1. A float
         // column ranks a copy with each NaN as null, so the group's count of
@@ -635,13 +662,7 @@ dstd::Result<LazyFrame> ranked(const LazyFrame& plan, const Scratch& s,
                 break;
             }
         }
-        // A null value has a null rank and a NaN one a NaN rank.
-        const Expr missing = is_temporal_column(out, c)
-                                 ? expr_lit_null(TypeId::Float64)
-                                 : expr_cast(TypeId::Float64, ref(out, c));
-        out = out.with_column(s.tmp("res", i),
-                              expr_select(expr_is_na(ref(out, c)), missing,
-                                          expr_cast(TypeId::Float64, value)));
+        out = with_rank(out, s.tmp("res", i), c, value);
     }
     out = out.sort_by(row);
     for (std::size_t i = 0; i < columns.size(); ++i)

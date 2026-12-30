@@ -291,8 +291,10 @@ Status Applier::stage(const duql::PipelineGroup& group) {
             continue;
         dataframe::Expr e = col(out[i]);
         const bool is_text = cols_[i].type.id == dataframe::TypeId::String;
-        if ((is_text && is_number(*want)) ||
-            (cols_[i].type.id == dataframe::TypeId::Uint64 &&
+        if ((is_text && is_number(*want) &&
+             *want != dataframe::TypeId::Uint64) ||
+            ((cols_[i].type.id == dataframe::TypeId::Uint64 ||
+              cols_[i].type.id == dataframe::TypeId::Unknown) &&
              *want == dataframe::TypeId::Int64))
             e = dataframe::expr_convert(is_integer(*want)
                                             ? dataframe::ConvertOp::Int

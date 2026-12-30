@@ -40,7 +40,7 @@ from .common import PEAK_SOURCE
 from .test_column_op_types import (
     BINARY,
     COLUMN_OPS,
-    OVER_EMPTY_OPEN,
+    OVER_OPEN,
     VALUES,
     _eager,
     _frame,
@@ -222,7 +222,7 @@ def test_a_type_check_logs_nothing(capfd):
     assert capfd.readouterr().err.count("ERROR") <= len(plans)
 
 
-@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_EMPTY_OPEN))
+@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_OPEN))
 def test_no_row_after_a_column_op_gives_what_the_eager_frame_gives(name):
     make = COLUMN_OPS[name]
     for kind in VALUES:

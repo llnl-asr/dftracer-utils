@@ -72,6 +72,7 @@
 #include <dftracer/utils/trace/views/view_counter_format.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 #include <dftracer/utils/trace/views/view_executor.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 #include <dftracer/utils/trace/views/view_system_collect.h>
@@ -2566,10 +2567,12 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         dstd::Vector<dstd::String> named;
         for (const dataframe::Field& f : sb.plan->named_columns)
             named.push_back(f.name);
+        auto forms = scan::catalog_forms(*sb.plan);
+        if (!forms) co_return forms.error();
         streams.push_back(dstd::make_unique<StreamRowFold>(
             sb.channel, sb.budget, intern_owner, sb.plan->select,
             sb.plan->time_scale, keep_metadata, false, sb.plan, sb.dropped,
-            plan_by_path(*sb.plan), false, nullptr, std::move(named),
+            plan_by_path(*sb.plan), false, std::move(*forms), std::move(named),
             sb.plan->scalar_columns));
     }
 

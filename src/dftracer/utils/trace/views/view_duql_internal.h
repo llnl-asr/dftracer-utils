@@ -154,12 +154,14 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
 // What a narrowed scan reads for the field `f`: an array (`array`, or a
 // field the index saw only elements under) as one list column, added to
 // `arrays`; an object as its leaf columns, beside those of lists too when
-// `is_object`; anything else by name.
+// `is_object`; anything else by name, or as a VALUE_OR_LIST with `is_selected`
+// when the catalog tells no value of it.
 dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                                       dstd::StringView f, bool array,
                                       dstd::Vector<dstd::String>& arrays,
                                       bool args_fallback,
-                                      bool is_object = false);
+                                      bool is_object = false,
+                                      bool is_selected = false);
 
 // Whether the catalog says only that `leaf` holds an object or a list, one
 // that is empty or has too many members to list.
@@ -634,8 +636,8 @@ class Applier {
 
     // Appends the vectorized `a` to `args`; a parse_json() value, which only a
     // scan filter evaluates, is refused. `text` names the call in the error.
-    Status push_arg(const duql::Term& a, dstd::StringView text,
-                    dstd::Vector<dataframe::Expr>& args);
+    Status push_arg(const duql::TermRef& root, const duql::Term& a,
+                    dstd::StringView text, dstd::Vector<dataframe::Expr>& args);
 
     // The key columns of `keys` as `source` names them, in order, and their
     // text joined by commas.

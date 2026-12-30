@@ -57,6 +57,10 @@ class InnerSource final : public dataframe::Source {
     dataframe::Schema schema() const override { return schema_; }
     // The rows carry the columns the inner scan returned beyond its schema.
     bool undeclared_columns() const override { return true; }
+    bool has_open_columns() const override {
+        return Rows::STREAMS &&
+               dataframe::lazy_internal::reads_open_source(inner_);
+    }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
@@ -92,6 +96,7 @@ class InnerSource final : public dataframe::Source {
 // above reads them.
 class FinishRows final : public dataframe::Cursor {
    public:
+    static constexpr bool STREAMS = false;
     FinishRows(dataframe::LazyFrame inner, dstd::SharedPtr<FrameFn> finish,
                const dstd::SharedPtr<FrameFn>&,
                // types
@@ -159,6 +164,7 @@ dstd::Result<dataframe::DataFrame> map_batch(const FrameFn& map,
 // Rows of `inner`, each batch passed through `map` as it streams.
 class MapRows final : public detail::StreamedRows<MapRows> {
    public:
+    static constexpr bool STREAMS = true;
     MapRows(const dataframe::LazyFrame& inner, dstd::SharedPtr<FrameFn> map,
             dstd::SharedPtr<FrameFn> shape,
             dstd::Vector<dstd::String> projection,
@@ -213,8 +219,8 @@ dataframe::DataFrame aligned(
         const bool scalar = type != dataframe::TypeId::Unknown &&
                             type != dataframe::TypeId::List &&
                             type != dataframe::TypeId::Struct;
-        out.columns.push_back(dataframe::Series::nulls(
-            scalar ? type : dataframe::TypeId::String, n));
+        out.columns.push_back(scalar ? dataframe::Series::nulls(type, n)
+                                     : dataframe::untyped_nulls(n));
     }
     for (std::size_t i = 0; i < f.names.size(); ++i)
         if (std::none_of(in.begin(), in.end(), [&](const auto& c) {
@@ -243,6 +249,7 @@ class FoldSource final : public dataframe::Source {
           aggs_(std::move(aggs)) {}
 
     dataframe::Schema schema() const override { return schema_; }
+    bool has_open_columns() const override { return false; }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {

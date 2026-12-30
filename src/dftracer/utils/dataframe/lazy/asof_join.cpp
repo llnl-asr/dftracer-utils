@@ -17,12 +17,6 @@ using namespace lazy_internal;
 
 namespace {
 
-bool is_bytes_type(TypeId t) {
-    const TypeId p = physical_type(t);
-    return p == TypeId::String || p == TypeId::Binary ||
-           p == TypeId::LargeString || p == TypeId::LargeBinary;
-}
-
 // The bytes one row of some columns takes once gathered. A text column whose
 // values are of about one length counts the longest for each row. Other text
 // and nested columns are read row by row.

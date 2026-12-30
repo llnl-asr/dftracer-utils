@@ -183,6 +183,12 @@ class TypeParams {
         return bytes(id) && bits_.text.view_of_plain;
     }
 
+    /// See DataType::is_untyped. A List with it gives way to a scalar type, in
+    /// which its rows are null. Not part of the type (see same()).
+    bool is_untyped(TypeId id) const noexcept {
+        return may_be_untyped(id) && bits_.text.untyped;
+    }
+
     void set_time_unit(TypeId id, TimeUnit unit) noexcept {
         if (temporal(id))
             bits_.time.unit = static_cast<std::int32_t>(unit) ^ MICRO;
@@ -202,6 +208,9 @@ class TypeParams {
     }
     void set_view_of_plain(TypeId id, bool on) noexcept {
         if (bytes(id)) bits_.text.view_of_plain = on;
+    }
+    void set_untyped(TypeId id, bool on) noexcept {
+        if (may_be_untyped(id)) bits_.text.untyped = on;
     }
 
     /// The same parameters as `other` for type `id`.
@@ -232,6 +241,9 @@ class TypeParams {
     static bool text(TypeId id) noexcept {
         return id == TypeId::String || id == TypeId::LargeString;
     }
+    static bool may_be_untyped(TypeId id) noexcept {
+        return text(id) || id == TypeId::Int64 || id == TypeId::List;
+    }
     static bool bytes(TypeId id) noexcept {
         return text(id) || id == TypeId::Binary || id == TypeId::LargeBinary;
     }
@@ -247,6 +259,7 @@ class TypeParams {
     struct TextBits {
         bool json;
         bool view_of_plain;
+        bool untyped;
     };
     union Bits {
         TimeBits time;
@@ -293,6 +306,10 @@ struct DataType {
     /// number, a string and a bool keep their JSON types (`3` and `"3"`
     /// differ).
     bool is_json() const noexcept { return params.is_json(id); }
+    /// Int64 and text: every row is null and no value decided the type, as for
+    /// a trace field that a block of records does not hold. An expression
+    /// reads such a column in the type of what it meets.
+    bool is_untyped() const noexcept { return params.is_untyped(id); }
 
     /// Each setter is ignored for a type that has no such parameter.
     DataType& set_time_unit(TimeUnit unit) noexcept {
@@ -313,6 +330,10 @@ struct DataType {
     }
     DataType& set_json(bool json) noexcept {
         params.set_json(id, json);
+        return *this;
+    }
+    DataType& set_untyped(bool on) noexcept {
+        params.set_untyped(id, on);
         return *this;
     }
 

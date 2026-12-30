@@ -107,6 +107,13 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     bool undeclared_columns() const override {
         return output_ == TraceOutput::Events;
     }
+    /// False for a streamed row query once the catalog of each file is whole
+    /// and types each of its columns, and for a query that buffers its rows.
+    bool has_open_columns() const override;
+    /// Reads the catalogs that are missing, which reads all of those files.
+    coro::CoroTask<
+        dstd::Result<dstd::SharedPtr<const dftracer::utils::dataframe::Source>>>
+    with_types() const override;
     /// A column named at the scan that no index typed yet.
     bool named_in_rest(dstd::StringView name) const override;
     /// The columns the indexes of the files list, built first when a file has
@@ -316,6 +323,8 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// Set under schema_mu_, and read without it.
     mutable detail::LockedSharedPtr<const dftracer::utils::dataframe::Schema>
         schema_;
+    /// Whether schema_ lists each column that a row can have. Set before it.
+    mutable bool lists_all_ = true;
 };
 
 namespace detail {

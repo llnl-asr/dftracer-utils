@@ -258,7 +258,7 @@ struct PartitionStats {
     }
 
     dstd::Result<void> add(const Morsel& m) {
-        if (overflow) return {};
+        if (overflow || m.rows == 0) return {};
         const dstd::Vector<Series> pk = key_columns(m.columns, part_cols);
         const std::size_t nv = value_cols.size();
         const Cells cells = cells_of(m);
@@ -355,6 +355,11 @@ class StatsCursor : public Cursor {
     dstd::UniquePtr<Cursor> in_;
     dstd::SharedPtr<PartitionStats> stats_;
 };
+
+dstd::Unexpected<dstd::Error> missing_figures() {
+    return common::make_error<"window: the figures of a partition are missing">(
+        common::ErrorCode::Internal);
+}
 
 // Each suffix block comes from one body piece and can split further.
 class AppendCursor : public Cursor {
@@ -1848,7 +1853,7 @@ class WindowStreamCursor : public EndingCursor {
         while (static_cast<std::int64_t>(figs_buf_.size()) < n) {
             auto task = figures_reader_->next(1 << 20);
             auto m = co_await std::move(task).or_fail();
-            if (!m) dstd::fatal("window: the figures end before the rows do");
+            if (!m) co_return missing_figures();
             decode_figures(*m);
         }
         co_return dstd::Result<void>{};
@@ -2124,6 +2129,7 @@ class WindowStreamCursor : public EndingCursor {
             if (continuing) seq_parts_.push_back(std::move(carry_part_));
             for (std::size_t z = 0; z < ue; ++z) {
                 if (new_part[z]) {
+                    if (figs_buf_.empty()) return missing_figures();
                     seq_parts_.push_back(std::move(figs_buf_.front()));
                     figs_buf_.pop_front();
                 }
@@ -2142,6 +2148,7 @@ class WindowStreamCursor : public EndingCursor {
             for (std::int64_t r = 0; r < n; ++r) {
                 const auto z = static_cast<std::size_t>(r);
                 if (r == 0 || new_part[z]) cur = stats_->find(key(r));
+                if (cur == nullptr) return missing_figures();
                 part_of[z] = cur;
             }
         }

@@ -67,7 +67,7 @@ class StreamRowFold : public Fold {
         dstd::SharedPtr<const ViewPlan> branch = nullptr,
         dstd::SharedPtr<const std::atomic<bool>> dropped = nullptr,
         bool by_path = false, bool ordered = false,
-        dstd::SharedPtr<const JsonColumns> json = nullptr,
+        dstd::SharedPtr<const CatalogForms> forms = nullptr,
         dstd::Vector<dstd::String> named = {},
         dstd::Vector<dstd::String> scalar = {}, ScanWindow* window = nullptr)
         : channel_(std::move(channel)),
@@ -81,7 +81,7 @@ class StreamRowFold : public Fold {
           dropped_(std::move(dropped)),
           by_path_(by_path),
           window_(ordered ? window : nullptr),
-          json_(std::move(json)),
+          forms_(std::move(forms)),
           named_(select_.empty() ? std::move(named)
                                  : dstd::Vector<dstd::String>{}),
           scalar_(std::move(scalar)),
@@ -89,7 +89,7 @@ class StreamRowFold : public Fold {
 
     bool accepts(const ScanShape&) const override { return true; }
     bool needs_args() const override {
-        if (keep_metadata_ || emit_dyn_ || by_path_ || json_ ||
+        if (keep_metadata_ || emit_dyn_ || by_path_ ||
             !row_select_is_arg_free(select_))
             return true;
         if (branch_ && branch_->query)
@@ -114,7 +114,7 @@ class StreamRowFold : public Fold {
     dstd::UniquePtr<Fold> slice() const override {
         return dstd::make_unique<StreamRowFold>(
             channel_, budget_, intern_, select_, time_scale_, keep_metadata_,
-            emit_dyn_, branch_, dropped_, by_path_, window_ != nullptr, json_,
+            emit_dyn_, branch_, dropped_, by_path_, window_ != nullptr, forms_,
             named_, scalar_, window_);
     }
 
@@ -137,6 +137,16 @@ class StreamRowFold : public Fold {
 
    private:
     void end_unit(const ScanUnit& unit);
+    // Gives the next rows of the unit their place.
+    dstd::Result<void> number(dataframe::Morsel& m);
+
+    coro::CoroTask<void> send_all(dstd::Vector<dataframe::Morsel> parts) {
+        for (dataframe::Morsel& m : parts) {
+            const std::uint64_t bytes = morsel_bytes(m);
+            auto sent = send(std::move(m), bytes);
+            co_await std::move(sent);
+        }
+    }
 
     coro::CoroTask<void> send(dataframe::Morsel m, std::uint64_t bytes) {
         if (!window_) {
@@ -170,7 +180,7 @@ class StreamRowFold : public Fold {
     ScanWindow* window_;
     std::size_t unit_seq_ = static_cast<std::size_t>(-1);
     std::size_t unit_rows_ = 0;
-    dstd::SharedPtr<const JsonColumns> json_;
+    dstd::SharedPtr<const CatalogForms> forms_;
     // The columns an empty select still reads whole by name.
     dstd::Vector<dstd::String> named_;
     dstd::Vector<dstd::String> scalar_;
@@ -181,6 +191,7 @@ class StreamRowFold : public Fold {
     // Indices of the batch events the filter keeps, reused across step() calls
     // so a batch costs no vector allocation and no FoldEvent copy.
     dstd::Vector<std::uint32_t> kept_;
+    dstd::Vector<std::size_t> cuts_;
 
     // fuse() awaits take_pending()'s task right after step() and before the
     // next step() on this fold, so one reused slot is enough.

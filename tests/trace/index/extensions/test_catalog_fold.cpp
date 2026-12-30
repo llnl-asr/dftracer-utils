@@ -40,6 +40,7 @@
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/extension_rewrite.h>
+#include <trace/index/trace_index_helpers.h>
 #include <trace/views/test_view_common.h>
 
 #include <atomic>
@@ -53,6 +54,8 @@ using namespace dftracer::utils::trace::internal;
 using namespace dftracer::utils::trace::views;
 using namespace dftu_utils_test;
 using namespace test_view_common;
+using trace_index_helpers::drop_extension;
+using trace_index_helpers::ReadOnlyIndex;
 
 namespace {
 
@@ -171,17 +174,6 @@ void build_no_bloom(dstd::PathView gz) {
             .build());
 }
 
-// Drops the file's copy of `ext`.
-void drop_extension(dstd::PathView gz,
-                    trace::index::store::IndexExtension ext) {
-    const auto opened =
-        dftu_utils_test::open_test_index(determine_index_path(gz));
-    auto build = dftu_utils_test::rebuild_test_file(opened, gz);
-    build.keep_older_copies();
-    build.clear(ext);
-    dftu_utils_test::commit_test_build(build);
-}
-
 // Drops the file's catalog, as an index built before every build wrote one.
 void drop_catalog(dstd::PathView gz) {
     drop_extension(gz, trace::index::store::IndexExtension::Catalog);
@@ -246,37 +238,6 @@ bool has_rowset(dstd::PathView gz) {
            trace::index::extension_current(
                snapshot, *file, trace::index::store::IndexExtension::Rowset);
 }
-
-// Makes every directory of the index of `gz` read-only while it lives, so no
-// writer can start and no catalog write lands. The open stores close first:
-// an open writer keeps writing through its open files. `locked` is false
-// where permissions do not bind (root).
-struct ReadOnlyIndex {
-    dstd::Vector<dstd::Path> dirs;
-    bool locked = false;
-    explicit ReadOnlyIndex(dstd::PathView gz) {
-        REQUIRE(store::Store::close_all().has_value());
-        const dstd::Path root =
-            trace::index::store_of(determine_index_path(gz));
-        REQUIRE(dstd::fs::is_directory(root).value_or(false));
-        REQUIRE(dstd::fs::walk(root, [&](dstd::PathView path,
-                                         dstd::fs::FileKind kind) {
-                    if (kind == dstd::fs::FileKind::Directory)
-                        dirs.emplace_back(path);
-                    return dstd::fs::WalkAction::Continue;
-                }).has_value());
-        for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
-            REQUIRE(dstd::fs::set_permissions(*it, 0550).has_value());
-        const dstd::Path probe = root / "probe";
-        locked = !dstd::fs::create_directory(probe).has_value();
-        if (!locked) dstd::fs::remove(probe).discard();
-    }
-    ~ReadOnlyIndex() {
-        for (const auto& d : dirs) dstd::fs::set_permissions(d, 0750).discard();
-    }
-    ReadOnlyIndex(const ReadOnlyIndex&) = delete;
-    ReadOnlyIndex& operator=(const ReadOnlyIndex&) = delete;
-};
 
 // The chunks the scans of `v` read while `call` runs.
 template <class Call>

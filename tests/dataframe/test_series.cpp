@@ -3,6 +3,7 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/nested_cells.h>
 #include <dataframe/series_bit.h>
 #include <dataframe/split_merge.h>
 #include <dftracer/utils/common/config.h>
@@ -2925,7 +2926,7 @@ TEST_SUITE("vec") {
     }
 
     TEST_CASE("type_rows reads the list that a layer repeats") {
-        const std::int64_t values[] = {5, 6};
+        const std::int64_t values[] = {5, -6};
         const std::uint8_t second_on[] = {0b10};
         const dstd::Vector<std::int32_t> offsets{0, 2};
         const Series list =
@@ -2940,6 +2941,7 @@ TEST_SUITE("vec") {
                 dftu_series_share(rows.columns[0].handle()->child().get())};
             REQUIRE(items.length() == 1);
             CHECK(!items.is_null(0));
+            CHECK(items.data<std::int64_t>()[0] < 0);
         };
 
         Series repeated = list.share();
@@ -3051,6 +3053,45 @@ TEST_SUITE("vec") {
             const Series both = dftu_utils_test::ok(concat_columns(parts));
             CHECK(both.length() == 2);
             CHECK(both.data_type() == like[i].data_type());
+        }
+    }
+
+    TEST_CASE("type_rows holds the sign of the items at each level") {
+        using namespace test_types;
+        for (const std::int64_t second : {6, -6}) {
+            CAPTURE(second);
+            const std::int64_t values[] = {5, second};
+            const auto items = [&] { return Series::flat_i64(values, 2); };
+            const auto list = [](Series of) {
+                return Series::list(dstd::Vector<std::int32_t>{0, 2},
+                                    std::move(of));
+            };
+            const dstd::Vector<std::int64_t> pair[] = {{5, second}};
+            const Series one = list(items());
+            const DataFrame part = frame({"v"}, one.share());
+            const DataFrame* const twice[] = {&part, &part};
+            dstd::Vector<Series> columns;
+            columns.push_back(one.share());
+            columns.push_back(
+                Series::list(dstd::Vector<std::int32_t>{0, 1}, one.share()));
+            columns.push_back(one_field("f", one.share()));
+            columns.push_back(make_fixed_size_list_i64(pair));
+            columns.push_back(dftu_utils_test::ok(dataframe::concat(twice))
+                                  .columns[0]
+                                  .share());
+            for (std::size_t c = 0; c < columns.size(); ++c) {
+                CAPTURE(c);
+                const DataFrame rows =
+                    dataframe::type_rows(frame({"v"}, std::move(columns[c])));
+                const dftu_series* leaf = rows.columns[0].handle();
+                while (!leaf->nested.empty())
+                    leaf = leaf->nested[0].series.get();
+                REQUIRE(leaf->length > 0);
+                const auto first =
+                    reinterpret_cast<const std::int64_t*>(leaf->data.data())[0];
+                CHECK((first < 0) == (second < 0));
+            }
+            CHECK(one.child(0).data<std::int64_t>()[0] == 5);
         }
     }
 

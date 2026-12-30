@@ -4,8 +4,10 @@
 // keys, the refusals, the lazy and the spilled join, and the C ABI.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -226,6 +228,55 @@ TEST_SUITE("join null keys") {
                         .join(lazy_of(r), {"k"}, how, "_right", true)
                         .collect(100));
             CHECK(rows(spilled) == rows(memory));
+        }
+    }
+
+    TEST_CASE("a side whose key has no type joins as nulls of the other type") {
+        const auto lefts = [](Series k) {
+            return frame({"k", "x"}, std::move(k), i64s({1, 2}));
+        };
+        const auto rights = [](Series k) {
+            return frame({"k", "y"}, std::move(k), i64s({10, 20}));
+        };
+        const Series text = strs({"a", ""}, {0b01});
+        const Series nulls = strs({"", ""}, {0b00});
+        for (JoinHow how : {JoinHow::Inner, JoinHow::Left, JoinHow::Right,
+                            JoinHow::Outer, JoinHow::Semi, JoinHow::Anti})
+            for (const bool nulls_equal : {false, true})
+                for (const std::uint64_t budget : {0, 64}) {
+                    CAPTURE(static_cast<int>(how));
+                    CAPTURE(nulls_equal);
+                    CAPTURE(budget);
+                    const auto same = [&](const DataFrame& l,
+                                          const DataFrame& r,
+                                          const DataFrame& want) {
+                        CHECK(rows(join(l, r, how, nulls_equal)) == rows(want));
+                        CHECK(rows(run(lazy_of(l, budget)
+                                           .join(lazy_of(r), {"k"}, how,
+                                                 "_right", nulls_equal)
+                                           .collect(1))) == rows(want));
+                    };
+                    same(lefts(untyped_nulls(2)), rights(text.share()),
+                         join(lefts(nulls.share()), rights(text.share()), how,
+                              nulls_equal));
+                    same(lefts(text.share()), rights(untyped_nulls(2)),
+                         join(lefts(text.share()), rights(nulls.share()), how,
+                              nulls_equal));
+                }
+    }
+
+    TEST_CASE("left blocks with and without values of the key join one right") {
+        const DataFrame parts[] = {
+            frame({"k", "x"}, untyped_nulls(1), i64s({1})),
+            frame({"k", "x"}, strs({"a"}, {0b1}), i64s({2})),
+            frame({"k", "x"}, untyped_nulls(1), i64s({3}))};
+        for (const std::uint64_t budget : {0, 64}) {
+            LazyFrame lf =
+                LazyFrame::scan(dstd::make_shared<UntypedSource>(parts, 2));
+            if (budget) lf = lf.memory_budget(budget);
+            const DataFrame got =
+                run(lf.join(lazy_of(right()), {"k"}, JoinHow::Left).collect(1));
+            CHECK(rows(got) == Rows{"a,2,10", "null,1,null", "null,3,null"});
         }
     }
 

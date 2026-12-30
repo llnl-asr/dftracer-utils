@@ -280,6 +280,15 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
     return s;
 }
 
+/// null_column_of, with nulls of no type for a column that the plan cannot
+/// type.
+inline dstd::Result<Series> open_null_column(const Field& f, std::int64_t rows,
+                                             dstd::StringView who,
+                                             dstd::StringView why) {
+    if (f.type.id == TypeId::Unknown) return untyped_nulls(rows);
+    return null_column_of(f, rows, who, why);
+}
+
 // A frame over the columns of a morsel, named `names` or, with none, unnamed.
 inline DataFrame frame_of(dstd::Vector<Series>&& columns,
                           dstd::Vector<dstd::SharedString> names = {}) {
@@ -869,6 +878,9 @@ class RowFilterCursor : public Cursor {
 // no type that can be rebuilt.
 dstd::Optional<DataFrame> frame_of_no_rows(const Schema& schema);
 
+// Whether a source that `plan` reads, at any level, has open columns.
+bool reads_open_source(const LazyFrame& plan);
+
 // The frames of `plan`, and one of no rows with its columns and types when it
 // gives none and they are known.
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
@@ -1395,8 +1407,9 @@ inline dstd::Result<void> require_key(const JoinedColumn& c) {
     return cell_key_error(like.type());
 }
 
-/// Whether an op reads the cells of a joined column or their key texts only.
-enum class JoinedFor : std::uint8_t { Cells, Keys };
+/// What an op reads of a joined column: its cells, their key texts only, or, as
+/// a join finds equal numbers by value, each number in the type of its part.
+enum class JoinedFor : std::uint8_t { Cells, Keys, Join };
 
 // Gives the first columns of each morsel as the whole input has them:
 // `joined[c]` took each part of column c.
@@ -1422,7 +1435,9 @@ class JoinedCursor : public Cursor {
     dstd::Result<Series> converted(const JoinedColumn& joined,
                                    const Series& part) const {
         const DataType type = joined.like().data_type();
-        if (part.data_type() == type) return part.share();
+        if (part.data_type() == type ||
+            (use_ == JoinedFor::Join && type.id == TypeId::Float64))
+            return part.share();
         if (use_ == JoinedFor::Keys && has_cell_key(type.id) &&
             part.null_count() == part.length())
             return null_keys(part.length());

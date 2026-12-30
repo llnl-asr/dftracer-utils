@@ -149,6 +149,12 @@ dstd::Result<DataFrame> window_checked(
     dstd::Span<const char* const> order_by,
     dstd::Span<const dftu_window_spec> specs);
 
+/// The type of the column that @ref window appends for `s` over the columns
+/// `in`: Unknown where a column it reads is not in `in`, has no known type or
+/// has a type that the function refuses.
+DataType window_output_type(dstd::Span<const Field> in,
+                            const dftu_window_spec& s);
+
 /// SQL window functions over `df`, PARTITION BY `partition_by` and ORDER BY
 /// `order_by` (either may be empty). The output holds every input column,
 /// then one column per spec, in sorted (partition, order) order with ties in

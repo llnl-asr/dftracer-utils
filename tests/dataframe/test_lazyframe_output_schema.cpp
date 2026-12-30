@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -371,6 +373,50 @@ TEST_SUITE("LazyFrame output_schema") {
         CHECK(s.fields[5] ==
               Field{"sample_s", list_of(scalar(TypeId::String)), true});
         check_matches_collect(lf);
+    }
+
+    TEST_CASE("a set_union of a column with no type claims none") {
+        const DataFrame parts[] = {
+            test_types::frame({"k", "v"}, i64({1, 2}), untyped_nulls(2)),
+            test_types::frame({"k", "v"}, i64({1, 2}), f64({0.5, 1.5}))};
+        const LazyFrame lf =
+            LazyFrame::scan(
+                dstd::make_shared<test_types::UntypedSource>(parts, 2))
+                .group_by("k", {GroupAgg{Agg::SetUnion, "v", "s", 1}});
+        CHECK(lf.output_schema().fields[1].type == scalar(TypeId::Unknown));
+        const DataFrame got = dftu_utils_test::ok(lf.collect().get());
+        CHECK(got.columns[1].data_type() == list_of(scalar(TypeId::Float64)));
+    }
+
+    TEST_CASE("a window and an ordered join type what they append") {
+        const DataFrame df = basic_frame();
+        const dstd::Vector<dstd::String> by{"cat"};
+        const LazyFrame lf = LazyFrame::scan(src(basic_frame()));
+        for (const char* v : {"a", "b"})
+            for (const dftu_window_func f :
+                 {DFTU_WINDOW_ROW_NUMBER, DFTU_WINDOW_PERCENT_RANK,
+                  DFTU_WINDOW_LAG, DFTU_WINDOW_RUNNING_SUM, DFTU_WINDOW_DELTA,
+                  DFTU_WINDOW_FRAME_SUM, DFTU_WINDOW_FRAME_MIN,
+                  DFTU_WINDOW_FRAME_MEAN, DFTU_WINDOW_FRAME_COUNT}) {
+                CAPTURE(static_cast<int>(f));
+                dftu_window_spec s{};
+                s.func = f;
+                s.value = v;
+                s.out = "out";
+                if (f == DFTU_WINDOW_LAG) s.param.offset = 1;
+                const char* part[] = {"cat"};
+                const char* order[] = {"a"};
+                OpArgs args;
+                args.strlist(1, part)
+                    .strlist(2, dstd::Span<const char* const>(order))
+                    .winlist(3, dstd::Span<const dftu_window_spec>(&s, 1));
+                const LazyFrame plan = lf.frame_op(
+                    "dftu.frame.window", args, {},
+                    dstd::Vector<dstd::String>{"a", "b", "cat", "out"});
+                CHECK(plan.output_schema().fields[3].type.id !=
+                      TypeId::Unknown);
+                check_matches_collect(plan);
+            }
     }
 
     TEST_CASE("group_by types the co-moment aggregates as Float64") {

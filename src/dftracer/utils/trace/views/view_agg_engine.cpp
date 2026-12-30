@@ -270,13 +270,13 @@ dstd::Result<dstd::Vector<char>> json_keys(const ViewPlan& plan) {
     };
     if (std::none_of(plan.group_by.begin(), plan.group_by.end(), plain_field))
         return out;
-    const auto columns = scan::json_columns(plan);
-    if (!columns) return columns.error();
-    const auto& json = *columns;
-    if (!json) return out;
-    for (std::size_t j = 0; j < plan.group_by.size(); ++j)
+    const auto forms = scan::catalog_forms(plan);
+    if (!forms) return forms.error();
+    for (std::size_t j = 0; j < plan.group_by.size(); ++j) {
+        const CatalogForm form = form_of(forms->get(), plan.group_by[j].arg);
         out[j] = plain_field(plan.group_by[j]) &&
-                 json->count(plan.group_by[j].arg) != 0;
+                 (form == CatalogForm::Json || form == CatalogForm::JsonText);
+    }
     return out;
 }
 
@@ -943,6 +943,18 @@ class TransformSource final : public dataframe::Source {
         return inner_->load_schema();
     }
     bool undeclared_columns() const override { return true; }
+    bool has_open_columns() const override {
+        return inner_->has_open_columns();
+    }
+    coro::CoroTask<dstd::Result<dstd::SharedPtr<const dataframe::Source>>>
+    with_types() const override {
+        auto learning = inner_->with_types();
+        auto inner = co_await std::move(learning);
+        if (inner && *inner)
+            inner = dstd::make_shared<const TransformSource>(std::move(*inner),
+                                                             tfs_, resolver_);
+        co_return std::move(inner);
+    }
     coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
         const override {
         auto reading = inner_->no_rows();

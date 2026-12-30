@@ -311,17 +311,21 @@ class SpoolReverseReader : public Cursor {
 
 namespace {
 
-// The first byte holds the JSON flag in bit 0 and, in bit 1, that a name
-// follows the time zone, so an unnamed column keeps its bytes.
+// The first byte holds the JSON flag in bit 0, in bit 1 that a name follows
+// the time zone, so an unnamed column keeps its bytes, and in bit 2 the
+// untyped flag.
 constexpr std::uint8_t TRAILER_JSON = 1;
 constexpr std::uint8_t TRAILER_NAMED = 2;
+constexpr std::uint8_t TRAILER_UNTYPED = 4;
 
 void put_series_trailer(dstd::String& out, const Series& s) {
     const dftu_series& h = *s.handle();
     const dstd::StringView name = s.name();
     put_pod<std::uint8_t>(
-        out, static_cast<std::uint8_t>((h.json() ? TRAILER_JSON : 0) |
-                                       (name.empty() ? 0 : TRAILER_NAMED)));
+        out,
+        static_cast<std::uint8_t>(
+            (h.json() ? TRAILER_JSON : 0) | (name.empty() ? 0 : TRAILER_NAMED) |
+            (h.params.is_untyped(h.type) ? TRAILER_UNTYPED : 0)));
     put_pod<std::int32_t>(out, static_cast<std::int32_t>(h.time_unit()));
     put_pod<std::uint32_t>(out,
                            static_cast<std::uint32_t>(h.timezone().size()));
@@ -469,6 +473,7 @@ dstd::Result<Series> get_series_in(In& in) {
         h->name = dstd::SharedString{
             dstd::StringView{reinterpret_cast<const char*>(name), name_bytes}};
     h->set_json(json);
+    h->params.set_untyped(h->type, (flags & TRAILER_UNTYPED) != 0);
     h->set_time_unit(unit);
     h->set_timezone(
         dstd::StringView(reinterpret_cast<const char*>(zone), zone_bytes));

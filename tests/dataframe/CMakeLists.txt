@@ -54,6 +54,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_eval_inputs_in_place.cpp
                            test_distinct_on_ids.cpp test_key_forms.cpp
                            test_joined_keys.cpp test_joined_column.cpp
+                           test_one_type.cpp
                            test_hash_arena.cpp
                            test_governor.cpp test_holder.cpp
                            test_ddsketch.cpp test_distinct_sketch.cpp
@@ -348,7 +349,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # A thread polls live bytes for the peak; under a parallel run it gets too
   # little CPU and misses the peak or reads it too high, so it runs serially.
   if(bin_exec STREQUAL "test_group_by_memory" OR bin_exec STREQUAL "test_dictionary_few_rows"
-     OR bin_exec STREQUAL "test_duplicated_memory" OR bin_exec STREQUAL "test_sort_room")
+     OR bin_exec STREQUAL "test_duplicated_memory" OR bin_exec STREQUAL "test_sort_room"
+     OR bin_exec STREQUAL "test_one_type")
     set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/quantile_reference.h>
 #include <dataframe/series_reprs.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -2560,16 +2562,22 @@ struct OrderBy {
     dstd::Vector<const char*> names;
 };
 
-LazyFrame lazy_window(const DataFrame& df, dstd::CStringView order,
+LazyFrame lazy_window(const LazyFrame& plan, dstd::Span<const char* const> part,
+                      dstd::CStringView order,
                       dstd::Span<const dftu_window_spec> specs) {
-    const char* part[] = {"p"};
     const OrderBy keys(order);
     const dstd::Span<const char* const> by = keys.names;
     OpArgs args;
     args.strlist(1, part).strlist(2, by).winlist(3, specs);
-    dstd::Vector<dstd::String> names = dstd::to_strings(df.names);
+    dstd::Vector<dstd::String> names = plan.schema();
     for (const dftu_window_spec& s : specs) names.emplace_back(s.out);
-    return df.lazy().frame_op("dftu.frame.window", args, {}, names);
+    return plan.frame_op("dftu.frame.window", args, {}, names);
+}
+
+LazyFrame lazy_window(const DataFrame& df, dstd::CStringView order,
+                      dstd::Span<const dftu_window_spec> specs) {
+    const char* part[] = {"p"};
+    return lazy_window(df.lazy(), part, order, specs);
 }
 
 DataFrame eager_window(const DataFrame& df, dstd::CStringView order,
@@ -3587,4 +3595,79 @@ TEST_CASE("window - a short collect counts the row it is at") {
     CHECK(spills() == 1);
     spec.param.frame.following = 512;
     CHECK(spills() == 0);
+}
+
+TEST_CASE("window - blocks of one column in several types give one answer") {
+    const std::uint64_t large[] = {3, std::uint64_t{1} << 63};
+    const auto part = [](Series p, std::int64_t row, Series v) {
+        return test_types::frame({"p", "o", "v"}, std::move(p),
+                                 plain(span_of<std::int64_t>({row, row + 1})),
+                                 std::move(v));
+    };
+    const Series ints = plain(span_of<std::int64_t>({1, 2}));
+    const Series doubles =
+        f64s(span_of<double>({1.0, 0.5}), span_of<std::uint8_t>({1, 1}));
+    const DataFrame parts[] = {
+        part(untyped_nulls(2), 0, untyped_nulls(2)),
+        part(ints.share(), 2, ints.share()),
+        part(doubles.share(), 4, doubles.share()),
+        part(ints.share(), 6, Series::flat(TypeId::Uint64, large, 2)),
+        part(doubles.share(), 8, untyped_nulls(2))};
+    dstd::Vector<const DataFrame*> all;
+    for (const DataFrame& p : parts) all.push_back(&p);
+    const DataFrame whole =
+        dftu_utils_test::ok(dataframe::concat(all, ConcatHow::Vertical));
+
+    dftu_window_spec ntile = lazy_frame(DFTU_WINDOW_NTILE, {}, 0, 0);
+    ntile.param.offset = 2;
+    dstd::Vector<dftu_window_spec> specs{
+        ntile,
+        lazy_frame(DFTU_WINDOW_PERCENT_RANK, {}, 0, 0),
+        lazy_frame(DFTU_WINDOW_CUME_DIST, {}, 0, 0),
+        lazy_frame(DFTU_WINDOW_FRAME_MAX, "v", DFTU_WINDOW_UNBOUNDED,
+                   DFTU_WINDOW_UNBOUNDED),
+        lazy_frame(DFTU_WINDOW_FRAME_MEAN, "v", 1, 1),
+        lazy_frame(DFTU_WINDOW_RUNNING_SUM, "v", 0, 0),
+        lazy_frame(DFTU_WINDOW_RUNNING_MIN, "v", 0, 0),
+        lazy_frame(DFTU_WINDOW_FILL_FORWARD, "v", 0, 0)};
+    for (const dftu_window_spec& s : specs)
+        for (const dstd::CStringView order : {"o", "v,o"})
+            for (const std::uint64_t budget : {0, 1, 1 << 20}) {
+                CAPTURE(static_cast<int>(s.func));
+                CAPTURE(order);
+                CAPTURE(budget);
+                const char* by[] = {"p"};
+                LazyFrame plan = lazy_window(
+                    LazyFrame::scan(
+                        dstd::make_shared<test_types::UntypedSource>(parts, 3)),
+                    by, order, dstd::Span<const dftu_window_spec>(&s, 1));
+                if (budget) plan = plan.memory_budget(budget);
+                const DataFrame got = dftu_utils_test::ok(
+                    dftu_utils_test::ok(plan.collect(1).get()).sort_by("o"));
+                const DataFrame want = dftu_utils_test::ok(
+                    eager_window(whole, order,
+                                 dstd::Span<const dftu_window_spec>(&s, 1))
+                        .sort_by("o"));
+                REQUIRE(got.num_rows() == 10);
+                const Series g = got.columns[3].materialize();
+                const Series w = want.columns[3].materialize();
+                REQUIRE(g.type() == w.type());
+                for (std::int64_t r = 0; r < 10; ++r) CHECK(same_cell(g, w, r));
+            }
+}
+
+TEST_CASE("window - a planned column that changes its type is refused") {
+    const DataFrame parts[] = {
+        test_types::frame({"v"}, plain(span_of<std::int64_t>({1}))),
+        test_types::frame({"v"},
+                          Series::strings(dstd::Vector<dstd::String>{"x"}))};
+    const dftu_window_spec s = lazy_frame(DFTU_WINDOW_FILL_FORWARD, "v", 0, 0);
+    const auto got =
+        lazy_window(LazyFrame::scan(
+                        dstd::make_shared<test_types::PartsSource>(parts, 1)),
+                    {}, "", dstd::Span<const dftu_window_spec>(&s, 1))
+            .collect()
+            .get();
+    REQUIRE_FALSE(got);
+    CHECK(got.error().message() == "concat: columns must share a type");
 }

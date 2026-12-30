@@ -138,7 +138,7 @@ bool row_valid(const dftu_series& v, std::int64_t i) {
     return (v.validity.data()[i >> 3] >> (i & 7)) & 1;
 }
 
-// Each row of a FLAT String column parsed as `mid` (Int64 or Float64): the
+// Each row of a FLAT String column parsed as `mid` (T's type): the
 // whole row must be the number, surrounding spaces allowed; anything else
 // (and a null) is null.
 // A number with surrounding ASCII space and one leading '+' allowed, as
@@ -156,7 +156,7 @@ dstd::Optional<T> parse_trimmed(dstd::StringView s) {
     return dstd::from_chars<T>(s.substr(b, e - b));
 }
 
-template <class Off>
+template <class T, class Off>
 dftu_series* parse_numbers_w(const dftu_series& v, TypeId mid) {
     const std::int64_t n = v.length;
     auto* out = new dftu_series();
@@ -169,31 +169,18 @@ dftu_series* parse_numbers_w(const dftu_series& v, TypeId mid) {
     std::memset(writable(out->validity), 0, out->validity.size());
     const Off* off = reinterpret_cast<const Off*>(offsets_of<Off>(v).data());
     const char* data = reinterpret_cast<const char*>(v.data.data());
-    auto* oi = reinterpret_cast<std::int64_t*>(writable(out->data));
-    auto* od = reinterpret_cast<double*>(writable(out->data));
+    auto* cells = reinterpret_cast<T*>(writable(out->data));
     for (std::int64_t i = 0; i < n; ++i) {
-        if (mid == TypeId::Int64)
-            oi[i] = 0;
-        else
-            od[i] = 0.0;
         if (!row_valid(v, i)) {
+            cells[i] = T{};
             ++out->null_count;
             continue;
         }
         const dstd::StringView text(
             data + off[i], static_cast<std::size_t>(off[i + 1] - off[i]));
-        bool ok;
-        if (mid == TypeId::Int64) {
-            const dstd::Optional<std::int64_t> x =
-                parse_trimmed<std::int64_t>(text);
-            ok = x.has_value();
-            if (ok) oi[i] = *x;
-        } else {
-            const dstd::Optional<double> x = parse_trimmed<double>(text);
-            ok = x.has_value();
-            if (ok) od[i] = *x;
-        }
-        if (ok)
+        const dstd::Optional<T> x = parse_trimmed<T>(text);
+        cells[i] = x.value_or(T{});
+        if (x)
             writable(out->validity)[i >> 3] |=
                 static_cast<std::uint8_t>(1u << (i & 7));
         else
@@ -315,8 +302,14 @@ dftu_series* to_bool(const dftu_series& v) {
 
 dftu_series* parse_numbers(const dftu_series& v, TypeId mid) {
     if (v.encoding != Encoding::Flat) return nullptr;
-    return is_wide_offset_type(v.type) ? parse_numbers_w<std::int64_t>(v, mid)
-                                       : parse_numbers_w<std::int32_t>(v, mid);
+    const auto as = [&](auto cell) {
+        using T = decltype(cell);
+        return is_wide_offset_type(v.type)
+                   ? parse_numbers_w<T, std::int64_t>(v, mid)
+                   : parse_numbers_w<T, std::int32_t>(v, mid);
+    };
+    if (mid == TypeId::Uint64) return as(std::uint64_t{});
+    return mid == TypeId::Int64 ? as(std::int64_t{}) : as(double{});
 }
 
 // `v` (Binary or LargeBinary) as `text` (String or LargeString): the same
@@ -587,9 +580,10 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
     if ((src == TypeId::String || src == TypeId::LargeString) &&
         dftracer::utils::dataframe::is_numeric(dst)) {
         // Parse each row as a number (a whole-row integer or a float);
-        // unparsable text is null. Through Float64 or Int64, then the
-        // numeric cast narrows.
-        const TypeId mid = dftracer::utils::dataframe::is_integral(dst)
+        // unparsable text is null. Through Float64 or a 64-bit integer, then
+        // the numeric cast narrows.
+        const TypeId mid = dst == TypeId::Uint64 ? dst
+                           : dftracer::utils::dataframe::is_integral(dst)
                                ? TypeId::Int64
                                : TypeId::Float64;
         dftu_series* parsed =

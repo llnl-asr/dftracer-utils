@@ -500,10 +500,8 @@ TEST_SUITE("rest column") {
     TEST_CASE("drop_nulls drops a row with a null in an undeclared column") {
         DataFrame out = run(rest_scan().drop_nulls());
         CHECK(dstd::to_strings(out.names) == Names{"a", "b", "x", "y"});
-        CHECK(out.num_rows() == 8);
-        CHECK(column(out, "x") ==
-              dstd::Vector<dstd::String>{"100", "101", "103", "201", "202",
-                                         "null", "null", "null"});
+        CHECK(column(out, "x") == dstd::Vector<dstd::String>{"201", "202"});
+        check_same(out, run(rest_scan()).drop_nulls());
 
         DataFrame floats = run(float_rest_scan());
         DataFrame lazy = run(float_rest_scan().drop_nulls());
@@ -519,13 +517,13 @@ TEST_SUITE("rest column") {
         CHECK(column(lazy, "a") == dstd::Vector<dstd::String>{"1", "3", "4"});
     }
 
-    TEST_CASE("fill_null fills the undeclared values a batch carries") {
+    TEST_CASE("fill_null fills the nulls of an undeclared column") {
         DataFrame out = run(rest_scan().fill_null(std::int64_t{0}));
         CHECK(dstd::to_strings(out.names) == Names{"a", "b", "x", "y"});
         CHECK(column(out, "b")[4] == "0");
         CHECK(column(out, "x")[2] == "0");
-        CHECK(column(out, "x")[7] == "null");
-        CHECK(column(out, "y")[0] == "null");
+        CHECK(column(out, "x")[7] == "0");
+        CHECK(column(out, "y")[0] == "0");
     }
 
     TEST_CASE("ops that build columns from named inputs leave them out") {

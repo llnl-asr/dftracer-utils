@@ -316,9 +316,9 @@ class PivotCursor : public EndingCursor {
             value_proto_ = value_parts.like().take(null_row);
         } else if (fields_.size() == 3) {
             // No row came in: take the types from the plan when it has them.
-            auto index = null_column_of(fields_[0], 1, "pivot", "no row");
+            auto index = open_null_column(fields_[0], 1, "pivot", "no row");
             if (!index) co_return index.error();
-            auto on = null_column_of(fields_[1], 1, "pivot", "no row");
+            auto on = open_null_column(fields_[1], 1, "pivot", "no row");
             if (!on) co_return on.error();
             // With no row there is no value column, so a value type that
             // cannot be rebuilt does not reach the output.

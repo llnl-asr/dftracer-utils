@@ -241,12 +241,36 @@ enum class JoinLabels : std::uint8_t {
     OfManyRows,
 };
 
+/// `rows` nulls that take the type of what they meet (see
+/// DataType::is_untyped).
+Series untyped_nulls(std::int64_t rows, TypeId type = TypeId::Int64);
+
+/// `lists`, a List column whose rows become nulls where it meets a part with
+/// scalar values.
+Series weak_lists(Series lists);
+bool is_weak_list(const Series& c);
+
+/// The rows of `c` in a FLAT column. An index with no row in the child, which
+/// Series::materialize refuses, gives a null.
+Series flat_rows(const Series& c);
+
+/// The items that the rows of `lists`, a List, LargeList or Map column, hold.
+/// Those under a null row are left out unless they are nested.
+Series shown_items(const Series& lists);
+/// The flat rows that a Selection or Dictionary names, each of them once and in
+/// the order of the column below; the flat rows of any other column.
+Series used_rows(const Series& c);
+
 /// Vertically concatenate columns of the same type into one FLAT column. A
 /// JSON part makes the result JSON, other parts converted by to_json_series.
 /// An InvalidArgument error when the parts do not share a type or the type
 /// cannot be concatenated.
 dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts,
                                     JoinLabels labels = JoinLabels::Always);
+
+/// @ref concat_columns for parts of one column of a plan: parts of different
+/// types join as @ref JoinedColumn joins them.
+dstd::Result<Series> join_parts(dstd::Span<const Series* const> parts);
 
 /// @ref concat_columns for parts that are each FLAT: text is joined into one
 /// flat byte buffer, one task per part, in place of 16-byte views.
@@ -305,9 +329,9 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
 /// the whole frames. They hold no value of `b`: each column and each child has
 /// a zero or empty value when some of its rows has a value, else nulls, or no
 /// items when it has none. An Int64 column with a negative value has -1, and a
-/// UInt64 column with a value past INT64_MAX the greatest UInt64. No rows when
-/// `b` has none. Each series has the name of its column, so frames of equal
-/// types give equal bytes.
+/// UInt64 column with a value past INT64_MAX the greatest UInt64, and so have
+/// the integer items of a list. No rows when `b` has none. Each series has the
+/// name of its column, so frames of equal types give equal bytes.
 DataFrame type_rows(const DataFrame& b);
 
 /// `b` with none of its rows, which keeps no buffer of `b` alive.
@@ -341,7 +365,8 @@ class StreamTypes {
 };
 
 /// Rows of the types of `like` with a zero or empty value at each level, but -1
-/// in an Int64 column and the greatest UInt64 in a UInt64 column. In front of a
+/// in an Int64 column and the greatest UInt64 in a UInt64 column, and so in the
+/// integer items of a list. In front of a
 /// @ref concat they give the result these types and this order of struct fields
 /// when the other parts are cut from frames that met in them.
 DataFrame full_rows(const DataFrame& like);

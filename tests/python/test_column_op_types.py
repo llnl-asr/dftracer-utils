@@ -202,12 +202,10 @@ def test_every_column_op_runs_on_some_type():
 # fix turns the test red until the mark goes.
 OVER_OPEN = (
     "expr.rolling_max.over",
-    "expr.rolling_mean.over",
     "expr.rolling_min.over",
     "expr.rolling_sum.over",
     "expr.shift.over",
 )
-OVER_EMPTY_OPEN = tuple(n for n in OVER_OPEN if n != "expr.rolling_mean.over")
 
 
 def _open(names, still_open):
@@ -233,7 +231,7 @@ def test_a_column_op_has_the_type_the_eager_frame_gives(name):
 AGGS = ("first", "last", "min", "max", "sum", "mean", "count_valid")
 
 
-@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_EMPTY_OPEN))
+@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_OPEN))
 def test_a_group_by_with_no_key_over_a_column_op_of_no_row_gives_what_the_eager_frame_gives(name):
     make = COLUMN_OPS[name]
     for kind in VALUES:

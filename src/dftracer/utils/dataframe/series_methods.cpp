@@ -96,6 +96,8 @@ DataType Series::data_type() const {
                    dftu_series_decimal_scale(handle_));
     dt.set_fixed_size(dftu_series_fixed_size(handle_));
     dt.set_json(dftu_series_is_json(handle_) != 0);
+    dt.set_untyped(handle_->params.is_untyped(dt.id) &&
+                   null_count() == length());
     const std::int64_t n = num_children();
     for (std::int64_t i = 0; i < n; ++i) {
         Series c = child(i);

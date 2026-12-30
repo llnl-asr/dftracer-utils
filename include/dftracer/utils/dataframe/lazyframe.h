@@ -467,6 +467,16 @@ class Source {
     /// tells it. It starts no scan. The default is @ref schema, so a source
     /// whose schema() can scan overrides this.
     virtual dstd::Optional<Schema> known_schema() const { return schema(); }
+    /// Whether a scan can return a column in another type than schema() gives,
+    /// in one that schema() does not know, or one that it does not list. Such a
+    /// column can have a type in each morsel.
+    virtual bool has_open_columns() const;
+    /// This source with the types that a read of its data tells, asked once
+    /// before a plan with a step that needs them runs, and never for one with
+    /// a limit before that step. nullptr, the default, says that there is
+    /// nothing to learn. An error ends the query.
+    virtual coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>>
+    with_types() const;
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.

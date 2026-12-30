@@ -1191,6 +1191,16 @@ class EventRows {
 
     std::size_t size() const { return n_; }
     bool empty() const { return n_ == 0; }
+    /// The rows `[first, last)`.
+    EventRows range(std::size_t first, std::size_t last) const {
+        EventRows out = *this;
+        if (pick_)
+            out.pick_ += first;
+        else
+            out.base_ += first;
+        out.n_ = last - first;
+        return out;
+    }
     const FoldEvent& operator[](std::size_t i) const {
         return pick_ ? base_[pick_[i]] : base_[i];
     }

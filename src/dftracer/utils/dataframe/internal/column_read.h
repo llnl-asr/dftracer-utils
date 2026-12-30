@@ -226,6 +226,31 @@ inline bool own_valid(const dftu_series& c, std::int64_t i) noexcept {
     return !c.validity.block() || bit_at(c.validity.data(), i);
 }
 
+/// The rows that a Selection or Dictionary column names in its child: -1 for a
+/// null row and for an index with no row there.
+class BaseRows {
+   public:
+    explicit BaseRows(const dftu_series& c)
+        : c_(c),
+          wide_(c.encoding == Encoding::Selection
+                    ? reinterpret_cast<const std::int64_t*>(c.data.data())
+                    : nullptr),
+          codes_(reinterpret_cast<const std::int32_t*>(c.data.data())),
+          rows_(c.child()->length) {}
+
+    std::int64_t operator()(std::int64_t i) const noexcept {
+        if (!own_valid(c_, i)) return -1;
+        const std::int64_t at = wide_ ? wide_[i] : codes_[i];
+        return at < rows_ ? at : -1;
+    }
+
+   private:
+    const dftu_series& c_;
+    const std::int64_t* wide_;
+    const std::int32_t* codes_;
+    std::int64_t rows_;
+};
+
 /// Whether row `i` of `c`, in any layout, is null (see @ref find_leaf).
 inline bool cell_is_null(const dftu_series* c, std::int64_t i) {
     return !find_leaf(c, i);

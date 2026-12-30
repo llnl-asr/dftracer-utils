@@ -1827,6 +1827,76 @@ static dstd::Result<DataFrame> window_raw(
     return out;
 }
 
+DataType window_output_type(dstd::Span<const Field> in,
+                            const dftu_window_spec& s) {
+    const DataType unknown = scalar(TypeId::Unknown);
+    const auto type_of = [&](dstd::StringView name) -> const DataType& {
+        const auto at = std::ranges::find(in, name, &Field::name);
+        return at == in.end() ? unknown : at->type;
+    };
+    const DataType& value = type_of(s.value ? s.value : "");
+    const TypeId t = value.id;
+    const bool is_refused = !ColumnReader::supports(t) || is_bytes_type(t);
+    switch (static_cast<WindowFunc>(s.func)) {
+        case WindowFunc::RowNumber:
+        case WindowFunc::Rank:
+        case WindowFunc::DenseRank:
+        case WindowFunc::Ntile:
+        case WindowFunc::RunningCount:
+        case WindowFunc::Sessionize:
+        case WindowFunc::FrameCount:
+        case WindowFunc::FrameCountDistinct:
+            return scalar(TypeId::Int64);
+        case WindowFunc::PercentRank:
+        case WindowFunc::CumeDist:
+        case WindowFunc::Rate:
+        case WindowFunc::FrameMean:
+        case WindowFunc::FrameVar:
+        case WindowFunc::FrameStd:
+        case WindowFunc::FrameQuantile:
+            return scalar(TypeId::Float64);
+        case WindowFunc::Lag:
+        case WindowFunc::Lead:
+        case WindowFunc::FirstValue:
+        case WindowFunc::LastValue:
+        case WindowFunc::NthValue:
+        case WindowFunc::FillForward:
+        case WindowFunc::RunningMin:
+        case WindowFunc::RunningMax:
+        case WindowFunc::FrameMin:
+        case WindowFunc::FrameMax:
+        case WindowFunc::FrameArgMax:
+        case WindowFunc::FrameArgMin:
+            return value;
+        case WindowFunc::RunningSum:
+        case WindowFunc::RunningProd:
+        case WindowFunc::FrameSum: {
+            const auto func = static_cast<WindowFunc>(s.func);
+            if (is_refused) return unknown;
+            if (is_unsigned_int_id(t)) return scalar(TypeId::Uint64);
+            if (is_float_id(t))
+                return scalar(func != WindowFunc::FrameSum &&
+                                      t == TypeId::Float32
+                                  ? t
+                                  : TypeId::Float64);
+            return func == WindowFunc::RunningSum && t == TypeId::Duration
+                       ? value
+                       : scalar(TypeId::Int64);
+        }
+        case WindowFunc::Delta:
+            return is_refused ? unknown : scalar(diff_type(t));
+        case WindowFunc::FrameCollect:
+            return t == TypeId::Unknown ? unknown : list_of(value);
+        case WindowFunc::FrameUdaf: {
+            dstd::Vector<DataType> args;
+            for (std::int32_t i = 0; i < s.param.udaf.arg_count; ++i)
+                args.push_back(scalar(type_of(s.param.udaf.args[i]).id));
+            return udaf_result_type(s.param.udaf.name, args);
+        }
+    }
+    return unknown;
+}
+
 dstd::Result<DataFrame> window_checked(
     const DataFrame& df, dstd::Span<const char* const> partition_by,
     dstd::Span<const char* const> order_by,

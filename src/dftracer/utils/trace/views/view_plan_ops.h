@@ -70,6 +70,8 @@ enum class CatalogFiles {
 /// keeps nothing and gives a Cancelled error.
 dstd::Result<void> ensure_catalog(const ScanPlan& plan,
                                   CatalogFiles files = CatalogFiles::All);
+/// @ref ensure_catalog of every file, for a caller on a worker thread.
+coro::CoroTask<dstd::Result<void>> learn_catalog(ScanPlan plan);
 /// Puts the catalogs a scan read into the plan's cache. One replaces the
 /// cached entry of its file, unless that entry is for the members the index
 /// holds now and the new one is not, or is partial where that entry is whole.
@@ -85,12 +87,17 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(
 /// or one built without its statistics tier), or nullopt.
 dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(
     const ScanPlan& plan);
+struct ColumnTypes : dstd::HashMap<dstd::String, dataframe::DataType> {
+    /// Whether no row of the plan holds a value of a column that is not here.
+    bool is_whole = false;
+};
 /// Each column's type from the index; a column of mixed JSON types is a JSON
-/// String (DataType::json).
-dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
-    const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan);
-/// The columns `plan` gives as JSON (see detail::JsonColumns); null when none.
-dstd::Result<dstd::SharedPtr<const detail::JsonColumns>> json_columns(
+/// String (DataType::json), and one of lists is Unknown.
+dstd::Result<ColumnTypes> column_types(const ScanPlan& plan,
+                                       ColumnsFrom from = ColumnsFrom::Scan);
+/// The columns of `plan` with a form (see detail::CatalogForms); null when
+/// none.
+dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
     const detail::ViewPlan& plan);
 dstd::Result<TimeMetric> time_metric(const ScanPlan& plan);
 ScanPlan filter(const ScanPlan& plan, Query q);

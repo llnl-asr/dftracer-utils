@@ -39,6 +39,7 @@ set(TRACE_TEST_SOURCES
     views/test_view_duql_sources.cpp
     views/test_view_lazy.cpp
     views/test_view_stream_rows.cpp
+    views/test_learned_types.cpp
     views/test_row_build.cpp
     views/test_row_id_pack.cpp
     views/test_plan_resolver_race.cpp

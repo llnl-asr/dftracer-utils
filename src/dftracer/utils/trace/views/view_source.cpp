@@ -138,6 +138,37 @@ dstd::Vector<dstd::String> select_tokens(const detail::ViewPlan& plan,
     return out;
 }
 
+// `plan` with only the columns of `tokens`. A path the plan names over all
+// columns, or one with no type in `schema`, reads the lists there too, which
+// its bare name leaves out.
+detail::ScanPlan select_only(const detail::ScanPlan& plan,
+                             const dataframe::Schema* schema,
+                             dstd::Vector<dstd::String> tokens) {
+    const bool by_path = detail::plan_by_path(*plan);
+    const auto has = [](dstd::Span<const dstd::String> names,
+                        dstd::StringView name) {
+        return std::ranges::find(names, name) != names.end();
+    };
+    const auto is_named = [&](dstd::StringView token) {
+        return std::ranges::find(plan->named_columns, token,
+                                 &dataframe::Field::name) !=
+               plan->named_columns.end();
+    };
+    const auto is_typed = [&](dstd::StringView token) {
+        const auto at = std::ranges::find(
+            schema->fields, detail::canonical_row_column_name(token, by_path),
+            &dataframe::Field::name);
+        return at != schema->fields.end() &&
+               at->type.id != dataframe::TypeId::Unknown;
+    };
+    for (dstd::String& token : tokens)
+        if (!has(plan->select, token) &&
+            !has(plan->scalar_columns, detail::select_source_field(token)) &&
+            (is_named(token) || (schema != nullptr && !is_typed(token))))
+            token = detail::value_or_list_token(token, by_path);
+    return detail::scan::select(plan, std::move(tokens));
+}
+
 bool same_names(dstd::Span<const dstd::String> a,
                 dstd::Span<const dstd::String> b) {
     return std::equal(a.begin(), a.end(), b.begin(), b.end(),
@@ -155,7 +186,8 @@ dstd::Optional<dstd::StringView> pushable_field(
     const detail::ViewPlan& plan) {
     if (ci < 0 || static_cast<std::size_t>(ci) >= fnames.size())
         return dstd::nullopt;
-    const dstd::StringView col = fnames[static_cast<std::size_t>(ci)];
+    dstd::StringView col = fnames[static_cast<std::size_t>(ci)];
+    if (detail::is_value_or_list(col)) col = detail::select_source_field(col);
     if ((col == "ts" || col == "dur") && plan.time_scale != 1.0)
         return dstd::nullopt;
     using Kind = detail::RowKeySource::Kind;
@@ -743,7 +775,9 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_projection(
         cols.push_back(std::move(*c));
     }
     if (cols == current) return dstd::nullopt;
-    auto next = over(detail::scan::select(plan_, select_tokens(*plan_, cols)));
+    const auto schema = read_schema();
+    auto next = over(select_only(plan_, schema ? schema->get() : nullptr,
+                                 select_tokens(*plan_, cols)));
     if (!same_names(next->names(), cols)) return dstd::nullopt;
     return dataframe::SourceApplication{std::move(next),
                                         dataframe::ApplyStatus::Exact};
@@ -1431,6 +1465,34 @@ dstd::Result<void> ViewSource::load_schema() const {
     return {};
 }
 
+bool ViewSource::has_open_columns() const {
+    if (!can_stream_rows()) return false;
+    const auto read = read_schema();
+    return !read || !lists_all_ ||
+           std::ranges::any_of((*read)->fields, [](const dataframe::Field& f) {
+               return f.type.id == dataframe::TypeId::Unknown;
+           });
+}
+
+coro::CoroTask<dstd::Result<dstd::SharedPtr<const dataframe::Source>>>
+ViewSource::with_types() const {
+    using Typed = dstd::SharedPtr<const dataframe::Source>;
+    if (!can_stream_rows()) co_return Typed{};
+    auto learning = detail::scan::learn_catalog(plan_);
+    auto learned = co_await std::move(learning);
+    if (!learned) {
+        const dstd::Error& cause = learned.error();
+        if (cause.condition() == dstd::Condition::Cancelled ||
+            dstd::is_os_exhausted(cause))
+            co_return cause;
+        // The scan meets the same fault, or runs without the types.
+        co_return Typed{};
+    }
+    auto next = over(plan_);
+    next->origin_ = origin_;
+    co_return Typed(std::move(next));
+}
+
 dstd::Optional<dataframe::Schema> ViewSource::known_schema() const {
     if (const auto held = schema_.get()) return *held;
     if (const auto held = buf_.get()) return schema_of(*held);
@@ -1485,12 +1547,14 @@ dstd::SharedPtr<const dataframe::Source> ViewSource::with_memory_budget(
     // A scan that indexes a file can change what a new look at its columns
     // gives, and a plan resolved its names by this one.
     next->schema_ = schema_;
+    next->lists_all_ = lists_all_;
     next->buf_ = buf_;
     return next;
 }
 
 bool ViewSource::named_in_rest(dstd::StringView name) const {
-    if (output_ != TraceOutput::Events) return false;
+    // A select gives each of its columns a place.
+    if (output_ != TraceOutput::Events || !plan_->select.empty()) return false;
     const bool by_path = detail::plan_by_path(*plan_);
     for (const dataframe::Field& f : plan_->named_columns)
         if (dstd::StringView(
@@ -1522,13 +1586,17 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
     const bool by_path = detail::plan_by_path(*plan_);
     dstd::HashMap<dstd::String, dataframe::DataType> harvested;
     dstd::Optional<dstd::Error> harvest_failure;
+    const bool after_scan = from == detail::scan::ColumnsFrom::Notes;
+    bool is_whole = true;
     auto harvested_key = [&](dstd::StringView key) {
         if (harvested.empty() && !harvest_failure) {
             auto types = detail::scan::column_types(plan_, from);
-            if (types)
+            if (types) {
+                is_whole = types->is_whole;
                 harvested = std::move(*types);
-            else
+            } else {
                 harvest_failure = types.error();
+            }
         }
         if (by_path) return detail::arg_key_of(key);
         if (key.starts_with(dftracer::utils::common::ARGS_PREFIX))
@@ -1539,6 +1607,9 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
         return t.id == dataframe::TypeId::Int64 ||
                t.id == dataframe::TypeId::Uint64 ||
                t.id == dataframe::TypeId::Float64;
+    };
+    const auto is_float = [](const dataframe::DataType& t) {
+        return t.id == dataframe::TypeId::Float64;
     };
     // The one type of the noted items of the list `field`, Unknown for mixed
     // ones and none for a field with no item.
@@ -1556,16 +1627,35 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
                     path.end(), dstd::is_ascii_digit))
                 item = !item || *item == type ? type
                        : is_number(*item) && is_number(type)
-                           ? dataframe::scalar(dataframe::TypeId::Float64)
+                           ? dataframe::scalar(is_float(*item) || is_float(type)
+                                                   ? dataframe::TypeId::Float64
+                                                   : dataframe::TypeId::Uint64)
                            : dataframe::scalar(dataframe::TypeId::Unknown);
         return item;
     };
     auto resolve = [&](dstd::StringView name) {
         const dataframe::TypeId id = detail::row_column_type(name, by_path);
         if (id != dataframe::TypeId::Unknown) return dataframe::scalar(id);
-        const auto it =
-            harvested.find(harvested_key(detail::window_inner(name)));
-        return it == harvested.end() ? dataframe::scalar(id) : it->second;
+        const dstd::String key = harvested_key(detail::window_inner(name));
+        const auto it = harvested.find(key);
+        if (after_scan)
+            return it == harvested.end() ? dataframe::scalar(id) : it->second;
+        // A row can hold another type than the catalogs that are there say, but
+        // not one of a declared field.
+        if (!is_whole &&
+            !(by_path && detail::plan_record_schema(*plan_).field_at(key)))
+            return dataframe::scalar(id);
+        if (it != harvested.end()) return it->second;
+        // A list and an object have only the paths of their items.
+        const bool is_absent =
+            detail::row_key_source(name, by_path).kind ==
+                detail::RowKeySource::Kind::Arg &&
+            std::ranges::none_of(harvested, [&](const auto& entry) {
+                return dstd::StringView(entry.first).starts_with(key + ".");
+            });
+        return is_absent ? dataframe::scalar(dataframe::TypeId::Int64)
+                               .set_untyped(true)
+                         : dataframe::scalar(id);
     };
     // What the column that `sel` reads is, once a scan has ended.
     auto noted = [&](dstd::StringView sel) {
@@ -1586,7 +1676,6 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
             .columns[0]
             .data_type();
     };
-    const bool after_scan = from == detail::scan::ColumnsFrom::Notes;
     // open_stream() gives exactly the columns of a non-empty select, so the
     // schema lists those, not the broader row_schema(), under the names that
     // build_row_frame gives them.
@@ -1603,6 +1692,7 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
     } else {
         auto row_names = row_schema(from);
         if (!row_names) return row_names.error();
+        harvested_key({});
         const dstd::Vector<dstd::String>& names = *row_names;
         s.fields.reserve(names.size() + plan_->named_columns.size());
         for (const dstd::String& name : names)
@@ -1627,6 +1717,7 @@ dstd::Result<dataframe::Schema> ViewSource::event_schema(
         }
     }
     if (harvest_failure) return *harvest_failure;
+    if (!after_scan) lists_all_ = is_whole;
     return s;
 }
 
@@ -1854,15 +1945,15 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
            dstd::SharedPtr<detail::DynamicPrune> dp, bool emit_dyn,
            dstd::SharedPtr<detail::ScanWindow> gt,
            bool poll) -> coro::CoroTask<dstd::Result<void>> {
-        auto json = detail::scan::json_columns(*vv);
-        if (!json) co_return json.error();
+        auto forms = detail::scan::catalog_forms(*vv);
+        if (!forms) co_return forms.error();
         dstd::Vector<dstd::String> named;
         for (const dftracer::utils::dataframe::Field& f : vv->named_columns)
             named.push_back(f.name);
         detail::StreamRowFold fold(
             ch, sem, iv, vv->select, ts, detail::metadata_rows(*vv), emit_dyn,
             nullptr, nullptr, detail::plan_by_path(*vv), gt != nullptr,
-            std::move(*json), std::move(named), vv->scalar_columns, gt.get());
+            std::move(*forms), std::move(named), vv->scalar_columns, gt.get());
         std::array<detail::Fold*, 1> folds{&fold};
         if (gt) {
             auto ordered =
@@ -1950,7 +2041,10 @@ dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(
                            ? dftracer::utils::dataframe::Pushed::Exact
                            : dftracer::utils::dataframe::Pushed::Inexact;
     }
-    if (!req.projection.empty()) v = detail::scan::select(v, fnames);
+    if (!req.projection.empty()) {
+        const auto schema = read_schema();
+        v = select_only(v, schema ? schema->get() : nullptr, fnames);
+    }
     if (req.ordered) v = detail::scan::ordered(v);
     // The scan's own gate then bounds the units in flight, not the core count.
     if (req.memory_budget != 0 &&

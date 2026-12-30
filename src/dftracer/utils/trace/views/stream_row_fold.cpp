@@ -39,20 +39,47 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
                                  ? EventRows(batch.events)
                                  : EventRows(batch.events, kept_);
 
-    const ColumnSpec spec{select_, time_scale_, emit_dyn_, by_path_,
-                          json_,   named_,      scalar_};
+    cuts_.clear();
+    ColumnSpec spec{select_, time_scale_, emit_dyn_, by_path_,
+                    forms_,  named_,      scalar_,   &cuts_};
     dstd::Result<dataframe::Morsel> rows =
         events_to_morsel(events, intern_, spec);
     if (!rows) return rows.error();
-    dataframe::Morsel& m = *rows;
     if (batch.unit.seq != unit_seq_) {
         unit_seq_ = batch.unit.seq;
         unit_rows_ = 0;
     }
+    if (cuts_.empty()) {
+        auto numbered = number(*rows);
+        if (!numbered) return numbered;
+        const std::uint64_t bytes = morsel_bytes(*rows);
+        pending_task_.emplace(send(std::move(*rows), bytes));
+    } else {
+        rows = dataframe::Morsel{};
+        spec.cuts = nullptr;
+        const dstd::Vector<std::size_t> at =
+            part_bounds(std::move(cuts_), events.size());
+        dstd::Vector<dataframe::Morsel> parts;
+        parts.reserve(at.size() - 1);
+        for (std::size_t i = 0; i + 1 < at.size(); ++i) {
+            auto part =
+                events_to_morsel(events.range(at[i], at[i + 1]), intern_, spec);
+            if (!part) return part.error();
+            auto numbered = number(*part);
+            if (!numbered) return numbered;
+            parts.push_back(std::move(*part));
+        }
+        pending_task_.emplace(send_all(std::move(parts)));
+    }
+    pending_ = &*pending_task_;
+    return {};
+}
+
+dstd::Result<void> StreamRowFold::number(dataframe::Morsel& m) {
     // An ordered fold's rows reach the consumer in unit order, which counts
     // them, so only an unordered one numbers them.
     if (window_) {
-        m.batch_index = static_cast<std::int64_t>(batch.unit.seq);
+        m.batch_index = static_cast<std::int64_t>(unit_seq_);
     } else {
         auto id = pack_row_id(unit_seq_, unit_rows_,
                               static_cast<std::size_t>(m.rows));
@@ -60,10 +87,6 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
         m.set_row_id(*id);
     }
     unit_rows_ += static_cast<std::size_t>(m.rows);
-
-    const std::uint64_t bytes = morsel_bytes(m);
-    pending_task_.emplace(send(std::move(m), bytes));
-    pending_ = &*pending_task_;
     return {};
 }
 

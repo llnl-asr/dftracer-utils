@@ -33,29 +33,38 @@ namespace store {
 ColumnType merge_column_type(ColumnType a, ColumnType b) {
     if (a == b) return a;
     if (a == ColumnType::Unknown) return b;
-    if (b == ColumnType::Unknown) return a;
-    const auto number = [](ColumnType t) {
+    if (b == ColumnType::Unknown || b == ColumnType::List) return a;
+    if (a == ColumnType::List) return b;
+    const auto is_integer = [](ColumnType t) {
         return t == ColumnType::Int64 || t == ColumnType::Uint64 ||
-               t == ColumnType::Float64;
+               t == ColumnType::Integer;
     };
-    if (!number(a) || !number(b)) return ColumnType::Json;
-    if (a == ColumnType::Float64 || b == ColumnType::Float64)
-        return ColumnType::Float64;
-    return ColumnType::Uint64;
+    const auto is_number = [&](ColumnType t) {
+        return is_integer(t) || t == ColumnType::Float64 ||
+               t == ColumnType::Number;
+    };
+    if (!is_number(a) || !is_number(b)) return ColumnType::Json;
+    if (!is_integer(a) || !is_integer(b)) return ColumnType::Number;
+    return a == ColumnType::Uint64 || b == ColumnType::Uint64
+               ? ColumnType::Uint64
+               : ColumnType::Integer;
 }
 
 const char* column_type_name(ColumnType t) {
     switch (t) {
         case ColumnType::Int64:
+        case ColumnType::Integer:
             return "int64";
         case ColumnType::Uint64:
             return "uint64";
         case ColumnType::Float64:
+        case ColumnType::Number:
             return "float64";
         case ColumnType::String:
             return "string";
         case ColumnType::Json:
             return "json";
+        case ColumnType::List:
         case ColumnType::Unknown:
             return "";
     }

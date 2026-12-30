@@ -1,0 +1,627 @@
+# SPDX-License-Identifier: MIT
+"""A field of a trace has one type in the whole answer, whatever the values of
+each block are, with no scan before the query and with one."""
+
+import gzip
+import json
+
+import pytest
+
+import dftracer.utils as dftu
+from dftracer.utils import DType, col
+from dftracer.utils.trace import TraceViewer
+
+BIG = 2**64 - 1
+SIGN = 2**63
+PAST = 2**53 + 1  # no double holds it
+INT, UINT, FLOAT, TEXT = DType.INT64, DType.UINT64, DType.FLOAT64, DType.STRING
+MISSING = object()
+
+each_state = pytest.mark.parametrize("scanned", [False, True], ids=["fresh", "scanned"])
+each_budget = pytest.mark.parametrize("budget", [None, 1], ids=["free", "budget"])
+STEPS = ["scan", "sort", "tail", "filter"]
+each_batch = pytest.mark.parametrize("batch", [0, 1, 3])
+
+
+def write(path, blocks, form="events", **more):
+    """One gzip member a block of values of ``v``; ``r`` is the row number."""
+    row = 0
+    with path.open("wb") as out:
+        for block in blocks:
+            lines = []
+            for value in block:
+                args = {"r": row, "v": value, **{n: c[row] for n, c in more.items()}}
+                args = {n: v for n, v in args.items() if v is not MISSING}
+                event = {"name": "n", "ph": "X", "ts": row, "dur": 1, "args": args}
+                lines.append(json.dumps(event if form == "events" else args) + "\n")
+                row += 1
+            out.write(gzip.compress("".join(lines).encode()))
+    return str(path)
+
+
+def plan(path, scanned, budget=None, names=("r", "v"), form="events"):
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).lazy()
+    if form == "events":
+        lazy = lazy.select(*(f"args.{n}" for n in names))
+        lazy = lazy.rename({f"args.{n}": n for n in names})
+    else:
+        lazy = lazy.select(*names)
+    return lazy if budget is None else lazy.memory_budget(budget)
+
+
+def in_step(lazy, step):
+    """``lazy`` with a step that keeps all of its rows, in the order of ``r``."""
+    if step == "sort":
+        return lazy.sort("r")
+    return {
+        "scan": lambda: lazy,
+        "tail": lambda: lazy.tail(9),
+        "filter": lambda: lazy.filter(col("r") >= 0),
+    }[step]()
+
+
+def cells(frame, name):
+    return frame[name].to_list(), frame[name].dtype
+
+
+FIELDS = {
+    "numbers": ([[1], [0.5]], [1.0, 0.5], FLOAT),
+    "nulls first": ([[None, None], [0.5]], [None, None, 0.5], FLOAT),
+    "nulls then text": ([[None], ["x"], [None]], [None, "x", None], TEXT),
+    "unsigned": ([[1], [BIG]], [1, BIG], UINT),
+    "text and numbers": ([[5], ["x"], [PAST]], [5, "x", PAST], TEXT),
+    "one block of all": ([[5, "x", PAST, 0.5]], [5, "x", PAST, 0.5], TEXT),
+}
+LISTS = {
+    "lists": ([[[1]], [None], [[]], [[2, 3]]], [[1], None, [], [2, 3]]),
+    "empty lists first": ([[[]], [["a"]]], [[], ["a"]]),
+    "unsigned items": ([[[BIG]], [[1]]], [[BIG], [1]]),
+    "integers and doubles": ([[[1]], [[0.5, 2]]], [[1.0], [0.5, 2.0]]),
+    "numbers and text": ([[[5]], [["x", PAST]]], [["5"], ['"x"', str(PAST)]]),
+    "text, then numbers": ([[["x"], []], [[1, 0.5]]], [['"x"'], [], ["1", "0.5"]]),
+    # A field with values reads its lists as null.
+    "lists then a value": ([[[5]], [["a"]], [2.5], [[6]]], [None, None, 2.5, None]),
+    "a value then lists": ([["x"], [[5]], [None]], ["x", None, None]),
+}
+
+
+@each_state
+@each_batch
+@each_budget
+@pytest.mark.parametrize("step", STEPS)
+@pytest.mark.parametrize("field", FIELDS)
+def test_each_step_gives_the_type_of_the_field(tmp_path, field, step, budget, batch, scanned):
+    blocks, want, dtype = FIELDS[field]
+    lazy = plan(write(tmp_path / "t.pfw.gz", blocks), scanned, budget)
+    got = in_step(lazy, step).collect(batch).sort("r")
+    assert cells(got, "v") == (want, dtype)
+
+
+@each_state
+@each_batch
+@each_budget
+@pytest.mark.parametrize("step", STEPS)
+@pytest.mark.parametrize("field", LISTS)
+def test_each_step_gives_the_lists_of_the_field(tmp_path, field, step, budget, batch, scanned):
+    blocks, want = LISTS[field]
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    query = "sort args.r | select args.r, args.v"
+    # After a scan a list of numbers and text is a json field, which len() refuses.
+    if "value" not in field and "text" not in field:
+        query = "select args.r, args.v | where len(args.v) >= 0 or args.v is null"
+    lazy = TraceViewer(path).duql(query).lazy().rename({"args.r": "r", "args.v": "v"})
+    lazy = lazy if budget is None else lazy.memory_budget(budget)
+    assert in_step(lazy, step).collect(batch).sort("r")["v"].to_list() == want
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("field", LISTS)
+def test_a_select_of_a_lazy_frame_reads_the_lists(tmp_path, field, budget, scanned):
+    blocks, want = LISTS[field]
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    for rows in (lambda z: z.sort("r").collect(), lambda z: z.collect().sort("r")):
+        assert rows(plan(path, scanned, budget))["v"].to_list() == want
+
+
+@each_state
+@pytest.mark.parametrize(
+    "query, want",
+    [
+        ("select v = index_of(slice(args.v, 1), 7)", [0, None, None]),
+        ("select v = len(slice(sort(args.v), 0))", [2, 1, None]),
+        ("select args.v | select v = args.v[0]", [5, 6, None]),
+        ("select l = args.v | select v = l[-1]", [7, 6, None]),
+        ("derive v = args.v[0] | select args.v, v", [5, 6, None]),
+        ("select v, args.v", [[5, 7], [6], None]),
+        ("where args.v[0] == 6 | select v = args.v", [[6]]),
+    ],
+)
+def test_a_late_stage_reads_the_lists_of_a_field(tmp_path, query, want, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[[5, 7]], [[6]], [None]])
+    if scanned:
+        TraceViewer(path).collect()
+    got = TraceViewer(path).duql(f"sort args.r | {query}").collect()
+    assert got["v"].to_list() == want
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("blocks", [[[1], [[5]]], [[[5]], [1]]], ids=["value first", "list first"])
+@pytest.mark.parametrize(
+    "query, want",
+    [
+        ("group args.v { n = count() }", {(1, 1), (None, 1)}),
+        ("distinct args.v", {(1,), (None,)}),
+        ("sort args.r | select args.v | distinct args.v", {(1,), (None,)}),
+        ("sort args.r | group args.v { n = count() }", {(1, 1), (None, 1)}),
+        (
+            "select args.r, args.v | unpivot args.v as k, v | select v = string(v)",
+            {("1",), (None,)},
+        ),
+    ],
+)
+def test_a_list_beside_a_value_is_a_null_key(tmp_path, blocks, query, want, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).duql(query).lazy()
+    got = (lazy if budget is None else lazy.memory_budget(budget)).collect()
+    assert {tuple(row[n] for n in got.columns) for row in got.to_dicts()} == want
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("blocks", [[[[5]], [[6]]], [[None], [[6]]]], ids=["lists", "null first"])
+def test_a_field_of_only_lists_is_no_key_of_distinct(tmp_path, blocks, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).duql("distinct args.v").lazy()
+    with pytest.raises(ValueError, match="'list' has no per-row value"):
+        (lazy if budget is None else lazy.memory_budget(budget)).collect()
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize(
+    "blocks, want",
+    [
+        ([[2, None], [0.5], ["x"], [1]], None),
+        ([[BIG], [1], [0.5]], [2, 1, 0]),
+    ],
+    ids=["text and numbers", "numbers"],
+)
+def test_a_sort_by_the_field_is_the_sort_of_the_whole_column(
+    tmp_path, blocks, want, batch, budget, scanned
+):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    got = plan(path, scanned, budget).sort("v").collect(batch)
+    assert got["r"].to_list() == (
+        want or plan(path, True).collect().sort("r").sort("v")["r"].to_list()
+    )
+
+
+WINDOWS = {
+    "shift": (lambda v: v.shift(1), [None, 1.0, 0.5, 2.0, None]),
+    "cum_sum": (lambda v: v.cum_sum(), [1.0, 1.5, 3.5, None, 6.5]),
+    "cum_max": (lambda v: v.cum_max(), [1.0, 1.0, 2.0, None, 3.0]),
+    "cum_min": (lambda v: v.cum_min(), [1.0, 0.5, 0.5, None, 0.5]),
+    "forward_fill": (lambda v: v.forward_fill(), [1.0, 0.5, 2.0, 2.0, 3.0]),
+    "max": (lambda v: v.max(), [3.0] * 5),
+    "sum": (lambda v: v.sum(), [6.5] * 5),
+}
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("form", ["events", "lines"])
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize("name", WINDOWS)
+def test_over_carries_values_not_bits(tmp_path, name, batch, form, budget, scanned):
+    make, want = WINDOWS[name]
+    blocks = [[1], [0.5], [2, None], [3]]
+    path = write(tmp_path / "t.pfw.gz", blocks, form, k=[7] * 5)
+    lazy = plan(path, scanned, budget, ("r", "k", "v"), form).sort("r")
+    got = lazy.with_column("c", make(col("v")).over(["k"])).sort("r").collect(batch)
+    assert cells(got, "c") == (want, FLOAT)
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("name", ["cum_max", "cum_min", "cum_sum", "shift"])
+def test_a_running_value_past_int64_stays_exact(tmp_path, name, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1], [SIGN], [5]], k=[7] * 3)
+    lazy = plan(path, scanned, budget, ("r", "k", "v")).sort("r")
+    got = lazy.with_column("c", getattr(col("v"), name)().over(["k"])).sort("r").collect(1)
+    want = {
+        "cum_max": [1, SIGN, SIGN],
+        "cum_min": [1, 1, 1],
+        "cum_sum": [1, SIGN + 1, SIGN + 6],
+        "shift": [None, 1, SIGN],
+    }
+    assert cells(got, "c") == (want[name], UINT)
+
+
+MIXED_SIGNS = [[SIGN, 1], [-3, 1], [7, -8]]  # no integer type holds all of them
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize(
+    "name, want",
+    [
+        ("cum_sum", [2.0**63, 1.0, 2.0**63, 2.0, 2.0**63, -6.0]),
+        ("cum_min", [2.0**63, 1.0, -3.0, 1.0, -3.0, -8.0]),
+        ("shift", [None, None, 2.0**63, 1.0, -3.0, 1.0]),
+    ],
+)
+def test_over_joins_integers_of_two_signs(tmp_path, name, want, batch, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", MIXED_SIGNS, k=[0, 1] * 3)
+    lazy = plan(path, scanned, budget, ("r", "k", "v"))
+    got = lazy.with_column("c", getattr(col("v"), name)().over(["k"])).sort("r").collect(batch)
+    assert cells(got, "c") == (want, FLOAT)
+
+
+@each_state
+@each_budget
+def test_a_partition_key_of_two_signs_is_one_partition(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", MIXED_SIGNS)
+    lazy = plan(path, scanned, budget).window(["v"], ["r"], [("ntile", 2, "w")])
+    assert lazy.sort("r").collect()["w"].to_list() == [1, 1, 1, 2, 1, 1]
+
+
+@pytest.mark.parametrize("rows, is_exact", [(8, True), (20000, False)])
+def test_integers_in_turn_with_floats_make_few_blocks(tmp_path, rows, is_exact):
+    values = [PAST + 2 * i if i % 2 else i + 0.5 for i in range(rows)]
+    path = write(tmp_path / "t.pfw.gz", [values])
+    blocks = [b["args.v"] for b in TraceViewer(path).select("args.v").stream()]
+    assert (INT in {b.dtype for b in blocks}) == is_exact
+    assert len(blocks) < 200
+    assert cells(plan(path, False).sort("r").collect(), "v") == ([float(v) for v in values], FLOAT)
+
+
+def test_the_limit_of_blocks_is_for_each_field(tmp_path):
+    turns = [PAST + 2 * i if i % 2 else i + 0.5 for i in range(12)]
+    same = [0.5] * len(turns)
+    path = write(tmp_path / "t.pfw.gz", [turns + same], w=same + turns)
+    seen = {"args.v": set(), "args.w": set()}
+    for block in TraceViewer(path).select(*seen).stream():
+        for name, values in seen.items():
+            values.update(block[name].to_list())
+    exact = {v for v in turns if isinstance(v, int)}
+    for name, values in seen.items():
+        assert exact <= {v for v in values if isinstance(v, int)}, name
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize(
+    "call, want",
+    [
+        ("ntile(2)", [1, 1, 2, 1]),
+        ("percent_rank()", [0.0, 0.0, 1.0, 0.0]),
+        ("cume_dist()", [2 / 3, 2 / 3, 1.0, 1.0]),
+    ],
+)
+def test_a_key_that_is_1_and_1_0_is_one_partition(tmp_path, call, want, batch, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1], [1.0, 1], [0.5]], w=[1, 1, 2, 9])
+    if scanned:
+        TraceViewer(path).collect()
+    query = f"select r = args.r, v = args.v, w = args.w | window v sort w {{ c = {call} }} | sort r"
+    lazy = TraceViewer(path).duql(query).lazy()
+    got = (lazy if budget is None else lazy.memory_budget(budget)).collect(batch)
+    assert got["c"].to_list() == want
+
+
+@each_state
+@pytest.mark.parametrize("form", ["events", "lines"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("method", ["average", "min", "max", "dense", "ordinal"])
+@pytest.mark.parametrize(
+    "values",
+    [[SIGN, 1, None, SIGN, BIG], [0.5, 2, None, 2, 1e-20, 2e-20], [3, -1, 3, 3, None, 0]],
+    ids=["unsigned", "doubles", "signed"],
+)
+def test_a_rank_of_an_unread_column_is_the_eager_rank(
+    tmp_path, values, method, ascending, form, scanned
+):
+    blocks, keys, names = [[v] for v in values], [r % 2 for r in range(6)], ("r", "k", "v")
+    path = write(tmp_path / "t.pfw.gz", blocks, form, k=keys)
+    whole = plan(path, True, names=names, form=form).collect().sort("r")
+    by = {"method": method, "descending": not ascending}
+    want = whole.with_column("c", col("v").rank(**by).over(["k"])).sort("r")["c"].to_list()
+    # A folder with an index lists the columns of each file in it.
+    (tmp_path / "own").mkdir()
+    fresh = write(tmp_path / "own" / "t.pfw.gz", blocks, form, k=keys)
+    lazy = plan(fresh, scanned, names=names, form=form)
+    got = lazy.with_column("c", col("v").rank(**by).over(["k"])).sort("r").collect()
+    assert got["c"].to_list() == want
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("how", ["inner", "left", "semi", "anti"])
+def test_a_block_of_nulls_joins_no_value(tmp_path, how, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[None, None], ["x"]])
+    right = dftu.DataFrame({"v": ["x", "y"], "n": [10, 20]}).lazy()
+    lazy = plan(path, scanned, budget)
+    got = lazy.join(right, on="v", how=how).sort("r").collect(1)
+    rows = {"inner": [2], "left": [0, 1, 2], "semi": [2], "anti": [0, 1]}
+    assert got["r"].to_list() == rows[how]
+    # The trace on the right: all its keys are null.
+    nulls = write(tmp_path / "n.pfw.gz", [[None]])
+    got = right.join(plan(nulls, scanned, budget), on="v", how=how).sort("n").collect(1)
+    assert len(got) == {"inner": 0, "left": 2, "semi": 0, "anti": 2}[how]
+
+
+@each_state
+@each_budget
+def test_an_aggregate_over_a_field_with_a_block_of_nulls(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[None], ["x"], ["x", None]])
+    lazy = plan(path, scanned, budget).with_column("m", col("r").max().over(["v"]))
+    assert lazy.sort("r").collect(1)["m"].to_list() == [3, 2, 2, 3]
+
+
+@each_state
+@each_budget
+def test_set_union_keeps_integers_past_int64(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[BIG, 5], [1]])
+    lazy = plan(path, scanned, budget).group_by(["r"])
+    lazy = lazy.agg(col("v").set_union(typed=True).alias("s"))
+    assert lazy.sort("r").collect(1)["s"].to_list() == [[BIG], [5], [1]]
+    more = dftu.DataFrame({"r": [9]}).lazy().with_column("s", col("r") * 0 + 7)
+    more = more.group_by(["r"]).agg(col("s").set_union(typed=True).alias("s"))
+    small = plan(write(tmp_path / "s.pfw.gz", [[1]]), scanned, budget).group_by(["r"])
+    small = small.agg(col("v").set_union(typed=True).alias("s"))
+    assert sorted(small.concat(more).collect()["s"].to_list()) == [[1], [7]]
+
+
+@each_batch
+def test_arithmetic_of_a_scanned_unsigned_field_is_exact(tmp_path, batch):
+    path = write(tmp_path / "t.pfw.gz", [[1], [BIG]], w=[SIGN, 2])
+    lazy = plan(path, True, names=("r", "v", "w"))
+    got = lazy.with_column("p", col("v") * col("w")).sort("r").collect(batch)
+    assert cells(got, "p") == ([SIGN, 2**64 - 2], UINT)
+
+
+@each_state
+def test_duql_groups_and_sums_an_unsigned_field(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[BIG, 1]])
+    if scanned:
+        TraceViewer(path).collect()
+
+    def ask(query):
+        got = TraceViewer(path).duql(query).collect()
+        return {n: got[n].to_list() for n in got.columns}
+
+    keys = ask("group args.v { n = count(), m = max(args.v) } | sort args.v")
+    assert keys == {"args.v": [1, BIG], "n": [1, 1], "m": [1, BIG]}
+    # The docs: a sum outside int64 is null.
+    sums = ask("group args.r { s = sum(args.v) } | sort args.r")
+    assert sums == {"args.r": [0, 1], "s": [None, 1]}
+    assert sums == ask("sort args.r | group args.r { s = sum(args.v) } | sort args.r")
+
+
+@each_state
+@pytest.mark.parametrize(
+    "test, blocks, want",
+    [
+        ("len(args.v) == 0", [[[]], [None], [MISSING], [[1]]], [0]),
+        ("args.v is not null", [[[]], [None], [[1]]], [0, 2]),
+        ("len(args.v) > 1", [[None], [["a", "b"]], [["c"]]], [1]),
+        ('args.v == "x"', [[None], ["x"], ["y"]], [1]),
+        ("args.v > 1", [[1], [BIG], [0]], [1]),
+    ],
+)
+def test_a_filter_after_the_scan_reads_each_block_alike(tmp_path, test, blocks, want, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    late = TraceViewer(path).duql(f"sort args.r | where {test} | select args.r").collect()
+    early = TraceViewer(path).duql(f"where {test} | sort args.r | select args.r").collect()
+    assert late["args.r"].to_list() == want
+    assert early["args.r"].to_list() == want
+
+
+@each_state
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda q: q.sort("args.r"),
+        lambda q: q.sort("args.r", descending=True),
+        lambda q: q.reverse(),
+        lambda q: q.with_column("z", col("args.r") + 1).drop("z"),
+    ],
+    ids=["sort", "descending", "reverse", "with_column"],
+)
+def test_a_step_keeps_the_order_of_a_select(tmp_path, step, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1, 2]])
+    if scanned:
+        TraceViewer(path).collect()
+    lazy = TraceViewer(path).lazy().select("args.v", "args.r", "name")
+    assert list(step(lazy).collect().columns) == ["args.v", "args.r", "name"]
+
+
+@each_state
+def test_a_plan_after_a_pivot_with_no_column(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1]], h=["a"])
+    right = dftu.DataFrame({"h": ["b", None], "w": [3, 4]}).lazy().filter(col("w") == 4)
+    lazy = plan(path, scanned, names=("r", "v", "h")).join(right, on=["h"], how="right")
+    assert lazy.pivot("w", "h", "r", "last").select("w").collect()["w"].to_list() == [4]
+
+
+def test_a_boolean_is_1_or_0(tmp_path):
+    path = write(tmp_path / "t.pfw.gz", [[True], [False]])
+    for scanned in (False, True):
+        assert cells(plan(path, scanned).sort("r").collect(), "v") == ([1, 0], INT)
+        got = TraceViewer(path).duql("where args.v == true | select args.r").collect()
+        assert got["args.r"].to_list() == [0]
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("rows", [1, 2, 3])
+def test_a_sort_after_a_limit_reads_the_rows_that_are_left(tmp_path, rows, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[3], ["x"], [PAST, 0.5]])
+    got = plan(path, scanned, budget).head(rows).sort("v").collect(1).sort("r")
+    values = [3, "x", PAST, 0.5]
+    assert len(got) == rows
+    assert got["v"].to_list() == [values[r] for r in got["r"].to_list()]
+
+
+@each_state
+def test_an_answer_of_no_rows_keeps_the_names_of_a_late_select(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[[-7, 1]]])
+    if scanned:
+        TraceViewer(path).collect()
+    query = "where args.r >= 0 | sort args.r | where not any(args.v) != 1 | select args.r"
+    got = TraceViewer(path).duql(query).collect()
+    assert list(got.columns) == ["args.r"]
+    assert got["args.r"].to_list() == []
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.parametrize("keys", [[-1, SIGN, SIGN + 1, "x"], [-1, BIG, "x"], [1, 1.0, 1, 1.0]])
+def test_a_group_key_keeps_each_integer(tmp_path, keys, batch, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[key] for key in keys])
+    got = plan(path, scanned, budget).group_by("v").agg(col("r").argmax(col("r")).alias("a"))
+    rows = got.collect(batch)
+    assert dict(zip(rows["v"].to_list(), map(int, rows["a"].to_list()), strict=True)) == {
+        key: r for r, key in enumerate(keys)
+    }
+
+
+@each_state
+@pytest.mark.parametrize("budget", [0, 1])
+def test_a_concat_of_two_types_is_refused_before_it_reads(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[0.5], [2.5]])
+    left = dftu.DataFrame({"r": [9], "v": [7]}).lazy()
+    with pytest.raises(Exception, match="column 'v' type differs"):
+        left.concat(plan(path, scanned)).memory_budget(budget).fill_null(0.5).collect()
+
+
+@each_state
+@pytest.mark.parametrize("budget", [0, 1])
+def test_a_filter_that_drops_the_floats_leaves_exact_integers(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[PAST, PAST - 1], [0.5]])
+    kept = plan(path, scanned, budget, names=("r", "v")).filter(col("r") < 2)
+    assert kept.sort("v").collect()["v"].to_list() == [PAST - 1, PAST]
+    assert kept.unique(["v"]).collect().num_rows == 2
+    assert kept.group_by("v").agg(n=("r", "count")).collect().num_rows == 2
+
+
+@each_state
+@pytest.mark.parametrize("blocks", [[[7], [10**30]], [[10**30], [7]], [[2.5], [10**30]]])
+def test_an_integer_past_64_bits_is_one_column_with_its_neighbours(tmp_path, blocks, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    lazy = plan(path, scanned)
+    whole = lazy.collect()
+    got = lazy.sort("v").collect(1)
+    assert got["v"].to_list() == whole.sort("v")["v"].to_list()
+    assert got["v"].dtype == whole["v"].dtype
+
+
+@each_state
+@pytest.mark.parametrize("budget", [0, 1])
+def test_a_join_finds_each_number_by_its_value(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[PAST, PAST - 1], [float(PAST - 1), 0.5]])
+    right = dftu.DataFrame({"v": [PAST - 1, PAST], "n": [0, 1]}).lazy()
+    got = plan(path, scanned, budget, names=("r", "v")).join(right, on="v").sort(["r", "n"])
+    assert [(row["r"], row["n"]) for row in got.collect(1).to_dicts()] == [
+        *((0, 1), (1, 0)),
+        *((2, 0), (2, 1)),
+    ]
+    assert got.collect(1)["v"].dtype == FLOAT
+
+
+@each_state
+@pytest.mark.parametrize("blocks", [[[2.0], [1]], [[2.0, 1]]])
+def test_an_answer_of_no_rows_has_the_type_of_the_whole_column(tmp_path, blocks, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    none = plan(path, scanned).filter(col("v").is_in([2.0]) & (col("v") != 2.0))
+    assert none.sort("v").collect()["v"].dtype == FLOAT
+    assert none.group_by("v").agg(n=("v", "count")).collect()["v"].dtype == FLOAT
+
+
+@pytest.mark.parametrize("blocks", [[[None, False]], [[None], [False], [1]]])
+def test_a_group_of_booleans_and_nulls_reads_them_as_integers(tmp_path, blocks):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    for _ in range(2):
+        got = TraceViewer(str(path)).duql("group args.v { n = count() }").collect()
+        assert got["args.v"].dtype == INT
+        assert set(got["args.v"].to_list()) == {v for block in blocks for v in block}
+
+
+@each_state
+@pytest.mark.parametrize(
+    "blocks", [[[[None]], [None]], [[None], [[None]]], [[None], [10**30]], [[{"a": None}], [None]]]
+)
+def test_a_field_of_only_nulls_in_the_catalog_keeps_its_cells(tmp_path, blocks, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    lazy = plan(path, scanned)
+    whole = lazy.collect().sort("r")
+    assert lazy.sort("r").collect()["v"].to_list() == whole["v"].to_list()
+    assert lazy.sort("r").collect()["v"].dtype == whole["v"].dtype
+
+
+@each_state
+def test_a_late_filter_on_one_block_of_lists_keeps_the_row(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[[-7, 1]]])
+    if scanned:
+        TraceViewer(path).collect()
+    query = "sort args.r | select args.r, args.v | where any(args.v) != 1 | select args.r"
+    assert TraceViewer(path).duql(query).collect()["args.r"].to_list() == [0]
+
+
+@each_state
+@pytest.mark.parametrize("first", ["", "select args.r, args.v | where args.r >= 0 | ", "take 9 | "])
+@pytest.mark.parametrize(
+    "blocks, want",
+    [([[1], ["x"]], [1, 3]), ([[[1]], ["x"]], [None, 1]), ([[[1]], [2]], [None] * 2)],
+)
+def test_a_term_reads_each_block_in_the_type_of_the_field(tmp_path, blocks, want, first, scanned):
+    path = write(tmp_path / "t.pfw.gz", blocks)
+    if scanned:
+        TraceViewer(path).collect()
+    got = TraceViewer(path).duql(f"{first}select args.r, c = len(args.v)").collect()
+    assert got["c"].to_list() == want
+
+
+@each_state
+@pytest.mark.parametrize("item, want", [("v ?? 1", [1, 1]), ("v + 1", [None, None])])
+def test_a_field_of_only_nulls_takes_the_type_of_what_it_meets(tmp_path, item, want, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[None], [None]])
+    if scanned:
+        TraceViewer(path).collect()
+    query = f"derive v = args.v | sort args.r | select args.r, c = {item}"
+    assert cells(TraceViewer(path).duql(query).collect(), "c") == (want, INT)
+
+
+@each_state
+@pytest.mark.parametrize("late", ["", "sort args.r | select args.r, args.v | "])
+def test_an_aggregate_of_no_rows_has_the_type_of_the_field(tmp_path, late, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[5, None]])
+    if scanned:
+        TraceViewer(path).collect()
+    query = f"{late}where args.v != 5 | group {{ s = sum(args.v), lo = min(args.v) }}"
+    got = TraceViewer(path).duql(query).collect()
+    assert (got["s"].dtype, got["lo"].dtype) == (INT, INT)
+
+
+@each_state
+def test_a_null_count_with_no_select_has_the_columns_of_its_schema(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[1], [0.5]], w=[3, 4])
+    if scanned:
+        TraceViewer(path).collect()
+    asked = TraceViewer(path).lazy().with_column("c", col("args.v") + 1).null_count()
+    assert asked.collect().columns == asked.columns

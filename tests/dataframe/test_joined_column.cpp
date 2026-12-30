@@ -217,20 +217,54 @@ TEST_CASE("each three flat parts join to the type of a concat") {
 }
 
 TEST_CASE("each three nested parts join as in a concat or are refused") {
-    constexpr std::size_t MOST = 891;
+    constexpr std::size_t MOST = 174;
     const std::size_t refused = check_triples(nested_kinds(), true);
     MESSAGE(refused, " triples refused");
     CHECK(refused <= MOST);
 }
 
-TEST_CASE("lists of two item types are refused by name") {
+TEST_CASE("lists of two item types join as their items do") {
+    const auto join = [](const Series& a, const Series& b) {
+        const Series* const parts[] = {&a, &b};
+        const Series whole = ok(join_parts(parts));
+        JoinedColumn joined("k");
+        for (const Series* p : parts) joined.add(*p);
+        CHECK(joined.check().has_value());
+        std::int64_t row = 0;
+        for (const Series* p : parts) {
+            const Series cells = ok(joined.cells(*p));
+            CHECK(cells.data_type() == whole.data_type());
+            CHECK(nested_texts(cells) ==
+                  nested_texts(rows_of(whole, row, p->length())));
+            row += p->length();
+        }
+        return whole.materialize();
+    };
+    constexpr std::uint64_t BIG = ~std::uint64_t{0};
+    const Series ints = list_of({1, 2, 2, 4}, i64s({-9, 7, 3, 5}));
+    const Series large = join(ints, list_of({0, 1}, u64s({BIG})));
+    REQUIRE(large.child(0).type() == TypeId::Uint64);
+    CHECK(large.child(0).data<std::uint64_t>()[3] == BIG);
+    CHECK(join(ints, list_of({0, 1}, f64s({0.5}))).child(0).type() ==
+          TypeId::Float64);
+    CHECK(join(ints, list_of({0, 1}, make_string({"7"}))).child(0).is_json());
+    CHECK(join(ints, list_of({0, 0}, make_string({}))).child(0).type() ==
+          TypeId::Int64);
+    CHECK(join(list_of({0, 1}, list_of({0, 1}, u64s({BIG}))),
+               list_of({0, 1}, list_of({0, 1}, i64s({7}))))
+              .child(0)
+              .child(0)
+              .type() == TypeId::Uint64);
+}
+
+TEST_CASE("maps and fixed lists of two item types are refused by name") {
     const Parts kinds = nested_kinds();
     dstd::Vector<Series> lists;
     for (const Series& c : kinds)
-        if (is_nested(c.type()) && c.type() != TypeId::Struct &&
+        if ((c.type() == TypeId::Map || c.type() == TypeId::FixedSizeList) &&
             c.null_count() == 0)
             lists.push_back(c.share());
-    REQUIRE(lists.size() > 8);
+    REQUIRE(lists.size() > 4);
     for (const Series& a : lists)
         for (const Series& b : lists) {
             JoinedColumn joined("k");
@@ -367,7 +401,7 @@ TEST_CASE("the fields of a struct in any layout are read in place") {
 }
 
 TEST_CASE("only the rows of a view say what a column holds") {
-    // Row 1 is a null with no items, row 2 a null over one.
+    // Row 1 is a null with no items, row 2 a null over one, which no row shows.
     const Series list = with_nulls(
         Series::list(dstd::Vector<std::int32_t>{0, 1, 1, 2}, i64s({7, 8})),
         0b001);
@@ -382,7 +416,8 @@ TEST_CASE("only the rows of a view say what a column holds") {
             JoinedColumn joined("k");
             joined.add(texts);
             joined.add(part);
-            CHECK(joined.check().has_value() != has_items);
+            CHECK(joined.check().has_value());
+            CHECK(joined.like().data_type() == texts.data_type());
         }
     }
 }
@@ -403,4 +438,54 @@ TEST_CASE("a null of a list of fixed size has items in any layout") {
             CHECK(!joined.check().has_value());
         }
     }
+}
+
+TEST_CASE("a code with no list or struct is a null in a join of two types") {
+    const auto coded = [](Series entry, std::int32_t no_entry) {
+        const std::int32_t codes[] = {0, no_entry};
+        Series out = Series::flat(TypeId::Int32, codes, 2);
+        out.handle()->type = entry.type();
+        out.handle()->encoding = Encoding::Dictionary;
+        out.handle()->set_child(adopt_series(entry.release()));
+        return out;
+    };
+    for (const std::int32_t no_entry : {-1, 1}) {
+        CAPTURE(no_entry);
+        const Series lists = coded(list_of({0, 2}, i64s({5, 6})), no_entry);
+        const Series doubles = list_of({0, 1}, f64s({0.5}));
+        JoinedColumn joined;
+        joined.add(lists);
+        joined.add(doubles);
+        const Series cells = ok(joined.cells(lists));
+        REQUIRE(cells.length() == 2);
+        CHECK(!cells.is_null(0));
+        CHECK(cells.is_null(1));
+        REQUIRE(cells.child(0).type() == TypeId::Float64);
+        CHECK(cells.child(0).data<double>()[1] == 6.0);
+    }
+}
+
+TEST_CASE("lists that give way are nulls beside a value and lists alone") {
+    const auto lists = [](std::int64_t v) {
+        return weak_lists(
+            Series::list(dstd::Vector<std::int32_t>{0, 1}, i64s({v})));
+    };
+    const Series none = untyped_nulls(1);
+    const Series values = make_string({"a"});
+    for (const bool value_first : {false, true}) {
+        CAPTURE(value_first);
+        const Series list = lists(5);
+        const Series* const parts[] = {value_first ? &values : &list, &none,
+                                       value_first ? &list : &values};
+        const Series out = ok(join_parts(parts));
+        CHECK(out.type() == TypeId::String);
+        CHECK(out.null_count() == 2);
+        CHECK(out.string_at(value_first ? 0 : 2) == "a");
+    }
+    const Series first = lists(5), second = lists(6);
+    const Series* const parts[] = {&none, &first, &second};
+    const Series out = ok(join_parts(parts));
+    CHECK(is_weak_list(out));
+    CHECK(out.null_count() == 1);
+    CHECK(out.child(0).length() == 2);
 }

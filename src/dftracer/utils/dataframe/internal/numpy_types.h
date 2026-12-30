@@ -18,6 +18,13 @@ constexpr bool is_unsigned_int_id(TypeId t) noexcept {
            t == TypeId::Uint64;
 }
 
+/// Text or bytes.
+inline bool is_bytes_type(TypeId t) noexcept {
+    const TypeId p = physical_type(t);
+    return p == TypeId::String || p == TypeId::Binary ||
+           p == TypeId::LargeString || p == TypeId::LargeBinary;
+}
+
 constexpr bool is_float_id(TypeId t) noexcept {
     return t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64;
 }

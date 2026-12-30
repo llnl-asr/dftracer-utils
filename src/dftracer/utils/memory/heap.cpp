@@ -682,6 +682,14 @@ void trim_thread() noexcept {
 
 void return_thread_credit() noexcept { system_return_credit(); }
 
+LentHeap::LentHeap(bool should_lend) noexcept
+    : has_lent_(should_lend && backend() == Backend::PageHeap &&
+                page_lend_heap()) {}
+
+LentHeap::~LentHeap() {
+    if (has_lent_) page_take_back_heap();
+}
+
 }  // namespace dftracer::utils::memory::detail
 
 namespace dftracer::utils::memory {

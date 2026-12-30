@@ -1291,6 +1291,7 @@ void IoUringBackend::park(void* token, std::int64_t timeout_ms) {
     fill_worker(worker);
     // -ETIME, -EINTR and a full CQ all come back to the caller's checks.
     if (timed_enter_) {
+        const memory::detail::LentHeap lent;
         (void)worker.ring.enter_wait(timeout_ms);
         return;
     }
@@ -1315,6 +1316,7 @@ void IoUringBackend::park(void* token, std::int64_t timeout_ms) {
         worker.soonest_timeout_ms = now_ms + timeout_ms;
         worker.in_ring.fetch_add(1, std::memory_order_relaxed);
     }
+    const memory::detail::LentHeap lent;
     (void)worker.ring.enter(true);
 }
 

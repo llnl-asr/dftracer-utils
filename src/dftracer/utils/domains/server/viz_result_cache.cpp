@@ -3,12 +3,19 @@
 #include <dftracer/utils/domains/server/viz_result_cache.h>
 #include <dftracer/utils/dstd/span.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace dftracer::utils::domains::server {
 
 VizResultCache::VizResultCache(std::size_t max_bytes, TraceIndex* index)
-    : index_(index), max_bytes_(max_bytes) {}
+    : index_(index),
+      max_bytes_(max_bytes),
+      give_slot_(memory::detail::attach_cache(
+          [](void* self, std::size_t want) noexcept {
+              return static_cast<VizResultCache*>(self)->give(want);
+          },
+          this)) {}
 
 dstd::Optional<dstd::String> VizResultCache::get(dstd::StringView key) {
     const dstd::String keys[] = {dstd::String(key)};
@@ -66,7 +73,7 @@ void VizResultCache::put_memory(dstd::String key, dstd::String body) {
         it->second.body = std::move(body);
         bytes_ += it->second.body.size();
         order_.splice(order_.begin(), order_, it->second.pos);
-        evict();
+        evict(max_bytes_);
         return;
     }
     if (body.size() > max_bytes_) return;  // would never fit
@@ -76,11 +83,19 @@ void VizResultCache::put_memory(dstd::String key, dstd::String body) {
     e.pos = order_.begin();
     bytes_ += e.body.size();
     map_.emplace(std::move(key), std::move(e));
-    evict();
+    evict(max_bytes_);
 }
 
-void VizResultCache::evict() {
-    while (bytes_ > max_bytes_ && !order_.empty()) {
+std::size_t VizResultCache::give(std::size_t want) noexcept {
+    const std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk) return 0;
+    const std::size_t before = bytes_;
+    evict(before - std::min(want, before));
+    return before - bytes_;
+}
+
+void VizResultCache::evict(std::size_t most) {
+    while (bytes_ > most && !order_.empty()) {
         auto it = map_.find(order_.back());
         if (it != map_.end()) {
             bytes_ -= it->second.body.size();

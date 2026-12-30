@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// A sort that merges its runs under a hard cap gives smaller blocks when other
-// work takes the memory that was free as the merge began.
+// A sort that merges its runs under a hard cap keeps to the room that it asked
+// for as the merge began, whatever other work takes later.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
@@ -9,6 +9,7 @@
 #include <dataframe/ints_series.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/selection_over.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -20,6 +21,7 @@
 #include <dftracer/utils/memory/pool.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -69,7 +71,8 @@ memory::Reservation leave(std::size_t room) {
     memory::detail::trim(memory::detail::Mode::All);
     const std::size_t cap =
         memory::detail::fallible_cap_for(memory::explicit_hard_cap());
-    const std::size_t used = memory::detail::backed_total() + room;
+    const std::size_t used = memory::detail::backed_total() +
+                             memory::detail::admitted_reservations() + room;
     REQUIRE(used < cap);
     auto taken = memory::detail::current_pool().try_reserve(cap - used);
     REQUIRE(taken);
@@ -177,18 +180,22 @@ coro::CoroTask<bool> ends_at_no_rows(LazyFrame sorted, std::size_t room) {
 
 }  // namespace
 
-TEST_CASE("a merge gives smaller blocks when other work takes the room") {
+TEST_CASE("a merge keeps its room when other work takes the rest") {
     if (memory::config().backend == memory::Backend::System) return;
     const DataFrame frame = make_shuffled_frame();
     const CapGuard cap(cap_with(256 * MIB));
-    const Blocks got = dftu_utils_test::ok(
-        default_runtime()
-            .submit(read_sorted(
-                frame.lazy().memory_budget(16 * MIB).sort_by("key")))
-            .get());
-    CHECK(got.row_count == ROWS);
-    CHECK(got.wrong_row_count == 0);
-    CHECK(got.small_count > 0);
+    for (const std::uint64_t budget : {16 * MIB, 2 * MIB}) {
+        CAPTURE(budget);
+        const Blocks got = dftu_utils_test::ok(
+            default_runtime()
+                .submit(read_sorted(
+                    frame.lazy().memory_budget(budget).sort_by("key")))
+                .get());
+        CHECK(got.row_count == ROWS);
+        CHECK(got.wrong_row_count == 0);
+        // Whole blocks do not fit the small budget.
+        CHECK((got.small_count > 0) == (budget == 2 * MIB));
+    }
 }
 
 TEST_CASE("a request for no rows ends a sort that holds a part of a block") {
@@ -715,4 +722,36 @@ TEST_CASE("a spilled sort ranks only the dictionary entries that rows use") {
         CHECK(test_types::ints(got.columns[1].materialize()) ==
               test_types::ints(want.columns[1].materialize()));
     }
+}
+
+TEST_CASE("a spilled sort peaks near its budget") {
+    if (memory::config().backend == memory::Backend::System) return;
+    constexpr std::int64_t MANY = std::int64_t{1} << 20;
+    constexpr std::int64_t SMALL_BLOCK = 8192;
+    constexpr std::size_t BUDGET = 8 * MIB;
+    dstd::Vector<std::int64_t> row(MANY), key(MANY);
+    std::iota(row.begin(), row.end(), std::int64_t{0});
+    for (std::int64_t i = 0; i < MANY; ++i)
+        key[static_cast<std::size_t>(i)] = i * STEP % MANY;
+    DataFrame df = test_types::frame({"key", "row"}, ints(key), ints(row));
+    bool is_text = false;
+    SUBCASE("number key") {}
+    SUBCASE("text key") {
+        is_text = true;
+        df.columns[0] = df.columns[0].cast(TypeId::String);
+    }
+    CAPTURE(is_text);
+    const LazyFrame plan = df.lazy().sort_by("key").memory_budget(BUDGET);
+    const std::uint64_t before = common::spill_bytes().written;
+    std::int64_t rows = 0;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        auto sorted = dftu_utils_test::ok(plan.open_cursor());
+        while (auto part = dftu_utils_test::ok(
+                   dftu_utils_test::run_here(sorted->next(SMALL_BLOCK))))
+            rows += part->rows;
+    });
+    MESSAGE("spilled sort peak bytes " << peak);
+    CHECK(rows == MANY);
+    CHECK(common::spill_bytes().written > before);
+    CHECK(peak <= BUDGET + BUDGET / 4 + SMALL_BLOCK * 64);
 }

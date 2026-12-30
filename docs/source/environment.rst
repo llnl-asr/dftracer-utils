@@ -248,7 +248,10 @@ Memory and kernels
        or with a unit. An allocation that would pass it ends the process with
        a message that names the variable and the size asked for. Unset or
        ``0`` uses 90% of the cgroup limit, or of the memory of the machine
-       when there is none. A bad value is an error that names the variable.
+       when there is none. A part of it, an eighth or 320 KiB for each
+       processor when that is more and at most 64 MiB, is only for
+       allocations that cannot be refused, so queries get the rest. A bad
+       value is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_LIMIT_HEADROOM``
      - 5% of the limit, at least 256 MB
      - How far below the limit the memory counted against it may grow before

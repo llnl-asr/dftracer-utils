@@ -356,7 +356,9 @@ A ``group_by`` that spills finds equal keys by value, also when a key column has
 It refuses two integers that round to one ``float64`` beside floats.
 A ``distinct`` refuses each integer that no ``float64`` holds beside floats, and NaN beside text or JSON.
 The error names the column. Cast it to one type, or raise the budget when the error says so.
-A sort that spills needs a column of one type.
+A sort that spills compares a key column with two types in the one type that holds both, such as ``float64`` for integers and floats.
+Text beside numbers is an error that names the column.
+A sort keeps at least 64 KiB of rows in memory, also under a smaller budget.
 A ``group_by`` with dyn aggregates finalizes each spill part under the dyn column names of all of them.
 A plugin node gets the plan's budget, but the host can only ask it for bytes to give back.
 It cannot make the node stay under the budget.

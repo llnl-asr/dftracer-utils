@@ -2,11 +2,12 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
-#include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/queue.h>
@@ -159,55 +160,182 @@ struct KeyData {
     }
 };
 
-dstd::Result<memory::Reservation> gather_room(std::size_t bytes) {
-    if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
-    auto room = memory::detail::current_pool().try_reserve(bytes);
-    if (room) return room;
-    return dstd::Unexpected(
-        dstd::Error::from_format<
-            "sort: no memory for {} bytes to gather merge rows">(
-            dstd::Condition::OutOfMemory, bytes));
+// The columns that a sort orders by, first to last, each ascending or
+// descending. A null sorts last in both directions, or first for a key whose
+// `nulls_last` is false.
+struct KeyOrder {
+    dstd::Vector<int> at;
+    dstd::Vector<bool> descending;
+    dstd::Vector<bool> nulls_last;
+
+    // Negative when row `ia` of the keys `a` sorts before row `ib` of `b`.
+    int compare(dstd::Span<const KeyData> a, std::int64_t ia,
+                dstd::Span<const KeyData> b, std::int64_t ib) const {
+        for (std::size_t i = 0; i < at.size(); ++i) {
+            const KeyData& x = a[i];
+            const KeyData& y = b[i];
+            const bool nx = x.null_at(ia);
+            const bool ny = y.null_at(ib);
+            if (nx || ny) {
+                if (nx && ny) continue;
+                return (nx == nulls_last[i]) ? 1 : -1;
+            }
+            const int r =
+                descending[i] ? -x.compare(ia, y, ib) : x.compare(ia, y, ib);
+            if (r != 0) return r;
+        }
+        return 0;
+    }
+};
+
+bool is_varwidth_text(TypeId t) {
+    return value_domain(physical_type(t)) == ValueDomain::Bytes;
 }
 
-// A k-way merge of sorted runs by the key columns `key_idx` (each ascending or
-// descending; a null last in both directions, or first for a key whose
-// `nulls_last` flag is false). On a tie the earlier run comes
-// first, so the merge is stable. It holds one morsel per run.
-class RunMerger {
-   public:
-    // `key_names` must outlive the merger.
-    RunMerger(dstd::Span<const dstd::String> key_names,
-              dstd::Vector<int> key_idx, dstd::Vector<bool> descending,
-              dstd::Vector<bool> nulls_last)
-        : key_names_(key_names),
-          key_kinds_(key_idx.size()),
-          key_idx_(std::move(key_idx)),
-          descending_(std::move(descending)),
-          nulls_last_(std::move(nulls_last)) {}
+bool is_wide_int(TypeId t) { return t == TypeId::Int64 || t == TypeId::Uint64; }
 
-    void add_run(dstd::UniquePtr<Cursor> run) {
-        runs_.push_back(std::move(run));
-    }
+// Whether `c` can hold an integer that no double equals.
+bool has_inexact_ints(const Series& c) {
+    if (!is_wide_int(c.type())) return false;
+    if (c.encoding() != Encoding::Flat) return true;
+    constexpr std::uint64_t EXACT = std::uint64_t{1} << 53;
+    const std::uint64_t below = c.type() == TypeId::Int64 ? EXACT : 0;
+    const std::uint64_t* const words = c.data<std::uint64_t>();
+    bool far = false;
+    for (std::int64_t i = 0; i < c.length(); ++i)
+        far |= words[i] + below > EXACT + below;
+    return far;
+}
 
-    // Reads the first morsel of every run.
-    coro::CoroTask<dstd::Result<void>> open(std::int64_t max_rows) {
-        cur_.resize(runs_.size());
-        pos_.assign(runs_.size(), 0);
-        run_keys_.resize(runs_.size());
-        for (std::size_t k = 0; k < runs_.size(); ++k) {
-            auto task = runs_[k]->next(max_rows);
-            auto first = co_await std::move(task).or_fail();
-            auto loaded = load(k, std::move(first));
-            if (!loaded) co_return loaded.error();
+// Whether two neighbours of a sorted key differ and are one float. With `was`
+// only those count that were in the other order.
+template <class T>
+bool has_new_ties(const Series& key, dstd::Span<const std::int64_t> was) {
+    constexpr std::int64_t BLOCK_ROWS = 4096;
+    for (std::int64_t at = 0; at < key.length() - 1; at += BLOCK_ROWS) {
+        // The first row of the next block closes this one.
+        const std::int64_t n = std::min(BLOCK_ROWS + 1, key.length() - at);
+        const Series block = key.slice(at, n).materialize();
+        if (!block.valid()) return true;
+        const T* const v = block.data<T>();
+        for (std::int64_t i = 0; i < n - 1; ++i) {
+            if (v[i] == v[i + 1] ||
+                static_cast<double>(v[i]) != static_cast<double>(v[i + 1]) ||
+                block.is_null(i) || block.is_null(i + 1))
+                continue;
+            const auto row = static_cast<std::size_t>(at + i);
+            if (was.empty() || was[row] > was[row + 1]) return true;
         }
-        co_return dstd::Result<void>{};
+    }
+    return false;
+}
+
+// Whether a sort shares the text of `c`: the join of its parts and a take of
+// the joined column make views over it.
+bool shares_text(const Series& c) {
+    const TypeId t = c.type();
+    return !c.is_json() && (t == TypeId::String || t == TypeId::LargeString ||
+                            t == TypeId::Binary || t == TypeId::LargeBinary);
+}
+
+// A view and its validity bit.
+constexpr std::size_t VIEW_ROW_BYTES = 17;
+
+// What rows of a sort take in memory.
+struct RowBytes {
+    std::uint64_t rows = 0;
+    // One joined or sorted copy.
+    std::uint64_t copy = 0;
+    // The rows made FLAT, and the largest of them.
+    std::uint64_t flat = 0;
+    std::uint64_t widest = 0;
+
+    void add(const RowBytes& o) {
+        rows += o.rows;
+        copy = dstd::bits::add_sat(copy, o.copy);
+        flat = dstd::bits::add_sat(flat, o.flat);
+        widest = std::max(widest, o.widest);
+    }
+    friend RowBytes operator+(RowBytes a, const RowBytes& b) {
+        a.add(b);
+        return a;
+    }
+};
+
+std::uint64_t widest_row(dstd::Span<const Series> cols) {
+    std::uint64_t bytes = 0;
+    for (const Series& c : cols)
+        bytes =
+            dstd::bits::add_sat<std::uint64_t>(bytes, spill::max_row_bytes(c));
+    return bytes;
+}
+
+// Of the rows [first, first + n) of `cols`, whose widest row is `widest`.
+RowBytes row_bytes(dstd::Span<const Series> cols, std::int64_t first,
+                   std::int64_t n, std::uint64_t widest) {
+    using dstd::bits::add_sat;
+    RowBytes out;
+    if (n == 0) return out;
+    out.rows = static_cast<std::uint64_t>(n);
+    for (const Series& c : cols) {
+        const std::uint64_t bytes =
+            n == c.length()
+                ? add_sat(spill::flat_bytes(c), spill::child_index_bytes(c))
+                : spill::range_gather_bytes(c, first, n);
+        out.flat = add_sat(out.flat, bytes);
+        out.copy = add_sat(out.copy,
+                           shares_text(c) ? out.rows * VIEW_ROW_BYTES : bytes);
+    }
+    out.widest = std::min(widest, out.flat);
+    return out;
+}
+
+// A k-way merge of sorted runs. On a tie the earlier run comes first, so the
+// merge is stable. It holds one morsel per run. Its caller has asked for all
+// the memory that it takes.
+class RunMerger : public Cursor {
+   public:
+    // What a row takes for its pick, its place in the output and in the take of
+    // its segment, and its part of the segments themselves.
+    static constexpr std::uint64_t PICK_BYTES = 72;
+
+    // `keys`, the columns that the runs have together, must outlive the merger.
+    // Only the first `columns` of a run go out. A block takes rows until their
+    // FLAT copies would pass `block_bytes`, and at least one.
+    RunMerger(dstd::Span<const JoinedColumn> keys, KeyOrder order,
+              std::size_t columns, std::uint64_t block_bytes,
+              const memory::Reservation& promise)
+        : keys_(keys),
+          order_(std::move(order)),
+          columns_(columns),
+          block_bytes_(block_bytes),
+          promise_(&promise) {}
+
+    // Adds the next run and reads its first morsel.
+    coro::CoroTask<dstd::Result<void>> add_run(
+        dstd::UniquePtr<spill::Reader> run, std::int64_t max_rows) {
+        const std::size_t k = runs_.size();
+        runs_.push_back(std::move(run));
+        cur_.emplace_back();
+        pos_.push_back(0);
+        run_keys_.emplace_back();
+        cast_keys_.emplace_back();
+        widest_.push_back(0);
+        auto reading = advance(k, max_rows);
+        co_return co_await std::move(reading);
     }
 
-    // Fewer rows than `max_rows` when a hard cap leaves no room to put them all
-    // in order. The next call gives the rest.
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) {
+    void set_block_bytes(std::uint64_t bytes) { block_bytes_ = bytes; }
+    // Whether a morsel of run `k` is in memory, and whether one is left to
+    // read.
+    bool has_rows(std::size_t k) const { return cur_[k].has_value(); }
+    bool has_next(std::size_t k) const {
+        return runs_[k] && runs_[k]->has_next();
+    }
+
+    // At most `max_rows` rows, or fewer that fill a block.
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         if (max_rows <= 0) co_return MorselResult(dstd::nullopt);
-        if (block_.given < block_.out_at.size()) co_return give(max_rows);
         // A heap over the run heads picks the next row; the rows taken from one
         // run morsel are gathered once, and one more gather puts the pieces in
         // order, so the cost per row is a few comparisons, not a morsel.
@@ -222,75 +350,30 @@ class RunMerger {
             if (cur_[k] && pos_[k] < cur_[k]->rows)
                 heap.push(static_cast<int>(k));
 
-        dstd::Vector<int> open_segment(cur_.size(), -1);
-        const bool capped = memory::explicit_hard_cap() != 0;
-        if (capped) {
-            const auto rows = static_cast<std::size_t>(max_rows);
-            auto room = gather_room(dstd::bits::mul_sat(
-                rows, sizeof(std::int32_t) + sizeof(std::int64_t)));
-            if (!room) co_return room.error();
-            block_.out_segment.reserve(rows);
-            block_.out_at.reserve(rows);
-        }
+        block_ = Block{};
+        block_.open.assign(cur_.size(), -1);
+        const auto rows = static_cast<std::size_t>(max_rows);
+        block_.out_segment.reserve(rows);
+        block_.out_at.reserve(rows);
         std::int64_t out_rows = 0;
-
-        const auto close_segment = [&](std::size_t k) -> dstd::Result<void> {
-            const auto seg = static_cast<std::size_t>(open_segment[k]);
-            const auto rows = block_.segment_rows[seg];
-            const auto first = pos_[k] - rows;
-            dstd::Vector<std::int64_t> picked;
-            {
-                auto room = gather_room(dstd::bits::mul_sat(
-                    static_cast<std::size_t>(rows), sizeof(std::int64_t)));
-                if (!room) return room.error();
-                picked.resize(static_cast<std::size_t>(rows));
-            }
-            std::iota(picked.begin(), picked.end(), first);
-            dstd::Vector<Series> cols;
-            cols.reserve(cur_[k]->columns.size());
-            for (const Series& c : cur_[k]->columns) {
-                memory::Reservation room;
-                if (memory::explicit_hard_cap() != 0) {
-                    auto admitted =
-                        gather_room(spill::range_gather_bytes(c, first, rows));
-                    if (!admitted) return admitted.error();
-                    room = std::move(*admitted);
-                }
-                cols.push_back(c.take(picked));
-            }
-            block_.segments[seg] = std::move(cols);
-
-            open_segment[k] = -1;
-            return {};
-        };
-
         while (out_rows < max_rows && !heap.empty()) {
             const int w = heap.top();
-            heap.pop();
             const auto k = static_cast<std::size_t>(w);
-            if (open_segment[k] < 0) {
-                if (capped &&
-                    block_.segments.size() == block_.segments.capacity()) {
-                    constexpr std::size_t ENTRY =
-                        sizeof(dstd::Vector<Series>) + 2 * sizeof(std::int64_t);
-                    const auto capacity =
-                        std::max<std::size_t>(1, block_.segments.size() * 2);
-                    auto room =
-                        gather_room(dstd::bits::mul_sat(capacity, ENTRY));
-                    if (!room) co_return room.error();
-                    block_.segments.reserve(capacity);
-                    block_.segment_rows.reserve(capacity);
-                    block_.segment_given.reserve(capacity);
-                }
-                open_segment[k] = static_cast<int>(block_.segments.size());
+            const std::int64_t room = rows_with_room(k);
+            if (room == 0 && out_rows > 0) break;
+            heap.pop();
+            if (block_.open[k] < 0) {
+                block_.open[k] = static_cast<int>(block_.segments.size());
                 block_.segments.emplace_back();
                 block_.segment_rows.push_back(0);
-                block_.segment_given.push_back(0);
             }
+            const std::size_t segment = segment_of(k);
             // The winner keeps going while its rows still sort before the
             // best head of the other runs (ties go to the earlier run).
             const std::int64_t stop =
-                std::min(cur_[k]->rows, pos_[k] + (max_rows - out_rows));
+                std::min(cur_[k]->rows,
+                         pos_[k] + std::min(max_rows - out_rows,
+                                            std::max<std::int64_t>(room, 1)));
             std::int64_t take_n = 1;
             if (heap.empty()) {
                 take_n = stop - pos_[k];
@@ -302,17 +385,20 @@ class RunMerger {
                     ++take_n;
             }
             for (std::int64_t i = 0; i < take_n; ++i) {
-                block_.out_segment.push_back(open_segment[k]);
-                block_.out_at.push_back(
-                    block_.segment_rows[static_cast<std::size_t>(
-                        open_segment[k])]++);
+                block_.out_segment.push_back(static_cast<int>(segment));
+                block_.out_at.push_back(block_.segment_rows[segment]++);
+            }
+            if (room > 1) {
+                block_.bytes += static_cast<std::uint64_t>(take_n) * widest_[k];
+                block_.is_exact = false;
+            } else {
+                block_.bytes += gathered(k, pos_[k], take_n);
             }
             pos_[k] += take_n;
             out_rows += take_n;
             if (pos_[k] >= cur_[k]->rows) {
-                auto closed = close_segment(k);
-                if (!closed) co_return closed.error();
-                auto advancing = advance(w, max_rows);
+                close_segment(k);
+                auto advancing = advance(k, max_rows);
                 auto advanced = co_await std::move(advancing);
                 if (!advanced) co_return advanced.error();
                 if (cur_[k] && cur_[k]->rows > 0) heap.push(w);
@@ -321,243 +407,194 @@ class RunMerger {
             }
         }
         for (std::size_t k = 0; k < cur_.size(); ++k)
-            if (open_segment[k] >= 0) {
-                auto closed = close_segment(k);
-                if (!closed) co_return closed.error();
-            }
-        co_return give(max_rows);
+            if (block_.open[k] >= 0) close_segment(k);
+        co_return give(out_rows);
     }
 
    private:
-    // The next rows of those gathered, at most `max_rows`.
-    MorselResult give(std::int64_t max_rows) {
-        if (block_.given == block_.out_at.size())
-            return MorselResult(dstd::nullopt);
-        auto rows = std::min(static_cast<std::size_t>(max_rows),
-                             block_.out_at.size() - block_.given);
-        dstd::Result<dstd::Vector<Series>> columns = ordered(rows);
-        while (!columns && rows > 1 &&
-               columns.error().is(dstd::Condition::OutOfMemory)) {
-            rows /= 2;
-            columns = ordered(rows);
+    // The rows of run `k` that the block still has room for. Rows count as the
+    // widest of their morsel until that fills the block, then by what they
+    // hold.
+    std::int64_t rows_with_room(std::size_t k) {
+        constexpr std::uint64_t FEW_ROWS = 16;
+        while (true) {
+            const std::uint64_t left =
+                block_bytes_ - std::min(block_bytes_, block_.bytes);
+            const std::uint64_t rows =
+                left / std::max<std::uint64_t>(widest_[k], 1);
+            if (rows >= FEW_ROWS) return static_cast<std::int64_t>(rows);
+            if (block_.is_exact) return gathered(k, pos_[k], 1) <= left ? 1 : 0;
+            block_.bytes = block_.closed_bytes;
+            for (std::size_t r = 0; r < cur_.size(); ++r)
+                if (block_.open[r] >= 0) {
+                    const std::int64_t n = block_.segment_rows[segment_of(r)];
+                    block_.bytes += gathered(r, pos_[r] - n, n);
+                }
+            block_.is_exact = true;
         }
-        if (!columns) return columns.error();
-        block_.given += rows;
-        if (block_.given == block_.out_at.size()) block_ = Block{};
+    }
 
+    std::size_t segment_of(std::size_t k) const {
+        return static_cast<std::size_t>(block_.open[k]);
+    }
+
+    // The FLAT bytes of `n` rows of the morsel of run `k`.
+    std::uint64_t gathered(std::size_t k, std::int64_t first,
+                           std::int64_t n) const {
+        std::uint64_t bytes = 0;
+        for (const Series& c : cur_[k]->columns)
+            bytes += spill::range_gather_bytes(c, first, n);
+        return bytes;
+    }
+
+    void close_segment(std::size_t k) {
+        const std::size_t segment = segment_of(k);
+        const std::int64_t rows = block_.segment_rows[segment];
+        block_.closed_bytes += gathered(k, pos_[k] - rows, rows);
+        dstd::Vector<std::int64_t> picked(static_cast<std::size_t>(rows));
+        std::iota(picked.begin(), picked.end(), pos_[k] - rows);
+        dstd::Vector<Series> cols;
+        cols.reserve(cur_[k]->columns.size());
+        for (const Series& c : cur_[k]->columns) cols.push_back(c.take(picked));
+        block_.segments[segment] = std::move(cols);
+        block_.open[k] = -1;
+    }
+
+    // The rows of the block in merge order.
+    MorselResult give(std::int64_t rows) {
+        const Block block = std::exchange(block_, Block{});
+        if (rows == 0) return MorselResult(dstd::nullopt);
         Morsel out;
-        out.rows = static_cast<std::int64_t>(rows);
-        out.columns = std::move(*columns);
+        out.rows = rows;
+        if (block.segments.size() == 1) {
+            for (const Series& c : block.segments.front())
+                out.columns.push_back(c.share());
+        } else {
+            dstd::Vector<std::int64_t> order(static_cast<std::size_t>(rows));
+            dstd::Vector<std::int64_t> offset(block.segments.size(), 0);
+            for (std::size_t s = 1; s < offset.size(); ++s)
+                offset[s] = offset[s - 1] + block.segment_rows[s - 1];
+            for (std::size_t j = 0; j < order.size(); ++j)
+                order[j] =
+                    offset[static_cast<std::size_t>(block.out_segment[j])] +
+                    block.out_at[j];
+            const std::size_t columns = block.segments.front().size();
+            out.columns.reserve(columns);
+            for (std::size_t c = 0; c < columns; ++c) {
+                auto col =
+                    merge_output_column(block.segments, c, order, promise_);
+                if (!col) return col.error();
+                out.columns.push_back(std::move(*col));
+            }
+        }
         // The merge always takes the globally smallest key across the whole
         // call sequence (pos_/cur_ persist between next() calls), so the
         // concatenation of every morsel this cursor returns is sorted. The
         // leading key is the one ordering claim a morsel carries.
-        if (nulls_last_.front()) {
+        if (order_.nulls_last.front()) {
             out.ordering = Ordering::ByColumn;
-            out.ordered_column = key_idx_.front();
-            out.ordered_descending = descending_.front();
+            out.ordered_column = order_.at.front();
+            out.ordered_descending = order_.descending.front();
         }
         return MorselResult(std::move(out));
     }
 
-    // The next `rows` gathered rows, in merge order.
-    dstd::Result<dstd::Vector<Series>> ordered(std::size_t rows) {
-        const bool whole = rows == block_.out_at.size();
-        if (whole && block_.segments.size() == 1)
-            return std::move(block_.segments.front());
-        memory::Reservation order_room;
-        if (memory::explicit_hard_cap() != 0) {
-            constexpr std::size_t SEGMENT_WORDS = 2;
-            auto room = gather_room(dstd::bits::mul_sat(
-                dstd::bits::add_sat(
-                    dstd::bits::mul_sat(block_.segments.size(), SEGMENT_WORDS),
-                    rows),
-                sizeof(std::int64_t)));
-            if (!room) return room.error();
-            order_room = std::move(*room);
-        }
-        // These rows are one range of each segment, from its first one not
-        // given yet on.
-        dstd::Vector<std::int64_t> counts;
-        if (whole)
-            counts = block_.segment_rows;
-        else
-            counts.assign(block_.segments.size(), 0);
-        for (std::size_t j = block_.given; !whole && j < block_.given + rows;
-             ++j)
-            ++counts[static_cast<std::size_t>(block_.out_segment[j])];
-        // Rows of one segment are in order there, so they need no second copy.
-        if (!whole && std::count(counts.begin(), counts.end(), 0) + 1 ==
-                          static_cast<std::ptrdiff_t>(counts.size())) {
-            order_room.release();
-            auto cutting = cut_segments(counts);
-            if (!cutting) return cutting.error();
-            for (std::size_t sg = 0; sg < counts.size(); ++sg)
-                block_.segment_given[sg] += counts[sg];
-            return std::move(cutting->front());
-        }
-        dstd::Vector<std::int64_t> order(rows);
-        dstd::Vector<std::int64_t> offset(block_.segments.size(), 0);
-        order_room.release();
-        for (std::size_t sg = 1; sg < offset.size(); ++sg)
-            offset[sg] = offset[sg - 1] + counts[sg - 1];
-        for (std::size_t j = 0; j < rows; ++j) {
-            const auto sg =
-                static_cast<std::size_t>(block_.out_segment[block_.given + j]);
-            order[j] = offset[sg] + block_.out_at[block_.given + j] -
-                       block_.segment_given[sg];
-        }
-        dstd::Vector<dstd::Vector<Series>> cut;
-        if (!whole) {
-            auto cutting = cut_segments(counts);
-            if (!cutting) return cutting.error();
-            cut = std::move(*cutting);
-        }
-        const dstd::Span<const dstd::Vector<Series>> parts =
-            whole ? block_.segments : cut;
-        dstd::Vector<Series> columns;
-        columns.reserve(parts.front().size());
-        for (std::size_t c = 0; c < parts.front().size(); ++c) {
-            auto col = merge_output_column(parts, c, order);
-            if (!col) return col.error();
-            columns.push_back(std::move(*col));
-        }
-        for (std::size_t sg = 0; sg < counts.size(); ++sg)
-            block_.segment_given[sg] += counts[sg];
-        return columns;
-    }
-
-    // The next counts[s] rows of each segment s that has some. A nested column
-    // is copied.
-    dstd::Result<dstd::Vector<dstd::Vector<Series>>> cut_segments(
-        dstd::Span<const std::int64_t> counts) const {
-        using dstd::bits::add_sat;
-        memory::Reservation room;
-        if (memory::explicit_hard_cap() != 0) {
-            std::size_t bytes = 0;
-            for (std::size_t sg = 0; sg < counts.size(); ++sg) {
-                if (counts[sg] == 0) continue;
-                const std::int64_t first = block_.segment_given[sg];
-                // The handles go through a frame that shares the columns.
-                constexpr std::size_t HANDLES = 3;
-                bytes = add_sat(bytes, sizeof(dstd::Vector<Series>));
-                for (const Series& c : block_.segments[sg]) {
-                    bytes = add_sat(bytes, HANDLES * (sizeof(Series) +
-                                                      sizeof(dftu_series)));
-                    bytes = add_sat(bytes, slice_repack_bytes(
-                                               *c.handle(), first, counts[sg]));
-                    if (!is_nested(c.type())) continue;
-                    bytes = add_sat(
-                        bytes, spill::range_gather_bytes(c, first, counts[sg]));
-                    bytes =
-                        add_sat(bytes, static_cast<std::size_t>(counts[sg]) *
-                                           sizeof(std::int64_t));
-                }
-            }
-            auto asked = gather_room(bytes);
-            if (!asked) return asked.error();
-            room = std::move(*asked);
-        }
-        dstd::Vector<dstd::Vector<Series>> cut;
-        for (std::size_t sg = 0; sg < counts.size(); ++sg) {
-            if (counts[sg] == 0) continue;
-            DataFrame part;
-            part.columns.reserve(block_.segments[sg].size());
-            for (const Series& c : block_.segments[sg])
-                part.columns.push_back(c.share());
-            cut.push_back(
-                slice(part, block_.segment_given[sg], counts[sg]).columns);
-        }
-        return cut;
-    }
-
-    // Lexicographic over the keys: negative when the head row `ia` of run `a`
-    // sorts before row `ib` of run `b`. A null sorts last in both directions,
-    // or first for a key with `nulls_last` false.
     int cmp_rows(std::size_t a, std::int64_t ia, std::size_t b,
                  std::int64_t ib) const {
-        for (std::size_t i = 0; i < key_idx_.size(); ++i) {
-            const KeyData& x = run_keys_[a][i];
-            const KeyData& y = run_keys_[b][i];
-            const bool nx = x.null_at(ia);
-            const bool ny = y.null_at(ib);
-            if (nx || ny) {
-                if (nx && ny) continue;
-                return (nx == nulls_last_[i]) ? 1 : -1;
-            }
-            const int r =
-                descending_[i] ? -x.compare(ia, y, ib) : x.compare(ia, y, ib);
-            if (r != 0) return r;
-        }
-        return 0;
+        return order_.compare(run_keys_[a], ia, run_keys_[b], ib);
     }
 
-    // The key cache asks its own room and drops it once it is built.
-    dstd::Result<void> load(std::size_t k, dstd::Optional<Morsel> m) {
-        memory::Reservation room;
-        if (m) {
-            auto asked =
-                gather_room(merge_key_bytes(m->columns, key_idx_, m->rows));
-            if (!asked) return asked.error();
-            room = std::move(*asked);
-        }
-        cur_[k] = std::move(m);
-        pos_[k] = 0;
+    // Reads the next morsel of run `k` once the last one is gone. A run at its
+    // end gives back its buffer and its file.
+    coro::CoroTask<dstd::Result<void>> advance(std::size_t k,
+                                               std::int64_t max_rows) {
         run_keys_[k].clear();
-        if (!cur_[k]) return {};
-        for (std::size_t i = 0; i < key_idx_.size(); ++i) {
-            const Series& key =
-                cur_[k]->columns[static_cast<std::size_t>(key_idx_[i])];
-            const KeyData& data = run_keys_[k].emplace_back(key);
-            if (key.null_count() == key.length()) continue;
-            dstd::Optional<KeyKind>& known = key_kinds_[i];
-            if (!known) known = KeyKind{data.kind, key.type()};
-            if (known->kind != data.kind)
-                return invalid_argument<
-                    "sort_by: column '{}' is '{}' in one part of the input and "
-                    "'{}' in another, cast it to one type">(
-                    key_names_[i], type_name(known->type),
-                    type_name(key.type()));
+        cast_keys_[k].clear();
+        cur_[k].reset();
+        pos_[k] = 0;
+        auto task = runs_[k]->next(max_rows);
+        auto morsel = co_await std::move(task).or_fail();
+        if (!morsel) {
+            runs_[k].reset();
+            co_return dstd::Result<void>{};
         }
-        return {};
+        cur_[k] = std::move(morsel);
+        dstd::Vector<Series>& columns = cur_[k]->columns;
+        columns.erase(columns.begin() + static_cast<std::ptrdiff_t>(columns_),
+                      columns.end());
+        widest_[k] = widest_row(cur_[k]->columns);
+        for (std::size_t i = 0; i < order_.at.size(); ++i) {
+            const Series& key =
+                cur_[k]->columns[static_cast<std::size_t>(order_.at[i])];
+            if (!keys_[i].varies()) {
+                run_keys_[k].emplace_back(key);
+                continue;
+            }
+            // The keys of the runs compare in the one type they have together.
+            auto cells = keys_[i].cells(key);
+            if (!cells) co_return cells.error();
+            const Series& flat =
+                cast_keys_[k].emplace_back(cells->materialize());
+            run_keys_[k].emplace_back(flat);
+        }
+        co_return dstd::Result<void>{};
     }
 
-    coro::CoroTask<dstd::Result<void>> advance(int k, std::int64_t max_rows) {
-        const auto i = static_cast<std::size_t>(k);
-        run_keys_[i].clear();
-        cur_[i].reset();
-        auto task = runs_[i]->next(max_rows);
-        auto next_morsel = co_await std::move(task).or_fail();
-        co_return load(i, std::move(next_morsel));
-    }
-
-    // How a key with values compares, and the type it came with first.
-    struct KeyKind {
-        KeyData::Kind kind;
-        TypeId type;
-    };
-
-    dstd::Span<const dstd::String> key_names_;
-    dstd::Vector<dstd::Optional<KeyKind>> key_kinds_;
-    dstd::Vector<int> key_idx_;
-    dstd::Vector<bool> descending_;
-    dstd::Vector<bool> nulls_last_;
-    dstd::Vector<dstd::UniquePtr<Cursor>> runs_;
+    dstd::Span<const JoinedColumn> keys_;
+    KeyOrder order_;
+    std::size_t columns_;
+    std::uint64_t block_bytes_;
+    const memory::Reservation* promise_;
+    dstd::Vector<dstd::UniquePtr<spill::Reader>> runs_;
     dstd::Vector<dstd::Optional<Morsel>> cur_;
+    // The text of a KeyData can be in the cast key.
+    dstd::Vector<dstd::Vector<Series>> cast_keys_;
     dstd::Vector<dstd::Vector<KeyData>> run_keys_;
     dstd::Vector<std::int64_t> pos_;
-    // The gathered rows: those of each run beside each other, and for each
-    // output row its segment and its place there. The first `given` output
-    // rows are gone, segment_given[s] of them from segment s.
+    // The largest row of each morsel made FLAT.
+    dstd::Vector<std::uint64_t> widest_;
+    // The rows that go out next: those of each run morsel beside each other,
+    // and for each output row its segment and its place there.
     struct Block {
         dstd::Vector<dstd::Vector<Series>> segments;
         dstd::Vector<std::int64_t> segment_rows;
-        dstd::Vector<std::int64_t> segment_given;
+        dstd::Vector<int> open;  // the segment that each run adds to, or -1
         dstd::Vector<std::int32_t> out_segment;
         dstd::Vector<std::int64_t> out_at;
-        std::size_t given = 0;
+        // The FLAT bytes of the segments that are done, and of all, which are
+        // counted as the widest rows unless `is_exact`.
+        std::uint64_t closed_bytes = 0;
+        std::uint64_t bytes = 0;
+        bool is_exact = true;
     };
     Block block_;
+};
+
+// The rows of a run with each key in the type that all runs have together.
+class JoinedKeys : public Cursor {
+   public:
+    // `keys` and `at`, their columns, must outlive it.
+    JoinedKeys(dstd::UniquePtr<spill::Reader> run,
+               dstd::Span<const JoinedColumn> keys, dstd::Span<const int> at)
+        : run_(std::move(run)), keys_(keys), at_(at) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        auto reading = run_->next(max_rows);
+        MorselResult m = co_await std::move(reading);
+        if (!m || !*m) co_return m;
+        for (std::size_t i = 0; i < keys_.size(); ++i) {
+            Series& key = (*m)->columns[static_cast<std::size_t>(at_[i])];
+            auto cells = keys_[i].cells(key);
+            if (!cells) co_return cells.error();
+            key = cells->materialize();
+        }
+        co_return m;
+    }
+
+   private:
+    dstd::UniquePtr<spill::Reader> run_;
+    dstd::Span<const JoinedColumn> keys_;
+    dstd::Span<const int> at_;
 };
 
 // The files that merges are about to open, over all sorts of the process.
@@ -615,34 +652,28 @@ class FileClaim {
 };
 
 // External merge sort by one or several keys (lexicographic, each ascending or
-// descending). Generates sorted runs bounded by `budget` bytes (spilled to
-// disk; budget 0 keeps one in-memory run), then k-way range-merges them into a
-// sorted stream. Peak memory is O(budget + one output morsel) when spilling.
-// The merge prefers the earlier run on a tie, so the sort is stable.
+// descending). Its rows, their work and the merge all ask one Holder, and a run
+// goes to disk when that says so. The runs are then k-way range-merged into a
+// sorted stream. The merge prefers the earlier run on a tie, so the sort is
+// stable.
 class SortMergeCursor : public EndingCursor {
    public:
-    // Sorting a run holds its concatenated rows, its sorted copy and the sort
-    // permutation at once, and the allocator does not hand the freed morsels
-    // back to the sort (one run peaks at several times its data),
-    // so a run is cut at this fraction of the budget.
-    static constexpr std::uint64_t RUN_MORSEL_BYTES = 128 * 1024;
-
     SortMergeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                     dstd::Vector<dstd::String> keys,
                     dstd::Vector<bool> descending, std::uint64_t budget,
                     dstd::Vector<bool> nulls_last)
-        : in_(std::move(in)),
+        : holder_("sort", budget),
+          budget_(budget),
+          in_(std::move(in)),
           sch_(std::move(sch)),
           keys_(std::move(keys)),
-          descending_(std::move(descending)),
-          nulls_last_(std::move(nulls_last)),
-          budget_(budget) {
-        if (descending_.empty()) descending_.push_back(false);
-        if (descending_.size() == 1)
-            descending_.resize(keys_.size(), descending_[0]);
-        if (nulls_last_.empty()) nulls_last_.push_back(true);
-        if (nulls_last_.size() == 1)
-            nulls_last_.resize(keys_.size(), nulls_last_[0]);
+          order_{{}, std::move(descending), std::move(nulls_last)} {
+        if (order_.descending.empty()) order_.descending.push_back(false);
+        if (order_.descending.size() == 1)
+            order_.descending.resize(keys_.size(), order_.descending[0]);
+        if (order_.nulls_last.empty()) order_.nulls_last.push_back(true);
+        if (order_.nulls_last.size() == 1)
+            order_.nulls_last.resize(keys_.size(), order_.nulls_last[0]);
     }
 
     // Sorting commutes with a row-wise narrowing, and the input is untouched
@@ -652,15 +683,19 @@ class SortMergeCursor : public EndingCursor {
         co_return co_await in_->narrow(predicate);
     }
 
-    std::uint64_t resident_bytes() const override { return gov_.reserved(); }
+    std::uint64_t resident_bytes() const override { return holder_.bytes(); }
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (merger_) {
-            // Each pull stays within the rows the merge room was asked for.
-            auto merging = merger_->next(
-                rows_that_fit(merged_runs_, std::min(max_rows, final_rows_)));
-            co_return co_await std::move(merging);
+            if (!fit_block())
+                co_return holder_.refused("merge a row",
+                                          holder_.promise().bytes());
+            // Each pull stays within the rows the merge asked for.
+            auto merging = merger_->next(std::min(max_rows, final_.rows));
+            auto merged = co_await std::move(merging);
+            drop_read_runs();
+            co_return merged;
         }
         if (empty_) {
             dstd::Optional<Morsel> m = std::move(empty_);
@@ -671,10 +706,10 @@ class SortMergeCursor : public EndingCursor {
         MorselResult r = co_await std::move(task);
         if (!r || !*r) co_return r;
         dstd::Optional<Morsel> m = std::move(*r);
-        if (nulls_last_.front()) {
+        if (order_.nulls_last.front()) {
             m->ordering = Ordering::ByColumn;
-            m->ordered_column = key_idx_.front();
-            m->ordered_descending = descending_.front();
+            m->ordered_column = order_.at.front();
+            m->ordered_descending = order_.descending.front();
         }
         co_return MorselResult(std::move(m));
     }
@@ -684,517 +719,887 @@ class SortMergeCursor : public EndingCursor {
         merger_.reset();
         single_.reset();
         empty_.reset();
-        runs_ = dstd::Vector<dstd::SharedPtr<common::SpillFile>>();
-        gov_.spilled(0);
+        run_ = Run{};
+        runs_ = dstd::Vector<SpilledRun>();
+        holder_.settle();
+        holder_.hold({});
     }
 
    private:
-    dstd::Result<DataFrame> sort_rows(DataFrame df) const {
+    // The rows in memory that the next run gets.
+    struct Run {
+        dstd::Vector<dstd::Vector<Series>> parts;
+        RowBytes rows;
+        std::uint64_t bytes = 0;
+        // What is promised for the work on them.
+        std::uint64_t work = 0;
+    };
+
+    // A run on disk and what a merge needs for a morsel of it.
+    struct SpilledRun {
+        dstd::SharedPtr<common::SpillFile> file;
+        // The read buffer, the columns and the keys.
+        std::uint64_t loaded = 0;
+        // The most that a read takes at once.
+        std::uint64_t read = 0;
+        // The rows of its largest morsel.
+        std::int64_t rows = 0;
+        // The mean of all its morsels.
+        std::uint64_t mean_rows = 1;
+        // Its last column is the row that each one was, as they would come in
+        // another order with their integers made floats.
+        bool has_row_numbers = false;
+        // A key is text that is not JSON.
+        bool has_plain_text = false;
+
+        void add_morsels(const spill::Writer& w, std::uint64_t bytes,
+                         std::int64_t row_count, std::uint64_t key_bytes) {
+            using dstd::bits::add_sat;
+            rows = std::max(rows, row_count);
+            const std::uint64_t raw = w.max_raw_bytes();
+            loaded = std::max(loaded, add_sat(raw, add_sat(bytes, key_bytes)));
+            read = std::max(loaded, read);
+            if (w.max_compressed_bytes() > 0)
+                read = std::max<std::uint64_t>(
+                    read,
+                    add_sat<std::uint64_t>(raw, spill::decompress_bytes(
+                                                    w.max_compressed_bytes())));
+        }
+    };
+
+    // What the runs of a merge take.
+    struct MergeInput {
+        std::uint64_t runs = 0;
+        std::uint64_t loaded = 0;
+        std::uint64_t read = 0;
+        // The smallest mean of the rows of a morsel.
+        std::uint64_t mean_rows = UINT64_MAX;
+
+        void add(const MergeInput& o) {
+            runs += o.runs;
+            loaded = dstd::bits::add_sat(loaded, o.loaded);
+            read = std::max(read, o.read);
+            mean_rows = std::min(mean_rows, o.mean_rows);
+        }
+    };
+
+    // The runs that a merge reads, and its blocks.
+    struct MergePlan {
+        std::size_t runs = 0;
+        std::int64_t rows = 0;
+        std::uint64_t block_bytes = 0;
+        // What stays promised until the last row is out.
+        std::uint64_t work = 0;
+    };
+
+    // `rows` gets the row of `df` that each row of the result was.
+    dstd::Result<DataFrame> sort_rows(
+        DataFrame df, dstd::Vector<std::int64_t>* rows = nullptr) const {
         if (keys_.size() == 1)
-            return sort_in_memory(df,
-                                  static_cast<std::size_t>(key_idx_.front()),
-                                  descending_.front(), nulls_last_.front());
+            return sort_in_memory(
+                df, static_cast<std::size_t>(order_.at.front()),
+                order_.descending.front(), order_.nulls_last.front(), rows);
         dstd::Vector<std::uint8_t> desc, last;
         dstd::Vector<const Series*> keys;
         for (std::size_t i = 0; i < keys_.size(); ++i) {
-            keys.push_back(&df.columns[static_cast<std::size_t>(key_idx_[i])]);
-            desc.push_back(descending_[i] ? 1 : 0);
-            last.push_back(nulls_last_[i] ? 1 : 0);
+            keys.push_back(&df.columns[static_cast<std::size_t>(order_.at[i])]);
+            desc.push_back(order_.descending[i] ? 1 : 0);
+            last.push_back(order_.nulls_last[i] ? 1 : 0);
         }
-        return sort_in_memory(df, std::move(keys), desc, last);
+        return sort_in_memory(df, std::move(keys), desc, last, rows);
     }
 
-    dstd::Result<DataFrame> concat_pending(
-        dstd::Vector<dstd::Vector<Series>>& pending) const {
+    // Whether the rows of a sorted run stay where they are when any of its
+    // integer keys become floats. `was` is the row that each of them was. Two
+    // integers that are one float leave the order to the keys after them.
+    bool keeps_order_as_floats(dstd::Span<const Series> cols,
+                               dstd::Span<const std::int64_t> was) const {
+        for (std::size_t i = 0; i < order_.at.size(); ++i) {
+            const Series& key = cols[static_cast<std::size_t>(order_.at[i])];
+            const auto last = i + 1 == order_.at.size()
+                                  ? was
+                                  : dstd::Span<const std::int64_t>();
+            if ((key.type() == TypeId::Int64 &&
+                 has_new_ties<std::int64_t>(key, last)) ||
+                (key.type() == TypeId::Uint64 &&
+                 has_new_ties<std::uint64_t>(key, last)))
+                return false;
+        }
+        return true;
+    }
+
+    // Joins the rows in memory and lets go of their morsels.
+    dstd::Result<DataFrame> join_run() {
         DataFrame buf;
         buf.names = dstd::make_shared_strings(sch_);
         buf.columns.reserve(sch_.size());
         for (std::size_t c = 0; c < sch_.size(); ++c) {
             dstd::Vector<const Series*> parts;
-            parts.reserve(pending.size());
-            for (auto& ch : pending) parts.push_back(&ch[c]);
-            auto joined = concat_columns(parts);
+            parts.reserve(run_.parts.size());
+            for (auto& part : run_.parts) parts.push_back(&part[c]);
+            auto joined = concat_columns(parts, JoinLabels::OfManyRows);
             if (!joined) return joined.error();
             buf.columns.push_back(std::move(*joined));
         }
+        run_.parts.clear();
         return buf;
     }
 
-    // Under the hard cap, whether the room can sort the held rows with the
-    // next morsel, as the budget does not see the cap. The reservation that
-    // tracks the held rows stays, as it may be above what the heap holds for
-    // them.
-    static bool room_to_hold(std::size_t pend_need, std::size_t m_need) {
-        if (memory::explicit_hard_cap() == 0) return true;
-        return static_cast<bool>(memory::detail::current_pool().try_reserve(
-            dstd::bits::add_sat(pend_need, m_need)));
-    }
-
-    // What sorting one held morsel adds to its run: the joined and sorted
-    // copies and the sort's scratch a row. Zero with no hard cap.
-    std::size_t morsel_need(dstd::Span<const Series> cols) const {
-        if (memory::explicit_hard_cap() == 0 || cols.empty()) return 0;
-        // The scratch a row: its order and the next one, the packed key
-        // codes, their column, a gathered key, a 128-bit pack buffer and its
-        // sorted copy, a merge buffer and the argsort's result.
-        constexpr std::size_t RUN_COPIES = 2;
-        constexpr std::size_t SORT_SCRATCH_WORDS = 12;
-        // Each key adds a pass column, and a text key also ranks its rows: a
-        // rank a row, its slot in the rank map and the sorted values. A key
-        // named twice is read twice. The joined run is FLAT, text views or a
-        // text dictionary, which the sort reads in place, so it makes no
-        // further key copy.
-        constexpr std::size_t KEY_WORDS = 1;
-        constexpr std::size_t TEXT_RANK_WORDS = 3;
-        const auto n = static_cast<std::size_t>(cols.front().length());
-        std::size_t held = 0;
-        // The copies are FLAT, whatever layout the held columns have, and a
-        // nested column also gathers an index for its child values.
-        for (const Series& c : cols)
-            held = dstd::bits::add_sat(
-                held, dstd::bits::add_sat(spill::flat_bytes(c),
-                                          spill::child_index_bytes(c)));
-        std::size_t bytes = dstd::bits::mul_sat(held, RUN_COPIES);
-        std::size_t words = dstd::bits::mul_sat(n, SORT_SCRATCH_WORDS);
-        for (const int k : key_idx_) {
-            const Series& key = cols[static_cast<std::size_t>(k)];
-            const TypeId t = key.type();
-            const bool text = t == TypeId::String || t == TypeId::LargeString ||
-                              t == TypeId::Binary || t == TypeId::LargeBinary;
-            words = dstd::bits::add_sat(
-                words, dstd::bits::mul_sat(
-                           n, text ? KEY_WORDS + TEXT_RANK_WORDS : KEY_WORDS));
-        }
+    // What the sort of `rows` takes beside them: the joined and the sorted copy
+    // and the scratch, which was measured for each kind of key.
+    std::uint64_t sort_work(const RowBytes& rows) const {
+        constexpr std::uint64_t ONE_KEY_WORDS = 4;
+        constexpr std::uint64_t MANY_KEY_WORDS = 6;
+        const std::uint64_t words =
+            keys_.size() == 1 ? ONE_KEY_WORDS : MANY_KEY_WORDS;
         return dstd::bits::add_sat(
-            bytes, dstd::bits::mul_sat(words, sizeof(std::int64_t)));
+            dstd::bits::mul_sat<std::uint64_t>(rows.copy, 2),
+            rows.rows * words * sizeof(std::int64_t));
     }
 
-    // Under the hard cap the room to sort a run of the held rows, asked
-    // before its copies are made.
-    dstd::Result<memory::Reservation> run_room(
-        dstd::Span<const dstd::Vector<Series>> pending) const {
-        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
-        std::size_t need = 0;
-        for (const dstd::Vector<Series>& cols : pending)
-            need = dstd::bits::add_sat(need, morsel_need(cols));
-        memory::Reservation room =
-            memory::detail::current_pool().try_reserve(need);
-        if (!room)
-            return dstd::Unexpected(
-                dstd::Error::from_format<"sort: no memory for {} bytes to "
-                                         "sort a run">(
-                    dstd::Condition::OutOfMemory, need));
-        return room;
+    // What the columns of a morsel take beside their values, which is most of
+    // a morsel of one row.
+    std::uint64_t piece_bytes() const {
+        constexpr std::uint64_t COLUMN_BYTES = 2 * sizeof(dftu_series) + 128;
+        return dstd::bits::mul_sat<std::uint64_t>(COLUMN_BYTES, sch_.size());
     }
 
-    // Sorts the held rows into a run and lets go of their reservation.
-    dstd::Result<void> flush(dstd::Vector<dstd::Vector<Series>>& pending,
-                             int id, std::int64_t chunk) {
-        // Under the hard cap the heap counts the held rows, so the
-        // reservation that tracked them goes before the run asks.
-        const bool capped = memory::explicit_hard_cap() != 0;
-        if (capped) gov_.spilled(0);
-        auto run_ok = spill_run(pending, id, chunk);
-        if (!run_ok) return run_ok;
-        if (!capped) gov_.spilled(0);
+    // The copies that Writer makes of `rows`: made FLAT and encoded.
+    static std::uint64_t write_copies(std::uint64_t bytes) {
+        return dstd::bits::mul_sat<std::uint64_t>(bytes, 2);
+    }
+
+    // What the sort and then the write of `rows` take beside them.
+    std::uint64_t run_work(const RowBytes& rows) const {
+        const std::uint64_t numbers =
+            has_inexact_ints_ ? rows.rows * sizeof(std::int64_t) : 0;
+        return std::max(
+            sort_work(rows),
+            dstd::bits::add_sat(rows.copy + numbers, batch_copies(rows)));
+    }
+
+    // The copies that Writer makes of one batch of `rows`.
+    std::uint64_t batch_copies(const RowBytes& rows) const {
+        return write_copies(
+            std::max(rows.widest, std::min(rows.flat, batch_bytes(rows))));
+    }
+
+    // The bytes of a morsel of a run, so that a merge can read many runs.
+    std::uint64_t batch_bytes(const RowBytes& rows) const {
+        constexpr std::uint64_t BATCH_BYTES = 128 * 1024;
+        constexpr std::uint64_t LEAST_BATCH_BYTES = 8 * 1024;
+        constexpr std::uint64_t BATCH_ROWS = 256;
+        constexpr std::uint64_t PART_OF_BOUND = 32;
+        const std::uint64_t mean =
+            rows.flat / std::max<std::uint64_t>(rows.rows, 1);
+        return std::min(
+            std::max(BATCH_BYTES, dstd::bits::mul_sat(mean, BATCH_ROWS)),
+            std::max(LEAST_BATCH_BYTES, holder_.bound() / PART_OF_BOUND));
+    }
+
+    // Takes a morsel into the run in memory, in parts when it does not fit.
+    dstd::Result<void> add(dstd::Vector<Series> cols, std::int64_t rows,
+                           std::int64_t max_rows) {
+        if (rows == 0) {
+            // One of them gives the types of all that are like it.
+            if (!run_.parts.empty() &&
+                spill::same_types(run_.parts.back(), cols))
+                return {};
+            for (Series& c : cols)
+                if (Series none = null_column_like(c, 0); none.valid())
+                    c = std::move(none);
+            run_.parts.push_back(std::move(cols));
+            return {};
+        }
+        if (auto known = check_keys(cols); !known) return known.error();
+        const std::uint64_t bytes = dstd::bits::add_sat<std::uint64_t>(
+            spill::columns_bytes(cols), piece_bytes());
+        const std::uint64_t widest = widest_row(cols);
+        for (const Series& c : cols)
+            has_uneven_copies_ |= is_nested(c.type()) || c.is_json();
+        for (const int c : order_.at)
+            has_inexact_ints_ =
+                has_inexact_ints_ ||
+                has_inexact_ints(cols[static_cast<std::size_t>(c)]);
+        std::int64_t at = 0;
+        // The morsel stays whole until its last row is taken.
+        std::uint64_t others = run_.bytes;
+        bool has_spilled = false;
+        while (at < rows) {
+            holder_.hold({others + bytes, run_.bytes, run_.work});
+            const RowBytes rest = row_bytes(cols, at, rows - at, widest);
+            const RowBytes one =
+                rest.rows == 1 ? rest : row_bytes(cols, at, 1, widest);
+            Work work = &SortMergeCursor::run_work;
+            Reply got = ask_for(one, rest, work);
+            // The rows may still all fit in memory, with no write.
+            if (got.answer == Answer::Refused) {
+                work = &SortMergeCursor::sort_work;
+                got = ask_for(one, rest, work);
+            }
+            if (got.answer == Answer::Refused)
+                return holder_.refused("sort a row");
+            if (got.answer == Answer::Spill) {
+                auto spilled = spill_run(cols, bytes, max_rows);
+                if (!spilled) return spilled;
+                others = 0;
+                has_spilled = true;
+                continue;
+            }
+            run_.work += got.bytes;
+            RowBytes taken = rest;
+            if ((this->*work)(run_.rows + rest) > run_.work)
+                taken = rows_in_work(cols, at, one, rest, widest, work);
+            const auto n = static_cast<std::int64_t>(taken.rows);
+            run_.parts.push_back(n == rows ? std::move(cols)
+                                           : part_of(cols, at, n));
+            run_.rows.add(taken);
+            at += n;
+            run_.bytes = dstd::bits::add_sat(run_.bytes, taken.flat);
+        }
+        // The last part of a morsel holds all of it, so a small one is copied.
+        const bool is_small = has_spilled && run_.rows.flat < bytes / 2;
+        run_.bytes = others + bytes;
+        if (is_small && copy_run())
+            run_.bytes = std::min(run_.bytes, kept_bytes() + piece_bytes());
+        cols.clear();
+        holder_.hold({run_.bytes, run_.bytes, run_.work});
         return {};
     }
 
-    dstd::Result<void> spill_run(dstd::Vector<dstd::Vector<Series>>& pending,
-                                 int id, std::int64_t chunk) {
-        auto room = run_room(pending);
-        if (!room) return room.error();
-        auto concatenated = concat_pending(pending);
-        if (!concatenated) return concatenated.error();
-        pending.clear();
-        auto sorted_rows = sort_rows(std::move(*concatenated));
-        if (!sorted_rows) return sorted_rows.error();
-        DataFrame sorted = std::move(*sorted_rows);
-        // The heap counts the sorted run now. Each write asks its own room.
-        room->release();
-        auto opened = spill::Writer::create();
-        if (!opened) return opened.error();
-        spill::Writer w = std::move(*opened);
-        const std::int64_t total = sorted.num_rows();
-        spilled_rows_ += total;
-        // Morsels of about RUN_MORSEL_BYTES, so a merge can read many runs.
-        if (total > 0) {
-            const std::uint64_t bytes = spill::columns_bytes(sorted.columns);
-            const std::uint64_t per_row = std::max<std::uint64_t>(
-                1, bytes / static_cast<std::uint64_t>(total));
-            chunk = std::min(chunk, std::max<std::int64_t>(
-                                        256, static_cast<std::int64_t>(
-                                                 RUN_MORSEL_BYTES / per_row)));
-            run_rows_ = chunk;
+    // Keys that no type joins end the sort before their rows are joined, which
+    // gives an error with no name.
+    dstd::Result<void> check_keys(dstd::Span<const Series> cols) {
+        for (std::size_t i = 0; i < order_.at.size(); ++i) {
+            const Series& key = cols[static_cast<std::size_t>(order_.at[i])];
+            joined_keys_[i].add(key);
+            if (auto known = joined_keys_[i].check(false); !known)
+                return known.error();
+            if (key.null_count() == key.length()) continue;
+            TypeId& first = key_types_[i];
+            if (first == TypeId::Unknown) first = key.type();
+            if (is_varwidth_text(first) != is_varwidth_text(key.type()))
+                return invalid_argument<
+                    "sort_by: column '{}' is '{}' in one part of the input and "
+                    "'{}' in another, cast it to one type">(
+                    keys_[i], type_name(first), type_name(key.type()));
         }
-        auto wrote = spill::write_run(w, sorted.columns, total, chunk);
-        if (!wrote) return wrote.error();
-        run_morsel_bytes_ = std::max(run_morsel_bytes_, wrote->bytes);
-        record_reader(w, sorted.columns, std::min(chunk, total));
-        return close_run(w, id);
+        return {};
     }
 
-    dstd::Result<void> close_run(spill::Writer& w, int id) {
-        const auto at = static_cast<std::size_t>(id);
-        if (runs_.size() <= at) runs_.resize(at + 1);
-        runs_[at] = w.file();
-        return w.close();
+    // What `need` takes beside the work that is promised.
+    std::uint64_t lacking(std::uint64_t need) const {
+        return need > run_.work ? need - run_.work : 0;
+    }
+
+    // Lets go of the work that is done, but not of the room for a merge, which
+    // no other operation can take then.
+    void keep_merge_room(std::uint64_t resident) {
+        run_ = Run{};
+        run_.work =
+            std::min<std::uint64_t>(merge_room_, holder_.promise().bytes());
+        holder_.hold({resident, 0, run_.work});
+    }
+
+    using Work = std::uint64_t (SortMergeCursor::*)(const RowBytes&) const;
+
+    // Asks for the work that `rest` more rows, and `one` of them at least, add.
+    Reply ask_for(const RowBytes& one, const RowBytes& rest, Work work) {
+        return holder_.ask(
+            lacking((this->*work)(run_.rows + one)),
+            lacking(std::max((this->*work)(run_.rows + rest), merge_room_)));
+    }
+
+    // The most of `rest`, the rows of `cols` from `at` on, that the promised
+    // work covers, and at least `one`.
+    RowBytes rows_in_work(dstd::Span<const Series> cols, std::int64_t at,
+                          const RowBytes& one, const RowBytes& rest,
+                          std::uint64_t widest, Work work) const {
+        RowBytes best = one;
+        std::int64_t low = 1;
+        auto high = static_cast<std::int64_t>(rest.rows);
+        while (high - low > 1) {
+            const std::int64_t mid = low + (high - low) / 2;
+            const RowBytes rows = row_bytes(cols, at, mid, widest);
+            if ((this->*work)(run_.rows + rows) <= run_.work) {
+                best = rows;
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return best;
+    }
+
+    // What the buffers behind the rows in memory take.
+    std::uint64_t kept_bytes() const {
+        spill::BufferExtents seen;
+        std::uint64_t bytes = 0;
+        for (const dstd::Vector<Series>& part : run_.parts)
+            bytes += spill::new_buffer_bytes(part, seen);
+        return bytes;
+    }
+
+    // Gives the rows in memory buffers of their own when there is room.
+    bool copy_run() {
+        const auto room = room_beside(&holder_.promise(), run_.rows.flat);
+        if (!room) return false;
+        for (dstd::Vector<Series>& part : run_.parts)
+            for (Series& c : part) {
+                if (c.encoding() != Encoding::Flat) {
+                    Series flat = c.materialize();
+                    if (!flat.valid()) return false;
+                    c = std::move(flat);
+                    continue;
+                }
+                const Series* const one[] = {&c};
+                auto own = concat_flat_columns(one);
+                if (!own) return false;
+                c = std::move(*own);
+            }
+        return true;
+    }
+
+    static dstd::Vector<Series> part_of(dstd::Span<const Series> cols,
+                                        std::int64_t first, std::int64_t n) {
+        DataFrame whole;
+        whole.columns.reserve(cols.size());
+        for (const Series& c : cols) whole.columns.push_back(c.share());
+        return slice(whole, first, n).columns;
+    }
+
+    // Sorts the rows in memory into a run on disk. `rest` is a morsel of
+    // `waiting` bytes that is not all taken.
+    dstd::Result<void> spill_run(dstd::Span<const Series> rest,
+                                 std::uint64_t waiting, std::int64_t max_rows) {
+        const RowBytes rows = run_.rows;
+        auto joined = join_run();
+        if (!joined) return joined.error();
+        dstd::Vector<std::int64_t> was;
+        auto sorted =
+            sort_rows(std::move(*joined), has_inexact_ints_ ? &was : nullptr);
+        if (!sorted) return sorted.error();
+        joined = DataFrame{};
+        dstd::Vector<Series>& columns = sorted->columns;
+        const std::int64_t total = sorted->num_rows();
+        bool has_plain_text = false;
+        for (std::size_t i = 0; i < order_.at.size(); ++i) {
+            const Series& key = columns[static_cast<std::size_t>(order_.at[i])];
+            joined_keys_[i].add(key);
+            has_plain_text |= is_varwidth_text(key.type()) && !key.is_json();
+        }
+        const bool has_row_numbers =
+            !was.empty() && !keeps_order_as_floats(columns, was);
+        if (has_row_numbers)
+            columns.push_back(Series::flat(TypeId::Int64, was.data(), total));
+        was = dstd::Vector<std::int64_t>();
+        // The sorted rows take the promise of the work that made them. Text can
+        // still be in the morsel that waits.
+        spill::BufferExtents seen;
+        spill::new_buffer_bytes(rest, seen);
+        const std::uint64_t bytes = spill::new_buffer_bytes(columns, seen);
+        run_.work =
+            std::min(run_.work, std::max(merge_room_, batch_copies(rows)));
+        holder_.hold({waiting + bytes, bytes, run_.work});
+        auto w = spill::Writer::create();
+        if (!w) return w.error();
+        w->set_promise(&holder_.promise());
+        auto wrote =
+            spill::write_run(*w, columns, total, max_rows, batch_bytes(rows));
+        if (!wrote) return wrote.error();
+        spilled_.add(rows);
+        SpilledRun run{w->file()};
+        run.add_morsels(*w, wrote->bytes, wrote->rows,
+                        merge_key_bytes(columns, order_.at, wrote->rows));
+        run.mean_rows = static_cast<std::uint64_t>(total) / w->morsel_count();
+        run.has_row_numbers = has_row_numbers;
+        run.has_plain_text = has_plain_text;
+        add_run(std::move(run));
+        sorted = DataFrame{};
+        keep_merge_room(waiting);
+        return w->close();
+    }
+
+    void add_run(SpilledRun run) {
+        runs_.push_back(std::move(run));
+        const MergeInput one = input_of(static_cast<int>(runs_.size()) - 1);
+        largest_run_.loaded = std::max(largest_run_.loaded, one.loaded);
+        largest_run_.read = std::max(largest_run_.read, one.read);
+        largest_run_.mean_rows =
+            std::min(largest_run_.mean_rows, one.mean_rows);
+        MergeInput two = largest_run_;
+        two.add(largest_run_);
+        // The rest of a small bound is for the runs, or they get too short.
+        constexpr std::uint64_t PART_OF_BOUND = 16;
+        merge_room_ = std::min(merge_bytes(two, few_rows(), true),
+                               holder_.bound() / PART_OF_BOUND);
     }
 
     // Opens the first of `ids`, as many as this process can open now.
-    dstd::Result<dstd::Vector<dstd::UniquePtr<Cursor>>> open_runs(
-        dstd::Span<const int> ids, bool can_use_spare) const {
+    dstd::Result<dstd::Vector<dstd::UniquePtr<spill::Reader>>> open_runs(
+        dstd::Span<const int> ids, bool can_use_spare) {
         const FileClaim files(ids.size(), can_use_spare);
-        dstd::Vector<dstd::UniquePtr<Cursor>> runs;
+        dstd::Vector<dstd::UniquePtr<spill::Reader>> runs;
         runs.reserve(files.count());
         for (int id : ids.first(files.count())) {
-            auto reader =
-                spill::Reader::open(runs_[static_cast<std::size_t>(id)]);
+            auto reader = spill::Reader::open(run_of(id).file);
             if (!reader) return reader.error();
+            (*reader)->set_promise(&holder_.promise());
             runs.push_back(std::move(*reader));
         }
         return runs;
     }
 
-    // A merge holds one morsel per run it reads (several times
-    // the morsel with its keys and read buffers), so when there are
-    // more runs than fit the budget, consecutive groups of runs are merged
-    // into longer ones first. Consecutive groups keep ties in input order.
-    // Under the hard cap the runs a merge reads at once also fit the room.
-    // The rows of a merged run's morsel.
-    std::int64_t merge_rows(std::int64_t max_rows) const {
-        return run_rows_ > 0 ? run_rows_ : max_rows;
+    MergeInput input_of(int id) {
+        const SpilledRun& run = run_of(id);
+        return {1, loaded_bytes(id), run.read, run.mean_rows};
     }
 
-    void record_reader(const spill::Writer& writer,
-                       dstd::Span<const Series> columns, std::int64_t rows) {
-        max_raw_ = std::max(max_raw_, writer.max_raw_bytes());
-        max_compressed_ =
-            std::max(max_compressed_, writer.max_compressed_bytes());
-        max_key_cache_ =
-            std::max(max_key_cache_, merge_key_bytes(columns, key_idx_, rows));
-        std::size_t validity = 0;
-        const auto bitmap = (static_cast<std::size_t>(rows) + 7) / 8;
-        for (const Series& c : columns)
-            if (!is_nested(c.type()) && c.null_count() > 0)
-                validity = dstd::bits::add_sat(validity, bitmap);
-        max_validity_ = std::max(max_validity_, validity);
+    MergeInput input_of(dstd::Span<const int> ids) {
+        MergeInput all;
+        for (const int id : ids) all.add(input_of(id));
+        return all;
     }
 
-    std::size_t reader_bytes() const {
-        using dstd::bits::add_sat;
-        return add_sat(max_raw_,
-                       add_sat(static_cast<std::size_t>(run_morsel_bytes_),
-                               add_sat(max_key_cache_, max_validity_)));
+    // What a loaded morsel of run `id` takes with its keys cast.
+    std::uint64_t loaded_bytes(int id) {
+        std::uint64_t cast = 0;
+        for (const JoinedColumn& key : joined_keys_)
+            if (key.varies())
+                cast += spill::null_rows_bytes(
+                    key.like(), static_cast<std::size_t>(run_of(id).rows));
+        return dstd::bits::add_sat(run_of(id).loaded, cast);
     }
 
-    // How many of `runs` runs fit in memory when a merge reads them at once.
-    std::size_t merge_fan_in(std::size_t runs, std::int64_t out_rows) const {
-        constexpr std::size_t MIN_FAN_IN = 4;
-        // A merge of one run would write it again and end no round.
-        constexpr std::size_t MIN_MERGE = 2;
-        const auto per_run = std::max<std::size_t>(reader_bytes(), 1);
-        auto fan = static_cast<std::size_t>(
-            std::max<std::uint64_t>(MIN_FAN_IN, budget_ / per_run));
-        if (memory::explicit_hard_cap() != 0)
-            while (fan > MIN_MERGE && !admit_runs(fan, out_rows))
-                fan = std::max(MIN_MERGE, fan / 2);
-        return std::min(fan, runs);
-    }
+    SpilledRun& run_of(int id) { return runs_[static_cast<std::size_t>(id)]; }
 
-    // The bytes of a merge of `runs` runs while it gives `out_rows` rows.
-    std::size_t merge_bytes(std::size_t runs, std::int64_t out_rows) const {
-        constexpr std::size_t ROW_PICK_BYTES =
-            sizeof(std::int32_t) + 3 * sizeof(std::int64_t);
-        constexpr std::size_t VECTOR_GROWTH = 2;
-        constexpr std::size_t SEGMENT_BYTES =
-            sizeof(dstd::Vector<Series>) + 2 * sizeof(std::int64_t);
-        constexpr std::size_t MERGE_ROW_BYTES =
-            ROW_PICK_BYTES * VECTOR_GROWTH + SEGMENT_BYTES;
+    // What a merge of `in` that gives `rows` rows at a time keeps for them
+    // beside the runs it has loaded.
+    MergePlan block_plan(const MergeInput& in, std::int64_t rows,
+                         bool is_to_disk) const {
         using dstd::bits::add_sat;
         using dstd::bits::mul_sat;
-        // An output row is copied by its segment take while the runs are read,
-        // then by the join of the segments and the take in merge order.
-        constexpr std::size_t LATE_COPIES = 2;
-        const std::size_t row_bytes =
-            run_rows_ > 0 ? static_cast<std::size_t>(run_morsel_bytes_) /
-                                static_cast<std::size_t>(run_rows_)
-                          : 0;
-        // One run is read at a time, and it frees its rows and keys first. The
-        // late copies start after the last read, beside the rows of every run.
-        const std::size_t loaded = reader_bytes();
-        std::size_t need = mul_sat(runs > 0 ? runs - 1 : 0, loaded);
-        std::size_t late = 0;
-        if (runs > 1) {
-            const auto rows =
-                static_cast<std::size_t>(std::max<std::int64_t>(out_rows, 0));
-            need = add_sat(need,
-                           mul_sat(rows, add_sat(MERGE_ROW_BYTES, row_bytes)));
-            late = mul_sat(rows, mul_sat(row_bytes, LATE_COPIES));
+        const auto n = static_cast<std::uint64_t>(rows);
+        const std::uint64_t all = std::max<std::uint64_t>(spilled_.rows, 1);
+        const std::uint64_t mean = spilled_.flat / all + 1;
+        // Rows near each other can all be wider than the mean.
+        constexpr std::uint64_t SPREAD = 2;
+        MergePlan plan;
+        plan.rows = rows;
+        plan.runs = in.runs;
+        plan.block_bytes =
+            std::max(spilled_.widest,
+                     mul_sat(n, std::min(spilled_.widest, SPREAD * mean)));
+        // The late copies, joined and in order, start after the last read.
+        std::uint64_t late = 0;
+        if (n > 1)
+            late = mul_sat<std::uint64_t>(
+                has_uneven_copies_ ? plan.block_bytes
+                                   : mul_sat(n, spilled_.copy / all + 1),
+                2);
+        if (is_to_disk) late = std::max(late, write_copies(plan.block_bytes));
+        // The rows come from so many morsels, each with columns of its own.
+        const std::uint64_t pieces =
+            std::min(n, in.runs + mul_sat(n, SPREAD) /
+                                      std::max<std::uint64_t>(in.mean_rows, 1));
+        plan.work = add_sat(add_sat(mul_sat(n, RunMerger::PICK_BYTES),
+                                    mul_sat(pieces, piece_bytes())),
+                            add_sat(plan.block_bytes, std::max(late, in.read)));
+        return plan;
+    }
+
+    std::uint64_t merge_bytes(const MergeInput& in, std::int64_t rows,
+                              bool is_to_disk) const {
+        return dstd::bits::add_sat(in.loaded,
+                                   block_plan(in, rows, is_to_disk).work);
+    }
+
+    // The rows of the smallest block that a merge starts with while there is
+    // room for them, as one of single rows costs a morsel for each.
+    std::int64_t few_rows() const {
+        constexpr std::int64_t FEW_ROWS = 256;
+        return std::min(FEW_ROWS, rows_of_batch());
+    }
+
+    // Asks for a merge of `ids`, or of its first runs, `rows` rows at a time.
+    dstd::Result<MergePlan> plan_merge(dstd::Span<const int> ids,
+                                       std::int64_t rows) {
+        using dstd::bits::add_sat;
+        const bool can_be_last = ids.size() <= 2;
+        const MergeInput all = input_of(ids);
+        const MergeInput some =
+            input_of(ids.first(std::min<std::size_t>(ids.size(), 2)));
+        const std::uint64_t least =
+            merge_bytes(some, std::min(rows, few_rows()), !can_be_last);
+        Reply got =
+            holder_.ask(lacking(least), lacking(merge_bytes(all, rows, false)));
+        if (got.answer != Answer::Yes)
+            got = holder_.ask(lacking(merge_bytes(some, 1, !can_be_last)),
+                              lacking(least));
+        if (got.answer != Answer::Yes) return holder_.refused("merge its runs");
+        run_.work += got.bytes;
+        // A merge of all runs with small blocks costs less than another pass.
+        const MergePlan last = largest_block(all, rows, false);
+        if (can_be_last ||
+            (add_sat(all.loaded, last.work) <= run_.work &&
+             (last.rows == rows || last.work >= run_.work / BLOCK_PART)))
+            return last;
+        return plan_to_disk(ids, ids.size() - 1);
+    }
+
+    // The plan of `in` with the most rows, up to `rows`, that the promised work
+    // covers, and at least one.
+    MergePlan largest_block(const MergeInput& in, std::int64_t rows,
+                            bool is_to_disk) const {
+        MergePlan plan = block_plan(in, rows, is_to_disk);
+        while (dstd::bits::add_sat(in.loaded, plan.work) > run_.work &&
+               plan.rows > 1)
+            plan = block_plan(in, plan.rows / 2, is_to_disk);
+        return plan;
+    }
+
+    // The part of the promised work that the block of a merge gets at least,
+    // when that is of use.
+    static constexpr std::uint64_t BLOCK_PART = 4;
+
+    // A merge into a new run of the first of `ids`, two or more and at most
+    // `most`, within the promised work.
+    MergePlan plan_to_disk(dstd::Span<const int> ids, std::size_t most) {
+        using dstd::bits::add_sat;
+        const std::uint64_t promised = run_.work;
+        MergeInput some = input_of(ids.first(2));
+        const std::int64_t batch_rows = rows_of_batch();
+        while (some.runs < most) {
+            MergeInput more = some;
+            more.add(input_of(ids[some.runs]));
+            const std::uint64_t block =
+                std::max(block_plan(more, 1, true).work,
+                         std::min(block_plan(more, batch_rows, true).work,
+                                  promised / BLOCK_PART));
+            if (add_sat(more.loaded, block) > promised) break;
+            some = more;
         }
-        std::size_t last = add_sat(loaded, late);
-        if (max_compressed_ > 0)
-            last = std::max(
-                last,
-                add_sat(max_raw_, spill::decompress_bytes(max_compressed_)));
-        return add_sat(need, last);
+        return largest_block(some, batch_rows, true);
     }
 
-    // Fan-in and output rows must fit together. The room is a probe only.
-    // Each read and each output allocation asks its own room before it grows
-    // the heap, so no room stands for bytes already on the heap.
-    dstd::Result<memory::Reservation> admit_runs(std::size_t runs,
-                                                 std::int64_t out_rows) const {
-        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
-        const std::size_t need = merge_bytes(runs, out_rows);
-        memory::Reservation room =
-            memory::detail::current_pool().try_reserve(need);
-        if (room) return room;
-        return dstd::Unexpected(
-            dstd::Error::from_format<"sort: no memory to merge {} runs ({} "
-                                     "bytes)">(dstd::Condition::OutOfMemory,
-                                               runs, need));
-    }
-
-    // The rows a merge of `runs` runs can give at a time, at most `out_rows`.
-    // Fewer rows need less room, so a refusal halves them.
-    dstd::Result<std::int64_t> admitted_rows(std::size_t runs,
-                                             std::int64_t out_rows) const {
-        auto admitted = admit_runs(runs, out_rows);
-        while (!admitted && out_rows > 1) {
-            out_rows /= 2;
-            admitted = admit_runs(runs, out_rows);
+    // Gives back what the runs of the final merge that are at their end took.
+    void drop_read_runs() {
+        MergeInput left;
+        std::uint64_t read = 0;
+        for (std::size_t k = 0; k < final_runs_.size(); ++k) {
+            if (merger_->has_rows(k)) left.add(final_runs_[k]);
+            if (merger_->has_next(k))
+                read = std::max(read, final_runs_[k].read);
         }
-        if (!admitted) return admitted.error();
-        return out_rows;
+        left.read = read;
+        if (left.loaded == final_input_.loaded && read == final_input_.read)
+            return;
+        final_input_ = left;
+        final_.work =
+            std::min(final_.work, block_plan(left, final_.rows, false).work);
+        holder_.hold({left.loaded, 0, final_.work});
     }
 
-    // At most `rows`: those that the open merge of `runs` runs has room for
-    // now, as other steps can take memory after the merge was admitted.
-    std::int64_t rows_that_fit(std::size_t runs, std::int64_t rows) const {
-        if (memory::explicit_hard_cap() == 0) return rows;
-        const std::size_t held = dstd::bits::mul_sat(runs, reader_bytes());
-        while (rows > 1) {
-            const std::size_t all = merge_bytes(runs, rows);
-            if (memory::detail::current_pool().try_reserve(all -
-                                                           std::min(all, held)))
-                break;
-            rows /= 2;
+    // The reader keeps the blocks that it has and asks no one for them. So a
+    // block gets smaller when the hard limit cannot hold all that is promised.
+    // False when not even one row fits.
+    bool fit_block() {
+        while (!memory::detail::make_cap_room(0)) {
+            if (final_.rows == 1) return false;
+            final_ = block_plan(final_input_, final_.rows / 2, false);
+            merger_->set_block_bytes(final_.block_bytes);
+            holder_.hold({final_input_.loaded, 0, final_.work});
         }
-        return rows;
+        return true;
     }
 
-    // Merges the first of `ids`, as many as can be open, into run `out_id`.
+    // The rows of a morsel that a merge writes.
+    std::int64_t rows_of_batch() const {
+        const std::uint64_t mean =
+            spilled_.flat / std::max<std::uint64_t>(spilled_.rows, 1);
+        return static_cast<std::int64_t>(std::max<std::uint64_t>(
+            batch_bytes(spilled_) / std::max<std::uint64_t>(mean, 1), 1));
+    }
+
+    // Reads the first morsels of `runs` of `ids`, each held once it is there.
+    coro::CoroTask<dstd::Result<void>> open_merger(
+        dstd::Optional<RunMerger>& merger, MergePlan plan,
+        dstd::Vector<int> ids,
+        dstd::Vector<dstd::UniquePtr<spill::Reader>> runs) {
+        merger.emplace(joined_keys_, order_, sch_.size(), plan.block_bytes,
+                       holder_.promise());
+        std::uint64_t held = 0;
+        const std::uint64_t to_load = input_of(ids).loaded;
+        for (std::size_t i = 0; i < runs.size(); ++i) {
+            auto adding = merger->add_run(std::move(runs[i]), plan.rows);
+            auto added = co_await std::move(adding);
+            if (!added) co_return added.error();
+            held += loaded_bytes(ids[i]);
+            holder_.hold({held, 0, to_load - held + plan.work});
+        }
+        co_return dstd::Result<void>{};
+    }
+
+    // Writes the rows of `from`, `rows` at a time, into a new run.
+    coro::CoroTask<dstd::Result<SpilledRun>> write_all(Cursor& from,
+                                                       std::int64_t rows) {
+        auto w = spill::Writer::create();
+        if (!w) co_return w.error();
+        w->set_promise(&holder_.promise());
+        SpilledRun run{w->file()};
+        std::uint64_t total = 0;
+        for (;;) {
+            auto task = from.next(rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) break;
+            const dstd::Span<const Series> columns =
+                dstd::Span<const Series>(m->columns).first(sch_.size());
+            const RowBytes block = row_bytes(columns, 0, m->rows, UINT64_MAX);
+            auto wrote = w->write(columns, m->rows);
+            if (!wrote) co_return wrote.error();
+            run.add_morsels(*w, block.flat, m->rows,
+                            merge_key_bytes(columns, order_.at, m->rows));
+            total += block.rows;
+        }
+        run.mean_rows = total / std::max<std::uint64_t>(w->morsel_count(), 1);
+        auto closed = w->close();
+        if (!closed) co_return closed.error();
+        co_return run;
+    }
+
+    // Whether the rows of `run` come in another order with their keys in the
+    // types that all runs have together. Integers that differ can be one float,
+    // and JSON escapes its text.
+    bool changes_order(const SpilledRun& run) const {
+        return std::any_of(
+            joined_keys_.begin(), joined_keys_.end(),
+            [&](const JoinedColumn& key) {
+                return key.varies() &&
+                       ((run.has_row_numbers &&
+                         key.like().type() == TypeId::Float64) ||
+                        (run.has_plain_text && key.like().is_json()));
+            });
+    }
+
+    // Sorts the rows of run `id` with their keys in the types that all runs
+    // have together. Rows that tie then come in the order of the input.
+    coro::CoroTask<dstd::Result<void>> sort_again(int id) {
+        auto reader = spill::Reader::open(run_of(id).file);
+        if (!reader) co_return reader.error();
+        (*reader)->set_promise(&holder_.promise());
+        KeyOrder order = order_;
+        if (run_of(id).has_row_numbers) {
+            order.at.push_back(static_cast<int>(sch_.size()));
+            order.descending.push_back(false);
+            order.nulls_last.push_back(true);
+        }
+        // A name for each column, as two of the input can share theirs.
+        dstd::Vector<dstd::String> names, keys;
+        for (std::size_t c = 0; c <= sch_.size(); ++c)
+            names.push_back(dstd::fmt<"{}">(c));
+        for (const int at : order.at)
+            keys.push_back(names[static_cast<std::size_t>(at)]);
+        if (!run_of(id).has_row_numbers) names.pop_back();
+        SortMergeCursor sorted(dstd::make_unique<JoinedKeys>(
+                                   std::move(*reader), joined_keys_, order_.at),
+                               std::move(names), std::move(keys),
+                               std::move(order.descending), budget_,
+                               std::move(order.nulls_last));
+        auto writing = write_all(sorted, rows_of_batch());
+        auto run = co_await std::move(writing);
+        if (!run) co_return run.error();
+        add_run(std::move(*run));
+        run_of(id) = std::move(runs_.back());
+        runs_.pop_back();
+        co_return dstd::Result<void>{};
+    }
+
+    // Merges the first of `ids`, as many as can be open, into a new run.
     // Gives their count.
-    coro::CoroTask<dstd::Result<std::size_t>> merge_runs(
-        dstd::Vector<int> ids, int out_id, std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<std::size_t>> merge_runs(dstd::Vector<int> ids,
+                                                         MergePlan plan) {
         {
-            // The merged run keeps the morsel size of the runs it replaces when
-            // there is room, so the fan-in chosen for the first pass holds for
-            // every later one.
-            const auto rows = admitted_rows(ids.size(), merge_rows(max_rows));
-            if (!rows) co_return rows.error();
-            RunMerger merger(keys_, key_idx_, descending_, nulls_last_);
-            auto runs = open_runs(ids, /*can_use_spare=*/false);
-            if (!runs) co_return runs.error();
-            ids.resize(runs->size());
-            for (dstd::UniquePtr<Cursor>& run : *runs)
-                merger.add_run(std::move(run));
-            auto opening = merger.open(max_rows);
-            auto opened = co_await std::move(opening);
+            auto opened = open_runs(ids, /*can_use_spare=*/false);
             if (!opened) co_return opened.error();
-            auto writer = spill::Writer::create();
-            if (!writer) co_return writer.error();
-            spill::Writer w = std::move(*writer);
-            for (;;) {
-                auto task = merger.next(rows_that_fit(ids.size(), *rows));
-                auto m = co_await std::move(task).or_fail();
-                if (!m) break;
-                run_morsel_bytes_ = std::max<std::uint64_t>(
-                    run_morsel_bytes_, spill::columns_bytes(m->columns));
-                auto wrote = w.write(m->columns, m->rows);
-                if (!wrote) co_return wrote.error();
-                record_reader(w, m->columns, m->rows);
-            }
-            auto closed = close_run(w, out_id);
-            if (!closed) co_return closed.error();
+            ids.resize(opened->size());
+            dstd::Optional<RunMerger> merger;
+            auto opening = open_merger(merger, plan, ids, std::move(*opened));
+            auto ready = co_await std::move(opening);
+            if (!ready) co_return ready.error();
+            auto writing = write_all(*merger, plan.rows);
+            auto run = co_await std::move(writing);
+            if (!run) co_return run.error();
+            add_run(std::move(*run));
         }
-        for (int id : ids) runs_[static_cast<std::size_t>(id)].reset();
+        keep_merge_room(0);
+        for (int id : ids) run_of(id) = SpilledRun{};
         co_return ids.size();
+    }
+
+    // Sorts all rows, which stay in memory.
+    dstd::Result<void> sort_all() {
+        const bool any = !run_.parts.empty();
+        DataFrame buf;
+        if (any) {
+            auto joined = join_run();
+            if (!joined) return joined.error();
+            buf = std::move(*joined);
+        } else {
+            buf.names = dstd::make_shared_strings(sch_);
+        }
+        // An input that sent only rowless morsels (a group-by of no rows)
+        // still hands its typed columns on.
+        if (any && buf.num_rows() == 0) {
+            empty_.emplace();
+            empty_->columns = std::move(buf.columns);
+            buf = DataFrame{};
+            buf.names = dstd::make_shared_strings(sch_);
+        }
+        if (buf.num_rows() != 0) {
+            holder_.hold({spill::columns_bytes(buf.columns), 0, run_.work});
+            auto sorted = sort_rows(std::move(buf));
+            if (!sorted) return sorted.error();
+            buf = std::move(*sorted);
+        }
+        run_ = Run{};
+        holder_.hold({spill::columns_bytes(buf.columns), 0, 0});
+        single_ = dstd::make_unique<InMemoryCursor>(
+            dstd::make_shared<const DataFrame>(std::move(buf)));
+        return {};
     }
 
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         for (const dstd::String& key : keys_) {
             auto at = require_col(sch_, key, "sort_by");
             if (!at) co_return at.error();
-            key_idx_.push_back(*at);
+            order_.at.push_back(*at);
+            joined_keys_.emplace_back(key);
+            key_types_.push_back(TypeId::Unknown);
         }
 
-        dstd::Vector<dstd::UniquePtr<Cursor>> runs;
-        dstd::Vector<dstd::Vector<Series>> pending;
-        std::size_t pend_bytes = 0;
-        std::size_t pend_need = 0;
-        int run_id = 0;
         for (;;) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
-            const std::size_t m_bytes = spill::columns_bytes(m->columns);
-            const std::size_t m_need = morsel_need(m->columns);
-            // The held rows go to a run first when the room cannot also sort
-            // this morsel with them, so a run asks no more than what fit.
-            const bool full =
-                !pending.empty() && !room_to_hold(pend_need, m_need);
-            if (full) {
-                auto run_ok = flush(pending, run_id++, max_rows);
-                if (!run_ok) co_return run_ok;
-                pend_bytes = 0;
-                pend_need = 0;
-            }
-            pend_bytes += m_bytes;
-            pend_need = dstd::bits::add_sat(pend_need, m_need);
-            pending.push_back(std::move(m->columns));
-            if (budget_ > 0 &&
-                (pend_bytes > budget_ / share::SORT_RUN ||
-                 (has_cap(budget_) && gov_.check(pend_bytes) != 0))) {
-                auto run_ok = flush(pending, run_id++, max_rows);
-                if (!run_ok) co_return run_ok;
-                pend_bytes = 0;
-                pend_need = 0;
-            }
+            auto added = add(std::move(m->columns), m->rows, max_rows);
+            if (!added) co_return added.error();
         }
 
-        gov_.settle();
+        holder_.settle();
         in_.reset();
+        if (runs_.empty()) co_return sort_all();
+        if (run_.rows.rows != 0) {
+            auto spilled = spill_run({}, 0, max_rows);
+            if (!spilled) co_return spilled.error();
+        }
+        run_.parts.clear();
+        for (const JoinedColumn& key : joined_keys_)
+            if (auto known = key.check(); !known) co_return known.error();
+        for (int id = 0; id < static_cast<int>(runs_.size()); ++id) {
+            if (!changes_order(run_of(id))) continue;
+            auto sorting = sort_again(id);
+            auto again = co_await std::move(sorting);
+            if (!again) co_return again.error();
+        }
 
-        if (run_id == 0) {  // everything fits in memory: one sorted run
-            DataFrame buf;
-            const bool any = !pending.empty();
-            // Under the hard cap the heap counts the held rows, so the
-            // reservation that tracked them goes before the sort asks.
-            if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
-            auto room = run_room(pending);
-            if (!room) co_return room.error();
-            if (any) {
-                auto concatenated = concat_pending(pending);
-                if (!concatenated) co_return concatenated.error();
-                buf = std::move(*concatenated);
-                // The held morsels are not needed past the join.
-                pending.clear();
-            }
-            if (!any) buf.names = dstd::make_shared_strings(sch_);
-            // An input that sent only rowless morsels (a group-by of no rows)
-            // still hands its typed columns on.
-            if (any && buf.num_rows() == 0) {
-                empty_.emplace();
-                empty_->columns = std::move(buf.columns);
-            }
-            DataFrame sorted;
-            if (buf.num_rows()) {
-                auto sorted_rows = sort_rows(std::move(buf));
-                if (!sorted_rows) co_return sorted_rows.error();
-                sorted = std::move(*sorted_rows);
-            } else {
-                sorted = std::move(buf);
-            }
-            runs.push_back(dstd::make_unique<InMemoryCursor>(
-                dstd::make_shared<const DataFrame>(std::move(sorted))));
-        } else {
-            if (!pending.empty()) {
-                auto run_ok = flush(pending, run_id++, max_rows);
-                if (!run_ok) co_return run_ok;
-            }
-            const int spilled_runs = run_id;
-            dstd::Vector<int> ids(static_cast<std::size_t>(run_id));
-            std::iota(ids.begin(), ids.end(), 0);
-            // The probe asks the room of a merged run's morsel, so every merge
-            // it admits fits. A merge halves its output rows when its room is
-            // short.
-            const std::int64_t final_rows = std::min(max_rows, spilled_rows_);
-            const std::int64_t probe_rows = merge_rows(max_rows);
-            // Each round goes over the runs once, from `at` on, and `merged`
-            // holds those it is done with.
-            dstd::Vector<int> merged;
-            std::size_t at = 0;
-            for (;;) {
-                const std::size_t count = merged.size() + ids.size() - at;
-                std::size_t fan_in = merge_fan_in(count, probe_rows);
-                if (count <= fan_in) {
-                    dstd::Vector<int> last = merged;
-                    last.insert(last.end(), ids.begin() + at, ids.end());
-                    // An output morsel holds at most the rows the runs hold.
-                    const auto out_rows = admitted_rows(
-                        count, std::max<std::int64_t>(final_rows, 1));
-                    if (!out_rows) co_return out_rows.error();
-                    // A sort that has merged no run goes on as it is when it
-                    // can open them all. One that merges leaves the spare files
-                    // to the steps that read it.
-                    auto opened = open_runs(
-                        last, /*can_use_spare=*/run_id == spilled_runs);
-                    if (!opened) co_return opened.error();
-                    if (opened->size() == count) {
-                        final_rows_ = *out_rows;
-                        runs = std::move(*opened);
-                        break;
-                    }
-                    fan_in = opened->size();
+        const std::size_t spilled_runs = runs_.size();
+        dstd::Vector<int> ids(spilled_runs);
+        std::iota(ids.begin(), ids.end(), 0);
+        // An output morsel holds at most the rows the runs hold.
+        const std::int64_t rows = std::max<std::int64_t>(
+            std::min(max_rows, static_cast<std::int64_t>(spilled_.rows)), 1);
+        // When there are more runs than fit, consecutive groups of runs are
+        // merged into longer ones first, which keeps ties in input order. Each
+        // round goes over the runs once, from `at` on, and `merged` holds those
+        // it is done with.
+        dstd::Vector<int> merged;
+        std::size_t at = 0;
+        for (;;) {
+            const std::size_t count = merged.size() + ids.size() - at;
+            dstd::Vector<int> left(ids.begin() + at, ids.end());
+            left.insert(left.end(), merged.begin(), merged.end());
+            auto plan = plan_merge(left, rows);
+            if (!plan) co_return plan.error();
+            if (plan->runs == count) {
+                dstd::Vector<int> last = merged;
+                last.insert(last.end(), ids.begin() + at, ids.end());
+                // A sort that has merged no run goes on as it is when it
+                // can open them all. One that merges leaves the spare files
+                // to the steps that read it.
+                auto opened = open_runs(
+                    last, /*can_use_spare=*/runs_.size() == spilled_runs);
+                if (!opened) co_return opened.error();
+                if (opened->size() == count) {
+                    co_return co_await finish(*plan, std::move(last),
+                                              std::move(*opened));
                 }
-                if (ids.size() - at < 2) {
-                    merged.insert(merged.end(), ids.begin() + at, ids.end());
-                    ids = std::exchange(merged, {});
-                    at = 0;
-                }
-                // Only the runs that are too many are merged.
-                const std::size_t end = std::min(
-                    ids.size(), at + std::min(fan_in, count - fan_in + 1));
-                dstd::Vector<int> group(ids.begin() + at, ids.begin() + end);
-                auto merging = merge_runs(std::move(group), run_id, max_rows);
-                const auto taken = co_await std::move(merging);
-                if (!taken) co_return taken.error();
-                at += *taken;
-                merged.push_back(run_id++);
+                *plan = plan_to_disk(left, opened->size());
             }
-            runs_ = dstd::Vector<dstd::SharedPtr<common::SpillFile>>();
+            if (ids.size() - at < 2) {
+                merged.insert(merged.end(), ids.begin() + at, ids.end());
+                ids = std::exchange(merged, {});
+                at = 0;
+                continue;
+            }
+            // Only the runs that are too many are merged.
+            const std::size_t end = std::min(
+                ids.size(), at + std::min(plan->runs, count - plan->runs + 1));
+            dstd::Vector<int> group(ids.begin() + at, ids.begin() + end);
+            const auto out_id = static_cast<int>(runs_.size());
+            auto merging = merge_runs(std::move(group), *plan);
+            const auto taken = co_await std::move(merging);
+            if (!taken) co_return taken.error();
+            at += *taken;
+            merged.push_back(out_id);
         }
-        if (runs.size() == 1) {
-            single_ = std::move(runs.front());
-        } else {
-            merged_runs_ = runs.size();
-            merger_.emplace(keys_, key_idx_, descending_, nulls_last_);
-            for (dstd::UniquePtr<Cursor>& r : runs)
-                merger_->add_run(std::move(r));
-            auto opening = merger_->open(max_rows);
-            auto opened = co_await std::move(opening);
-            if (!opened) co_return opened.error();
-        }
+    }
+
+    // Starts the merge that gives the rows of the sort.
+    coro::CoroTask<dstd::Result<void>> finish(
+        MergePlan plan, dstd::Vector<int> ids,
+        dstd::Vector<dstd::UniquePtr<spill::Reader>> runs) {
+        final_ = plan;
+        final_input_ = input_of(ids);
+        for (const int id : ids) final_runs_.push_back(input_of(id));
+        auto opening =
+            open_merger(merger_, plan, std::move(ids), std::move(runs));
+        auto opened = co_await std::move(opening);
+        if (!opened) co_return opened.error();
+        drop_read_runs();
+        // The readers keep the files.
+        runs_ = dstd::Vector<SpilledRun>();
         co_return dstd::Result<void>{};
     }
 
-    // The file of each run, by its id. The final merge takes them over.
-    dstd::Vector<dstd::SharedPtr<common::SpillFile>> runs_;
-    std::uint64_t run_morsel_bytes_ = 0;
-    std::size_t max_raw_ = 0;
-    std::size_t max_compressed_ = 0;
-    std::size_t max_key_cache_ = 0;
-    std::size_t max_validity_ = 0;
-    std::int64_t run_rows_ = 0;
-    // The rows written to all runs.
-    std::int64_t spilled_rows_ = 0;
-    // The most rows a pull of the final merge gives, as its room counts.
-    std::int64_t final_rows_ = 1;
-    // The runs that the final merge reads.
-    std::size_t merged_runs_ = 0;
+    // First, so its promise outlives the readers that count against it, and
+    // the bytes go before their charge.
+    Holder holder_;
+    std::uint64_t budget_;
+    Run run_;
+    // The rows of all runs, and the columns that their keys make together.
+    RowBytes spilled_;
+    // Whether a joined or sorted copy takes more for some rows than for others.
+    bool has_uneven_copies_ = false;
+    // Whether a key had an integer that no double equals.
+    bool has_inexact_ints_ = false;
+    dstd::Vector<JoinedColumn> joined_keys_;
+    // The type that each key had with its first value.
+    dstd::Vector<TypeId> key_types_;
+    dstd::Vector<SpilledRun> runs_;
+    // The most that a run takes in a merge, and what a small merge of two of
+    // them does. That is promised from the first run on.
+    MergeInput largest_run_{.runs = 1};
+    std::uint64_t merge_room_ = 0;
+    MergeInput final_input_;
+    dstd::Vector<MergeInput> final_runs_;
+    MergePlan final_;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::String> keys_;
-    dstd::Vector<bool> descending_;
-    dstd::Vector<bool> nulls_last_;
-    std::uint64_t budget_;
-    dstd::Vector<int> key_idx_;
+    KeyOrder order_;
     dstd::Optional<RunMerger> merger_;
     dstd::UniquePtr<Cursor> single_;
     dstd::Optional<Morsel> empty_;
-    Governor gov_{"sort"};
 };
 
 }  // namespace
@@ -1218,19 +1623,26 @@ std::size_t merge_key_bytes(dstd::Span<const Series> columns,
 
 dstd::Result<Series> merge_output_column(
     dstd::Span<const dstd::Vector<Series>> segments, std::size_t c,
-    dstd::Span<const std::int64_t> order) {
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
+    dstd::Span<const std::int64_t> order, const memory::Reservation* promise) {
+    dstd::Optional<memory::Reservation> room;
+    if (asks_room(promise)) {
         std::size_t bytes = 0;
         for (const auto& segment : segments) {
             const Series& part = segment[c];
             bytes = dstd::bits::add_sat(
-                bytes, spill::range_gather_bytes(part, 0, part.length()));
+                bytes,
+                shares_text(part)
+                    ? static_cast<std::size_t>(part.length()) * VIEW_ROW_BYTES
+                    : spill::range_gather_bytes(part, 0, part.length()));
         }
         constexpr std::size_t JOIN_AND_TAKE = 2;
-        auto admitted = gather_room(dstd::bits::mul_sat(bytes, JOIN_AND_TAKE));
-        if (!admitted) return admitted.error();
-        room = std::move(*admitted);
+        bytes = dstd::bits::mul_sat(bytes, JOIN_AND_TAKE);
+        room = room_beside(promise, bytes);
+        if (!room)
+            return dstd::Unexpected(
+                dstd::Error::from_format<
+                    "sort: no memory for {} bytes to gather merge rows">(
+                    dstd::Condition::OutOfMemory, bytes));
     }
     return gather_column(segments, c, order);
 }

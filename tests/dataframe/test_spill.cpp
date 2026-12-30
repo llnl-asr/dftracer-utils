@@ -95,6 +95,9 @@ std::int64_t wait_count(coro::CoroTask<std::int64_t> count) {
 
 // The rows of one run of sort_of_runs.
 constexpr std::int64_t RUN_ROWS = 1024;
+// What a sort counts for one of them, most of it the columns of its morsel of
+// two rows.
+constexpr std::int64_t ROW_COST = 264;
 // A run holds a small morsel for every two rows, as the rows are read, so it
 // takes at most 40 bytes a row, and more than 30.
 constexpr std::int64_t MOST_RUN_BYTES = 40 * RUN_ROWS;
@@ -102,7 +105,6 @@ constexpr std::int64_t MOST_RUN_BYTES = 40 * RUN_ROWS;
 // A sort that spills `runs` runs and whose budget holds a morsel of each when
 // it is read two rows at a time.
 LazyFrame sort_of_runs(std::int64_t runs) {
-    constexpr std::size_t RUN_BYTES = RUN_ROWS * sizeof(std::int64_t);
     dstd::Vector<std::int64_t> values(
         static_cast<std::size_t>(runs * RUN_ROWS));
     for (std::size_t i = 0; i < values.size(); ++i)
@@ -112,7 +114,7 @@ LazyFrame sort_of_runs(std::int64_t runs) {
         values.data(), static_cast<std::int64_t>(values.size())));
     const dstd::String names[] = {"ts"};
     df.names = dstd::make_shared_strings(names);
-    return df.lazy().sort_by("ts").memory_budget(4 * RUN_BYTES);
+    return df.lazy().sort_by("ts").memory_budget(RUN_ROWS * ROW_COST);
 }
 
 using RunPtr = dstd::SharedPtr<const common::SpillFile>;

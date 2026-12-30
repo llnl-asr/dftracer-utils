@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +21,8 @@ using CachedPage = dstd::SharedPtr<const dstd::RawBuffer<std::uint8_t>>;
 /// Decoded pages by file and offset of their stored bytes, at most about
 /// `capacity` bytes, dropped by CLOCK with a second chance for a page found
 /// since the hand last passed it. Thread-safe. A key hashes to one of SHARDS
-/// shards, each with its own mutex and an equal share of the capacity.
+/// shards, each with its own mutex and an equal share of the capacity. A
+/// reservation that the hard cap refuses takes pages that no query holds.
 class PageCache {
    public:
     explicit PageCache(std::size_t capacity);
@@ -37,6 +39,7 @@ class PageCache {
 
    private:
     static constexpr std::size_t SHARDS = 16;
+    static constexpr std::size_t NO_SLOT = ~std::size_t{0};
 
     struct Key {
         std::uint64_t file = 0;
@@ -53,21 +56,29 @@ class PageCache {
         CachedPage page;
         Key key;
         std::size_t bytes = 0;
+        /// The next slot with no page.
+        std::size_t next_free = NO_SLOT;
         bool referenced = false;
     };
     struct Shard {
         mutable std::mutex mutex;
         dstd::HashMap<Key, std::size_t, KeyHash> index;
         dstd::Vector<Slot> slots;
-        dstd::Vector<std::size_t> free;
+        std::size_t free = NO_SLOT;
         std::size_t hand = 0;
         std::size_t bytes = 0;
     };
 
     Shard& shard_of(const Key& key);
+    /// Moves the hand over one slot and returns it.
+    static std::size_t advance(Shard& shard);
+    /// Allocates nothing. Returns the bytes of the page.
+    static std::size_t drop(Shard& shard, std::size_t at);
+    std::size_t give(std::size_t want) noexcept;
 
     std::size_t share_ = 0;
     Shard shards_[SHARDS];
+    memory::detail::CacheSlot give_slot_;
 };
 
 }  // namespace dftracer::utils::store::engine

@@ -52,8 +52,7 @@ inline void run_slice(coro::Executor& executor, memory::Pool& general,
 }
 
 // What an idle thread keeps stays counted against the cap: its unused credit
-// always, and its freed pages, which only it can give back, when someone waits
-// for cap room.
+// always, and its freed pages when someone waits for cap room.
 void give_back_idle_memory() noexcept {
     if (memory::detail::cap_room_wanted()) [[unlikely]] {
         memory::detail::trim_thread();
@@ -491,7 +490,10 @@ bool ThreadPoolExecutor::acquire_permit(WorkerContext* ctx) {
         coro::wake_parked_drivers();
         // On the value read: a shrink can leave it below zero, and a wait on
         // zero would then return at once and spin.
-        permits_.wait(c, std::memory_order_acquire);
+        {
+            const memory::detail::LentHeap lent;
+            permits_.wait(c, std::memory_order_acquire);
+        }
         permit_waiters_.fetch_sub(1, std::memory_order_acq_rel);
         c = permits_.load(std::memory_order_acquire);
     }
@@ -1144,6 +1146,8 @@ void ThreadPoolExecutor::park_worker(WorkerContext* ctx) {
 
     if (ctx->idle_since_ns == 0) ctx->idle_since_ns = dstd::steady_now_ns();
     {
+        // The backend's own park lends when it sleeps.
+        const memory::detail::LentHeap lent(!work && io_token == nullptr);
         std::unique_lock<std::mutex> lock(sleepers_mutex_);
         // Under the lock, so a waker either sees it or leaves notified set.
         ctx->park_token = io_token;
@@ -1175,10 +1179,10 @@ void ThreadPoolExecutor::park_worker(WorkerContext* ctx) {
     idle_workers_.fetch_sub(1, std::memory_order_seq_cst);
     if (io_token != nullptr) io_backend_->finish_park(io_token);
     wake_sysmon_if_parked();
-    // Only this thread may purge its heap, so an idle worker gives its freed
-    // pages back itself, again each IDLE_PARK_MAX while idle, as other threads
-    // keep freeing its blocks. The idle time counts across parks: a pool that
-    // retires workers wakes every parked one, so no single park may time out.
+    // A lent heap is trimmed only when room is short, so an idle worker trims
+    // its own each IDLE_PARK_MAX, as others keep freeing its blocks. The time
+    // counts across parks: a pool that retires workers wakes every parked one,
+    // so no single park may time out.
     const std::uint64_t now = dstd::steady_now_ns();
     if (now - ctx->idle_since_ns >=
         static_cast<std::uint64_t>(

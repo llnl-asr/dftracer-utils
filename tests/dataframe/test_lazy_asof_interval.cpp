@@ -759,25 +759,38 @@ TEST_CASE("asof and interval joins read text of each layout as plain rows") {
                : v % 2  ? S{dstd::fmt<"g{}">(v)}
                         : S{dstd::fmt<"a text past 12 bytes {}">(v)};
     };
-    dstd::Vector<S> lg, ltext, rg, rtext;
-    dstd::Vector<I> lp, rlo, rhi, id;
-    for (std::int64_t i = 0; i < 600; ++i) {
-        lg.push_back(word(5));
-        ltext.push_back(word(60));
-        lp.push_back(pick(25) == 0 ? I{} : I{pick(400)});
-    }
-    for (std::int64_t i = 0; i < 600; ++i) {
-        const std::int64_t lo = pick(400);
-        rg.push_back(word(5));
-        rtext.push_back(word(200));
-        rlo.push_back(pick(30) == 0 ? I{} : I{lo});
-        rhi.push_back(I{lo + pick(80)});
-        id.push_back(I{i});
-    }
-    const DataFrame left =
-        frame({"g", "at", "ltext"}, strs(lg), i64s(lp), strs(ltext));
-    const DataFrame right = frame({"g", "at", "hi", "id", "text"}, strs(rg),
-                                  i64s(rlo), i64s(rhi), i64s(id), strs(rtext));
+    const auto make_left = [&](std::int64_t rows) {
+        dstd::Vector<S> g, text;
+        dstd::Vector<I> at;
+        for (std::int64_t i = 0; i < rows; ++i) {
+            g.push_back(word(5));
+            text.push_back(word(60));
+            at.push_back(pick(25) == 0 ? I{} : I{pick(400)});
+        }
+        return frame({"g", "at", "ltext"}, strs(g), i64s(at), strs(text));
+    };
+    const auto make_right = [&](std::int64_t rows, bool has_nulls) {
+        dstd::Vector<S> g, text;
+        dstd::Vector<I> at, hi, id;
+        for (std::int64_t i = 0; i < rows; ++i) {
+            const std::int64_t lo = pick(400);
+            g.push_back(word(5));
+            if (!has_nulls && !g.back()) g.back() = S{"g3"};
+            text.push_back(word(200));
+            at.push_back(has_nulls && pick(30) == 0 ? I{} : I{lo});
+            hi.push_back(I{lo + pick(80)});
+            id.push_back(I{i});
+        }
+        return frame({"g", "at", "hi", "id", "text"}, strs(g), i64s(at),
+                     i64s(hi), i64s(id), strs(text));
+    };
+    const DataFrame left = make_left(600);
+    const DataFrame right = make_right(600, true);
+    // More than a sort always keeps in memory.
+    constexpr std::int64_t LONG_ROWS = 6000;
+    const DataFrame many_left = make_left(LONG_ROWS);
+    // A join stops before the null keys at the end of a run.
+    const DataFrame many_right = make_right(LONG_ROWS, false);
     dstd::Vector<S> few_g;
     dstd::Vector<I> few_at;
     for (std::int64_t i = 0; i < 200; ++i) {
@@ -819,6 +832,10 @@ TEST_CASE("asof and interval joins read text of each layout as plain rows") {
             test_types::make_frame_with_texts(left, columns, layout.make);
         const DataFrame r =
             test_types::make_frame_with_texts(right, columns, layout.make);
+        const DataFrame long_l =
+            test_types::make_frame_with_texts(many_left, columns, layout.make);
+        const DataFrame long_r =
+            test_types::make_frame_with_texts(many_right, columns, layout.make);
         const DataFrame short_left =
             test_types::make_frame_with_texts(few_left, columns, layout.make);
         const DataFrame short_right =
@@ -839,10 +856,10 @@ TEST_CASE("asof and interval joins read text of each layout as plain rows") {
                 if (budget != 1) continue;
                 work.expect(false);
                 // The run files of the short side are smaller than a page.
-                const auto long_left =
-                    joins(budgeted(l, budget), budgeted(short_right, budget));
-                const auto long_right =
-                    joins(budgeted(short_left, budget), budgeted(r, budget));
+                const auto long_left = joins(budgeted(long_l, budget),
+                                             budgeted(short_right, budget));
+                const auto long_right = joins(budgeted(short_left, budget),
+                                              budgeted(long_r, budget));
                 check_reads_sort_runs(long_left.first);
                 check_reads_sort_runs(long_left.second);
                 check_reads_sort_runs(long_right.first);

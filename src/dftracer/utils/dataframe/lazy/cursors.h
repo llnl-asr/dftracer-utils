@@ -31,10 +31,12 @@ inline std::atomic<std::uint64_t> g_window_disk_text_count{0};
 /// The typed key arrays for a decoded run morsel.
 std::size_t merge_key_bytes(dstd::Span<const Series> columns,
                             dstd::Span<const int> keys, std::int64_t rows);
-/// Joins the actual segment rows and takes them in merge order under the cap.
+/// Joins the actual segment rows and takes them in merge order under the cap,
+/// or against `promise`.
 dstd::Result<Series> merge_output_column(
     dstd::Span<const dstd::Vector<Series>> segments, std::size_t column,
-    dstd::Span<const std::int64_t> order);
+    dstd::Span<const std::int64_t> order,
+    const memory::Reservation* promise = nullptr);
 
 CursorResult make_sort_merge(dstd::UniquePtr<Cursor> in,
                              dstd::Vector<dstd::String> sch,

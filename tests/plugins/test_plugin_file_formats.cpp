@@ -554,10 +554,17 @@ TEST_CASE("a query that fills the spill disk is DFTU_E_NO_SPACE of the sink") {
     constexpr std::int64_t ROWS = 4;
     dstd::Vector<std::int64_t> ids;
     for (std::int64_t i = ROWS; i > 0; --i) ids.push_back(i);
-    const char* names[1] = {"id"};
-    dftu_series* columns[1] = {
-        dftu_series_new_flat(DFTU_TYPE_INT64, ids.data(), ROWS, nullptr)};
-    dftu_dataframe* source = dftu_dataframe_new(names, columns, 1);
+    // More text than a sort always keeps in memory.
+    constexpr std::int32_t WIDTH = 64 * 1024;
+    const dstd::String text(ROWS * WIDTH, 't');
+    dstd::Vector<std::int32_t> offsets;
+    for (std::int32_t i = 0; i <= ROWS; ++i) offsets.push_back(i * WIDTH);
+    const char* names[2] = {"id", "text"};
+    dftu_series* columns[2] = {
+        dftu_series_new_flat(DFTU_TYPE_INT64, ids.data(), ROWS, nullptr),
+        dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), text.data(),
+                               ROWS, nullptr)};
+    dftu_dataframe* source = dftu_dataframe_new(names, columns, 2);
     dftu_lazyframe* scan = dftu_dataframe_lazy(source);
     dftu_lazyframe* small = dftu_lazyframe_memory_budget(scan, 1);
     dftu_lazyframe* sorted = dftu_lazyframe_sort_by(small, "id", 0);

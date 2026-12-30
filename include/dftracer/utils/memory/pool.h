@@ -153,7 +153,10 @@ class Pool {
                      Limits limits = {});
 
     /**
-     * @brief Reserve @p bytes in this pool without waiting.
+     * @brief Reserve @p bytes in this pool, or fail at once.
+     *
+     * It does not wait for another holder to release memory. Near the hard cap
+     * it can wait for the end of a trim that another thread already runs.
      *
      * The limit of a pool caps the reservations of the pool and of the pools
      * below it, so the call needs room in this pool and in every pool above it.
@@ -200,7 +203,7 @@ class Pool {
     Reservation reserve(std::size_t bytes,
                         const detail::ReclaimSlot& own) noexcept;
     void raise_limit(std::size_t bytes) noexcept;
-    detail::ReclaimSlot attach(detail::Reclaimer& reclaimer);
+    detail::ReclaimSlot attach(detail::Reclaimer& reclaimer, bool has_budget);
 
     std::uint16_t id() const noexcept { return id_; }
     std::uint32_t generation() const noexcept {

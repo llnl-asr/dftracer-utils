@@ -13,6 +13,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,14 +73,17 @@ constexpr std::uint32_t ENTRY_FREE = 0;
 constexpr std::uint32_t ENTRY_BUSY = 1;
 constexpr std::uint32_t ENTRY_ATTACHED = 2;
 
-struct Admit {
-    Status status;
-    std::size_t shortfall;
-    // An OverCap the pool tree would admit: other requests hold the cap room,
-    // and a release gives it back.
-    bool transient = false;
-    std::uint16_t refused_by = ROOT_POOL_ID;
-};
+static_assert(ROOT_POOL_ID == 0);
+
+// The slack of AdmitMode::PastBudget: no limit and no budget refuses.
+constexpr std::size_t PAST_BUDGET = ~std::size_t{0};
+
+// The bounds that refused the askers of a reclaim entry.
+constexpr std::uint8_t BOUND_BUDGET = 1;
+constexpr std::uint8_t BOUND_POOL = 2;
+constexpr std::uint8_t BOUND_CAP = 4;
+// An asker that names no size, so its request is always valid.
+constexpr std::uint8_t BOUND_ALWAYS = 8;
 
 constexpr std::size_t POOL_LOCK = std::size_t{1} << 63;
 static_assert(MAX_RESERVED < POOL_LOCK);
@@ -166,6 +170,54 @@ constexpr std::uint64_t cap_stall_ms() noexcept {
     return constants::CAP_STALL_MS;
 }
 #endif
+
+// The least a refused request takes from the caches: a page of the heap is
+// given back only when each block in it is free.
+constexpr std::size_t CACHE_GIVE_MIN = std::size_t{1} << 20;
+
+// Guarded by CacheTable but for the count. Never destroyed, so a cache can end
+// in a static destructor.
+struct CacheEntry {
+    GiveCache give = nullptr;
+    void* context = nullptr;
+    std::uint64_t id = 0;
+};
+CacheEntry g_cache_entries[CACHE_SLOTS];
+std::uint64_t g_cache_ids = 0;
+std::atomic<std::uint32_t> g_cache_count{0};
+std::atomic<bool> g_cache_table_taken{false};
+
+struct CacheTable {
+    CacheTable() noexcept {
+        while (g_cache_table_taken.exchange(true, std::memory_order_acquire))
+            ::sched_yield();
+    }
+    ~CacheTable() {
+        g_cache_table_taken.store(false, std::memory_order_release);
+    }
+    CacheTable(const CacheTable&) = delete;
+    CacheTable& operator=(const CacheTable&) = delete;
+
+    std::size_t give(std::size_t want) const noexcept {
+        // No page fits this cap, so a thread with no heap yet frees without
+        // one: its first page could take the last bytes that the request needs.
+        const CapSnapshot full(1);
+        std::size_t given = 0;
+        for (const CacheEntry& e : g_cache_entries) {
+            if (given >= want) break;
+            if (e.give != nullptr) given += e.give(e.context, want - given);
+        }
+        return given;
+    }
+};
+
+// A thread of the parent can have held the table, and a cache can have lived on
+// its stack.
+void forget_caches() noexcept {
+    for (CacheEntry& e : g_cache_entries) e = CacheEntry{};
+    g_cache_count.store(0, std::memory_order_relaxed);
+    g_cache_table_taken.store(false, std::memory_order_relaxed);
+}
 
 alignas(64) std::atomic<Manager*> g_manager{nullptr};
 std::atomic<AttribCache*> g_attrib_caches{nullptr};
@@ -298,15 +350,6 @@ std::size_t read_limit() noexcept {
     return limit != 0 ? limit : read_free_memory();
 }
 
-// True when the backed bytes, @p open admitted bytes and @p bytes more fit
-// @p cap.
-bool fits_beside_backed(std::size_t open, std::size_t bytes,
-                        std::size_t cap) noexcept {
-    const std::size_t backed = backed_total();
-    return backed <= cap && open <= cap - backed &&
-           bytes <= cap - backed - open;
-}
-
 }  // namespace
 
 struct alignas(64) ReclaimEntry {
@@ -315,7 +358,44 @@ struct alignas(64) ReclaimEntry {
     std::atomic<std::uint16_t> pool_id;
     std::atomic<std::size_t> reclaimable;
     std::atomic<std::size_t> requested;
+    // The Askers, in one word so that no reader mixes those of two requests.
+    std::atomic<std::uint64_t> askers;
+    std::atomic<bool> has_budget;
 };
+
+// Who asked the holder of a reclaim entry: the largest size that was refused,
+// the pool that it was refused at and the BOUND_ bits that refused.
+struct Askers {
+    static constexpr int BOUND_BITS = 4;
+    static constexpr int POOL_BITS = 16;
+    static constexpr std::uint64_t WHOLE_MAX = ~std::uint64_t{0} >>
+                                               (BOUND_BITS + POOL_BITS);
+
+    std::uint64_t whole = 0;
+    std::uint16_t pool = ROOT_POOL_ID;
+    std::uint8_t bound = 0;
+
+    static Askers from(std::uint64_t word) noexcept {
+        return {word >> (BOUND_BITS + POOL_BITS),
+                static_cast<std::uint16_t>(word >> BOUND_BITS),
+                static_cast<std::uint8_t>(word & ((1U << BOUND_BITS) - 1))};
+    }
+    std::uint64_t word() const noexcept {
+        return whole << (BOUND_BITS + POOL_BITS) |
+               std::uint64_t{pool} << BOUND_BITS | bound;
+    }
+    // What one word cannot say of both makes the request always valid.
+    Askers with(const Askers& o) const noexcept {
+        if (bound == 0) return o;
+        Askers both = whole < o.whole ? o : *this;
+        both.bound = bound | o.bound;
+        if (pool != o.pool && (both.bound & (BOUND_POOL | BOUND_BUDGET)) != 0)
+            both.bound |= BOUND_ALWAYS;
+        return both;
+    }
+};
+static_assert((BOUND_BUDGET | BOUND_POOL | BOUND_CAP | BOUND_ALWAYS) <
+              1U << Askers::BOUND_BITS);
 
 struct alignas(64) ExternalEntry {
     std::atomic<std::uint32_t> state;
@@ -351,6 +431,9 @@ struct ManagerAccess {
         return m.externals_[i];
     }
     static std::size_t counted_total(const Manager& m) noexcept;
+    static std::size_t under_cap(const Manager& m) noexcept;
+    static bool fits_beside_backed(const Manager& m, std::size_t open,
+                                   std::size_t bytes, std::size_t cap) noexcept;
     static std::size_t reported_total(const Manager& m) noexcept;
     static std::size_t root_over(const Manager& m, std::size_t budget,
                                  std::size_t extra, bool& past) noexcept;
@@ -378,6 +461,21 @@ struct ManagerAccess {
     static std::size_t post_requests(Manager& m, const Pool& caller,
                                      const Admit& admit,
                                      const ReclaimEntry* own) noexcept;
+    // What one asker wants of the holders. Holders that offer at most
+    // `more_than` are passed over.
+    struct Request {
+        std::size_t shortfall = 0;
+        std::size_t whole = 0;
+        std::uint8_t bound = BOUND_ALWAYS;
+        std::uint16_t refused_by = ROOT_POOL_ID;
+        bool is_of_cap = false;
+        std::size_t more_than = 0;
+    };
+    static std::size_t post(Manager& m, const Pool& caller,
+                            const Request& request, const ReclaimEntry* own,
+                            std::size_t posted) noexcept;
+    static std::size_t offered(const ReclaimEntry& e) noexcept;
+    static bool has_room(Manager& m, const Askers& askers) noexcept;
     static ReclaimEntry* claim_reclaimer(Manager& m) noexcept;
     static ExternalEntry* claim_external(Manager& m) noexcept;
     static std::uint16_t pop_free(Manager& m) noexcept;
@@ -469,19 +567,21 @@ struct PoolInternals {
     static std::size_t slack_of(const Pool& p,
                                 const ManagerAccess::Settings& s) noexcept {
         return p.reclaiming_.load(std::memory_order_relaxed) != 0
-                   ? s.spill_headroom
+                   ? std::min(s.spill_headroom, PAST_BUDGET - 1)
                    : 0;
     }
     static Status admit_cap(Manager& m, std::size_t bytes,
                             std::size_t cap) noexcept;
     static Admit pool_verdict(Manager& m, const Pool& p, std::size_t bytes,
-                              std::size_t budget, std::size_t slack) noexcept;
+                              std::size_t budget, std::size_t slack,
+                              std::uint8_t bounds = BOUND_BUDGET |
+                                                    BOUND_POOL) noexcept;
     static Admit add_capped(Manager& m, Pool& p, std::size_t bytes,
                             std::size_t cap, std::size_t budget,
-                            std::size_t slack) noexcept;
+                            std::size_t slack, bool can_trim) noexcept;
     static Admit attempt(Manager& m, Pool& p, std::size_t bytes,
-                         std::size_t cap,
-                         const ManagerAccess::Settings& s) noexcept;
+                         std::size_t cap, const ManagerAccess::Settings& s,
+                         std::size_t slack, bool can_trim = true) noexcept;
     static Admit attempt(Manager& m, Pool& p, std::size_t bytes) noexcept;
     static Admit reserve(Manager& m, Pool& p, std::size_t bytes,
                          const ReclaimEntry* own) noexcept;
@@ -500,6 +600,10 @@ struct PoolInternals {
     static void sub_marked(Manager& m, Pool* held, std::size_t bytes,
                            std::uint32_t waiters) noexcept;
     static void sub_reserved(Pool* held, std::size_t bytes) noexcept;
+    static void mark_release(std::uint32_t waiters) noexcept;
+    static void to_held(Pool*& promised, std::size_t all,
+                        std::size_t bytes) noexcept;
+    static void give_back(Pool& p, std::size_t bytes) noexcept;
     static Counts own_totals(Manager& m, std::uint16_t id) noexcept;
     static bool reapable(Manager& m, Pool& p) noexcept;
     static bool take_closed(Manager& m, Pool& p) noexcept;
@@ -1266,6 +1370,23 @@ std::size_t default_hard_cap() noexcept {
     return limit / 100 * constants::DEFAULT_HARD_CAP_PERCENT;
 }
 
+// The bytes that take cap room whatever was admitted. The default cap is a
+// share of the machine or the job, so files in RAM count there. A cap that a
+// caller set is about the heap alone.
+std::size_t ManagerAccess::under_cap(const Manager& m) noexcept {
+    const std::size_t backed = backed_total();
+    return configured_hard_cap() == 0 ? add_sat(backed, counted_total(m))
+                                      : backed;
+}
+
+// True when those, @p open admitted bytes and @p bytes more fit @p cap.
+bool ManagerAccess::fits_beside_backed(const Manager& m, std::size_t open,
+                                       std::size_t bytes,
+                                       std::size_t cap) noexcept {
+    const std::size_t used = under_cap(m);
+    return used <= cap && open <= cap - used && bytes <= cap - used - open;
+}
+
 std::size_t ManagerAccess::counted_total(const Manager& m) noexcept {
     return sum_slots([&](std::size_t i) {
         return m.externals_[i].counted.load(std::memory_order_relaxed);
@@ -1527,6 +1648,7 @@ Status PoolInternals::level_fits(Manager& m, const Pool& p, const Bound& bound,
         shortfall = cur > MAX_RESERVED ? n : n - (MAX_RESERVED - cur);
         return Status::OverBudget;
     }
+    if (slack == PAST_BUDGET) return Status::Ok;
     const std::size_t next = cur + n;
     // The root has no limit, as no call sets one: its bound is the budget.
     if (!bound.is_root) {
@@ -1722,7 +1844,8 @@ Status PoolInternals::admit_cap(Manager& m, std::size_t bytes,
     do {
         if (cur > std::numeric_limits<std::size_t>::max() - bytes)
             return Status::OverBudget;
-        if (cap != NO_CAP && !fits_beside_backed(cur, bytes, cap))
+        if (cap != NO_CAP &&
+            !ManagerAccess::fits_beside_backed(m, cur, bytes, cap))
             return Status::OverCap;
     } while (!m.admitted_.compare_exchange_weak(cur, cur + bytes,
                                                 std::memory_order_relaxed));
@@ -1731,24 +1854,32 @@ Status PoolInternals::admit_cap(Manager& m, std::size_t bytes,
 
 // The verdict grow() would give @p bytes as the tree stands, read with no
 // lock: each level meets the change in rounding the level below passes up,
-// and a zero change ends the walk. It picks the cause of a cap refusal.
+// and a zero change ends the walk. It picks the cause of a cap refusal. Only
+// the levels of @p bounds can refuse.
 Admit PoolInternals::pool_verdict(Manager& m, const Pool& p, std::size_t bytes,
-                                  std::size_t budget,
-                                  std::size_t slack) noexcept {
+                                  std::size_t budget, std::size_t slack,
+                                  std::uint8_t bounds) noexcept {
     std::size_t n = bytes;
-    for (const Pool* a = &p;; a = &ManagerAccess::slot(m, a->parent_)) {
+    const Pool* a = &p;
+    // A pool that closed meanwhile can have its slot in a chain of new pools.
+    for (std::size_t depth = 0; depth < POOL_SLOTS;
+         ++depth, a = &ManagerAccess::slot(m, a->parent_)) {
         const std::size_t cur =
             a->reserved_.load(std::memory_order_relaxed) & ~POOL_LOCK;
         const bool is_root = a->id_ == ROOT_POOL_ID;
         std::size_t shortfall = 0;
-        if (Status fits = level_fits(m, *a, Bound{is_root, budget}, cur, n,
-                                     slack, shortfall);
+        const bool can_refuse =
+            (bounds & (is_root ? BOUND_BUDGET : BOUND_POOL)) != 0;
+        if (Status fits = can_refuse ? level_fits(m, *a, Bound{is_root, budget},
+                                                  cur, n, slack, shortfall)
+                                     : Status::Ok;
             fits != Status::Ok)
             return {fits, shortfall, false, a->id_};
         if (is_root) return {Status::Ok, 0};
         n = quantize(cur + n) - quantize(cur);
         if (n == 0) return {Status::Ok, 0};
     }
+    return {Status::OverBudget, 0};
 }
 
 // The caller read @p cap and @p budget, before any pool lock, and ruled out a
@@ -1757,9 +1888,10 @@ Admit PoolInternals::pool_verdict(Manager& m, const Pool& p, std::size_t bytes,
 // caller, outside the grant protocol, wakes.
 Admit PoolInternals::add_capped(Manager& m, Pool& p, std::size_t bytes,
                                 std::size_t cap, std::size_t budget,
-                                std::size_t slack) noexcept {
+                                std::size_t slack, bool can_trim) noexcept {
     Status admitted = admit_cap(m, bytes, cap);
-    if (admitted == Status::OverCap && active_backend() == Backend::PageHeap) {
+    if (can_trim && admitted == Status::OverCap &&
+        active_backend() == Backend::PageHeap) {
         page_trim(Mode::All);
         admitted = admit_cap(m, bytes, cap);
     }
@@ -1779,20 +1911,64 @@ Admit PoolInternals::add_capped(Manager& m, Pool& p, std::size_t bytes,
 // read once for it. The whole cap comes first, then the pool tree on an empty
 // tree, so a request no release can fit names the cap when it passes both.
 Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes,
-                             std::size_t cap,
-                             const ManagerAccess::Settings& s) noexcept {
+                             std::size_t cap, const ManagerAccess::Settings& s,
+                             std::size_t slack, bool can_trim) noexcept {
     if (cap != NO_CAP && bytes > cap) return {Status::OverCap, 0};
-    const std::size_t slack = slack_of(p, s);
     if (never_fits(m, p, bytes, s.budget, slack))
         return {Status::OverBudget, 0};
-    return add_capped(m, p, bytes, cap, s.budget, slack);
+    return add_capped(m, p, bytes, cap, s.budget, slack, can_trim);
 }
 
 // The cap, then the settings: a settings change between the two reads is in
 // the verdict.
 Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes) noexcept {
     const std::size_t cap = reservation_cap();
-    return attempt(m, p, bytes, cap, ManagerAccess::settings(m));
+    const ManagerAccess::Settings s = ManagerAccess::settings(m);
+    return attempt(m, p, bytes, cap, s, slack_of(p, s));
+}
+
+// The bytes that must go before @p bytes more fit @p cap.
+static std::size_t cap_shortage(std::size_t bytes, std::size_t cap) noexcept {
+    const Manager& m = Manager::get();
+    const std::size_t need = add_sat(
+        add_sat(ManagerAccess::under_cap(m), ManagerAccess::admitted(m)),
+        bytes);
+    return need > cap ? need - cap : 0;
+}
+
+bool retry_with_caches(std::size_t bytes, CapTry is_refused,
+                       void* context) noexcept {
+    // Read before the try: a cache that is gone by then gave its room before.
+    const bool has_caches = g_cache_count.load(std::memory_order_acquire) != 0;
+    trim(Mode::All);
+    if (!is_refused(context)) return true;
+    if (!has_caches) return false;
+    const CacheTable table;
+    // The thread that had the table before can have made the room.
+    if (!is_refused(context)) return true;
+    // The wait for the table can be long, so a read before it can be old.
+    const std::size_t cap = reservation_cap();
+    if (cap == NO_CAP || bytes > cap) return false;
+    // Blocks that go can share a heap page with blocks that stay, so what a
+    // cache gives can be more than what comes back.
+    for (std::size_t least = CACHE_GIVE_MIN;; least *= 2) {
+        if (table.give(std::max(least, cap_shortage(bytes, cap))) == 0)
+            return false;
+        trim(Mode::All);
+        if (!is_refused(context)) return true;
+        if (least > cap / 2) return false;
+    }
+}
+
+bool make_cap_room(std::size_t bytes) noexcept {
+    if (cap_shortage(bytes, reservation_cap()) == 0) return true;
+    return retry_with_caches(
+        bytes,
+        [](void* context) noexcept {
+            return cap_shortage(*static_cast<const std::size_t*>(context),
+                                reservation_cap()) != 0;
+        },
+        &bytes);
 }
 
 // A refusal a release can end tries once more. A cap refusal that holds
@@ -1809,8 +1985,20 @@ Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes,
     std::size_t posted = 0;
     if (admit.shortfall != 0 && !reclaiming)
         posted = ManagerAccess::post_requests(m, p, admit, own);
-    m.trim(Mode::All);
-    admit = attempt(m, p, bytes);
+    struct Retry {
+        Manager& m;
+        Pool& p;
+        std::size_t bytes;
+        Admit& admit;
+    } retry{m, p, bytes, admit};
+    retry_with_caches(
+        bytes,
+        [](void* context) noexcept {
+            const Retry& r = *static_cast<Retry*>(context);
+            r.admit = attempt(r.m, r.p, r.bytes);
+            return r.admit.transient;
+        },
+        &retry);
     if (admit.status != Status::Ok && admit.shortfall != 0 && posted != 0)
         admit.status = Status::Pending;
     return admit;
@@ -1859,14 +2047,148 @@ void PoolInternals::own_inherited(Pool*& held, std::size_t bytes) noexcept {
 
 // Marks a release before its bytes go: a pass that finds them gone sees the
 // mark. @p waiters is the word the caller read.
+void PoolInternals::mark_release(std::uint32_t waiters) noexcept {
+    if ((waiters & ~FORKED) == 0) return;
+    g_released.store(true, std::memory_order_relaxed);
+    full_fence();
+}
+
+// The bytes stay in the tree, so only the cap gets room. @p all is what the
+// promise has.
+void PoolInternals::to_held(Pool*& promised, std::size_t all,
+                            std::size_t bytes) noexcept {
+    Manager& m = Manager::get();
+    const std::uint32_t waiters = m.waiters_.load(std::memory_order_relaxed);
+    const bool is_forked = (waiters & FORKED) != 0;
+    if (is_forked) own_inherited(promised, all);
+    mark_release(waiters);
+    if (is_forked) sub_own(bytes);
+    m.admitted_.fetch_sub(bytes, std::memory_order_relaxed);
+    ManagerAccess::wake(m);
+}
+
+void PoolInternals::give_back(Pool& p, std::size_t bytes) noexcept {
+    Manager& m = Manager::get();
+    mark_release(m.waiters_.load(std::memory_order_relaxed));
+    shrink(m, p, bytes);
+    ManagerAccess::mark_dirty(m);
+    ManagerAccess::wake(m);
+}
+
+HeldCharge& HeldCharge::operator=(HeldCharge&& other) noexcept {
+    if (this != &other) {
+        PoolAccess::give_back(*this, bytes_);
+        pool_ = std::exchange(other.pool_, nullptr);
+        bytes_ = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+}
+
+HeldCharge::~HeldCharge() { PoolAccess::give_back(*this, bytes_); }
+
+void PoolAccess::charge_held(HeldCharge& held, Pool& p,
+                             std::size_t bytes) noexcept {
+    if (bytes == 0) return;
+    if (held.bytes_ != 0 && held.pool_ != &p)
+        abort_with("dftracer-utils memory: a held charge met a second pool\n");
+    Manager& m = Manager::get();
+    // Only the width refuses here.
+    std::size_t n = std::min(bytes, MAX_RESERVED);
+    while (n != 0 &&
+           PoolInternals::grow(m, p, n, 0, PAST_BUDGET).status != Status::Ok)
+        n /= 2;
+    if (n == 0) return;
+    held.pool_ = &p;
+    held.bytes_ += n;
+    ManagerAccess::mark_dirty(m);
+}
+
+void PoolAccess::to_held(HeldCharge& held, Reservation& promise,
+                         std::size_t bytes) noexcept {
+    const std::size_t n = std::min(bytes, promise.bytes_);
+    if (n == 0) return;
+    Pool* p = untagged(promise.pool_);
+    if (held.bytes_ != 0 && held.pool_ != p)
+        abort_with("dftracer-utils memory: a held charge met a second pool\n");
+    PoolInternals::to_held(promise.pool_, promise.bytes_, n);
+    promise.bytes_ -= n;
+    held.pool_ = p;
+    held.bytes_ += n;
+}
+
+void PoolAccess::give_back(HeldCharge& held, std::size_t bytes) noexcept {
+    const std::size_t n = std::min(bytes, held.bytes_);
+    if (n == 0) return;
+    Pool& p = *held.pool_;
+    held.bytes_ -= n;
+    if (held.bytes_ == 0) held.pool_ = nullptr;
+    PoolInternals::give_back(p, n);
+}
+
+Admit PoolAccess::try_once(Reservation& r, std::size_t bytes,
+                           AdmitMode mode) noexcept {
+    if (r.pool_ == nullptr) return {Status::OverBudget, 0};
+    if (bytes == 0) return {Status::Ok, 0};
+    Manager& m = Manager::get();
+    Pool& p = *untagged(r.pool_);
+    const std::size_t cap = reservation_cap();
+    const Admit admit = PoolInternals::attempt(
+        m, p, bytes, cap, ManagerAccess::settings(m),
+        mode == AdmitMode::PastBudget ? PAST_BUDGET : 0, false);
+    if (admit.status != Status::Ok) {
+        ManagerAccess::wake(m);
+        return admit;
+    }
+    ManagerAccess::mark_dirty(m);
+    Reservation extra{PoolInternals::claim(m, &p, bytes), bytes, Status::Ok};
+    r.take_from(extra, bytes);
+    return admit;
+}
+
+std::size_t PoolAccess::free_room(AdmitMode mode) noexcept {
+    Manager& m = Manager::get();
+    const auto left = [](std::size_t limit, std::size_t used) {
+        return limit > used ? limit - used : 0;
+    };
+    const std::size_t beside_cap =
+        left(reservation_cap(),
+             add_sat(ManagerAccess::under_cap(m), ManagerAccess::admitted(m)));
+    if (mode == AdmitMode::PastBudget) return beside_cap;
+    return std::min(beside_cap,
+                    left(m.budget(), add_sat(ManagerAccess::counted_total(m),
+                                             m.root().reserved())));
+}
+
+std::size_t PoolAccess::ask_others(const Reservation& r, const Admit& refusal,
+                                   std::size_t whole, const ReclaimSlot& own,
+                                   std::size_t more_than) noexcept {
+    if (r.pool_ == nullptr) return 0;
+    Manager& m = Manager::get();
+    ManagerAccess::Request request;
+    request.whole = whole;
+    request.more_than = more_than;
+    request.refused_by = refusal.refused_by;
+    request.shortfall = refusal.shortfall;
+    request.is_of_cap = refusal.status == Status::OverCap;
+    if (request.is_of_cap) {
+        request.bound = BOUND_CAP;
+        const std::size_t cap = reservation_cap();
+        const std::size_t need = add_sat(
+            add_sat(ManagerAccess::under_cap(m), ManagerAccess::admitted(m)),
+            whole);
+        request.shortfall = need > cap ? need - cap : 0;
+    } else {
+        request.bound =
+            refusal.refused_by == ROOT_POOL_ID ? BOUND_BUDGET : BOUND_POOL;
+    }
+    return ManagerAccess::post(m, *untagged(r.pool_), request, own.entry_, 0);
+}
+
 [[gnu::noinline]] void PoolInternals::sub_marked(
     Manager& m, Pool* held, std::size_t bytes, std::uint32_t waiters) noexcept {
     const bool forked = (waiters & FORKED) != 0;
     if (forked) own_inherited(held, bytes);
-    if ((waiters & ~FORKED) != 0) {
-        g_released.store(true, std::memory_order_relaxed);
-        full_fence();
-    }
+    mark_release(waiters);
     if (forked) sub_own(bytes);
     uncharge(m, *untagged(held), bytes);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
@@ -1974,6 +2296,7 @@ void PoolInternals::unlock_after_fork() noexcept {
         ManagerAccess::repair_slots(*m);
         ManagerAccess::forget_waits(*m);
     }
+    forget_caches();
     for (auto& slot : g_fork_hooks) {
         void (*hook)() noexcept = slot.load(std::memory_order_acquire);
         if (hook != nullptr) hook();
@@ -2330,11 +2653,12 @@ Admit ManagerAccess::last_try(Manager& m, ReserveWait& w,
 #endif
     const std::size_t cap = reservation_cap();
     if (!read_settings(m, s)) return {Status::OverCap, 0, true};
-    const Admit last = PoolInternals::attempt(m, *w.pool_, w.bytes_, cap, s);
+    const Admit last = PoolInternals::attempt(
+        m, *w.pool_, w.bytes_, cap, s, PoolInternals::slack_of(*w.pool_, s));
     if (!last.transient || !cap_stalled(m, w)) return last;
     // The cap comes second, so bytes a higher cap let in show that cap.
-    if (fits_beside_backed(g_inherited.load(std::memory_order_relaxed),
-                           w.bytes_, cap) ||
+    if (ManagerAccess::fits_beside_backed(
+            m, g_inherited.load(std::memory_order_relaxed), w.bytes_, cap) ||
         reservation_cap() != cap)
         return last;
     return {Status::OverCap, 0};
@@ -2367,8 +2691,8 @@ void ManagerAccess::grant_pass(Manager& m, std::uint64_t self,
             continue;
         }
         Pool& p = *w->pool_;
-        Admit added =
-            PoolInternals::attempt(m, p, w->bytes_, reservation_cap(), s);
+        Admit added = PoolInternals::attempt(m, p, w->bytes_, reservation_cap(),
+                                             s, PoolInternals::slack_of(p, s));
         if (added.transient && cap_stalled(m, *w)) added = last_try(m, *w, s);
         if (added.status != Status::Ok &&
             (added.shortfall != 0 || added.transient)) {
@@ -2497,19 +2821,52 @@ std::uint16_t ManagerAccess::top_of(Manager& m, std::uint16_t id,
 std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
                                          const Admit& admit,
                                          const ReclaimEntry* own) noexcept {
-    const auto give_of = [](const ReclaimEntry& e) noexcept {
-        // Pairs with request(), answer() and detach(): who sees a request
-        // lowered sees the offer that was lowered before it.
-        const std::size_t asked = e.requested.load(std::memory_order_acquire);
-        const std::size_t have = e.reclaimable.load(std::memory_order_relaxed);
-        return have > asked ? have - asked : 0;
-    };
-    const auto shortfall = admit.shortfall;
-    const bool is_local = admit.refused_by != ROOT_POOL_ID;
-    const auto home = is_local ? admit.refused_by : top_of(m, caller.id_);
+    Request request;
+    request.shortfall = admit.shortfall;
+    request.refused_by = admit.refused_by;
+    request.is_of_cap = admit.status == Status::OverCap;
+    return post(m, caller, request, own,
+                own != nullptr ? std::min(offered(*own), admit.shortfall) : 0);
+}
+
+// What @p e offers and nobody asked for yet.
+std::size_t ManagerAccess::offered(const ReclaimEntry& e) noexcept {
+    // Pairs with request(), answer() and detach(): who sees a request
+    // lowered sees the offer that was lowered before it.
+    const std::size_t asked = e.requested.load(std::memory_order_acquire);
+    const std::size_t have = e.reclaimable.load(std::memory_order_relaxed);
+    return have > asked ? have - asked : 0;
+}
+
+// Whether each bound that refused @p askers has room now for the largest of
+// their requests, by the rules of a try. False when one named no size.
+bool ManagerAccess::has_room(Manager& m, const Askers& askers) noexcept {
+    const std::uint8_t bound = askers.bound;
+    if (bound == 0 || (bound & BOUND_ALWAYS) != 0) return false;
+    const auto whole = static_cast<std::size_t>(askers.whole);
+    if ((bound & BOUND_CAP) != 0) {
+        const std::size_t cap = reservation_cap();
+        if (cap != NO_CAP && !fits_beside_backed(m, admitted(m), whole, cap))
+            return false;
+    }
+    return PoolInternals::pool_verdict(m, slot(m, askers.pool), whole,
+                                       settings(m).budget, 0, bound)
+               .status == Status::Ok;
+}
+
+// @p posted is what the caller can count on without asking.
+std::size_t ManagerAccess::post(Manager& m, const Pool& caller,
+                                const Request& request, const ReclaimEntry* own,
+                                std::size_t posted) noexcept {
+    const std::size_t shortfall = request.shortfall;
+    // A size that the word cannot hold counts as none.
+    const bool has_size =
+        request.whole != 0 && request.whole <= Askers::WHOLE_MAX;
+    const Askers asker{has_size ? request.whole : 0, caller.id_,
+                       has_size ? request.bound : BOUND_ALWAYS};
+    const bool is_local = request.refused_by != ROOT_POOL_ID;
+    const auto home = is_local ? request.refused_by : top_of(m, caller.id_);
     std::uint64_t picked[RECLAIMER_SLOTS / 64] = {};
-    std::size_t posted =
-        own != nullptr ? std::min(give_of(*own), shortfall) : 0;
     for (std::size_t round = 0; round < MAX_POSTS && posted < shortfall;
          ++round) {
         std::size_t best = RECLAIMER_SLOTS;
@@ -2519,14 +2876,16 @@ std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
             if ((picked[i / 64] >> (i % 64)) & 1) continue;
             ReclaimEntry& e = m.reclaimers_[i];
             if (&e == own ||
-                e.state.load(std::memory_order_acquire) != ENTRY_ATTACHED) {
+                e.state.load(std::memory_order_acquire) != ENTRY_ATTACHED ||
+                (!request.is_of_cap &&
+                 !e.has_budget.load(std::memory_order_relaxed))) {
                 continue;
             }
-            const std::size_t give = give_of(e);
-            if (give == 0) continue;
+            const std::size_t give = offered(e);
+            if (give <= request.more_than) continue;
             const bool is_home =
                 top_of(m, e.pool_id.load(std::memory_order_relaxed),
-                       admit.refused_by) == home;
+                       request.refused_by) == home;
             if (is_local && !is_home) continue;
             if (best == RECLAIMER_SLOTS || (is_home && !best_home) ||
                 (is_home == best_home && give > best_give)) {
@@ -2538,8 +2897,14 @@ std::size_t ManagerAccess::post_requests(Manager& m, const Pool& caller,
         if (best == RECLAIMER_SLOTS) break;
         picked[best / 64] |= std::uint64_t{1} << (best % 64);
         std::size_t take = std::min(best_give, shortfall - posted);
-        m.reclaimers_[best].requested.fetch_add(take,
-                                                std::memory_order_relaxed);
+        ReclaimEntry& e = m.reclaimers_[best];
+        std::uint64_t before = e.askers.load(std::memory_order_relaxed);
+        while (!e.askers.compare_exchange_weak(
+            before, Askers::from(before).with(asker).word(),
+            std::memory_order_relaxed)) {
+        }
+        // The holder that sees the request sees its askers.
+        e.requested.fetch_add(take, std::memory_order_release);
         posted += take;
     }
     return posted;
@@ -2603,7 +2968,38 @@ void ReclaimSlot::set_reclaimable(std::size_t bytes) noexcept {
 
 std::size_t ReclaimSlot::take_request() noexcept {
     if (entry_ == nullptr) return 0;
-    return entry_->requested.exchange(0, std::memory_order_relaxed);
+    const std::uint64_t askers = entry_->askers.load(std::memory_order_relaxed);
+    const std::size_t asked =
+        entry_->requested.exchange(0, std::memory_order_relaxed);
+    if (asked != 0) forget(askers);
+    return asked;
+}
+
+// The askers of @p known have their answer. One that came since then stays.
+void ReclaimSlot::forget(std::uint64_t known) noexcept {
+    entry_->askers.compare_exchange_strong(known, 0, std::memory_order_relaxed);
+}
+
+std::size_t ReclaimSlot::valid_request(std::size_t most) noexcept {
+    while (true) {
+        std::size_t asked = request(most);
+        if (asked == 0) return 0;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t askers =
+            entry_->askers.load(std::memory_order_relaxed);
+        if (!ManagerAccess::has_room(Manager::get(), Askers::from(askers)))
+            return asked;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::RequestChecked);
+#endif
+        // Only what the check read goes. A request that came since then has a
+        // check of its own.
+        if (entry_->requested.compare_exchange_strong(
+                asked, 0, std::memory_order_relaxed)) {
+            forget(askers);
+            return 0;
+        }
+    }
 }
 
 std::size_t ReclaimSlot::request(std::size_t most) noexcept {
@@ -2618,12 +3014,14 @@ std::size_t ReclaimSlot::request(std::size_t most) noexcept {
 
 void ReclaimSlot::answer(std::size_t bytes) noexcept {
     if (entry_ == nullptr || bytes == 0) return;
+    const std::uint64_t askers = entry_->askers.load(std::memory_order_relaxed);
     std::size_t asked = entry_->requested.load(std::memory_order_relaxed);
     while (asked != 0 &&
            !entry_->requested.compare_exchange_weak(
                asked, asked - std::min(asked, bytes), std::memory_order_release,
                std::memory_order_relaxed)) {
     }
+    if (asked != 0 && asked <= bytes) forget(askers);
 }
 
 ReclaimGuard ReclaimSlot::begin_reclaim() noexcept {
@@ -2637,6 +3035,7 @@ void ReclaimSlot::detach() noexcept {
     if (entry_->generation.load(std::memory_order_relaxed) == generation_) {
         entry_->reclaimable.store(0, std::memory_order_relaxed);
         entry_->requested.store(0, std::memory_order_release);
+        entry_->askers.store(0, std::memory_order_relaxed);
         entry_->generation.fetch_add(1, std::memory_order_relaxed);
         entry_->state.store(ENTRY_FREE, std::memory_order_release);
     }
@@ -2742,6 +3141,29 @@ void ExternalSlot::detach() noexcept {
     Manager& m = Manager::get();
     ManagerAccess::mark_dirty(m);
     ManagerAccess::wake(m);
+}
+
+CacheSlot attach_cache(GiveCache give, void* context) noexcept {
+    // The manager brings the fork hook that clears the table.
+    Manager::get();
+    const CacheTable table;
+    for (std::size_t i = 0; i < CACHE_SLOTS; ++i) {
+        if (g_cache_entries[i].give != nullptr) continue;
+        g_cache_entries[i] = CacheEntry{give, context, ++g_cache_ids};
+        g_cache_count.fetch_add(1, std::memory_order_release);
+        return CacheSlot{i, g_cache_ids};
+    }
+    return CacheSlot{0, 0};
+}
+
+CacheSlot::~CacheSlot() {
+    if (id_ == 0) return;
+    const CacheTable table;
+    CacheEntry& e = g_cache_entries[index_];
+    // Another id is a cache of a forked child in a slot of the parent.
+    if (e.id != id_) return;
+    e = CacheEntry{};
+    g_cache_count.fetch_sub(1, std::memory_order_release);
 }
 
 std::vector<ExternalStats> external_stats() {
@@ -2991,7 +3413,7 @@ void Pool::sub_exported(std::size_t bytes) noexcept {
                         std::memory_order_relaxed);
 }
 
-ReclaimSlot Pool::attach(Reclaimer& reclaimer) {
+ReclaimSlot Pool::attach(Reclaimer& reclaimer, bool has_budget) {
     std::size_t first = reclaimer.reclaimable();
     Manager& m = Manager::get();
     ReclaimEntry* e = ManagerAccess::claim_reclaimer(m);
@@ -3000,6 +3422,8 @@ ReclaimSlot Pool::attach(Reclaimer& reclaimer) {
     e->pool_id.store(id_, std::memory_order_relaxed);
     e->reclaimable.store(first, std::memory_order_relaxed);
     e->requested.store(0, std::memory_order_relaxed);
+    e->askers.store(0, std::memory_order_relaxed);
+    e->has_budget.store(has_budget, std::memory_order_relaxed);
     std::uint32_t generation = e->generation.load(std::memory_order_relaxed);
     e->state.store(ENTRY_ATTACHED, std::memory_order_release);
     return ReclaimSlot{e, this, generation, Status::Ok};

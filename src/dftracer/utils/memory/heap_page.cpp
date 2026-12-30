@@ -154,6 +154,21 @@ struct Chain {
     void* tail;
 };
 
+// Who may touch a heap besides its inbox and its attribution cache.
+enum class Lending : std::uint8_t {
+    // The thread that holds the heap.
+    Own,
+    // Any thread that takes it to Trimming: the owner sleeps.
+    Lent,
+    // The thread that trims it.
+    Trimming,
+    // That thread, which gives it back to the owner: the owner woke. With no
+    // trim it is the owner, for the moment of its take back.
+    Wanted,
+    // No one. A fork copied it in the middle of a trim or a take back.
+    Lost,
+};
+
 struct Heap {
     PageDesc* avail[CLASS_COUNT];
     SpanHeader* spans;
@@ -164,6 +179,9 @@ struct Heap {
     std::uint64_t relief_next;
     std::uint32_t remote_count;
     std::uint32_t chain_count;
+    // Trims of the lent heap that ended.
+    std::atomic<std::uint32_t> lent_trims;
+    std::atomic<Lending> lending;
     bool retiring;
     Chain chains[REMOTE_BUFFER];
     AttribCache attrib;
@@ -557,6 +575,16 @@ bool charge_cap(std::size_t bytes, const Limit& limit,
     return true;
 }
 
+// A trimmer can hold the heap of a thread between lend and take back, so an
+// allocation or a free there would race it.
+void check_not_lent([[maybe_unused]] const Heap* h) noexcept {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    if (h != nullptr &&
+        h->lending.load(std::memory_order_relaxed) != Lending::Own)
+        abort_with("dftracer-utils memory: a thread used its lent heap\n");
+#endif
+}
+
 std::uint64_t pack_heap(Heap* h, std::uint64_t tag) noexcept {
     return (tag << HEAP_TAG_SHIFT) | (addr(h) >> HEAP_ADDR_SHIFT);
 }
@@ -748,8 +776,9 @@ void thread_exit(void* arg) {
 }
 
 // Blocks in the remote buffers of threads that did not survive the fork are
-// lost, as are cache entries such a thread had popped and not pushed back. They
-// stay mapped and counted in the child.
+// lost, as are cache entries such a thread had popped and not pushed back and
+// lent heaps in a trim or a take back. They stay mapped and counted in the
+// child.
 void after_fork_child() noexcept {
     Heap* own = t_heap;
     g_free_heaps.store(0, std::memory_order_relaxed);
@@ -764,6 +793,12 @@ void after_fork_child() noexcept {
     for (Heap* h = g_all_heaps.load(std::memory_order_acquire); h != nullptr;
          h = h->all_next) {
         if (h == own) continue;
+        const Lending lending = h->lending.load(std::memory_order_relaxed);
+        if (lending != Lending::Own && lending != Lending::Lent) {
+            h->lending.store(Lending::Lost, std::memory_order_relaxed);
+            continue;
+        }
+        h->lending.store(Lending::Own, std::memory_order_relaxed);
         h->remote_count = 0;
         h->chain_count = 0;
         push_free_heap(h);
@@ -1295,6 +1330,45 @@ bool run_cacheable(const SpanHeader* s) noexcept {
            s->map_bytes == HEAP_PAGE_SIZE + s->usable;
 }
 
+void trim_lent_heap(Heap& h, std::uint64_t now) noexcept {
+    // Read first: a swap would take the cache line of a running owner.
+    Lending seen = h.lending.load(std::memory_order_relaxed);
+    if (seen != Lending::Lent ||
+        !h.lending.compare_exchange_strong(seen, Lending::Trimming,
+                                           std::memory_order_acquire,
+                                           std::memory_order_relaxed))
+        return;
+    drain_inbox(h);
+    purge_heap(h, now, 0, UNLIMITED);
+    seen = Lending::Trimming;
+    if (!h.lending.compare_exchange_strong(seen, Lending::Lent,
+                                           std::memory_order_release,
+                                           std::memory_order_relaxed) &&
+        seen == Lending::Wanted)
+        h.lending.store(Lending::Own, std::memory_order_release);
+    // Last, so who waited for this trim can start one of its own.
+    h.lent_trims.fetch_add(1, std::memory_order_release);
+}
+
+// Waits out one trim of @p h by another thread. The count ends the wait when
+// the next trim of the same heap has started.
+void await_lent_trim(const Heap& h) noexcept {
+    const std::uint32_t trims = h.lent_trims.load(std::memory_order_acquire);
+    const auto is_trimmed = [&] {
+        const Lending now = h.lending.load(std::memory_order_acquire);
+        return (now == Lending::Trimming || now == Lending::Wanted) &&
+               h.lent_trims.load(std::memory_order_acquire) == trims;
+    };
+    if (!is_trimmed()) return;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::TrimWait);
+#endif
+    while (is_trimmed()) ::sched_yield();
+}
+
+// Trims the heaps of ended threads and of sleeping ones. On return the room
+// that another thread was just taking from a lent heap is back too. Call it
+// inside one GivingBack.
 void trim_dormant_heaps(std::uint64_t now) noexcept {
     Heap* held = nullptr;
     for (std::size_t n = page_heap_count(); n > 0; --n) {
@@ -1309,6 +1383,20 @@ void trim_dormant_heaps(std::uint64_t now) noexcept {
         purge_heap(*held, now, 0, UNLIMITED);
         push_free_heap(held);
         held = next;
+    }
+    Heap* const all = g_all_heaps.load(std::memory_order_acquire);
+    for (Heap* h = all; h != nullptr; h = h->all_next) trim_lent_heap(*h, now);
+    // A call from inside a purge could wait for its own thread.
+    if (t_giving > 1) return;
+    for (Heap* h = all; h != nullptr; h = h->all_next) {
+        const bool has_frees =
+            h->inbox.load(std::memory_order_relaxed) != nullptr;
+        await_lent_trim(*h);
+        if (!has_frees) continue;
+        // They came after the drain of the trim that made this one wait.
+        // Another thread can win the next trim too.
+        trim_lent_heap(*h, now);
+        await_lent_trim(*h);
     }
 }
 
@@ -1438,9 +1526,9 @@ bool before_map(std::size_t bytes, BackCharge& charge) {
 }
 
 // Repeats a fatal request that the cap refused while other threads can give
-// room back: only its own thread may purge a heap, and does as it frees or
-// parks. Null when none can or the time is up. A thread that gives back pages
-// itself never waits, so no two wait for each other.
+// room back: a running thread purges its heap as it frees or parks, and a
+// sleeping one lends it. Null when none can or the time is up. A thread that
+// gives back pages itself never waits, so no two wait for each other.
 template <class Attempt>
 [[gnu::noinline]] std::invoke_result_t<Attempt&> retry_with_idle_room(
     std::size_t bytes, Attempt attempt) {
@@ -1450,12 +1538,13 @@ template <class Attempt>
         return got;
     const CapSnapshot snapshot(last_refused_cap());
     g_room_asks.fetch_add(1, std::memory_order_relaxed);
-    {
-        // The caches stay: an attempt purges what it needs of them.
+    // The caches stay: an attempt purges what it needs of them.
+    const auto trim_heaps = [] {
         const GivingBack giving;
         trim_own_heap(now_ms());
         trim_dormant_heaps(now_ms());
-    }
+    };
+    trim_heaps();
     RoomWait wait;
     while (true) {
         const std::uint64_t given = t_given;
@@ -1480,7 +1569,7 @@ template <class Attempt>
             owned <= own)
             break;
         if (!wait.next()) break;
-        trim_own_heap(now_ms());
+        trim_heaps();
     }
     g_room_asks.fetch_sub(1, std::memory_order_relaxed);
     return got;
@@ -1894,6 +1983,7 @@ void free_standard(Heap* me, SpanHeader* s, void* p,
 void release(void* p, std::size_t size, bool sized) noexcept {
     if (p == nullptr) return;
     Heap* me = t_heap;
+    check_not_lent(me);
     if (me == nullptr) [[unlikely]] {
         const Fallible<true> fallible;
         me = attach_heap();
@@ -2026,6 +2116,7 @@ void* allocate_in(std::size_t size, std::size_t align) {
     Heap* hp = t_heap;
     if (hp == nullptr) [[unlikely]]
         return allocate_cold<Fatal, false>(size, align, 0);
+    check_not_lent(hp);
     return allocate_on<Fatal>(*hp, size, align);
 }
 
@@ -2036,6 +2127,7 @@ void* allocate_in_to(std::size_t size, std::size_t align, std::uint16_t pool) {
     Heap* hp = t_heap;
     if (hp == nullptr) [[unlikely]]
         return allocate_cold<Fatal, true>(size, align, pool);
+    check_not_lent(hp);
     return allocate_on_to<Fatal>(*hp, size, align, pool);
 }
 
@@ -2070,13 +2162,53 @@ void page_deallocate(void* p, std::size_t size) noexcept {
 }
 
 void page_trim_thread() noexcept {
+    check_not_lent(t_heap);
     const GivingBack giving;
     const std::uint64_t now = now_ms();
     trim_own_heap(now);
     decay_live_caches(now, decay_ms(), UNLIMITED);
 }
 
+bool page_lend_heap() noexcept {
+    Heap* h = t_heap;
+    if (h == nullptr ||
+        h->lending.load(std::memory_order_relaxed) != Lending::Own)
+        return false;
+    // The inbox waits for a trim: a drain can purge, and the caller can hold a
+    // lock here.
+    flush_remote(*h);
+    h->lending.store(Lending::Lent, std::memory_order_release);
+    return true;
+}
+
+void page_take_back_heap() noexcept {
+    std::atomic<Lending>& lending = t_heap->lending;
+    if (lending.exchange(Lending::Wanted, std::memory_order_acquire) !=
+        Lending::Trimming) {
+        lending.store(Lending::Own, std::memory_order_release);
+        return;
+    }
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::HeapWanted);
+#endif
+    while (lending.load(std::memory_order_acquire) != Lending::Own)
+        ::sched_yield();
+}
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+std::size_t page_lent_heaps() noexcept {
+    std::size_t count = 0;
+    for (Heap* h = g_all_heaps.load(std::memory_order_acquire); h != nullptr;
+         h = h->all_next) {
+        if (h->lending.load(std::memory_order_acquire) == Lending::Lent)
+            ++count;
+    }
+    return count;
+}
+#endif
+
 void page_trim(Mode mode) noexcept {
+    check_not_lent(t_heap);
     const GivingBack giving;
     std::uint64_t now = now_ms();
     if (mode == Mode::All) {

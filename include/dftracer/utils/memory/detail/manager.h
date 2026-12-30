@@ -11,6 +11,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace dftracer::utils::memory::detail {
@@ -24,6 +25,7 @@ struct AttribCache;
 
 inline constexpr std::size_t RECLAIMER_SLOTS = 4096;
 inline constexpr std::size_t EXTERNAL_SLOTS = 256;
+inline constexpr std::size_t CACHE_SLOTS = 32;
 
 /// The coarsest step a child pool's reserved total is rounded up to before
 /// its parent is charged.
@@ -118,6 +120,52 @@ class ReserveWait {
     Status refusal_ = Status::OverCap;
 };
 
+/// The bounds a reservation meets.
+enum class AdmitMode : std::uint8_t {
+    Budget,
+    /// The hard cap alone refuses. Pools and the root take any size.
+    PastBudget,
+};
+
+/// The verdict on one try of a reservation.
+struct Admit {
+    Status status;
+    std::size_t shortfall;
+    /// An OverCap the pool tree would admit: other requests hold the cap room,
+    /// and a release gives it back.
+    bool transient = false;
+    /// The id of the pool that refused, zero for the root.
+    std::uint16_t refused_by = 0;
+};
+
+/**
+ * @brief Bytes in memory that a pool and the pools above it count.
+ *
+ * No bound refuses them and the hard cap does not meet them, as the backed
+ * bytes have them already. Released on destruction. Not thread safe. Its pool
+ * may close before it.
+ */
+class HeldCharge {
+   public:
+    HeldCharge() noexcept = default;
+    HeldCharge(HeldCharge&& other) noexcept
+        : pool_(std::exchange(other.pool_, nullptr)),
+          bytes_(std::exchange(other.bytes_, 0)) {}
+    HeldCharge& operator=(HeldCharge&& other) noexcept;
+    HeldCharge(const HeldCharge&) = delete;
+    HeldCharge& operator=(const HeldCharge&) = delete;
+    ~HeldCharge();
+
+    std::size_t bytes() const noexcept { return bytes_; }
+
+   private:
+    friend struct PoolAccess;
+
+    // Null with no bytes.
+    Pool* pool_ = nullptr;
+    std::size_t bytes_ = 0;
+};
+
 /**
  * @brief A holder that can give bytes back: a cursor, an arena, a cache.
  *
@@ -189,6 +237,11 @@ class ReclaimSlot {
     /// asked until @ref answer. Call it after @ref set_reclaimable.
     std::size_t request(std::size_t most) noexcept;
 
+    /// As @ref request, and zero when the bounds that refused every asker have
+    /// room now for the largest request: what was asked is dropped then, but
+    /// for a request that comes meanwhile.
+    std::size_t valid_request(std::size_t most) noexcept;
+
     /// Tell the manager that the holder gave back @p bytes, so that much of
     /// what was asked for is answered. Call it after the @ref set_reclaimable
     /// that takes these bytes off the offer.
@@ -201,12 +254,14 @@ class ReclaimSlot {
 
    private:
     friend class memory::Pool;
+    friend struct PoolAccess;
     ReclaimSlot(ReclaimEntry* entry, Pool* pool, std::uint32_t generation,
                 Status status) noexcept
         : entry_(entry),
           pool_(pool),
           generation_(generation),
           status_(status) {}
+    void forget(std::uint64_t known) noexcept;
 
     ReclaimEntry* entry_ = nullptr;
     Pool* pool_ = nullptr;
@@ -260,6 +315,63 @@ class ExternalSlot {
  * taken.
  */
 ExternalSlot attach_external(std::string_view name);
+
+/**
+ * @brief Lets go of about @p want bytes that the cache @p context can make
+ * again and returns how many it let go.
+ *
+ * Runs on the thread of a refused request. It takes only a lock that is free,
+ * allocates nothing, drops only what nobody else holds, and does not reserve,
+ * attach or detach.
+ */
+using GiveCache = std::size_t (*)(void* context, std::size_t want) noexcept;
+
+/**
+ * @brief A cache in the table that a request refused by the hard cap empties.
+ *
+ * Declare it as the last member: its end waits for a give in progress. A give
+ * can run during the body of the cache's own constructor and destructor, so
+ * leave both empty and do that work in members declared before the slot. In a
+ * forked child the caches of the parent are in no table. A thread that holds a
+ * lock of the cache must not reserve.
+ */
+class CacheSlot {
+   public:
+    CacheSlot(const CacheSlot&) = delete;
+    CacheSlot& operator=(const CacheSlot&) = delete;
+    ~CacheSlot();
+
+    /// False when all CACHE_SLOTS were taken: the cache then keeps its bytes.
+    explicit operator bool() const noexcept { return id_ != 0; }
+
+   private:
+    friend CacheSlot attach_cache(GiveCache give, void* context) noexcept;
+    CacheSlot(std::size_t index, std::uint64_t id) noexcept
+        : index_(index), id_(id) {}
+
+    std::size_t index_;
+    std::uint64_t id_;
+};
+
+CacheSlot attach_cache(GiveCache give, void* context) noexcept;
+
+/// Tries a request once. True when only the hard cap refuses it.
+using CapTry = bool (*)(void* context) noexcept;
+
+/**
+ * @brief Try again a request for @p bytes that the hard cap refused, and take
+ * room from the caches when it is refused again.
+ *
+ * One thread at a time takes from the caches. False when the cap still refuses.
+ * Call it with no pool lock and no lock of a cache held.
+ */
+bool retry_with_caches(std::size_t bytes, CapTry is_refused,
+                       void* context) noexcept;
+
+/// Whether @p bytes more fit the hard cap. When they do not, gives freed memory
+/// back, then takes from the caches until they do. The room is not kept for the
+/// caller. As retry_with_caches().
+bool make_cap_room(std::size_t bytes) noexcept;
 
 struct PoolStats {
     std::uint16_t id;

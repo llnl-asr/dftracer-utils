@@ -1444,7 +1444,7 @@ TEST_CASE("an in-memory slice counts nothing for a column a take copies") {
 
 TEST_CASE("a capped in-memory scan asks room for its slices") {
     // Each of many short columns slices into a new series. Their room is
-    // asked first, so a pool too small for it refuses the morsel.
+    // asked first, so a cap too small for it refuses the morsel.
     constexpr std::int64_t ROWS = 64;
     constexpr std::size_t COLUMNS = 4096;
     constexpr std::int64_t TAKE = 37;
@@ -1465,16 +1465,11 @@ TEST_CASE("a capped in-memory scan asks room for its slices") {
     for (const Series& c : frame->columns)
         need += lazy_internal::slice_repack_bytes(*c.handle(), 0, TAKE);
     REQUIRE(need > COLUMNS * sizeof(dftu_series));
-    // The rows of the first morsel, or -1 on a refusal. The morsel dies
-    // before its pool.
+    // The rows of the first morsel, or -1 on a refusal.
     const auto scan_under = [&](std::size_t room) -> std::int64_t {
-        auto pool = memory::detail::current_pool().child(
-            "scan", memory::PoolKind::Scratch, memory::Limits{room});
-        REQUIRE(pool);
         lazy_internal::InMemoryCursor cursor{
             dstd::SharedPtr<const DataFrame>(frame)};
-        const CapGuard cap(heap_base() + (std::size_t{512} << 20));
-        memory::detail::Scope scope{*pool};
+        const CapGuard cap(cap_for(heap_base() + room));
         auto read = dftu_utils_test::run_here(cursor.next(TAKE));
         if (!read) {
             CHECK(read.error().condition() == dstd::Condition::OutOfMemory);
@@ -1932,7 +1927,10 @@ TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
 
 TEST_CASE(
     "a final sort merge halves a batch when its full row indexes refuse") {
-    constexpr std::int64_t ROWS = 131072;
+    // The rows take more room than one block of them, so they spill where the
+    // block is refused.
+    constexpr std::int64_t BLOCK = 131072;
+    constexpr std::int64_t ROWS = 4 * BLOCK;
     constexpr std::int64_t BATCH = 4096;
     constexpr std::size_t MIB = std::size_t{1} << 20;
     spill::Spool input(4 * MIB);
@@ -1945,26 +1943,28 @@ TEST_CASE(
         REQUIRE(input.add(std::move(cols), BATCH));
     }
     bool halved = false;
+    // The budget counts for a block too, so only the cap may make it smaller.
     for (std::size_t room = 8 * MIB; room <= 80 * MIB && !halved; room += MIB) {
         auto reader = input.reader();
         REQUIRE(reader);
-        auto cursor = lazy_internal::make_sort_merge(
-            std::move(*reader), {"key"}, {"key"}, {false}, MIB);
+        auto cursor =
+            lazy_internal::make_sort_merge(std::move(*reader), {"key"}, {"key"},
+                                           {false}, std::size_t{1} << 40);
         REQUIRE(cursor);
-        const CapGuard cap(heap_base() + room);
-        auto first = default_runtime().submit((*cursor)->next(ROWS)).get();
+        const CapGuard cap(cap_for(heap_base() + room));
+        auto first = default_runtime().submit((*cursor)->next(BLOCK)).get();
         if (!first) {
             CHECK(first.error().condition() == dstd::Condition::OutOfMemory);
             continue;
         }
         REQUIRE(*first);
-        halved = (**first).rows == ROWS / 2;
+        halved = (**first).rows == BLOCK / 2;
         if (halved) {
             CHECK((**first).columns.front().data<std::int64_t>()[0] == 1);
             // The first block still takes room, so a later one can be smaller.
-            std::int64_t rows = ROWS / 2;
+            std::int64_t rows = BLOCK / 2;
             while (rows < ROWS) {
-                auto pulling = (*cursor)->next(ROWS);
+                auto pulling = (*cursor)->next(BLOCK);
                 auto more = default_runtime().submit(std::move(pulling)).get();
                 REQUIRE(more);
                 REQUIRE(*more);

@@ -74,6 +74,10 @@ SpillDirs named_spill_dirs(dstd::StringView env);
 /// Those of spill_dir(). The first call that sees a named one also makes it,
 /// and warns when it cannot be used.
 dstd::Result<SpillDirs> spill_dirs();
+/// Whether a new spill file can leave memory: DFTRACER_UTILS_SPILL_DIR names
+/// the directories, or one that is found is not RAM-backed. Reads the file
+/// systems, so keep the answer.
+bool has_spill_disk();
 
 /// One disk of this process, shared by the spill directories on it.
 struct SpillDisk {

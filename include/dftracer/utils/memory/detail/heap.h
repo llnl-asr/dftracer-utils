@@ -18,9 +18,10 @@ namespace dftracer::utils::memory::detail {
 enum class Mode : std::uint8_t {
     /// Purge only memory idle for longer than the decay time.
     Decayed,
-    /// Purge all idle memory of the shared cache, the calling thread's heap and
-    /// heaps no thread holds. Heaps of other running threads are not reached.
-    /// Their owner purges them at its slow paths or when it exits.
+    /// Purge all idle memory of the shared cache, the calling thread's heap,
+    /// heaps no thread holds and those a sleeping thread lends (@ref LentHeap).
+    /// Heaps of other threads are not reached. Their owner purges them at its
+    /// slow paths or when it exits.
     All,
 };
 
@@ -150,10 +151,30 @@ void set_fallible_reserve_max(std::size_t bytes) noexcept;
 /**
  * @brief Give back every idle page of the calling thread's heap at once.
  *
- * For a thread about to sit idle: no other thread may purge its heap, so
- * without this its freed pages stay backed until it runs again or exits.
+ * For a thread about to sit idle: no other thread may purge its heap unless it
+ * is lent, so without this its freed pages can stay backed until it runs again
+ * or exits.
  */
 void trim_thread() noexcept;
+
+/**
+ * @brief Lends the calling thread's heap while the thread sleeps, so a trim()
+ * or a refused request of another thread can take its idle pages.
+ *
+ * Put it around the sleep only: the thread must not allocate, free or trim
+ * until the destructor. That can wait for a trim, so hold no lock there. Inside
+ * another one or with no page heap it does nothing.
+ */
+class LentHeap {
+   public:
+    explicit LentHeap(bool should_lend = true) noexcept;
+    ~LentHeap();
+    LentHeap(const LentHeap&) = delete;
+    LentHeap& operator=(const LentHeap&) = delete;
+
+   private:
+    bool has_lent_;
+};
 
 /**
  * @brief Give the calling thread's system heap credit back to the counters.

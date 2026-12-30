@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/env.h>
+#include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/common/sharded_mutex.h>
 #include <dftracer/utils/common/symbolize.h>
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/monitor.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
@@ -17,13 +22,20 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <mutex>
+#include <tuple>
+#include <utility>
 
 namespace dftracer::utils::coro::detail {
 
@@ -33,15 +45,48 @@ enum class Mode { Off, Summary, Tree, Trace, Deep };
 
 using Clock = std::chrono::steady_clock;
 
+constexpr std::size_t CSV_BUFFER_BYTES = 64 * 1024;
+
+// A coroutine that the monitor follows. The frame address can come again, so
+// the id tells whether it is still that one.
+struct Tracked {
+    long long id = -1;
+    const void* frame = nullptr;
+};
+
+// One turn of a thread between two resumes. A coroutine that ends in another
+// one than it began in has waited.
+struct Turn {
+    const void* thread = nullptr;
+    std::uint64_t count = 0;
+    bool operator==(const Turn&) const = default;
+};
+
 // A coroutine still running, tracked by frame address. Zero strings on the hot
 // path: only the resume-function pointer is kept, symbolized later at render.
 struct Live {
     long long id;
-    long long parent;
+    Tracked parent;
     const void* resume_fn;
     Clock::time_point start;
     CoroutineOrigin kind;
     int spawn_tid;  // worker that first registered it
+    Turn begin;
+    // A queue has seen it.
+    bool queued;
+    // False for a co_await'd task that no queue has seen and that has no
+    // reported child. When it ends like that and never waited, only deep mode
+    // reports it.
+    bool reported;
+    // The coroutine whose co_await runs it. Another than the parent can read a
+    // generator.
+    Tracked awaiter;
+    // A co_await runs it, and await_end comes.
+    bool awaited;
+    // A generator that waited in an earlier read.
+    bool waited;
+    // It ended, and stays until await_end names its awaiter as current.
+    bool ended;
 };
 
 // A finished coroutine, kept for the end-of-run report.
@@ -52,7 +97,7 @@ struct Done {
     long long wall_us;
     CoroutineOrigin kind;
     int spawn_tid;   // worker that registered it
-    int finish_tid;  // worker of the final resume (-1 if never finished)
+    int finish_tid;  // worker of the final resume (-1 if not seen to end)
 };
 
 // Per-shard state: the live coroutine set plus the finished records collected
@@ -60,28 +105,101 @@ struct Done {
 // (erase live + append done) takes a single lock, not two.
 using LiveMap = dstd::HashMap<const void*, Live, dstd::PtrHash>;
 
-// The map is made on first use and freed after the report, because an empty
+// The name of each resume function that was looked up.
+using NameMap = dstd::HashMap<const void*, dstd::String, dstd::PtrHash>;
+
+// The report frees both parts. The map is made on first use, because an empty
 // table already holds a bucket and the registry is never destroyed.
 struct ShardData {
     dstd::UniquePtr<LiveMap> live;
     dstd::Vector<Done> done;
+    // Set by the report. Workers of a runtime that nothing shut down go on.
+    bool closed = false;
 };
 
 struct Registry {
     common::ShardedMutex<ShardData, 64> shards;
     std::atomic<long long> next_id{0};
     Mode mode = Mode::Off;
-    dstd::ScopedFile csv;
-    long long min_us = 0;  // hide coroutines shorter than this in the report
+    bool writes_rows = false;  // a line or a CSV row for each coroutine
+    std::mutex rows_mutex;     // guards names and what follows for the CSV
+    // Null when no rows are written and after the report.
+    dstd::UniquePtr<NameMap> names;
+    // No FILE, whose buffer and lock a forked child would meet at its exit.
+    dstd::ScopedFd csv;
+    dstd::String csv_text;  // rows to write
+    int csv_errno = 0;      // the write that failed, after which none follows
+    std::uint64_t min_us = 0;  // hide coroutines shorter than this
+    // Coroutines in a `done` list whose row a worker has yet to write. Raised
+    // under the shard lock, so the report sees each one that it collects.
+    std::atomic<std::size_t> rows_due{0};
 };
 
 Registry& registry() { return dstd::Singleton<Registry>::get(); }
 
+CoroutineHooks g_hooks;
+
+// This process installed the monitor and writes its report.
+std::atomic<bool> g_watches{false};
+// The environment was read. A child of a fork before that reads it itself.
+std::atomic<bool> g_started{false};
+
+// Held while the monitor starts, while it closes the CSV and by a fork, so no
+// child meets one of them half done. Taken before rows_mutex.
+std::mutex g_fork_gate;
+int g_csv_fd = -1;  // guarded by g_fork_gate
+
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void lock_for_fork() noexcept {
+    g_fork_gate.lock();
+}
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_after_fork() noexcept {
+    g_fork_gate.unlock();
+}
+
+// The report belongs to the parent. Threads that the child does not have can
+// hold each lock of the registry, so nothing reads it here or later.
+DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void stop_in_child() noexcept {
+    if (g_watches.exchange(false, std::memory_order_relaxed) &&
+        coroutine_hooks() == &g_hooks)
+        set_coroutine_hooks(nullptr);
+    if (g_csv_fd >= 0) {
+        ::close(g_csv_fd);
+        g_csv_fd = -1;
+    }
+    g_fork_gate.unlock();
+}
+
+// At load, so no fork meets a half-made registration.
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
+    (install_monitor_fork_hooks(), true);
+
 std::size_t shard_key(const void* handle) { return dstd::PtrHash{}(handle); }
 
-// The coroutine currently resuming on this worker thread (its monitor id), so
-// work it enqueues attributes as a child. -1 = none/untracked.
-thread_local long long t_current = -1;
+// The coroutine that runs on this thread, so work it enqueues or awaits
+// attributes as a child.
+thread_local Tracked t_current;
+
+thread_local std::uint64_t t_turns = 0;  // the last turn that began
+thread_local std::uint64_t t_turn = 0;   // the turn that runs
+
+Turn this_turn() { return {&t_turns, t_turn}; }
+
+// What each slice and each co_await that runs on this thread interrupted.
+struct Interrupted {
+    Tracked current;
+    std::uint64_t turn;
+};
+thread_local dstd::Vector<Interrupted> t_interrupted;
+
+void interrupt() { t_interrupted.push_back({t_current, t_turn}); }
+
+void go_back() {
+    // The hooks came while a slice ran.
+    if (t_interrupted.empty()) return;
+    t_current = t_interrupted.back().current;
+    t_turn = t_interrupted.back().turn;
+    t_interrupted.pop_back();
+}
 
 Mode parse_mode() {
     const auto v = common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR");
@@ -98,9 +216,7 @@ Mode parse_mode() {
 }
 
 // Resolve each resume_fn once; many coroutine instances share one function.
-dstd::String label(
-    const void* fn,
-    dstd::HashMap<const void*, dstd::String, dstd::PtrHash>& cache) {
+dstd::String label(const void* fn, NameMap& cache) {
     auto it = cache.find(fn);
     if (it != cache.end()) return it->second;
     return cache.emplace(fn, common::symbolize_function(fn)).first->second;
@@ -131,7 +247,7 @@ dstd::String thread_str(int spawn_tid, int finish_tid) {
 }
 
 void render_table(dstd::Span<const Done> recs) {
-    dstd::HashMap<const void*, dstd::String, dstd::PtrHash> cache;
+    NameMap cache;
     struct Agg {
         long long count = 0, total = 0, min = 0, max = 0;
     };
@@ -150,7 +266,8 @@ void render_table(dstd::Span<const Done> recs) {
     }
     dstd::Vector<dstd::Pair<dstd::String, Agg>> rows(by.begin(), by.end());
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
-        return a.second.total > b.second.total;
+        return std::tie(b.second.total, a.first) <
+               std::tie(a.second.total, b.first);
     });
     std::fprintf(stderr, "\n=== dftracer-utils monitor summary ===\n");
     std::fprintf(stderr, "%8s %12s %10s %10s %10s  %s\n", "count", "total(ms)",
@@ -165,71 +282,154 @@ void render_table(dstd::Span<const Done> recs) {
     }
 }
 
-void render_tree_node(
-    dstd::Span<const Done> recs,
-    const dstd::HashMap<long long, dstd::Vector<std::size_t>>& children,
-    dstd::HashMap<const void*, dstd::String, dstd::PtrHash>& cache,
-    std::size_t idx, int depth) {
-    const Done& d = recs[idx];
-    std::fprintf(stderr, "%*s[%s] %s%s [%.3f ms]\n", depth * 2, "",
-                 kind_str(d.kind), label(d.resume_fn, cache).c_str(),
-                 thread_str(d.spawn_tid, d.finish_tid).c_str(),
-                 static_cast<double>(d.wall_us) / 1000.0);
-    auto it = children.find(d.id);
-    if (it != children.end()) {
-        for (std::size_t c : it->second) {
-            render_tree_node(recs, children, cache, c, depth + 1);
-        }
-    }
-}
-
 void render_tree(dstd::Span<const Done> recs) {
     std::fprintf(stderr, "\n=== dftracer-utils monitor coroutine tree ===\n");
-    dstd::HashMap<const void*, dstd::String, dstd::PtrHash> cache;
+    NameMap cache;
     dstd::HashMap<long long, dstd::Vector<std::size_t>> children;
     dstd::HashMap<long long, std::size_t> id_to_idx;
     for (std::size_t i = 0; i < recs.size(); ++i) {
         children[recs[i].parent].push_back(i);
         id_to_idx[recs[i].id] = i;
     }
-    for (std::size_t i = 0; i < recs.size(); ++i) {
+    // A task that starts its own successor makes a chain with no bound, so the
+    // walk does not recurse and the indent stops.
+    constexpr int MAX_INDENT = 32;
+    struct Node {
+        std::size_t idx;
+        int depth;
+    };
+    dstd::Vector<Node> pending;
+    for (std::size_t i = recs.size(); i-- > 0;) {
         const bool is_root = recs[i].parent < 0 ||
                              id_to_idx.find(recs[i].parent) == id_to_idx.end();
-        if (is_root) render_tree_node(recs, children, cache, i, 0);
+        if (is_root) pending.push_back({i, 0});
+    }
+    while (!pending.empty()) {
+        const auto [idx, depth] = pending.back();
+        pending.pop_back();
+        const Done& d = recs[idx];
+        std::fprintf(stderr, "%*s", std::min(depth, MAX_INDENT) * 2, "");
+        if (depth > MAX_INDENT) std::fprintf(stderr, "(depth %d) ", depth);
+        std::fprintf(stderr, "[%s] %s%s [%.3f ms]\n", kind_str(d.kind),
+                     label(d.resume_fn, cache).c_str(),
+                     thread_str(d.spawn_tid, d.finish_tid).c_str(),
+                     static_cast<double>(d.wall_us) / 1000.0);
+        const auto it = children.find(d.id);
+        if (it == children.end()) continue;
+        for (std::size_t c = it->second.size(); c-- > 0;)
+            pending.push_back({it->second[c], depth + 1});
     }
 }
 
+// RFC 4180: a field with a comma, a quote or a line break is quoted.
+dstd::String csv_field(dstd::String text) {
+    if (text.find_first_of(",\"\r\n") == dstd::String::npos) return text;
+    dstd::String quoted = "\"";
+    for (const char c : text) {
+        if (c == '"') quoted += '"';
+        quoted += c;
+    }
+    quoted += '"';
+    return quoted;
+}
+
+Done done_of(const Live& l, Clock::time_point now, int finish_tid) {
+    return {l.id,
+            l.parent.id,
+            l.resume_fn,
+            std::chrono::duration_cast<std::chrono::microseconds>(now - l.start)
+                .count(),
+            l.kind,
+            l.spawn_tid,
+            finish_tid};
+}
+
+bool long_enough(const Registry& r, const Done& d) {
+    return static_cast<std::uint64_t>(d.wall_us) >= r.min_us;
+}
+
+// Writes the rows kept so far. The caller holds rows_mutex.
+void flush_csv(Registry& r) {
+    dstd::StringView text = r.csv_text;
+    while (!text.empty() && r.csv_errno == 0) {
+        const auto wrote = ::write(r.csv.get(), text.data(), text.size());
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) {
+            r.csv_errno = wrote < 0 ? errno : EIO;
+            break;
+        }
+        text.remove_prefix(static_cast<std::size_t>(wrote));
+    }
+    r.csv_text.clear();
+}
+
+// Writes the CSV row of `d`, and its line in trace mode when it `ended`. The
+// caller holds no lock, because the write can wait for the disk.
+void write_row(Registry& r, const Done& d, bool ended) {
+    dstd::String name;
+    {
+        const std::lock_guard<std::mutex> held(r.rows_mutex);
+        if (!r.names) return;
+        name = label(d.resume_fn, *r.names);
+    }
+    if (ended && r.mode == Mode::Trace)
+        std::fprintf(stderr, "[monitor] %s [%.3f ms]\n", name.c_str(),
+                     static_cast<double>(d.wall_us) / 1000.0);
+    name = csv_field(std::move(name));
+    const std::lock_guard<std::mutex> held(r.rows_mutex);
+    if (!r.csv.valid()) return;
+    dstd::fmt_append<"{},{},{},{},{},{},{}\n">(
+        r.csv_text, d.id, d.parent, kind_str(d.kind), name, d.spawn_tid,
+        d.finish_tid, d.wall_us);
+    if (r.csv_text.size() >= CSV_BUFFER_BYTES) flush_csv(r);
+}
+
 void at_exit_render() noexcept {
+    if (!g_watches.load(std::memory_order_acquire)) return;
     Registry& r = registry();
-    const auto now = dstd::steady_now();
     dstd::Vector<Done> all;
     // Drain finished records plus any coroutines still live at exit (e.g. the
     // top-level task, completed outside the worker loop) so parents appear and
     // children nest instead of orphaning into roots.
+    dstd::Vector<Done> waiting;
     r.shards.for_each_shard([&](ShardData& s) {
-        all.insert(all.end(), s.done.begin(), s.done.end());
+        s.closed = true;
         if (s.live) {
+            // Read under the lock, because workers can still add coroutines.
+            const auto now = dstd::steady_now();
+            // One that waits at exit has suspended, so each mode reports it.
             for (const auto& entry : *s.live) {
-                const auto& l = entry.second;
-                const long long us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        now - l.start)
-                        .count();
-                all.push_back(Done{l.id, l.parent, l.resume_fn, us, l.kind,
-                                   l.spawn_tid, -1});
+                if (entry.second.ended) continue;
+                const Done d = done_of(entry.second, now, -1);
+                if (long_enough(r, d)) waiting.push_back(d);
             }
             s.live.reset();
         }
+        all.insert(all.end(), s.done.begin(), s.done.end());
+        s.done = dstd::Vector<Done>();
     });
-    r.csv.reset();
-    // Hide tiny coroutines. A parent's wall time always covers its children's,
-    // so the kept set is upward-closed and the tree stays connected.
-    if (r.min_us > 0) {
-        all.erase(
-            std::remove_if(all.begin(), all.end(),
-                           [&](const Done& d) { return d.wall_us < r.min_us; }),
-            all.end());
+    // No row is added now, so each one collected is soon written.
+    for (auto due = r.rows_due.load(std::memory_order_acquire); due != 0;
+         due = r.rows_due.load(std::memory_order_acquire))
+        r.rows_due.wait(due, std::memory_order_acquire);
+    if (r.writes_rows)
+        for (const Done& d : waiting) write_row(r, d, /*ended=*/false);
+    all.insert(all.end(), waiting.begin(), waiting.end());
+    int csv_errno = 0;
+    {
+        const std::lock_guard<std::mutex> no_fork(g_fork_gate);
+        const std::lock_guard<std::mutex> held(r.rows_mutex);
+        g_csv_fd = -1;
+        r.names.reset();
+        if (r.csv.valid()) flush_csv(r);
+        r.csv.reset();
+        dstd::String().swap(r.csv_text);
+        csv_errno = r.csv_errno;
     }
+    if (csv_errno != 0)
+        std::fprintf(stderr,
+                     "DFTRACER_UTILS_MONITOR_FILE: rows are missing: %s\n",
+                     dstd::internal::errno_text(csv_errno).c_str());
     if (all.empty()) return;
     // Stable ordering by id so the tree/table are deterministic across shards.
     std::sort(all.begin(), all.end(),
@@ -241,137 +441,250 @@ void at_exit_render() noexcept {
     }
 }
 
-}  // namespace
+// Adds `handle` as a coroutine that starts now, or gives null after the report.
+Live* add_live(Registry& r, ShardData& s, const void* handle,
+               CoroutineOrigin kind, bool reported) {
+    if (s.closed) return nullptr;
+    if (!s.live) s.live = dstd::make_unique<LiveMap>();
+    // ABI: the first pointer-sized word of a coroutine frame is its resume fn.
+    const void* resume_fn = *reinterpret_cast<const void* const*>(handle);
+    Live& live = (*s.live)[handle];
+    const bool awaited = kind == CoroutineOrigin::Await;
+    live = Live{.id = r.next_id.fetch_add(1, std::memory_order_relaxed),
+                .parent = t_current,
+                .resume_fn = resume_fn,
+                .start = dstd::steady_now(),
+                .kind = kind,
+                .spawn_tid = current_worker_index(),
+                .begin = this_turn(),
+                .queued = !awaited,
+                .reported = reported,
+                .awaiter = t_current,
+                .awaited = awaited,
+                .waited = false,
+                .ended = false};
+    return &live;
+}
 
-namespace {
+// Reports `at` and the awaiters above it that no queue saw, because a reported
+// coroutine names the lowest of them as its parent.
+void report_parents(Registry& r, Tracked at) {
+    while (at.frame != nullptr) {
+        Tracked above;
+        r.shards.with_shard(shard_key(at.frame), [&](ShardData& s) {
+            if (!s.live) return;
+            const auto it = s.live->find(at.frame);
+            if (it == s.live->end() || it->second.id != at.id ||
+                it->second.reported)
+                return;
+            it->second.reported = true;
+            above = it->second.parent;
+        });
+        at = above;
+    }
+}
 
-long long monitor_enqueue(const void* handle, CoroutineOrigin kind) {
+Tracked monitor_enqueue(const void* handle, CoroutineOrigin kind) {
     Registry& r = registry();
-    long long id = -1;
+    Tracked self;
+    Tracked parent;
     r.shards.with_shard(shard_key(handle), [&](ShardData& s) {
-        if (!s.live) s.live = dstd::make_unique<LiveMap>();
-        auto it = s.live->find(handle);
-        if (it != s.live->end()) {
-            id = it->second.id;  // re-enqueue / re-seen
+        Live* live = nullptr;
+        if (s.live) {
+            const auto it = s.live->find(handle);
+            if (it != s.live->end() && !it->second.ended) live = &it->second;
+        }
+        const bool is_new = live == nullptr;
+        if (is_new) live = add_live(r, s, handle, kind, true);
+        if (live == nullptr) return;
+        if (is_new || !live->reported) parent = live->parent;
+        live->reported = true;
+        if (!live->queued) {
+            live->queued = true;
+            live->kind = kind;
+        }
+        self = {live->id, handle};
+    });
+    if (r.mode != Mode::Deep) report_parents(r, parent);
+    return self;
+}
+
+void monitor_await_begin(const void* handle) {
+    Registry& r = registry();
+    interrupt();
+    r.shards.with_shard(shard_key(handle), [&](ShardData& s) {
+        Live* live = nullptr;
+        if (s.live) {
+            const auto it = s.live->find(handle);
+            // A generator that is read again.
+            if (it != s.live->end() && !it->second.ended &&
+                it->second.resume_fn ==
+                    *reinterpret_cast<const void* const*>(handle)) {
+                live = &it->second;
+                live->awaiter = t_current;
+                live->awaited = true;
+                live->begin = this_turn();
+            }
+        }
+        if (live == nullptr)
+            live = add_live(r, s, handle, CoroutineOrigin::Await,
+                            r.mode == Mode::Deep);
+        if (live != nullptr) t_current = {live->id, handle};
+    });
+}
+
+void monitor_finish(const void* handle) {
+    Registry& r = registry();
+    dstd::Optional<Done> done;
+    r.shards.with_shard(shard_key(handle), [&](ShardData& s) {
+        if (!s.live) return;
+        const auto it = s.live->find(handle);
+        if (it == s.live->end() || it->second.ended) return;
+        const Live live = it->second;
+        if (live.awaited) {
+            it->second.ended = true;
+        } else {
+            s.live->erase(it);
+        }
+        if (t_current.id == live.id) t_current = live.awaiter;
+        const bool waits = live.awaited && live.begin != this_turn();
+        if (!live.reported && !live.waited && !waits) return;
+        const Done d =
+            done_of(live, dstd::steady_now(), current_worker_index());
+        if (!long_enough(r, d)) return;
+        s.done.push_back(d);
+        done = d;
+        if (r.writes_rows) r.rows_due.fetch_add(1, std::memory_order_relaxed);
+    });
+    if (!done || !r.writes_rows) return;
+    write_row(r, *done, /*ended=*/true);
+    if (r.rows_due.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        r.rows_due.notify_all();
+}
+
+// The awaiter of `handle` goes on on this thread.
+void monitor_await_end(const void* handle) {
+    registry().shards.with_shard(shard_key(handle), [&](ShardData& s) {
+        if (!s.live) return;
+        const auto it = s.live->find(handle);
+        if (it == s.live->end()) return;
+        Live& live = it->second;
+        t_current = live.awaiter;
+        if (live.ended) {
+            s.live->erase(it);
             return;
         }
-        // ABI: the first pointer-sized word of a coroutine frame is its resume
-        // fn.
-        const void* resume_fn = *reinterpret_cast<const void* const*>(handle);
-        id = r.next_id.fetch_add(1, std::memory_order_relaxed);
-        s.live->emplace(handle,
-                        Live{id, t_current, resume_fn, dstd::steady_now(), kind,
-                             current_worker_index()});
+        live.awaited = false;
+        if (live.begin != this_turn()) live.waited = true;
     });
-    return id;
+}
+
+// What of the environment the monitor could not use.
+struct StartFaults {
+    int file_errno = 0;
+    bool min_is_wrong = false;
+};
+
+StartFaults start_monitor() {
+    StartFaults faults;
+    const Mode mode = parse_mode();
+    if (mode == Mode::Off) return faults;
+    Registry& r = registry();
+    r.mode = mode;
+    const auto file =
+        common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_FILE");
+    if (file.has_value()) {
+        const std::lock_guard<std::mutex> held(r.rows_mutex);
+        r.csv.reset(::open(dstd::String(*file).c_str(),
+                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
+        if (r.csv.valid()) {
+            g_csv_fd = r.csv.get();
+            r.csv_text =
+                "id,parent,kind,coroutine,spawn_tid,finish_tid,micros\n";
+        } else {
+            faults.file_errno = errno;
+        }
+    }
+    const auto min =
+        common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_MIN_US");
+    if (min.has_value()) {
+        const auto us = dstd::from_chars<std::uint64_t>(*min);
+        if (us) {
+            r.min_us = *us;
+        } else {
+            faults.min_is_wrong = true;
+        }
+    }
+    if (r.csv.valid() || mode == Mode::Trace) {
+        r.writes_rows = true;
+        r.names = dstd::make_unique<NameMap>();
+    }
+    dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches, at_exit_render);
+
+    CoroutineHooks& hooks = g_hooks;
+    hooks.enqueue = [](void*, const void* coroutine, CoroutineOrigin origin) {
+        monitor_enqueue(coroutine, origin);
+    };
+    hooks.resume = [](void*, const void* coroutine) {
+        interrupt();
+        t_turn = ++t_turns;
+        t_current = monitor_enqueue(coroutine, CoroutineOrigin::Spawn);
+    };
+    hooks.suspend = [](void*, const void*) { go_back(); };
+    hooks.finish = [](void*, const void* coroutine) {
+        monitor_finish(coroutine);
+    };
+    // A task that a co_await started names its parent here, because its
+    // first enqueue can come from a timer or after its slice.
+    hooks.await_begin = [](void*, const void* coroutine) {
+        monitor_await_begin(coroutine);
+    };
+    hooks.await_return = [](void*, const void*) { go_back(); };
+    hooks.await_end = [](void*, const void* coroutine) {
+        monitor_await_end(coroutine);
+    };
+    g_watches.store(true, std::memory_order_release);
+    set_coroutine_hooks(&hooks);
+    return faults;
+}
+
+void report(const StartFaults& faults) {
+    if (faults.file_errno != 0)
+        DFTRACER_UTILS_LOG_ERROR(
+            "DFTRACER_UTILS_MONITOR_FILE: cannot write {}: {}",
+            *common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_FILE"),
+            dstd::internal::errno_text(faults.file_errno));
+    if (faults.min_is_wrong)
+        DFTRACER_UTILS_LOG_WARN(
+            "DFTRACER_UTILS_MONITOR_MIN_US={} is not a whole number of "
+            "microseconds; hiding nothing",
+            *common::Env::get<dstd::StringView>(
+                "DFTRACER_UTILS_MONITOR_MIN_US"));
 }
 
 }  // namespace
 
-namespace {
-
-// Record a finished coroutine (trace/csv/done) and erase it from live. Returns
-// its parent id. Caller holds the shard lock.
-template <typename It>
-long long record_and_erase(Registry& r, ShardData& s, It it, int finish_tid) {
-    const Live& l = it->second;
-    const long long parent = l.parent;
-    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(
-                             dstd::steady_now() - l.start)
-                             .count();
-    if (r.mode == Mode::Trace) {
-        std::fprintf(stderr, "[monitor] %s [%.3f ms]\n",
-                     common::symbolize_function(l.resume_fn).c_str(),
-                     static_cast<double>(us) / 1000.0);
-    }
-    if (r.csv) {
-        std::fprintf(r.csv.get(), "%lld,%lld,%s,%s,%d,%d,%lld\n", l.id,
-                     l.parent, kind_str(l.kind),
-                     common::symbolize_function(l.resume_fn).c_str(),
-                     l.spawn_tid, finish_tid, us);
-    }
-    s.done.push_back(
-        Done{l.id, l.parent, l.resume_fn, us, l.kind, l.spawn_tid, finish_tid});
-    s.live->erase(it);
-    return parent;
-}
-
-}  // namespace
-
-static void monitor_finish(const void* handle) {
-    Registry& r = registry();
-    r.shards.with_shard(shard_key(handle), [&](ShardData& s) {
-        if (!s.live) return;
-        auto it = s.live->find(handle);
-        if (it == s.live->end()) return;
-        // monitor_sync_complete ends these, to restore the awaiter as current.
-        if (it->second.kind == CoroutineOrigin::Await) return;
-        record_and_erase(r, s, it, current_worker_index());
-    });
-}
-
-static void monitor_sync_complete(const void* handle) {
-    Registry& r = registry();
-    long long parent = -1;
-    r.shards.with_shard(shard_key(handle), [&](ShardData& s) {
-        if (!s.live) return;
-        auto it = s.live->find(handle);
-        if (it == s.live->end()) return;  // already finalized
-        parent = record_and_erase(r, s, it, current_worker_index());
-    });
-    t_current = parent;  // restore the awaiting coroutine as current
+void install_monitor_fork_hooks() noexcept {
+    [[maybe_unused]] static const bool installed = [] {
+        dstd::install_shutdown_fork_hooks();
+        if (::pthread_atfork(lock_for_fork, unlock_after_fork, stop_in_child) !=
+            0)
+            dstd::fatal("monitor: cannot register the fork handler");
+        return true;
+    }();
 }
 
 void install_monitor_from_env() {
-    static const bool installed = [] {
-        const Mode mode = parse_mode();
-        if (mode == Mode::Off) return false;
-        Registry& r = registry();
-        r.mode = mode;
-        const auto file =
-            common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_FILE");
-        if (file.has_value()) {
-            r.csv.reset(std::fopen(dstd::String(*file).c_str(), "w"));
-            if (r.csv) {
-                std::fprintf(
-                    r.csv.get(),
-                    "id,parent,kind,coroutine,spawn_tid,finish_tid,micros\n");
-            }
-        }
-        const auto min =
-            common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_MIN_US");
-        if (min.has_value()) {
-            r.min_us = std::strtoll(dstd::String(*min).c_str(), nullptr, 10);
-        }
-        dstd::add_shutdown_hook(dstd::ShutdownStage::FreeCaches,
-                                at_exit_render);
-
-        static CoroutineHooks hooks;
-        hooks.enqueue = [](void*, const void* coroutine,
-                           CoroutineOrigin origin) {
-            monitor_enqueue(coroutine, origin);
-        };
-        hooks.resume = [](void*, const void* coroutine) {
-            t_current = monitor_enqueue(coroutine, CoroutineOrigin::Spawn);
-        };
-        hooks.suspend = [](void*, const void*) { t_current = -1; };
-        hooks.finish = [](void*, const void* coroutine) {
-            monitor_finish(coroutine);
-        };
-        // Deep mode also traces a co_await'd task that never suspends, so its
-        // own awaits nest under it.
-        if (r.mode == Mode::Deep) {
-            hooks.await_begin = [](void*, const void* coroutine) {
-                t_current = monitor_enqueue(coroutine, CoroutineOrigin::Await);
-            };
-            hooks.await_end = [](void*, const void* coroutine) {
-                monitor_sync_complete(coroutine);
-            };
-        }
-        set_coroutine_hooks(&hooks);
-        return true;
-    }();
-    (void)installed;
+    if (g_started.load(std::memory_order_acquire)) return;
+    StartFaults faults;
+    {
+        const std::lock_guard<std::mutex> no_fork(g_fork_gate);
+        if (g_started.load(std::memory_order_relaxed)) return;
+        faults = start_monitor();
+        g_started.store(true, std::memory_order_release);
+    }
+    // Outside the gate: a thread that forks can hold the lock of stderr.
+    report(faults);
 }
 
 }  // namespace dftracer::utils::coro::detail

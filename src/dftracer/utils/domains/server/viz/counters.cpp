@@ -42,6 +42,8 @@ static dstd::String serve_counters_from_summary(
     for (std::int64_t fb = fb0; fb <= fb1; ++fb) {
         double center = static_cast<double>(s.t_begin) +
                         (static_cast<double>(fb) + 0.5) * level.bucket_us;
+        // The last bucket also stands for each time past the run.
+        if (center < begin_abs) continue;
         long oi = static_cast<long>((center - begin_abs) / bucket_us_out);
         if (oi < 0 || oi >= buckets) continue;
         auto f = static_cast<std::size_t>(fb);
@@ -49,24 +51,14 @@ static dstd::String serve_counters_from_summary(
         write[oi] += level.write_bytes[f];
         ops[oi] += level.ops[f];
     }
-    // The levels cover the traced run; I/O records outside it are in
-    // long_events and count at their own time, as the summary build would.
-    simdjson::dom::parser parser;
-    for (const auto& sp : s.long_events) {
-        const auto ts = static_cast<double>(sp.begin);
-        if ((ts >= static_cast<double>(s.t_begin) &&
-             ts < static_cast<double>(s.t_end)) ||
-            ts < begin_abs || ts >= end_abs)
-            continue;
-        const long oi = static_cast<long>((ts - begin_abs) / bucket_us_out);
+    for (const auto& call : s.outside_io) {
+        if (call.ts < begin_abs || call.ts >= end_abs) continue;
+        const long oi =
+            static_cast<long>((call.ts - begin_abs) / bucket_us_out);
         if (oi < 0 || oi >= buckets) continue;
-        auto root = parser.parse(simdjson::padded_string(sp.json));
-        if (root.error()) continue;
-        const IoRecord io = io_of(root.value_unsafe());
-        if (!io.counted) continue;
-        ops[oi] += 1;
-        write[oi] += io.write;
-        read[oi] += io.read;
+        ops[oi] += call.calls;
+        write[oi] += call.write_bytes;
+        read[oi] += call.read_bytes;
     }
     return serialize_counters_body(
         read, write, ops, original_begin, original_end, buckets,

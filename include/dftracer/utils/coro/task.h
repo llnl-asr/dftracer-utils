@@ -197,6 +197,8 @@ struct PromiseBase : detail::FrameAllocation {
     bool owns_scope{false};
     /// The task returned an error result.
     bool failed{false};
+    /// An await_begin was reported and its await_end was not.
+    bool await_reported{false};
     /// Set when the task ended with an error through @ref fail_with, a
     /// `co_await` on an error, or a task it awaited that ended so. The awaiter
     /// takes it.
@@ -260,6 +262,30 @@ struct PromiseBase : detail::FrameAllocation {
         }
     }
 
+    /// True for a frame that must reach a join and so cannot be stopped at a
+    /// wait.
+    bool refuses_stop() const noexcept { return owns_scope; }
+};
+
+namespace detail {
+/// The ends of a task other than its final suspend. `Promise` is the promise
+/// type itself, which gives the frame to report.
+template <typename Promise>
+struct EndingPromise : PromiseBase {
+    /// Ends the task as cancelled with no error. The owner destroys the
+    /// frame. Call only from the await_suspend of this task's own frame.
+    void finish_cancelled() noexcept {
+        cancelled = true;
+        end();
+    }
+
+    /// Ends the task with @p e. The owner destroys the frame. Call only from
+    /// the await_suspend of this task's own frame.
+    void finish_failed(dstd::Error e) noexcept {
+        error.emplace(std::move(e));
+        end();
+    }
+
     /// Ends this task as cancelled too, with no error, when it holds no
     /// scope and is cancelled, and returns true then. Call only while suspended
     /// on that child.
@@ -267,24 +293,6 @@ struct PromiseBase : detail::FrameAllocation {
         if (owns_scope) return false;
         finish_cancelled();
         return true;
-    }
-
-    /// True for a frame that must reach a join and so cannot be stopped at a
-    /// wait.
-    bool refuses_stop() const noexcept { return owns_scope; }
-
-    /// Ends the task as cancelled with no error. The owner destroys the
-    /// frame. Call only from the await_suspend of this task's own frame.
-    void finish_cancelled() noexcept {
-        cancelled = true;
-        complete();
-    }
-
-    /// Ends the task with @p e. The owner destroys the frame. Call only from
-    /// the await_suspend of this task's own frame.
-    void finish_failed(dstd::Error e) noexcept {
-        error.emplace(std::move(e));
-        complete();
     }
 
     /// Ends this task with @p e too, as its awaiter, and returns true, unless
@@ -295,7 +303,33 @@ struct PromiseBase : detail::FrameAllocation {
         finish_failed(std::move(e));
         return true;
     }
+
+   protected:
+    /// For the destructor of `Promise`: a frame that ran and goes before its
+    /// end.
+    void report_unfinished() noexcept {
+#if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
+        // The awaiter goes before the end of its await.
+        if (trace_handle) [[unlikely]]
+            common::logger::detail::coro_trace_leave(trace_handle);
+#endif
+        if (!finished.load(std::memory_order_relaxed) && started) [[unlikely]]
+            report_finish(frame());
+    }
+
+   private:
+    void* frame() noexcept {
+        return std::coroutine_handle<Promise>::from_promise(
+                   static_cast<Promise&>(*this))
+            .address();
+    }
+
+    void end() noexcept {
+        report_finish(frame());
+        complete();
+    }
 };
+}  // namespace detail
 
 /// Reads whether a task is cancelled, from code that runs while the task's
 /// frame is alive. An empty view never reports a cancel. Thread-safe.
@@ -387,12 +421,78 @@ bool end_child(std::coroutine_handle<> awaiter, PromiseBase& child) noexcept {
            parent.propagate_error(std::move(*child.error), child.after_join);
 }
 
+/// Runs @p child on the stack of its awaiter until it ends or waits. The hooks
+/// see where the await begins and where control is back.
+inline void resume_awaited(PromiseBase& p,
+                           std::coroutine_handle<> child) noexcept {
+    // Read once: the begin and the return must reach the same table.
+    const CoroutineHooks* hooks = coroutine_hooks();
+    if (hooks == nullptr || hooks->await_begin == nullptr) [[likely]] {
+        child.resume();
+        return;
+    }
+    p.await_reported = true;
+    hooks->await_begin(hooks->user, child.address());
+    child.resume();
+    // The child and its awaiter can be gone now.
+    if (hooks->await_return != nullptr)
+        hooks->await_return(hooks->user, child.address());
+}
+
+/// Closes what the start of the await opened for the awaiter, on every way out.
+/// Does nothing for a child that no await ran.
+template <typename Child>
+void report_await_end(Child& p) noexcept {
+#if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
+    // Only the first await of a task opened it.
+    if (p.trace_handle) [[unlikely]] {
+        common::logger::detail::coro_trace_leave(
+            std::exchange(p.trace_handle, nullptr));
+    }
+#endif
+    if (!p.await_reported) [[likely]]
+        return;
+    p.await_reported = false;
+    if (const CoroutineHooks* hooks = coroutine_hooks();
+        hooks != nullptr && hooks->await_end != nullptr) {
+        hooks->await_end(
+            hooks->user,
+            std::coroutine_handle<Child>::from_promise(p).address());
+    }
+}
+
+/// Ends the awaiter of a child that ended cancelled or with an error and
+/// returns true, or returns false and the awaiter resumes.
+template <typename Promise, typename Child>
+bool end_awaiter(std::coroutine_handle<> awaiter, Child& p) noexcept {
+    if constexpr (requires(Promise& a) { a.propagate_cancel(); }) {
+        if (!p.cancelled && !p.error) [[likely]]
+            return false;
+        const bool owns_scope =
+            std::coroutine_handle<Promise>::from_address(awaiter.address())
+                .promise()
+                .owns_scope;
+        if (owns_scope && (p.cancelled || !p.after_join)) return false;
+        // The awaiter's end can destroy both frames.
+        report_await_end(p);
+        return end_child<Promise>(awaiter, p);
+    } else {
+        return false;
+    }
+}
+
+template <typename Promise, typename Child>
+bool end_awaiter_of(std::coroutine_handle<> awaiter,
+                    PromiseBase& child) noexcept {
+    return end_awaiter<Promise>(awaiter, static_cast<Child&>(child));
+}
+
 /// The @ref ParentEnd of an awaiter that ends when its child is cancelled or
-/// ended with an error.
-template <typename Promise>
+/// ended with an error, or null when it cannot end so.
+template <typename Promise, typename Child>
 constexpr ParentEnd cancel_end_for() noexcept {
     if constexpr (requires(Promise& p) { p.propagate_cancel(); }) {
-        return &end_child<Promise>;
+        return &end_awaiter_of<Promise, Child>;
     } else {
         return nullptr;
     }
@@ -473,8 +573,11 @@ struct AndValue<void, B> {
 template <typename T = void>
 class CoroTask {
    public:
-    struct promise_type : PromiseBase, detail::ResultHolder<T> {
+    struct promise_type : detail::EndingPromise<promise_type>,
+                          detail::ResultHolder<T> {
         using result_type = T;
+
+        ~promise_type() { this->report_unfinished(); }
 
         CoroTask<T> get_return_object(
 #if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
@@ -658,13 +761,6 @@ class CoroTask {
         p.continuation_executor = awaiter_executor;
         if (p.executor == nullptr) p.executor = awaiter_executor;
 
-        // A child that runs on the awaiter's stack never passes through a
-        // queue.
-        if (const CoroutineHooks* hooks = coroutine_hooks();
-            hooks != nullptr && hooks->await_begin != nullptr) [[unlikely]] {
-            hooks->await_begin(hooks->user, coro_handle_.address());
-        }
-
         if (coro_handle_.done()) return false;
 
 #if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
@@ -679,23 +775,8 @@ class CoroTask {
 #endif
         p.started = true;
         p.parent_end = end;
-        coro_handle_.resume();
+        detail::resume_awaited(p, coro_handle_);
         return true;
-    }
-
-    /// Closes what `launch` opened for the awaiter, on every way out.
-    static void report_await_end(promise_type& p) noexcept {
-#if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
-        if (p.trace_handle) [[unlikely]] {
-            common::logger::detail::coro_trace_leave(p.trace_handle);
-        }
-#endif
-        if (const CoroutineHooks* hooks = coroutine_hooks();
-            hooks != nullptr && hooks->await_end != nullptr) [[unlikely]] {
-            hooks->await_end(
-                hooks->user,
-                std::coroutine_handle<promise_type>::from_promise(p).address());
-        }
     }
 
    public:
@@ -758,29 +839,21 @@ class CoroTask {
     // overflows. A child that suspends continues the awaiter itself.
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> awaiting_coro) noexcept {
-        if (!launch(awaiting_coro, detail::cancel_end_for<Promise>()))
+        if (!launch(awaiting_coro,
+                    detail::cancel_end_for<Promise, promise_type>()))
             return false;
         auto& p = coro_handle_.promise();
         // The handoff comes first: a stop job can end the child at any time,
         // and the exchange orders the read of `cancelled` after that end.
         if (!p.handoff.exchange(true, std::memory_order_acq_rel)) return true;
-        if constexpr (requires {
-                          awaiting_coro.promise().propagate_cancel();
-                      }) {
-            if (p.cancelled && awaiting_coro.promise().propagate_cancel())
-                return true;
-            if (p.error && awaiting_coro.promise().propagate_error(
-                               std::move(*p.error), p.after_join))
-                return true;
-        }
-        return false;
+        return detail::end_awaiter<Promise>(awaiting_coro, p);
     }
 
     T await_resume() {
         // Never null here (await_resume runs on a live task); silences a
         // spurious GCC -Wnull-dereference on the promise() reads below.
         if (!coro_handle_) DFTRACER_UTILS_UNREACHABLE();
-        report_await_end(coro_handle_.promise());
+        detail::report_await_end(coro_handle_.promise());
         if (coro_handle_.promise().cancelled) {
             detail::cancelled_unstoppable(
                 "a stopped task awaited by a frame that cannot stop; await "
@@ -837,7 +910,6 @@ class CoroTask {
     TaskResult<T> get() {
         drive_to_completion(coro_handle_, coro_handle_.promise().finished);
         auto& p = coro_handle_.promise();
-        report_await_end(p);
         if (p.cancelled) return detail::stopped_result<T>();
         if (p.error) {
             return dstd::Unexpected<dstd::Error>(std::move(*p.error));
@@ -1119,11 +1191,7 @@ struct OrFailTask {
         if (!task.launch(h, &end_failed<Promise>)) return end_now(h);
         auto& p = task.coro_handle_.promise();
         if (!p.handoff.exchange(true, std::memory_order_acq_rel)) return true;
-        if (p.cancelled && h.promise().propagate_cancel()) return true;
-        if (p.error &&
-            h.promise().propagate_error(std::move(*p.error), p.after_join))
-            return true;
-        return end_now(h);
+        return end_awaiter<Promise>(h, p) || end_now(h);
     }
 
     V await_resume() {
@@ -1137,13 +1205,10 @@ struct OrFailTask {
                            PromiseBase& child) noexcept {
         const auto parent =
             std::coroutine_handle<Promise>::from_address(awaiter.address());
-        if (child.cancelled) return parent.promise().propagate_cancel();
-        if (child.error) {
-            return parent.promise().propagate_error(std::move(*child.error),
-                                                    child.after_join);
-        }
         auto& failed = static_cast<typename Task::promise_type&>(child);
-        Task::report_await_end(failed);
+        if (child.cancelled || child.error)
+            return end_awaiter<Promise>(awaiter, failed);
+        report_await_end(failed);
         finish_with_error(parent, std::move(failed.stored()).error());
         return true;
     }
@@ -1154,7 +1219,7 @@ struct OrFailTask {
     bool end_now(std::coroutine_handle<Promise> h) noexcept {
         auto& p = task.coro_handle_.promise();
         if (!p.failed) return false;
-        Task::report_await_end(p);
+        report_await_end(p);
         finish_with_error(h, std::move(p.stored()).error());
         return true;
     }
@@ -1194,7 +1259,7 @@ struct SettleTask {
     Settled<T> await_resume() noexcept(
         std::is_void_v<T> || std::is_nothrow_move_constructible_v<T>) {
         auto& p = task.coro_handle_.promise();
-        CoroTask<T>::report_await_end(p);
+        report_await_end(p);
         Settled<T> out;
         if (p.cancelled) {
             out.stopped = true;

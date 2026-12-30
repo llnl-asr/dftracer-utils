@@ -413,6 +413,20 @@ TEST_SUITE("CompareMetrics") {
         CHECK(it->variant_value == doctest::Approx(300.0).epsilon(0.01));
     }
 
+    TEST_CASE("each percentile has a name of its own") {
+        const auto base = make_collapsed(10.0, 200.0, 0.0, 0.0, 0.0, 1);
+        const dstd::String names[] = {"duration"};
+        const double percentiles[] = {0.29, 0.5,   0.57,   0.95,
+                                      0.99, 0.999, 0.9999, 1.0};
+        dstd::Vector<dstd::String> found;
+        for (const auto& m : compare_metrics(base, base, names, percentiles))
+            if (m.metric_name.starts_with("dur_p"))
+                found.push_back(m.metric_name);
+        CHECK(found == dstd::Vector<dstd::String>{
+                           "dur_p29", "dur_p50", "dur_p57", "dur_p95",
+                           "dur_p99", "dur_p99.9", "dur_p99.99", "dur_p100"});
+    }
+
     TEST_CASE("compare_metrics - size metric") {
         auto base = make_collapsed(10.0, 100.0, 512.0, 0.0, 0.0, 1);
         auto var = make_collapsed(10.0, 100.0, 1024.0, 0.0, 0.0, 1);

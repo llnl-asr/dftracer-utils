@@ -141,6 +141,8 @@ CoroutineEventLog::CoroutineEventLog(CoroutineEventLogOptions options)
         &Impl::record<CoroutineEventKind::Finish, CoroutineOrigin::Spawn>;
     hooks.await_begin =
         &Impl::record<CoroutineEventKind::AwaitBegin, CoroutineOrigin::Await>;
+    hooks.await_return =
+        &Impl::record<CoroutineEventKind::AwaitReturn, CoroutineOrigin::Await>;
     hooks.await_end =
         &Impl::record<CoroutineEventKind::AwaitEnd, CoroutineOrigin::Await>;
     hooks.idle = [](void* user) { static_cast<Impl*>(user)->flush(); };

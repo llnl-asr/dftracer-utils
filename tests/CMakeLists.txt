@@ -666,6 +666,7 @@ set(TEST_CPP_SOURCES
     coro/test_affinity.cpp
     coro/test_scope.cpp
     coro/test_misuse.cpp
+    coro/test_monitor.cpp
     coro/test_process_timers.cpp
     coro/test_when_all_heterogeneous.cpp
     coro/test_when_all_vector.cpp
@@ -721,7 +722,9 @@ set(TEST_CPP_SOURCES
     domains/server/test_viz_schema.cpp
     domains/server/test_viz_errors.cpp
     domains/server/test_viz_one_file.cpp
+    domains/server/test_viz_proctree.cpp
     domains/server/test_viz_run.cpp
+    domains/server/test_viz_ui.cpp
     domains/server/test_http_connection.cpp
     domains/server/test_tcp_listener.cpp
     domains/workload/genesis/test_genesis.cpp
@@ -1038,6 +1041,10 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${robustness_timeout})
   endif()
 endforeach()
+
+# The server tool, not a library, compiles the route document.
+target_sources(domains_server_test_viz_ui PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/dftracer/utils/domains/server/viz/ui.cpp)
 
 # One store process of store/test_publish_fence and trace/index/
 # test_index_fence, which start it by fork and exec, so the processes of a

@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/error.h>
@@ -981,6 +982,11 @@ void finish_data(Slot& slot, const backend::SlotEnd& end) {
 class AbortJob {
    public:
     struct promise_type {
+        ~promise_type() {
+            coro::detail::report_finish(
+                std::coroutine_handle<promise_type>::from_promise(*this)
+                    .address());
+        }
         AbortJob get_return_object() noexcept {
             return {std::coroutine_handle<promise_type>::from_promise(*this)};
         }

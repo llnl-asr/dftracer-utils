@@ -89,16 +89,6 @@ class _ArrowBatchCapsule:
     def __arrow_c_array__(self, requested_schema: object = None) -> tuple[object, object]: ...
 
 
-class _ArrowBatchStream:
-    """Zero-iteration Arrow stream backed by the C++ coroutine channel.
-
-    Implements the Arrow C Data Interface stream protocol. Pass directly
-    to ``pyarrow.RecordBatchReader.from_stream()`` or ``pyarrow.table()``.
-    Single-use: consuming ``__arrow_c_stream__`` once exhausts the object.
-    """
-    def __arrow_c_stream__(self, requested_schema: object = None) -> object: ...
-
-
 class Indexer:
     """Indexer with status/ensure/build pattern for tiered indexing.
 
@@ -2816,7 +2806,6 @@ _EXPORTS = (
     "DFTUtilsPipelineError",
     "DFTUtilsAggregationError",
     "_ArrowBatchCapsule",
-    "_ArrowBatchStream",
     "Indexer",
     "CheckpointIndexer",
     "_close_task_callbacks",

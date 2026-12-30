@@ -5,19 +5,24 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/writer.h>
+#include <dftracer/utils/trace/internal/io_call_table.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <simdjson.h>
 
 #include <algorithm>
-#include <cstdlib>
+#include <initializer_list>
+#include <iterator>
 #include <tuple>
 #include <utility>
 
@@ -25,66 +30,84 @@ namespace dftracer::utils::domains::analysis::provenance {
 
 namespace {
 
+std::int64_t int_field(simdjson::dom::object fields, dstd::StringView key,
+                       std::int64_t fallback) {
+    const auto v = fields[key];
+    return v.error() ? fallback
+                     : json::json_integer(v.value_unsafe()).value_or(fallback);
+}
+
 constexpr dstd::StringView ENTITY_PREFIX = "prov_entity:";
 constexpr dstd::StringView TYPE_PREFIX = "prov_type:";
 
-// Per-slot partial: keyed for O(1) merge, flattened into vectors at the end.
 // dftracer entity API enums (common/entity.h), rendered as names.
+template <std::size_t N>
+dstd::StringView name_of(const dstd::StringView (&names)[N], std::int64_t code,
+                         dstd::StringView other) {
+    return code >= 0 && code < static_cast<std::int64_t>(N) ? names[code]
+                                                            : other;
+}
 dstd::String store_name(dstd::StringView v) {
-    static const char* names[] = {"memory",      "gpu_memory",   "local_disk",
-                                  "parallel_fs", "burst_buffer", "object_store",
-                                  "database",    "network",      "other"};
-    char* end = nullptr;
-    dstd::String s(v);
-    long i = std::strtol(s.c_str(), &end, 10);
-    if (end == s.c_str()) return s.empty() ? "memory" : s;  // already a name
-    return (i >= 0 && i < 9) ? names[i] : "other";
+    static constexpr dstd::StringView names[] = {
+        "memory",      "gpu_memory",   "local_disk",
+        "parallel_fs", "burst_buffer", "object_store",
+        "database",    "network",      "other"};
+    if (v.empty()) return "memory";
+    const auto code = dstd::from_chars<std::int64_t>(v);
+    return dstd::String(code ? name_of(names, *code, "other") : v);
 }
 dstd::String role_name(dstd::StringView v) {
-    static const char* names[] = {"unknown",      "input",     "output",
-                                  "intermediate", "parameter", "reference"};
-    char* end = nullptr;
-    dstd::String s(v);
-    long i = std::strtol(s.c_str(), &end, 10);
-    if (end == s.c_str()) return s;
-    return (i >= 0 && i < 6) ? names[i] : "unknown";
+    static constexpr dstd::StringView names[] = {
+        "unknown", "input", "output", "intermediate", "parameter", "reference"};
+    const auto code = dstd::from_chars<std::int64_t>(v);
+    return dstd::String(code ? name_of(names, *code, "unknown") : v);
 }
 dstd::String relation_name(dstd::StringView v) {
-    dstd::String s(v);
-    switch (std::strtol(s.c_str(), nullptr, 10)) {
-        case 16:
-            return "derived_from";
-        case 17:
-            return "revision_of";
-        case 18:
-            return "contains";
-        case 19:
-            return "part_of";
-        case 20:
-            return "specialization_of";
-        case 21:
-            return "alternate_of";
-        case 22:
-            return "depends_on";
-        default:
-            return "related";
-    }
+    static constexpr dstd::StringView names[] = {
+        "derived_from",      "revision_of",  "contains",  "part_of",
+        "specialization_of", "alternate_of", "depends_on"};
+    constexpr std::int64_t FIRST_CODE = 16;
+    if (const auto code = dstd::from_chars<std::int64_t>(v))
+        return dstd::String(name_of(names, *code - FIRST_CODE, "related"));
+    const bool known =
+        std::find(std::begin(names), std::end(names), v) != std::end(names);
+    return dstd::String(known ? v : "related");
 }
 constexpr dstd::StringView EVENT_RELATIONS[] = {"used", "generated",
                                                 "invalidated", "updated"};
 
+// Whether `line` holds the quoted key `key` with a value that starts with
+// `open`. JSON allows white space on both sides of the colon.
+bool has_key(dstd::StringView line, dstd::StringView key, char open) {
+    constexpr dstd::StringView SPACE = " \t\r\n";
+    for (auto at = line.find(key); at != dstd::StringView::npos;
+         at = line.find(key, at + key.size())) {
+        auto next = line.find_first_not_of(SPACE, at + key.size());
+        if (next == dstd::StringView::npos || line[next] != ':') continue;
+        next = line.find_first_not_of(SPACE, next + 1);
+        if (next != dstd::StringView::npos && line[next] == open) return true;
+    }
+    return false;
+}
+
 // Cheap byte-level prefilter: only lines that can hold provenance get parsed.
 bool maybe_provenance(dstd::StringView line) {
-    for (auto r : EVENT_RELATIONS) {
-        dstd::String needle = "\"";
-        needle.append(r).append("\":[");
-        if (line.find(needle) != dstd::StringView::npos) return true;
-    }
-    return line.find("\"relations\":{") != dstd::StringView::npos ||
-           line.find("\"name\":\"EH\"") != dstd::StringView::npos ||
-           line.find("\"name\":\"ET\"") != dstd::StringView::npos ||
-           line.find("\"name\":\"ER\"") != dstd::StringView::npos ||
-           line.find("prov_") != dstd::StringView::npos;
+    for (dstd::StringView key :
+         {"\"used\"", "\"generated\"", "\"invalidated\"", "\"updated\""})
+        if (has_key(line, key, '[')) return true;
+    if (has_key(line, "\"relations\"", '{')) return true;
+    for (dstd::StringView text : {"\"EH\"", "\"ET\"", "\"ER\"", "prov_"})
+        if (line.find(text) != dstd::StringView::npos) return true;
+    return false;
+}
+
+// The text of a string or an integer, else "".
+dstd::String text_of(simdjson::simdjson_result<simdjson::dom::element> v) {
+    if (v.error()) return {};
+    if (v.is_string()) return dstd::String(v.get_string().value_unsafe());
+    if (v.is_int64()) return dstd::to_string(v.get_int64().value_unsafe());
+    if (v.is_uint64()) return dstd::to_string(v.get_uint64().value_unsafe());
+    return {};
 }
 
 void str_array(simdjson::dom::object o, dstd::StringView k,
@@ -92,14 +115,19 @@ void str_array(simdjson::dom::object o, dstd::StringView k,
     simdjson::dom::array arr;
     if (o[k].get(arr) != simdjson::SUCCESS) return;
     for (simdjson::dom::element e : arr) {
-        dstd::StringView sv;
-        if (e.get(sv) == simdjson::SUCCESS) out.emplace_back(sv);
+        dstd::String text = text_of(std::move(e));
+        if (!text.empty()) out.push_back(std::move(text));
     }
 }
 
+// Per-slot partial. Slots get the records in any order, so it keeps what
+// @ref finish needs for an answer that does not depend on that order.
 struct Acc {
     dstd::HashMap<dstd::String, ProvenanceEntity> entities;
-    dstd::HashMap<dstd::String, ProvenanceActivity> activities;
+    // Events with relation arrays. Each is an activity of its own.
+    dstd::Vector<ProvenanceActivity> events;
+    // PROV and PROV_CONT events by prov_aid, joined at the end.
+    dstd::HashMap<dstd::String, dstd::Vector<ProvenanceActivity>> parts;
     dstd::HashMap<dstd::String, ProvenanceType> types;
     dstd::Vector<ProvenanceEntityRelation> entity_relations;
     ProvenanceStats stats;
@@ -121,21 +149,54 @@ dstd::StringView str_field(simdjson::dom::object o, dstd::StringView k) {
     return v.get_string().value_unsafe();
 }
 
-std::int64_t int_field(simdjson::dom::object o, dstd::StringView k,
-                       std::int64_t dflt) {
-    auto v = o[k];
-    if (v.error()) return dflt;
-    if (v.is_int64()) return v.get_int64().value_unsafe();
-    if (v.is_uint64())
-        return static_cast<std::int64_t>(v.get_uint64().value_unsafe());
-    if (v.is_string())
-        return std::strtoll(dstd::String(v.get_string().value_unsafe()).c_str(),
-                            nullptr, 10);
-    return dflt;
-}
-
 void add_pid(dstd::Vector<std::int64_t>& v, std::int64_t pid) {
     if (std::find(v.begin(), v.end(), pid) == v.end()) v.push_back(pid);
+}
+
+// Processes can declare one thing with different words. The declaration that
+// fills more fields wins, then the smaller one.
+bool wins(const ProvenanceEntity& x, const ProvenanceEntity& y) {
+    const auto rank = [](const ProvenanceEntity& e) {
+        return e.uri.empty() + e.type.empty() + e.id.empty();
+    };
+    const int a = rank(x), b = rank(y);
+    if (a != b) return a < b;
+    return std::tie(x.type, x.id, x.store, x.uri) <
+           std::tie(y.type, y.id, y.store, y.uri);
+}
+bool wins(const ProvenanceType& x, const ProvenanceType& y) {
+    const auto rank = [](const ProvenanceType& t) {
+        return t.role.empty() + t.description.empty();
+    };
+    const int a = rank(x), b = rank(y);
+    if (a != b) return a < b;
+    return std::tie(x.role, x.description) < std::tie(y.role, y.description);
+}
+
+void declare(Acc& a, ProvenanceEntity&& e) {
+    auto [it, fresh] = a.entities.try_emplace(e.hash);
+    auto& kept = it->second;
+    if (!fresh) {
+        for (auto pid : kept.pids) add_pid(e.pids, pid);
+        if (!wins(e, kept)) {
+            kept.pids = std::move(e.pids);
+            return;
+        }
+    }
+    kept = std::move(e);
+}
+void declare(Acc& a, ProvenanceType&& t) {
+    auto [it, fresh] = a.types.try_emplace(t.name);
+    if (fresh || wins(t, it->second)) it->second = std::move(t);
+}
+
+// The next field of `rest`, which ends at the next `|`.
+dstd::StringView take_field(dstd::StringView& rest) {
+    const auto bar = rest.find('|');
+    const dstd::StringView field = rest.substr(0, bar);
+    rest = bar == dstd::StringView::npos ? dstd::StringView{}
+                                         : rest.substr(bar + 1);
+    return field;
 }
 
 // Parses `line` into its object and the object under its `args`; false when
@@ -164,50 +225,39 @@ void ingest(Acc& a, dstd::StringView line) {
     // ---- dftracer entity API records (EH / ET / ER) and relation arrays.
     auto rec = str_field(root, "name");
     // Structured fields (current) or name/value with '|' (earlier prototype).
-    auto field_or = [&](dstd::StringView k, int idx) -> dstd::String {
-        auto v = args[k];
-        if (!v.error()) {
-            if (v.is_string())
-                return dstd::String(v.get_string().value_unsafe());
-            if (v.is_int64())
-                return dstd::to_string(v.get_int64().value_unsafe());
-            if (v.is_uint64())
-                return dstd::to_string(v.get_uint64().value_unsafe());
-        }
-        if (idx < 0) return {};  // structured-only field (no pipe fallback)
+    // The last field of a value keeps its bars.
+    auto field_or = [&](dstd::StringView k, int idx,
+                        bool last = false) -> dstd::String {
+        dstd::String text = text_of(args[k]);
+        if (!text.empty() || idx < 0) return text;
         dstd::StringView val = str_field(args, "value");
-        for (int i = 0; i < idx; ++i) {
-            auto bar = val.find('|');
-            if (bar == dstd::StringView::npos) return {};
-            val.remove_prefix(bar + 1);
-        }
-        return dstd::String(val.substr(0, val.find('|')));
+        for (int i = 0; i < idx; ++i) take_field(val);
+        return dstd::String(last ? val : take_field(val));
     };
     if (rec == "EH") {
         ++a.stats.entity_records;
         dstd::String id = field_or("id", -1);
         if (id.empty()) id = key;  // earlier layout: name = id
         if (id.empty()) return;
-        auto& e = a.entities[id];
-        if (e.hash.empty()) {
-            e.hash = id;
-            e.id = id;  // the app key is hashed, never stored
-            e.type = field_or("type", 0);
-            e.store = store_name(field_or("store", 1));
-            e.uri = field_or("uri", 2);
-        }
-        add_pid(e.pids, pid);
+        ProvenanceEntity e;
+        e.hash = id;
+        e.id = std::move(id);  // the app key is hashed, never stored
+        e.type = field_or("type", 0);
+        e.store = store_name(field_or("store", 1));
+        e.uri = field_or("uri", 2, true);
+        e.pids.push_back(pid);
+        declare(a, std::move(e));
         return;
     }
     if (rec == "ET") {
         dstd::String name = field_or("type", -1);
         if (name.empty()) name = key;
-        if (name.empty() || a.types.count(name)) return;
+        if (name.empty()) return;
         ProvenanceType t;
-        t.name = name;
+        t.name = std::move(name);
         t.role = role_name(field_or("role", 0));
-        t.description = field_or("description", 1);
-        a.types.emplace(std::move(name), std::move(t));
+        t.description = field_or("description", 1, true);
+        declare(a, std::move(t));
         return;
     }
     if (rec == "ER") {
@@ -221,21 +271,21 @@ void ingest(Acc& a, dstd::StringView line) {
     }
     {
         // Relations: args.relations{...} (current) or top-level arrays.
-        simdjson::dom::object relobj = args;
         simdjson::dom::object nested;
-        if (args["relations"].get(nested) == simdjson::SUCCESS) relobj = nested;
+        const bool has_nested =
+            args["relations"].get(nested) == simdjson::SUCCESS;
         dstd::Vector<dstd::String> rel[4];
         bool any = false;
         for (int i = 0; i < 4; ++i) {
-            str_array(relobj, EVENT_RELATIONS[i], rel[i]);
+            if (has_nested) str_array(nested, EVENT_RELATIONS[i], rel[i]);
+            str_array(args, EVENT_RELATIONS[i], rel[i]);
             any = any || !rel[i].empty();
         }
         if (any) {
             ++a.stats.prov_events;
-            dstd::String aid = dstd::fmt<"{}:{}:{}">(
-                pid, int_field(root, "id", 0), int_field(root, "ts", 0));
-            auto& act = a.activities[aid];
-            act.aid = aid;
+            auto& act = a.events.emplace_back();
+            act.aid = dstd::fmt<"{}:{}:{}">(pid, int_field(root, "id", 0),
+                                            int_field(root, "ts", 0));
             act.has_main = true;
             act.name = str_field(root, "name");
             act.cat = str_field(root, "cat");
@@ -256,42 +306,26 @@ void ingest(Acc& a, dstd::StringView line) {
     // Entity declaration: a metadata record keyed prov_entity:<hash>.
     // Entity type description: prov_type:<type> = "<role>|<description>".
     if (key.size() > TYPE_PREFIX.size() && key.starts_with(TYPE_PREFIX)) {
-        dstd::String name(key.substr(TYPE_PREFIX.size()));
-        if (!a.types.count(name)) {
-            dstd::StringView val = str_field(args, "value");
-            auto bar = val.find('|');
-            ProvenanceType t;
-            t.name = name;
-            if (bar != dstd::StringView::npos) {
-                t.role = val.substr(0, bar);
-                t.description = val.substr(bar + 1);
-            } else {
-                t.description = val;
-            }
-            a.types.emplace(std::move(name), std::move(t));
-        }
+        ProvenanceType t;
+        t.name = key.substr(TYPE_PREFIX.size());
+        dstd::StringView val = str_field(args, "value");
+        if (val.find('|') != dstd::StringView::npos) t.role = take_field(val);
+        t.description = val;
+        declare(a, std::move(t));
         return;
     }
     if (key.size() > ENTITY_PREFIX.size() && key.starts_with(ENTITY_PREFIX)) {
         ++a.stats.entity_records;
-        dstd::String hash(key.substr(ENTITY_PREFIX.size()));
-        auto& e = a.entities[hash];
-        if (e.hash.empty()) {
-            e.hash = hash;
-            dstd::StringView val = str_field(args, "value");
-            dstd::StringView parts[4];
-            for (auto& part : parts) {
-                auto bar = val.find('|');
-                part = val.substr(0, bar);
-                val = bar == dstd::StringView::npos ? dstd::StringView{}
-                                                    : val.substr(bar + 1);
-            }
-            e.type = parts[0];
-            e.id = parts[1];
-            e.store = parts[2].empty() ? "memory" : dstd::String(parts[2]);
-            e.uri = parts[3];
-        }
-        add_pid(e.pids, pid);
+        ProvenanceEntity e;
+        e.hash = key.substr(ENTITY_PREFIX.size());
+        dstd::StringView val = str_field(args, "value");
+        e.type = take_field(val);
+        e.id = take_field(val);
+        e.store = take_field(val);
+        if (e.store.empty()) e.store = "memory";
+        e.uri = val;
+        e.pids.push_back(pid);
+        declare(a, std::move(e));
         return;
     }
 
@@ -299,8 +333,9 @@ void ingest(Acc& a, dstd::StringView line) {
     if (cat != "PROV" && cat != "PROV_CONT") return;
     auto aid = str_field(args, "prov_aid");
     if (aid.empty()) return;
-    auto& act = a.activities[dstd::String(aid)];
+    auto& act = a.parts[dstd::String(aid)].emplace_back();
     act.aid = aid;
+    act.ts = static_cast<std::uint64_t>(int_field(root, "ts", 0));
     split_hashes(str_field(args, "prov_used"), act.used);
     split_hashes(str_field(args, "prov_generated"), act.generated);
     if (cat == "PROV_CONT") {
@@ -310,103 +345,133 @@ void ingest(Acc& a, dstd::StringView line) {
     ++a.stats.prov_events;
     act.has_main = true;
     act.name = str_field(root, "name");
+    act.cat = cat;
     act.activity = str_field(args, "prov_activity");
     act.pid = pid;
-    act.ts = static_cast<std::uint64_t>(int_field(root, "ts", 0));
     act.dur = static_cast<std::uint64_t>(int_field(root, "dur", 0));
     act.nused = int_field(args, "prov_nused", -1);
     act.ngen = int_field(args, "prov_ngen", -1);
 }
 
+template <class T>
+void append(dstd::Vector<T>& to, dstd::Vector<T>&& from) {
+    to.insert(to.end(), std::make_move_iterator(from.begin()),
+              std::make_move_iterator(from.end()));
+}
+
 Acc merge(Acc&& x, Acc&& y) {
-    x.entity_relations.insert(
-        x.entity_relations.end(),
-        std::make_move_iterator(y.entity_relations.begin()),
-        std::make_move_iterator(y.entity_relations.end()));
-    for (auto& [n, t] : y.types) x.types.emplace(n, std::move(t));
-    for (auto& [h, e] : y.entities) {
-        auto it = x.entities.find(h);
-        if (it == x.entities.end()) {
-            x.entities.emplace(h, std::move(e));
-        } else {
-            for (auto p : e.pids) add_pid(it->second.pids, p);
-        }
-    }
-    for (auto& [aid, act] : y.activities) {
-        auto it = x.activities.find(aid);
-        if (it == x.activities.end()) {
-            x.activities.emplace(aid, std::move(act));
-            continue;
-        }
-        auto& t = it->second;
-        const auto append = [](auto& to, const auto& from) {
-            to.insert(to.end(), from.begin(), from.end());
-        };
-        append(t.used, act.used);
-        append(t.generated, act.generated);
-        append(t.invalidated, act.invalidated);
-        append(t.updated, act.updated);
-        if (act.has_main) {
-            t.has_main = true;
-            t.name = std::move(act.name);
-            t.activity = std::move(act.activity);
-            t.pid = act.pid;
-            t.ts = act.ts;
-            t.dur = act.dur;
-            t.nused = act.nused;
-            t.ngen = act.ngen;
-        }
-    }
+    append(x.entity_relations, std::move(y.entity_relations));
+    append(x.events, std::move(y.events));
+    for (auto& [n, t] : y.types) declare(x, std::move(t));
+    for (auto& [h, e] : y.entities) declare(x, std::move(e));
+    for (auto& [aid, parts] : y.parts) append(x.parts[aid], std::move(parts));
     x.stats.entity_records += y.stats.entity_records;
     x.stats.prov_events += y.stats.prov_events;
     x.stats.cont_events += y.stats.cont_events;
     return std::move(x);
 }
 
+bool comes_before(const ProvenanceActivity& x, const ProvenanceActivity& y) {
+    return std::tie(x.ts, x.aid, x.pid, x.name, x.cat, x.activity, x.dur,
+                    x.used, x.generated, x.invalidated, x.updated, x.nused,
+                    x.ngen) < std::tie(y.ts, y.aid, y.pid, y.name, y.cat,
+                                       y.activity, y.dur, y.used, y.generated,
+                                       y.invalidated, y.updated, y.nused,
+                                       y.ngen);
+}
+
+// The activity of one prov_aid: its PROV event, then the chunks in the order
+// they were written.
+ProvenanceActivity join_parts(dstd::Vector<ProvenanceActivity>&& parts) {
+    std::sort(parts.begin(), parts.end(), [](const auto& x, const auto& y) {
+        if (x.has_main != y.has_main) return x.has_main;
+        return comes_before(x, y);
+    });
+    ProvenanceActivity act = std::move(parts[0]);
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        append(act.used, std::move(parts[i].used));
+        append(act.generated, std::move(parts[i].generated));
+    }
+    return act;
+}
+
+// Events that share a process, an id and a time would share an aid too, so each
+// after the first gets the next free number. An aid from the trace stays.
+void number_events(Acc& a) {
+    std::sort(a.events.begin(), a.events.end(), comes_before);
+    // The aids in use, each with the last number that went after it. The views
+    // stay valid, because only an aid with no view changes.
+    dstd::HashMap<dstd::StringView, std::size_t> last;
+    for (const auto& [aid, parts] : a.parts) last.emplace(aid, 0);
+    for (auto& event : a.events) {
+        const auto [it, fresh] = last.emplace(event.aid, 0);
+        if (fresh) continue;
+        dstd::String aid;
+        do {
+            aid = dstd::fmt<"{}:{}">(event.aid, ++it->second);
+        } while (last.contains(aid));
+        event.aid = std::move(aid);
+        last.emplace(event.aid, 0);
+    }
+}
+
 ProvenanceGraph finish(Acc&& a) {
     ProvenanceGraph g;
-    dstd::HashSet<dstd::String> referenced_extra;
     g.stats = a.stats;
     for (auto& [n, t] : a.types) g.types.push_back(std::move(t));
-    for (const auto& r : a.entity_relations) {
-        referenced_extra.insert(r.subject);
-        referenced_extra.insert(r.object);
-    }
-    g.entity_relations = a.entity_relations;
     std::sort(g.types.begin(), g.types.end(),
               [](const auto& x, const auto& y) { return x.name < y.name; });
-    dstd::HashSet<dstd::StringView> referenced(referenced_extra.begin(),
-                                               referenced_extra.end());
-    for (const auto& [aid, act] : a.activities) {
-        if (!act.has_main) ++g.stats.orphan_chunks;
+
+    // Processes repeat the relations they share, and an edge is one edge.
+    g.entity_relations = std::move(a.entity_relations);
+    const auto edge = [](const ProvenanceEntityRelation& r) {
+        return std::tie(r.relation, r.subject, r.object);
+    };
+    std::sort(g.entity_relations.begin(), g.entity_relations.end(),
+              [&](const auto& x, const auto& y) { return edge(x) < edge(y); });
+    g.entity_relations.erase(
+        std::unique(
+            g.entity_relations.begin(), g.entity_relations.end(),
+            [&](const auto& x, const auto& y) { return edge(x) == edge(y); }),
+        g.entity_relations.end());
+
+    number_events(a);
+    g.activities = std::move(a.events);
+    for (auto& [aid, parts] : a.parts) {
+        const std::size_t part_count = parts.size();
+        g.activities.push_back(join_parts(std::move(parts)));
+        if (!g.activities.back().has_main) g.stats.orphan_chunks += part_count;
+    }
+    std::sort(g.activities.begin(), g.activities.end(), comes_before);
+    dstd::HashSet<dstd::StringView> referenced;
+    for (const auto& r : g.entity_relations) {
+        referenced.insert(r.subject);
+        referenced.insert(r.object);
+    }
+    for (const auto& act : g.activities) {
         if ((act.nused >= 0 &&
              static_cast<std::size_t>(act.nused) != act.used.size()) ||
             (act.ngen >= 0 &&
              static_cast<std::size_t>(act.ngen) != act.generated.size()))
             ++g.stats.truncated_activities;
-        for (const auto& h : act.used) referenced.insert(h);
-        for (const auto& h : act.generated) referenced.insert(h);
-        for (const auto& h : act.invalidated) referenced.insert(h);
-        for (const auto& h : act.updated) referenced.insert(h);
+        for (const auto* ids :
+             {&act.used, &act.generated, &act.invalidated, &act.updated})
+            for (const auto& h : *ids) referenced.insert(h);
     }
     for (const auto& [h, e] : a.entities)
         if (!referenced.count(h)) ++g.stats.isolated_entities;
     for (auto h : referenced)
-        if (!a.entities.count(dstd::String(h))) ++g.stats.dangling_hashes;
+        if (!a.entities.count(h)) ++g.stats.dangling_hashes;
 
     g.entities.reserve(a.entities.size());
-    for (auto& [h, e] : a.entities) g.entities.push_back(std::move(e));
-    g.activities.reserve(a.activities.size());
-    for (auto& [aid, act] : a.activities)
-        g.activities.push_back(std::move(act));
-    // Deterministic output order.
+    for (auto& [h, e] : a.entities) {
+        std::sort(e.pids.begin(), e.pids.end());
+        g.entities.push_back(std::move(e));
+    }
     std::sort(g.entities.begin(), g.entities.end(),
               [](const auto& x, const auto& y) {
-                  return std::tie(x.type, x.id) < std::tie(y.type, y.id);
-              });
-    std::sort(g.activities.begin(), g.activities.end(),
-              [](const auto& x, const auto& y) {
-                  return std::tie(x.ts, x.aid) < std::tie(y.ts, y.aid);
+                  return std::tie(x.type, x.id, x.hash) <
+                         std::tie(y.type, y.id, y.hash);
               });
     return g;
 }
@@ -435,7 +500,10 @@ void members(json::Writer& w, dstd::StringView key, const V& v,
 struct Span {
     std::uint64_t begin = 0, end = 0;
     dstd::String aid;
+    // The nearest span before this one that ends later, or NO_SPAN.
+    std::size_t outer = 0;
 };
+constexpr std::size_t NO_SPAN = static_cast<std::size_t>(-1);
 using SpanIndex = dstd::HashMap<std::int64_t, dstd::Vector<Span>>;
 
 SpanIndex index_spans(dstd::Span<const ProvenanceActivity> acts) {
@@ -444,10 +512,19 @@ SpanIndex index_spans(dstd::Span<const ProvenanceActivity> acts) {
         if (!a.has_main) continue;
         idx[a.pid].push_back(Span{a.ts, a.ts + a.dur, a.aid});
     }
-    for (auto& [pid, v] : idx)
+    for (auto& [pid, v] : idx) {
+        // Of two that start together, the shorter one is the inner one.
         std::sort(v.begin(), v.end(), [](const Span& x, const Span& y) {
-            return x.begin < y.begin;
+            return std::tie(x.begin, y.end, x.aid) <
+                   std::tie(y.begin, x.end, y.aid);
         });
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            std::size_t before = i == 0 ? NO_SPAN : i - 1;
+            while (before != NO_SPAN && v[before].end <= v[i].end)
+                before = v[before].outer;
+            v[i].outer = before;
+        }
+    }
     return idx;
 }
 
@@ -458,51 +535,49 @@ const Span* find_span(const SpanIndex& idx, std::int64_t pid,
     auto it = idx.find(pid);
     if (it == idx.end()) return nullptr;
     const auto& v = it->second;
-    auto ub = std::upper_bound(
+    const auto ub = std::upper_bound(
         v.begin(), v.end(), ts,
         [](std::uint64_t t, const Span& s) { return t < s.begin; });
-    int guard = 0;
-    while (ub != v.begin() && guard++ < 256) {
-        --ub;
-        if (ub->end >= ts) return &*ub;
-    }
-    return nullptr;
-}
-
-dstd::StringView classify(dstd::StringView name) {
-    static const dstd::HashSet<dstd::StringView> reads = {
-        "read",  "pread", "pread64", "readv",  "preadv", "fread", "fgets",
-        "fgetc", "getc",  "getline", "fscanf", "mmap",   "mmap64"};
-    static const dstd::HashSet<dstd::StringView> writes = {
-        "write", "pwrite", "pwrite64", "writev",  "pwritev",   "fwrite",
-        "fputs", "fputc",  "putc",     "fprintf", "ftruncate", "truncate"};
-    static const dstd::HashSet<dstd::StringView> opens = {
-        "open",    "open64", "openat",  "openat64", "creat",
-        "creat64", "fopen",  "fopen64", "fdopen",   "freopen"};
-    static const dstd::HashSet<dstd::StringView> deletes = {
-        "unlink", "unlinkat", "remove", "rmdir"};
-    if (reads.count(name)) return "read";
-    if (writes.count(name)) return "write";
-    if (opens.count(name)) return "open";
-    if (deletes.count(name)) return "delete";
-    return "meta";
+    std::size_t at = ub == v.begin()
+                         ? NO_SPAN
+                         : static_cast<std::size_t>(ub - v.begin()) - 1;
+    // Every span between one that ended and its outer one ended too.
+    while (at != NO_SPAN && v[at].end < ts) at = v[at].outer;
+    return at == NO_SPAN ? nullptr : &v[at];
 }
 
 struct IoAgg {
     std::uint64_t calls = 0, bytes = 0;
 };
 
+struct FileText {
+    dstd::String text;
+    // A relative text ("." or "out/x") names a file per process, so this keeps
+    // the processes that recorded it.
+    dstd::Vector<std::int64_t> pids;
+};
+
+struct StartRecord {
+    std::int64_t ts = 0;
+    dstd::String cwd_hash;
+    bool operator<(const StartRecord& o) const {
+        return std::tie(ts, cwd_hash) < std::tie(o.ts, o.cwd_hash);
+    }
+};
+
 struct IoAcc {
     // key: aid \x1f fhash \x1f op
     dstd::HashMap<dstd::String, IoAgg> agg;
-    dstd::HashMap<dstd::String, dstd::String> fh;  // fhash -> absolute path
-    // Relative FH paths ("." , "share/hip/version") are relative to the
-    // process cwd; the same hash names different files in different pids.
-    dstd::HashMap<dstd::String, dstd::String> rel_fh;    // "pid:fhash" -> rel
-    dstd::HashMap<dstd::String, dstd::String> sh;        // string hash -> text
-    dstd::HashMap<std::int64_t, dstd::String> cwd_hash;  // pid -> SH hash
+    dstd::HashMap<dstd::String, FileText> fh;         // file hash -> path
+    dstd::HashMap<dstd::String, dstd::String> sh;     // string hash -> text
+    dstd::HashMap<std::int64_t, StartRecord> starts;  // pid -> first start
     std::uint64_t events = 0, attributed = 0;
 };
+
+void add_start(IoAcc& a, std::int64_t pid, StartRecord&& start) {
+    auto [it, fresh] = a.starts.try_emplace(pid);
+    if (fresh || start < it->second) it->second = std::move(start);
+}
 
 void add_io(IoAcc& a, dstd::StringView aid, dstd::StringView fhash,
             dstd::StringView op, std::uint64_t bytes) {
@@ -528,19 +603,18 @@ void ingest_io(IoAcc& a, const SpanIndex& spans, dstd::StringView line) {
         if (text.empty() || hash.empty()) return;
         if (name == "SH") {
             a.sh.emplace(dstd::String(hash), dstd::String(text));
-        } else if (text.front() == '/') {
-            a.fh.emplace(dstd::String(hash), dstd::String(text));
-        } else {
-            a.rel_fh.emplace(
-                dstd::fmt<"{}:{}">(int_field(root, "pid", 0), hash),
-                dstd::String(text));
+            return;
         }
+        auto& file = a.fh[dstd::String(hash)];
+        file.text = text;
+        if (text.front() != '/') add_pid(file.pids, int_field(root, "pid", 0));
         return;
     }
-    if (name == "start") {  // process start record: args.cwd is an SH hash
+    if (name == "start") {  // process start record: args.cwd is a hash
         auto cwd = str_field(args, "cwd");
         if (!cwd.empty())
-            a.cwd_hash.emplace(int_field(root, "pid", 0), dstd::String(cwd));
+            add_start(a, int_field(root, "pid", 0),
+                      {int_field(root, "ts", 0), dstd::String(cwd)});
         return;
     }
     auto cat = str_field(root, "cat");
@@ -553,23 +627,24 @@ void ingest_io(IoAcc& a, const SpanIndex& spans, dstd::StringView line) {
                   static_cast<std::uint64_t>(int_field(root, "ts", 0)));
     if (sp == nullptr) return;
     ++a.attributed;
-    if (name == "rename" || name == "renameat") {
+    if (name == "rename" || name == "renameat" || name == "renameat2") {
         add_io(a, sp->aid, fhash, "delete", 0);
         auto np = str_field(args, "newpath_hash");
         if (!np.empty()) add_io(a, sp->aid, np, "write", 0);
         return;
     }
-    auto op = classify(name);
-    std::int64_t ret = int_field(args, "ret", 0);
-    std::uint64_t bytes = 0;
-    if ((op == "read" || op == "write") && ret > 0) {
-        bytes = static_cast<std::uint64_t>(ret);
-        // fread/fwrite return items, not bytes
-        std::int64_t size = int_field(args, "size", 1);
-        if ((name == "fread" || name == "fwrite") && size > 1)
-            bytes *= static_cast<std::uint64_t>(size);
-    }
-    add_io(a, sp->aid, fhash, op, bytes);
+    const auto number = [&](dstd::StringView key) {
+        const auto v = args[key];
+        return v.error() ? dstd::nullopt : json::json_integer(v.value_unsafe());
+    };
+    using trace::internal::IoCall;
+    const IoCall call =
+        trace::internal::io_call_of(name).value_or(IoCall{"meta"});
+    add_io(a, sp->aid, fhash, call.op,
+           call.bytes_moved({.ret = number("ret"),
+                             .size = number("size"),
+                             .ret_len = number("ret_len"),
+                             .str_len = number("str_len")}));
 }
 
 IoAcc merge_io(IoAcc&& x, IoAcc&& y) {
@@ -578,10 +653,16 @@ IoAcc merge_io(IoAcc&& x, IoAcc&& y) {
         t.calls += g.calls;
         t.bytes += g.bytes;
     }
-    for (auto& [h, p] : y.fh) x.fh.emplace(h, std::move(p));
-    for (auto& [h, p] : y.rel_fh) x.rel_fh.emplace(h, std::move(p));
+    for (auto& [h, f] : y.fh) {
+        auto [it, fresh] = x.fh.try_emplace(h);
+        if (fresh) {
+            it->second = std::move(f);
+        } else {
+            for (auto pid : f.pids) add_pid(it->second.pids, pid);
+        }
+    }
     for (auto& [h, p] : y.sh) x.sh.emplace(h, std::move(p));
-    for (auto& [pid, h] : y.cwd_hash) x.cwd_hash.emplace(pid, std::move(h));
+    for (auto& [pid, s] : y.starts) add_start(x, pid, std::move(s));
     x.events += y.events;
     x.attributed += y.attributed;
     return std::move(x);
@@ -605,6 +686,17 @@ bool excluded(dstd::StringView p) {
           "/lib/", "/lib64/", "/opt/rocm", "/opt/cray/", "/collab/usr/"})
         if (p.starts_with(pre)) return true;
     return p == "/dev/null" || p.empty();
+}
+
+// The absolute path that a uri names, "" for a uri of another kind.
+dstd::StringView uri_path(dstd::StringView uri) {
+    constexpr dstd::StringView FILE_SCHEME = "file://";
+    if (uri.starts_with(FILE_SCHEME)) {
+        const auto path = uri.find('/', FILE_SCHEME.size());
+        return path == dstd::StringView::npos ? dstd::StringView{}
+                                              : uri.substr(path);
+    }
+    return uri.starts_with('/') ? uri : dstd::StringView{};
 }
 
 dstd::Vector<ProvenanceMount> host_mount_table(
@@ -676,8 +768,8 @@ dstd::Pair<dstd::String, dstd::String> split_mount(
         }
     }
     auto rel_of = [&](std::size_t n) {
-        return n >= path.size() ? dstd::String(".")
-                                : dstd::String(path.substr(n + 1));
+        return n + 1 >= path.size() ? dstd::String(".")
+                                    : dstd::String(path.substr(n + 1));
     };
     if (best) return {best->path, rel_of(best->path.size())};
     // Rabbit (NNF) staging mounts are per-job and absent on the serving host.
@@ -792,9 +884,11 @@ coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
         slot_count, 0);
     if (!scanned) co_return scanned.error();
     ProvenanceGraph g = finish(std::move(scanned->value));
-    if (!options.include_io || g.activities.empty()) co_return g;
+    if (!options.include_io || (g.activities.empty() && g.entities.empty()))
+        co_return g;
 
-    // Second pass: POSIX/STDIO calls inside provenance activities.
+    // Second pass: POSIX/STDIO calls inside provenance activities, and the
+    // file records that the entities name.
     const SpanIndex spans = index_spans(g.activities);
     duql::Query io_query = constant_query(
         "cat == \"POSIX\" or cat == \"STDIO\" or name == \"FH\" or "
@@ -819,62 +913,84 @@ coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
     };
     dstd::HashMap<dstd::String, std::int64_t> pid_of;  // aid -> pid
     for (const auto& a : g.activities) pid_of[a.aid] = a.pid;
-    // fhash as seen by `pid` -> absolute path ("" when it cannot be resolved).
-    // Relative FH paths resolve against that process's cwd (start record).
-    auto resolve = [&](dstd::StringView fhash,
-                       std::int64_t pid) -> dstd::String {
-        if (auto it = io_acc.fh.find(fhash); it != io_acc.fh.end())
-            return it->second;
-        auto rt = io_acc.rel_fh.find(dstd::fmt<"{}:{}">(pid, fhash));
-        if (rt == io_acc.rel_fh.end()) return {};
-        auto ch = io_acc.cwd_hash.find(pid);
-        if (ch == io_acc.cwd_hash.end()) return {};
-        auto cwd = io_acc.sh.find(ch->second);
-        if (cwd == io_acc.sh.end() || cwd->second.empty()) return {};
-        dstd::String rel = rt->second;
-        while (rel.rfind("./", 0) == 0) rel.erase(0, 2);
-        if (rel.empty() || rel == ".") return cwd->second;
-        return dstd::fmt<"{}{}{}">(cwd->second,
-                                   cwd->second.back() == '/' ? "" : "/", rel);
+    // The absolute path of a file record as `pid` sees it, "" when it cannot be
+    // told. A relative one starts at the process cwd.
+    auto resolve = [&](const FileText& file, std::int64_t pid) -> dstd::String {
+        if (file.text.front() == '/') return file.text;
+        auto start = io_acc.starts.find(pid);
+        if (start == io_acc.starts.end()) return {};
+        const dstd::String& hash = start->second.cwd_hash;
+        dstd::StringView cwd;
+        if (auto it = io_acc.fh.find(hash); it != io_acc.fh.end())
+            cwd = it->second.text;
+        else if (auto text = io_acc.sh.find(hash); text != io_acc.sh.end())
+            cwd = text->second;
+        if (!cwd.starts_with('/')) return {};
+        return dstd::String(
+            dstd::normalize(dstd::PathView(cwd) / file.text).str());
     };
-    dstd::HashMap<dstd::String, ProvenanceFile> files;  // by abs path
+    dstd::Map<dstd::String, ProvenanceFile> files;  // by abs path
     dstd::HashSet<dstd::String> dropped;
+    // A file can have a hash per spelling of its path. The smallest one names
+    // it.
     auto add_file = [&](dstd::StringView fhash, dstd::StringView path) -> bool {
         if (path.empty()) return false;
-        if (files.count(path)) return true;
+        if (auto it = files.find(path); it != files.end()) {
+            if (fhash < it->second.fhash) it->second.fhash = fhash;
+            return true;
+        }
         if (!keep(path)) {
             dropped.insert(dstd::String(path));
             return false;
         }
-        files[dstd::String(path)] =
-            ProvenanceFile{dstd::String(fhash), dstd::String(path), "", ""};
+        files.emplace(
+            dstd::String(path),
+            ProvenanceFile{dstd::String(fhash), dstd::String(path), "", ""});
         return true;
+    };
+    dstd::Map<dstd::String, dstd::String> recorded;  // abs path -> fhash
+    const auto add_recorded = [&](dstd::String path, dstd::StringView fhash) {
+        if (path.empty()) return;
+        auto [it, fresh] = recorded.try_emplace(std::move(path), fhash);
+        if (!fresh && fhash < it->second) it->second = fhash;
     };
     for (auto& [key, agg] : io_acc.agg) {
         auto p1 = key.find('\x1f');
         auto p2 = key.find('\x1f', p1 + 1);
         dstd::String aid = key.substr(0, p1);
         dstd::String fhash = key.substr(p1 + 1, p2 - p1 - 1);
-        dstd::String path = resolve(fhash, pid_of[aid]);
+        auto record = io_acc.fh.find(fhash);
+        if (record == io_acc.fh.end()) continue;
+        dstd::String path = resolve(record->second, pid_of[aid]);
+        // A process can use the record that another process wrote.
+        add_recorded(path, fhash);
         if (!add_file(fhash, path)) continue;
-        g.accesses.push_back(ProvenanceAccess{
-            aid, fhash, path, key.substr(p2 + 1), agg.calls, agg.bytes});
+        g.accesses.push_back(
+            ProvenanceAccess{std::move(aid), std::move(fhash), std::move(path),
+                             key.substr(p2 + 1), agg.calls, agg.bytes});
     }
     // Entity <-> file: the uri names the file, or prefixes it (a DB prefix
     // like pdb70 -> pdb70_a3m.ffdata, or a directory).
+    for (const auto& [fhash, file] : io_acc.fh) {
+        if (file.pids.empty()) add_recorded(file.text, fhash);
+        for (auto pid : file.pids) add_recorded(resolve(file, pid), fhash);
+    }
     for (const auto& e : g.entities) {
-        if (e.uri.size() < 2 || e.uri.front() != '/') continue;
-        for (const auto& [fh, path] : io_acc.fh) {
-            bool match =
-                path == e.uri ||
-                (path.starts_with(e.uri) &&
-                 (e.uri.back() == '/' || path[e.uri.size()] == '/' ||
-                  path[e.uri.size()] == '_' || path[e.uri.size()] == '.'));
-            if (match && add_file(fh, path))
+        const dstd::StringView uri = uri_path(e.uri);
+        if (uri.size() < 2) continue;
+        for (auto it = recorded.lower_bound(uri);
+             it != recorded.end() && it->first.starts_with(uri); ++it) {
+            const dstd::String& path = it->first;
+            const bool match = path.size() == uri.size() || uri.back() == '/' ||
+                               dstd::StringView("/_.").find(path[uri.size()]) !=
+                                   dstd::StringView::npos;
+            if (match && add_file(it->second, path))
                 g.entity_files.push_back(
-                    ProvenanceEntityFile{e.hash, fh, path});
+                    ProvenanceEntityFile{e.hash, it->second, path});
         }
     }
+    for (auto& a : g.accesses) a.fhash = files.find(a.path)->second.fhash;
+    for (auto& e : g.entity_files) e.fhash = files.find(e.path)->second.fhash;
     g.stats.files_excluded = dropped.size();
 
     auto table = host_mount_table(options.mounts);
@@ -896,13 +1012,25 @@ coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
     const auto by_path = [](const auto& x, const auto& y) {
         return x.path < y.path;
     };
-    std::sort(g.files.begin(), g.files.end(), by_path);
     std::sort(g.mounts.begin(), g.mounts.end(), by_path);
-    std::sort(g.accesses.begin(), g.accesses.end(),
-              [](const auto& x, const auto& y) {
-                  return std::tie(x.aid, x.path, x.op) <
-                         std::tie(y.aid, y.path, y.op);
-              });
+    // Two hashes of one file are one access.
+    const auto access = [](const ProvenanceAccess& a) {
+        return std::tie(a.aid, a.path, a.op);
+    };
+    std::sort(
+        g.accesses.begin(), g.accesses.end(),
+        [&](const auto& x, const auto& y) { return access(x) < access(y); });
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < g.accesses.size(); ++i) {
+        if (kept > 0 && access(g.accesses[kept - 1]) == access(g.accesses[i])) {
+            g.accesses[kept - 1].calls += g.accesses[i].calls;
+            g.accesses[kept - 1].bytes += g.accesses[i].bytes;
+        } else {
+            if (kept != i) g.accesses[kept] = std::move(g.accesses[i]);
+            ++kept;
+        }
+    }
+    g.accesses.resize(kept);
     co_return g;
 }
 

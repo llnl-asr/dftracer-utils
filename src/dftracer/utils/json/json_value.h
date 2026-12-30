@@ -185,6 +185,10 @@ inline double json_number(simdjson::dom::element el) {
     return 0;
 }
 
+/// The whole number in @p el, which can be text; the part before the point of
+/// one with a fraction. Nothing when it holds no number that fits.
+dstd::Optional<std::int64_t> json_integer(simdjson::dom::element el);
+
 }  // namespace dftracer::utils::json
 
 #endif  // DFTRACER_UTILS_JSON_JSON_VALUE_H

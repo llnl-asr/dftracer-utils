@@ -9,6 +9,11 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <simdjson.h>
 
+#include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <utility>
+
 namespace dftracer::utils::domains::analysis::comparator {
 
 namespace {
@@ -29,168 +34,243 @@ dstd::Vector<dstd::String> split_csv(dstd::StringView s) {
     return result;
 }
 
-bool is_number(simdjson::dom::element v) {
-    return v.is_double() || v.is_int64() || v.is_uint64();
-}
+constexpr dstd::StringView METRICS[] = {"count", "duration", "size",
+                                        "transfer_size", "bandwidth"};
+constexpr dstd::StringView SORT_ORDERS[] = {"regression"};
+constexpr dstd::StringView GROUP_KEYS[] = {"cat", "name"};
 
-bool member_string(simdjson::dom::element obj, dstd::StringView key,
-                   dstd::String& out) {
-    auto r = obj[key];
-    if (r.error() || !r.value_unsafe().is_string()) return false;
-    out = dstd::String(r.value_unsafe().get_string().value_unsafe());
-    return true;
-}
+// Reads the values of a config file. `where` names the value that is read, such
+// as `nodes[0].children[1].duql`, for the error of a value that does not fit.
+// Each function returns false after it wrote the error.
+class ConfigReader {
+   public:
+    explicit ConfigReader(dstd::String& error) : error_(error) {}
 
-bool member_number(simdjson::dom::element obj, dstd::StringView key,
-                   double& out) {
-    auto r = obj[key];
-    if (r.error() || !is_number(r.value_unsafe())) return false;
-    out = r.value_unsafe().get_double().value_unsafe();
-    return true;
-}
-
-bool member_array(simdjson::dom::element obj, dstd::StringView key,
-                  simdjson::dom::array& out) {
-    auto r = obj[key];
-    if (r.error() || !r.value_unsafe().is_array()) return false;
-    out = r.value_unsafe().get_array().value_unsafe();
-    return true;
-}
-
-dstd::Vector<dstd::String> strings_of(simdjson::dom::array items) {
-    dstd::Vector<dstd::String> out;
-    for (auto elem : items) {
-        if (elem.is_string())
-            out.push_back(dstd::String(elem.get_string().value_unsafe()));
+    bool root(simdjson::dom::element value, ComparisonConfig& cfg) {
+        dstd::Optional<dstd::String> baseline, variant;
+        if (!members(
+                value, "",
+                [&](dstd::StringView key, auto item, dstd::StringView where) {
+                    if (key == "baseline") return path(item, where, baseline);
+                    if (key == "variant") return path(item, where, variant);
+                    if (key == "defaults")
+                        return defaults(item, where, cfg.defaults);
+                    if (key == "nodes") return nodes(item, where, cfg.nodes);
+                    return unknown(where);
+                }))
+            return false;
+        if (!baseline) return fail("baseline", "is missing");
+        if (!variant) return fail("variant", "is missing");
+        cfg.baseline = dstd::Path(*baseline);
+        cfg.variant = dstd::Path(*variant);
+        return true;
     }
-    return out;
-}
 
-dstd::Vector<double> numbers_of(simdjson::dom::array items) {
-    dstd::Vector<double> out;
-    for (auto elem : items) {
-        if (is_number(elem)) out.push_back(elem.get_double().value_unsafe());
+   private:
+    bool fail(dstd::StringView where, dstd::StringView what) {
+        error_ = dstd::fmt<"'{}' {}">(where, what);
+        return false;
     }
-    return out;
+
+    bool unknown(dstd::StringView where) {
+        return fail(where, "is not a known key");
+    }
+
+    template <class Read>
+    bool members(simdjson::dom::element value, dstd::StringView where,
+                 Read&& read) {
+        simdjson::dom::object object;
+        if (value.get(object) != simdjson::SUCCESS) {
+            if (!where.empty()) return fail(where, "must be a JSON object");
+            error_ = "the config must be a JSON object";
+            return false;
+        }
+        for (const auto [key, item] : object) {
+            const dstd::String name =
+                dstd::fmt<"{}{}{}">(where, where.empty() ? "" : ".", key);
+            if (!read(dstd::StringView(key), item, name)) return false;
+        }
+        return true;
+    }
+
+    template <class Read>
+    bool items(simdjson::dom::element value, dstd::StringView where,
+               Read&& read) {
+        simdjson::dom::array array;
+        if (value.get(array) != simdjson::SUCCESS)
+            return fail(where, "must be an array");
+        std::size_t at = 0;
+        for (const auto item : array)
+            if (!read(item, dstd::fmt<"{}[{}]">(where, at++))) return false;
+        return true;
+    }
+
+    template <class Out>
+    bool string(simdjson::dom::element value, dstd::StringView where,
+                Out& out) {
+        dstd::StringView text;
+        if (value.get(text) != simdjson::SUCCESS)
+            return fail(where, "must be a string");
+        out = dstd::String(text);
+        return true;
+    }
+
+    bool path(simdjson::dom::element value, dstd::StringView where,
+              dstd::Optional<dstd::String>& out) {
+        if (!string(value, where, out)) return false;
+        return !out->empty() || fail(where, "must not be empty");
+    }
+
+    template <class Out>
+    bool number(simdjson::dom::element value, dstd::StringView where,
+                double least, double most, Out& out) {
+        double number = 0;
+        if (value.get(number) != simdjson::SUCCESS)
+            return fail(where, "must be a number");
+        if (number < least)
+            return fail(where, dstd::fmt<"must be at least {}">(least));
+        if (number > most)
+            return fail(where, dstd::fmt<"must be at most {}">(most));
+        out = number;
+        return true;
+    }
+
+    // One of the names of `known`.
+    template <std::size_t N, class Out>
+    bool choice(simdjson::dom::element value, dstd::StringView where,
+                const dstd::StringView (&known)[N], Out& out) {
+        dstd::String text;
+        if (!string(value, where, text)) return false;
+        if (std::find(std::begin(known), std::end(known), text) ==
+            std::end(known)) {
+            dstd::String what =
+                dstd::fmt<"is '{}', which is not one of ">(text);
+            dstd::fmt_append_join<", ">(what, known);
+            return fail(where, what);
+        }
+        out = std::move(text);
+        return true;
+    }
+
+    template <std::size_t N, class Out>
+    bool choices(simdjson::dom::element value, dstd::StringView where,
+                 const dstd::StringView (&known)[N], Out& out) {
+        dstd::Vector<dstd::String> names;
+        if (!items(value, where, [&](auto item, dstd::StringView at) {
+                return choice(item, at, known, names.emplace_back());
+            }))
+            return false;
+        out = std::move(names);
+        return true;
+    }
+
+    template <class Out>
+    bool percentiles(simdjson::dom::element value, dstd::StringView where,
+                     Out& out) {
+        dstd::Vector<double> read;
+        if (!items(value, where, [&](auto item, dstd::StringView at) {
+                return number(item, at, 0.0, 1.0, read.emplace_back());
+            }))
+            return false;
+        out = std::move(read);
+        return true;
+    }
+
+    // The settings that the defaults and a node share.
+    template <class Settings>
+    bool setting(dstd::StringView key, simdjson::dom::element item,
+                 dstd::StringView where, Settings& out) {
+        if (key == "metrics") return choices(item, where, METRICS, out.metrics);
+        if (key == "percentiles")
+            return percentiles(item, where, out.percentiles);
+        if (key == "threshold_pct")
+            return number(item, where, 0.0, HUGE_VAL, out.threshold_pct);
+        if (key == "sort_by")
+            return choice(item, where, SORT_ORDERS, out.sort_by);
+        return unknown(where);
+    }
+
+    bool defaults(simdjson::dom::element value, dstd::StringView where,
+                  ComparisonDefaults& out) {
+        return members(
+            value, where,
+            [&](dstd::StringView key, auto item, dstd::StringView at) {
+                if (key == "time_interval_ms")
+                    return number(item, at,
+                                  ComparisonDefaults::MIN_TIME_INTERVAL_MS,
+                                  ComparisonDefaults::MAX_TIME_INTERVAL_MS,
+                                  out.time_interval_ms);
+                return setting(key, item, at, out);
+            });
+    }
+
+    bool nodes(simdjson::dom::element value, dstd::StringView where,
+               dstd::Vector<ComparisonNode>& out) {
+        return items(value, where, [&](auto item, dstd::StringView at) {
+            return node(item, at, out.emplace_back());
+        });
+    }
+
+    bool node(simdjson::dom::element value, dstd::StringView where,
+              ComparisonNode& out) {
+        dstd::Optional<dstd::String> name, filter;
+        if (!members(value, where,
+                     [&](dstd::StringView key, auto item, dstd::StringView at) {
+                         if (key == "name") return string(item, at, name);
+                         // Files from before duql call the filter `query`.
+                         if (key == "duql" || key == "query") {
+                             if (filter) return fail(at, "is a second filter");
+                             return string(item, at, filter);
+                         }
+                         if (key == "group_by")
+                             return choices(item, at, GROUP_KEYS, out.group_by);
+                         if (key == "children")
+                             return nodes(item, at, out.children);
+                         return setting(key, item, at, out);
+                     }))
+            return false;
+        if (!name) return fail(dstd::fmt<"{}.name">(where), "is missing");
+        out.name = std::move(*name);
+        if (filter) out.query = std::move(*filter);
+        return true;
+    }
+
+    dstd::String& error_;
+};
+
+ComparisonNode root_node() {
+    ComparisonNode node;
+    node.name = "root";
+    node.group_by = {"cat", "name"};
+    return node;
 }
 
 }  // namespace
 
 // static
-bool ComparisonConfig::parse_node(simdjson::dom::element val,
-                                  ComparisonNode& node, dstd::String& error) {
-    if (!val.is_object()) {
-        error = "node must be a JSON object";
-        return false;
-    }
-
-    if (!member_string(val, "name", node.name)) {
-        error = "node missing required string field 'name'";
-        return false;
-    }
-
-    member_string(val, "duql", node.query);
-
-    simdjson::dom::array items;
-    if (member_array(val, "group_by", items)) {
-        for (auto elem : items) {
-            if (elem.is_string()) {
-                node.group_by.push_back(
-                    dstd::String(elem.get_string().value_unsafe()));
-            }
-        }
-    }
-
-    if (member_array(val, "metrics", items)) node.metrics = strings_of(items);
-    if (member_array(val, "percentiles", items))
-        node.percentiles = numbers_of(items);
-
-    double threshold = 0;
-    if (member_number(val, "threshold_pct", threshold))
-        node.threshold_pct = threshold;
-
-    dstd::String sort_by;
-    if (member_string(val, "sort_by", sort_by))
-        node.sort_by = std::move(sort_by);
-
-    if (member_array(val, "children", items)) {
-        for (auto child_elem : items) {
-            ComparisonNode child;
-            if (!parse_node(child_elem, child, error)) return false;
-            node.children.push_back(std::move(child));
-        }
-    }
-
-    return true;
-}
-
-// static
 dstd::Optional<ComparisonConfig> ComparisonConfig::from_json_file(
     dstd::PathView path, dstd::String& error) {
-    auto loaded = dstd::fs::read_file(path);
-    if (!loaded) {
-        error = dstd::fmt<"failed to read or parse JSON file: {}">(path);
+    const auto content = dstd::fs::read_file(path);
+    if (!content) {
+        error =
+            dstd::fmt<"cannot read {}: {}">(path, content.error().message());
         return dstd::nullopt;
     }
-    const dstd::String& content = *loaded;
-
     simdjson::dom::parser parser;
-    auto result = parser.parse(content.data(), content.size());
-    if (result.error()) {
-        error = dstd::fmt<"failed to parse JSON file: {}">(path);
+    simdjson::dom::element root;
+    if (const auto refused =
+            parser.parse(content->data(), content->size()).get(root)) {
+        error = dstd::fmt<"{} is not valid JSON: {}">(
+            path, simdjson::error_message(refused));
         return dstd::nullopt;
     }
-
-    auto root = result.value_unsafe();
-    if (!root.is_object()) {
-        error = "JSON root must be an object";
-        return dstd::nullopt;
-    }
-
     ComparisonConfig cfg;
-
-    dstd::String baseline_text;
-    if (!member_string(root, "baseline", baseline_text)) {
-        error = "missing required string field 'baseline'";
+    dstd::String what;
+    if (!ConfigReader(what).root(root, cfg)) {
+        error = dstd::fmt<"{}: {}">(path, what);
         return dstd::nullopt;
     }
-
-    cfg.baseline = dstd::Path(baseline_text);
-    dstd::String variant_text;
-    if (!member_string(root, "variant", variant_text)) {
-        error = "missing required string field 'variant'";
-        return dstd::nullopt;
-    }
-    cfg.variant = dstd::Path(variant_text);
-
-    auto defaults_result = root["defaults"];
-    if (!defaults_result.error() &&
-        defaults_result.value_unsafe().is_object()) {
-        auto defaults_val = defaults_result.value_unsafe();
-
-        simdjson::dom::array items;
-        if (member_array(defaults_val, "metrics", items))
-            cfg.defaults.metrics = strings_of(items);
-        if (member_array(defaults_val, "percentiles", items))
-            cfg.defaults.percentiles = numbers_of(items);
-        member_number(defaults_val, "threshold_pct",
-                      cfg.defaults.threshold_pct);
-        member_number(defaults_val, "time_interval_ms",
-                      cfg.defaults.time_interval_ms);
-        member_string(defaults_val, "sort_by", cfg.defaults.sort_by);
-    }
-
-    simdjson::dom::array nodes;
-    if (member_array(root, "nodes", nodes)) {
-        for (auto node_elem : nodes) {
-            ComparisonNode node;
-            if (!parse_node(node_elem, node, error)) {
-                return dstd::nullopt;
-            }
-            cfg.nodes.push_back(std::move(node));
-        }
-    }
-
+    if (cfg.nodes.empty()) cfg.nodes.push_back(root_node());
     return cfg;
 }
 
@@ -203,15 +283,13 @@ ComparisonConfig ComparisonConfig::from_cli(dstd::Path baseline,
     cfg.baseline = std::move(baseline);
     cfg.variant = std::move(variant);
 
-    ComparisonNode node;
-    node.name = "root";
+    ComparisonNode node = root_node();
     // Empty query compares every event; an app category (FUNCTION-mode traces
     // use cat like "dynamo", not POSIX/STDIO) is only applied when the caller
     // passes one. Defaulting to a POSIX/STDIO filter silently matched zero
     // events on non-IO traces.
     node.query = std::move(query);
-    node.group_by =
-        group_by_str.empty() ? split_csv("cat,name") : split_csv(group_by_str);
+    if (!group_by_str.empty()) node.group_by = split_csv(group_by_str);
 
     cfg.nodes.push_back(std::move(node));
     return cfg;

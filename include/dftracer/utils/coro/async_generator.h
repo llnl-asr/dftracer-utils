@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/detail/frame.h>
 #include <dftracer/utils/coro/detail/pool_resume.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -54,7 +55,7 @@ class AsyncGenerator {
    public:
     using value_type = T;
 
-    struct promise_type : PromiseBase {
+    struct promise_type : detail::EndingPromise<promise_type> {
         alignas(T) std::byte value_storage[sizeof(T)];
         bool has_value = false;
 
@@ -67,7 +68,10 @@ class AsyncGenerator {
                 has_value = false;
             }
         }
-        ~promise_type() { clear_value(); }
+        ~promise_type() {
+            clear_value();
+            this->report_unfinished();
+        }
 
         AsyncGenerator get_return_object() {
             return AsyncGenerator{
@@ -75,17 +79,23 @@ class AsyncGenerator {
         }
 
         detail::EnterPoolOnStart initial_suspend() noexcept {
-            return {&context};
+            return {&this->context};
         }
 
         auto yield_value(T value) noexcept {
             clear_value();
             ::new (static_cast<void*>(value_storage)) T(std::move(value));
             has_value = true;
-            return ToConsumer{&context};
+            return ToConsumer{&this->context};
         }
 
-        auto final_suspend() noexcept { return ToConsumer{&context}; }
+        auto final_suspend() noexcept {
+            this->finished.store(true, std::memory_order_relaxed);
+            detail::report_finish(
+                std::coroutine_handle<promise_type>::from_promise(*this)
+                    .address());
+            return ToConsumer{&this->context};
+        }
 
         detail::ValueQuery<bool> await_transform(
             this_coro::StopRequestedTag) noexcept {
@@ -105,8 +115,8 @@ class AsyncGenerator {
                           }) {
                 at_cancel = this->cancel_requested();
             }
-            return detail::InPool<U&&>{static_cast<U&&>(awaitable), &context,
-                                       false, at_cancel};
+            return detail::InPool<U&&>{static_cast<U&&>(awaitable),
+                                       &this->context, false, at_cancel};
         }
 
         void return_void() noexcept {}
@@ -155,7 +165,8 @@ class AsyncGenerator {
             p.set_root_promise(nullptr);
             p.cancel_link = nullptr;
             p.parent_end =
-                settled_ ? nullptr : detail::cancel_end_for<Promise>();
+                settled_ ? nullptr
+                         : detail::cancel_end_for<Promise, promise_type>();
             Executor* awaiter_executor = nullptr;
             if constexpr (std::is_base_of_v<PromiseBase, Promise>) {
                 p.set_root_promise(awaiting.promise().get_root_promise());
@@ -167,26 +178,18 @@ class AsyncGenerator {
             }
             p.continuation_executor = awaiter_executor;
             p.executor = awaiter_executor;
-            handle_.resume();
+            p.started = true;
+            detail::resume_awaited(p, handle_);
             if (!p.handoff.exchange(true, std::memory_order_acq_rel))
                 return true;
-            if constexpr (requires { awaiting.promise().propagate_cancel(); }) {
-                if (settled_) return false;
-                if (p.cancelled && awaiting.promise().propagate_cancel()) {
-                    return true;
-                }
-                if (p.error && awaiting.promise().propagate_error(
-                                   std::move(*p.error), false)) {
-                    return true;
-                }
-            }
-            return false;
+            return !settled_ && detail::end_awaiter<Promise>(awaiting, p);
         }
 
         dstd::Optional<T> await_resume() {
             if (!handle_) {
                 return dstd::nullopt;
             }
+            detail::report_await_end(handle_.promise());
             if (handle_.promise().cancelled) {
                 detail::cancelled_unstoppable(
                     "a stopped generator read by a frame that cannot stop");
@@ -247,6 +250,7 @@ class AsyncGenerator {
                 return out;
             }
             auto& promise = handle_.promise();
+            detail::report_await_end(promise);
             if (promise.cancelled) {
                 out.stopped = true;
             } else if (promise.error) {

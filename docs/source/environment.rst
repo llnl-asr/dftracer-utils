@@ -484,14 +484,17 @@ Monitor (coroutine/task instrumentation)
        ``deep``, ``trace``, or any other non-empty value for ``summary``.
        ``0`` or ``false`` disables it, unless ``DFTRACER_UTILS_MONITOR_FILE``
        is also set.
+       A child that is forked after the monitor started is not watched.
    * - ``DFTRACER_UTILS_MONITOR_FILE``
      - unset (no CSV)
-     - Path to write a CSV of monitor events. Setting only this (without
-       ``DFTRACER_UTILS_MONITOR``) still enables ``summary`` mode.
+     - Path to write a CSV with one row per coroutine. A coroutine that
+       still runs or waits when the process exits has ``finish_tid`` ``-1``. Setting only this (without
+       ``DFTRACER_UTILS_MONITOR``) still enables ``summary`` mode. A file that
+       cannot be written is logged as an error.
    * - ``DFTRACER_UTILS_MONITOR_MIN_US``
      - ``0`` (no filter)
-     - Minimum event duration in microseconds for an entry to appear in
-       monitor output.
+     - Minimum duration in whole microseconds for a coroutine to appear in the
+       table, the tree, the log lines and the CSV.
 
 Plugin and JIT build
 ----------------------

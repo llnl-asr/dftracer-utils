@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
 #include <atomic>
@@ -279,7 +280,7 @@ void AsyncMutex::unlock_contended() {
         // Read the handle first: resuming may end the waiter's frame, which
         // holds `next`.
         std::coroutine_handle<> awaiter = next->awaiter_;
-        awaiter.resume();
+        detail::resume_slice(awaiter);
         next = t_handoff_head;
         if (next == nullptr) break;
         t_handoff_head = next->next_;

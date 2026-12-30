@@ -7,7 +7,6 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <simdjson.h>
 
 #include <cstddef>
 
@@ -23,8 +22,12 @@ struct ComparisonDefaults {
     dstd::Vector<double> percentiles = {0.50, 0.95, 0.99};
     /// Hide changes below this percentage in the output.
     double threshold_pct = 0.0;
-    /// Time bucket width in milliseconds for aggregation windows.
+    /// Time bucket width in milliseconds for aggregation windows, from
+    /// MIN_TIME_INTERVAL_MS, because the windows count whole microseconds, to
+    /// MAX_TIME_INTERVAL_MS, 31 years, which fits 64 bits in nanoseconds too.
     double time_interval_ms = 5000.0;
+    static constexpr double MIN_TIME_INTERVAL_MS = 0.001;
+    static constexpr double MAX_TIME_INTERVAL_MS = 1e12;
     /// Sort order for groups: "regression" sorts worst regressions first.
     dstd::String sort_by = "regression";
 };
@@ -39,7 +42,8 @@ struct ComparisonNode {
     dstd::String name;
     /// Additional query filter, AND'd with the parent's composed query.
     dstd::String query;
-    /// Extra group-by keys beyond the default (cat, name).
+    /// The group keys. Only cat and name are supported, and the groups are
+    /// always by both.
     dstd::Vector<dstd::String> group_by;
 
     /// Per-node metric override (nullopt = inherit from parent).
@@ -101,8 +105,10 @@ struct ComparisonConfig {
     /// Force rebuild of existing indexes.
     bool force_rebuild = false;
 
-    /// Parse a JSON config file. Returns nullopt and sets @p error on
-    /// failure.
+    /// Parse a JSON config file. A key that is not known, a value of the wrong
+    /// type and a name that the comparator does not have are errors. Without
+    /// nodes the config gets one node that compares every event. Returns
+    /// nullopt and sets @p error on failure.
     static dstd::Optional<ComparisonConfig> from_json_file(dstd::PathView path,
                                                            dstd::String& error);
 
@@ -123,8 +129,6 @@ struct ComparisonConfig {
     void resolve();
 
    private:
-    static bool parse_node(simdjson::dom::element val, ComparisonNode& node,
-                           dstd::String& error);
     void resolve_node(ComparisonNode& node, dstd::StringView parent_query,
                       dstd::Span<const dstd::String> parent_metrics,
                       dstd::Span<const double> parent_percentiles,

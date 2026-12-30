@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <coro/failing.h>
+#include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/hooks.h>
+#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/coro/time.h>
+#include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/coro/yield.h>
+#include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/thread.h>
+#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -14,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -55,6 +63,73 @@ coro::CoroutineHooks counting_hooks(Counts& counts) {
     return hooks;
 }
 
+/// The coroutines that a hook named and that did not end yet, by address.
+struct Ledger {
+    std::mutex mutex;
+    dstd::HashMap<const void*, int> open;
+    std::size_t finished = 0;
+    std::size_t unknown_ends = 0;
+    /// The awaits of each coroutine that began and did not end yet.
+    dstd::HashMap<const void*, int> open_awaits;
+    std::size_t awaits = 0;
+    /// A second begin before the end, or an end without a begin.
+    std::size_t unpaired = 0;
+    /// A slice or an await that ended out of order on its thread.
+    std::size_t misnested = 0;
+
+    void begin(const void* coroutine) {
+        const std::lock_guard lock(mutex);
+        open.emplace(coroutine, 0);
+    }
+};
+
+/// The slices and the awaits that run on this thread, the last one on top.
+thread_local dstd::Vector<const void*> t_running;
+
+void go_back(void* user, const void* coroutine) {
+    auto* l = static_cast<Ledger*>(user);
+    if (!t_running.empty() && t_running.back() == coroutine) {
+        t_running.pop_back();
+        return;
+    }
+    const std::lock_guard lock(l->mutex);
+    ++l->misnested;
+}
+
+coro::CoroutineHooks ledger_hooks(Ledger& ledger) {
+    coro::CoroutineHooks hooks;
+    hooks.user = &ledger;
+    hooks.enqueue = [](void* user, const void* coroutine,
+                       coro::CoroutineOrigin) {
+        static_cast<Ledger*>(user)->begin(coroutine);
+    };
+    hooks.resume = [](void*, const void* coroutine) {
+        t_running.push_back(coroutine);
+    };
+    hooks.suspend = &go_back;
+    hooks.await_return = &go_back;
+    hooks.finish = [](void* user, const void* coroutine) {
+        auto* l = static_cast<Ledger*>(user);
+        const std::lock_guard lock(l->mutex);
+        ++l->finished;
+        if (l->open.erase(coroutine) == 0) ++l->unknown_ends;
+    };
+    hooks.await_begin = [](void* user, const void* coroutine) {
+        auto* l = static_cast<Ledger*>(user);
+        t_running.push_back(coroutine);
+        l->begin(coroutine);
+        const std::lock_guard lock(l->mutex);
+        ++l->awaits;
+        if (++l->open_awaits[coroutine] != 1) ++l->unpaired;
+    };
+    hooks.await_end = [](void* user, const void* coroutine) {
+        auto* l = static_cast<Ledger*>(user);
+        const std::lock_guard lock(l->mutex);
+        if (l->open_awaits.erase(coroutine) == 0) ++l->unpaired;
+    };
+    return hooks;
+}
+
 /// Passes each callback on to the table of a log and counts it.
 struct Relay {
     const coro::CoroutineHooks* log = nullptr;
@@ -84,6 +159,7 @@ coro::CoroutineHooks relay_hooks(Relay& state) {
     hooks.suspend = &relay<&coro::CoroutineHooks::suspend>;
     hooks.finish = &relay<&coro::CoroutineHooks::finish>;
     hooks.await_begin = &relay<&coro::CoroutineHooks::await_begin>;
+    hooks.await_return = &relay<&coro::CoroutineHooks::await_return>;
     hooks.await_end = &relay<&coro::CoroutineHooks::await_end>;
     hooks.idle = [](void* user) {
         auto* r = static_cast<Relay*>(user);
@@ -108,6 +184,109 @@ coro::CoroTask<void> await_inline(std::atomic<int>& sum) {
 coro::CoroTask<void> spawn_yielders(coro::Scope& scope, std::size_t children) {
     for (std::size_t i = 0; i < children; ++i) scope.spawn(yield_twice());
     co_return;
+}
+
+coro::CoroTask<void> fails(bool waits) {
+    if (waits) co_await coro::yield();
+    co_await coro_test::failing_task("planned");
+}
+
+/// Ends with the error of @p depth awaits below it.
+coro::CoroTask<void> fails_below(int depth, bool waits) {
+    if (depth == 0)
+        co_await fails(waits);
+    else
+        co_await fails_below(depth - 1, waits);
+}
+
+using IntResult = dstd::Expected<int, int>;
+coro::CoroTask<IntResult> refused(bool waits) {
+    if (waits) co_await coro::yield();
+    co_return dstd::Unexpected(7);
+}
+coro::CoroTask<IntResult> refused_below(bool waits) {
+    auto below = refused(waits);
+    co_return co_await coro::or_fail(std::move(below));
+}
+
+coro::CoroTask<void> stops(bool waits) {
+    if (waits) co_await coro::yield();
+    co_await coro::stop_here();
+}
+coro::CoroTask<void> stops_below(bool waits) { co_await stops(waits); }
+
+coro::CoroTask<void> sleeps() { co_await coro::sleep(std::chrono::hours(1)); }
+coro::CoroTask<void> sleeps_below() { co_await sleeps(); }
+
+coro::AsyncGenerator<int> numbers(bool waits) {
+    for (int i = 0;; ++i) {
+        if (waits) co_await coro::yield();
+        co_yield i;
+    }
+}
+
+coro::CoroTask<void> settle_each(bool waits) {
+    auto failing = co_await coro::settle(fails_below(3, waits));
+    CHECK(failing.error);
+    auto stopped = co_await coro::settle(stops_below(waits));
+    CHECK(stopped.stopped);
+    const auto refusal = co_await refused_below(waits);
+    CHECK(!refusal);
+}
+
+coro::CoroTask<void> take_two(bool waits) {
+    auto source = numbers(waits);
+    (void)co_await source.next();
+    (void)co_await source.next();
+}
+
+coro::CoroTask<void> stop_sleepers(coro::Scope& scope) {
+    for (int i = 0; i < 8; ++i) scope.spawn(sleeps_below());
+    co_await coro::sleep(std::chrono::milliseconds(1));
+    scope.request_stop();
+}
+
+coro::CoroTask<void> wait_for_two() {
+    co_await coro::when_all(yield_twice(), yield_twice());
+}
+
+coro::CoroTask<void> gets() {
+    co_await yield_twice();
+    dftu_utils_test::ok(yield_twice().get());
+}
+
+coro::CoroTask<void> awaits_done() {
+    auto plain = inline_child();
+    CHECK(plain.get().has_value());
+    co_await yield_twice();
+    auto done = inline_child();
+    done.handle().resume();
+    REQUIRE(done.done());
+    CHECK(co_await std::move(done) == 1);
+    auto also_done = inline_child();
+    also_done.handle().resume();
+    const auto outcome = co_await coro::settle(std::move(also_done));
+    CHECK(outcome.value);
+}
+
+coro::AsyncGenerator<int> three() {
+    for (int i = 0; i < 3; ++i) {
+        co_await coro::yield();
+        co_yield i;
+    }
+}
+coro::CoroTask<void> take_all() {
+    auto source = three();
+    int items = 0;
+    while (true) {
+        const auto item = co_await source.next();
+        if (!item) break;
+        ++items;
+    }
+    CHECK(items == 3);
+    // A read after the end reads nothing.
+    const auto after = co_await source.next();
+    CHECK(!after);
 }
 
 /// Runs @p children tasks that each yield twice, in one scope on @p rt.
@@ -153,6 +332,101 @@ TEST_SUITE("CoroutineHooks") {
         CHECK(sum.load() == 1);
         CHECK(counts.await_begin.load() >= 1);
         CHECK(counts.await_begin.load() == counts.await_end.load());
+    }
+
+    TEST_CASE("each coroutine that began reports one end") {
+        const struct {
+            const char* name;
+            coro::CoroTask<void> (*task)();
+        } ways[] = {
+            {"value", [] { return yield_twice(); }},
+            {"error and stop at once", [] { return settle_each(false); }},
+            {"error and stop later", [] { return settle_each(true); }},
+            {"stop from outside",
+             []() -> coro::CoroTask<void> {
+                 co_await coro::with_scope(stop_sleepers);
+             }},
+            {"generator left early", [] { return take_two(false); }},
+            {"waiting generator left early", [] { return take_two(true); }},
+            {"when_all", [] { return wait_for_two(); }},
+            {"blocking get", [] { return gets(); }},
+            {"task that is done", [] { return awaits_done(); }},
+            {"generator read to its end", [] { return take_all(); }},
+        };
+        for (const auto& way : ways) {
+            for (const std::size_t threads : {1, 4}) {
+                CAPTURE(way.name);
+                CAPTURE(threads);
+                Ledger ledger;
+                const coro::CoroutineHooks hooks = ledger_hooks(ledger);
+                {
+                    Runtime rt(threads);
+                    coro::set_coroutine_hooks(&hooks);
+                    dftu_utils_test::ok(rt.block_on(way.task()));
+                    rt.shutdown();
+                }
+                coro::set_coroutine_hooks(nullptr);
+                CHECK(ledger.finished > 0);
+                CHECK(ledger.open.empty());
+                CHECK(ledger.awaits > 0);
+                CHECK(ledger.unpaired == 0);
+                CHECK(ledger.open_awaits.empty());
+                CHECK(ledger.misnested == 0);
+            }
+        }
+    }
+
+    TEST_CASE("a task that fails reports its end once") {
+        // Only tasks run here, and each is named before it ends.
+        Ledger ledger;
+        const coro::CoroutineHooks hooks = ledger_hooks(ledger);
+        Runtime rt(1);
+        coro::set_coroutine_hooks(&hooks);
+        dftu_utils_test::ok(rt.block_on(settle_each(true)));
+        rt.shutdown();
+        coro::set_coroutine_hooks(nullptr);
+        CHECK(ledger.unknown_ends == 0);
+    }
+
+    TEST_CASE("each executor shows the slices that it runs") {
+        Counts counts;
+        const coro::CoroutineHooks hooks = counting_hooks(counts);
+        coro::RunLoop loop;
+        auto task = yield_twice();
+        const auto handle = task.handle();
+        coro::set_coroutine_hooks(&hooks);
+        loop.post(handle);
+        loop.drive_until([&] { return handle.done(); });
+        coro::set_coroutine_hooks(nullptr);
+        CHECK(counts.resume.load() == 3);
+        CHECK(counts.suspend.load() == 3);
+    }
+
+    TEST_CASE("the fields before await_return keep their places") {
+        const auto slice = [](void*, const void*) {};
+        const auto idle = [](void*) {};
+        const coro::CoroutineHooks hooks{
+            nullptr, [](void*, const void*, coro::CoroutineOrigin) {},
+            slice,   slice,
+            slice,   slice,
+            slice,   idle};
+        CHECK(hooks.await_end == +slice);
+        CHECK(hooks.idle == +idle);
+        CHECK(hooks.await_return == nullptr);
+    }
+
+    TEST_CASE("a table with no await_begin sees no return and no end") {
+        Counts counts;
+        coro::CoroutineHooks hooks = counting_hooks(counts);
+        hooks.await_begin = nullptr;
+        hooks.await_return = hooks.await_end;
+        coro::set_coroutine_hooks(&hooks);
+        Runtime rt(1);
+        dftu_utils_test::ok(rt.block_on(gets()));
+        rt.shutdown();
+        coro::set_coroutine_hooks(nullptr);
+        CHECK(counts.finish.load() > 0);
+        CHECK(counts.await_end.load() == 0);
     }
 
     TEST_CASE("a removed table sees no more events on the same workers") {

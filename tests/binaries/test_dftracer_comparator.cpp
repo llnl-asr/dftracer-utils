@@ -756,4 +756,128 @@ TEST_SUITE("DFTracerComparator") {
             }
         }
     }
+
+    // Nine reads of 10 us in the first second, one of 110 us two seconds later
+    // and one write. The mean duration is the mean over the time windows, so it
+    // is 20 us in one window and 60 us in two.
+    TEST_CASE("a config sets the filter, the window and the metrics") {
+        const auto binary = find_comparator_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
+        dftu_utils_test::ScopedTestDir dir("comparator_config");
+        dstd::String text;
+        const auto add = [&](dstd::StringView name, int ts, int dur) {
+            text += dstd::fmt<
+                "{\"id\":1,\"name\":\"{}\",\"cat\":\"POSIX\",\"pid\":1,"
+                "\"tid\":1,\"ts\":{},\"dur\":{},\"ph\":1,"
+                "\"args\":{\"ret\":8}}\n">(name, 100'000'000 + ts, dur);
+        };
+        for (int i = 0; i < 9; ++i) add("read", i * 1000, 10);
+        add("read", 2'000'000, 110);
+        add("write", 1000, 5);
+        const dstd::Path trace =
+            dftu_utils_test::write_gz_trace(dir.file("t.pfw.gz"), text);
+        const auto config = dir.file("config.json");
+        // The metric `metric` of the first node, or -1.
+        const auto value_of = [&](dstd::StringView metric,
+                                  dstd::StringView members,
+                                  dstd::Vector<dstd::String> flags) {
+            REQUIRE(
+                dstd::fs::write_file(
+                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}"{}})">(
+                                trace, trace, members))
+                    .has_value());
+            flags.insert(flags.begin(), {"--config", dstd::String(config.str()),
+                                         "--format", "json"});
+            int code = 0;
+            const auto json = dftu_utils_test::run_process_capture(
+                binary, flags, /*capture_stderr=*/false, &code);
+            CHECK(code == 0);
+            const dftu_utils_test::JsonRoot parsed(json);
+            double value = -1;
+            simdjson::dom::element node;
+            REQUIRE(!parsed.root["nodes"].at(0).get(node));
+            simdjson::dom::array metrics;
+            REQUIRE(!node["summary"]["metrics"].get(metrics));
+            for (const simdjson::dom::element m : metrics) {
+                dstd::StringView name;
+                REQUIRE(!m["name"].get(name));
+                if (name == metric) REQUIRE(!m["baseline"].get(value));
+            }
+            return value;
+        };
+        const dstd::StringView reads =
+            R"(,"nodes":[{"name":"r","duql":"name == \"read\""}])";
+        const dstd::String fine = dstd::fmt<"{}{}">(
+            reads, R"(,"defaults":{"time_interval_ms":1000})");
+        CHECK(value_of("count", reads, {}) == 10);
+        CHECK(value_of("dur_mean", reads, {}) == 20);
+        CHECK(value_of("dur_mean", fine, {}) == 60);
+        // The command line wins over the file.
+        CHECK(value_of("dur_mean", fine, {"-t", "100000"}) == 20);
+        // Without nodes every event counts, and --duql narrows any config.
+        CHECK(value_of("count", "", {}) == 11);
+        CHECK(value_of("count", "", {"-q", R"(name == "write")"}) == 1);
+        CHECK(value_of("count", reads, {"-q", "dur > 50"}) == 1);
+        // Metrics and percentiles are those of the file.
+        const dstd::StringView few =
+            R"(,"defaults":{"metrics":["duration"],"percentiles":[0.57]})";
+        CHECK(value_of("count", few, {}) == -1);
+        CHECK(value_of("dur_p57", few, {}) > 0);
+        CHECK(value_of("dur_p95", few, {}) == -1);
+    }
+
+    TEST_CASE("a config or an option that does not fit stops the run") {
+        const auto binary = find_comparator_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_comparator");
+        dftu_utils_test::ScopedTestDir dir("comparator_wrong");
+        const dstd::Path trace = dftu_utils_test::write_gz_trace(
+            dir.file("t.pfw.gz"),
+            R"({"id":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":5,)"
+            R"("dur":5,"ph":1,"args":{"ret":8}})"
+            "\n");
+        const auto refused = [&](dstd::Vector<dstd::String> args,
+                                 dstd::StringView why) {
+            CAPTURE(why);
+            const auto result =
+                dftu_utils_test::run_tool_result(binary, std::move(args));
+            CAPTURE(result.text);
+            CHECK(result.exit_code == 1);
+            CHECK(contains(result.text, why));
+        };
+        const auto config = dir.file("config.json");
+        const auto with_config = [&](dstd::StringView members,
+                                     dstd::StringView why) {
+            REQUIRE(
+                dstd::fs::write_file(
+                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}",{}})">(
+                                trace, trace, members))
+                    .has_value());
+            refused({"--config", dstd::String(config.str())}, why);
+        };
+        with_config(R"("nodes":[{"name":"r","filter":"a"}])",
+                    "'nodes[0].filter' is not a known key");
+        with_config(R"("nodes":[{"name":"r","duql":"name =="}])",
+                    "Invalid query for node 'r'");
+        refused({"--config", dstd::String(dir.file("none.json").str())},
+                "cannot read");
+        const dstd::String path(trace.str());
+        const auto with_flags = [&](dstd::Vector<dstd::String> flags,
+                                    dstd::StringView why) {
+            flags.insert(flags.begin(),
+                         {"--baseline", path, "--variant", path});
+            refused(std::move(flags), why);
+        };
+        with_flags({"--group-by", "cat,pid"}, "'pid' is not supported");
+        with_flags({"--format", "xml"}, "'xml' is not table or json");
+        with_flags({"-t", "0"}, "at least 1 microsecond");
+        with_flags({"-t", "100000000000000000000"}, "at most 1e+12 ms");
+        with_flags({"--preset", "dlio", "--group-by", "tid"},
+                   "'tid' is not supported");
+        REQUIRE(dstd::fs::write_file(
+                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}"})">(
+                                trace, trace))
+                    .has_value());
+        refused({"--config", dstd::String(config.str()), "--group-by", "pid"},
+                "'pid' is not supported");
+    }
 }

@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/value.h>
+#include <dftracer/utils/trace/io_call.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 #include <simdjson.h>
@@ -137,12 +138,33 @@ inline bool parse_event_scalars(json::Value& root, EventScalars& out) {
 }
 
 // What a record adds to the I/O counts. A record of no I/O category is not
-// counted, and only one with "read" or "write" in its name moves bytes.
+// counted, so a trace that holds the library call and the kernel call of one
+// read counts it once. Only a call that trace::io_bytes knows moves bytes.
 struct IoRecord {
     bool counted = false;
-    double read = 0;
-    double write = 0;
+    trace::IoBytes bytes{};
 };
+
+// The fields of `args` that tell the bytes of a call. A key that repeats keeps
+// its first value, as a key lookup does.
+inline trace::IoCallArgs io_args_of(simdjson::dom::object args) {
+    trace::IoCallArgs out;
+    const auto keep = [](dstd::Optional<std::int64_t>& to,
+                         simdjson::dom::element value) {
+        if (!to) to = json::json_integer(value);
+    };
+    for (const auto [key, value] : args) {
+        if (key == "ret")
+            keep(out.ret, value);
+        else if (key == "size")
+            keep(out.size, value);
+        else if (key == "ret_len")
+            keep(out.ret_len, value);
+        else if (key == "str_len")
+            keep(out.str_len, value);
+    }
+    return out;
+}
 
 inline IoRecord io_of(simdjson::dom::element root) {
     const auto text = [&root](dstd::StringView key) {
@@ -153,15 +175,10 @@ inline IoRecord io_of(simdjson::dom::element root) {
     const dstd::StringView cat = text("cat");
     IoRecord io{.counted = cat == "POSIX" || cat == "STDIO" || cat == "IO"};
     if (!io.counted) return io;
-    const auto ret = root["args"]["ret"];
-    const double bytes =
-        ret.error() ? 0 : json::json_number(ret.value_unsafe());
-    if (!(bytes > 0)) return io;
-    const dstd::StringView name = text("name");
-    if (name.find("write") != dstd::StringView::npos)
-        io.write = bytes;
-    else if (name.find("read") != dstd::StringView::npos)
-        io.read = bytes;
+    simdjson::dom::object args;
+    if (root["args"].get(args) != simdjson::SUCCESS) return io;
+    io.bytes = trace::io_bytes(text("name"), io_args_of(args))
+                   .value_or(trace::IoBytes{});
     return io;
 }
 
@@ -301,6 +318,61 @@ inline bool is_fork_syscall(dstd::StringView name) {
            name.find("sys_clone") != dstd::StringView::npos ||
            name.find("sys_fork") != dstd::StringView::npos ||
            name.find("sys_vfork") != dstd::StringView::npos;
+}
+
+// The number in args.ret, or nothing when it has none.
+inline dstd::Optional<double> call_result(simdjson::dom::object args) {
+    const auto ret = args["ret"];
+    if (ret.error() || !ret.is_number()) return dstd::nullopt;
+    return json::json_number(ret.value_unsafe());
+}
+
+// The process in args.ppid that started `pid`, or nothing when it names none.
+inline dstd::Optional<std::int64_t> parent_of(simdjson::dom::object args,
+                                              std::int64_t pid) {
+    const auto ppid = args["ppid"];
+    if (ppid.error()) return dstd::nullopt;
+    const auto parent = saturate_i64(json::json_number(ppid.value_unsafe()));
+    if (parent <= 0 || parent == pid) return dstd::nullopt;
+    return parent;
+}
+
+// Sets `kept` to `text` when it is the first or sorts before it, so the order
+// of the records does not pick the text of a process that has two.
+inline void keep_least(dstd::String& kept, dstd::StringView text) {
+    if (!text.empty() && (kept.empty() || text < kept)) kept = text;
+}
+
+// Adds `hash` to the host hashes of a process, which are nearly always one.
+inline void add_host_hash(dstd::Vector<dstd::String>& hashes,
+                          dstd::StringView hash) {
+    if (!hash.empty() &&
+        std::find(hashes.begin(), hashes.end(), hash) == hashes.end())
+        hashes.emplace_back(hash);
+}
+
+// The host of a process with these hashes: the name that sorts first, or
+// nothing when no hash has a name in `names`.
+inline dstd::String host_of(dstd::Span<const dstd::String> hashes,
+                            const dstd::StringViewMap<dstd::String>& names) {
+    dstd::String host;
+    for (const dstd::String& hash : hashes)
+        if (const auto it = names.find(hash); it != names.end())
+            keep_least(host, it->second);
+    return host;
+}
+
+// The process that the call `name` made: its pid, -1 when the trace does not
+// tell it, or nothing when the call made none. `ret` is args.ret, if present.
+// fork returns 0 to the child it made and posix_spawn an error number.
+inline dstd::Optional<std::int64_t> spawned_child(dstd::StringView name,
+                                                  dstd::Optional<double> ret) {
+    if (!is_fork_syscall(name)) return dstd::nullopt;
+    if (!ret) return -1;
+    if (name.starts_with("posix_spawn"))
+        return *ret == 0 ? dstd::Optional<std::int64_t>(-1) : dstd::nullopt;
+    if (*ret <= 0) return dstd::nullopt;
+    return saturate_i64(*ret);
 }
 
 }  // namespace dftracer::utils::domains::server

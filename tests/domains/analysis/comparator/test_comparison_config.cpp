@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/domains/analysis/comparator/comparison_config.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <testing_utilities.h>
 
 using namespace dftracer::utils;
 
@@ -228,5 +232,193 @@ TEST_SUITE("ComparisonConfigPreset") {
         const auto& q = cfg->nodes[5].query;
         CHECK(q.find("POSIX") != dstd::String::npos);
         CHECK(q.find("STDIO") != dstd::String::npos);
+    }
+}
+
+namespace {
+
+struct Parsed {
+    dstd::Optional<ComparisonConfig> config;
+    dstd::String error;
+};
+
+Parsed parse(dstd::StringView json) {
+    dftu_utils_test::ScopedTestDir dir("comparison_config");
+    const auto path = dir.file("config.json");
+    REQUIRE(dstd::fs::write_file(path, json).has_value());
+    Parsed out;
+    out.config = ComparisonConfig::from_json_file(path, out.error);
+    return out;
+}
+
+// The config of both paths and `members`.
+Parsed parse_with(dstd::StringView members) {
+    return parse(dstd::fmt<R"({"baseline":"b","variant":"v"{}{}})">(
+        members.empty() ? "" : ",", members));
+}
+
+}  // namespace
+
+TEST_SUITE("ComparisonConfigFile") {
+    TEST_CASE("every field is read") {
+        const auto [cfg, error] = parse(R"({
+            "baseline": "./b", "variant": "./v",
+            "defaults": {"metrics": ["count", "size"],
+                         "percentiles": [0, 0.5, 1],
+                         "threshold_pct": 2, "time_interval_ms": 250.5,
+                         "sort_by": "regression"},
+            "nodes": [
+                {"name": "io", "duql": "cat == \"POSIX\"",
+                 "group_by": ["cat", "name"],
+                 "children": [
+                    {"name": "reads", "duql": "name == \"read\"",
+                     "metrics": ["bandwidth"], "percentiles": [],
+                     "threshold_pct": 7.5, "sort_by": "regression"},
+                    {"name": "all"}]},
+                {"name": ""}]})");
+        CAPTURE(error);
+        REQUIRE(cfg.has_value());
+        CHECK(cfg->baseline == "./b");
+        CHECK(cfg->variant == "./v");
+        CHECK(cfg->defaults.metrics ==
+              dstd::Vector<dstd::String>{"count", "size"});
+        CHECK(cfg->defaults.percentiles == dstd::Vector<double>{0, 0.5, 1});
+        CHECK(cfg->defaults.threshold_pct == 2);
+        CHECK(cfg->defaults.time_interval_ms == 250.5);
+        REQUIRE(cfg->nodes.size() == 2);
+        const auto& io = cfg->nodes[0];
+        CHECK(io.name == "io");
+        CHECK(io.query == "cat == \"POSIX\"");
+        CHECK(io.group_by == dstd::Vector<dstd::String>{"cat", "name"});
+        CHECK(!io.metrics.has_value());
+        REQUIRE(io.children.size() == 2);
+
+        ComparisonConfig resolved = *cfg;
+        resolved.resolve();
+        const auto& reads = resolved.nodes[0].children[0];
+        CHECK(reads.composed_query ==
+              "(cat == \"POSIX\") AND (name == \"read\")");
+        CHECK(reads.resolved_metrics ==
+              dstd::Vector<dstd::String>{"bandwidth"});
+        CHECK(reads.resolved_percentiles.empty());
+        CHECK(reads.resolved_threshold_pct == 7.5);
+        const auto& all = resolved.nodes[0].children[1];
+        CHECK(all.composed_query == "cat == \"POSIX\"");
+        CHECK(all.resolved_metrics.size() == 2);
+        CHECK(all.resolved_threshold_pct == 2);
+    }
+
+    TEST_CASE("a node of an older file names its filter query") {
+        const auto [cfg, error] =
+            parse_with(R"("nodes":[{"name":"x","query":"name == \"read\""}])");
+        CAPTURE(error);
+        REQUIRE(cfg.has_value());
+        CHECK(cfg->nodes[0].query == "name == \"read\"");
+    }
+
+    TEST_CASE("a config without nodes compares every event") {
+        for (const char* members : {"", R"("nodes":[])"}) {
+            const auto [cfg, error] = parse_with(members);
+            CAPTURE(error);
+            REQUIRE(cfg.has_value());
+            CHECK(cfg->defaults.metrics.size() == 5);
+            CHECK(cfg->defaults.time_interval_ms == 5000);
+            REQUIRE(cfg->nodes.size() == 1);
+            CHECK(cfg->nodes[0].name == "root");
+            CHECK(cfg->nodes[0].query.empty());
+        }
+    }
+
+    TEST_CASE("a value that does not fit is an error that names it") {
+        const struct {
+            const char* members;
+            const char* where;
+            const char* what;
+        } cases[] = {
+            {R"("defaults":[])", "'defaults'", "object"},
+            {R"("defaults":{"metrics":"count"})", "'defaults.metrics'",
+             "array"},
+            {R"("defaults":{"metrics":["count",5]})", "'defaults.metrics[1]'",
+             "string"},
+            {R"("defaults":{"metrics":["counts"]})", "'defaults.metrics[0]'",
+             "counts"},
+            {R"("defaults":{"percentiles":[0.5,"0.9"]})",
+             "'defaults.percentiles[1]'", "number"},
+            {R"("defaults":{"percentiles":[95]})", "'defaults.percentiles[0]'",
+             "at most 1"},
+            {R"("defaults":{"threshold_pct":"5"})", "'defaults.threshold_pct'",
+             "number"},
+            {R"("defaults":{"threshold_pct":-1})", "'defaults.threshold_pct'",
+             "at least 0"},
+            {R"("defaults":{"time_interval_ms":0})",
+             "'defaults.time_interval_ms'", "at least 0.001"},
+            {R"("defaults":{"time_interval_ms":1e20})",
+             "'defaults.time_interval_ms'", "at most 1e+12"},
+            {R"("defaults":{"time_interval_ms":null})",
+             "'defaults.time_interval_ms'", "number"},
+            {R"("defaults":{"sort_by":"name"})", "'defaults.sort_by'", "name"},
+            {R"("defaults":{"threshold":5})", "'defaults.threshold'", "known"},
+            {R"("node":[])", "'node'", "known"},
+            {R"("nodes":{})", "'nodes'", "array"},
+            {R"("nodes":["x"])", "'nodes[0]'", "object"},
+            {R"("nodes":[{"duql":"a"}])", "'nodes[0].name'", "missing"},
+            {R"("nodes":[{"name":5}])", "'nodes[0].name'", "string"},
+            {R"("nodes":[{"name":"x","filter":"a"}])", "'nodes[0].filter'",
+             "known"},
+            {R"("nodes":[{"name":"x","query":"a","duql":"b"}])",
+             "'nodes[0].duql'", "second filter"},
+            {R"("nodes":[{"name":"x","duql":5}])", "'nodes[0].duql'", "string"},
+            {R"("nodes":[{"name":"x","group_by":"cat"}])",
+             "'nodes[0].group_by'", "array"},
+            {R"("nodes":[{"name":"x","group_by":["pid"]}])",
+             "'nodes[0].group_by[0]'", "pid"},
+            {R"("nodes":[{"name":"x","children":{}}])", "'nodes[0].children'",
+             "array"},
+            {R"("nodes":[{"name":"x","children":[{"name":"y"},)"
+             R"({"name":"z","threshold_pct":true}]}])",
+             "'nodes[0].children[1].threshold_pct'", "number"},
+            {R"("nodes":[{"name":"x","time_interval_ms":5}])",
+             "'nodes[0].time_interval_ms'", "known"},
+        };
+        for (const auto& c : cases) {
+            CAPTURE(c.members);
+            const auto [cfg, error] = parse_with(c.members);
+            CAPTURE(error);
+            CHECK(!cfg.has_value());
+            CHECK(error.find(c.where) != dstd::String::npos);
+            CHECK(error.find(c.what) != dstd::String::npos);
+            CHECK(error.find("config.json") != dstd::String::npos);
+        }
+    }
+
+    TEST_CASE("a config needs both paths") {
+        const struct {
+            const char* json;
+            const char* text;
+        } cases[] = {
+            {R"({"variant":"v"})", "'baseline' is missing"},
+            {R"({"baseline":"b"})", "'variant' is missing"},
+            {R"({"baseline":"b","variant":["v"]})", "'variant' must be a str"},
+            {R"({"baseline":"","variant":"v"})",
+             "'baseline' must not be empty"},
+            {R"(["b","v"])", "must be a JSON object"},
+            {R"({"baseline":"b",})", "not valid JSON"},
+            {"", "not valid JSON"},
+        };
+        for (const auto& c : cases) {
+            CAPTURE(c.json);
+            const auto [cfg, error] = parse(c.json);
+            CAPTURE(error);
+            CHECK(!cfg.has_value());
+            CHECK(error.find(c.text) != dstd::String::npos);
+        }
+    }
+
+    TEST_CASE("a file that is not there is an error with its reason") {
+        dstd::String error;
+        CHECK(!ComparisonConfig::from_json_file("/no/such/config.json", error));
+        CHECK(error.find("cannot read /no/such/config.json") !=
+              dstd::String::npos);
+        CHECK(error.find("No such file") != dstd::String::npos);
     }
 }

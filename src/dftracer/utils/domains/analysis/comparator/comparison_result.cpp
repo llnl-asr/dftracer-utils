@@ -98,7 +98,12 @@ double safe_quantile(const QuantileStore& store, double p) {
 }
 
 dstd::String percentile_label(dstd::StringView prefix, double p) {
-    return dstd::fmt<"{}_p{}">(prefix, static_cast<int>(p * 100.0));
+    // Six digits hide that 0.57 * 100 is a little less than 57.
+    char text[32];
+    const char* const end =
+        dstd::to_chars_general(text, text + sizeof(text), p * 100.0, 6);
+    return dstd::fmt<"{}_p{}">(
+        prefix, dstd::StringView(text, static_cast<std::size_t>(end - text)));
 }
 
 MetricComparison make_comparison(dstd::String name, double baseline_value,

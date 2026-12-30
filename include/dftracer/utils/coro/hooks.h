@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/memory.h>
 
 #include <atomic>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 
@@ -33,21 +34,36 @@ struct CoroutineHooks {
     /// A coroutine was queued. The same coroutine reports this at each wake.
     void (*enqueue)(void* user, const void* coroutine,
                     CoroutineOrigin origin) = nullptr;
-    /// A worker starts a time slice of the coroutine.
+    /// A time slice of the coroutine starts on this thread. A slice can start
+    /// inside another one, such as when an unlock resumes the next owner in
+    /// place.
     void (*resume)(void* user, const void* coroutine) = nullptr;
-    /// The slice ended. The coroutine may already run on another worker or be
-    /// gone, so @p coroutine is only a name here.
+    /// The slice ended, the last one that started on this thread first, and
+    /// what ran before it runs again. The coroutine may already run on another
+    /// worker or be gone, so @p coroutine is only a name here.
     void (*suspend)(void* user, const void* coroutine) = nullptr;
-    /// A task reached its final suspend. It can come before the suspend of its
-    /// slice, and also comes for a task that a co_await ran on its stack.
+    /// The coroutine ended: it returned, failed or was stopped, or its frame is
+    /// destroyed before that. It comes once, while the frame is still there. It
+    /// can come before the suspend of its slice, and also comes for a coroutine
+    /// that no other callback named.
     void (*finish)(void* user, const void* coroutine) = nullptr;
-    /// Optional. A co_await starts a task on the stack of its awaiter, so no
-    /// queue sees it.
+    /// Optional. A co_await runs a task on the stack of its awaiter, so no
+    /// queue sees it. A generator reports this for each read that runs it.
     void (*await_begin)(void* user, const void* coroutine) = nullptr;
-    /// Optional. That task ended.
+    /// Optional. The wait for that coroutine is over, and its awaiter goes on
+    /// or ends too, on this thread. Each await_begin has one, unless the
+    /// awaiter is destroyed first. It comes after the finish of a task, and a
+    /// generator that gave an item goes on at its next read.
     void (*await_end)(void* user, const void* coroutine) = nullptr;
     /// Optional. The worker found no work and is about to sleep or exit.
     void (*idle)(void* user) = nullptr;
+    /// Optional. Control is back on the thread and at the place of the last
+    /// await_begin, since the coroutine ended or waits, and what ran before it
+    /// runs again. Each await_begin has one, nested with the slices of the
+    /// thread, and without an await_begin callback none comes. The coroutine
+    /// may already run on another worker or be gone, so @p coroutine is only a
+    /// name here.
+    void (*await_return)(void* user, const void* coroutine) = nullptr;
 };
 
 /**
@@ -69,11 +85,26 @@ inline const CoroutineHooks* coroutine_hooks() noexcept {
 }
 
 namespace detail {
-/// For the final suspend of a promise.
+/// For each place where a coroutine ends, and for the destructor of a promise
+/// whose frame goes before that.
 inline void report_finish(const void* coroutine) noexcept {
     if (const CoroutineHooks* hooks = coroutine_hooks()) [[unlikely]] {
         hooks->finish(hooks->user, coroutine);
     }
+}
+
+/// Resumes @p handle on this stack and reports that as a time slice. For each
+/// place that resumes a coroutine by hand, except a co_await.
+inline void resume_slice(std::coroutine_handle<> handle) {
+    // Read once: resume and suspend must reach the same table.
+    const CoroutineHooks* hooks = coroutine_hooks();
+    if (hooks == nullptr) [[likely]] {
+        handle.resume();
+        return;
+    }
+    hooks->resume(hooks->user, handle.address());
+    handle.resume();
+    hooks->suspend(hooks->user, handle.address());
 }
 }  // namespace detail
 
@@ -91,7 +122,8 @@ enum class CoroutineEventKind : std::uint8_t {
     Suspend,
     Finish,
     AwaitBegin,
-    AwaitEnd
+    AwaitEnd,
+    AwaitReturn
 };
 
 struct CoroutineEvent {

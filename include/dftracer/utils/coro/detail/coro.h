@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/typedefs.h>
 #include <dftracer/utils/coro/detail/frame.h>
 #include <dftracer/utils/coro/detail/pool_resume.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -83,6 +84,16 @@ struct CoroPromise : FrameAllocation {
     /// pump of a stream does. Any other frame has no way to finish early, and a
     /// cancel that reaches its wait ends the process.
     bool stoppable{false};
+
+    /// Set by FinalAwaiter.
+    bool ended{false};
+
+    ~CoroPromise() {
+        if (released && !ended) [[unlikely]]
+            report_finish(
+                std::coroutine_handle<CoroPromise>::from_promise(*this)
+                    .address());
+    }
 
     bool refuses_stop() const noexcept { return !stoppable; }
     bool cancel_requested() const noexcept { return false; }

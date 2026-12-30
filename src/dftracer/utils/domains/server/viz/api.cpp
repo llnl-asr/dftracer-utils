@@ -30,7 +30,9 @@ void register_viz_api(Router& router, TraceIndex& index) {
         RouteDoc{
             "Inferred process/fork hierarchy with host, rank, and I/O.",
             "Visualization",
-            {{"file", "Limit to one trace file", false, ""}},
+            {{"file", "Limit to one trace file", false, ""},
+             {"ts_normalize", "Normalize to the minimum (default on)", false,
+              "1"}},
             R"({"nodes":[{"pid":100,"parent":-1,"host":"node01","rank":"0",)"
             R"("bytes":16384,"io_ops":4,"io_busy":600.0}]})"});
 
@@ -87,7 +89,8 @@ void register_viz_api(Router& router, TraceIndex& index) {
             "Records written without a clock (ts 0), which the timeline "
             "cannot place; paged, longest first.",
             "Visualization",
-            {{"duql", "duql predicate, e.g. cat == \"CUDA_KERNEL\"", false, ""},
+            {{"file", "Limit to one trace file", false, ""},
+             {"duql", "duql predicate, e.g. cat == \"CUDA_KERNEL\"", false, ""},
              {"offset", "First record of the page", false, "0"},
              {"limit", "Records per page, at most 10000", false, "1000"}},
             R"({"events":[],"count":0,"offset":0,"limit":1000})"});

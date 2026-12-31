@@ -2006,4 +2006,23 @@ TEST_CASE("a side of no row and no declared type still has to fit") {
                     .get());
         }
     }
+    // A side that gives no morsel has only the types that it declares.
+    const LazyFrame silent[] = {
+        LazyFrame::scan(dstd::make_shared<const NoMorselSource>(no_ints, 2)),
+        ints[0].lazy().filter(dataframe::col(1) > std::int64_t{99})};
+    for (const LazyFrame& left : silent)
+        for (const std::uint64_t budget :
+             {std::uint64_t{1} << 30, std::uint64_t{1}}) {
+            CAPTURE(&left - silent);
+            CAPTURE(budget);
+            CHECK_FALSE(
+                left.memory_budget(budget)
+                    .asof(open(texts), "ts", {}, AsofDirection::Backward)
+                    .collect()
+                    .get());
+            CHECK_FALSE(left.memory_budget(budget)
+                            .interval(open(texts), "ts", "ts", "id", {}, true)
+                            .collect()
+                            .get());
+        }
 }

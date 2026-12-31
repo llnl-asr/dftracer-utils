@@ -1306,6 +1306,24 @@ TEST_SUITE("lazyframe") {
         }
     }
 
+    TEST_CASE("a row number keeps the columns of a group by of a prefix") {
+        const std::int64_t k[] = {1, 1, 2};
+        const double z[] = {1.0, 2.0, 5.0};
+        const DataFrame df = test_types::frame(
+            {"k", "arg.z"}, Series::flat_i64(k, 3), Series::flat_f64(z, 3));
+        dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "n", 0.0}};
+        dstd::Vector<AggDynSpec> dyn{{AggOp::Sum, 0.0, "sum_"}};
+        const DataFrame out =
+            run(df.lazy()
+                    .group_by({"k"}, std::move(aggs), std::move(dyn), "arg.")
+                    .with_row_index("i")
+                    .select({"i", "sum_z"})
+                    .collect());
+        REQUIRE(out.num_rows() == 2);
+        const double* sum = out.column("sum_z").data<double>();
+        CHECK(sum[0] + sum[1] == 8.0);
+    }
+
     TEST_CASE(
         "group_by spill with high-cardinality keys triggers multiple "
         "flushes, matches eager") {

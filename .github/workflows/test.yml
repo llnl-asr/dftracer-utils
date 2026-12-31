@@ -94,6 +94,7 @@ jobs:
       - name: Install dependencies (Ubuntu)
         if: runner.os == 'Linux'
         run: |
+          lscpu | grep 'Model name'
           sudo apt-get update
           sudo apt-get install -y build-essential cmake lcov zlib1g-dev libsqlite3-dev pkg-config ninja-build
           # The project needs GCC 12 or later; Ubuntu 22.04 ships GCC 11.

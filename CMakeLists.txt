@@ -316,6 +316,8 @@ dftracer_utils_item("Async I/O      "
 )
 dftracer_utils_item("Lustre API     " "${DFTRACER_UTILS_HAVE_LUSTREAPI}")
 
+# The object files of the largest sources have more sections than cl allows.
+add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_subdirectory(src)
 
 if(DFTRACER_UTILS_TESTS)

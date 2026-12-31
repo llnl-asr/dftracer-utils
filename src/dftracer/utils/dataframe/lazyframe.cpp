@@ -5598,8 +5598,11 @@ bool names_by_data(const LazyOp& op) {
            std::holds_alternative<DescribeOp>(op.node);
 }
 
-// Whether `op` is a frame op or a deferred op that cannot name its output yet.
+// Whether `op` is a frame op, a deferred op or a group by of a prefix that
+// cannot name its output yet.
 bool lists_no_name(const LazyOp& op) {
+    if (const auto* g = std::get_if<GroupByOp>(&op.node))
+        return !g->dyn.empty();
     if (const auto* f = std::get_if<FrameOp>(&op.node))
         return f->out_names.empty();
     const auto* d = std::get_if<DeferredOp>(&op.node);
@@ -5737,14 +5740,16 @@ bool names_after(bool is_named, const LazyOp& op) {
 // Whether `op` runs on a frame, not on a chain of cursors, after a plan of
 // `flags`: a deferred op, a concat of a plan that has to be collected first or
 // after a plan that names its columns by data, any op but a filter after one
-// that names its columns by data, or a row number after one that lists none.
+// that names its columns by data, or any but a filter and a frame op after one
+// that lists no column name.
 bool waits_after(const detail::PlanFlags& flags, const LazyOp& op) {
     if (std::holds_alternative<DeferredOp>(op.node)) return true;
     if (flags.has_data_names && !std::holds_alternative<FilterOp>(op.node))
         return true;
-    // The row number lists its name, and the other columns have none to go by.
+    // A frame op reads the names off its input as it runs.
     if (flags.named && flags.schema == detail::SchemaState::Empty &&
-        std::holds_alternative<WithRowIndexOp>(op.node))
+        !std::holds_alternative<FilterOp>(op.node) &&
+        !std::holds_alternative<FrameOp>(op.node))
         return true;
     // The test of LazyFrame::concat: a plan that holds a pivot, to_dummies or
     // describe before this op, also in a plan a semi, anti or nest join reads,
@@ -5766,6 +5771,8 @@ bool holds_mask_step(const LazyOp& op) {
 // over the ops: a column set that opens at an op, and closes at one that names
 // its whole output (a select of names, a group by), as its rest rule says.
 detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
+    flags.should_run_first = flags.should_run_first || waits_after(flags, op) ||
+                             collects_operand(op);
     const LazyFrame* added = added_plan(op);
     const auto* join = std::get_if<JoinOp>(&op.node);
     const bool names_right =
@@ -5787,8 +5794,6 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
         flags.rest = false;
         flags.rest_from_source = false;
     }
-    flags.should_run_first = flags.should_run_first || waits_after(flags, op) ||
-                             collects_operand(op);
     flags.has_data_names = names_after(flags.has_data_names, op);
     flags.names_columns = flags.names_columns || names_by_data(op);
     const auto reads = [&flags](const LazyFrame& operand) {

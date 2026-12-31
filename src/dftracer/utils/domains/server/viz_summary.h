@@ -138,16 +138,30 @@ struct VizSummary {
     double agg_interval_us = 0;
     dstd::Map<std::int64_t, double> agg_interval_by_pid;
 
+    /// The start of a process that has metadata only.
+    static constexpr std::uint64_t NO_TIME =
+        std::numeric_limits<std::uint64_t>::max();
+
+    /// Whether a process that has records at @p a and @p b starts at @p a. A
+    /// record without a clock has the time 0, which counts only when there is
+    /// no other.
+    static bool starts_before(std::uint64_t a, std::uint64_t b) {
+        const auto rank = [](std::uint64_t ts) {
+            return ts == 0 ? NO_TIME - 1 : ts;
+        };
+        return rank(a) < rank(b);
+    }
+
     /// Per-process totals for the fork hierarchy. Exact (not bucketed), so the
     /// proctree answers from here identically to a live scan.
     struct ProcRow {
         std::int64_t pid = 0;
-        std::int64_t ppid = -1;      ///< args.ppid, -1 when absent
-        std::uint64_t first_ts = 0;  ///< native
+        std::int64_t ppid = -1;            ///< args.ppid, -1 when absent
+        std::uint64_t first_ts = NO_TIME;  ///< native
         std::uint64_t bytes = 0;
         std::uint64_t io_ops = 0;
-        double io_busy = 0;          ///< native
-        dstd::String hhash;
+        double io_busy = 0;                ///< native
+        dstd::String host;                 ///< empty when no record names it
         dstd::String rank;
         /// A path schema's entity value when it is not a number (the pid is
         /// then a hash of it); empty otherwise.
@@ -155,17 +169,15 @@ struct VizSummary {
     };
     dstd::Vector<ProcRow> procs;
 
-    /// fork/clone calls: child is the pid from args.ret, or -1 when the trace
-    /// does not record it and the parent has to be inferred by time.
+    /// fork/clone calls that made a process: child is the pid from args.ret, or
+    /// -1 when the trace does not record it and the parent has to be inferred
+    /// by time.
     struct ForkEdge {
         std::uint64_t ts = 0;
         std::int64_t pid = 0;
         std::int64_t child = -1;
     };
     dstd::Vector<ForkEdge> forks;
-
-    /// HH metadata: hhash -> hostname.
-    dstd::Vector<dstd::Pair<dstd::String, dstd::String>> hosts;
 
     struct AppSpan {
         std::uint64_t begin = 0;
@@ -188,6 +200,17 @@ struct VizSummary {
     dstd::Vector<AppSpan> long_events;  ///< ascending by begin
     /// In the trace's own time unit, as the summary reads ts and dur raw.
     double long_threshold_us = 0;
+
+    /// The I/O calls outside [@ref t_begin, @ref t_end), which the counters of
+    /// no level hold. A request counts each at its own time; one entry can hold
+    /// many calls of the same time.
+    struct OutsideIo {
+        double ts = 0;
+        double read_bytes = 0;
+        double write_bytes = 0;
+        double calls = 0;
+    };
+    dstd::Vector<OutsideIo> outside_io;
     static constexpr std::size_t MAX_LONG_EVENTS = 1'000'000;
     static constexpr std::size_t MAX_RESPONSE_SPANS = 100'000;
 

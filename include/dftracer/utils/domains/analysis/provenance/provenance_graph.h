@@ -47,7 +47,7 @@ struct ProvenanceEntity {
 };
 
 struct ProvenanceActivity {
-    dstd::String aid;       // unique activity instance id
+    dstd::String aid;       // unique; ":<n>" follows one already in use
     dstd::String name;      // event name
     dstd::String activity;  // activity type
     std::int64_t pid = 0;
@@ -89,7 +89,8 @@ struct ProvenanceMount {
 
 /// A file touched by a provenance activity or named by an entity's uri.
 struct ProvenanceFile {
-    dstd::String fhash;  // dftracer file hash (POSIX/STDIO fhash)
+    dstd::String fhash;  // dftracer file hash (POSIX/STDIO fhash), the smallest
+                         // one when spellings of the path have their own
     dstd::String path;   // absolute path: the FH record, or a relative FH path
                          // resolved against the process cwd (start event)
     dstd::String mount;  // owning mount point (ProvenanceMount::path)
@@ -120,7 +121,7 @@ struct ProvenanceStats {
     std::uint64_t dangling_hashes = 0;  // referenced, never declared
     std::uint64_t isolated_entities = 0;  // declared, never referenced
     std::uint64_t truncated_activities = 0;
-    std::uint64_t orphan_chunks = 0;      // PROV_CONT without its PROV event
+    std::uint64_t orphan_chunks = 0;      // PROV_CONT chunks without PROV event
     std::uint64_t io_events = 0;          // POSIX/STDIO events scanned
     std::uint64_t io_attributed = 0;      // ... inside a provenance activity
     std::uint64_t files_excluded = 0;     // dropped by the exclusion rules

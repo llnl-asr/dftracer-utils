@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/coro/completion_latch.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
@@ -188,7 +189,7 @@ void Committer::start() {
     coro::detail::Coro loop = run();
     auto handle = loop.release();
     handle.promise().executor = &executor_;
-    handle.resume();
+    coro::detail::resume_slice(handle);
 }
 
 coro::detail::Coro Committer::run() {

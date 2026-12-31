@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
@@ -767,6 +768,128 @@ TEST_SUITE("index store file") {
                 view_of(
                     make_segment(static_cast<std::uint32_t>(i) + 1, 4).bytes)));
         }
+    }
+
+    TEST_CASE("a summary entry gives the reader that the file gives") {
+        FiveCommitFile file("summary.dfs");
+        dstd::Vector<engine::ExtentRef> extents;
+        add_five_commits(file.writer(), file.expected, 5, &extents);
+        REQUIRE(file.writer().close().has_value());
+        const auto listed = engine::read_summary(file.temp.path());
+        REQUIRE(listed.has_value());
+        REQUIRE(listed->size() == 1);
+        const engine::SummaryEntry& entry = listed->front();
+        CHECK(entry.name == file.path.view().filename());
+
+        const auto opened = engine::DataFileReader::open(
+            file.path, engine::FooterItems::Directory);
+        REQUIRE(opened.has_value());
+        const auto reader =
+            engine::DataFileReader::from_summary(file.path, entry);
+        REQUIRE(reader.has_value());
+        CHECK(reader->records_read() == 0);
+        const engine::FileIndex& expected = opened->index();
+        const engine::FileIndex& actual = reader->index();
+        CHECK(actual.closed);
+        CHECK(actual.extent_size == expected.extent_size);
+        CHECK(actual.writer_random == expected.writer_random);
+        CHECK(actual.pid == expected.pid);
+        CHECK(actual.host == expected.host);
+        CHECK(actual.label == expected.label);
+        CHECK(actual.creation_time == expected.creation_time);
+        CHECK(actual.last_sequence == expected.last_sequence);
+        CHECK(actual.namespaces.size() == expected.namespaces.size());
+        REQUIRE(actual.tail.has_value());
+        CHECK(actual.tail->extent_count == expected.tail->extent_count);
+        CHECK(actual.tail->top_table == expected.tail->top_table);
+        CHECK(actual.tail->scope_filter == expected.tail->scope_filter);
+        CHECK(reader->file_size() <= opened->file_size());
+        for (const engine::ExtentRef& extent : extents) {
+            const auto bytes = reader->read_extent(extent);
+            REQUIRE(bytes.has_value());
+            CHECK(*bytes == *opened->read_extent(extent));
+        }
+    }
+
+    TEST_CASE("a summary entry that cannot be used gives no reader") {
+        FiveCommitFile file("summary_bad.dfs");
+        add_five_commits(file.writer(), file.expected, 5);
+        REQUIRE(file.writer().close().has_value());
+        const auto listed = engine::read_summary(file.temp.path());
+        REQUIRE(listed.has_value());
+        REQUIRE(listed->size() == 1);
+        const auto refused = [&](auto&& change) {
+            engine::SummaryEntry entry = listed->front();
+            for (engine::RecordItem& item : entry.footer)
+                if (auto* tail = std::get_if<engine::FileTailPtr>(&item))
+                    *tail = dstd::make_shared<engine::FileTail>(**tail);
+            change(entry);
+            const auto reader =
+                engine::DataFileReader::from_summary(file.path, entry);
+            REQUIRE_FALSE(reader.has_value());
+            return reader.error();
+        };
+        const auto tail_of = [](engine::SummaryEntry& entry) {
+            engine::FileTail* found = nullptr;
+            for (engine::RecordItem& item : entry.footer)
+                if (auto* tail = std::get_if<engine::FileTailPtr>(&item))
+                    found = tail->get();
+            REQUIRE(found != nullptr);
+            return found;
+        };
+        CHECK(refused([](auto& entry) {
+                  entry.footer.clear();
+              }).is(dstd::Condition::Parse));
+        CHECK(refused([&](auto& entry) {
+                  ++tail_of(entry)->format_version;
+              }).is(dstd::Condition::Unsupported));
+        // More extents than the bytes of the file can hold.
+        CHECK(refused([&](auto& entry) {
+                  tail_of(entry)->extent_count = 0xFFFFFFFFU;
+              }).is(dstd::Condition::Parse));
+        CHECK(refused([](auto& entry) {
+                  entry.needed_bytes = 0;
+              }).is(dstd::Condition::Parse));
+        DirectReadsEnv direct("yes");
+        CHECK(!refused([](auto&) {}).message().empty());
+    }
+
+    TEST_CASE("a reader from the summary opens its file at the first read") {
+        FiveCommitFile file("summary_late.dfs");
+        dstd::Vector<engine::ExtentRef> extents;
+        add_five_commits(file.writer(), file.expected, 5, &extents);
+        REQUIRE(file.writer().close().has_value());
+        const auto listed = engine::read_summary(file.temp.path());
+        REQUIRE(listed.has_value());
+        REQUIRE(listed->size() == 1);
+        const dstd::Vector<std::uint8_t> bytes = read_file(file.path);
+        REQUIRE(dstd::fs::remove(file.path).has_value());
+
+        const auto reader =
+            engine::DataFileReader::from_summary(file.path, listed->front());
+        REQUIRE(reader.has_value());
+        const auto gone = reader->read_extent(extents[0]);
+        REQUIRE_FALSE(gone.has_value());
+        // Not Parse: a file that is gone is not a damaged file.
+        CHECK(gone.error().is(dstd::Condition::Io));
+
+        // Shorter than the entry says is another file.
+        write_file(file.path,
+                   dstd::Vector<std::uint8_t>(
+                       bytes.begin(), bytes.begin() +
+                                          static_cast<std::ptrdiff_t>(
+                                              listed->front().needed_bytes) -
+                                          1));
+        const auto cut = reader->read_extent(extents[0]);
+        REQUIRE_FALSE(cut.has_value());
+        CHECK(cut.error().is(dstd::Condition::Parse));
+
+        // A failed open is tried again.
+        write_file(file.path, bytes);
+        CHECK(reader->read_extent(extents[0]).has_value());
+        dstd::RawBuffer<std::uint8_t> out;
+        CHECK_FALSE(reader->read_range(reader->file_size(), 1, out, nullptr)
+                        .has_value());
     }
 
     TEST_CASE("five commits recover from the tail without a footer") {
@@ -2100,8 +2223,13 @@ TEST_SUITE("index store file") {
                     .has_value());
         for (std::size_t i = 0; i < extents.size(); ++i) {
             CHECK(bad[i] == 0);
-            CHECK(stored[i].size() == extents[i].length);
+            REQUIRE(stored[i].size() == extents[i].length);
+            CHECK(std::memcmp(stored[i].data(), file.data() + extents[i].offset,
+                              extents[i].length) == 0);
         }
+        // An extent that went to the target of another would show.
+        for (std::size_t i = 1; i < extents.size(); ++i)
+            CHECK(stored[i] != stored[i - 1]);
 #if DFTRACER_UTILS_TEST_PROBES
         const bool went_direct = engine::g_direct_reads.load() > direct_before;
         const bool fell_back =

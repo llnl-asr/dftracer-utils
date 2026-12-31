@@ -396,6 +396,7 @@ GET /api/viz/counters
 
 Return per-bucket read/write bytes and I/O operation counts over a time range for bandwidth and IOPS tracks.
 Takes ``begin``, ``end``, ``summary``, optional ``buckets``, and ``duql``; returns a ``buckets`` array aggregated server-side in parallel.
+The bytes and the counts are those of the same calls as in ``/api/viz/proctree``.
 
 .. code-block:: bash
 
@@ -449,6 +450,15 @@ GET /api/viz/proctree
 
 Infer the process fork hierarchy and return a ``nodes`` array with one entry per process.
 Each node includes parent links, spawn and first timestamps, resolved ``host``, ``rank`` from ``PR`` metadata, and per-process ``bytes``, ``io_ops``, and ``io_busy``.
+The parent is the process whose fork call returned the pid, else the ``ppid`` that the process recorded, else the process with the nearest fork call before the first event.
+A fork call that failed has no child.
+A pid that is used again keeps the parent of its first process.
+An event without a clock (``ts`` equal to ``0``) gives the start of a process only when it has no other event.
+A process with more than one host or rank shows the one that sorts first by name.
+``bytes``, ``io_ops`` and ``io_busy`` count the calls of the categories ``POSIX``, ``STDIO`` and ``IO``.
+A trace that also holds the kernel call of a ``read``, in another category, thus counts it once.
+``bytes`` counts the calls that move data, such as ``read``, ``fwrite`` and ``fputs``, and not a call such as ``readlink``.
+Pass ``ts_normalize=0`` to get the times as recorded.
 Drives lane ordering and grouping in the viewer.
 Respects ``?file=`` for per-node trees on multi-node traces.
 
@@ -528,6 +538,11 @@ Return the provenance graph (entities, activities, and cause/effect edges) assem
 - ``io`` (integer, default ``1``): Attribute POSIX and STDIO I/O, including files and mounts, to activities.
 - ``all_files`` (integer, default ``0``): Keep interpreter and system files such as ``.py``, ``.so``, and ``/proc``.
 - ``mounts`` (string): Extra mount points, comma-separated.
+
+Each ``aid`` names one activity.
+An aid that the trace recorded stays as it is.
+Events that would share one get the next free number, such as ``1:7:100`` and ``1:7:100:1``.
+``stats.orphan_chunks`` counts the ``PROV_CONT`` chunks without their ``PROV`` event.
 
 .. code-block:: bash
 

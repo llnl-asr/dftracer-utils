@@ -279,8 +279,7 @@ TEST_SUITE("viz_one_file") {
         CHECK(num(one["total_files"]) == 1);
         CHECK(num(one["io_files"]) == 1);
         // None of these counts: a name record with no name, a name counter,
-        // reads with no duration, no time or a time before 0, a counter and an
-        // aggregate.
+        // reads with no time or a time before 0, a counter and an aggregate.
         dstd::String odd_records =
             R"({"name":"FH","ph":4,"pid":7,"tid":1,"args":{"value":"cc"}})"
             "\n"
@@ -288,8 +287,8 @@ TEST_SUITE("viz_one_file") {
             R"({"name":"/data/cc","value":"cc"}})"
             "\n";
         for (const dstd::StringView times :
-             {R"("ph":1,"ts":2000000)", R"("ph":1,"dur":4)",
-              R"("ph":1,"ts":-1,"dur":4)", R"("ph":2,"ts":2000000,"dur":4)",
+             {R"("ph":1,"dur":4)", R"("ph":1,"ts":-1,"dur":4)",
+              R"("ph":2,"ts":2000000,"dur":4)",
               R"("ph":3,"ts":2000000,"dur":4)"})
             odd_records +=
                 dstd::fmt<R"({"name":"read","cat":"POSIX",{},"pid":7,)"
@@ -305,6 +304,15 @@ TEST_SUITE("viz_one_file") {
         const auto rest = f.get("/api/viz/layers");
         CHECK(num(rest["total_files"]) == 1);
         CHECK(num(rest["io_files"]) == 1);
+        // A read with no duration counts.
+        odd_records +=
+            R"({"name":"read","cat":"POSIX","ph":1,"ts":2000000,"pid":7,)"
+            R"("tid":1,"args":{"ret":8,"fhash":"dd"}})"
+            "\n";
+        f.write("late.pfw.gz", odd_records);
+        f.serve();
+        CHECK(num(f.get("/api/viz/layers?file=" + f.late)["io_files"]) == 1);
+        CHECK(num(f.get("/api/viz/layers")["io_files"]) == 2);
     }
 
     TEST_CASE("the columns are those of one file") {

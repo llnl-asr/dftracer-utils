@@ -14,6 +14,7 @@ set(TRACE_TEST_SOURCES
     index/build/test_new_members.cpp
     test_metadata_collector.cpp
     test_time_metric.cpp
+    test_io_call.cpp
     test_index_root_stat.cpp
 
     # Indexing
@@ -105,6 +106,7 @@ set(TRACE_TEST_SOURCES
 
     # Internal
     internal/test_is_data_transfer_op.cpp
+    internal/test_io_call_table.cpp
 
     # Index
     index/test_index_builder.cpp

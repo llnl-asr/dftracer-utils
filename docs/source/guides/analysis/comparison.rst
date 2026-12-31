@@ -54,15 +54,15 @@ Verified options:
    * - ``--baseline-index-dir`` / ``--variant-index-dir``
      - Index directory for each side (default: co-located with the data)
    * - ``--group-by``
-     - Comma-separated group keys (default: ``cat,name``)
+     - Comma-separated group keys (default: ``cat,name``, the only supported keys)
    * - ``--format``
      - ``table`` (default) or ``json``
    * - ``-t`` / ``--time-interval``
-     - Time bucket width (default: 5000). A bare number is milliseconds. A
-       suffix such as ``5s`` converts
+     - Time bucket width (default: 5000, or the value of the config file). A
+       bare number is milliseconds. A suffix such as ``5s`` converts
    * - ``--threshold``
      - Hide changes below this percentage
-   * - ``--duql``
+   * - ``-q`` / ``--query``
      - duql filter applied to both sides (default: all events)
    * - ``--duql-path``
      - A ``.duql`` macro file or a directory of them (repeatable)

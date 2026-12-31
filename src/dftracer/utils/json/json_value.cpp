@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/path_index.h>
@@ -12,6 +13,12 @@
 namespace dftracer::utils::json {
 
 namespace {
+
+dstd::Optional<std::int64_t> whole_part(double d) {
+    constexpr double LIMIT = 9223372036854775808.0;  // 2^63
+    if (!(d >= -LIMIT && d < LIMIT)) return dstd::nullopt;
+    return static_cast<std::int64_t>(d);
+}
 
 // The size of the first key of `path`. A column name keeps an escaped bracket.
 std::size_t key_end(dstd::StringView path, bool column) {
@@ -143,6 +150,19 @@ JsonValue JsonValue::at(dstd::StringView path) const {
 
 JsonValue JsonValue::at_column(dstd::StringView name) const {
     return walk(*this, name, true);
+}
+
+dstd::Optional<std::int64_t> json_integer(simdjson::dom::element el) {
+    if (el.is_int64()) return el.get_int64().value_unsafe();
+    if (el.is_uint64())
+        return static_cast<std::int64_t>(el.get_uint64().value_unsafe());
+    if (el.is_double()) return whole_part(el.get_double().value_unsafe());
+    if (!el.is_string()) return dstd::nullopt;
+    const dstd::StringView text = el.get_string().value_unsafe();
+    if (const auto whole = dstd::from_chars<std::int64_t>(text)) return *whole;
+    if (const auto real = dstd::from_chars<double>(text))
+        return whole_part(*real);
+    return dstd::nullopt;
 }
 
 }  // namespace dftracer::utils::json

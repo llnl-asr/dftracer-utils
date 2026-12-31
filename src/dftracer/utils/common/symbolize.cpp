@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -15,11 +16,27 @@ namespace {
 // return type (last space), then the namespace (last "::").
 dstd::String extract_name(dstd::StringView fn) {
     const std::size_t paren = fn.find('(');
-    if (paren != dstd::StringView::npos) fn = fn.substr(0, paren);
+    dstd::StringView tail;
+    if (paren != dstd::StringView::npos) {
+        std::size_t end = paren;
+        for (int open = 0; end < fn.size(); ++end) {
+            open += (fn[end] == '(') - (fn[end] == ')');
+            if (open == 0) break;
+        }
+        tail = fn.substr(std::min(end + 1, fn.size()));
+        for (const dstd::StringView qualifier : {" const", " &&", " &"})
+            if (tail.starts_with(qualifier))
+                tail.remove_prefix(qualifier.size());
+        fn = fn.substr(0, paren);
+    }
     const std::size_t space = fn.rfind(' ');
     if (space != dstd::StringView::npos) fn = fn.substr(space + 1);
     const std::size_t scope = fn.rfind("::");
     if (scope != dstd::StringView::npos) fn = fn.substr(scope + 2);
+    // Else a lambda has the name of the function around it.
+    for (const dstd::StringView mark : {"::$_", "::{lambda", "::'lambda"})
+        if (!fn.empty() && tail.starts_with(mark))
+            return dstd::fmt<"{}::lambda">(fn);
     return dstd::String(fn);
 }
 

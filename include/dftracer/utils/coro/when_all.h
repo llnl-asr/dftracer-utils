@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/detail/frame.h>
 #include <dftracer/utils/coro/detail/pool_resume.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -37,6 +38,12 @@ struct FireAndForget {
         template <typename U>
         auto await_transform(U&& awaitable) noexcept {
             return detail::in_pool(std::forward<U>(awaitable), context);
+        }
+
+        ~promise_type() {
+            detail::report_finish(
+                std::coroutine_handle<promise_type>::from_promise(*this)
+                    .address());
         }
 
         FireAndForget get_return_object() { return {}; }

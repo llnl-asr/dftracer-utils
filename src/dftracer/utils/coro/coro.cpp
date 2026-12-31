@@ -17,7 +17,13 @@ RunContext::~RunContext() {
 
 std::coroutine_handle<> CoroPromise::FinalAwaiter::await_suspend(
     std::coroutine_handle<CoroPromise> h) noexcept {
-    return finish(h);
+    const std::coroutine_handle<> joiner = finish(h);
+    if (joiner == std::noop_coroutine() || coroutine_hooks() == nullptr)
+        [[likely]]
+        return joiner;
+    // A transfer has no end that the hooks could see.
+    resume_slice(joiner);
+    return std::noop_coroutine();
 }
 
 void CoroPromise::finish_cancelled() noexcept {
@@ -31,6 +37,7 @@ std::coroutine_handle<> CoroPromise::FinalAwaiter::finish(
     std::coroutine_handle<CoroPromise> h) noexcept {
     report_finish(h.address());
     auto& p = h.promise();
+    p.ended = true;
 
     // Snapshot ALL promise fields we need BEFORE any atomic
     // decrement.  After fetch_sub, the joiner may run on another

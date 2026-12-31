@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
@@ -8,6 +9,7 @@
 #include <doctest/doctest.h>
 #include <task_result.h>
 
+#include <coroutine>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -257,6 +259,50 @@ static dftracer::utils::coro::CoroTask<int> traced_root() {
     int a = co_await traced_leaf(10);
     int b = co_await traced_leaf(20);
     co_return a + b;
+}
+
+static dftracer::utils::coro::CoroTask<void> traced_once() { co_return; }
+static dftracer::utils::coro::CoroTask<void> awaits_one_task_twice() {
+    auto task = traced_once();
+    co_await task;
+    co_await task;
+}
+
+static dftracer::utils::coro::CoroTask<void> waits_for_ever(bool& waits) {
+    waits = true;
+    std::suspend_always never;
+    co_await never;
+}
+static dftracer::utils::coro::CoroTask<void> awaits_for_ever(bool& waits) {
+    co_await waits_for_ever(waits);
+}
+
+static std::size_t count_of(dstd::StringView text, dstd::StringView part) {
+    std::size_t count = 0;
+    for (auto at = text.find(part); at != dstd::StringView::npos;
+         at = text.find(part, at + part.size()))
+        ++count;
+    return count;
+}
+
+TEST_CASE("each trace scope of a task closes once") {
+    const dftracer::utils::common::logger::Config config{
+        .level = dftracer::utils::common::logger::Level::Trace,
+        .color = dftracer::utils::common::logger::ColorMode::Never};
+    const auto twice = capture_log(
+        config, [] { dftu_utils_test::ok(awaits_one_task_twice().get()); });
+    CHECK(count_of(twice, "-> ") == 1);
+    CHECK(count_of(twice, "<- ") == 1);
+    // The task goes while the one that it awaits waits.
+    const auto left = capture_log(config, [] {
+        bool waits = false;
+        auto task = awaits_for_ever(waits);
+        dftracer::utils::coro::RunLoop loop;
+        loop.post(task.handle());
+        loop.drive_until([&] { return waits; });
+    });
+    CHECK(count_of(left, "-> ") == 1);
+    CHECK(count_of(left, "<- ") == 1);
 }
 
 TEST_CASE("TRACE_SCOPE is frame-safe across coroutine suspension") {

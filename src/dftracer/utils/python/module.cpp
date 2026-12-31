@@ -15,7 +15,6 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/plugins/abi_version.h>
 #include <dftracer/utils/python/core/arrow_batch_capsule.h>
-#include <dftracer/utils/python/core/arrow_stream_capsule.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/method.h>
@@ -358,7 +357,6 @@ PyMODINIT_FUNC PyInit_dftracer_utils_ext(void) {
         dftracer::utils::python::formats::init_formats,
         dftracer::utils::python::core::init_arrow_batch_capsule,
         dftracer::utils::python::trace::init_arrow_streaming_iterator,
-        dftracer::utils::python::core::init_arrow_batch_stream,
         dftracer::utils::python::trace::init_trace_viewer,
         dftracer::utils::python::trace::init_trace_writer,
         dftracer::utils::python::trace::init_table_codec,

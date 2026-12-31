@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/detail/channel_queue.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -93,6 +94,11 @@ namespace {
 // executor and not run it under the registry lock or wait for a busy waiter.
 struct StopJob {
     struct promise_type {
+        ~promise_type() {
+            report_finish(
+                std::coroutine_handle<promise_type>::from_promise(*this)
+                    .address());
+        }
         StopJob get_return_object() noexcept {
             return {std::coroutine_handle<promise_type>::from_promise(*this)};
         }

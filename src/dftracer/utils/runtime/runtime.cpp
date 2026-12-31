@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/hooks.h>
+#include <dftracer/utils/coro/monitor.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -351,9 +352,11 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
 
 // A holder of the runtime lock allocates, so a fork takes that lock before the
 // heap's: the heap registers first, and prepare handlers run last registered
-// first. At load, so no fork meets a half-made registration.
+// first. A runtime also starts the monitor under that lock. At load, so no
+// fork meets a half-made registration.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
     dstd::install_shutdown_fork_hooks();
+    coro::detail::install_monitor_fork_hooks();
     if (::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
                          drop_inherited_default) != 0) {
         dstd::fatal("runtime: cannot register the fork handler");

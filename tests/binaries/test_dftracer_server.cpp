@@ -677,6 +677,10 @@ TEST_CASE("DFTracer Server - start and respond to endpoints") {
     get_has(port, "/api/viz/layers", "\"layers\"", "\"total_files\"",
             "\"io_files\"");
 
+    // -- GET /api/openapi.json describes the routes of this server --
+    get_has(port, "/api/openapi.json", "\"openapi\":\"3.1.0\"",
+            "\"/api/files\"", "\"/api/viz/proctree\"");
+
     // -- GET / serves the embedded viewer page --
     check_has(checked_response(port, "GET", "/"), "text/html");
 

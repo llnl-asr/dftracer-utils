@@ -867,11 +867,11 @@ dftracer_comparator
 - ``--variant <path>``: Variant trace file or directory [required unless ``--config``]
 - ``--config <path>``: JSON config file for hierarchical comparison (replaces ``--baseline``/``--variant``)
 - ``--preset <name>``: Built-in comparison preset (see **Presets** below). Requires ``--baseline`` and ``--variant``
-- ``-q, --query <duql>``: duql filter. With ``--preset``, ANDed into every top-level node query to narrow results without replacing the preset structure (default: ``'cat == "POSIX" OR cat == "STDIO"'`` for plain mode)
+- ``-q, --query <duql>``: duql filter (default: all events). With ``--config`` or ``--preset``, ANDed into every top-level node query to narrow the results without replacing the node structure
 - ``--duql-path PATH``: Load the ``.duql`` macro file or directory PATH (repeatable), after ``$DFTRACER_UTILS_DUQL_PATH``
-- ``--group-by <keys>``: Comma-separated group keys (default: cat,name)
+- ``--group-by <keys>``: Comma-separated group keys (default: cat,name). Only ``cat`` and ``name`` are supported, and the groups are always by both, also with ``--config`` or ``--preset``; another key is an error
 - ``--format <fmt>``: Output format: ``table`` (default) or ``json``
-- ``-t, --time-interval <ms>``: Time interval in milliseconds for bucketing (default: 5000)
+- ``-t, --time-interval <ms>``: Time interval for bucketing (default: 5000, or the value of the config file). A bare number is milliseconds; a suffix such as ``5s`` converts. From 1 microsecond to 31 years (``1e12`` ms)
 - ``--threshold <pct>``: Hide changes below this percentage (default: 0.0)
 - ``--no-color``: Disable ANSI color output
 - ``--compact``: Collapse nodes where all metrics are negligible to a single ``(no change)`` line; useful for large presets where most categories are unchanged
@@ -928,9 +928,9 @@ there are no regressions.
 **Output columns:**
 
 - **baseline / variant**: Metric values for each side (with +/-stdev when multiple time windows).
-  ``count``, the ``dur`` and ``size`` means, ``transfer_size`` and ``bandwidth`` are per time
+  The ``dur`` and ``size`` means, ``transfer_size`` and ``bandwidth`` are per time
   window (``--time-interval``) and use the busiest (pid, tid) pair of each window; the
-  shown value is the mean of those window peaks. The percentiles and the totals cover every event.
+  shown value is the mean of those window peaks. ``count``, the percentiles and the totals cover every event.
 - **delta**: Absolute difference (variant - baseline)
 - **change**: Percentage change
 - **sig**: Cohen's d significance marker: ``~`` negligible, ``*`` small, ``**`` medium, ``***`` large
@@ -976,6 +976,45 @@ and ``--variant``.
             }
         ]
     }
+
+``baseline`` and ``variant`` are required.
+Without ``nodes``, one node compares every event.
+An unknown key, a value of the wrong type and an unknown name are errors that name the place in the file.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 20 56
+
+   * - Key
+     - In
+     - Value
+   * - ``time_interval_ms``
+     - ``defaults``
+     - Time bucket width in milliseconds, from ``0.001`` to ``1e12`` (default ``5000``). ``--time-interval`` wins over it
+   * - ``metrics``
+     - ``defaults``, node
+     - Any of ``count``, ``duration``, ``size``, ``transfer_size`` and ``bandwidth`` (default: all)
+   * - ``percentiles``
+     - ``defaults``, node
+     - Fractions from ``0`` to ``1`` (default ``[0.5, 0.95, 0.99]``)
+   * - ``threshold_pct``
+     - ``defaults``, node
+     - Hide changes below this percentage (default ``0``)
+   * - ``sort_by``
+     - ``defaults``, node
+     - ``regression``, the only order
+   * - ``name``
+     - node
+     - Shown name (required)
+   * - ``duql``
+     - node
+     - duql filter, ANDed with the filter of the parent node. ``query`` is its older name
+   * - ``group_by``
+     - node
+     - ``cat`` and ``name``, the only keys
+   * - ``children``
+     - node
+     - Array of nodes. A child takes each setting it does not give from its parent
 
 dftracer_genesis_gen_dist
 -------------------------

@@ -28,7 +28,7 @@ static void count_files(FileCounts& acc,
         if (parsed.error()) continue;
         const auto root = parsed.value_unsafe();
         // As in the summary: no counter, no aggregate and no event without a
-        // time from 0 on and a duration.
+        // time from 0 on.
         if (simdjson::dom::element ph; root["ph"].get(ph) == simdjson::SUCCESS)
             if (const auto phase = read_phase(ph);
                 phase == RecordPhase::Counter ||
@@ -44,11 +44,9 @@ static void count_files(FileCounts& acc,
             continue;
         }
         const auto ts = root["ts"];
-        if (ts.error() || root["dur"].error() ||
-            !(json_number(ts.value_unsafe()) >= 0))
-            continue;
+        if (ts.error() || !(json_number(ts.value_unsafe()) >= 0)) continue;
         const IoRecord io = io_of(root);
-        if (!(io.read > 0 || io.write > 0)) continue;
+        if (!(io.bytes.read > 0 || io.bytes.write > 0)) continue;
         if (const auto fhash = file_hash_of(root, hold); !fhash.empty())
             acc.touched.emplace(fhash);
     }

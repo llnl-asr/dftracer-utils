@@ -277,9 +277,9 @@ using namespace dftracer::utils::trace;
 
 namespace {
 
-// Bump VERSION when the summary value layout below changes; the store namespace
-// version then keeps older copies from loading. It also starts the folder
-// fingerprint, so a bump recomputes the stored viz results as well.
+// Stays as it is. When the layout or the meaning of the summary value below
+// changes, change the text in compute_folder_fingerprint(): a stored copy with
+// another fingerprint is not loaded, and the stored viz results go with it.
 constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 1;
 
 // Counts the bytes of a value, so a writer can take them in one block.
@@ -483,6 +483,13 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
 
     write_spans(w, s.app_spans);
     write_spans(w, s.long_events);
+    w.u64(s.outside_io.size());
+    for (const auto& call : s.outside_io) {
+        w.dbl(call.ts);
+        w.dbl(call.read_bytes);
+        w.dbl(call.write_bytes);
+        w.dbl(call.calls);
+    }
 
     w.u64(s.idle_gaps.size());
     for (const auto& g : s.idle_gaps) {
@@ -498,7 +505,7 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
         w.u64(p.bytes);
         w.u64(p.io_ops);
         w.dbl(p.io_busy);
-        w.str(p.hhash);
+        w.str(p.host);
         w.str(p.rank);
         w.str(p.label);
     }
@@ -508,12 +515,6 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
         w.u64(f.ts);
         w.i64(f.pid);
         w.i64(f.child);
-    }
-
-    w.u64(s.hosts.size());
-    for (const auto& h : s.hosts) {
-        w.str(h.first);
-        w.str(h.second);
     }
 
     w.dbl(s.fine_bucket_us);
@@ -619,6 +620,16 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
     if (!read_spans(r, s.app_spans) || !read_spans(r, s.long_events))
         return false;
 
+    const std::uint64_t noutside = r.u64();
+    if (!r.fits(noutside, 8 * 4)) return false;
+    s.outside_io.resize(noutside);
+    for (auto& call : s.outside_io) {
+        call.ts = r.dbl();
+        call.read_bytes = r.dbl();
+        call.write_bytes = r.dbl();
+        call.calls = r.dbl();
+    }
+
     std::uint64_t ngaps = r.u64();
     if (!r.fits(ngaps, 8 * 2)) return false;
     s.idle_gaps.resize(ngaps);
@@ -637,7 +648,7 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
         p.bytes = r.u64();
         p.io_ops = r.u64();
         p.io_busy = r.dbl();
-        p.hhash = r.str();
+        p.host = r.str();
         p.rank = r.str();
         p.label = r.str();
     }
@@ -649,14 +660,6 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
         f.ts = r.u64();
         f.pid = r.i64();
         f.child = r.i64();
-    }
-
-    std::uint64_t nhosts = r.u64();
-    if (!r.fits(nhosts, 8 * 2)) return false;
-    s.hosts.resize(nhosts);
-    for (auto& h : s.hosts) {
-        h.first = r.str();
-        h.second = r.str();
     }
 
     s.fine_bucket_us = r.dbl();
@@ -693,8 +696,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
 
 constexpr dstd::StringView VIZ_SUMMARY_NAMESPACE = "server.viz_summary";
 constexpr dstd::StringView VIZ_SUMMARY_KEY = "summary";
-// Bump VERSION when the stored result layout below changes; the store namespace
-// version then keeps older copies from loading.
+// Stays as it is, like VIZ_SUMMARY_FORMAT_VERSION: another folder fingerprint
+// keeps the older results from loading.
 constexpr dstd::StringView VIZ_RESULT_NAMESPACE = "server.viz_result";
 constexpr std::uint32_t VIZ_RESULT_FORMAT_VERSION = 0;
 
@@ -1203,9 +1206,13 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     // server is used. Such copies group files by the arg hash, name a window's
     // by hash, put near values in one lane, keep call tree times in the unit
     // of the trace, keep rows with equal totals in no fixed order, count a
-    // file's view from the first time of all files or drop long events with no
-    // mark.
-    w.str("fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all");
+    // file's view from the first time of all files, drop long events with no
+    // mark, keep forks that made no process, take the bytes of a call of any
+    // category, keep the host of a process by its hash or leave out the I/O
+    // calls with no duration.
+    w.str(
+        "fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all,"
+        "forks=made,bytes=io,host=name,calls=all");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

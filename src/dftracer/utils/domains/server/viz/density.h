@@ -507,8 +507,8 @@ inline void fold_counter(dstd::StringView event, double begin, double bucket_us,
     if (col < 0 || col >= static_cast<long>(buckets)) return;
 
     acc.ops[col] += 1.0;
-    acc.write_bytes[col] += io.write;
-    acc.read_bytes[col] += io.read;
+    acc.write_bytes[col] += static_cast<double>(io.bytes.write);
+    acc.read_bytes[col] += static_cast<double>(io.bytes.read);
 }
 
 // --- Real ph=2 counters as aggregated density blocks ----------------------

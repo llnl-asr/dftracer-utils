@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/when_all.h>
@@ -51,7 +52,7 @@ class ComparatorArgParse : public cli::ArgParse {
     dstd::PathView variant_index_dir;
     dstd::StringView group_by;
     dstd::StringView format = "table";
-    double time_interval = 5000.0;
+    dstd::Optional<double> time_interval;
     double threshold = 0.0;
     bool no_color = false;
     bool compact = false;
@@ -90,11 +91,10 @@ class ComparatorArgParse : public cli::ArgParse {
         parser().option(format, {"--format"},
                         "Output format: table (default) or json");
 
-        parser().duration(
+        parser().optional_duration(
             time_interval, 1e3, {"-t", "--time-interval"},
             "Time interval for bucketing (default: 5000ms). A bare number "
-            "is milliseconds; suffixed values like 5s are converted",
-            "5000");
+            "is milliseconds; suffixed values like 5s are converted");
 
         parser().option(threshold, {"--threshold"},
                         "Hide changes below this percentage");
@@ -364,6 +364,14 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
     auto threshold = cli->threshold;
     auto time_interval_ms = cli->time_interval;
 
+    for (const auto item : cli::split_csv(group_by_str)) {
+        const auto key = common::detail::trim_ws(item);
+        if (key.empty() || key == "cat" || key == "name") continue;
+        DFTRACER_UTILS_LOG_ERROR(
+            "--group-by: '{}' is not supported, only cat and name are", key);
+        return dstd::nullopt;
+    }
+
     ComparisonConfig config;
     if (!config_path.empty()) {
         dstd::String error;
@@ -387,15 +395,6 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
             return dstd::nullopt;
         }
         config = std::move(*parsed);
-        // AND the user query into every top-level node so --duql narrows
-        // the preset without replacing its structure.
-        if (!duql_str.empty()) {
-            for (auto& n : config.nodes) {
-                n.query = n.query.empty()
-                              ? duql_str
-                              : dstd::fmt<"({}) AND ({})">(n.query, duql_str);
-            }
-        }
     } else if (!baseline_path.empty() && !variant_path.empty()) {
         config = ComparisonConfig::from_cli(dstd::Path(baseline_path),
                                             dstd::Path(variant_path), duql_str,
@@ -407,7 +406,21 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
         return dstd::nullopt;
     }
 
-    if (!format.empty()) config.format = format;
+    // AND the user query into every top-level node so --query narrows a config
+    // or a preset without replacing its structure.
+    if (!duql_str.empty() && (!config_path.empty() || !preset.empty())) {
+        for (auto& n : config.nodes) {
+            n.query = n.query.empty()
+                          ? duql_str
+                          : dstd::fmt<"({}) AND ({})">(n.query, duql_str);
+        }
+    }
+
+    if (format != "table" && format != "json") {
+        DFTRACER_UTILS_LOG_ERROR("--format: '{}' is not table or json", format);
+        return dstd::nullopt;
+    }
+    config.format = format;
     config.no_color = no_color;
     if (cli->compact) config.compact = true;
     if (cli->runtime_args.executor_threads > 0)
@@ -419,8 +432,19 @@ static dstd::Optional<ComparisonConfig> build_comparison_config(
         config.variant_index_dir = dstd::Path(cli->variant_index_dir);
     if (force_rebuild) config.force_rebuild = force_rebuild;
     if (threshold > 0.0) config.defaults.threshold_pct = threshold;
-    if (time_interval_ms > 0.0)
-        config.defaults.time_interval_ms = time_interval_ms;
+    if (time_interval_ms) {
+        if (*time_interval_ms < ComparisonDefaults::MIN_TIME_INTERVAL_MS) {
+            DFTRACER_UTILS_LOG_ERROR(
+                "--time-interval must be at least 1 microsecond");
+            return dstd::nullopt;
+        }
+        if (*time_interval_ms > ComparisonDefaults::MAX_TIME_INTERVAL_MS) {
+            DFTRACER_UTILS_LOG_ERROR("--time-interval must be at most {} ms",
+                                     ComparisonDefaults::MAX_TIME_INTERVAL_MS);
+            return dstd::nullopt;
+        }
+        config.defaults.time_interval_ms = *time_interval_ms;
+    }
 
     config.resolve();
 

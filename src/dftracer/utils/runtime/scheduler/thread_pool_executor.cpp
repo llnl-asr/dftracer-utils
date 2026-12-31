@@ -37,18 +37,8 @@ inline void run_slice(coro::Executor& executor, memory::Pool& general,
     const auto handle = std::coroutine_handle<>::from_address(task);
     if (handle.done()) return;
     DFTRACER_UTILS_TSAN_ACQUIRE(task);
-    // Read once: resume and suspend must reach the same table.
-    const coro::CoroutineHooks* hooks = coro::coroutine_hooks();
-    if (hooks != nullptr) [[unlikely]] {
-        hooks->resume(hooks->user, task);
-    }
-    {
-        memory::detail::Scope scope{general, nullptr};
-        coro::resume_on(executor, handle);
-    }
-    if (hooks != nullptr) [[unlikely]] {
-        hooks->suspend(hooks->user, task);
-    }
+    memory::detail::Scope scope{general, nullptr};
+    coro::resume_on(executor, handle);
 }
 
 // What an idle thread keeps stays counted against the cap: its unused credit

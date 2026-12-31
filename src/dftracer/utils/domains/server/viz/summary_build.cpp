@@ -191,6 +191,12 @@ double build_share() {
            static_cast<double>(FULL_BUILD_BYTES);
 }
 
+void atomic_add_double(std::atomic<double>& a, double v) {
+    double cur = a.load(std::memory_order_relaxed);
+    while (!a.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {
+    }
+}
+
 struct SumBuild {
     explicit SumBuild(const TraceFields& f) : fields(f) {}
     const TraceFields& fields;
@@ -280,6 +286,7 @@ struct SumBuild {
     // VizSummary::long_events).
     dstd::Vector<dstd::Vector<VizSummary::AppSpan>> long_evs;
     dstd::Vector<std::size_t> long_outside;  // per worker, in long_evs
+    dstd::Vector<dstd::Vector<VizSummary::OutsideIo>> outside_io;
     // Per worker, at least the width of each long event that went to a cell.
     dstd::Vector<double> long_dropped;
 
@@ -297,7 +304,24 @@ struct SumBuild {
 
     // Per-worker process-hierarchy state (see VizSummary::procs), keyed by pid
     // so it stays small however many events a process emits.
-    dstd::Vector<dstd::HashMap<std::int64_t, VizSummary::ProcRow>> procs;
+    struct ProcPart : VizSummary::ProcRow {
+        // When `ppid` was recorded. The first record counts, because a process
+        // id can come again, and of two at one time the smaller parent.
+        std::uint64_t ppid_ts = VizSummary::NO_TIME;
+        dstd::Vector<dstd::String> host_hashes;
+
+        void add_time(std::uint64_t ts) {
+            if (VizSummary::starts_before(ts, first_ts)) first_ts = ts;
+        }
+        void add_parent(std::uint64_t ts, std::int64_t parent) {
+            if (VizSummary::starts_before(ts, ppid_ts) ||
+                (ts == ppid_ts && parent < ppid)) {
+                ppid_ts = ts;
+                ppid = parent;
+            }
+        }
+    };
+    dstd::Vector<dstd::HashMap<std::int64_t, ProcPart>> procs;
     dstd::Vector<dstd::Vector<VizSummary::ForkEdge>> forks;
     dstd::Vector<dftracer::utils::dstd::StringViewMap<dstd::String>> hh_parts;
 
@@ -336,11 +360,11 @@ struct SumBuild {
         bc.second += 1;
     }
 
-    VizSummary::ProcRow& proc_of(std::size_t w, std::int64_t pid) {
+    ProcPart& proc_of(std::size_t w, std::int64_t pid) {
         auto& m = procs[w];
         auto it = m.find(pid);
         if (it == m.end()) {
-            it = m.emplace(pid, VizSummary::ProcRow{}).first;
+            it = m.emplace(pid, ProcPart{}).first;
             it->second.pid = pid;
         }
         return it->second;
@@ -393,6 +417,47 @@ struct SumBuild {
             std::floor((ts - static_cast<double>(t0)) / fine_bucket_us));
         if (bucket < 0) return 0;
         return std::min(bucket, static_cast<std::int64_t>(nb_fine) - 1);
+    }
+
+    // Where the build counts a record of time `ts`.
+    enum class Place { Dropped, Levels, Outside, FirstCell };
+    Place place_of(double ts) {
+        if (fine_bucket_of(ts) < 0) return Place::Dropped;
+        if (!outside_levels(ts)) return Place::Levels;
+        if (outside_count.fetch_add(1, std::memory_order_relaxed) < outside_cap)
+            return Place::Outside;
+        // Past the cap a pass over the run is dropped, so it stops keeping
+        // records. Over the whole trace only records at time 0 lie outside;
+        // past the cap they fold into the first cell.
+        return narrowed ? Place::Dropped : Place::FirstCell;
+    }
+
+    // Counts the bytes and the call of a POSIX/STDIO/IO record.
+    void count_io(std::size_t w, const IoRecord& io, dstd::StringView fhash,
+                  double ts, Place place) {
+        if (!io.counted || place == Place::Dropped) return;
+        const auto read = static_cast<double>(io.bytes.read);
+        const auto write = static_cast<double>(io.bytes.write);
+        if ((read > 0 || write > 0) && !fhash.empty() &&
+            io_fh[w].find(fhash) == io_fh[w].end())
+            io_fh[w].emplace(dstd::String(fhash));
+        if (place != Place::Levels) {
+            // Over the whole trace each one is at time 0, so past the cap too
+            // a worker keeps one entry.
+            auto& calls = outside_io[w];
+            if (calls.empty() || calls.back().ts != ts) calls.push_back({ts});
+            calls.back().read_bytes += read;
+            calls.back().write_bytes += write;
+            calls.back().calls += 1;
+            return;
+        }
+        // Counters live at the finest resolution and are folded down to the
+        // coarser levels afterwards, so a zoomed-in counter track needs no live
+        // scan.
+        const auto bucket = static_cast<std::size_t>(fine_bucket_of(ts));
+        atomic_add_double(cops[bucket], 1.0);
+        if (write > 0) atomic_add_double(cwrite[bucket], write);
+        if (read > 0) atomic_add_double(cread[bucket], read);
     }
 
     // Fold an event into the worker's cells, coarsening when over budget.
@@ -467,12 +532,6 @@ static void atomic_max(std::atomic<T>& a, T v) {
     T cur = a.load(std::memory_order_relaxed);
     while (v > cur &&
            !a.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
-    }
-}
-
-static void atomic_add_double(std::atomic<double>& a, double v) {
-    double cur = a.load(std::memory_order_relaxed);
-    while (!a.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {
     }
 }
 
@@ -635,9 +694,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             auto hr = args["hhash"];
             if (!pp.error() && !hr.error() && hr.is_string()) {
                 auto pid = saturate_i64(json_number(pp.value_unsafe()));
-                auto& row = b.proc_of(w, pid);
-                if (row.hhash.empty())
-                    row.hhash = dstd::String(hr.get_string().value_unsafe());
+                add_host_hash(b.proc_of(w, pid).host_hashes,
+                              hr.get_string().value_unsafe());
             }
             auto v = args["value"];
             auto n = args["name"];
@@ -664,8 +722,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
                 auto pid = saturate_i64(json_number(pp.value_unsafe()));
                 dstd::String text(av.get_string().value_unsafe());
                 if (name0 == "PR") {
-                    auto& row = b.proc_of(w, pid);
-                    if (row.rank.empty()) row.rank = std::move(text);
+                    keep_least(b.proc_of(w, pid).rank, text);
                 } else {
                     b.cm_app[w].emplace(pid, std::move(text));
                 }
@@ -678,6 +735,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     bool has_dur = !dr.error();
     double dur = has_dur ? json_number(dr.value_unsafe()) : 0;
 
+    const IoRecord io = io_of(root);
+
     // Process hierarchy (see VizSummary::procs). Runs before the dur gate so it
     // sees exactly what a live proctree scan sees.
     {
@@ -687,7 +746,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
             auto pid = saturate_i64(json_number(pr.value_unsafe()));
             auto ts = saturate_u64(json_number(tr.value_unsafe()));
             auto& row = b.proc_of(w, pid);
-            if (row.first_ts == 0 || ts < row.first_ts) row.first_ts = ts;
+            row.add_time(ts);
             // A path record's entity that is not a number names its lane.
             if (b.fields.by_path && row.label.empty()) {
                 auto ar = root["args"];
@@ -698,39 +757,37 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
                     row.label = dstd::String(v->get_string().value_unsafe());
             }
 
-            double ret = 0;
-            auto args = root["args"];
-            if (!args.error() && args.is_object()) {
-                auto ppr = args["ppid"];
-                if (!ppr.error()) {
-                    auto pp = saturate_i64(json_number(ppr.value_unsafe()));
-                    if (pp > 0 && pp != pid) row.ppid = pp;
-                }
-                auto rr = args["ret"];
-                if (!rr.error()) ret = json_number(rr.value_unsafe());
+            dstd::Optional<double> ret;
+            simdjson::dom::object args;
+            if (root["args"].get(args) == simdjson::SUCCESS) {
+                if (const auto parent = parent_of(args, pid))
+                    row.add_parent(ts, *parent);
+                ret = call_result(args);
                 auto hr = args["hhash"];
-                if (!hr.error() && hr.is_string() && row.hhash.empty())
-                    row.hhash = dstd::String(hr.get_string().value_unsafe());
+                if (!hr.error() && hr.is_string())
+                    add_host_hash(row.host_hashes,
+                                  hr.get_string().value_unsafe());
             }
-            if (ret > 0 && (name0.find("read") != dstd::StringView::npos ||
-                            name0.find("write") != dstd::StringView::npos))
-                row.bytes += static_cast<std::uint64_t>(ret);
 
-            auto cr = root["cat"];
-            if (!cr.error() && cr.is_string()) {
-                auto cat = cr.get_string().value_unsafe();
-                if (cat == "POSIX" || cat == "STDIO" || cat == "IO") {
-                    row.io_ops += 1;
-                    if (has_dur) row.io_busy += dur;
-                }
+            if (io.counted) {
+                row.io_ops += 1;
+                row.bytes += io.bytes.read + io.bytes.write;
+                if (has_dur) row.io_busy += dur;
             }
-            if (!name0.empty() && is_fork_syscall(name0))
-                b.forks[w].push_back(VizSummary::ForkEdge{
-                    ts, pid, ret > 0 ? saturate_i64(ret) : -1});
+            if (const auto child = spawned_child(name0, ret))
+                b.forks[w].push_back(VizSummary::ForkEdge{ts, pid, *child});
         }
     }
 
-    if (!has_dur) return;
+    if (!has_dur) {
+        // The live counters need only a time.
+        const auto tr = root["ts"];
+        if (!io.counted || tr.error()) return;
+        const double ts = json_number(tr.value_unsafe());
+        dstd::String text;
+        b.count_io(w, io, file_hash_of(root, text), ts, b.place_of(ts));
+        return;
+    }
 
     // Column discovery: harvest the schema once per distinct event name (same
     // name => same keys), so this is O(distinct names), not O(events).
@@ -804,11 +861,8 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     if (tr.error()) return;  // bucketing/counters below need a timestamp
     double ts = json_number(tr.value_unsafe());
     note_last(b.pid_last[w], pid, ts + dur);
-    const std::int64_t bucket = b.fine_bucket_of(ts);
-    if (bucket < 0) return;
-    // Counters live at the finest resolution and are folded down to the coarser
-    // levels afterwards, so a zoomed-in counter track needs no live scan.
-    auto bi = static_cast<std::size_t>(bucket);
+    const auto place = b.place_of(ts);
+    if (place == SumBuild::Place::Dropped) return;
 
     auto tir = root["tid"];
     if (!tir.error()) tid = saturate_i64(json_number(tir.value_unsafe()));
@@ -822,21 +876,9 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
         name_id = b.intern(w, name);
     }
 
-    bool outside = b.outside_levels(ts);
-    bool to_cell = false;
-    if (outside) {
-        const bool over = b.outside_count.fetch_add(
-                              1, std::memory_order_relaxed) >= b.outside_cap;
-        // Past the cap a pass over the run is dropped, so it stops keeping
-        // records. Over the whole trace only records at time 0 lie outside;
-        // past the cap they fold into the first cell.
-        if (over && b.narrowed) return;
-        if (over) {
-            outside = false;
-            to_cell = true;
-            b.long_dropped[w] = std::max(b.long_dropped[w], dur);
-        }
-    }
+    const bool outside = place == SumBuild::Place::Outside;
+    const bool to_cell = place == SumBuild::Place::FirstCell;
+    if (to_cell) b.long_dropped[w] = std::max(b.long_dropped[w], dur);
     if (!to_cell && ((dur >= b.enc_threshold_us && dur > 0) || outside)) {
         // Wide enough to enclose many windows: keep it whole so a deep zoom can
         // find it without an unbounded scan back. Narrower events fold into
@@ -852,18 +894,7 @@ static void fold_summary(std::size_t w, dstd::StringView event, SumBuild& b) {
     }
     atomic_max(b.gmax_dur, static_cast<std::uint64_t>(dur < 0 ? 0 : dur));
 
-    // Counters: read/write bytes and op counts for POSIX/STDIO/IO events.
-    const IoRecord io = io_of(root);
-    if (!io.counted) return;
-    if ((io.read > 0 || io.write > 0) && !fhash.empty() &&
-        b.io_fh[w].find(fhash) == b.io_fh[w].end())
-        b.io_fh[w].emplace(dstd::String(fhash));
-    // A request counts the I/O of a record outside the levels from
-    // long_events, at its own time.
-    if (outside) return;
-    atomic_add_double(b.cops[bi], 1.0);
-    if (io.write > 0) atomic_add_double(b.cwrite[bi], io.write);
-    if (io.read > 0) atomic_add_double(b.cread[bi], io.read);
+    b.count_io(w, io, fhash, ts, place);
 }
 
 // The traced run, [first start record, last end record], from the dftracer
@@ -1020,9 +1051,9 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         (v.resize(slots), ...);
     }(b.fine, b.parsers, b.parse_bufs, b.lane_cache, b.name_cache, b.g_name,
       b.g_cat, b.g_pid, b.g_fhash, b.fh_parts, b.sh_parts, b.app_start,
-      b.app_end, b.cm_app, b.long_evs, b.long_outside, b.long_dropped, b.cols,
-      b.col_seen, b.name_cat, b.io_fh, b.procs, b.forks, b.hh_parts, b.c_series,
-      b.agg_window, b.pid_last);
+      b.app_end, b.cm_app, b.long_evs, b.long_outside, b.outside_io,
+      b.long_dropped, b.cols, b.col_seen, b.name_cat, b.io_fh, b.procs, b.forks,
+      b.hh_parts, b.c_series, b.agg_window, b.pid_last);
 
     const auto scanned =
         co_await views::View::from_files(to_view_files(files))
@@ -1117,6 +1148,9 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     // the budget (the enc_threshold keep-rule already bounds this in practice).
     b.keep_widest_long(0, b.long_evs[0], VizSummary::MAX_LONG_EVENTS);
     summary->long_events = std::move(b.long_evs[0]);
+    for (const auto& part : b.outside_io)
+        summary->outside_io.insert(summary->outside_io.end(), part.begin(),
+                                   part.end());
     // A request trusts the list for every event at least this wide.
     const double dropped =
         *std::max_element(b.long_dropped.begin(), b.long_dropped.end());
@@ -1386,7 +1420,7 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
     summary->io_files = io_fh.size();
 
     {
-        dstd::HashMap<std::int64_t, VizSummary::ProcRow> procs;
+        dstd::HashMap<std::int64_t, SumBuild::ProcPart> procs;
         for (auto& part : b.procs) {
             for (auto& [pid, src] : part) {
                 auto it = procs.find(pid);
@@ -1395,21 +1429,27 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
                     continue;
                 }
                 auto& dst = it->second;
-                if (dst.first_ts == 0 ||
-                    (src.first_ts != 0 && src.first_ts < dst.first_ts))
-                    dst.first_ts = src.first_ts;
-                if (dst.ppid < 0) dst.ppid = src.ppid;
+                dst.add_time(src.first_ts);
+                if (src.ppid > 0) dst.add_parent(src.ppid_ts, src.ppid);
                 dst.bytes += src.bytes;
                 dst.io_ops += src.io_ops;
                 dst.io_busy += src.io_busy;
-                if (dst.hhash.empty()) dst.hhash = src.hhash;
-                if (dst.rank.empty()) dst.rank = src.rank;
+                for (const auto& hash : src.host_hashes)
+                    add_host_hash(dst.host_hashes, hash);
+                keep_least(dst.rank, src.rank);
                 if (dst.label.empty()) dst.label = src.label;
             }
             part.clear();
         }
         summary->procs.reserve(procs.size());
-        for (auto& [pid, row] : procs) summary->procs.push_back(row);
+        dstd::StringViewMap<dstd::String> host_names;
+        for (const auto& part : b.hh_parts)
+            for (const auto& [hash, name] : part)
+                host_names.emplace(hash, name);
+        for (auto& [pid, row] : procs) {
+            row.host = host_of(row.host_hashes, host_names);
+            summary->procs.push_back(row);
+        }
         std::sort(summary->procs.begin(), summary->procs.end(),
                   [](const VizSummary::ProcRow& a,
                      const VizSummary::ProcRow& x) { return a.pid < x.pid; });
@@ -1421,8 +1461,6 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         std::sort(summary->forks.begin(), summary->forks.end(),
                   [](const VizSummary::ForkEdge& a,
                      const VizSummary::ForkEdge& x) { return a.ts < x.ts; });
-
-        merge_parts(b.hh_parts, summary->hosts);
     }
 
     // Merge the per-worker name -> category maps (first writer wins).

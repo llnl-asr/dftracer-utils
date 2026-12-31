@@ -204,6 +204,100 @@ TEST_SUITE("viz_run") {
         CHECK(body.find(R"("app":"/bin/train")") != dstd::String::npos);
     }
 
+    TEST_CASE("the saved counters hold a call with no duration") {
+        const auto call = [](long ts, dstd::StringView name, int ret,
+                             dstd::StringView dur) {
+            return dstd::fmt<
+                "{\"name\":\"{}\",\"cat\":\"POSIX\",\"ts\":{},{}\"ph\":1,"
+                "\"pid\":7,\"tid\":1,\"args\":{\"ret\":{}}}\n">(name, ts, dur,
+                                                                ret);
+        };
+        // Two calls of each kind lie outside the traced run.
+        const dstd::StringView has = "\"dur\":5,";
+        const dstd::String t =
+            "[\n" + start_event(1000000, 7) + call(100, "read", 1, "") +
+            call(200, "read", 2, has) + call(1000500, "read", 10, "") +
+            call(1000600, "write", 20, "") + call(1000700, "read", 40, has) +
+            call(1006000, "read", 0, has) + call(3000000, "write", 100, "") +
+            call(3000100, "read", 200, has) + end_record(1006000, 7) + "]\n";
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_no_dur");
+        auto index = build_index(t, dir);
+        const auto check = [&](TraceIndex& served) {
+            Router router;
+            register_viz_api(router, served);
+            const dstd::String file =
+                "&file=" + dstd::String((dir / "trace.pfw.gz").str());
+            const struct {
+                const char* window;
+                double read, write, ops;
+            } windows[] = {
+                {"begin=0&end=4000000", 253, 120, 8},
+                {"begin=1000000&end=1006000", 50, 20, 3},
+                {"begin=0&end=500000", 3, 0, 2},
+                {"begin=2000000&end=4000000", 200, 100, 2},
+                // The run ends where this window starts.
+                {"begin=1006001&end=4000000", 200, 100, 2},
+            };
+            for (const auto& w : windows) {
+                // The first answer is from the summary, the other from a scan.
+                for (const dstd::String& from : {dstd::String(), file}) {
+                    CAPTURE(w.window);
+                    CAPTURE(from);
+                    simdjson::dom::parser parser;
+                    const dstd::String body = get_body(
+                        router, "/api/viz/counters?buckets=16&ts_normalize=0&" +
+                                    dstd::String(w.window) + from);
+                    auto root = parser.parse(simdjson::padded_string(body));
+                    REQUIRE(!root.error());
+                    const auto sum = [&](dstd::StringView key) {
+                        double total = 0;
+                        for (auto v : root.value()[key].get_array())
+                            total += v.get_double().value_unsafe();
+                        return total;
+                    };
+                    CHECK(sum("read_bytes") == w.read);
+                    CHECK(sum("write_bytes") == w.write);
+                    CHECK(sum("ops") == w.ops);
+                }
+            }
+            const auto tree = [&](dstd::StringView from) {
+                return get_body(
+                    router,
+                    dstd::fmt<"/api/viz/proctree?ts_normalize=0{}">(from));
+            };
+            CHECK(tree("").find("\"bytes\":373") != dstd::String::npos);
+            CHECK(tree("") == tree(file));
+        };
+        check(*index);
+        CHECK(index->viz_summary()->t_begin == 1000000);
+        CHECK(index->viz_summary()->t_end == 1006001);
+        // The next server takes the summary that this one stored.
+        index.reset();
+        auto again = index_over(dir);
+        REQUIRE(again->viz_summary() != nullptr);
+        check(*again);
+    }
+
+    TEST_CASE("many calls at time 0 stay out of the run") {
+        const auto read = [](long ts) {
+            return dstd::fmt<
+                "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":{},\"dur\":5,"
+                "\"ph\":1,\"pid\":7,\"tid\":1,\"args\":{\"ret\":2}}\n">(ts);
+        };
+        const auto at_zero = VizSummary::MAX_LONG_EVENTS / 4 + 10;
+        dstd::String t = "[\n";
+        for (std::size_t i = 0; i < at_zero; ++i) t += read(0);
+        t += read(1000) + read(9000) + "]\n";
+        auto dir = dftu_utils_test::make_unique_test_path("viz_run_zero");
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        CHECK(ops_in(router, 0, 10000) == static_cast<double>(at_zero + 2));
+        CHECK(ops_in(router, 900, 10000) == 2);
+        REQUIRE(index->viz_summary() != nullptr);
+        CHECK(index->viz_summary()->t_begin == 1000);
+    }
+
     TEST_CASE("the process tree counts the bytes and calls of I/O") {
         const auto call = [](dstd::StringView name, dstd::StringView cat,
                              int ret) {

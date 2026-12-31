@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_CORO_EXECUTOR_H
 #define DFTRACER_UTILS_CORO_EXECUTOR_H
 
+#include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -107,10 +108,11 @@ class CurrentScope {
     Executor* previous_;
 };
 
-/// Resumes @p h under a @ref CurrentScope for @p exec.
+/// Resumes @p h under a @ref CurrentScope for @p exec, as one time slice for
+/// @ref CoroutineHooks.
 inline void resume_on(Executor& exec, std::coroutine_handle<> h) noexcept {
     CurrentScope scope{exec};
-    h.resume();
+    detail::resume_slice(h);
 }
 
 /// RAII blocking handoff: releases the worker's run-permit for the scope and

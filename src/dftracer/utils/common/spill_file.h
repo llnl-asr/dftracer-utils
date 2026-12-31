@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/span.h>
@@ -77,6 +78,9 @@ class SpillFile {
         /// more of these than the process may open.
         Kept,
     };
+    /// For the files of which one query can need very many.
+    static constexpr Name MANY =
+        dstd::internal::CAN_KEEP_FILES_OPEN ? Name::None : Name::Kept;
 
     /// The error of a file that cannot be created in any spill directory.
     static dstd::Result<dstd::UniquePtr<SpillFile>> create(

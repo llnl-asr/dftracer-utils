@@ -83,16 +83,6 @@ void add_once(dstd::Vector<dstd::Path>& dirs, dstd::PathView dir) {
         dirs.push_back(std::move(full));
 }
 
-// Spilled bytes on a RAM-backed file system stay in memory, which is what
-// spilling is meant to avoid.
-bool is_on_ram(dstd::PathView dir) {
-    const dstd::PathView parent = dir.parent();
-    const auto present = dstd::fs::exists(dir);
-    const dstd::Path probe(
-        (present.has_value() && *present) || parent.empty() ? dir : parent);
-    return is_memory_filesystem(filesystem_kind(probe));
-}
-
 }  // namespace
 
 SpillDirs named_spill_dirs(dstd::StringView env) {
@@ -246,7 +236,7 @@ dstd::Result<dstd::Path> spill_dir() {
     auto made = detail::make_in_spill_dirs(*dirs, tried, detail::USE,
                                            [&](dstd::PathView at) {
                                                first = dstd::Path(at);
-                                               return dstd::Result<void>();
+                                               return detail::make_usable(at);
                                            });
     if (!made) return dstd::Unexpected(std::move(made).error());
     return first;
@@ -326,9 +316,13 @@ struct Folders {
     dstd::Map<std::uint64_t, dstd::SharedPtr<detail::SpillDisk>> disks;
     // The named folders seen so far, and whether a warning told of each.
     dstd::Map<dstd::String, bool> named;
+    // By device. Asked once: on Windows each answer opens the folder and those
+    // above it.
+    dstd::Map<std::uint64_t, FilesystemKind> kinds;
     bool warned = false;
 
     void clear() {
+        kinds.clear();
         by_path.clear();
         disks.clear();
         named.clear();
@@ -456,6 +450,31 @@ void drop_folders(Folders& known) {
 
 Folders& folders() {
     return dstd::singleton_cleared_at_shutdown<Folders, &drop_folders>();
+}
+
+// filesystem_kind(), asked once for each device.
+FilesystemKind kind_of(dstd::PathView dir) {
+    const auto info = dstd::fs::stat(dir);
+    if (!info) return filesystem_kind(dir);
+    Folders& known = folders();
+    {
+        std::lock_guard<std::mutex> lock(known.mu);
+        const auto found = known.kinds.find(info->id.dev);
+        if (found != known.kinds.end()) return found->second;
+    }
+    const FilesystemKind kind = filesystem_kind(dir);
+    if (kind == FilesystemKind::Unknown) return kind;
+    const auto after = dstd::fs::stat(dir);
+    if (!after || after->id.dev != info->id.dev) return kind;
+    std::lock_guard<std::mutex> lock(known.mu);
+    return known.kinds.emplace(info->id.dev, kind).first->second;
+}
+
+// Whether a file went into this folder before.
+bool is_in_use(dstd::PathView dir) {
+    Folders& known = folders();
+    std::lock_guard<std::mutex> lock(known.mu);
+    return known.by_path.contains(dir.str());
 }
 
 struct SpillSlot {
@@ -599,16 +618,25 @@ dstd::Result<SpillDirs> spill_dirs() {
     for (const dstd::Path& dir : local_spill_roots()) add_once(all.dirs, dir);
     const dstd::Path temp = dstd::fs::temp_directory();
     const dstd::Path work = dstd::fs::current_path().value_or(dstd::Path());
-    for (const dstd::Path& dir :
-         spill_fallbacks(is_directory(temp) ? temp.view() : dstd::PathView(),
-                         work, filesystem_kind(work),
-                         Env::get("HOME").value_or(dstd::StringView())))
+    for (const dstd::Path& dir : spill_fallbacks(
+             is_directory(temp) ? temp.view() : dstd::PathView(), work,
+             kind_of(work), Env::get("HOME").value_or(dstd::StringView())))
         add_once(all.dirs, dir);
     if (!work.empty()) all.work = work / WORK_SPILL_DIR;
     return all;
 }
 
 namespace {
+
+// Spilled bytes on a RAM-backed file system stay in memory, which is what
+// spilling is meant to avoid.
+bool is_on_ram(dstd::PathView dir) {
+    const dstd::PathView parent = dir.parent();
+    const auto present = dstd::fs::exists(dir);
+    const dstd::Path probe(
+        (present.has_value() && *present) || parent.empty() ? dir : parent);
+    return is_memory_filesystem(kind_of(probe));
+}
 
 dstd::Unexpected<dstd::Error> no_spill_dir(dstd::Span<const SpillTry> tried) {
     if (tried.empty())
@@ -652,7 +680,9 @@ dstd::Result<void> make_in_spill_dirs(
             const auto is_dir = [&](const SpillTry& t) { return t.dir == dir; };
             if (std::any_of(tried.begin(), tried.end(), is_dir)) continue;
             if (!all.is_named && is_on_ram(dir)) continue;
-            auto usable = make_usable(dir);
+            // One that goes away now is made again below.
+            auto usable =
+                is_in_use(dir) ? dstd::Result<void>() : make_usable(dir);
             if (!usable) {
                 if (!all.is_named) continue;
                 if (all.dirs.size() > 1) warn_passed_over(dir, usable.error());
@@ -679,7 +709,7 @@ dstd::Result<void> make_in_spill_dirs(
                                      made.error().is(dstd::Condition::NotFound);
                  --left) {
                 usable = make_usable(dir);
-                if (usable) made = make(dir);
+                made = usable ? make(dir) : usable;
             }
             if (made) return made;
             const dstd::Error& cause = made.error();

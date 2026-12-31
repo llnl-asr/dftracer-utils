@@ -949,7 +949,7 @@ std::size_t decompress_bytes(std::size_t stored) {
 
 dstd::Result<Writer> Writer::create() {
     coro::BlockingRegion blocking;
-    auto file = common::SpillFile::create(common::SpillFile::Name::Kept);
+    auto file = common::SpillFile::create(common::SpillFile::MANY);
     if (!file) return file.error();
     Writer w(dstd::to_shared_ptr(std::move(*file)));
     w.choose_compression();

@@ -41,6 +41,18 @@ constexpr const dstd::ErrorCodeInfo& error_info(TestError code) noexcept {
     return TEST_ERROR_INFOS[0];
 }
 
+/// The codes above as another module sees them, with tables of its own.
+enum class SameError : std::int32_t { NotFound = 42 };
+
+constexpr dstd::ErrorDomain SAME_ERROR_DOMAIN = dstd::make_error_domain("test");
+
+constexpr dstd::ErrorCodeInfo SAME_ERROR_INFO = {
+    &SAME_ERROR_DOMAIN, 42, dstd::Condition::NotFound, "NOT_FOUND"};
+
+constexpr const dstd::ErrorCodeInfo& error_info(SameError) noexcept {
+    return SAME_ERROR_INFO;
+}
+
 memory::Pool& root() { return memory::detail::Manager::get().root(); }
 
 /// A pool of its own that allocations go to, with the bytes live before them.
@@ -69,6 +81,8 @@ TEST_CASE("Error carries domain code condition and name") {
     CHECK(err.is(dstd::Condition::NotFound));
     CHECK(!err.is(dstd::Condition::Parse));
     CHECK(err.is_code(TestError::NotFound));
+    CHECK(err.is_code(SameError::NotFound));
+    CHECK(!dstd::Error{TestError::Parse}.is_code(SameError::NotFound));
     CHECK(!err.is_code(TestError::Parse));
     CHECK(!err.is_code(dstd::Condition::NotFound));
     CHECK(err.in_domain(TEST_ERROR_DOMAIN));

@@ -23,6 +23,21 @@ endif()
 
 set(DEPENDENCY_LIBRARY_DIRS "")
 
+# The forms of simdjson and nanoarrow to build. Their sources mark no name for
+# export, so on Windows they go into our DLLs.
+if(WIN32)
+  set(DFTU_DEPS_SHARED OFF)
+  set(DFTU_DEPS_STATIC ON)
+else()
+  set(DFTU_DEPS_SHARED ${DFTRACER_UTILS_BUILD_SHARED})
+  set(DFTU_DEPS_STATIC ${DFTRACER_UTILS_BUILD_STATIC})
+endif()
+if(DFTU_DEPS_SHARED OR DFTRACER_UTILS_BUILD_STATIC)
+  set(DFTU_DEPS_INSTALL ON)
+else()
+  set(DFTU_DEPS_INSTALL OFF)
+endif()
+
 if(CMAKE_VERSION VERSION_LESS 3.18)
   set(DEV_MODULE Development)
 else()
@@ -203,7 +218,7 @@ function(need_simdjson)
 
     set(SIMDJSON_TARGETS)
 
-    if(DFTRACER_UTILS_BUILD_STATIC)
+    if(DFTU_DEPS_STATIC)
       add_library(simdjson_static STATIC ${SIMDJSON_SOURCES})
       target_include_directories(
         simdjson_static SYSTEM
@@ -238,7 +253,7 @@ function(need_simdjson)
       dftracer_utils_ok("Added simdjson static library")
     endif()
 
-    if(DFTRACER_UTILS_BUILD_SHARED)
+    if(DFTU_DEPS_SHARED)
       add_library(simdjson_shared SHARED ${SIMDJSON_SOURCES})
       target_include_directories(
         simdjson_shared SYSTEM
@@ -256,11 +271,11 @@ function(need_simdjson)
       add_library(simdjson::simdjson ALIAS simdjson_shared)
       list(APPEND SIMDJSON_TARGETS simdjson_shared)
       dftracer_utils_ok("Added simdjson shared library")
-    elseif(DFTRACER_UTILS_BUILD_STATIC)
+    elseif(DFTU_DEPS_STATIC)
       add_library(simdjson::simdjson ALIAS simdjson_static)
     endif()
 
-    if(SIMDJSON_TARGETS)
+    if(DFTU_DEPS_INSTALL)
       install(
         TARGETS ${SIMDJSON_TARGETS}
         EXPORT simdjsonTargets
@@ -321,7 +336,8 @@ function(link_simdjson TARGET_NAME LIBRARY_TYPE)
       target_link_libraries(${TARGET_NAME} PUBLIC simdjson::simdjson)
       dftracer_utils_ok("Linked ${TARGET_NAME} to simdjson (shared)")
     elseif(TARGET simdjson_static)
-      target_link_libraries(${TARGET_NAME} PUBLIC simdjson::simdjson_static)
+      target_link_libraries(
+        ${TARGET_NAME} PUBLIC $<BUILD_INTERFACE:simdjson::simdjson_static>)
       dftracer_utils_ok("Linked ${TARGET_NAME} to simdjson_static")
     elseif(TARGET simdjson::simdjson)
       # System / find_package() simdjson (e.g. Homebrew on macOS).
@@ -611,7 +627,7 @@ function(need_nanoarrow)
     configure_file(${nanoarrow_SOURCE_DIR}/src/nanoarrow/nanoarrow_config.h.in
                    ${CMAKE_CURRENT_BINARY_DIR}/nanoarrow/nanoarrow_config.h)
 
-    if(DFTRACER_UTILS_BUILD_STATIC)
+    if(DFTU_DEPS_STATIC)
       add_library(nanoarrow_static STATIC ${NANOARROW_SOURCES})
       target_include_directories(
         nanoarrow_static
@@ -638,7 +654,7 @@ function(need_nanoarrow)
       dftracer_utils_ok("Added nanoarrow static library")
     endif()
 
-    if(DFTRACER_UTILS_BUILD_SHARED)
+    if(DFTU_DEPS_SHARED)
       add_library(nanoarrow_shared SHARED ${NANOARROW_SOURCES})
       target_include_directories(
         nanoarrow_shared
@@ -669,7 +685,7 @@ function(need_nanoarrow)
       add_library(nanoarrow::nanoarrow ALIAS nanoarrow_shared)
       list(APPEND NANOARROW_TARGETS nanoarrow_shared)
       dftracer_utils_ok("Added nanoarrow shared library")
-    elseif(DFTRACER_UTILS_BUILD_STATIC)
+    elseif(DFTU_DEPS_STATIC)
       add_library(nanoarrow::nanoarrow ALIAS nanoarrow_static)
     endif()
 
@@ -684,7 +700,7 @@ function(need_nanoarrow)
       endif()
     endforeach()
 
-    if(NANOARROW_TARGETS)
+    if(DFTU_DEPS_INSTALL)
       install(
         TARGETS ${NANOARROW_TARGETS}
         EXPORT nanoarrowTargets
@@ -744,7 +760,8 @@ function(link_nanoarrow TARGET_NAME LIBRARY_TYPE)
       target_link_libraries(${TARGET_NAME} PUBLIC nanoarrow::nanoarrow)
       dftracer_utils_ok("Linked ${TARGET_NAME} to nanoarrow (shared)")
     elseif(TARGET nanoarrow_static)
-      target_link_libraries(${TARGET_NAME} PUBLIC nanoarrow::nanoarrow_static)
+      target_link_libraries(
+        ${TARGET_NAME} PUBLIC $<BUILD_INTERFACE:nanoarrow::nanoarrow_static>)
       dftracer_utils_ok("Linked ${TARGET_NAME} to nanoarrow_static")
     else()
       message(

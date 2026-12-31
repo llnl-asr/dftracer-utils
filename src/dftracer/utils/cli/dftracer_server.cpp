@@ -203,7 +203,7 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
                      static_cast<unsigned long long>(cli->timeout_seconds));
         dstd::Thread([timeout]() {
             std::this_thread::sleep_for(timeout);
-            if (!g_shutdown_requested.load(std::memory_order_acquire)) {
+            if (!is_shutdown_requested()) {
                 std::fprintf(stderr, "Timeout reached; shutting down\n");
                 std::raise(SIGTERM);
             }

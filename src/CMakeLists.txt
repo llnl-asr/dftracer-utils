@@ -387,6 +387,7 @@ set(DFTRACER_UTILS_INDEX_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/adopt.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/index.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/store/root_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/event_cost.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/file_charge.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/format_index.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/index/indexer.cpp
@@ -2837,7 +2838,10 @@ if(DFTRACER_UTILS_PREFERRED_TYPE)
     string(APPEND UNIFIED_CONFIG_CONTENT
            "find_dependency(dftracer_utils_dataframe)\n\n")
   else()
-    set(DFTU_SINGLE_PACKAGES simdjson)
+    set(DFTU_SINGLE_PACKAGES)
+    if(DFTU_DEPS_INSTALL)
+      list(APPEND DFTU_SINGLE_PACKAGES simdjson)
+    endif()
     if(DFTRACER_UTILS_BUILD_STATIC)
       list(APPEND DFTU_SINGLE_PACKAGES pcre2 dftracer_utils_deps
            dftracer_utils_zlib libdeflate zstd
@@ -2959,15 +2963,22 @@ endif()
   # Create a unified pkg-config file
   if(DFTRACER_UTILS_SINGLE_LIBRARY)
     set(DFTRACER_UTILS_PKG_CONFIG_REQUIRES "")
-    set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE "-lpthread")
+    set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE)
+    if(NOT WIN32)
+      set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE "-lpthread")
+    endif()
   else()
     set(DFTRACER_UTILS_PKG_CONFIG_REQUIRES
         "dftracer_utils_runtime dftracer_utils_comm dftracer_utils_store dftracer_utils_fileio dftracer_utils_artifact dftracer_utils_trace dftracer_utils_plugins dftracer_utils_domains dftracer_utils_dataframe")
     set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE "")
   endif()
+  set(DFTU_FILE_NAME dftracer_utils)
+  if(WIN32 AND NOT DFTRACER_UTILS_BUILD_SHARED)
+    string(APPEND DFTU_FILE_NAME _static)
+  endif()
   create_pkgconfig_file(
     TARGET
-    dftracer_utils
+    ${DFTU_FILE_NAME}
     NAME
     dftracer_utils
     VERSION

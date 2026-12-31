@@ -196,7 +196,11 @@ class [[nodiscard]] Error {
     bool is(Condition value) const noexcept { return condition() == value; }
     template <ErrorEnum E>
     bool is_code(E code) const noexcept {
-        return info_ == &error_info(code);
+        // A module that is linked on its own has its own copy of the tables.
+        const ErrorCodeInfo& other = error_info(code);
+        return info_ == &other || (info_->code == other.code &&
+                                   info_->domain->id == other.domain->id &&
+                                   info_->name == other.name);
     }
     bool in_domain(const ErrorDomain& domain) const noexcept {
         return info_->domain->id == domain.id;

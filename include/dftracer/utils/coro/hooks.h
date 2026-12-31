@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_CORO_HOOKS_H
 #define DFTRACER_UTILS_CORO_HOOKS_H
 
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/memory.h>
 
@@ -77,7 +78,7 @@ struct CoroutineHooks {
 void set_coroutine_hooks(const CoroutineHooks* hooks) noexcept;
 
 namespace detail {
-extern std::atomic<const CoroutineHooks*> g_coroutine_hooks;
+extern DFTRACER_UTILS_DATA std::atomic<const CoroutineHooks*> g_coroutine_hooks;
 }  // namespace detail
 
 inline const CoroutineHooks* coroutine_hooks() noexcept {

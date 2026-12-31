@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_EVENT_COST_H
 #define DFTRACER_UTILS_TRACE_INDEX_EVENT_COST_H
 
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/test_probes.h>
 
 #include <atomic>
@@ -12,16 +13,16 @@ namespace dftracer::utils::trace::index::event_cost {
 /// Bloom tier state made so far in the process: bloom filter levels opened
 /// and value count maps started. Tests read them to see which state an
 /// extension mask built.
-inline std::atomic<std::uint64_t> g_bloom_levels{0};
-inline std::atomic<std::uint64_t> g_counts_maps{0};
+extern DFTRACER_UTILS_DATA std::atomic<std::uint64_t> g_bloom_levels;
+extern DFTRACER_UTILS_DATA std::atomic<std::uint64_t> g_counts_maps;
 /// The most bytes an exact read of a build found, over the builds
 /// of the process that had a memory budget.
-inline std::atomic<std::uint64_t> g_charge_peak{0};
+extern DFTRACER_UTILS_DATA std::atomic<std::uint64_t> g_charge_peak;
 /// The most bytes one file's string table and the aggregation table with its
 /// id caches grew by in one file's build, over the metered builds of the
 /// process.
-inline std::atomic<std::uint64_t> g_build_intern_bytes{0};
-inline std::atomic<std::uint64_t> g_agg_table_bytes{0};
+extern DFTRACER_UTILS_DATA std::atomic<std::uint64_t> g_build_intern_bytes;
+extern DFTRACER_UTILS_DATA std::atomic<std::uint64_t> g_agg_table_bytes;
 
 /// Raises `peak` to `value`.
 inline void note_max(std::atomic<std::uint64_t>& peak,

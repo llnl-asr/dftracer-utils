@@ -41,7 +41,13 @@ cloudpickle.register_pickle_by_value(sys.modules[__name__])
 def cluster():
     from dask.distributed import Client, LocalCluster
 
-    lc = LocalCluster(n_workers=4, threads_per_worker=1, processes=True, silence_logs=40)
+    lc = LocalCluster(
+        n_workers=4,
+        threads_per_worker=1,
+        processes=True,
+        silence_logs=40,
+        dashboard_address=None,
+    )
     client = Client(lc)
     yield client
     client.close()

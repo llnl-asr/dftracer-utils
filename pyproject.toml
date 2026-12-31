@@ -34,7 +34,7 @@ dftracer_plugin = "dftracer.utils.plugin_cli:main"
 [project.optional-dependencies]
 dev = [
   "pytest>=7.4",
-  "pytest-xdist>=3.0",
+  "pytest-xdist>=3.2.1",
   "hypothesis>=6.0",
   "ruff",
   "pyarrow>=16",

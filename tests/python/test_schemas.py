@@ -252,9 +252,10 @@ def test_bad_classes_raise_at_definition():
         class BadUnit(RecordSchema, id="py_bad_unit"):
             x: int = field(unit="ms")
 
+    schemas.register({"id": "py_taken", "fields": {"py_taken_x": {"type": "int"}}})
     with pytest.raises(dftu.errors.DFTUtilsValueError, match="PyConflict"):
 
-        class PyConflict(RecordSchema, id="py_nginx"):
+        class PyConflict(RecordSchema, id="py_taken"):
             other: str
 
     assert "py_bad_type" not in {s["id"] for s in schemas.list()}

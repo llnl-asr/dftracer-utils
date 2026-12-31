@@ -7,7 +7,9 @@ all tests, so a test that disturbs the next one still shows. ``--wheel`` keeps o
 marked ``wheel``. The exit code is the first bad one, and a step that finds no test fails.
 ``-m`` is refused, as it would replace the split.
 
-The parallel run has a worker for each core, up to ``DFTRACER_UTILS_TEST_WORKERS`` (4).
+The parallel run has a worker for each processor, up to ``DFTRACER_UTILS_TEST_WORKERS`` (4).
+On Linux a free worker takes waiting tests of the others, so the tests of one file can run on
+several.
 """
 
 from __future__ import annotations
@@ -17,7 +19,9 @@ import subprocess
 import sys
 
 WORKERS = os.environ.get("DFTRACER_UTILS_TEST_WORKERS") or "4"
-PARALLEL = ["-n", "auto", "--maxprocesses", WORKERS, "--dist", "loadfile"]
+# Fixtures and caches of a file are then held more than once, too much for a Mac with 7 GB.
+DIST = "worksteal" if sys.platform == "linux" else "loadfile"
+PARALLEL = ["-n", "logical", "--maxprocesses", WORKERS, "--dist", DIST]
 SPLIT = [("not serial", PARALLEL), ("serial", ["-n", "0"])]
 
 

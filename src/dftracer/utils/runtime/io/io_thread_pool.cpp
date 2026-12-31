@@ -220,4 +220,17 @@ void IoThreadPool::worker_loop() {
     }
 }
 
+bool IoThreadPool::begin_take(dstd::NativeHandle handle) noexcept {
+    std::lock_guard lock(taken_mutex_);
+    if (std::ranges::find(taken_, handle) != taken_.end()) return false;
+    taken_.push_back(handle);
+    return true;
+}
+
+void IoThreadPool::end_take(dstd::NativeHandle handle) noexcept {
+    std::lock_guard lock(taken_mutex_);
+    *std::ranges::find(taken_, handle) = taken_.back();
+    taken_.pop_back();
+}
+
 }  // namespace dftracer::utils::runtime::io

@@ -37,11 +37,15 @@ class ThreadPoolFileOps : public IoBackend {
         return true;
     }
 
-    /// Reads, accepts and sends that wait on a peer complete with -ECANCELED;
-    /// operations that finish by themselves run to the end. So do futex waits
-    /// and waitid, which have no descriptor to poll, and connect, which ends at
-    /// the kernel's timeout. A splice or tee that loses its ready end to
-    /// another thread after the wait can block until a peer acts.
+    /// Reads, accepts and sends that wait on a peer end with -ECANCELED, or
+    /// with the byte count of a part, whatever timeout or low-water mark the
+    /// socket has. Futex waits, waitid and connect run to their own end, as do
+    /// operations that need no peer. These can block until a peer acts: an open
+    /// of a named pipe with no other end, a write to a full pipe, a sendfile to
+    /// a socket, a splice with a socket, a splice or a tee whose room another
+    /// writer takes, a peek or a recvmsg that waits for every byte, and what
+    /// loses the data of a pipe or a connection to another process or through
+    /// another descriptor.
     void cancel_pending() override { pool_.cancel(); }
 
    protected:

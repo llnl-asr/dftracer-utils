@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -72,7 +73,7 @@ class IoThreadPool {
     /// Returns the number of items that were waiting for a wake.
     std::size_t flush();
 
-    /// File operations submitted whose completion has not been delivered. A
+    /// Operations that count, submitted and with no completion delivered yet. A
     /// completion is delivered (the waiting coroutine enqueued) before
     /// end_tracked(), so a zero count means no resumption is still coming.
     void begin_tracked() noexcept {
@@ -94,6 +95,12 @@ class IoThreadPool {
     bool cancelling() const noexcept {
         return cancelling_.load(std::memory_order_acquire);
     }
+
+    /// Claims @p handle from the last look to the call that takes what is ready
+    /// there, so that no other thread of the pool can take it in between. False
+    /// when another one has it.
+    bool begin_take(dstd::NativeHandle handle) noexcept;
+    void end_take(dstd::NativeHandle handle) noexcept;
 
    private:
     void worker_loop();
@@ -122,6 +129,8 @@ class IoThreadPool {
     std::atomic<bool> running_{false};
     std::atomic<std::size_t> tracked_{0};
     std::atomic<bool> cancelling_{false};
+    std::mutex taken_mutex_;
+    dstd::Vector<dstd::NativeHandle> taken_;
 };
 
 }  // namespace dftracer::utils::runtime::io

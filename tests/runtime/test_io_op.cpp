@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -2041,6 +2042,646 @@ TEST_CASE("io op: waitid waits for a forked child and reads its status") {
     });
 }
 
+namespace {
+
+std::atomic<bool> g_cancelled_op_ended{false};
+
+void note_cancelled_op_end(IoOp&) noexcept {
+    g_cancelled_op_ended.store(true, std::memory_order_release);
+}
+
+void start_noted(runtime::io::IoBackend& backend, IoOp& op) {
+    g_cancelled_op_ended.store(false, std::memory_order_release);
+    op.complete = &note_cancelled_op_end;
+    backend.submit(op);
+    backend.flush();
+}
+
+// The op waits on a peer, so only a cancel can end it.
+void check_ends_on_cancel(IoOp& op) {
+    runtime::io::ThreadPoolBackend pool(1);
+    REQUIRE(pool.start().has_value());
+    start_noted(pool, op);
+    ::usleep(50 * 1000);
+    CHECK_FALSE(g_cancelled_op_ended.load(std::memory_order_acquire));
+    pool.cancel_pending();
+    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    CHECK(op.result == -ECANCELED);
+    pool.stop();
+    CHECK(pool.in_flight() == 0);
+}
+
+}  // namespace
+
+TEST_CASE(
+    "io op: a cancel ends a read of a pipe that has the number of a file") {
+    char byte = 0;
+    IoOp op{};
+    op.kind = IoOpKind::Read;
+    op.buffer = &byte;
+    op.length = 1;
+    {
+        const TempFile file;
+        op.handle = file.fd();
+        CHECK(runtime::io::run_blocking(op) == 0);
+        runtime::io::ThreadPoolBackend pool(1);
+        REQUIRE(pool.start().has_value());
+        start_noted(pool, op);
+        REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+        pool.stop();
+    }
+    int ends[2];
+    REQUIRE(::pipe(ends) == 0);
+    if (ends[0] != op.handle) {
+        if (ends[1] == op.handle) ends[1] = ::dup(ends[1]);
+        REQUIRE(::dup2(ends[0], op.handle) == op.handle);
+        ::close(ends[0]);
+    }
+    check_ends_on_cancel(op);
+    ::close(op.handle);
+    ::close(ends[1]);
+}
+
+TEST_CASE("io op: a cancel ends the operation that lost its byte to another") {
+    const Connection connection;
+    const dstd::ScopedSocket client = connection.connect();
+    const dstd::ScopedSocket server(
+        ::accept(connection.listener.get(), nullptr, nullptr));
+    REQUIRE(server.valid());
+    int ends[2];
+    REQUIRE(::pipe(ends) == 0);
+    const int nowhere = ::open("/dev/null", O_WRONLY);
+    REQUIRE(nowhere >= 0);
+    struct Case {
+        IoOpKind first;
+        IoOpKind second;
+        int from;
+        int to;
+    };
+    const Case cases[] = {
+        {IoOpKind::Read, IoOpKind::Read, ends[0], ends[1]},
+        {IoOpKind::Read, IoOpKind::PollAdd, ends[0], ends[1]},
+#ifdef __linux__
+        {IoOpKind::Read, IoOpKind::Splice, ends[0], ends[1]},
+#endif
+        {IoOpKind::Recv, IoOpKind::Read, server.get(), client.get()},
+        {IoOpKind::Accept, IoOpKind::Accept, connection.listener.get(), -1}};
+    for (const Case& pair : cases) {
+        CAPTURE(static_cast<int>(pair.first));
+        CAPTURE(static_cast<int>(pair.second));
+        for (int round = 0; round < 40; ++round) {
+            char bytes[2] = {};
+            IoOp ops[2];
+            std::atomic<int> ended{0};
+            runtime::io::ThreadPoolBackend pool(2);
+            REQUIRE(pool.start().has_value());
+            for (int i = 0; i < 2; ++i) {
+                IoOp& op = ops[i];
+                op.kind = i == 0 ? pair.first : pair.second;
+                // The file and the socket share their place.
+                op.handle = pair.from;
+                if (op.kind == IoOpKind::PollAdd) op.flags = POLLIN;
+                if (op.kind == IoOpKind::Splice) {
+                    op.offset = -1;
+                    op.out_offset = -1;
+                    op.out_fd = nowhere;
+                    op.length = 1;
+                }
+                if (op.kind == IoOpKind::Read || op.kind == IoOpKind::Recv) {
+                    op.buffer = &bytes[i];
+                    op.length = 1;
+                }
+                op.context = &ended;
+                op.complete = [](IoOp& done) noexcept {
+                    static_cast<std::atomic<int>*>(done.context)->fetch_add(1);
+                };
+                pool.submit(op);
+            }
+            pool.flush();
+            ::usleep(2000);
+            dstd::ScopedSocket peer;
+            if (pair.to >= 0) {
+                REQUIRE(::write(pair.to, "x", 1) == 1);
+            } else {
+                peer = connection.connect();
+            }
+            while (ended.load() == 0) ::usleep(100);
+            ::usleep(1000);
+            pool.cancel_pending();
+            wait_for(ended, 2);
+            pool.stop();
+            int taken = 0;
+            for (const IoOp& op : ops) {
+                if (op.result == -ECANCELED) continue;
+                if (op.kind == IoOpKind::PollAdd) {
+                    CHECK(op.result == POLLIN);
+                    continue;
+                }
+                ++taken;
+                CHECK(op.result == (op.kind == IoOpKind::Accept ? 0 : 1));
+                if (op.kind == IoOpKind::Accept) ::close(op.accepted);
+            }
+            // The cancel can meet the read when the poll ended first.
+            if (taken == 0 && pair.second == IoOpKind::PollAdd) {
+                char left = 0;
+                REQUIRE(::read(pair.from, &left, 1) == 1);
+                ++taken;
+            }
+            CHECK(taken == 1);
+        }
+    }
+    ::close(nowhere);
+    ::close(ends[0]);
+    ::close(ends[1]);
+}
+
+TEST_CASE("io op: a recv ends when what it still wants is below the low mark") {
+    using runtime::io::MessageFlags;
+    const Connection connection;
+    const dstd::ScopedSocket client = connection.connect();
+    const dstd::ScopedSocket server(
+        ::accept(connection.listener.get(), nullptr, nullptr));
+    REQUIRE(server.valid());
+    const int low_mark = 4;
+    REQUIRE(::setsockopt(server.get(), SOL_SOCKET, SO_RCVLOWAT, &low_mark,
+                         sizeof(low_mark)) == 0);
+    struct Case {
+        IoOpKind kind;
+        MessageFlags flags;
+        std::size_t head;
+    };
+    for (const Case& want : {Case{IoOpKind::Recv, MessageFlags::WaitAll, 4},
+                             Case{IoOpKind::Recv, MessageFlags::WaitAll, 0},
+                             Case{IoOpKind::Recv, MessageFlags::None, 0},
+                             Case{IoOpKind::Read, MessageFlags::None, 0},
+                             Case{IoOpKind::Readv, MessageFlags::None, 0}}) {
+        CAPTURE(static_cast<int>(want.kind));
+        CAPTURE(want.head);
+        char text[8] = {};
+        IoOp recv;
+        const runtime::io::Buffer pieces[] = {{text, 1}, {text + 1, 1}};
+        recv.kind = want.kind;
+        recv.socket = server.get();
+        if (want.kind == IoOpKind::Readv) {
+            recv.buffers = pieces;
+            recv.buffer_count = 2;
+        } else {
+            recv.buffer = text;
+            recv.length = want.head + 2;
+            recv.message_flags = want.flags;
+        }
+        runtime::io::ThreadPoolBackend pool(1);
+        REQUIRE(pool.start().has_value());
+        start_noted(pool, recv);
+        if (want.head > 0) {
+            REQUIRE(::send(client.get(), "abcd", 4, 0) == 4);
+            CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
+        }
+        REQUIRE(::send(client.get(), "ef", 2, 0) == 2);
+        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        pool.cancel_pending();
+        pool.stop();
+        CHECK(recv.result == static_cast<std::int64_t>(want.head + 2));
+        CHECK(std::strcmp(text, want.head > 0 ? "abcdef" : "ef") == 0);
+    }
+}
+
+TEST_CASE("io op: a send that need not wait ends at once") {
+    int ends[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    const dstd::ScopedSocket silent(ends[0]);
+    const dstd::ScopedSocket sender(ends[1]);
+    const dstd::ScopedSocket alone(::socket(AF_INET, SOCK_STREAM, 0));
+    REQUIRE(alone.valid());
+    const TempFile file;
+    // After the first send macOS has room for the second, but less than the low
+    // mark that its poll waits for.
+    char bytes[7000] = {};
+    struct Case {
+        int socket;
+        std::size_t length;
+        std::int64_t result;
+    };
+    for (const Case& send :
+         {Case{sender.get(), 7000, 7000}, Case{sender.get(), 100, 100},
+          Case{alone.get(), 1, 0}, Case{file.fd(), 1, -ENOTSOCK}}) {
+        CAPTURE(send.result);
+        IoOp op;
+        op.kind = IoOpKind::Send;
+        op.socket = send.socket;
+        op.buffer = bytes;
+        op.length = send.length;
+        runtime::io::ThreadPoolBackend pool(1);
+        REQUIRE(pool.start().has_value());
+        start_noted(pool, op);
+        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        pool.cancel_pending();
+        pool.stop();
+        if (send.socket == alone.get())
+            CHECK((op.result == -ENOTCONN || op.result == -EPIPE));
+        else
+            CHECK(op.result == send.result);
+    }
+}
+
+TEST_CASE("io op: a send ends when its tail fits below the low mark") {
+    int ends[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    const dstd::ScopedSocket peer(ends[0]);
+    const dstd::ScopedSocket sender(ends[1]);
+    // macOS holds 8192 bytes, and its poll tells of 2048 or more.
+    char bytes[9000] = {};
+    IoOp op;
+    op.kind = IoOpKind::Send;
+    op.socket = sender.get();
+    op.buffer = bytes;
+    op.length = sizeof(bytes);
+    op.message_flags = runtime::io::MessageFlags::WaitAll;
+    runtime::io::ThreadPoolBackend pool(1);
+    REQUIRE(pool.start().has_value());
+    start_noted(pool, op);
+    ::usleep(50 * 1000);
+    char taken[1000];
+    CHECK(::recv(peer.get(), taken, sizeof(taken), 0) == 1000);
+    CHECK(wait_true(g_cancelled_op_ended, 2000));
+    pool.cancel_pending();
+    pool.stop();
+    CHECK(op.result == 9000);
+}
+
+#ifndef __linux__
+TEST_CASE("io op: an operation of Linux gives ENOSYS at once") {
+    int ends[2];
+    REQUIRE(::pipe(ends) == 0);
+    for (const IoOpKind kind :
+         {IoOpKind::EpollWait, IoOpKind::Splice, IoOpKind::Tee}) {
+        CAPTURE(static_cast<int>(kind));
+        IoOp op;
+        op.kind = kind;
+        op.handle = ends[0];
+        runtime::io::ThreadPoolBackend pool(1);
+        REQUIRE(pool.start().has_value());
+        start_noted(pool, op);
+        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        pool.cancel_pending();
+        pool.stop();
+        CHECK(op.result == -ENOSYS);
+    }
+    ::close(ends[0]);
+    ::close(ends[1]);
+}
+#endif
+
+TEST_CASE("io op: a read of a socket keeps the rules of read") {
+    int ends[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, ends) == 0);
+    const dstd::ScopedSocket reader(ends[0]);
+    const dstd::ScopedSocket writer(ends[1]);
+    char text[8] = {};
+    const dstd::Vector<runtime::io::Buffer> many(
+        static_cast<std::size_t>(::sysconf(_SC_IOV_MAX)) + 1,
+        runtime::io::Buffer{text, 1});
+    REQUIRE(::send(writer.get(), "abc", 3, 0) == 3);
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Threadpool);
+    ssize_t nothing = 1;
+    ssize_t too_many = 0;
+    ssize_t whole = 0;
+    ssize_t bad_read = 0;
+    ssize_t bad_recv = 0;
+    auto body = [&]() -> coro::CoroTask<void> {
+        nothing = co_await runtime::io::read(reader.get(), text, 0);
+        too_many = co_await runtime::io::readv(reader.get(), many);
+        whole = co_await runtime::io::read(reader.get(), text, sizeof(text));
+        bad_read = co_await runtime::io::read(-1, text, 1);
+        bad_recv = co_await runtime::io::recv(-1, text, 1);
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
+    CHECK(nothing == 0);
+    CHECK(too_many == -EINVAL);
+    CHECK(whole == 3);
+    CHECK(std::strcmp(text, "abc") == 0);
+    CHECK(bad_read == -EBADF);
+    CHECK(bad_recv == -EBADF);
+}
+
+TEST_CASE("io op: a send that finds little room ends short, and then waits") {
+    const Connection connection;
+    dstd::Vector<char> bytes(32UL << 20, 'x');
+    const runtime::io::Buffer pieces[] = {{bytes.data(), 1},
+                                          {bytes.data(), bytes.size() - 1}};
+    struct iovec raw_pieces[] = {{bytes.data(), bytes.size()}};
+    struct msghdr message{};
+    message.msg_iov = raw_pieces;
+    message.msg_iovlen = 1;
+    for (const IoOpKind kind :
+         {IoOpKind::Send, IoOpKind::Sendv, IoOpKind::Sendmsg}) {
+        CAPTURE(static_cast<int>(kind));
+        const dstd::ScopedSocket silent = connection.connect();
+        const dstd::ScopedSocket sender(
+            ::accept(connection.listener.get(), nullptr, nullptr));
+        REQUIRE(sender.valid());
+        IoOp op;
+        op.kind = kind;
+        op.socket = sender.get();
+        if (kind == IoOpKind::Send) {
+            op.buffer = bytes.data();
+            op.length = bytes.size();
+            op.message_flags = runtime::io::MessageFlags::None;
+        } else if (kind == IoOpKind::Sendv) {
+            op.buffers = pieces;
+            op.buffer_count = 2;
+            op.message_flags = runtime::io::MessageFlags::None;
+        } else {
+            op.msg = &message;
+        }
+        {
+            runtime::io::ThreadPoolBackend pool(1);
+            REQUIRE(pool.start().has_value());
+            start_noted(pool, op);
+            REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+            CHECK(op.result > 1);
+            CHECK(op.result < static_cast<std::int64_t>(bytes.size()));
+            // The kernel can move bytes to the peer after a send, so more than
+            // one can find room.
+            int sends = 0;
+            for (;;) {
+                start_noted(pool, op);
+                if (!wait_true(g_cancelled_op_ended, 300)) break;
+                REQUIRE(op.result > 0);
+                REQUIRE(++sends < 1000);
+            }
+            pool.cancel_pending();
+            REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+            CHECK(op.result == -ECANCELED);
+            pool.stop();
+        }
+    }
+}
+
+TEST_CASE("io op: a cancel ends a send and a recv that want every byte") {
+    using runtime::io::MessageFlags;
+    const Connection connection;
+    const dstd::ScopedSocket client = connection.connect();
+    const dstd::ScopedSocket server(
+        ::accept(connection.listener.get(), nullptr, nullptr));
+    REQUIRE(server.valid());
+    char text[8] = {};
+    REQUIRE(::send(client.get(), "abc", 3, 0) == 3);
+    IoOp recv;
+    recv.kind = IoOpKind::Recv;
+    recv.socket = server.get();
+    recv.buffer = text;
+    recv.length = sizeof(text);
+    recv.message_flags = MessageFlags::WaitAll;
+    {
+        runtime::io::ThreadPoolBackend pool(1);
+        REQUIRE(pool.start().has_value());
+        pollfd arrived{server.get(), POLLIN, 0};
+        REQUIRE(::poll(&arrived, 1, 5000) == 1);
+        start_noted(pool, recv);
+        // The cancel must come after the recv took its part.
+        char left = 0;
+        bool is_taken = false;
+        for (int i = 0; i < 5000 && !is_taken; ++i) {
+            is_taken =
+                ::recv(server.get(), &left, 1, MSG_PEEK | MSG_DONTWAIT) == -1;
+            ::usleep(1000);
+        }
+        REQUIRE(is_taken);
+        CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
+        pool.cancel_pending();
+        REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+        CHECK(recv.result == 3);
+        CHECK(std::strcmp(text, "abc") == 0);
+        pool.stop();
+    }
+
+    dstd::Vector<char> bytes(32UL << 20, 'x');
+    IoOp send;
+    send.kind = IoOpKind::Send;
+    send.socket = server.get();
+    send.buffer = bytes.data();
+    send.length = bytes.size();
+    send.message_flags = MessageFlags::WaitAll;
+    runtime::io::ThreadPoolBackend pool(1);
+    REQUIRE(pool.start().has_value());
+    start_noted(pool, send);
+    pollfd arrived{client.get(), POLLIN, 0};
+    REQUIRE(::poll(&arrived, 1, 5000) == 1);
+    CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
+    pool.cancel_pending();
+    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    CHECK(send.result > 0);
+    CHECK(send.result < static_cast<std::int64_t>(bytes.size()));
+    pool.stop();
+}
+
+#ifdef __linux__
+// The sender always looks writable, because only the peer has no room.
+TEST_CASE("io op: a cancel ends a datagram send to a peer with a full queue") {
+    const dstd::ScopedSocket peer(::socket(AF_UNIX, SOCK_DGRAM, 0));
+    const dstd::ScopedSocket sender(::socket(AF_UNIX, SOCK_DGRAM, 0));
+    REQUIRE(peer.valid());
+    REQUIRE(sender.valid());
+    struct sockaddr_un name{};
+    name.sun_family = AF_UNIX;
+    auto* const raw_name = reinterpret_cast<struct sockaddr*>(&name);
+    // The kernel picks a name that is not in the file system.
+    REQUIRE(::bind(peer.get(), raw_name, sizeof(name.sun_family)) == 0);
+    socklen_t name_size = sizeof(name);
+    REQUIRE(::getsockname(peer.get(), raw_name, &name_size) == 0);
+    char byte = 'x';
+    while (::sendto(sender.get(), &byte, 1, MSG_DONTWAIT, raw_name,
+                    name_size) == 1) {
+    }
+    struct iovec piece{&byte, 1};
+    struct msghdr message{};
+    message.msg_name = &name;
+    message.msg_namelen = name_size;
+    message.msg_iov = &piece;
+    message.msg_iovlen = 1;
+    IoOp op;
+    op.kind = IoOpKind::Sendmsg;
+    op.socket = sender.get();
+    op.msg = &message;
+    check_ends_on_cancel(op);
+}
+#endif
+
+TEST_CASE("io op: a recv that wants every byte takes one datagram") {
+    int fds[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
+    const dstd::ScopedSocket reader(fds[0]);
+    const dstd::ScopedSocket writer(fds[1]);
+    REQUIRE(::send(writer.get(), "abc", 3, 0) == 3);
+    REQUIRE(::send(writer.get(), "12345", 5, 0) == 5);
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Threadpool);
+    char text[16] = {};
+    ssize_t got = 0;
+    auto body = [&]() -> coro::CoroTask<void> {
+        got = co_await runtime::io::recv(reader.get(), text, 8,
+                                         runtime::io::MessageFlags::WaitAll);
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
+    CHECK(got == 3);
+    CHECK(std::strcmp(text, "abc") == 0);
+}
+
+TEST_CASE("io op: a cancel ends a message that also passes a descriptor") {
+    int fds[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const dstd::ScopedSocket silent(fds[0]);
+    const dstd::ScopedSocket sender(fds[1]);
+    dstd::Vector<char> bytes(4000, 'x');
+    struct iovec piece{bytes.data(), bytes.size()};
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr message{};
+    message.msg_iov = &piece;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    struct cmsghdr* const header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    const int passed = silent.get();
+    std::memcpy(CMSG_DATA(header), &passed, sizeof(passed));
+    IoOp op;
+    op.kind = IoOpKind::Sendmsg;
+    op.socket = sender.get();
+    op.msg = &message;
+    runtime::io::ThreadPoolBackend pool(1);
+    REQUIRE(pool.start().has_value());
+#ifdef __APPLE__
+    // Leave room for the control data and not one byte more.
+    const int low = 1;
+    int room = 0;
+    socklen_t size = sizeof(room);
+    REQUIRE(::setsockopt(sender.get(), SOL_SOCKET, SO_SNDLOWAT, &low,
+                         sizeof(low)) == 0);
+    REQUIRE(::getsockopt(sender.get(), SOL_SOCKET, SO_SNDBUF, &room, &size) ==
+            0);
+    const dstd::Vector<char> filler(
+        static_cast<std::size_t>(room) - sizeof(control), 'x');
+    REQUIRE(::send(sender.get(), filler.data(), filler.size(), 0) ==
+            static_cast<ssize_t>(filler.size()));
+    start_noted(pool, op);
+    CHECK_FALSE(wait_true(g_cancelled_op_ended, 100));
+#else
+    int sends = 0;
+    for (;;) {
+        start_noted(pool, op);
+        if (!wait_true(g_cancelled_op_ended, 100)) break;
+        REQUIRE(op.result > 0);
+        REQUIRE(++sends < 1000);
+    }
+    CHECK(sends > 0);
+#endif
+    pool.cancel_pending();
+    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    CHECK(op.result == -ECANCELED);
+    pool.stop();
+}
+
+TEST_CASE("io op: a message call that must not wait gives EAGAIN") {
+    int fds[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const dstd::ScopedSocket one(fds[0]);
+    const dstd::ScopedSocket other(fds[1]);
+    dstd::Vector<char> bytes(1UL << 20, 'x');
+    struct iovec piece{bytes.data(), bytes.size()};
+    struct msghdr message{};
+    message.msg_iov = &piece;
+    message.msg_iovlen = 1;
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Threadpool);
+    ssize_t got = 0;
+    ssize_t got_all = 0;
+    ssize_t sent = 1;
+    int sends = 0;
+    auto body = [&]() -> coro::CoroTask<void> {
+        got = co_await runtime::io::recvmsg(one.get(), &message, MSG_DONTWAIT);
+        got_all = co_await runtime::io::recvmsg(one.get(), &message,
+                                                MSG_DONTWAIT | MSG_WAITALL);
+        while (sent > 0) {
+            sent = co_await runtime::io::sendmsg(one.get(), &message,
+                                                 MSG_DONTWAIT);
+            sends += sent > 0 ? 1 : 0;
+        }
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
+    CHECK(got == -EAGAIN);
+    CHECK(got_all == -EAGAIN);
+    CHECK(sent == -EAGAIN);
+    CHECK(sends > 0);
+}
+
+TEST_CASE("io op: a message with too many buffers sends nothing") {
+    int fds[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const dstd::ScopedSocket reader(fds[0]);
+    const dstd::ScopedSocket writer(fds[1]);
+    dstd::Vector<char> bytes(4096, 'x');
+    dstd::Vector<struct iovec> many(
+        static_cast<std::size_t>(::sysconf(_SC_IOV_MAX)) + 1,
+        iovec{bytes.data(), bytes.size()});
+    struct msghdr message{};
+    message.msg_iov = many.data();
+    message.msg_iovlen = static_cast<decltype(message.msg_iovlen)>(many.size());
+    Runtime rt = make_runtime(runtime::io::IoBackendType::Threadpool);
+    ssize_t sent = 0;
+    auto body = [&]() -> coro::CoroTask<void> {
+        sent = co_await runtime::io::sendmsg(writer.get(), &message);
+    };
+    dftu_utils_test::ok(rt.block_on(body()));
+    CHECK(sent == -EMSGSIZE);
+    char byte = 0;
+    CHECK(::recv(reader.get(), &byte, 1, MSG_DONTWAIT) == -1);
+}
+
+TEST_CASE("io op: a send that wants every byte sends them in order") {
+    on_each_backend([](Runtime& rt) {
+        const Connection connection;
+        const dstd::ScopedSocket reader = connection.connect();
+        const dstd::ScopedSocket sender(
+            ::accept(connection.listener.get(), nullptr, nullptr));
+        REQUIRE(sender.valid());
+        dstd::Vector<char> bytes((4UL << 20) + 3);
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<char>(i % 251);
+        }
+        // More buffers than one part holds, and an empty one.
+        dstd::Vector<runtime::io::Buffer> pieces;
+        std::size_t used = 0;
+        for (std::size_t i = 0; i < 40; ++i) {
+            pieces.push_back({bytes.data() + used, i * 4096});
+            used += i * 4096;
+        }
+        pieces.push_back({bytes.data() + used, bytes.size() - used});
+        dstd::Vector<char> read(bytes.size());
+        std::size_t got = 0;
+        dstd::Thread peer([&] {
+            while (got < read.size()) {
+                const ssize_t part =
+                    ::recv(reader.get(), read.data() + got,
+                           std::min<std::size_t>(read.size() - got, 50000), 0);
+                if (part <= 0) break;
+                got += static_cast<std::size_t>(part);
+            }
+        });
+        ssize_t sent = 0;
+        auto body = [&]() -> coro::CoroTask<void> {
+            sent = co_await runtime::io::sendv(
+                sender.get(), pieces, runtime::io::MessageFlags::WaitAll);
+            ::shutdown(sender.get(), SHUT_WR);
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        peer.join();
+        CHECK(sent == static_cast<ssize_t>(bytes.size()));
+        CHECK(got == bytes.size());
+        CHECK(std::memcmp(read.data(), bytes.data(), got) == 0);
+    });
+}
+
 #ifdef __linux__
 TEST_CASE("io op: statx matches stat, and a missing path gives -ENOENT") {
     on_each_backend([](Runtime& rt) {
@@ -2149,12 +2790,6 @@ TEST_CASE("io op: splice moves the bytes of a file into a pipe") {
 #ifdef __linux__
 namespace {
 
-std::atomic<bool> g_cancelled_op_ended{false};
-
-void note_cancelled_op_end(IoOp&) noexcept {
-    g_cancelled_op_ended.store(true, std::memory_order_release);
-}
-
 void fill_pipe(int write_fd) {
     const int flags = ::fcntl(write_fd, F_GETFL);
     REQUIRE(::fcntl(write_fd, F_SETFL, flags | O_NONBLOCK) == 0);
@@ -2162,28 +2797,6 @@ void fill_pipe(int write_fd) {
     while (::write(write_fd, block, sizeof(block)) > 0) {
     }
     REQUIRE(::fcntl(write_fd, F_SETFL, flags) == 0);
-}
-
-// The op waits on its output end, so only a cancel can end it.
-void check_ends_on_cancel(IoOp& op) {
-    runtime::io::ThreadPoolBackend pool(1);
-    REQUIRE(pool.start().has_value());
-    g_cancelled_op_ended.store(false, std::memory_order_release);
-    op.complete = &note_cancelled_op_end;
-    pool.submit(op);
-    pool.flush();
-    ::usleep(50 * 1000);
-    CHECK_FALSE(g_cancelled_op_ended.load(std::memory_order_acquire));
-    pool.cancel_pending();
-    for (int i = 0;
-         i < 5000 && !g_cancelled_op_ended.load(std::memory_order_acquire);
-         ++i) {
-        ::usleep(1000);
-    }
-    REQUIRE(g_cancelled_op_ended.load(std::memory_order_acquire));
-    CHECK(op.result == -ECANCELED);
-    CHECK(pool.in_flight() == 0);
-    pool.stop();
 }
 
 }  // namespace
@@ -2202,6 +2815,28 @@ TEST_CASE("io op: a splice into a full pipe ends on cancel on the pool") {
     op.out_offset = -1;
     op.length = 1;
     check_ends_on_cancel(op);
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+TEST_CASE("io op: a splice of a bad file does not wait for room") {
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    fill_pipe(fds[1]);
+    IoOp op{};
+    op.kind = IoOpKind::Splice;
+    op.handle = -1;
+    op.out_fd = fds[1];
+    op.offset = -1;
+    op.out_offset = -1;
+    op.length = 1;
+    runtime::io::ThreadPoolBackend pool(1);
+    REQUIRE(pool.start().has_value());
+    start_noted(pool, op);
+    CHECK(wait_true(g_cancelled_op_ended, 5000));
+    pool.cancel_pending();
+    pool.stop();
+    CHECK(op.result == -EBADF);
     ::close(fds[0]);
     ::close(fds[1]);
 }

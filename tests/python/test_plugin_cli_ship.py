@@ -10,7 +10,6 @@ name the plugin provides alongside the .so.
 import ctypes
 import gzip
 import os
-import shutil
 import sys
 import textwrap
 
@@ -18,9 +17,9 @@ import pytest
 
 from dftracer.utils import plugin_cli
 
-pytestmark = pytest.mark.wheel
+from .jit_common import requires_cxx
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
+pytestmark = pytest.mark.wheel
 
 
 def _write_trace(path: str, n: int) -> None:
@@ -87,7 +86,7 @@ def _forget(*names: str) -> None:
         sys.modules.pop(name, None)
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_build_python_plugin_spec_produces_loadable_so_and_header(tmp_path, monkeypatch):
     from dftracer.utils.plugins import Plugins
 
@@ -101,7 +100,7 @@ def test_build_python_plugin_spec_produces_loadable_so_and_header(tmp_path, monk
 
         # Lazy binding: the .so's dftu_* calls resolve inside the host that
         # loads it; here only its exported factory symbol is the question.
-        lib = ctypes.CDLL(str(so), mode=os.RTLD_LAZY)
+        lib = ctypes.CDLL(str(so), mode=getattr(os, "RTLD_LAZY", ctypes.DEFAULT_MODE))
         assert hasattr(lib, "dftracer_plugin")
 
         header = so.with_suffix(".h")
@@ -122,7 +121,7 @@ def test_build_python_plugin_spec_produces_loadable_so_and_header(tmp_path, monk
         _forget("acme", "acme.stats", "acme.stats.io")
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_build_python_plugin_no_header(tmp_path, monkeypatch):
     _write_wide_plugin(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -136,7 +135,7 @@ def test_build_python_plugin_no_header(tmp_path, monkeypatch):
         _forget("acme", "acme.stats", "acme.stats.io")
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_build_python_plugin_explicit_header_path(tmp_path, monkeypatch):
     _write_wide_plugin(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -184,7 +183,7 @@ def test_build_spec_missing_attribute_errors(tmp_path, monkeypatch, capsys):
         _forget("notaplugin")
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_build_main_authored_plugin_reports_not_shippable(tmp_path, monkeypatch, capsys):
     _write_main_authored_plugin(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))

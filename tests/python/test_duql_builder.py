@@ -412,7 +412,7 @@ def test_builder_query_runs_as_its_text(tmp_path):
         .bind(n="read")
     )
     want = dftu.trace.TraceViewer(path).duql(
-        f'from "{path}" | where name == $n and dur > 4us | group pid {{ total = sum(dur), n = count() }} | sort pid',
+        f"from {json.dumps(path)} | where name == $n and dur > 4us | group pid {{ total = sum(dur), n = count() }} | sort pid",
         n="read",
     )
     assert (
@@ -435,7 +435,7 @@ def test_bucket_fill_range_runs_as_its_text(tmp_path):
         .agg(n=fn.count())
     )
     want = dftu.trace.TraceViewer(path).duql(
-        f'from "{path}" | bucket 10us fill from 0 to 80us | agg {{ n = count() }}'
+        f"from {json.dumps(path)} | bucket 10us fill from 0 to 80us | agg {{ n = count() }}"
     )
     assert q.collect().to_dict() == want.collect().to_dict()
     assert q.collect().to_dict() == {
@@ -448,7 +448,7 @@ def test_bucket_hopping_runs_as_its_text(tmp_path):
     path = _trace(tmp_path)
     q = source(path).bucket(duration(20, "us"), every=duration(10, "us")).agg(n=fn.count())
     want = dftu.trace.TraceViewer(path).duql(
-        f'from "{path}" | bucket 20us every 10us | agg {{ n = count() }}'
+        f"from {json.dumps(path)} | bucket 20us every 10us | agg {{ n = count() }}"
     )
     assert q.collect().to_dict() == want.collect().to_dict()
 
@@ -468,7 +468,7 @@ def test_over_rows_frame_runs_as_its_text(tmp_path):
     path = _trace(tmp_path)
     q = source(path).window("pid", sort=["ts"], s=c("dur").sum().over(rows=2)).sort("pid", "ts")
     want = dftu.trace.TraceViewer(path).duql(
-        f'from "{path}" | window pid sort ts {{ s = sum(dur) over 2 rows }} | sort pid, ts'
+        f"from {json.dumps(path)} | window pid sort ts {{ s = sum(dur) over 2 rows }} | sort pid, ts"
     )
     assert q.collect().to_dict() == want.collect().to_dict()
     assert q.collect().to_dict()["s"] == [5, 55, 950, 500, 507, 11]
@@ -490,7 +490,7 @@ def test_unnamed_aggregates_and_case_run_as_their_text(tmp_path):
         .sort("s")
     )
     want = dftu.trace.TraceViewer(path).duql(
-        f'from "{path}" | derive s = case {{ dur > 100 => "slow", else => "fast" }} | group s {{ n = count() }} | sort s'
+        f'from {json.dumps(path)} | derive s = case {{ dur > 100 => "slow", else => "fast" }} | group s {{ n = count() }} | sort s'
     )
     assert q.collect().to_dict() == want.collect().to_dict() == {"s": ["fast", "slow"], "n": [4, 2]}
     assert source(path).agg(fn.count(), c("dur").sum()).first() == {"count": 6, "sum_dur": 1473}
@@ -555,7 +555,7 @@ def test_lookup_kinds_run_as_their_text(tmp_path):
     for how in ("inner", "anti"):
         q = source(path).lookup(side, ["pid"], how=how).sort("ts")
         want = dftu.trace.TraceViewer(path).duql(
-            f'from "{path}" | lookup (from data | where name == "write" | group pid {{ hit = count() }}) on pid {how} | sort ts'
+            f'from {json.dumps(path)} | lookup (from data | where name == "write" | group pid {{ hit = count() }}) on pid {how} | sort ts'
         )
         got = q.collect().to_dict()
         assert got == want.collect().to_dict()

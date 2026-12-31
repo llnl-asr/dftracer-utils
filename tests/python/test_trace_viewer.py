@@ -1735,7 +1735,7 @@ def test_a_root_value_and_an_arg_of_one_name_read_apart(tmp_path, indexed):
     assert "c" not in viewer.duql("derive x = b, y = args.b | rename c = b").collect().columns
     # A file that such a plan writes keeps the arg too.
     out = tmp_path / "out.pfw.gz"
-    viewer.duql(f'derive x = b, y = id | sink table "{out}"').collect()
+    viewer.duql(f'derive x = b, y = id | sink table "{out.as_posix()}"').collect()
     written = TraceViewer(str(out)).collect().to_dict()
     assert {n: written[n] for n in sorted(written)} == {n: kept[n] for n in sorted(kept)}
 

@@ -424,7 +424,9 @@ print(plan.collect().height)
         ("udf", 9),
         ("runtime_submit", 6),
         ("thread_pool", 6),
-        ("fork", 9),
+        pytest.param(
+            "fork", 9, marks=pytest.mark.skipif(sys.platform == "win32", reason="no fork")
+        ),
         ("transform_behind_a_step", 9),
     ],
 )

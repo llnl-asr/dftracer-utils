@@ -6,7 +6,6 @@ Tests combining indexer and reader functionality with Dask distributed computing
 """
 
 import errno
-import fcntl
 import glob
 import gzip
 import json
@@ -31,7 +30,7 @@ except ImportError:
 import dftracer.utils as dftu_utils
 from dftracer.utils.dftracer_utils_ext import CheckpointIndexer as NativeIndexer
 
-from .common import Environment, determine_index_path
+from .common import FOLDER_MODES_APPLY, Environment, determine_index_path
 
 ASSIGN_SNIPPET = """
 import json
@@ -391,7 +390,9 @@ class TestDaskTraceViewer:
         from dftracer.utils.dask import DaskTraceViewer
         from dftracer.utils.dftracer_utils_ext import expand_inputs, tables_among_traces
 
-        raw = os.fsdecode(b"/away/rank-\xff.pfw.gz")
+        # Windows has no name with a byte that is not UTF-8.
+        odd = b"/away/rank-e.pfw.gz" if sys.platform == "win32" else b"/away/rank-\xff.pfw.gz"
+        raw = os.fsdecode(odd)
         assert expand_inputs(raw) == ([(raw, 0)], [raw], [(1, 0)])
         assert DaskTraceViewer([raw, "/away/b.pfw.gz"])._shards() == [[raw], ["/away/b.pfw.gz"]]
         for call in (expand_inputs, tables_among_traces):
@@ -400,6 +401,7 @@ class TestDaskTraceViewer:
             with pytest.raises(TypeError):
                 call([123])
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="every file name there is Unicode")
     def test_a_name_that_is_no_utf8_is_read_beside_a_repeat(self, tmp_path):
         from dftracer.utils.dask import DaskTraceViewer
         from dftracer.utils.trace import TraceViewer
@@ -654,8 +656,8 @@ class TestDaskTraceViewer:
         ):
             query = viewer(100).phase("any")
             folder = query.materialize_dir()
-            other = open(os.path.join(folder, ".lock"), "a")
-            fcntl.flock(other, fcntl.LOCK_EX)
+            other = _viewer._open_lock(os.path.join(folder, ".lock"), "a")
+            assert _viewer._try_lock(other)
 
             # Another process that makes room for its views holds the lock.
             def remove():
@@ -707,7 +709,8 @@ class TestDaskTraceViewer:
             # A part in a hidden folder, as a rank may name its own, is saved too.
             parts = os.path.join(views, view, "parts")
             shard, hidden = os.path.dirname(part_of(0)), os.path.join(parts, ".rank-0")
-            os.rename(shard, hidden)
+            # Not os.rename: Windows refuses it for a folder with an open file.
+            shutil.move(shard, hidden)
             # Links that cannot be followed are no parts, in any order of names.
             loops = [os.path.join(parts, name) for name in "0 1 2 3 a b c z .a .z".split()]
             for loop in loops:
@@ -716,11 +719,11 @@ class TestDaskTraceViewer:
             assert os.path.isfile(os.path.join(hidden, "part.pfw.gz"))
             for loop in loops:
                 os.remove(loop)
-            os.rename(hidden, shard)
+            shutil.move(hidden, shard)
 
             # The next save leaves files that a folder of a rank only links to.
             away = str(tmp_path / "away")
-            os.rename(shard, away)
+            shutil.move(shard, away)
             os.symlink(away, shard)
             os.remove(os.path.join(views, view, "manifest"))
             wide.materialize()
@@ -729,7 +732,7 @@ class TestDaskTraceViewer:
 
             # So does a save whose folder of parts is a link.
             all_away = str(tmp_path / "all_away")
-            os.rename(parts, all_away)
+            shutil.move(parts, all_away)
             os.symlink(all_away, parts)
             os.remove(os.path.join(views, view, "manifest"))
             wide.materialize()
@@ -789,12 +792,12 @@ class TestDaskTraceViewer:
             view_lock = _viewer._view_lock
             old = os.path.dirname(os.path.dirname(os.path.dirname(part)))
             os.remove(os.path.join(old, "manifest"))
-            busy = open(os.path.join(old, ".lock"), "a")
+            busy = _viewer._open_lock(os.path.join(old, ".lock"), "a")
 
             def written_before(mv_dir):
                 monkeypatch.setattr(_viewer, "_view_lock", view_lock)
                 # Another save still holds the folder of the old trace.
-                fcntl.flock(busy, fcntl.LOCK_EX)
+                assert _viewer._try_lock(busy)
                 with gzip.open(path, "wt", compresslevel=0) as f:
                     f.write(line % ("cccc", 2) + line % ("rest", 0) * 200)
                 return view_lock(mv_dir)
@@ -832,7 +835,7 @@ class TestDaskTraceViewer:
                 raise OSError(errno.EBADF, "Bad file descriptor")
 
             with monkeypatch.context() as patch:
-                patch.setattr(_viewer.fcntl, "flock", refused)
+                patch.setattr(_viewer, "_try_lock", refused)
                 with pytest.raises(PermissionError, match="lock"):
                     viewer.filter("dur > 1").materialize()
             viewer.filter("dur > 1").materialize()
@@ -886,7 +889,7 @@ class TestDaskTraceViewer:
 
             both = DaskTraceViewer([path, other], str(tmp_path), client=client).views_root(views)
             with monkeypatch.context() as patch:
-                patch.setattr(_viewer.fcntl, "flock", no_locks)
+                patch.setattr(_viewer, "_try_lock", no_locks)
                 patch.setattr(distributed, "wait", removes_a_part)
                 with pytest.raises(RuntimeError, match="another save"):
                     both.filter("dur > 1").materialize()
@@ -895,7 +898,7 @@ class TestDaskTraceViewer:
             both.filter("dur > 1").materialize()
             assert len(pair.filter("dur > 1").mv_source()) == 2
             with monkeypatch.context() as patch:
-                patch.setattr(_viewer.fcntl, "flock", no_locks)
+                patch.setattr(_viewer, "_try_lock", no_locks)
                 patch.setattr(distributed, "wait", beside_a_save_that_fails)
                 both.filter("dur > 2").materialize()
             sources = pair.filter("dur > 2").mv_source()
@@ -918,7 +921,7 @@ class TestDaskTraceViewer:
                 return done
 
             with monkeypatch.context() as patch:
-                patch.setattr(_viewer.fcntl, "flock", no_locks)
+                patch.setattr(_viewer, "_try_lock", no_locks)
                 patch.setattr(distributed, "wait", beside_a_save_that_lost_a_part)
                 whole.filter("dur > 0").materialize()
             (alone,) = pair.filter("dur > 0").mv_source()
@@ -939,7 +942,7 @@ class TestDaskTraceViewer:
                 return done
 
             with monkeypatch.context() as patch:
-                patch.setattr(_viewer.fcntl, "flock", no_locks)
+                patch.setattr(_viewer, "_try_lock", no_locks)
                 patch.setattr(distributed, "wait", beside_a_save_of_two_parts)
                 with pytest.raises(RuntimeError, match="another save"):
                     whole.filter("dur > 3").materialize()
@@ -1054,13 +1057,13 @@ class TestDaskTraceViewer:
                 gone.views_root(spelled).filter("dur > 1").materialize()
             assert len(named.mv_source()) == 1
 
-            # A name of a trace that is no UTF-8. macOS makes no such file.
+            # A name of a trace that is no UTF-8. macOS and Windows make no such file.
             odd = tmp_path / "odd"
             os.mkdir(odd)
             try:
                 shutil.copy(path, os.fsencode(odd) + b"/rank-\xff.pfw.gz")
-            except OSError:
-                assert sys.platform == "darwin"
+            except (OSError, UnicodeDecodeError):
+                assert sys.platform in ("darwin", "win32")
             else:
                 odd_views = str(tmp_path / "odd_views")
                 every = DaskTraceViewer([str(odd)], str(tmp_path), client=client)
@@ -1095,7 +1098,7 @@ class TestDaskTraceViewer:
             assert len(named.mv_source()) == 1
 
             # A folder of another user with no lock file is an error, not a wait.
-            if os.geteuid() != 0:
+            if FOLDER_MODES_APPLY:
                 theirs = again.filter("dur > 2")
                 folder_of = by_alias.filter("dur > 2").materialize_dir()
                 with monkeypatch.context() as patch:
@@ -1138,7 +1141,7 @@ class TestDaskTraceViewer:
             os.mkdir(stray)
             shutil.copy(part, stray)
             save = DaskTraceViewer([path], str(tmp_path), client=client).views_root(views)
-            if os.geteuid() != 0:
+            if FOLDER_MODES_APPLY:
                 os.chmod(stray, 0o555)
                 try:
                     with pytest.raises(DFTUtilsIOError, match=f"{stray}.*Permission denied"):

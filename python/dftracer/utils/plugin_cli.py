@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -144,7 +145,8 @@ def _cmd_new(args: argparse.Namespace) -> int:
 
 def _is_plugin_spec(arg: str) -> bool:
     """True for ``module:Class``, never for an existing source path."""
-    return ":" in arg and not Path(arg).is_file()
+    path = Path(arg)
+    return ":" in arg and not path.is_absolute() and not path.is_file()
 
 
 def _resolve_plugin_spec(spec: str) -> type:
@@ -201,7 +203,7 @@ def _cmd_build_source(args: argparse.Namespace, src_arg: str) -> int:
     if not src.is_file():
         print(f"dftracer_plugin: no such file: {src}", file=sys.stderr)
         return 1
-    out = args.output or str(src.with_suffix(".so"))
+    out = args.output or str(src.with_suffix(_build.LIBRARY_SUFFIX))
     try:
         so = _build.compile_file(src, out=out)
     except _build.BuildError as exc:
@@ -217,7 +219,7 @@ def _cmd_build_spec(args: argparse.Namespace, spec: str) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    out = args.output or f"{cls.__name__.lower()}.so"
+    out = args.output or f"{cls.__name__.lower()}{_build.LIBRARY_SUFFIX}"
     try:
         so = _build_class(cls, out=out)
     except jit.JitError as exc:
@@ -265,7 +267,12 @@ def _cmd_ops(args: argparse.Namespace) -> int:
 
 
 def _cmd_cflags(args: argparse.Namespace) -> int:
-    print(" ".join(_build.cflags()))
+    try:
+        flags = _build.cflags()
+    except _build.BuildError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(subprocess.list2cmdline(flags) if sys.platform == "win32" else shlex.join(flags))
     return 0
 
 
@@ -281,11 +288,11 @@ def main(argv: list[str] | None = None) -> int:
     p_new.add_argument("-o", "--output", metavar="DIR", help="output directory (default: cwd)")
     p_new.set_defaults(func=_cmd_new)
 
-    p_build = sub.add_parser("build", help="compile a plugin source to a loadable .so")
+    p_build = sub.add_parser("build", help="compile a plugin source to a loadable library")
     p_build.add_argument(
         "src", help="plugin source file (.c or .cpp), or a Python plugin spec module:Class"
     )
-    p_build.add_argument("-o", "--output", metavar="OUT", help="output .so path")
+    p_build.add_argument("-o", "--output", metavar="OUT", help="output library path")
     p_build.add_argument(
         "--header",
         metavar="PATH",

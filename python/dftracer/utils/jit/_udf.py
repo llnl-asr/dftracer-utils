@@ -727,7 +727,7 @@ def _emit(name: str, row_fn: str, params: list[tuple[str, int]], ret: int, volat
     out.append(
         "static const dftu_udf_desc g_desc = {sizeof(dftu_udf_desc), "
         f"{lit}, {flags}, {n}, {n}, udf_bind, udf_exec, udf_free}};\n"
-        'extern "C" const dftu_udf_desc* dftu_jit_udf_desc(void) { return &g_desc; }\n'
+        'extern "C" DFTU_PLUGIN_EXPORT const dftu_udf_desc* dftu_jit_udf_desc(void) { return &g_desc; }\n'
     )
     return "\n".join(out)
 

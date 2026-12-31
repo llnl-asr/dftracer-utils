@@ -26,7 +26,6 @@ del held
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_child_of_a_large_process_sees_its_own_growth():
     done = subprocess.run(
         [sys.executable, "-I", "-c", _PARENT, PEAK_SOURCE + _CHILD],

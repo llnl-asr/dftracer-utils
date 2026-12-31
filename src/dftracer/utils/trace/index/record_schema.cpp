@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
@@ -834,13 +835,7 @@ dstd::Result<Registry*> try_registry() {
     if (r.env_loaded) return &r;
     r.ensure_builtins();
     if (const auto paths = common::Env::get("DFTRACER_UTILS_SCHEMA_PATH")) {
-        dstd::StringView rest = *paths;
-        while (!rest.empty()) {
-            const std::size_t colon = rest.find(':');
-            const dstd::StringView part = rest.substr(0, colon);
-            rest.remove_prefix(colon == dstd::StringView::npos ? rest.size()
-                                                               : colon + 1);
-            if (part.empty()) continue;
+        for (const dstd::StringView part : dstd::split_path_list(*paths)) {
             if (auto loaded = load_into(r, part); !loaded)
                 return loaded.error();
         }

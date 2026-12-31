@@ -18,7 +18,7 @@ _PEAK_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
     from dftracer.utils.formats import FMT
     path, batch_bytes = sys.argv[1], int(sys.argv[2])
-    for _ in FMT.read_records(path, batch_bytes=1 << 20):
+    for _ in FMT.read_records(path, batch_bytes=batch_bytes):
         break
     before = peak()
     count = 0

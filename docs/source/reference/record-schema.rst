@@ -197,8 +197,8 @@ One id has one definition per process: registering the same definition
 again does nothing, and another definition is an error that names both
 sources. Where schemas load from:
 
-- ``DFTRACER_UTILS_SCHEMA_PATH``: files or directories, ``:``-separated, on first
-  use.
+- ``DFTRACER_UTILS_SCHEMA_PATH``: files or directories, ``:``-separated
+  (``;`` on Windows), on first use.
 - ``<index_dir>/schemas/``: when an index there is opened.
 - Python ``dftracer.utils.schemas.register``/``load`` or a schema class, C
   ``dftu_schema_register``/``dftu_schema_load``.

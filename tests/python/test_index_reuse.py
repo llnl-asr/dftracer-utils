@@ -183,7 +183,7 @@ def test_dask_build_delete_and_rebuild():
 # Closing a store waits for the pool. The one worker here waits for the GIL to
 # return from a progress callback, so a call that keeps the GIL never ends.
 _CLOSE_DURING_PROGRESS = """
-import faulthandler, os, shutil, sys, threading, time
+import faulthandler, json, os, shutil, sys, threading, time
 faulthandler.dump_traceback_later(300, exit=True)
 import dftracer.utils.dftracer_utils_ext as ext
 from dftracer.utils.store import Store
@@ -207,7 +207,7 @@ elif how in ("discard", "discard_run"):
         ext.write_shard_set(root, [os.path.join(run, "0")])
 elif how in ("duql", "explain"):
     view = ext.TraceViewer([old], root)
-    analyze = f'explain analyze from "{old}" | where dur > 100 | select name'
+    analyze = f'explain analyze from {json.dumps(old)} | where dur > 100 | select name'
 else:
     shutil.rmtree(root)
 calls = {

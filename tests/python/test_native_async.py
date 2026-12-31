@@ -29,6 +29,33 @@ def _big_frame(rows: int) -> DataFrame:
     return DataFrame.from_dict({"a": list(range(rows, 0, -1)), "b": list(range(rows))})
 
 
+def _windows_thread_count() -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):  # THREADENTRY32
+        _fields_ = [(name, wintypes.DWORD) for name in ("size", "usage", "thread", "process")] + [
+            ("base_priority", wintypes.LONG),
+            ("delta_priority", wintypes.LONG),
+            ("flags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    walk = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    kernel32.Thread32First.argtypes = kernel32.Thread32Next.argtypes = walk
+    all_threads = kernel32.CreateToolhelp32Snapshot(4, 0)  # TH32CS_SNAPTHREAD
+    entry = Entry(size=ctypes.sizeof(Entry))
+    count = 0
+    more = kernel32.Thread32First(all_threads, ctypes.byref(entry))
+    while more:
+        count += entry.process == os.getpid()
+        more = kernel32.Thread32Next(all_threads, ctypes.byref(entry))
+    kernel32.CloseHandle(all_threads)
+    return count
+
+
 def _os_thread_count() -> int:
     """Threads of this process, native ones included; threading.active_count()
     sees only Python threads."""
@@ -37,6 +64,8 @@ def _os_thread_count() -> int:
             for line in status:
                 if line.startswith("Threads:"):
                     return int(line.split()[1])
+    if sys.platform == "win32":
+        return _windows_thread_count()
     out = subprocess.run(
         ["ps", "-M", "-p", str(os.getpid())], capture_output=True, text=True, check=False
     )

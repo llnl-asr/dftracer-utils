@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import os
 import re
@@ -15,6 +14,7 @@ from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from itertools import islice
 from typing import (
+    IO,
     TYPE_CHECKING,
     Any,
     Callable,
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from dask.distributed import Client
 
 
+from .. import dftracer_utils_ext as _ext
 from .._dataframe import DataFrame, PhaseArg, TimeUnitArg
 from .._discover import _without_tables
 from .._enums import coerce_bytes, coerce_duration
@@ -304,6 +305,47 @@ def _is_saved(reader: TraceViewer) -> bool:
     return reader._saved_view() == "match"
 
 
+if sys.platform == "win32":
+    import _winapi
+    import msvcrt
+
+    def _open_lock(path: str, mode: Literal["a", "r"]) -> IO[str]:
+        """``open`` stops others from removing the folder of the file."""
+        may_write = mode == "a"
+        handle = _winapi.CreateFile(
+            path,
+            # With 0x80, the right to read the attributes, for os.fstat.
+            (_winapi.GENERIC_WRITE if may_write else _winapi.GENERIC_READ) | 0x80,
+            7,  # share reads, writes and deletes
+            0,
+            4 if may_write else _winapi.OPEN_EXISTING,  # 4 is OPEN_ALWAYS
+            0,
+            0,
+        )
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_APPEND if may_write else os.O_RDONLY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+        return open(fd, mode)
+
+    def _try_lock(file: IO[str]) -> bool:
+        return _ext._try_lock(file.fileno())
+
+else:
+    import fcntl
+
+    def _open_lock(path: str, mode: Literal["a", "r"]) -> IO[str]:
+        return open(path, mode)
+
+    def _try_lock(file: IO[str]) -> bool:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
 @contextmanager
 def _view_lock(mv_dir: str) -> Generator[bool, None, None]:
     """Hold the lock a native save of the view takes; False when another process
@@ -311,19 +353,18 @@ def _view_lock(mv_dir: str) -> Generator[bool, None, None]:
     path = os.path.join(mv_dir, ".lock")
     try:
         try:
-            f = open(path, "a")
+            f = _open_lock(path, "a")
         except PermissionError:
             if not os.path.exists(path) and os.path.exists(mv_dir):
                 raise  # the folder of another user, which no wait changes
-            f = open(path)  # the file of another user, which a lock only reads
+            f = _open_lock(path, "r")  # the file of another user, which a lock only reads
     except FileNotFoundError:
         yield False
         return
     with f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            is_there = os.path.samestat(os.fstat(f.fileno()), os.stat(path))
-        except (BlockingIOError, FileNotFoundError):
+            is_there = _try_lock(f) and os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+        except FileNotFoundError:
             is_there = False
         except OSError as error:
             if error.errno == errno.EBADF:  # NFS, for a file that is open to read

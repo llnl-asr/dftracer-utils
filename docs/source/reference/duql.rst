@@ -38,6 +38,8 @@ Tokens
        U+FFFF) are escapes; any other backslash stays in the string, so a
        regex such as ``"\d+\.h5"`` keeps its escapes. Printed strings use
        double quotes and these escapes.
+       Write a Windows path with ``/``, such as ``"C:/data/t.pfw.gz"``,
+       because ``\t`` is a tab.
    * - Parameter
      - ``$name``.
        A caller binds it to a value.

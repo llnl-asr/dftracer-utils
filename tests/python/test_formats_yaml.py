@@ -261,7 +261,6 @@ def test_a_value_holds_its_batch_and_a_dropped_one_does_not(tmp_path):
     assert sys.getrefcount(batch) == base
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_read_records_holds_about_one_batch(tmp_path):
     path = tmp_path / "big.yaml.gz"
     text = sequence_text(1)
@@ -498,7 +497,7 @@ def test_a_record_written_unchanged_makes_the_same_bytes_for_any_input(
     tmp_path, mode, source, batch_bytes
 ):
     src = tmp_path / "in.yaml"
-    src.write_text(source, encoding="utf-8")
+    src.write_text(source, encoding="utf-8", newline="")
     out = tmp_path / "out.yaml"
     with fyaml.Writer(out, records=mode) as w:
         for batch in fyaml.read_records(src, batch_bytes=batch_bytes):
@@ -525,7 +524,7 @@ def test_parse_and_read_keep_the_source_text_as_raw(tmp_path):
     text = "a:   1\nb: [1,  2]   # c\n"
     assert fyaml.parse(text).raw == text
     path = tmp_path / "d.yaml"
-    path.write_text(text)
+    path.write_text(text, newline="")
     assert fyaml.read(path).raw == text
     assert fyaml.parse(text)["a"].raw == "1"
 

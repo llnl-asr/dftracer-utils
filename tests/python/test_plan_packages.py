@@ -2,6 +2,7 @@
 """scripts/ci/plan_packages.py: what a night, a release and a trial build and publish."""
 
 import subprocess
+import sys
 
 import pytest
 
@@ -231,6 +232,7 @@ def test_a_release_pins_a_release_and_never_a_dev_build(world):
     assert world.plan("release", "refs/tags/v0.1.2")["native-version"] == "0.1.1"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script")
 def test_two_commits_of_one_minute_get_versions_in_order(world, monkeypatch):
     monkeypatch.delenv("RELEASE_VERSION", raising=False)
     world.git("tag", "v0.1.1")

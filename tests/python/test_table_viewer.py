@@ -614,7 +614,6 @@ def _compressible_table(path, rows, member_rows=50_000):
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_very_compressible_table_stays_under_the_budget(tmp_path):
     rows = 4_000_000
     path = str(tmp_path / "t.pfw.gz")

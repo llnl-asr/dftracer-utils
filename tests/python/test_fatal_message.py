@@ -16,7 +16,6 @@ pytestmark = pytest.mark.wheel
 
 _INNER = """
 import os
-import resource
 import subprocess
 import sys
 from dftracer.utils import dftracer_utils_ext as ext
@@ -29,7 +28,9 @@ def test_child_dies():
     subprocess.run([sys.executable, "-c", code], capture_output=True, check=True)
 
 def test_dies():
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.platform != "win32":
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     ext.scan_file("x" * (64 << 20))
 """
 
@@ -57,7 +58,7 @@ def _run(tmp_path, target, *args):
 def test_only_a_fatal_message_is_in_the_output(tmp_path, target, workers):
     code, log = _run(tmp_path / "dies", target, *workers)
     assert code != 0
-    assert log.count("dftracer-utils memory: out of memory allocating 67108") == 1, log
+    assert log.count("dftracer-utils memory: out of memory allocating ") == 1, log
     assert "native noise" not in log
     code, log = _run(tmp_path / "ends", target, "-k", "test_writes", *workers)
     assert code == 0, log

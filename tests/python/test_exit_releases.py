@@ -77,6 +77,7 @@ handle = start(with_udf())
 """
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="holds a task with a FIFO")
 @pytest.mark.parametrize("threads", ["1", "4"])
 @pytest.mark.parametrize("script", [_NUMPY_FRAMES, _BATCH_UDF], ids=["numpy", "batch_udf"])
 def test_exit_with_a_running_task_that_drops_python_objects(script, threads, tmp_path, monkeypatch):
@@ -245,6 +246,7 @@ print(os.waitstatus_to_exitcode(status), sum(len(chunk) for chunk in stream))
 """
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 def test_a_child_forked_while_a_callback_runs_exits():
     done = subprocess.run(
         [sys.executable, "-c", _FORK_DURING_CALLBACK], capture_output=True, text=True, timeout=300

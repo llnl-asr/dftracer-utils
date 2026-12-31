@@ -28,7 +28,7 @@ from dftracer.utils.trace import TraceViewer
 def _run_blocked(body: str, tmp_path=None) -> None:
     code = BLOCKED + textwrap.dedent(body)
     if tmp_path is not None:
-        code = code.replace("TMP", str(tmp_path))
+        code = code.replace("TMP", tmp_path.as_posix())
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 

@@ -18,7 +18,7 @@ from dftracer.utils import DataFrame, LazyFrame, col, collect_all
 from dftracer.utils.errors import DFTUtilsError
 from dftracer.utils.trace import LiveTraceViewer, TraceViewer
 
-from .common import valgrind_scale
+from .common import FOLDER_MODES_APPLY, valgrind_scale
 
 # The scan gives each half of a trace in more than one block.
 HALF = valgrind_scale(40000, 4)
@@ -251,7 +251,7 @@ def test_a_query_with_no_index_is_right_or_refused(tmp_path: Path, kind: str) ->
                 assert count == pytest.approx(len(keys), rel=0.1)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root writes to a read-only folder")
+@pytest.mark.skipif(not FOLDER_MODES_APPLY, reason="a read-only folder takes new files")
 def test_a_file_that_a_read_only_index_does_not_hold(tmp_path: Path) -> None:
     traces, index = tmp_path / "traces", tmp_path / "idx"
     traces.mkdir()

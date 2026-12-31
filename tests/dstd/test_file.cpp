@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/scoped_file.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/temp_file.h>
@@ -25,6 +26,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -634,6 +636,25 @@ TEST_CASE("touch gives the file the time of now") {
     }
     CHECK(*dstd::fs::read_file(path) == "text");
     CHECK_FALSE(dstd::File().touch());
+}
+
+TEST_CASE("a stream writes the bytes it is given to a file of any name") {
+    dftu_utils_test::ScopedTestDir dir("stream");
+    const auto path = in(dir, "tr\xC3\xA4ger-\xE6\x97\xA5.txt");
+    for (const dstd::StringView text : {"long text\n", "a\n"}) {
+        dstd::ScopedFile out(dstd::internal::open_stream(path.c_str(), false));
+        REQUIRE(out);
+        REQUIRE(std::fputs(text.data(), out.get()) >= 0);
+    }
+    {
+        dstd::ScopedFile out(dstd::internal::open_stream(path.c_str(), true));
+        REQUIRE(out);
+        REQUIRE(std::fputs("b\n", out.get()) >= 0);
+    }
+    CHECK(dstd::fs::read_file(path).value() == "a\nb\n");
+    CHECK(dstd::internal::open_stream(in(dir, "no/file").c_str(), false) ==
+          nullptr);
+    CHECK(errno == ENOENT);
 }
 
 #if DFTRACER_UTILS_TEST_PROBES

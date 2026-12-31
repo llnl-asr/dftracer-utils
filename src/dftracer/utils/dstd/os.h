@@ -97,6 +97,11 @@ bool has_offsets(NativeHandle file) noexcept;
 /// the offset.
 bool keeps_position(NativeHandle file) noexcept;
 
+/// Opens the file at the UTF-8 @p path to write bytes to it, and makes it when
+/// it is not there. Its content goes unless @p appends. Null with errno set on
+/// a failure.
+std::FILE* open_stream(CStringView path, bool appends) noexcept;
+
 /// True when what is written to @p file shows on a terminal.
 bool is_terminal(std::FILE* file) noexcept;
 
@@ -105,6 +110,10 @@ bool is_terminal(std::FILE* file) noexcept;
 bool has_lost_reader(std::FILE* file) noexcept;
 
 std::tm local_time(std::time_t time) noexcept;
+
+/// The UTF-8 value of a variable of this process, empty when there is none. It
+/// stays valid until the variable changes.
+StringView environment_value(CStringView name);
 
 /// Sets a variable of this process, for its own later reads too. Call it before
 /// other threads read the environment.

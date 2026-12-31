@@ -440,7 +440,7 @@ add_test(
   NAME one_getenv
   COMMAND
     sh -c
-    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/common/env\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/memory/(child|fresh_process|unix_process)\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/dstd/os_posix\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/memory/(child|fresh_process|unix_process)\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 # With the allow list off, the scan must find a raw read, so a scanner that
 # matches nothing cannot pass.
@@ -635,6 +635,7 @@ set(TEST_CPP_SOURCES
     runtime/test_fs_inputs.cpp
     runtime/test_timer_service.cpp
     common/test_logging.cpp
+    common/test_env.cpp
     common/test_error.cpp
     common/test_intern_table.cpp
     common/test_column_name.cpp

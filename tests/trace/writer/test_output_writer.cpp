@@ -497,6 +497,36 @@ TEST_SUITE("trace.writer.output_writer") {
         CHECK(has_name(env.dir().str(), "t.pfw.gz"));
     }
 
+    TEST_CASE("a write keeps the whole output that a stopped one left") {
+        TestEnvironment env(0);
+        const dstd::String name = dstd::fmt<".out.new-{}-1">(dead_pid());
+        REQUIRE(dstd::fs::create_directories(env.dir() / dstd::StringView(name))
+                    .has_value());
+        REQUIRE(
+            run(records_to(env.dir() / "out"), one(ints(0, 2))).has_value());
+        // The same for an output with the name of a staging folder.
+        const std::uint64_t gone = dead_pid();
+        const dstd::String other =
+            dstd::fmt<".out.tmp-{}-1.new-{}-2">(gone, gone);
+        REQUIRE(dstd::fs::create_directories(env.dir() / other).has_value());
+        OutputOptions again = records_to(env.dir() / "out");
+        again.mode = OutputMode::Overwrite;
+        REQUIRE(run(std::move(again), one(ints(0, 2))).has_value());
+        CHECK(has_name(env.dir().str(), name));
+        CHECK(has_name(env.dir().str(), other));
+    }
+
+    TEST_CASE("a path that ends in a dot is refused") {
+        TestEnvironment env(0);
+        for (const dstd::StringView name : {".", ".."}) {
+            CAPTURE(name);
+            OutputOptions o = records_to(env.dir() / name);
+            o.mode = OutputMode::Overwrite;
+            CHECK_FALSE(run(std::move(o), one(ints(0, 1))).has_value());
+        }
+        CHECK(names_in(env.dir().str()).empty());
+    }
+
     TEST_CASE("the next write removes the container of a stopped removal") {
         TestEnvironment env(0);
         const std::uint64_t gone = dead_pid();
@@ -671,15 +701,33 @@ TEST_SUITE("trace.writer.output_writer") {
         CHECK(names_in(dir.str()).size() == 2);
         CHECK(names_in(env.dir().str()).size() == 1);
     }
+
+    TEST_CASE("an overwrite replaces a folder with an open file in it") {
+        TestEnvironment env(0);
+        OutputOptions o = records_to(env.dir() / "out");
+        o.part_size = 2;
+        const auto first = run(o, one(ints(0, 5)));
+        REQUIRE(first.has_value());
+        const auto held = dstd::File::open(first->files.front(), {});
+        REQUIRE(held.has_value());
+        o.mode = OutputMode::Overwrite;
+        const auto next = run(o, one(ints(0, 3)));
+        REQUIRE(next.has_value());
+        CHECK(rows_in(next->files) == 3);
+        CHECK(names_in(env.dir().str()).size() == 1);
+    }
+
     TEST_CASE("a failed second rename restores the old folder") {
         TestEnvironment env(0);
         const dstd::Path target = env.dir() / "out";
         const dstd::Path aside = env.dir() / ".out.old-1-1";
         REQUIRE(dstd::fs::create_directories(target).has_value());
         REQUIRE(dstd::fs::write_file(target / "keep", "old").has_value());
-        auto done =
-            replace_folder(env.dir() / "missing-staging", target, aside);
+        bool is_only_copy = false;
+        auto done = replace_folder(env.dir() / "missing-staging", target, aside,
+                                   env.dir() / ".out.new-1-1", is_only_copy);
         REQUIRE_FALSE(done.has_value());
+        CHECK_FALSE(is_only_copy);
         CHECK(read_text(target / "keep") == "old");
         CHECK_FALSE(has_name(env.dir().str(), ".out.old-1-1"));
     }

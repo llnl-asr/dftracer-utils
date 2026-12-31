@@ -542,6 +542,23 @@ TEST_CASE("copy_tree copies a link to a folder that comes later") {
           dstd::fs::FileKind::Directory);
 }
 
+TEST_CASE("an open directory that was removed has no entry and takes none") {
+    const Folder dir("gone");
+    const dstd::Path path = dir.file("d");
+    REQUIRE(dstd::fs::create_directories(path).has_value());
+    const auto held = dstd::Dir::open(path);
+    REQUIRE(held.has_value());
+    REQUIRE(dstd::fs::remove_all(path).has_value());
+    const auto found = held->lstat("x");
+    REQUIRE_FALSE(found.has_value());
+    CHECK(found.error().is(dstd::Condition::NotFound));
+    const auto made =
+        held->open_file("x", {.access = dstd::Access::ReadWrite,
+                              .creation = dstd::Creation::IfNeeded});
+    REQUIRE_FALSE(made.has_value());
+    CHECK(made.error().is(dstd::Condition::NotFound));
+}
+
 TEST_CASE("a directory of many entries is listed whole and removed") {
     const Folder dir("dstd_fs_many");
     constexpr int FILES = 3000;

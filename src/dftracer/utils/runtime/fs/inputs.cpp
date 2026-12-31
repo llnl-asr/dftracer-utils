@@ -26,7 +26,8 @@ constexpr const char* ANY_DEPTH = "**";
 
 bool is_staging(dstd::StringView name) {
     return dstd::fs::match_name(".*.tmp-*", name) ||
-           dstd::fs::match_name(".*.old-*", name);
+           dstd::fs::match_name(".*.old-*", name) ||
+           dstd::fs::match_name(".*.new-*", name);
 }
 
 bool is_skipped(dstd::StringView name) {

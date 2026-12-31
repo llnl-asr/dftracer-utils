@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -1427,7 +1428,8 @@ TEST_SUITE("ShardedView") {
     }
 
     // NFS keeps the name of an open file, so an open lock keeps the folder.
-    TEST_CASE("a run goes with its lock closed and under another name") {
+    TEST_CASE("a run goes with its lock closed and under another name" *
+              doctest::skip(!dstd::internal::can_move_open_dirs())) {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const dstd::Path root = env.dir() / "root" / ".dftindex";

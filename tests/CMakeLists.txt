@@ -804,6 +804,7 @@ set(TEST_CPP_SOURCES
     store/test_store_pack.cpp
     store/test_adopt.cpp
     store/test_publish_fence.cpp
+    store/test_remove_in_place.cpp
     trace/index/test_agg_extension.cpp
     trace/index/test_counters_columns.cpp
     trace/index/test_chunk_columns.cpp
@@ -1088,8 +1089,8 @@ endforeach()
 target_sources(domains_server_test_viz_ui PRIVATE
   ${CMAKE_SOURCE_DIR}/src/dftracer/utils/domains/server/viz/ui.cpp)
 
-# One store process of store/test_publish_fence and trace/index/
-# test_index_fence, which start it by fork and exec, so the processes of a
+# One store process of store/test_publish_fence, store/test_remove_in_place and
+# trace/index/test_index_fence, which start it by fork and exec, so the processes of a
 # test share only the store directory.
 add_executable(store_publish_fence_helper store/publish_fence_helper.cpp)
 target_include_directories(store_publish_fence_helper
@@ -1101,7 +1102,8 @@ target_add_rpath(store_publish_fence_helper)
 set_target_properties(store_publish_fence_helper PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/store"
   OUTPUT_NAME publish_fence_helper)
-foreach(fence_test store_test_publish_fence trace_index_test_index_fence)
+foreach(fence_test store_test_publish_fence store_test_remove_in_place
+        trace_index_test_index_fence)
   add_dependencies(${fence_test} store_publish_fence_helper)
   target_compile_definitions(${fence_test} PRIVATE
     DFTRACER_UTILS_TEST_FENCE_HELPER="$<TARGET_FILE:store_publish_fence_helper>")

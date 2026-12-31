@@ -80,9 +80,9 @@ FoundFile found_input(
 /// their file once. Each scan stats the files it lists once for it. With one
 /// input nothing is stat'ed more, so a link inside one scan or glob is listed
 /// as often as it is named. A folder or file named like a staging path of a
-/// table writer (`.<name>.tmp-<id>`, `.<name>.old-<id>`) is left out of a scan
-/// or a glob, and so is a folder of index data. Work runs as children of @p
-/// scope. @p inputs must stay valid until the task ends.
+/// table writer (`.<name>.tmp-<id>`, `.<name>.old-<id>`, `.<name>.new-<id>`)
+/// is left out of a scan or a glob, and so is a folder of index data. Work runs
+/// as children of @p scope. @p inputs must stay valid until the task ends.
 coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
     coro::Scope& scope, dstd::Span<const dstd::Path> inputs,
     InputOptions options = {});

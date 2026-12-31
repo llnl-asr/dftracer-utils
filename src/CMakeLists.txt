@@ -155,6 +155,7 @@ if(WIN32)
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/open_dirs_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_windows.cpp
@@ -169,6 +170,7 @@ else()
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/open_dirs_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_posix.cpp
@@ -1190,6 +1192,7 @@ set(DFTRACER_UTILS_STORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/open_extent.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/page_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/record.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/removal_mark.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/scope_directory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/scope_filter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/store/segment.cpp

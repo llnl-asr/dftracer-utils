@@ -23,6 +23,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -40,6 +41,7 @@
 #include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/fold.h>
 #include <dftracer/utils/store/open_count.h>
+#include <dftracer/utils/store/removal_mark.h>
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/store_id.h>
@@ -588,8 +590,10 @@ dstd::Path root_lock_path(dstd::PathView dir) {
 /// The one path of the root `dir`: the whole path after symlinks when it
 /// exists, else its parent after symlinks, made when missing, and its name.
 /// The lifecycle lock, the stats and the renames of a root then all name one
-/// directory, also for a final component that is a symlink.
-dstd::Expected<dstd::Path, dstd::Error> resolve_root(dstd::PathView dir) {
+/// directory, also for a final component that is a symlink. With `make_parent`
+/// false a parent that is not there is not made, and `dir` gives the path.
+dstd::Expected<dstd::Path, dstd::Error> resolve_root(dstd::PathView dir,
+                                                     bool make_parent = true) {
     const dstd::Path absolute = directory_key(dir);
     if (auto whole = dstd::fs::canonical(absolute.view())) {
         return dstd::normalize(*whole);
@@ -603,9 +607,11 @@ dstd::Expected<dstd::Path, dstd::Error> resolve_root(dstd::PathView dir) {
     }
     const dstd::PathView parent = absolute.view().parent();
     if (parent.empty()) return absolute;
-    dstd::fs::create_directories(parent).discard();
+    if (make_parent) dstd::fs::create_directories(parent).discard();
     auto real_parent = dstd::fs::canonical(parent);
     if (!real_parent) {
+        if (!make_parent && detail::path_is_gone(real_parent.error()))
+            return absolute;
         return dstd::Unexpected<dstd::Error>(
             dstd::Error::from_format<
                 "store: cannot resolve the parent of {}: {}">(
@@ -1050,7 +1056,8 @@ struct RemovalBox {
 bool names_root_file(dstd::StringView name) {
     return name == detail::STORE_ID_FILE ||
            name == dstd::StringView(
-                       common::constants::store::STORE_PUBLISH_LOCK_NAME);
+                       common::constants::store::STORE_PUBLISH_LOCK_NAME) ||
+           (name == detail::REMOVAL_MARK && detail::removes_in_place());
 }
 
 dstd::Error moved_error(dstd::PathView root) {
@@ -1417,10 +1424,21 @@ void close_all_at_shutdown() noexcept {
     internal::StoreAccess::close_all_at_exit();
 }
 
+constexpr dstd::StringView ROOT_LOCK_SUFFIX = ".root.lock";
+
 /// The lifecycle lock file of the root `name`, in the directory that holds
 /// the root.
 dstd::String root_lock_name(dstd::StringView name) {
-    return dstd::fmt<".{}.root.lock">(name);
+    return dstd::fmt<".{}{}">(name, ROOT_LOCK_SUFFIX);
+}
+
+/// The root of the lifecycle lock file `name`, empty for another file.
+dstd::StringView root_of_lock(dstd::StringView name) {
+    if (!name.starts_with('.') || !name.ends_with(ROOT_LOCK_SUFFIX) ||
+        name.size() <= 1 + ROOT_LOCK_SUFFIX.size()) {
+        return {};
+    }
+    return name.substr(1, name.size() - 1 - ROOT_LOCK_SUFFIX.size());
 }
 
 /// The reads of one directory that a delete makes while entries keep
@@ -1450,7 +1468,8 @@ dstd::Expected<dstd::Dir, dstd::Error> open_below(const dstd::Dir& top,
 /// read: the directory is then read and checked again. The delete never
 /// waits for a lock: one that another operation holds ends it with
 /// TreeBusy. Each lock it takes joins `held`, which closes it after the
-/// delete.
+/// delete. A root that is deleted at its path has its mark from before its
+/// first file goes until its last one went.
 class TreeDelete {
    public:
     TreeDelete(HeldLocks& held, dstd::Vector<dstd::SharedPtr<void>>& keep)
@@ -1489,10 +1508,20 @@ class TreeDelete {
             auto taken = take_if_root(parent, name, *dir, shown);
             if (!taken) return dstd::Unexpected<dstd::Error>(taken.error());
             if (*taken) held_id = *taken;
-            auto cleared = clear(*dir, *listing, shown);
+            const bool marked = *taken && in_place_;
+            if (marked) {
+                auto made = detail::make_removal_mark(*dir);
+                if (!made) return finish(gone_is_done(made.error()));
+            }
+            auto cleared = clear(*dir, *listing, shown, marked);
             if (!cleared) return cleared;
             fence_probe(internal::FencePoint::DeleteCleared);
+            if (marked) dir->unlink(detail::REMOVAL_MARK).discard();
+            fence_probe(internal::FencePoint::DeleteUnmarked);
             auto removed = parent.remove_dir(name);
+            // What stays is no store, so it keeps its mark.
+            if (marked && !removed.value_or(false))
+                detail::make_removal_mark(*dir).discard();
             if (!removed.has_value()) {
                 return finish(gone_is_done(removed.error()));
             }
@@ -1550,9 +1579,9 @@ class TreeDelete {
 
     /// Removes the entries `read` of `dir`, shown as `shown`: the
     /// directories first, then the rest, so a root lock file goes after its
-    /// root.
+    /// root. With `marked` the mark of `dir` stays.
     dstd::Expected<void, dstd::Error> clear(const dstd::Dir& dir, Listing& read,
-                                            dstd::PathView shown) {
+                                            dstd::PathView shown, bool marked) {
         fence_probe(internal::FencePoint::DeleteRead);
         dstd::sort(read.dirs.begin(), read.dirs.end());
         for (const dstd::String& name : read.dirs) {
@@ -1560,6 +1589,13 @@ class TreeDelete {
             if (!removed) return removed;
         }
         for (const dstd::String& name : read.files) {
+            if (in_place_) {
+                if (marked && name == detail::REMOVAL_MARK) continue;
+                auto free = lock_is_free(dir, name, shown);
+                if (!free.has_value())
+                    return dstd::Unexpected<dstd::Error>(free.error());
+                if (!*free) continue;
+            }
             auto unlinked = dir.unlink(name);
             if (!unlinked) {
                 auto done = gone_is_done(unlinked.error());
@@ -1567,6 +1603,45 @@ class TreeDelete {
             }
         }
         return {};
+    }
+
+    /// Takes the lifecycle lock `lock_name` in `parent`, shown as `shown`,
+    /// into `held`.
+    dstd::Expected<void, dstd::Error> lock_beside(const dstd::Dir& parent,
+                                                  dstd::StringView lock_name,
+                                                  dstd::PathView shown) {
+        auto up = dstd::Dir::open_handle(parent.native_handle());
+        if (!up) return dstd::Unexpected<dstd::Error>(up.error());
+        dstd::Vector<RootLocks::Target> targets;
+        targets.push_back(RootLocks::Target{
+            dstd::make_shared<const dstd::Dir>(std::move(*up)),
+            dstd::String(lock_name), shown / lock_name});
+        auto locked = RootLocks::take_at(std::move(targets), true, &held_.ids(),
+                                         false, LockWait::Try);
+        if (!locked) return dstd::Unexpected<dstd::Error>(locked.error());
+        held_.add(std::move(*locked));
+        return {};
+    }
+
+    /// Whether the file `name` of `dir`, shown as `shown`, may go now. At its
+    /// path a lifecycle lock file goes only under its lock and after its root,
+    /// so no other operation makes the root under a file without a name.
+    dstd::Expected<bool, dstd::Error> lock_is_free(const dstd::Dir& dir,
+                                                   dstd::StringView name,
+                                                   dstd::PathView shown) {
+        const dstd::StringView root = root_of_lock(name);
+        if (root.empty()) return true;
+        const auto found = dir.lstat(name);
+        if (!found) {
+            // Gone. A file that comes under this name now is not ours.
+            if (detail::path_is_gone(found.error())) return false;
+            return dstd::Unexpected<dstd::Error>(found.error());
+        }
+        if (!held_.holds(found->id)) {
+            auto locked = lock_beside(dir, name, shown);
+            if (!locked) return dstd::Unexpected<dstd::Error>(locked.error());
+        }
+        return !dir.lstat(root).has_value();
     }
 
     /// Locks, fences and retires the directory `sub`, the entry `name` of
@@ -1584,8 +1659,12 @@ class TreeDelete {
             common::constants::store::STORE_PUBLISH_LOCK_NAME;
         const auto lock_now = parent.lstat(lock_name);
         const auto fence_now = sub.lstat(fence_name);
+        const auto mark_now = detail::has_removal_mark(sub);
+        if (!mark_now.has_value())
+            return dstd::Unexpected<dstd::Error>(mark_now.error());
         const bool root = lock_now.has_value() || fence_now.has_value() ||
-                          sub.lstat(detail::STORE_ID_FILE).has_value();
+                          sub.lstat(detail::STORE_ID_FILE).has_value() ||
+                          *mark_now;
         if (!root) return dstd::nullopt;
         const auto id = sub.stat(".");
         if (!id) {
@@ -1600,16 +1679,8 @@ class TreeDelete {
             !fence_held && (!root_held || fence_now.has_value());
         if (lock_held && !need_fence) return identity;
         if (!lock_held) {
-            auto up = dstd::Dir::open_handle(parent.native_handle());
-            if (!up) return dstd::Unexpected<dstd::Error>(up.error());
-            dstd::Vector<RootLocks::Target> targets;
-            targets.push_back(RootLocks::Target{
-                dstd::make_shared<const dstd::Dir>(std::move(*up)), lock_name,
-                shown.parent() / lock_name});
-            auto locked = RootLocks::take_at(
-                std::move(targets), true, &held_.ids(), false, LockWait::Try);
+            auto locked = lock_beside(parent, lock_name, shown.parent());
             if (!locked) return dstd::Unexpected<dstd::Error>(locked.error());
-            held_.add(std::move(*locked));
         }
         if (need_fence) {
             // With flock, the publish lock alone keeps every fence out and a
@@ -1630,6 +1701,7 @@ class TreeDelete {
 
     HeldLocks& held_;
     dstd::Vector<dstd::SharedPtr<void>>& keep_;
+    const bool in_place_ = detail::removes_in_place();
 };
 
 /// TreeDelete::remove() of the entry `name` of `parent` for an operation
@@ -1644,6 +1716,53 @@ void delete_or_log(const dstd::Dir& parent, dstd::StringView name,
                                 removed.error().message());
     }
 }
+
+/// A claimed removal container in `parent` for the tree `tree_name`, which
+/// sweep_removed() of that tree owns once its claim goes.
+dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
+    const dstd::Dir& parent, dstd::StringView tree_name);
+
+/// The removal of one root, in three steps under its lifecycle lock. Where a
+/// directory in use can move, the root leaves its path in one rename into a
+/// container next to it. Elsewhere its mark says that it is gone. It outlives
+/// the locks of the operation, so the claim of the container goes after them.
+class RootRemoval {
+   public:
+    /// Gets ready. A failure changes nothing.
+    dstd::Expected<void, dstd::Error> prepare(const PinnedRoot& root);
+    /// Takes `root` from every reader and writer. The caller holds its fence
+    /// too. A failure leaves the root live.
+    dstd::Expected<void, dstd::Error> take(const PinnedRoot& root);
+    /// Deletes the root that take() took, or only what prepare() made. A
+    /// container that stays is logged and left to a sweep. A root that stays at
+    /// its path is an error.
+    dstd::Expected<void, dstd::Error> finish(
+        const PinnedRoot& root, HeldLocks& held,
+        dstd::Vector<dstd::SharedPtr<void>>& keep);
+
+   private:
+    dstd::Optional<RemovalBox> box_;
+    bool taken_ = false;
+};
+
+/// Ends the removal that a crash left in the root `root`, if any. `held` holds
+/// the lifecycle lock of the root.
+dstd::Expected<void, dstd::Error> finish_removal(
+    dstd::PathView root, dstd::Vector<dstd::SharedPtr<void>>& keep,
+    HeldLocks& held);
+
+dstd::Expected<bool, dstd::Error> is_marked_at(dstd::PathView root);
+
+/// The roots of stores above `root` whose removal happens at their path.
+dstd::Vector<dstd::Path> find_stores_above(dstd::PathView root);
+
+/// Whether a folder above `root` is being removed, which takes `root` with it.
+dstd::Expected<bool, dstd::Error> is_below_removal(dstd::PathView root);
+
+/// Ends the removals that a crash left in the folders above `root`, which would
+/// take what is made at `root` with them. The caller holds no lock.
+dstd::Expected<void, dstd::Error> finish_removals_above(
+    dstd::PathView root, dstd::Vector<dstd::SharedPtr<void>>& keep);
 
 }  // namespace
 
@@ -1690,6 +1809,8 @@ struct Store::State {
     /// The physical root this state opened, verified under its lifecycle
     /// lock before the state was registered.
     RootIdentity dir_identity;
+    /// The stores above this one at its open, whose removal takes it too.
+    dstd::Vector<dstd::Path> stores_above;
     /// The directory, held open so its inode number stays taken after the
     /// directory is deleted and `dir_identity` cannot match a new one.
     dstd::File dir_hold;
@@ -1698,6 +1819,9 @@ struct Store::State {
     /// `local_fence` touches them.
     dstd::File lock_file;
     RootIdentity lock_identity;
+    /// Whether the open `lock_file` is known to be of this store and not of a
+    /// new one in the same folder.
+    bool lock_is_ours = false;
     mutable std::mutex mutex;
     dstd::SharedPtr<Runtime> runtime;
     dstd::SharedPtr<engine::Writer> writer;
@@ -1836,8 +1960,12 @@ struct Store::State {
 
     explicit State(dstd::Path directory);
     /// True while the root path names the physical root this state opened
-    /// and, once it has one, its marker says the files are still these.
+    /// and, once it has one, its marker says the files are still these. A
+    /// removal that only began above the root counts at the next write or open.
     bool is_current() const;
+    /// Whether the root or a folder above it is being removed. The caller
+    /// holds the fence.
+    dstd::Expected<bool, dstd::Error> is_being_removed() const;
     /// True while the root path names the physical root this state opened.
     bool is_pinned() const;
     /// Takes the id and marker of the store, once. With `may_create` it makes
@@ -2164,6 +2292,7 @@ dstd::Expected<void, dstd::Error> Store::State::open_lock_file() {
     auto opened_stat = opened->stat();
     if (!opened_stat) return dstd::Unexpected<dstd::Error>(opened_stat.error());
     lock_identity = opened_stat->id;
+    lock_is_ours = false;
     lock_file = std::move(*opened);
     return {};
 }
@@ -2219,6 +2348,18 @@ Store::State::enter_fence(State& state) {
                     same = root && root->id == state.dir_identity;
                 }
                 if (same) {
+                    const auto removed = state.is_being_removed();
+                    if (!removed.has_value()) {
+                        state.lock_file.unlock().discard();
+                        co_return dstd::Unexpected<dstd::Error>(
+                            removed.error());
+                    }
+                    same = !*removed;
+                }
+                if (same && detail::removes_in_place() && !state.lock_is_ours)
+                    same = state.is_current();
+                if (same) {
+                    state.lock_is_ours = true;
                     auto held = fence.hold(&state.lock_file);
                     if (!held)
                         co_return dstd::Unexpected<dstd::Error>(held.error());
@@ -2264,13 +2405,28 @@ dstd::Expected<void, dstd::Error> Store::State::recheck_root(
     const dstd::PathView roots[] = {dir.view()};
     auto locks = RootLocks::take(roots, true, false, false);
     if (!locks) return dstd::Unexpected<dstd::Error>(locks.error());
-    // A pinned directory with no links left was removed.
+    // A pinned directory with no links left was removed, and one with a mark
+    // on it or above it is what a removal that ended early left.
     const auto links = dir_hold.link_count();
-    if (links.has_value() && *links == 0) {
+    bool removed = links.has_value() && *links == 0;
+    if (!removed) {
+        const auto marked = is_being_removed();
+        if (!marked.has_value())
+            return dstd::Unexpected<dstd::Error>(marked.error());
+        removed = *marked;
+    }
+    if (removed) {
         retired.store(true, std::memory_order_release);
         return dstd::Unexpected<dstd::Error>(retired_error());
     }
     const auto now = dstd::fs::stat(dir.view());
+    // A removal that ended before its last step leaves an empty folder, which
+    // may hold a new store by now.
+    if (now && now->id == dir_identity && detail::removes_in_place() &&
+        !is_current()) {
+        retired.store(true, std::memory_order_release);
+        return dstd::Unexpected<dstd::Error>(retired_error());
+    }
     // The root is this one, and only its lock file was replaced: the next
     // fence opens the new one.
     if (now && now->id == dir_identity) {
@@ -2469,6 +2625,7 @@ coro::TaskResult<T> Store::State::run_blocking(coro::CoroTask<T> task) {
 bool Store::State::deleted() const {
     const auto links = dir_hold.link_count();
     if (links.has_value() && *links == 0) return true;
+    if (detail::has_removal_mark(dir_hold).value_or(false)) return true;
     // APFS keeps the link count of a removed directory, but the lock file
     // is gone from it.
     const auto lock_left =
@@ -2484,7 +2641,8 @@ bool Store::State::is_pinned() const {
     // never matches.
     const auto now = dstd::fs::stat(dir.view());
     if (!now) return !detail::path_is_gone(now.error());
-    return now->id == dir_identity;
+    return now->id == dir_identity &&
+           !detail::has_removal_mark(dir_hold).value_or(false);
 }
 
 void Store::State::ensure_marker(std::uint64_t id) const {
@@ -2525,14 +2683,28 @@ void Store::State::adopt_marker(bool may_create) {
         return;
     }
     ensure_marker(id);
-    marker_path = dir / detail::marker_file_name(id);
+    {
+        // It outlives the pool of the caller, who may only open the store.
+        memory::detail::Scope general(memory::detail::Manager::get().general());
+        marker_path = dir / detail::marker_file_name(id);
+    }
     marker_id.store(id, std::memory_order_release);
+}
+
+dstd::Expected<bool, dstd::Error> Store::State::is_being_removed() const {
+    auto marked = detail::has_removal_mark(dir_hold);
+    if (!marked.has_value() || *marked) return marked;
+    return is_below_removal(dir.view());
 }
 
 bool Store::State::is_current() const {
     // A copy of the root carries its id and marker, so the physical root
     // decides first.
     if (!is_pinned()) return false;
+    // Only these, for this check runs at each open of a kept handle. A write
+    // looks at every folder above.
+    for (const dstd::Path& above : stores_above)
+        if (is_marked_at(above).value_or(false)) return false;
     const std::uint64_t id = marker_id.load(std::memory_order_acquire);
     if (id == 0) return true;
     const auto mark = dstd::fs::stat(marker_path);
@@ -2602,6 +2774,7 @@ Store::State::get_or_open(dstd::PathView dir) {
     dstd::SharedPtr<State> known;
     dstd::SharedPtr<State> other;
     dstd::SharedPtr<State> created;
+    dstd::Vector<dstd::SharedPtr<void>> keep;
     {
         std::lock_guard<std::mutex> lock(registry_mutex());
         auto found = registry().find(key.str());
@@ -2611,7 +2784,14 @@ Store::State::get_or_open(dstd::PathView dir) {
     if (auto* probe = g_open_probe.load()) probe();
 #endif
     // The stat of the check runs outside the registry lock.
-    if (known && !known->forked() && known->is_current()) return known;
+    if (known && !known->forked()) {
+        const auto removed = known->is_being_removed();
+        if (!removed.has_value())
+            return dstd::Unexpected<dstd::Error>(removed.error());
+        if (!*removed && known->is_current()) return known;
+    }
+    if (auto finished = finish_removals_above(key.view(), keep); !finished)
+        return dstd::Unexpected<dstd::Error>(finished.error());
     // The root is made, and its identity read and registered, under its
     // lifecycle lock, so a later removal finds the state to retire.
     // The holder of that lock may wait for a task of the pool, so the wait
@@ -2621,6 +2801,7 @@ Store::State::get_or_open(dstd::PathView dir) {
         coro::BlockingRegion blocking;
         return RootLocks::take(roots, true);
     }();
+    HeldLocks held_locks;
     bool made_now = false;
     if (!locks) {
         // A reader of a root in a directory it cannot write takes no lock;
@@ -2632,6 +2813,9 @@ Store::State::get_or_open(dstd::PathView dir) {
             return dstd::Unexpected<dstd::Error>(locks.error());
         }
     } else {
+        held_locks.add(std::move(*locks));
+        auto finished = finish_removal(key.view(), keep, held_locks);
+        if (!finished) return dstd::Unexpected<dstd::Error>(finished.error());
         auto made = create_root_locked(key.view());
         if (!made.has_value())
             return dstd::Unexpected<dstd::Error>(made.error());
@@ -2644,12 +2828,21 @@ Store::State::get_or_open(dstd::PathView dir) {
                 held.error(), dstd::Condition::Io, key.str(),
                 held.error().message()));
     }
+    const auto marked = detail::has_removal_mark(*held);
+    if (!marked.has_value())
+        return dstd::Unexpected<dstd::Error>(marked.error());
+    if (*marked) return dstd::Unexpected<dstd::Error>(retired_error());
     auto identity = held->stat();
     if (!identity) return dstd::Unexpected<dstd::Error>(identity.error());
     const auto named = dstd::fs::stat(key.view());
     if (!named || !same_file(*named, *identity)) {
         return dstd::Unexpected<dstd::Error>(stale_root_error(key.view()));
     }
+    auto above = [&key] {
+        // The state keeps the list.
+        memory::detail::Scope general(memory::detail::Manager::get().general());
+        return find_stores_above(key.view());
+    }();
     {
         std::lock_guard<std::mutex> lock(registry_mutex());
         auto& states = registry();
@@ -2676,6 +2869,7 @@ Store::State::get_or_open(dstd::PathView dir) {
         }
         created->self = created;
         created->dir_identity = identity->id;
+        created->stores_above = std::move(above);
         created->dir_hold = std::move(*held);
         created->fence_key = identity->id;
         created->local_fence = local_fences().get(*created->fence_key);
@@ -2786,6 +2980,11 @@ Store::State::foreign_files_locked() const {
             return engine::open_error(dir.view(), opened.error());
         return files;
     }
+    // A root that is being removed holds no files of the store.
+    const auto marked = detail::has_removal_mark(*opened);
+    if (!marked.has_value())
+        return dstd::Unexpected<dstd::Error>(marked.error());
+    if (*marked) return files;
     auto listing = opened->entries();
     if (!listing) {
         if (dstd::is_out_of_resources(listing.error()))
@@ -2850,8 +3049,13 @@ Store::State::snapshot() {
     if (auto looked = refresh_if_changed_locked(); !looked)
         return dstd::Unexpected<dstd::Error>(looked.error());
     auto opened = snapshot_locked();
-    if (!opened) return opened;
+    dstd::SharedPtr<const engine::Snapshot> stale;
     std::unique_lock<std::shared_mutex> publish(published_mutex);
+    if (!opened) {
+        // Else a later call shows the view from before the failure.
+        stale = std::move(published);
+        return opened;
+    }
     published = *opened;
     published_version = held_version;
     return opened;
@@ -4480,15 +4684,6 @@ void Store::State::close_all_at_exit() {
     }
 }
 
-namespace {
-
-/// A claimed removal container in `parent` for the tree `tree_name`, which
-/// sweep_removed() of that tree owns once its claim goes.
-dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
-    const dstd::Dir& parent, dstd::StringView tree_name);
-
-}  // namespace
-
 dstd::Expected<std::size_t, dstd::Error> Store::adopt(dstd::PathView from_dir,
                                                       dstd::PathView to_dir) {
     return internal::StoreAccess::adopt(from_dir, to_dir, false, {});
@@ -4523,10 +4718,19 @@ void internal::StoreAccess::mark_retired(
     for (const auto& state : live) state->forget_fenced();
 }
 
+namespace {
+
+dstd::Error not_adopted(dstd::PathView from, const dstd::Error& why) {
+    return dstd::Error::from_format<"store: cannot adopt {}: {}">(
+        dstd::Condition::Io, from.str(), why.message());
+}
+
+}  // namespace
+
 dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
     dstd::PathView from_dir, dstd::PathView to_dir, bool retire_source,
     dstd::Span<const ScopeCopy> settled) {
-    auto from_resolved = resolve_root(from_dir);
+    auto from_resolved = resolve_root(from_dir, /*make_parent=*/false);
     if (!from_resolved) {
         return dstd::Unexpected<dstd::Error>(from_resolved.error());
     }
@@ -4546,17 +4750,36 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
     dstd::Vector<dstd::SharedPtr<void>> keep;
     {
         coro::BlockingRegion blocking;
+        for (const dstd::PathView root : {from_key.view(), key.view()}) {
+            auto finished = finish_removals_above(root, keep);
+            if (!finished)
+                return dstd::Unexpected<dstd::Error>(finished.error());
+        }
         // Both lifecycle locks, in the order of their paths: no install,
         // removal or other adopt of either root runs until the move is done.
         const dstd::PathView roots[] = {from_key.view(), key.view()};
-        auto locks = RootLocks::take(roots, false);
-        if (!locks) return dstd::Unexpected<dstd::Error>(locks.error());
-        // The removal box of a retired source, claimed until every lock
-        // below goes.
-        dstd::Optional<RemovalBox> box;
+        // Only the destination gets its parent, so that a source which went
+        // with a removal above it leaves no folder.
+        dstd::fs::create_directories(key.view().parent()).discard();
+        auto locks = RootLocks::take(roots, false, false, false);
+        if (!locks) {
+            const auto above = dstd::fs::stat(from_key.view().parent());
+            if (!above && detail::path_is_gone(above.error()))
+                return retire_source
+                           ? moved
+                           : dstd::Unexpected<dstd::Error>(
+                                 not_adopted(from_key.view(), above.error()));
+            return dstd::Unexpected<dstd::Error>(locks.error());
+        }
+        RootRemoval removal;
         // Every lock of the adopt, each with its handle, until it ends.
         HeldLocks held;
         held.add(std::move(*locks));
+        for (const dstd::PathView root : roots) {
+            auto finished = finish_removal(root, keep, held);
+            if (!finished)
+                return dstd::Unexpected<dstd::Error>(finished.error());
+        }
         // The source before the destination: a folder that is not there
         // moves nothing and makes no destination. Each step from here names
         // the two directories by descriptor.
@@ -4578,9 +4801,7 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
                 return dstd::Unexpected<dstd::Error>(from.error());
             }
             return dstd::Unexpected<dstd::Error>(
-                dstd::Error::from_format<"store: cannot adopt {}: {}">(
-                    dstd::Condition::Io, from_key.str(),
-                    from.error().message()));
+                not_adopted(from_key.view(), from.error()));
         }
         auto made = create_root_locked(key.view());
         if (!made.has_value())
@@ -4748,23 +4969,10 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
             auto counted = count_change(*lock);
             if (!counted) return dstd::Unexpected<dstd::Error>(counted.error());
         }
-        // The container of a retire comes before the move, so a failure to
-        // make it moves nothing. It sits in the parent of the source.
-        const auto drop_box = [&] {
-            if (!box) return;
-            delete_or_log(from->parent, box->name,
-                          from_key.view().parent() / box->name, held, keep);
-        };
+        // Before the move, so a failure to get ready moves nothing.
         if (retire_source) {
-            auto claimed = make_removal_box(from->parent, from->name());
-            if (!claimed) {
-                return dstd::Unexpected<dstd::Error>(
-                    dstd::Error::from_format<
-                        "store: cannot stage next to {}: {}">(
-                        dstd::Condition::Io, from_key.str(),
-                        claimed.error().message()));
-            }
-            box.emplace(std::move(*claimed));
+            auto ready = removal.prepare(*from);
+            if (!ready) return dstd::Unexpected<dstd::Error>(ready.error());
         }
         dstd::Vector<dstd::String> moved_names;
         moved = engine::move_data_files(from->dir, from_key.view(), into->dir,
@@ -4774,7 +4982,7 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
         // All or nothing: on a failure the files that moved go back, still
         // under both fences, so neither root shows half of the source.
         const auto undo = [&](const dstd::Error& cause) {
-            drop_box();
+            removal.finish(*from, held, keep).discard();
             auto back = engine::return_data_files(
                 from->dir, from_key.view(), into->dir, key.view(), moved_names);
             if (back) return cause;
@@ -4787,24 +4995,24 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
         if (retire_source) {
             // Under the same locks, so no writer of the source records
             // between the move and the removal.
-            auto aside = retire_fault(from_key.view(), from->identity());
-            if (aside) {
-                aside =
-                    from->parent.rename(from->name(), box->dir, REMOVAL_TREE);
-            }
-            if (!aside) {
+            auto taken = removal.take(*from);
+            if (!taken) {
                 return dstd::Unexpected<dstd::Error>(undo(
                     dstd::Error::from_format<"store: cannot retire {}: {}">(
                         dstd::Condition::Io, from_key.str(),
-                        aside.error().message())));
+                        taken.error().message())));
             }
-            // Marked once the root is out of its path: a failed rename
+            // Marked once the root is gone for every process: a failed take
             // leaves the root and its handles live.
             mark_retired(from->identity(), keep);
             // The delete meets the source and every store inside it, also
             // one opened after the walk above, and takes their locks. Both
-            // fences stay held until it ends.
-            drop_box();
+            // fences stay held until it ends. The files moved, so what stays
+            // of the source is no error.
+            if (auto gone = removal.finish(*from, held, keep); !gone) {
+                DFTRACER_UTILS_LOG_WARN("store: cannot remove {}: {}",
+                                        from_key.str(), gone.error().message());
+            }
         }
         log_fence_hold(key.view(), "adopt", dstd::steady_now_ns() - locked_ns);
     }
@@ -4934,7 +5142,9 @@ dstd::Expected<dstd::TempDir, dstd::Error> container_next_to(
 /// a store until a rename names it.
 dstd::Expected<void, dstd::Error> move_tree(dstd::PathView src,
                                             dstd::PathView to) {
-    if (dstd::fs::rename(src, to)) return {};
+    if (dstd::internal::move_closed_dir(
+            [&] { return dstd::fs::rename(src, to); }))
+        return {};
     const auto copied =
         dstd::fs::copy_tree(src, to, dstd::fs::CopyMode::FailIfExists);
     if (!copied) {
@@ -4975,15 +5185,13 @@ struct StagedTree {
 };
 
 dstd::Expected<StagedTree, dstd::Error> stage_tree(dstd::PathView src,
-                                                   dstd::PathView dst_dir) {
-    auto dst = resolve_root(dst_dir);
-    if (!dst) return dstd::Unexpected<dstd::Error>(dst.error());
-    auto container = container_next_to(dst->view());
+                                                   dstd::Path dst) {
+    auto container = container_next_to(dst.view());
     if (!container) return dstd::Unexpected<dstd::Error>(container.error());
     dstd::Path tree = container->path() / "root";
     auto moved = move_tree(src, tree.view());
     if (!moved) return dstd::Unexpected<dstd::Error>(moved.error());
-    return StagedTree{src, std::move(*dst), std::move(*container),
+    return StagedTree{src, std::move(dst), std::move(*container),
                       std::move(tree)};
 }
 
@@ -4997,7 +5205,8 @@ dstd::Expected<bool, dstd::Error> rename_exclusive(dstd::PathView from,
             dstd::Error(dstd::Condition::Unsupported, "rename: simulated"));
     }
 #endif
-    return dstd::fs::rename_no_replace(from, to);
+    return dstd::internal::move_closed_dir(
+        [&] { return dstd::fs::rename_no_replace(from, to); });
 }
 
 dstd::Expected<bool, dstd::Error> rename_into_place(dstd::PathView from,
@@ -5012,9 +5221,9 @@ dstd::Expected<bool, dstd::Error> rename_into_place(dstd::PathView from,
     const auto there = dstd::fs::exists(to);
     if (!there.has_value()) return dstd::Unexpected<dstd::Error>(there.error());
     if (*there) return false;
-    if (auto moved = dstd::fs::rename(from, to); !moved) {
-        return dstd::Unexpected<dstd::Error>(moved.error());
-    }
+    auto moved = dstd::internal::move_closed_dir(
+        [&] { return dstd::fs::rename(from, to); });
+    if (!moved) return dstd::Unexpected<dstd::Error>(moved.error());
     return true;
 }
 
@@ -5023,13 +5232,31 @@ dstd::Expected<bool, dstd::Error> rename_into_place(dstd::PathView from,
 dstd::Expected<bool, dstd::Error> internal::install_dir(
     dstd::PathView src, dstd::PathView dst_dir) {
     coro::BlockingRegion blocking;
-    auto staged = stage_tree(src, dst_dir);
+    auto resolved = resolve_root(dst_dir);
+    if (!resolved) return dstd::Unexpected<dstd::Error>(resolved.error());
+    // Declared before the locks, so a retired state closes after them.
+    dstd::Vector<dstd::SharedPtr<void>> keep;
+    // Before the source moves next to its destination, and so below them.
+    if (auto finished = finish_removals_above(resolved->view(), keep);
+        !finished) {
+        return dstd::Unexpected<dstd::Error>(finished.error());
+    }
+    auto staged = stage_tree(src, std::move(*resolved));
     if (!staged) return dstd::Unexpected<dstd::Error>(staged.error());
     const dstd::PathView dst = staged->dst.view();
     fence_probe(FencePoint::InstallStaged);
     const dstd::PathView roots[] = {dst};
     auto locks = RootLocks::take(roots, true);
     if (!locks) return staged->refuse(locks.error());
+    HeldLocks held;
+    held.add(std::move(*locks));
+    if (auto finished = finish_removal(dst, keep, held); !finished)
+        return staged->refuse(finished.error());
+    // A removal that ended before its last step leaves an empty folder.
+    if (detail::removes_in_place()) {
+        if (const auto up = dstd::Dir::open(dst.parent()))
+            up->remove_dir(dst.filename()).discard();
+    }
     auto installed = rename_into_place(staged->tree.view(), dst);
     if (!installed.has_value()) {
         return staged->refuse(
@@ -5043,32 +5270,56 @@ dstd::Expected<bool, dstd::Error> internal::install_dir(
 
 namespace {
 
+dstd::Expected<void, dstd::Error> RootRemoval::prepare(const PinnedRoot& root) {
+    if (detail::removes_in_place()) return {};
+    auto made = make_removal_box(root.parent, root.name());
+    if (!made) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error::from_format<"store: cannot stage next to {}: {}">(
+                dstd::Condition::Io, root.path.str(), made.error().message()));
+    }
+    box_.emplace(std::move(*made));
+    return {};
+}
+
+dstd::Expected<void, dstd::Error> RootRemoval::take(const PinnedRoot& root) {
+    if (auto fault = retire_fault(root.path.view(), root.identity()); !fault)
+        return fault;
+    auto taken = box_ ? root.parent.rename(root.name(), box_->dir, REMOVAL_TREE)
+                      : detail::make_removal_mark(root.dir);
+    taken_ = taken.has_value();
+    return taken;
+}
+
+dstd::Expected<void, dstd::Error> RootRemoval::finish(
+    const PinnedRoot& root, HeldLocks& held,
+    dstd::Vector<dstd::SharedPtr<void>>& keep) {
+    if (box_) {
+        delete_or_log(root.parent, box_->name,
+                      root.path.view().parent() / box_->name, held, keep);
+        return {};
+    }
+    if (!taken_) return {};
+    TreeDelete removal(held, keep);
+    return removal.remove(root.parent, root.name(), root.path.view());
+}
+
 /// Retires the root `root`, whose lifecycle lock the caller holds: under
-/// its fence the root moves by descriptor into a removal container next to
-/// it, its handles are then marked retired, and the container is removed.
-/// False when `root` does not exist. A failed move leaves the root and its
-/// handles live. The marked states go to `keep`. `held` holds the locks of
-/// the caller and gets the fence, which it keeps until the caller ends.
-/// `box` gets the container, which a delete that stops leaves to a sweep.
+/// its fence `removal` takes it, its handles are then marked retired, and it
+/// is deleted. False when `root` does not exist. A failed take leaves the
+/// root and its handles live. The marked states go to `keep`. `held` holds
+/// the locks of the caller and gets the fence, which it keeps until the
+/// caller ends.
 dstd::Expected<bool, dstd::Error> retire_locked(
     dstd::PathView root, dstd::Vector<dstd::SharedPtr<void>>& keep,
-    HeldLocks& held, dstd::Optional<RemovalBox>& box) {
+    HeldLocks& held, RootRemoval& removal) {
     auto pin = pin_root(root);
     if (!pin) {
         if (detail::path_is_gone(pin.error())) return false;
         return dstd::Unexpected<dstd::Error>(pin.error());
     }
-    auto made = make_removal_box(pin->parent, pin->name());
-    if (!made) {
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error::from_format<"store: cannot stage next to {}: {}">(
-                dstd::Condition::Io, root.str(), made.error().message()));
-    }
-    box.emplace(std::move(*made));
-    const dstd::Path box_path = root.parent() / box->name;
-    const auto drop_box = [&] {
-        delete_or_log(pin->parent, box->name, box_path.view(), held, keep);
-    };
+    auto ready = removal.prepare(*pin);
+    if (!ready) return dstd::Unexpected<dstd::Error>(ready.error());
     fence_probe(internal::FencePoint::RetireLocked);
     {
         // The fence of the root, process side first: no change of this or
@@ -5077,31 +5328,110 @@ dstd::Expected<bool, dstd::Error> retire_locked(
         held.add(dstd::make_unique<LocalHold>(pin->identity()));
         auto fence = take_publish_lock(root, true, pin->dir, held.ids());
         if (!fence) {
-            drop_box();
+            removal.finish(*pin, held, keep).discard();
             return dstd::Unexpected<dstd::Error>(fence.error());
         }
         fence_probe(internal::FencePoint::RetireHeld);
         const std::uint64_t locked_ns = dstd::steady_now_ns();
         count_change(held.add(std::move(*fence), pin->identity())).discard();
-        auto aside = retire_fault(root, pin->identity());
-        if (aside) {
-            aside = pin->parent.rename(pin->name(), box->dir, REMOVAL_TREE);
-        }
-        if (!aside) {
-            drop_box();
+        auto taken = removal.take(*pin);
+        if (!taken) {
+            removal.finish(*pin, held, keep).discard();
             return dstd::Unexpected<dstd::Error>(
                 dstd::Error::from_format<"store: cannot remove {}: {}">(
-                    dstd::Condition::Io, root.str(), aside.error().message()));
+                    dstd::Condition::Io, root.str(), taken.error().message()));
         }
-        // Marked once the root is out of its path, before the fence goes.
+        // Marked once the root is gone for every process, before the fence
+        // goes.
         internal::StoreAccess::mark_retired(pin->identity(), keep);
         log_fence_hold(root, "remove", dstd::steady_now_ns() - locked_ns);
     }
     fence_probe(internal::FencePoint::RetireMoved);
     // Removed before the lifecycle lock goes, so a handle that rechecks
     // under it finds its root gone. The fence stays held until it ends.
-    drop_box();
+    auto gone = removal.finish(*pin, held, keep);
+    if (!gone) return dstd::Unexpected<dstd::Error>(gone.error());
     return true;
+}
+
+dstd::Expected<void, dstd::Error> finish_removal(
+    dstd::PathView root, dstd::Vector<dstd::SharedPtr<void>>& keep,
+    HeldLocks& held) {
+    if (!detail::removes_in_place()) return {};
+    const auto left = dstd::Dir::open(root);
+    if (!left) return {};
+    const auto marked = detail::has_removal_mark(*left);
+    if (!marked.has_value())
+        return dstd::Unexpected<dstd::Error>(marked.error());
+    if (!*marked) return {};
+    coro::BlockingRegion blocking;
+    RootRemoval removal;
+    auto retired = retire_locked(root, keep, held, removal);
+    if (!retired.has_value())
+        return dstd::Unexpected<dstd::Error>(retired.error());
+    return {};
+}
+
+/// Whether the folder at the path `root` has a removal mark. A folder that does
+/// not tell which names it has, such as one of another user, has none.
+dstd::Expected<bool, dstd::Error> is_marked_at(dstd::PathView root) {
+    const auto found = dstd::fs::exists(root / detail::REMOVAL_MARK);
+    // No right to look is a plain I/O error, and so is a full table of files.
+    if (!found.has_value() && (!found.error().is(dstd::Condition::Io) ||
+                               dstd::is_out_of_resources(found.error())))
+        return dstd::Unexpected<dstd::Error>(found.error());
+    if (!found.value_or(false)) return false;
+    const auto dir = dstd::Dir::open(root);
+    if (dir) return detail::has_removal_mark(*dir);
+    if (detail::path_is_gone(dir.error())) return false;
+    return dstd::Unexpected<dstd::Error>(dir.error());
+}
+
+dstd::Vector<dstd::Path> find_stores_above(dstd::PathView root) {
+    dstd::Vector<dstd::Path> found;
+    if (!detail::removes_in_place()) return found;
+    for (dstd::PathView up = root.parent(); !up.filename().empty();
+         up = up.parent())
+        if (dstd::fs::exists(up / detail::STORE_ID_FILE).value_or(false))
+            found.emplace_back(up);
+    return found;
+}
+
+dstd::Expected<bool, dstd::Error> is_below_removal(dstd::PathView root) {
+    if (!detail::removes_in_place()) return false;
+    for (dstd::PathView up = root.parent(); !up.filename().empty();
+         up = up.parent()) {
+        auto marked = is_marked_at(up);
+        if (!marked.has_value() || *marked) return marked;
+    }
+    return false;
+}
+
+dstd::Expected<void, dstd::Error> finish_removals_above(
+    dstd::PathView root, dstd::Vector<dstd::SharedPtr<void>>& keep) {
+    if (!detail::removes_in_place()) return {};
+    for (dstd::PathView up = root.parent(); !up.filename().empty();
+         up = up.parent()) {
+        const auto marked = is_marked_at(up);
+        if (!marked.has_value())
+            return dstd::Unexpected<dstd::Error>(marked.error());
+        if (!*marked) continue;
+        coro::BlockingRegion blocking;
+        const dstd::PathView roots[] = {up};
+        // Another process can end the removal of a whole tree meanwhile, and
+        // no folder of it is made again here.
+        auto locks = RootLocks::take(roots, true, false, false);
+        if (!locks) {
+            if (detail::path_is_gone(locks.error())) continue;
+            return dstd::Unexpected<dstd::Error>(locks.error());
+        }
+        HeldLocks held;
+        held.add(std::move(*locks));
+        auto finished = finish_removal(up, keep, held);
+        held.release();
+        if (!finished) return finished;
+    }
+    return {};
 }
 
 }  // namespace
@@ -5116,11 +5446,10 @@ dstd::Expected<bool, dstd::Error> internal::remove_root(dstd::PathView dir) {
     const dstd::PathView roots[] = {root.view()};
     auto locks = RootLocks::take(roots, true);
     if (!locks) return dstd::Unexpected<dstd::Error>(locks.error());
-    // Declared before the locks, so its claim goes after them.
-    dstd::Optional<RemovalBox> box;
+    RootRemoval removal;
     HeldLocks held;
     held.add(std::move(*locks));
-    auto retired = retire_locked(root.view(), keep, held, box);
+    auto retired = retire_locked(root.view(), keep, held, removal);
     held.release();
     return retired;
 }
@@ -5142,38 +5471,40 @@ dstd::Error busy_error(dstd::PathView tree, dstd::StringView why) {
         dstd::fmt<"store: {}: {}; nothing removed, retry">(tree.str(), why));
 }
 
-/// The store roots in the tree of the open removal container `box`, shown
-/// as `box_path`, as paths below the box, the deepest first. The walk is
+/// The store roots in the tree `name` of the open directory `box`, shown as
+/// `box_path`, as paths below `box`, the deepest first. `box` is a removal
+/// container, or the parent of a tree that is deleted at its path. The walk is
 /// strict, so a walk that did not see every entry is an error. A removal
 /// container inside whose claim is held is a live removal that overlaps
 /// this one: TreeBusy.
 dstd::Expected<dstd::Vector<dstd::Path>, dstd::Error> roots_inside(
-    const dstd::Dir& box, dstd::PathView box_path) {
+    const dstd::Dir& box, dstd::PathView box_path, dstd::StringView name) {
     dstd::Vector<dstd::Path> found;
-    const auto top = box.lstat(REMOVAL_TREE);
+    const auto top = box.lstat(name);
     if (!top) {
         if (top.error().is(dstd::Condition::NotFound)) return found;
         return dstd::Unexpected<dstd::Error>(top.error());
     }
     // A file in place of the tree holds no root.
     if (top->kind != dstd::fs::FileKind::Directory) return found;
-    auto tree = box.open_dir_nofollow(REMOVAL_TREE);
+    auto tree = box.open_dir_nofollow(name);
     if (!tree) return dstd::Unexpected<dstd::Error>(tree.error());
-    const dstd::Path tree_path = box_path / REMOVAL_TREE;
-    const std::size_t cut = box_path.str().size() + 1;
+    const dstd::Path tree_path = box_path / name;
     dstd::Vector<dstd::Path> removals;
     auto walked = dstd::fs::walk_strict(
         *tree, tree_path.view(),
         [&](dstd::PathView path, dstd::fs::FileKind kind) {
             if (kind == dstd::fs::FileKind::Directory &&
                 internal::removed_tree_name(path.filename())) {
-                removals.emplace_back(path.str().substr(cut));
+                removals.emplace_back(
+                    dstd::internal::part_below(path, box_path));
             }
             if (kind != dstd::fs::FileKind::File ||
                 !names_root_file(path.filename())) {
                 return dstd::fs::WalkAction::Continue;
             }
-            const dstd::StringView root = path.parent().str().substr(cut);
+            const dstd::StringView root =
+                dstd::internal::part_below(path.parent(), box_path);
             for (const dstd::Path& seen : found) {
                 if (seen.str() == root) return dstd::fs::WalkAction::Continue;
             }
@@ -5203,17 +5534,17 @@ dstd::Expected<dstd::Vector<dstd::Path>, dstd::Error> roots_inside(
     return found;
 }
 
-/// Takes the lifecycle locks of `fixed` and of each root in the tree of the
-/// box in one take into `held`, and again while a walk under them finds a
+/// Takes the lifecycle locks of `fixed` and of each root in the tree `name` of
+/// the box in one take into `held`, and again while a walk under them finds a
 /// root more, so no lock is taken while another is held: `held` lets go of
 /// all it holds before each take. Each root is reached by descriptor from
 /// the box, and a root that left the box is not locked. `found` gets the
 /// roots as paths below the box, the deepest first.
 dstd::Expected<void, dstd::Error> lock_roots_inside(
-    const dstd::Dir& box, dstd::PathView box_path,
+    const dstd::Dir& box, dstd::PathView box_path, dstd::StringView name,
     dstd::Span<const RootLocks::Target> fixed, HeldLocks& held,
     dstd::Vector<dstd::Path>& found) {
-    auto walked = roots_inside(box, box_path);
+    auto walked = roots_inside(box, box_path, name);
     if (!walked) return dstd::Unexpected<dstd::Error>(walked.error());
     found = std::move(*walked);
     for (;;) {
@@ -5227,15 +5558,15 @@ dstd::Expected<void, dstd::Error> lock_roots_inside(
                 if (detail::path_is_gone(parent.error())) continue;
                 return dstd::Unexpected<dstd::Error>(parent.error());
             }
-            const dstd::String name = root_lock_name(root.view().filename());
+            const dstd::String lock = root_lock_name(root.view().filename());
             all.push_back(RootLocks::Target{
-                dstd::make_shared<const dstd::Dir>(std::move(*parent)), name,
-                box_path / up.str() / name});
+                dstd::make_shared<const dstd::Dir>(std::move(*parent)), lock,
+                box_path / up.str() / lock});
         }
         auto taken = RootLocks::take_at(std::move(all), true, nullptr, true);
         if (!taken) return dstd::Unexpected<dstd::Error>(taken.error());
         held.add(std::move(*taken));
-        auto again = roots_inside(box, box_path);
+        auto again = roots_inside(box, box_path, name);
         if (!again) return dstd::Unexpected<dstd::Error>(again.error());
         bool grew = false;
         for (dstd::Path& root : *again) {
@@ -5249,10 +5580,10 @@ dstd::Expected<void, dstd::Error> lock_roots_inside(
     }
 }
 
-/// Retires the roots `roots`, paths below the open removal container `box`
-/// shown as `box_path`, whose lifecycle locks the caller holds among
-/// `held`. Each root is reached by descriptor from the box, so no rename of
-/// an ancestor hides one. Every fence is taken first, in the order of the
+/// Retires the roots `roots`, paths below the open directory `box` of
+/// roots_inside() shown as `box_path`, whose lifecycle locks the caller holds
+/// among `held`. Each root is reached by descriptor from the box, so no rename
+/// of an ancestor hides one. Every fence is taken first, in the order of the
 /// paths, so a failure retires none; then each count moves and the handles
 /// of each root are marked retired, which cannot fail. Each fence joins
 /// `held`, which keeps it until the operation ends. A root that left the
@@ -5473,7 +5804,8 @@ dstd::Expected<bool, dstd::Error> internal::remove_container(
     // its take, after the delete and before the claim.
     HeldLocks held;
     dstd::Vector<dstd::Path> found;
-    auto locked = lock_roots_inside(*box, container, {}, held, found);
+    auto locked =
+        lock_roots_inside(*box, container, REMOVAL_TREE, {}, held, found);
     if (!locked) return dstd::Unexpected<dstd::Error>(locked.error());
     auto retired = retire_all(*box, container, found, held, keep);
     if (!retired) return dstd::Unexpected<dstd::Error>(retired.error());
@@ -5515,6 +5847,47 @@ void sweep_after(dstd::PathView tree) {
         DFTRACER_UTILS_LOG_WARN("store: sweep next to {}: {}", tree.str(),
                                 swept.error().message());
     }
+}
+
+/// The error of a removal that `cause` stopped, which stays TreeBusy.
+dstd::Error stopped_error(const dstd::Error& cause, dstd::String message) {
+    if (cause.is_code(PublishErrc::TreeBusy)) {
+        return dstd::Error(PublishErrc::TreeBusy, std::move(message));
+    }
+    return dstd::Error(dstd::Condition::Io, std::move(message));
+}
+
+/// Deletes the tree `name` of the open directory `parent`, shown as
+/// `parent_path`, at its path. `held` holds the locks of `fixed`, and lets go
+/// of all it holds before each take. A failure before a root is retired
+/// changes nothing. After a later one the tree keeps what the delete did not
+/// reach, and a next call goes on from there.
+template <class ParentMoved>
+dstd::Expected<void, dstd::Error> delete_at_path(
+    const dstd::Dir& parent, dstd::PathView parent_path, dstd::StringView name,
+    dstd::Span<const RootLocks::Target> fixed, ParentMoved parent_moved,
+    HeldLocks& held, dstd::Vector<dstd::SharedPtr<void>>& keep) {
+    const dstd::Path tree_path = parent_path / name;
+    dstd::Vector<dstd::Path> found;
+    auto done =
+        lock_roots_inside(parent, parent_path, name, fixed, held, found);
+    if (done && parent_moved()) {
+        done = dstd::Unexpected<dstd::Error>(busy_error(
+            tree_path, "an ancestor moved while the removal waited"));
+    }
+    if (done) {
+        fence_probe(internal::FencePoint::RootsLocked);
+        done = retire_all(parent, parent_path, found, held, keep);
+    }
+    if (done) {
+        TreeDelete removal(held, keep);
+        done = removal.remove(parent, name, tree_path);
+    }
+    held.release();
+    if (done) return {};
+    return dstd::Unexpected<dstd::Error>(stopped_error(
+        done.error(), dstd::fmt<"store: cannot remove {}: {}">(
+                          tree_path.str(), done.error().message())));
 }
 
 }  // namespace
@@ -5598,6 +5971,10 @@ dstd::Expected<void, dstd::Error> internal::remove_tree(
         sweep_after(tree_path);
         return {};
     }
+    if (detail::removes_in_place()) {
+        return delete_at_path(*parent, parent_path.view(), name, fixed,
+                              parent_moved, held, keep);
+    }
     auto made = make_removal_box(*parent, name);
     if (!made) {
         return dstd::Unexpected<dstd::Error>(
@@ -5628,26 +6005,22 @@ dstd::Expected<void, dstd::Error> internal::remove_tree(
     // Before any retire a failure puts the tree back while its path is
     // free; else the container stays for a later sweep.
     const auto put_back = [&](const dstd::Error& cause) {
-        const auto typed = [&](dstd::String message) {
-            if (cause.is_code(PublishErrc::TreeBusy)) {
-                return dstd::Error(PublishErrc::TreeBusy, std::move(message));
-            }
-            return dstd::Error(dstd::Condition::Io, std::move(message));
-        };
         auto back = box->dir.rename_no_replace(REMOVAL_TREE, *parent, name);
         if (back.has_value() && *back) {
             drop_box();
-            return typed(dstd::fmt<"store: cannot remove {}: {}">(
-                tree_path.str(), cause.message()));
+            return stopped_error(cause,
+                                 dstd::fmt<"store: cannot remove {}: {}">(
+                                     tree_path.str(), cause.message()));
         }
-        return typed(
+        return stopped_error(
+            cause,
             dstd::fmt<"store: cannot remove {}: {}; {} stays for a later "
                       "sweep">(tree_path.str(), cause.message(),
                                box_path.str()));
     };
     dstd::Vector<dstd::Path> found;
     auto locked = lock_roots_inside(
-        box->dir, box_path.view(),
+        box->dir, box_path.view(), REMOVAL_TREE,
         dstd::Span<const RootLocks::Target>(fixed.data(), fixed.size()), held,
         found);
     if (!locked) return dstd::Unexpected<dstd::Error>(put_back(locked.error()));

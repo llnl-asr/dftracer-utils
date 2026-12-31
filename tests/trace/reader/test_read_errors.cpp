@@ -91,8 +91,7 @@ struct IndexedFile {
     dstd::Result<dstd::String> read(const StreamConfig& config, Fault& fault) {
         Runtime rt(ExecutorConfig{.thread_count = 1,
                                   .io_backend_factory = &make_fault,
-                                  .io_backend_context = &fault},
-                   false);
+                                  .io_backend_context = &fault});
         trace::reader::internal::GzipReader reader(indexer);
         auto stream = dftu_utils_test::ok(reader.stream(config));
         dstd::String text;
@@ -125,8 +124,7 @@ struct IndexedFile {
             Fault fault{.fail_at = failed};
             Runtime rt(ExecutorConfig{.thread_count = 1,
                                       .io_backend_factory = &make_fault,
-                                      .io_backend_context = &fault},
-                       false);
+                                      .io_backend_context = &fault});
             trace::reader::internal::GzipReader reader(indexer);
             dstd::Result<dstd::String> first;
             dstd::Result<dstd::String> second;
@@ -486,8 +484,7 @@ TEST_SUITE("read errors") {
                 Fault fault{.fail_at = failed};
                 Runtime rt(ExecutorConfig{.thread_count = 1,
                                           .io_backend_factory = &make_fault,
-                                          .io_backend_context = &fault},
-                           false);
+                                          .io_backend_context = &fault});
                 dstd::String out;
                 int failures = 0;
                 auto body = [&]() -> coro::CoroTask<void> {
@@ -534,8 +531,7 @@ TEST_SUITE("read errors") {
                 Fault fault{.fail_at = failed};
                 Runtime rt(ExecutorConfig{.thread_count = 1,
                                           .io_backend_factory = &make_fault,
-                                          .io_backend_context = &fault},
-                           false);
+                                          .io_backend_context = &fault});
                 dstd::String message;
                 auto body = [&]() -> coro::CoroTask<void> {
                     auto members = fileio::compress::decode_gzip_members(

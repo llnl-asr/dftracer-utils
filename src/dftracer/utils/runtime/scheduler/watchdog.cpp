@@ -116,14 +116,6 @@ void Watchdog::set_warning_callback(WarningCallback callback) {
 
 void Watchdog::set_executor(TaskExecutor* executor) { executor_ = executor; }
 
-void Watchdog::set_global_timeout(std::chrono::milliseconds timeout) {
-    global_timeout_ = timeout;
-}
-
-void Watchdog::set_default_task_timeout(std::chrono::milliseconds timeout) {
-    default_task_timeout_ = timeout;
-}
-
 std::size_t Watchdog::active_task_count() const {
     std::lock_guard<std::mutex> lock(active_tasks_mutex_);
     return active_tasks_.size();

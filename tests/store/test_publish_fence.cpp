@@ -667,8 +667,8 @@ struct StoppedCloses {
     /// Starts a close that waits for the fence. It is number `nth` since
     /// pause_at().
     Close start_close(int nth = 1) {
-        auto runtime = dstd::make_unique<Runtime>(
-            ExecutorConfig{.thread_count = 2}, false);
+        auto runtime =
+            dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2});
         auto outcome = runtime->submit(store.close());
         CHECK(wait_seen(internal::FencePoint::LocalWait, nth));
         return Close{std::move(runtime), std::move(outcome)};

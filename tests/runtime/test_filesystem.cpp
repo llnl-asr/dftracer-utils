@@ -174,7 +174,7 @@ TEST_CASE("file system: find runs on a registered file system") {
     mounted.store.files["mem://bucket/a.pfw"] = "aaaa";
     mounted.store.files["mem://bucket/b.txt"] = "b";
     mounted.store.files["mem://bucket/sub/c.pfw"] = "cc";
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     dstd::Vector<FoundFile> found;
     dftu_utils_test::ok(rt.block_on(
         coro::with_scope([&](coro::Scope& scope) -> coro::CoroTask<void> {
@@ -222,7 +222,7 @@ TEST_CASE("file system: a file whose stat fails is found or ends the scan") {
 
 TEST_CASE("file system: read_file and write_file take short transfers") {
     Mounted mounted;
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     const dstd::String text = "more bytes than one transfer moves";
     auto body = [&]() -> coro::CoroTask<void> {
         auto written = co_await runtime::fs::write_file(
@@ -239,7 +239,7 @@ TEST_CASE("file system: read_file and write_file take short transfers") {
 
 TEST_CASE("file system: a missing file reports NotFound through the seam") {
     Mounted mounted;
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     auto body = [&]() -> coro::CoroTask<void> {
         auto read =
             co_await runtime::fs::read_file(dstd::PathView("mem://bucket/no"));
@@ -249,7 +249,7 @@ TEST_CASE("file system: a missing file reports NotFound through the seam") {
 }
 
 TEST_CASE("file system: an unknown scheme is an error everywhere") {
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     const dstd::PathView path("none://x");
     CHECK_FALSE(runtime::fs::file_system_for(path).has_value());
     auto body = [&]() -> coro::CoroTask<void> {
@@ -274,7 +274,7 @@ TEST_CASE("file system: a file:// path and a plain path are one local file") {
     REQUIRE(fd >= 0);
     ::close(fd);
     const dstd::String uri = dstd::fmt<"file://{}">(name);
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     auto body = [&]() -> coro::CoroTask<void> {
         auto written = co_await runtime::fs::write_file(dstd::PathView(uri),
                                                         "through the uri");
@@ -296,7 +296,7 @@ TEST_CASE(
     const dstd::Path file = root_dir / "file";
     const dstd::Path under_file_dir = file / "sub";
     const dstd::Path inner_dir = root_dir / "a";
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     auto body = [&]() -> coro::CoroTask<void> {
         auto missing = co_await runtime::fs::exists(dir);
         CHECK_FALSE(dftu_utils_test::ok(missing));

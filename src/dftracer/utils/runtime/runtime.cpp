@@ -25,7 +25,6 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
-#include <dftracer/utils/runtime/scheduler/watchdog.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
 #include <pthread.h>
 
@@ -100,33 +99,14 @@ void configure_memory_or_fatal() {
 Runtime::Runtime(std::size_t threads) : threads_(resolve_threads(threads)) {
     configure_memory_or_fatal();
     executor_ = start_executor(ExecutorConfig{}, threads_);
-    watchdog_ = dstd::make_unique<Watchdog>();
-    watchdog_->set_executor(executor_.get());
 }
 
-Runtime::Runtime(const ExecutorConfig& config, bool enable_watchdog)
+Runtime::Runtime(const ExecutorConfig& config)
     : threads_(resolve_threads(config.thread_count)),
       io_backend_(config.io_backend_type),
       io_batch_threshold_(config.io_batch_threshold) {
     configure_memory_or_fatal();
     executor_ = start_executor(config, threads_);
-    if (enable_watchdog) {
-        watchdog_ = dstd::make_unique<Watchdog>();
-        watchdog_->set_executor(executor_.get());
-    }
-}
-
-Runtime::Runtime(const ExecutorConfig& config,
-                 dstd::UniquePtr<Watchdog> watchdog)
-    : threads_(resolve_threads(config.thread_count)),
-      io_backend_(config.io_backend_type),
-      io_batch_threshold_(config.io_batch_threshold) {
-    configure_memory_or_fatal();
-    executor_ = start_executor(config, threads_);
-    watchdog_ = std::move(watchdog);
-    if (watchdog_) {
-        watchdog_->set_executor(executor_.get());
-    }
 }
 
 Runtime::~Runtime() { stop(); }
@@ -222,28 +202,6 @@ ExecutorProgress Runtime::progress() const { return executor_->progress(); }
 
 bool Runtime::is_responsive() const { return executor_->is_responsive(); }
 
-dstd::Result<void> Runtime::set_global_timeout(
-    std::chrono::milliseconds timeout) {
-    if (!watchdog_) {
-        return common::make_error(
-            common::ErrorCode::Pipeline,
-            "Cannot set timeout: Runtime created without watchdog");
-    }
-    watchdog_->set_global_timeout(timeout);
-    return {};
-}
-
-dstd::Result<void> Runtime::set_default_task_timeout(
-    std::chrono::milliseconds timeout) {
-    if (!watchdog_) {
-        return common::make_error(
-            common::ErrorCode::Pipeline,
-            "Cannot set timeout: Runtime created without watchdog");
-    }
-    watchdog_->set_default_task_timeout(timeout);
-    return {};
-}
-
 void Runtime::shutdown() {
     if (process_runtime_) {
         DFTRACER_UTILS_LOG_DEBUG(
@@ -285,7 +243,6 @@ void Runtime::configure(const RuntimeSettings& settings) {
 void Runtime::stop() {
     bool expected = false;
     if (!shutdown_called_.compare_exchange_strong(expected, true)) return;
-    if (watchdog_) watchdog_->stop();
     if (executor_) executor_->shutdown();
     std::lock_guard<std::mutex> lock(futures_mutex_);
     outstanding_futures_.clear();

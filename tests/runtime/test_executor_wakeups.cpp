@@ -235,8 +235,7 @@ TEST_SUITE("ExecutorWakeups") {
         static const char BYTE = 'x';
 
         Runtime rt(ExecutorConfig{.thread_count = WORKERS,
-                                  .io_backend_factory = &make_flush_only},
-                   false);
+                                  .io_backend_factory = &make_flush_only});
         REQUIRE(rt.executor()->io_backend().name() == "flush only");
         // A second worker would start the write in its idle flush.
         if (rt.threads() != WORKERS) {

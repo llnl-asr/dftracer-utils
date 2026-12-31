@@ -106,7 +106,7 @@ TEST_SUITE("Watchdog") {
 
 TEST_SUITE("ExecutorResponsiveness") {
     TEST_CASE("a long task that keeps resuming is not a deadlock") {
-        Runtime rt(one_thread(), false);
+        Runtime rt(one_thread());
         std::atomic<bool> stop{false};
         auto busy = [&]() -> coro::CoroTask<void> {
             while (!stop.load(std::memory_order_relaxed)) {
@@ -125,7 +125,7 @@ TEST_SUITE("ExecutorResponsiveness") {
     }
 
     TEST_CASE("a task that blocks its only thread is a deadlock") {
-        Runtime rt(one_thread(), false);
+        Runtime rt(one_thread());
         std::atomic<bool> stop{false};
         auto stuck = [&]() -> coro::CoroTask<void> {
             while (!stop.load(std::memory_order_relaxed)) {

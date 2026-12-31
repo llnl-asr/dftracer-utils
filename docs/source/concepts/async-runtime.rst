@@ -108,7 +108,7 @@ Runtime and Executor
 Two levels of "run this coroutine" exist, for different callers:
 
 - ``Runtime`` (``runtime/runtime.h``) is the lightweight entry point: an
-  ``Executor`` plus a ``Watchdog``, with no DAG or scheduler overhead. It is
+  ``Executor``, with no DAG or scheduler overhead. It is
   what the Python bindings and other callers use to run
   coroutines on a thread pool. Its worker count is elastic when configured
   with a ``min_workers`` floor below the ``thread_count`` cap, so a
@@ -120,7 +120,7 @@ Two levels of "run this coroutine" exist, for different callers:
 .. mermaid::
 
    graph TB
-       Runtime["Runtime<br/>(Executor + Watchdog)"]
+       Runtime["Runtime<br/>(Executor)"]
        Executor["Executor<br/>(thread pool, run queue)"]
        IoBackend["IoBackend<br/>(io_uring / kqueue / epoll)"]
        Runtime --> Executor

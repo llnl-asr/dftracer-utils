@@ -274,7 +274,7 @@ TEST_SUITE("DynamicWorkers") {
     }
 
     TEST_CASE("nested blocking regions keep every permit") {
-        Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+        Runtime rt(ExecutorConfig{.thread_count = 2});
         auto nested = []() -> coro::CoroTask<void> {
             {
                 coro::BlockingRegion outer;

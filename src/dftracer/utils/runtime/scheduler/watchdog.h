@@ -158,16 +158,6 @@ class Watchdog {
     void set_executor(TaskExecutor* executor);
 
     /**
-     * Set global timeout
-     */
-    void set_global_timeout(std::chrono::milliseconds timeout);
-
-    /**
-     * Set default task timeout
-     */
-    void set_default_task_timeout(std::chrono::milliseconds timeout);
-
-    /**
      * Check if watchdog is running
      */
     bool is_running() const { return running_.load(); }

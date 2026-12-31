@@ -74,9 +74,8 @@ void time_cases(const ThreadsConfig& config, const Cases& cases, Run run,
         }
         dftracer::utils::dstd::Vector<double> times;
         for (int rep = 0; rep < config.reps; ++rep) {
-            dftracer::utils::Runtime rt(
-                dftracer::utils::ExecutorConfig{.thread_count = config.threads},
-                false);
+            dftracer::utils::Runtime rt(dftracer::utils::ExecutorConfig{
+                .thread_count = config.threads});
             const auto start = dftracer::utils::dstd::steady_now();
             const auto result = run(item, rt);
             const std::chrono::duration<double, std::nano> took =

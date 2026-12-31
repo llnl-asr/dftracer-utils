@@ -31,8 +31,6 @@
 
 namespace dftracer::utils {
 
-class Watchdog;
-
 namespace detail {
 
 /// Reports a settled task that failed or stopped to @p exec and returns the
@@ -150,7 +148,7 @@ struct RuntimeSettings {
     unsigned io_batch_threshold = 0;
 };
 
-/// Lightweight wrapper around Executor + Watchdog for running coroutines
+/// Lightweight wrapper around Executor for running coroutines
 /// on a thread pool without Pipeline/Scheduler/DAG overhead.
 /// Intended for Python bindings and other non-DAG consumers.
 class Runtime {
@@ -160,8 +158,7 @@ class Runtime {
     /// requested count; e.g. set it to 1 for a single-threaded async loop when
     /// debugging). 0/unset means hardware_concurrency.
     explicit Runtime(std::size_t threads = 0);
-    explicit Runtime(const ExecutorConfig& config, bool enable_watchdog = true);
-    Runtime(const ExecutorConfig& config, dstd::UniquePtr<Watchdog> watchdog);
+    explicit Runtime(const ExecutorConfig& config);
     ~Runtime();
 
     Runtime(const Runtime&) = delete;
@@ -268,11 +265,6 @@ class Runtime {
     ExecutorProgress progress() const;
     bool is_responsive() const;
 
-    /// Both fail with Pipeline when the runtime was made without a watchdog.
-    dstd::Result<void> set_global_timeout(std::chrono::milliseconds timeout);
-    dstd::Result<void> set_default_task_timeout(
-        std::chrono::milliseconds timeout);
-
     /// Stops the executor. A no-op on the process runtime, which only the
     /// shutdown hooks stop.
     void shutdown();
@@ -284,7 +276,6 @@ class Runtime {
     std::size_t threads() const;
     std::size_t io_threads() const;
     TaskExecutor* executor() { return executor_.get(); }
-    Watchdog* watchdog() { return watchdog_.get(); }
 
    private:
     /// The calling thread runs chunks too and spawns at most threads() - 1
@@ -335,7 +326,6 @@ class Runtime {
     void stop();
 
     dstd::UniquePtr<TaskExecutor> executor_;
-    dstd::UniquePtr<Watchdog> watchdog_;
     std::atomic<std::size_t> threads_;
     runtime::io::IoBackendType io_backend_ = runtime::io::IoBackendType::Auto;
     unsigned io_batch_threshold_ = 0;

@@ -194,10 +194,8 @@ TEST_SUITE("PoolScheduling") {
         const std::size_t threads =
             2 * dstd::Thread::hardware_concurrency() + 64;
 #endif
-        Runtime rt(
-            ExecutorConfig{
-                .thread_count = threads, .min_workers = 1, .io_pool_size = 1},
-            false);
+        Runtime rt(ExecutorConfig{
+            .thread_count = threads, .min_workers = 1, .io_pool_size = 1});
         const std::size_t need = (threads + 1) *
                                  memory::detail::HEAP_FATAL_PAGES *
                                  memory::detail::HEAP_PAGE_SIZE;

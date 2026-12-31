@@ -90,7 +90,7 @@ TEST_SUITE("thread_start_failure") {
         ExecutorConfig config;
         config.thread_count = 4;
         config.min_workers = 1;
-        Runtime rt(config, false);
+        Runtime rt(config);
         auto* exec = static_cast<ThreadPoolExecutor*>(rt.executor());
         REQUIRE(exec->live_workers() == 1);
 

@@ -1257,7 +1257,7 @@ struct HeldWriter {
     HeldOptions options;
     dftu_utils_test::ScopedTestDir dir{"store_backpressure_held"};
     HeldDisk disk;
-    Runtime runtime{held_config(disk, options.threads), false};
+    Runtime runtime{held_config(disk, options.threads)};
     NamespaceSpec spec = put_spec("held", 0);
     ScopeKey scope = file_scope(scope_path(0));
     dstd::UniquePtr<engine::Writer> writer;
@@ -1623,7 +1623,7 @@ struct Caller {
     }
 
     dstd::UniquePtr<Runtime> runtime =
-        dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2}, false);
+        dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2});
 };
 
 /// A writer with one batch in a write that the disk holds.

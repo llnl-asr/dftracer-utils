@@ -348,18 +348,20 @@ bool long_enough(const Registry& r, const Done& d) {
     return static_cast<std::uint64_t>(d.wall_us) >= r.min_us;
 }
 
-// Writes the rows kept so far. The caller holds rows_mutex.
-void flush_csv(Registry& r) {
-    dstd::StringView text = r.csv_text;
-    while (!text.empty() && r.csv_errno == 0) {
-        const auto wrote = ::write(r.csv.get(), text.data(), text.size());
+// Returns 0 or the errno of the write that failed.
+int write_all(int fd, dstd::StringView text) {
+    while (!text.empty()) {
+        const auto wrote = ::write(fd, text.data(), text.size());
         if (wrote < 0 && errno == EINTR) continue;
-        if (wrote <= 0) {
-            r.csv_errno = wrote < 0 ? errno : EIO;
-            break;
-        }
+        if (wrote <= 0) return wrote < 0 ? errno : EIO;
         text.remove_prefix(static_cast<std::size_t>(wrote));
     }
+    return 0;
+}
+
+// Writes the rows kept so far. The caller holds rows_mutex.
+void flush_csv(Registry& r) {
+    if (r.csv_errno == 0) r.csv_errno = write_all(r.csv.get(), r.csv_text);
     r.csv_text.clear();
 }
 
@@ -372,9 +374,11 @@ void write_row(Registry& r, const Done& d, bool ended) {
         if (!r.names) return;
         name = label(d.resume_fn, *r.names);
     }
+    // Without the lock of stderr, which a forked child on macOS waits for.
     if (ended && r.mode == Mode::Trace)
-        std::fprintf(stderr, "[monitor] %s [%.3f ms]\n", name.c_str(),
-                     static_cast<double>(d.wall_us) / 1000.0);
+        (void)write_all(STDERR_FILENO,
+                        dstd::fmt<"[monitor] {} [{:.3f} ms]\n">(
+                            name, static_cast<double>(d.wall_us) / 1000.0));
     name = csv_field(std::move(name));
     const std::lock_guard<std::mutex> held(r.rows_mutex);
     if (!r.csv.valid()) return;

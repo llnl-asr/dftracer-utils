@@ -328,10 +328,14 @@ TEST_SUITE("trace::writer::TraceWriter") {
             REQUIRE(writer.write_raw(large));
             REQUIRE(cap_wait::until(
                 [&] { return root.live() < before + large.size() / 2; }));
-            const CapGuard cap(full_cap());
-            refused = writer.write_raw(small);
+            // What the failed member gives back late can leave room for a
+            // write.
+            REQUIRE(cap_wait::until([&] {
+                const CapGuard cap(full_cap());
+                refused = writer.write_raw(small);
+                return !refused;
+            }));
         }
-        REQUIRE(!refused);
         const auto later = writer.close();
         REQUIRE(!later);
         CHECK(refused.error().message() == later.error().message());

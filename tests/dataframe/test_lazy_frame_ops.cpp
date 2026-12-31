@@ -1721,6 +1721,26 @@ TEST_SUITE("lazy frame ops") {
                      .join(f, {"k"}, JoinHow::Left)
                      .with_row_index("i");
              }},
+            {"nest join on the right",
+             [](const LazyFrame& f) {
+                 return scan(make_base()).join(f, {"k"}, JoinHow::Nest, "all");
+             }},
+            {"nest join on the right, with_row_index",
+             [](const LazyFrame& f) {
+                 return scan(make_base())
+                     .join(f, {"k"}, JoinHow::Nest, "all")
+                     .with_row_index("i");
+             }},
+            {"nest join of a pivot, with_row_index",
+             [](const LazyFrame& f) {
+                 return f
+                     .join(scan(test_types::frame(
+                                    {"k", "p", "v"}, i64s({1, 1, 2}),
+                                    i64s({5, 6, 5}), i64s({10, 20, 30})))
+                               .to_dummies("p"),
+                           {"k"}, JoinHow::Nest, "all")
+                     .with_row_index("i");
+             }},
             {"semi join on the right",
              [](const LazyFrame& f) {
                  return scan(make_base()).join(f, {"k"}, JoinHow::Semi);
@@ -1764,10 +1784,13 @@ TEST_SUITE("lazy frame ops") {
                     if (budget > 0) plan = plan.memory_budget(budget);
                     const auto got =
                         default_runtime().submit(plan.collect(2)).get();
+                    if (!got.has_value() && !want.has_value()) {
+                        CHECK(got.error().code() == want.error().code());
+                        continue;
+                    }
                     if (!got.has_value() || !want.has_value()) {
-                        if (got.has_value() != want.has_value())
-                            CHECK_MESSAGE(false,
-                                          (got ? want : got).error().message());
+                        CHECK_MESSAGE(false,
+                                      (got ? want : got).error().message());
                         continue;
                     }
                     CHECK(dstd::to_strings(got->names) ==
@@ -1799,5 +1822,20 @@ TEST_SUITE("lazy frame ops") {
             CHECK(i64_col(others, "a") == dstd::Vector<I>{7, NI, NI});
             CHECK(i64_col(others, "k") == dstd::Vector<I>{9, 2, 1});
         }
+    }
+
+    TEST_CASE(
+        "a rename after a step that lists no column refuses a name twice") {
+        const LazyFrame plan = row_numbered(make_base());
+        const auto got =
+            default_runtime()
+                .submit(plan.rename_columns({"n"}, {"k"}).collect(1))
+                .get();
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().message().find("used by two columns") !=
+              dstd::String::npos);
+        const DataFrame swapped =
+            run(plan.rename_columns({"n", "k"}, {"k", "n"}).collect(1));
+        CHECK(i64_col(swapped, "k") == dstd::Vector<I>{10, 20});
     }
 }

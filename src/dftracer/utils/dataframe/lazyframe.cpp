@@ -583,6 +583,13 @@ class OverCursor : public PrefetchCursor {
     dstd::UniquePtr<Cursor> in_;
 };
 
+dstd::Result<dstd::Vector<dstd::String>> renamed_names(
+    dstd::Vector<dstd::String> in,
+    const dstd::HashMap<dstd::String, dstd::String>& map);
+dstd::Vector<dstd::String> renamed_names_or_same(
+    dstd::Vector<dstd::String> in,
+    const dstd::HashMap<dstd::String, dstd::String>& map);
+
 // A rename changes names only: the morsels pass through. The names a cursor
 // below it reports from its data (a group-by does) go through the rename too.
 class RenamedNamesCursor : public OverCursor {
@@ -598,23 +605,41 @@ class RenamedNamesCursor : public OverCursor {
         : OverCursor(std::move(in)), map_(std::move(map)) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        return in_->next(max_rows);
+        if (map_.empty()) return in_->next(max_rows);
+        return checked(max_rows);
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        return in_->try_next(max_rows, out);
+        if (!in_->try_next(max_rows, out)) return false;
+        check(out);
+        return true;
     }
 
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
         dstd::Optional<dstd::Vector<dstd::String>> names = in_->out_names();
         if (!names) return names;
         if (!all_.empty()) return all_;
-        for (dstd::String& n : *names)
-            if (auto it = map_.find(n); it != map_.end()) n = it->second;
-        return names;
+        return renamed_names_or_same(std::move(*names), map_);
     }
 
    private:
+    coro::CoroTask<MorselResult> checked(std::int64_t max_rows) {
+        auto pulling = in_->next(max_rows);
+        auto m = co_await std::move(pulling);
+        check(m);
+        co_return m;
+    }
+
+    // The builder cannot refuse two columns of one name that only the data
+    // names.
+    void check(MorselResult& m) const {
+        if (map_.empty() || !m) return;
+        auto names = in_->out_names();
+        if (!names) return;
+        if (auto renamed = renamed_names(std::move(*names), map_); !renamed)
+            m = renamed.error();
+    }
+
     dstd::Vector<dstd::String> all_;
     dstd::HashMap<dstd::String, dstd::String> map_;
 };
@@ -5726,12 +5751,18 @@ bool lists_no_column(const detail::PlanFlags& flags) {
     return flags.named && flags.schema == detail::SchemaState::Empty;
 }
 
+// The plan whose columns `op` gives, as columns or as the fields of a list.
+const LazyFrame* given_plan(const LazyOp& op) {
+    const auto* j = std::get_if<JoinOp>(&op.node);
+    return j && j->how == JoinHow::Nest ? &j->other : added_plan(op);
+}
+
 // Whether the plan `other` that `op` reads has to be collected before `op`
 // runs.
 bool must_collect_first(const LazyOp& op, const LazyFrame& other) {
     const detail::PlanFlags& flags = detail::PlanAccess::flags(other);
     return flags.names_columns || flags.should_run_first ||
-           (added_plan(op) && lists_no_column(flags));
+           (given_plan(op) && lists_no_column(flags));
 }
 
 // Whether `op` reads a plan that has to be collected first.
@@ -5746,9 +5777,9 @@ bool collects_operand(const LazyOp& op) {
 // reads, when `is_named` says so of its input.
 bool names_after(bool is_named, const LazyOp& op) {
     if (is_named || names_by_data(op)) return true;
-    const LazyFrame* added = added_plan(op);
-    if (!added) return false;
-    const detail::PlanFlags& flags = detail::PlanAccess::flags(*added);
+    const LazyFrame* given = given_plan(op);
+    if (!given) return false;
+    const detail::PlanFlags& flags = detail::PlanAccess::flags(*given);
     return flags.names_columns || lists_no_column(flags);
 }
 

@@ -320,6 +320,32 @@ TEST_SUITE("spill") {
             CHECK(mapped[0].string_at(i) == values[5000 + i]);
     }
 
+    TEST_CASE("the file of a few small parts is no larger than twice them") {
+        // macOS writes zeros to the disk where a file grows.
+        auto made = dftu_utils_test::ok(common::SpillFile::create());
+        const common::SpillFile& file = *made;
+        spill::PartFile parts(std::move(made));
+        dstd::Vector<Series> kept;
+        for (std::int64_t i = 0; i < 1500; ++i) {
+            const dstd::Vector<std::int64_t> values(16, i);
+            const Series part = Series::flat_i64(values.data(), 16);
+            auto mapped = dftu_utils_test::ok(parts.append({&part, 1}));
+            kept.push_back(std::move(mapped[0]));
+            struct stat info{};
+            REQUIRE(::fstat(file.place(0).part->file.native_handle(), &info) ==
+                    0);
+            REQUIRE(static_cast<std::uint64_t>(info.st_size) <=
+                    std::max<std::uint64_t>(64 << 10, 2 * file.size()));
+        }
+        CHECK(file.size() > (64 << 10));
+        for (std::int64_t i = 0; i < 1500; ++i) {
+            const auto* values =
+                kept[static_cast<std::size_t>(i)].data<std::int64_t>();
+            REQUIRE(values[0] == i);
+            REQUIRE(values[15] == i);
+        }
+    }
+
     TEST_CASE("a list column counts the bytes of its items") {
         // The items of a list live in its child, which the count reaches.
         dstd::Vector<dstd::String> items;

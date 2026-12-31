@@ -32,8 +32,8 @@ std::size_t cgroup_cpu_limit(const CgroupFs& fs = {});
 std::size_t cgroup_thread_room(const CgroupFs& fs = {});
 
 /// The number of new threads this process may still start, or
-/// UNLIMITED_THREADS. It reads the cgroup pids limit on each call. It cannot
-/// see RLIMIT_NPROC, which counts every thread of the user.
+/// UNLIMITED_THREADS. On Linux it reads the cgroup pids limit on each call. It
+/// cannot see RLIMIT_NPROC, which counts every thread of the user.
 std::size_t thread_room();
 
 /// Threads a runtime starts besides its workers and I/O threads: the monitor,
@@ -50,6 +50,14 @@ std::size_t default_worker_threads(std::size_t cpus, std::size_t room);
 /// still start: `workers` when the room is UNLIMITED_THREADS, else at most
 /// what fits beside the workers and the fixed threads, and at least 1.
 std::size_t default_io_threads(std::size_t workers, std::size_t room);
+
+namespace detail {
+
+/// The CPUs that the OS lets this process use, of the @p online ones: its
+/// affinity mask and the CPU quota of its cgroup (Linux) or job (Windows).
+std::size_t allowed_cpus(std::size_t online);
+
+}  // namespace detail
 
 }  // namespace dftracer::utils::common
 

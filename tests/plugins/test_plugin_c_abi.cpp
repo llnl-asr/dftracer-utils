@@ -487,7 +487,7 @@ TEST_CASE("C ABI: dftu_svc_trace write then read round-trips from C") {
     CHECK(read == static_cast<int>(N));
 }
 
-TEST_CASE("C ABI: dftu_io write/read round-trips from C") {
+TEST_CASE("C ABI: dftu_io pwrite/pread round-trips from C") {
     dftu_utils_test::TestEnvironment env(0);
     HostFixture fx;
     Ctx c;
@@ -500,17 +500,18 @@ TEST_CASE("C ABI: dftu_io write/read round-trips from C") {
     ::dftu_task* t = nullptr;
 
     // C has no coroutines, so the harness runs the C-created tasks one after
-    // the other: the fd from open flows into write/pread/close.
+    // the other: the fd from open flows into pwrite/pread/close.
     REQUIRE(dftu_test_io_open(c.get(), &host, path.c_str(), &fd, &t) >= 0);
     REQUIRE(run(t) == DFTU_OK);
     REQUIRE(fd >= 0);
-    REQUIRE(dftu_test_io_write(c.get(), &host, fd, data.data(),
-                               static_cast<std::uint64_t>(data.size()), &wn,
-                               &t) >= 0);
+    constexpr std::uint64_t OFFSET = 3;
+    REQUIRE(dftu_test_io_pwrite(c.get(), &host, fd, data.data(),
+                                static_cast<std::uint64_t>(data.size()), OFFSET,
+                                &wn, &t) >= 0);
     CHECK(run(t) == DFTU_OK);
     REQUIRE(dftu_test_io_pread(c.get(), &host, fd, buf,
-                               static_cast<std::uint64_t>(data.size()), 0, &rn,
-                               &t) >= 0);
+                               static_cast<std::uint64_t>(data.size()), OFFSET,
+                               &rn, &t) >= 0);
     CHECK(run(t) == DFTU_OK);
     REQUIRE(dftu_test_io_close(c.get(), &host, fd, &t) >= 0);
     CHECK(run(t) == DFTU_OK);
@@ -518,6 +519,9 @@ TEST_CASE("C ABI: dftu_io write/read round-trips from C") {
     CHECK(wn == static_cast<std::int64_t>(data.size()));
     CHECK(rn == static_cast<std::int64_t>(data.size()));
     CHECK(dstd::String(buf, data.size()) == data);
+    const auto whole = dstd::fs::read_file(path);
+    REQUIRE(whole.has_value());
+    CHECK((*whole == dstd::String(OFFSET, '\0') + data));
 }
 
 TEST_CASE("C ABI: dftu_io open of a missing file fails with NOT_FOUND") {

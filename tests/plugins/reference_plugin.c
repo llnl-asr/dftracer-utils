@@ -967,8 +967,9 @@ static dftu_status finalize_step(dftu_ctx* ctx, void* self, dftu_task** wait,
             static const char data[] = "reference-io";
             if (!io || fc->fd < 0) break;
             {
-                const dftu_status started = io->write(
-                    ctx, host->h, fc->fd, data, sizeof(data), &fc->io_wn, &t);
+                const dftu_status started =
+                    io->pwrite(ctx, host->h, fc->fd, data, sizeof(data), 0,
+                               &fc->io_wn, &t);
                 if (started < 0) return started;
             }
             return wait_for(fc, t, wait, n_wait);

@@ -42,6 +42,7 @@
 #include <dftracer/utils/plugins/host/port_hub.h>
 #include <dftracer/utils/plugins/task_abi.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/runtime/io/ops_posix.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/schema.h>

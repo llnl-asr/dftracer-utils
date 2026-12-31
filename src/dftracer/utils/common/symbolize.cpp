@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
-#include <cxxabi.h>
 #include <dftracer/utils/common/symbolize.h>
+#include <dftracer/utils/common/symbolize_internal.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dlfcn.h>
+#include <dftracer/utils/dstd/path.h>
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 
 namespace dftracer::utils::common {
 
@@ -92,25 +90,13 @@ dstd::String short_function(dstd::StringView full) {
 
 dstd::String symbolize_function(const void* fn) {
     if (fn == nullptr) return "?";
-    Dl_info info;
-    if (dladdr(fn, &info) != 0 && info.dli_sname != nullptr) {
-        int status = 0;
-        char* dem =
-            abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
-        dstd::String out = (status == 0 && dem != nullptr)
-                               ? short_function(dem)
-                               : short_function(info.dli_sname);
-        std::free(dem);
-        return out;
-    }
-    if (dladdr(fn, &info) != 0 && info.dli_fbase != nullptr) {
-        const char* mod = info.dli_fname ? info.dli_fname : "?";
-        if (const char* slash = std::strrchr(mod, '/')) mod = slash + 1;
-        const auto off = reinterpret_cast<const char*>(fn) -
-                         reinterpret_cast<const char*>(info.dli_fbase);
-        return dstd::fmt<"{}+0x{:x}">(mod, static_cast<std::uint64_t>(off));
-    }
-    return "?";
+    const detail::FoundSymbol found = detail::find_symbol(fn);
+    if (!found.name.empty()) return short_function(found.name);
+    if (!found.has_module) return "?";
+    const dstd::PathView module(found.module);
+    return dstd::fmt<"{}+0x{:x}">(
+        module.empty() ? dstd::StringView("?") : module.filename(),
+        found.offset);
 }
 
 }  // namespace dftracer::utils::common

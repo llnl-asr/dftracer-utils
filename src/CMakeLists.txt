@@ -195,6 +195,22 @@ set(DFTRACER_UTILS_COMMON_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/intern_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/timer.cpp)
 
+if(WIN32)
+  list(
+    APPEND
+    DFTRACER_UTILS_COMMON_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/cpu_limits_windows.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/filesystem_info_windows.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/symbolize_windows.cpp)
+else()
+  list(
+    APPEND
+    DFTRACER_UTILS_COMMON_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/cpu_limits_posix.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/filesystem_info_posix.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/symbolize_posix.cpp)
+endif()
+
 # -----------------------------------------
 # Coro library sources
 # -----------------------------------------
@@ -243,6 +259,14 @@ set(DFTRACER_UTILS_RUNTIME_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_backend_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_completion_thread.cpp
 )
+
+if(WIN32)
+  list(APPEND DFTRACER_UTILS_RUNTIME_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_ring_windows.cpp)
+else()
+  list(APPEND DFTRACER_UTILS_RUNTIME_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/ops_posix.cpp)
+endif()
 
 # Conditionally add io_uring backend sources
 if(DFTRACER_UTILS_HAVE_IO_URING)

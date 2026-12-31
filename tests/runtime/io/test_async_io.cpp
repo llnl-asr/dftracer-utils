@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
+#include <dftracer/utils/runtime/io/ops_posix.h>
 #include <dftracer/utils/runtime/io/socket.h>
 #include <dftracer/utils/runtime/io/thread_pool_backend.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>

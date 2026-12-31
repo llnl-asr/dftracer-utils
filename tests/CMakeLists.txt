@@ -836,6 +836,11 @@ set(TEST_CPP_SOURCES
     trace/index/test_prefilter.cpp
     trace/index/test_prefilter_fuzz.cpp
     )
+if(WIN32)
+  list(APPEND TEST_CPP_SOURCES
+    common/test_system_info_windows.cpp
+    runtime/io/test_io_ring_windows.cpp)
+endif()
 
 # Test-only syscall counter injected into the CLI tools by
 # trace/index/test_input_syscalls. It links none of our libraries.
@@ -1025,6 +1030,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
   if(bin_exec STREQUAL "runtime/test_executor_wakeups"
      OR bin_exec STREQUAL "runtime/test_io_op"
      OR bin_exec STREQUAL "runtime/test_io_thread_pool"
+     OR bin_exec STREQUAL "runtime/io/test_io_ring_windows"
      OR bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()

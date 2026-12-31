@@ -149,6 +149,7 @@ const void* task_ext_vtable();
 /// The dftu.svc.ports table of a fold's host.
 const void* ports_ext_vtable();
 const void* fs_ext_vtable();
+const void* io_ext_vtable();
 const void* fileio_ext_vtable();
 const void* json_ext_vtable();
 const void* yaml_ext_vtable();

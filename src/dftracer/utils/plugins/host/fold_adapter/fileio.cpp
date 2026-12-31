@@ -25,6 +25,7 @@
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/plugins/host/fold_adapter.h>
 #include <dftracer/utils/plugins/host/fold_adapter/ext.h>
+#include <dftracer/utils/plugins/host/fold_adapter/task_start.h>
 #include <dftracer/utils/plugins/task_abi.h>
 #include <dftracer/utils/runtime/runtime.h>
 
@@ -46,14 +47,6 @@ using ChunkGenerator = coro::AsyncGenerator<dstd::Result<dstd::ByteView>>;
 
 PluginFold& fold_of(void* h) { return *static_cast<PluginFold*>(h); }
 
-template <class Make>
-dftu_status start_task(::dftu_ctx* ctx, ::dftu_task** out, Make&& make) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "the task slot is NULL");
-    *out = plugins::make_abi_task(std::forward<Make>(make));
-    return DFTU_OK;
-}
-
 dstd::String op_message(dstd::StringView op, const dstd::Error& error) {
     return dstd::fmt<"{}: {}">(op, error.message());
 }
@@ -67,11 +60,6 @@ dftu_status fail_error(::dftu_ctx* ctx, dstd::StringView op,
 void fail_task(plugins::AbiTask* task, dstd::StringView op,
                const dstd::Error& error) {
     task->fail(common::to_status(error.condition()), op_message(op, error));
-}
-
-dftu_status invalid(::dftu_ctx* ctx, dstd::StringView op,
-                    dstd::StringView what) {
-    return host_fail(ctx, DFTU_E_INVALID, dstd::fmt<"{}: {}">(op, what));
 }
 
 coro::CoroTask<void> merge_shards_body(plugins::AbiTask* task,
@@ -148,7 +136,7 @@ template <class Call>
 dftu_status writer_start(::dftu_ctx* ctx, void* h, ::dftu_writer* w,
                          ::dftu_task** out, dstd::String op, Call call) {
     WriterHandle* writer = fold_of(h).find_handle<WriterHandle>(w);
-    if (writer == nullptr) return invalid(ctx, op, "the writer is not valid");
+    if (writer == nullptr) return refuse(ctx, op, "the writer is not valid");
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
         return writer_body(task, op, writer, call);
     });
@@ -188,7 +176,7 @@ dftu_status host_writer_close(::dftu_ctx* ctx, void* h, ::dftu_writer* w,
     PluginFold* fold = &fold_of(h);
     WriterHandle* writer = fold->find_handle<WriterHandle>(w);
     if (writer == nullptr)
-        return invalid(ctx, "writer_close", "the writer is not valid");
+        return refuse(ctx, "writer_close", "the writer is not valid");
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
         return writer_close_body(task, fold, writer);
     });
@@ -228,9 +216,9 @@ dftu_status host_lines_open(::dftu_ctx* ctx, void* h, const char* path,
                             std::uint64_t start_line, std::uint64_t end_line,
                             ::dftu_line_reader** out) {
     if (path == nullptr || out == nullptr)
-        return invalid(ctx, "lines_open", "path and out must be set");
+        return refuse(ctx, "lines_open", "path and out must be set");
     if (end_line != 0 && end_line < start_line)
-        return invalid(ctx, "lines_open", "end_line is before start_line");
+        return refuse(ctx, "lines_open", "end_line is before start_line");
     const dstd::Path file{dstd::StringView(path)};
     const dstd::Result<bool> gzip = has_gzip_magic(file);
     if (!gzip.has_value()) return fail_error(ctx, "lines_open", gzip.error());
@@ -292,9 +280,9 @@ dftu_status host_lines_next(::dftu_ctx* ctx, void* h, ::dftu_line_reader* r,
                             ::dftu_task** task) {
     LineReaderHandle* reader = fold_of(h).find_handle<LineReaderHandle>(r);
     if (reader == nullptr)
-        return invalid(ctx, "lines_next", "the reader is not valid");
+        return refuse(ctx, "lines_next", "the reader is not valid");
     if (out == nullptr)
-        return invalid(ctx, "lines_next", "the batch slot is NULL");
+        return refuse(ctx, "lines_next", "the batch slot is NULL");
     const std::uint32_t max = max_lines != 0 ? max_lines : DEFAULT_MAX_LINES;
     return start_task(ctx, task, [=](plugins::AbiTask* t) {
         return lines_next_body(t, reader, max, out);
@@ -309,7 +297,7 @@ dftu_status host_chunks_open(::dftu_ctx* ctx, void* h, const char* path,
                              std::uint64_t chunk_size,
                              ::dftu_chunk_reader** out) {
     if (path == nullptr || out == nullptr)
-        return invalid(ctx, "chunks_open", "path and out must be set");
+        return refuse(ctx, "chunks_open", "path and out must be set");
     const std::size_t size = chunk_size != 0
                                  ? static_cast<std::size_t>(chunk_size)
                                  : DEFAULT_CHUNK_SIZE;
@@ -345,9 +333,9 @@ dftu_status host_chunks_next(::dftu_ctx* ctx, void* h, ::dftu_chunk_reader* r,
                              dftu_bytes* out, ::dftu_task** task) {
     ChunkReaderHandle* reader = fold_of(h).find_handle<ChunkReaderHandle>(r);
     if (reader == nullptr)
-        return invalid(ctx, "chunks_next", "the reader is not valid");
+        return refuse(ctx, "chunks_next", "the reader is not valid");
     if (out == nullptr)
-        return invalid(ctx, "chunks_next", "the chunk slot is NULL");
+        return refuse(ctx, "chunks_next", "the chunk slot is NULL");
     return start_task(ctx, task, [=](plugins::AbiTask* t) {
         return chunks_next_body(t, reader, out);
     });
@@ -374,15 +362,15 @@ dftu_status host_gz_open(::dftu_ctx* ctx, void* h, const char* path,
                          const dftu_gz_options* opts, ::dftu_gz_writer** out,
                          ::dftu_task** task) {
     if (path == nullptr || out == nullptr)
-        return invalid(ctx, "gz_open", "path and out must be set");
+        return refuse(ctx, "gz_open", "path and out must be set");
     fileio::GzipWriterOptions options;
     if (opts != nullptr) {
         dftu_gz_options given{sizeof(dftu_gz_options), 0, 0, 0};
         if (opts->struct_size > sizeof(given) ||
             !common::copy_struct(&given, sizeof(given), opts, opts->struct_size,
                                  offsetof(dftu_gz_options, level)))
-            return invalid(ctx, "gz_open",
-                           "the options have a wrong struct_size");
+            return refuse(ctx, "gz_open",
+                          "the options have a wrong struct_size");
         if (given.level != 0) options.level = given.level;
         if (given.member_size != 0)
             options.member_size = static_cast<std::size_t>(given.member_size);
@@ -406,9 +394,9 @@ dftu_status host_gz_append(::dftu_ctx* ctx, void* h, ::dftu_gz_writer* w,
                            const void* data, std::uint64_t len) {
     GzHandle* g = fold_of(h).find_handle<GzHandle>(w);
     if (g == nullptr || !g->is_open)
-        return invalid(ctx, "gz_append", "the writer is not open");
+        return refuse(ctx, "gz_append", "the writer is not open");
     if (data == nullptr && len != 0)
-        return invalid(ctx, "gz_append", "data is NULL");
+        return refuse(ctx, "gz_append", "data is NULL");
     const dstd::StringView lines(static_cast<const char*>(data),
                                  static_cast<std::size_t>(len));
     const auto ran = default_runtime().block_on(coro::named(
@@ -438,9 +426,9 @@ dftu_status host_gz_close(::dftu_ctx* ctx, void* h, ::dftu_gz_writer* w,
     PluginFold* fold = &fold_of(h);
     GzHandle* g = fold->find_handle<GzHandle>(w);
     if (g == nullptr || !g->is_open)
-        return invalid(ctx, "gz_close", "the writer is not open");
+        return refuse(ctx, "gz_close", "the writer is not open");
     if (out == nullptr)
-        return invalid(ctx, "gz_close", "the summary slot is NULL");
+        return refuse(ctx, "gz_close", "the summary slot is NULL");
     return start_task(ctx, task, [=](plugins::AbiTask* t) {
         return gz_close_body(t, fold, g, out);
     });
@@ -451,7 +439,7 @@ dftu_status start_paths_task(::dftu_ctx* ctx, ::dftu_task** task,
                              dstd::StringView op, dstd::PathView in_path,
                              dstd::PathView out_path, Body body) {
     if (in_path.str().data() == nullptr || out_path.str().data() == nullptr)
-        return invalid(ctx, op, "the paths must be set");
+        return refuse(ctx, op, "the paths must be set");
     return start_task(ctx, task,
                       [=, in = dstd::Path(in_path), out = dstd::Path(out_path)](
                           plugins::AbiTask* t) mutable {
@@ -544,8 +532,8 @@ dftu_status stat_for(::dftu_ctx* ctx, dstd::StringView op, dstd::PathView path,
 // The file helpers check their arguments in one order: out, path, stat.
 dftu_status stat_args(::dftu_ctx* ctx, dstd::StringView op, const void* out,
                       dstd::PathView path) {
-    if (out == nullptr) return invalid(ctx, op, "out is NULL");
-    if (path.str().data() == nullptr) return invalid(ctx, op, "path is NULL");
+    if (out == nullptr) return refuse(ctx, op, "out is NULL");
+    if (path.str().data() == nullptr) return refuse(ctx, op, "path is NULL");
     common::InputFileStat st;
     return stat_for(ctx, op, path, &st);
 }

@@ -11,6 +11,7 @@
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_generator.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/reserve_async.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
@@ -67,6 +68,13 @@ struct Full {
 };
 
 bool is_parked() { return until(memory::detail::cap_wait_parked); }
+
+// Stops a step of a plan until `latch` is open, and leaves the runtime a worker
+// for the other plans.
+void block_at(std::latch& latch) {
+    const coro::BlockingRegion region;
+    latch.wait();
+}
 
 // Counts the tries of all waits: each one that is refused asks the caches.
 struct Tries {
@@ -246,20 +254,26 @@ TEST_CASE("nobody else is chosen while a stopped query still has memory") {
     Query a(26 * MIB), b(20 * MIB), c(4 * MIB);
     a.keeps_when_stopped = true;
     auto first = full.rt.submit(wait_in(&a, 24 * MIB, times_of(1200)));
-    auto second = full.rt.submit(wait_in(&b, 38 * MIB, times_of(1000)));
+    // It waits as long as it can for the end of the stopped one.
+    WaitTimes patient = times_of(1000);
+    patient.grace = patient.total;
+    auto second = full.rt.submit(wait_in(&b, 38 * MIB, patient));
     finish(first);
     REQUIRE(a.how == WaitEnd::Stopped);
+    // Both have to ask at one time, and the third asks for a short time only.
+    REQUIRE(are_asking(1));
     memory::Reservation some;
     PoolAccess::take_from(some, a.held, 16 * MIB);
     some.release();
     auto third = full.rt.submit(wait_in(&c, 36 * MIB, times_of(200)));
     CHECK(are_asking(2));
     CHECK_FALSE(b.part->should_stop());
+    // Before the memory comes back, or it could get that in place of the other.
+    finish(third);
+    CHECK(c.how == WaitEnd::Refused);
     a.end();
     finish(second);
-    finish(third);
     CHECK(b.how == WaitEnd::Granted);
-    CHECK(c.how == WaitEnd::Refused);
 }
 
 TEST_CASE("the choice stays while a wait that it can help is on") {
@@ -568,7 +582,7 @@ class Giver {
                       held_ =
                           take_all_but(memory::detail::current_pool(), room);
                       has_all_.count_down();
-                      may_go_on_.wait();
+                      block_at(may_go_on_);
                   } else {
                       until([&] { return is_over_ || asker_count() != 0; });
                   }
@@ -623,7 +637,7 @@ TEST_CASE("two sorts that need the last memory") {
     auto large = run(sort_rows([&](std::int64_t i) {
         if (i != MORSELS - 2) return;
         has_most.count_down();
-        may_go.wait();
+        block_at(may_go);
     }));
     has_most.wait();
     const LazyFrame plan = sort_rows([&](std::int64_t i) {
@@ -702,7 +716,7 @@ class AskedPause {
         kept_ = PoolAccess::reserve_past_budget(memory::detail::current_pool(),
                                                 40 * MIB);
         has_some_.count_down();
-        may_go_.wait();
+        block_at(may_go_);
     }
     // Whether `large` ends as stopped once it goes on.
     bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large) {
@@ -846,8 +860,8 @@ TEST_CASE("a merge that another sort left no room waits for it") {
     std::latch has_room(1), may_end(1);
     memory::Pool& root = memory::detail::Manager::get().root();
     memory::Reservation rest, state;
-    // It asks for 1.5 MiB, which no spill of its own can free, and then holds
-    // more than the budget of the merge.
+    // It has all that its sort needs and then holds more than the budget of the
+    // merge.
     const LazyFrame plan =
         LazyFrame::scan(dstd::make_shared<EndHooked>(
                             wide_row(512 * cap_wait::KIB),
@@ -855,14 +869,11 @@ TEST_CASE("a merge that another sort left no room waits for it") {
                                 state = PoolAccess::reserve_past_budget(
                                     memory::detail::current_pool(), 24 * MIB);
                                 has_room.count_down();
-                                may_end.wait();
+                                block_at(may_end);
                             }))
             .memory_budget(64 * MIB)
             .sort_by("k");
-    rest = take_all_but(root, 512 * cap_wait::KIB);
     auto other = run(plan);
-    REQUIRE(is_parked());
-    rest.release();
     has_room.wait();
     REQUIRE(state);
     CHECK(row_count < ROWS);

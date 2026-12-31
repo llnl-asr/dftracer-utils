@@ -1942,3 +1942,29 @@ TEST_CASE("asof with a side of no morsel follows its declared types") {
         }
     }
 }
+
+TEST_CASE("asof with an empty side of no declared type follows its morsel") {
+    const DataFrame parts[] = {
+        frame({"ts", "v"},
+              strs({dstd::String("10"), dstd::String("9"), dstd::String("2")})
+                  .as_json(),
+              i64s({I{0}, I{1}, I{2}}))};
+    const DataFrame none[] = {frame({"ts", "id"}, i64s({}), i64s({}))};
+    const auto open = [](const auto& frames) {
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(frames, 2));
+    };
+    const DataFrame eager[] = {dftu_utils_test::ok(dataframe::asof(
+        parts[0], none[0], "ts", {}, AsofDirection::Backward, dstd::nullopt))};
+    for (const std::uint64_t budget :
+         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        const DataFrame lazy[] = {dftu_utils_test::ok(
+            open(parts)
+                .memory_budget(budget)
+                .asof(open(none), "ts", {}, AsofDirection::Backward)
+                .collect()
+                .get())};
+        CHECK(row_numbers(lazy) == row_numbers(eager));
+    }
+}

@@ -309,10 +309,15 @@ class DoublesCursor final : public MapCursor<DoublesCursor> {
     Series like_ = Series::nulls(TypeId::Float64, 0);
 };
 
+struct Peeked {
+    dstd::Vector<DataType> types;  // none when there is no morsel
+    bool has_rows = false;
+};
+
 // Takes the next morsel of `in` that has rows, or the last one when none has,
-// and puts it back before the others. None when `in` gives no row.
-coro::CoroTask<dstd::Result<dstd::Vector<DataType>>> peek_types(
-    dstd::UniquePtr<Cursor>& in, std::int64_t max_rows) {
+// and puts it back before the others.
+coro::CoroTask<dstd::Result<Peeked>> peek_types(dstd::UniquePtr<Cursor>& in,
+                                                std::int64_t max_rows) {
     dstd::Optional<Morsel> first;
     while (in && (!first || first->rows == 0)) {
         auto task = in->next(max_rows);
@@ -322,14 +327,14 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataType>>> peek_types(
         else
             in.reset();
     }
-    dstd::Vector<DataType> types;
+    Peeked out;
     if (first) {
-        if (first->rows > 0)
-            for (const Series& c : first->columns)
-                types.push_back(c.data_type());
+        out.has_rows = first->rows > 0;
+        for (const Series& c : first->columns)
+            out.types.push_back(c.data_type());
         in = dstd::make_unique<ReplayCursor>(std::move(*first), std::move(in));
     }
-    co_return types;
+    co_return out;
 }
 
 // Reads the right side in sorted order, one morsel at a time, as Segs.
@@ -477,7 +482,8 @@ class OrderedJoin : public EndingCursor {
 
     // Sorts both sides. An asof join asks for the types of the rows first: the
     // keys that it compares as doubles have to come in the order of those. A
-    // right side of no row has the types that its plan declares.
+    // right side of no row has the types that its plan declares, and those of
+    // its morsel where the plan declares none.
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         dstd::Vector<std::size_t> left_keys = lay_.lby;
         left_keys.push_back(lay_.lt);
@@ -487,7 +493,8 @@ class OrderedJoin : public EndingCursor {
         dstd::UniquePtr<Cursor> right;
         bool is_sorted_by_plan = true;
         auto peeking = peek_types(left_, max_rows);
-        const auto left_types = co_await std::move(peeking).or_fail();
+        const Peeked left = co_await std::move(peeking).or_fail();
+        const dstd::Vector<DataType>& left_types = left.types;
         dstd::Vector<DataType> right_types;
         for (const Field& f : lay_.rfields) right_types.push_back(f.type);
         if (lay_.has_hi) {
@@ -495,7 +502,7 @@ class OrderedJoin : public EndingCursor {
             right_keys.push_back(lay_.rhi);
         } else {
             const auto meets = [&](std::size_t k) {
-                return !left_types.empty() &&
+                return left.has_rows &&
                        ops::asof_as_doubles(left_types[left_keys[k]],
                                             right_types[right_keys[k]]);
             };
@@ -509,13 +516,16 @@ class OrderedJoin : public EndingCursor {
                     with_row_numbers(*right_, free_name("[asof]row", rsch_)),
                     rsch_);
                 auto peeking_right = peek_types(right, max_rows);
-                auto told = co_await std::move(peeking_right).or_fail();
-                if (!told.empty()) right_types = std::move(told);
+                const Peeked told = co_await std::move(peeking_right).or_fail();
+                for (std::size_t c = 0;
+                     c < std::min(told.types.size(), right_types.size()); ++c)
+                    if (told.has_rows || right_types[c].id == TypeId::Unknown)
+                        right_types[c] = told.types[c];
                 for (std::size_t k = 0; k < doubles.size(); ++k)
                     doubles[k] = meets(k) ? 1 : 0;
             }
         }
-        if (!left_types.empty())
+        if (left.has_rows)
             if (auto met = check_key_types(left_types, right_types); !met)
                 co_return met.error();
         memory::detail::Scope scope{run_};

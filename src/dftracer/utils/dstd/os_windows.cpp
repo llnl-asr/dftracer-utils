@@ -232,6 +232,7 @@ int errno_from_windows(DWORD error) noexcept {
             return EBADF;
         case ERROR_BROKEN_PIPE:
         case ERROR_NO_DATA:
+        case ERROR_PIPE_NOT_CONNECTED:
             return EPIPE;
         case ERROR_OPERATION_ABORTED:
             return ECANCELED;
@@ -663,6 +664,15 @@ bool is_terminal(std::FILE* file) noexcept {
     // An old console shows color codes as text until it is told not to.
     return ::GetConsoleMode(console, &mode) &&
            ::SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+bool has_lost_reader(std::FILE* file) noexcept {
+    HANDLE handle = handle_of(::_fileno(file));
+    DWORD written = 0;
+    // An empty write puts nothing in a pipe, but fails when nobody can read it.
+    return ::GetFileType(handle) == FILE_TYPE_PIPE &&
+           !::WriteFile(handle, "", 0, &written, nullptr) &&
+           errno_from_windows(::GetLastError()) == EPIPE;
 }
 
 std::tm local_time(std::time_t time) noexcept {

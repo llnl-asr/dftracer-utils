@@ -445,7 +445,7 @@ void ExtentWriter::submit(PendingWrite* pending) {
 
 void ExtentWriter::on_write_done(runtime::io::IoOp& op) noexcept {
     auto* pending = static_cast<PendingWrite*>(op.context);
-    const ssize_t result = op.result;
+    const std::int64_t result = op.result;
     ExtentWriter* writer = pending->owner;
     if (result == -EINTR) {
         writer->submit(pending);

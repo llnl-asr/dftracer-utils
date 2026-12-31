@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/stat_posix.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -108,6 +110,12 @@ bool keeps_position(NativeHandle /*file*/) noexcept { return true; }
 
 bool is_terminal(std::FILE* file) noexcept {
     return ::isatty(::fileno(file)) != 0;
+}
+
+bool has_lost_reader(std::FILE* file) noexcept {
+    struct pollfd state{::fileno(file), POLLOUT, 0};
+    return ::poll(&state, 1, 0) > 0 &&
+           (state.revents & (POLLERR | POLLHUP)) != 0;
 }
 
 fs::FileStat make_file_stat(const struct stat& info) noexcept {

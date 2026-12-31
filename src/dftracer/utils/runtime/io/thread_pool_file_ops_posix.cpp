@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/rename.h>
+#include <dftracer/utils/dstd/stat_posix.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
 #include <dftracer/utils/runtime/io/socket_transfer.h>
 #include <dftracer/utils/runtime/io/system_types.h>

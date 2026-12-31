@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/rename.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
+#include <dftracer/utils/dstd/stat_posix.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>

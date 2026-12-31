@@ -10,7 +10,6 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <sys/stat.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -101,9 +100,11 @@ bool keeps_position(NativeHandle file) noexcept;
 /// True when what is written to @p file shows on a terminal.
 bool is_terminal(std::FILE* file) noexcept;
 
-std::tm local_time(std::time_t time) noexcept;
+/// True when @p file is a pipe or a socket whose other end is closed. A reader
+/// of a message pipe of Windows gets an empty message.
+bool has_lost_reader(std::FILE* file) noexcept;
 
-fs::FileStat make_file_stat(const struct stat& info) noexcept;
+std::tm local_time(std::time_t time) noexcept;
 
 /// A path as a syscall needs it, '\0'-terminated. A PathView promises no
 /// terminator, so short paths are copied into one stack buffer and long ones

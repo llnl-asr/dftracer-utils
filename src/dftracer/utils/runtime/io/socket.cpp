@@ -7,6 +7,7 @@
 #include <dftracer/utils/runtime/io/ops.h>
 #include <dftracer/utils/runtime/io/socket.h>
 #include <dftracer/utils/runtime/io/system_types.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <utility>
 
 namespace dftracer::utils::runtime::io {
@@ -41,6 +43,15 @@ dstd::Unexpected<dstd::Error> socket_error(int error, dstd::StringView what) {
     return dstd::Unexpected(dstd::internal::errno_error(error, what));
 }
 
+bool parse_ipv4(dstd::StringView text, struct in_addr& out) noexcept {
+    char name[INET_ADDRSTRLEN] = {};
+    if (text.size() >= sizeof(name) ||
+        text.find('\0') != dstd::StringView::npos)
+        return false;
+    text.copy(name, text.size());
+    return ::inet_pton(AF_INET, name, &out) == 1;
+}
+
 }  // namespace
 
 dstd::Result<dstd::ScopedSocket> listen_tcp(dstd::StringView address,
@@ -49,9 +60,7 @@ dstd::Result<dstd::ScopedSocket> listen_tcp(dstd::StringView address,
     struct sockaddr_in name{};
     name.sin_family = AF_INET;
     name.sin_port = htons(port);
-    if (address.find('\0') != dstd::StringView::npos ||
-        ::inet_pton(AF_INET, dstd::String(address).c_str(), &name.sin_addr) !=
-            1)
+    if (!parse_ipv4(address, name.sin_addr))
         return dstd::Unexpected(
             dstd::Error::from_format<"{} is not an IPv4 address">(
                 dstd::Condition::InvalidArgument, address));
@@ -138,6 +147,39 @@ coro::CoroTask<dstd::Result<void>> send_all(
             if (part.size == 0) ++first;
         }
     }
+}
+
+void interrupt(dstd::NativeSocket socket) noexcept {
+    ::shutdown(socket, SHUT_RDWR);
+}
+
+bool peer_has_closed(dstd::NativeSocket socket) noexcept {
+    char byte;
+    const ssize_t got = ::recv(socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+}
+
+dstd::Vector<dstd::String> machine_names(bool full) {
+    dstd::Vector<dstd::String> names;
+    char name[256] = {};
+    if (::gethostname(name, sizeof(name) - 1) != 0) return names;
+    const dstd::StringView own = name;
+    if (own.empty()) return names;
+    names.emplace_back(own);
+    names.emplace_back(own.substr(0, own.find('.')));
+    if (!full) return names;
+    struct addrinfo hints{};
+    hints.ai_flags = AI_CANONNAME;
+    struct addrinfo* found = nullptr;
+    if (::getaddrinfo(name, nullptr, &hints, &found) != 0) return names;
+    if (found->ai_canonname != nullptr) names.emplace_back(found->ai_canonname);
+    ::freeaddrinfo(found);
+    return names;
+}
+
+bool is_ipv4_address(dstd::StringView text) noexcept {
+    struct in_addr address;
+    return parse_ipv4(text, address);
 }
 
 }  // namespace dftracer::utils::runtime::io

@@ -233,7 +233,8 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
             });
 #endif
             auto on_connection =
-                [router_ptr](int client_fd) -> coro::CoroTask<void> {
+                [router_ptr](
+                    dstd::NativeSocket client_fd) -> coro::CoroTask<void> {
                 co_await handle_connection(client_fd, *router_ptr);
             };
             co_await listener.accept_loop(ctx, on_connection);

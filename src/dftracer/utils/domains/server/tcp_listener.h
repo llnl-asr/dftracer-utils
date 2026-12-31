@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scoped_socket.h>
 #include <dftracer/utils/dstd/string.h>
@@ -36,11 +37,11 @@ class TcpListener {
     /// Spawns handler(client_fd) for each accepted connection and closes the
     /// connection after it. This listener must outlive the join of `scope`.
     using ConnectionHandler =
-        dstd::Function<coro::CoroTask<void>(int client_fd)>;
+        dstd::Function<coro::CoroTask<void>(dstd::NativeSocket client_fd)>;
     coro::CoroTask<void> accept_loop(coro::Scope& scope,
                                      ConnectionHandler handler);
 
-    int fd() const { return listener_.get(); }
+    dstd::NativeSocket fd() const { return listener_.get(); }
     std::uint16_t port() const { return port_; }
 
    private:
@@ -55,7 +56,7 @@ class TcpListener {
     std::uint16_t port_;
     dstd::ScopedSocket listener_;
     std::mutex active_mu_;
-    dstd::HashSet<int> active_fds_;
+    dstd::HashSet<dstd::NativeSocket> active_fds_;
 };
 
 }  // namespace dftracer::utils::domains::server

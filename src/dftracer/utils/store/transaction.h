@@ -154,25 +154,6 @@ bool is_scope_clash(const dstd::Error& error);
 dstd::Expected<bool, dstd::Error> install_dir(dstd::PathView src,
                                               dstd::PathView dst);
 
-/// Replaces the live store directory `dst` with `src`. `src` moves into a
-/// private container next to `dst`. Under the root lifecycle lock of `dst`,
-/// with the new root's publish lock and the fence of `dst` held, the two
-/// roots swap in one step where the file system can, else `dst` moves into
-/// the container and the new root into place; a failed second rename moves
-/// the old root back, and both stay in the container when that fails too. A
-/// publish that waited on the old lock finds the new one, held until the swap
-/// is done, and a store open of `dst` waits on the lifecycle lock. A handle
-/// of the old `dst` then refuses to write. With no `dst`, the same as
-/// install_dir(). Unsupported on a file system without advisory locks. A
-/// refusal before the swap moves `src` back, or leaves it in the container
-/// that the error names; so does a failed second rename whose rollback put
-/// the old root back. After a swap every handle of the old root is retired
-/// and the old root is removed before the lifecycle lock is released. A
-/// final symlink in `dst` is followed, so the lock and the renames name one
-/// directory.
-dstd::Expected<void, dstd::Error> replace_dir(dstd::PathView src,
-                                              dstd::PathView dst);
-
 /// Retires the store directory `dir`: under its root lifecycle lock and then
 /// its fence (the process side first, which alone orders this process
 /// without flock), the root moves by descriptor into a private container
@@ -255,16 +236,11 @@ enum class FencePoint : std::uint8_t {
     /// install_dir() moved its tree next to the destination and has not
     /// renamed it into place yet.
     InstallStaged,
-    /// replace_dir() swapped the roots and still holds both locks.
-    Replaced,
     /// A fence of this process found the fence of its root held by another
     /// state of this process, and waits for it now.
     LocalWait,
     /// A close settled its hidden records and has not entered the fence.
     CloseSettled,
-    /// replace_dir() without an exchange moved the old root aside and has not
-    /// put the new one in place.
-    ReplaceMoved,
     /// Store::adopt holds both lifecycle locks and both fences.
     AdoptHeld,
     /// A record of only what shows nothing took the entries it records and
@@ -385,12 +361,9 @@ void set_fence_probe(void (*probe)(FencePoint point)) noexcept;
 /// reset with 0 when `times` is 0. ENOLCK reads as a full lock table, other
 /// values as no flock support.
 void set_lock_errno(int error, std::uint32_t times = 0) noexcept;
-/// replace_dir() finds no exchange of two directories and install_dir() no
-/// rename that refuses to replace, as on a file system that has neither.
-void set_no_exchange(bool simulated) noexcept;
-/// The next rename of replace_dir() that puts the new root in place after
-/// the old one moved aside fails.
-void fail_next_second_rename() noexcept;
+/// install_dir() finds no rename that refuses to replace, as on a file system
+/// that has none.
+void set_no_exclusive_rename(bool simulated) noexcept;
 /// The next retire of a root fails before it takes effect.
 void fail_next_retire_rename() noexcept;
 /// The next retire of the store root `root`, by its path or its identity,

@@ -57,21 +57,21 @@ What the locks order
    * - ``.publish.lock``, inside the store folder
      - Each change that readers see
    * - ``.<folder>.root.lock``, next to the store folder
-     - The calls that make, install, replace or adopt a store folder, and a forced index rebuild
+     - The calls that make, install, adopt or remove a store folder, and a forced index rebuild
 
 A change that readers see is one of these:
 
 - a publish, a drop, a fail or an erase
 - a ``flush`` or ``close`` that shows batches, or the record of a full extent
 - a pack or an adopt
-- the install or replace of a store folder
+- the removal of a store folder
 
 The process also decides inside the lock what the change touches, such as the generation of a new copy or which scopes a remove drops.
 So two processes never give one scope the same generation.
 A change never lands on a scope that another process changed after it was read.
 
-The second lock file is outside the folder, so a replace or a removal of the folder does not remove it.
-An open of a folder that a replace swaps waits until the new folder is in place.
+The second lock file is outside the folder, so a removal of the folder does not remove it.
+An open that has to make the folder waits until a removal of it ends.
 
 When a call fails
 -----------------
@@ -141,7 +141,7 @@ Write without file locks
 
 Set ``DFTRACER_UTILS_STORE_SINGLE_WRITER=1`` when only one process writes the store.
 The stores of this process that name one folder then share one lock, also when one names it through a symlink.
-An adopt and the replace of a store folder still fail with ``Unsupported``.
+An adopt still fails with ``Unsupported``.
 
 Check the locks of a cluster mount
 ----------------------------------

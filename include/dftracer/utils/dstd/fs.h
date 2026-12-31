@@ -84,10 +84,6 @@ Expected<void, Error> rename(PathView from, PathView to);
 /// Condition::Unsupported; there is no fallback. WebAssembly has no such step:
 /// there only two calls of this function never replace each other's file.
 Expected<bool, Error> rename_no_replace(PathView from, PathView to);
-/// Swaps the entries `a` and `b`, which both exist, in one step, so neither
-/// path is ever free. A kernel or file system that cannot do it is an error
-/// with Condition::Unsupported; there is no fallback.
-Expected<void, Error> rename_exchange(PathView a, PathView b);
 Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode);
 /// Copies a directory tree, a symlink as a symlink and a file with copy_file.
 /// from may also be a single file or symlink. With FailIfExists every entry

@@ -398,8 +398,7 @@ Index storage and indexing
        ``0`` makes such a publish fail with ``Unsupported``.
        The stores of this process that name one folder, also through a
        symlink, share one lock.
-       An adopt and the replace of a store folder fail with ``Unsupported``
-       also with ``1``.
+       An adopt fails with ``Unsupported`` also with ``1``.
        A lock that works on one host only, such as Lustre ``localflock`` or
        NFS ``local_lock=flock``, does not fail, so this setting cannot help
        there: writers on several hosts need ``flock`` that holds across the

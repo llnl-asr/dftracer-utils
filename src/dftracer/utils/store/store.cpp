@@ -251,13 +251,13 @@ dstd::Error no_flock_error(dstd::PathView dir, const dstd::Error& cause) {
 }
 
 /// The error of a change that needs advisory locks on a file system that has
-/// none: adopt and replace order two roots, which one process alone cannot.
+/// none: an adopt orders two roots, which one process alone cannot.
 dstd::Error needs_flock_error(dstd::PathView path, const dstd::Error& cause) {
     return dstd::Error::from_format<
-        "store: {} has no advisory locks ({}), and adopt and replace need "
-        "them also with {}=1">(
-        dstd::Condition::Unsupported, path.str(), cause.message(),
-        common::constants::store::STORE_SINGLE_WRITER_ENV);
+        "store: {} has no advisory locks ({}), and an adopt needs them "
+        "also with {}=1">(dstd::Condition::Unsupported, path.str(),
+                          cause.message(),
+                          common::constants::store::STORE_SINGLE_WRITER_ENV);
 }
 
 using dstd::fs::FileId;
@@ -337,25 +337,21 @@ struct PublishLock {
 
 /// The flock of the publish lock file of `dir`, held while the file stays
 /// open. Without flock support and with STORE_SINGLE_WRITER_ENV set, the file
-/// is open and holds no lock, unless `allow_unlocked` is false. With
-/// `pinned`, the open directory of the root, the lock is the file that
-/// directory names whatever its path names. With `held`, the locks this
-/// operation holds: a file among them is refused before each flock, which
-/// would wait for this process itself.
+/// is open and holds no lock, unless `allow_unlocked` is false. The lock is
+/// the file that `pinned`, the open directory of the root, names whatever its
+/// path names. A file among `held`, the locks this operation holds, is refused
+/// before each flock, which would wait for this process itself.
 dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
-    dstd::PathView dir, bool allow_unlocked = true,
-    const dstd::Dir* pinned = nullptr, const LockIds* held = nullptr,
-    LockWait wait = LockWait::Block) {
+    dstd::PathView dir, bool allow_unlocked, const dstd::Dir& pinned,
+    const LockIds& held, LockWait wait = LockWait::Block) {
     const dstd::StringView name =
         common::constants::store::STORE_PUBLISH_LOCK_NAME;
     const dstd::Path path = dir / name;
     const auto open_lock = [&]() -> dstd::Expected<dstd::File, dstd::Error> {
-        const dstd::OpenOptions options{.access = dstd::Access::ReadWrite,
-                                        .creation = dstd::Creation::IfNeeded};
-        if (pinned == nullptr) return dstd::File::open(path, options);
-        return pinned->open_file(name, options);
+        return pinned.open_file(
+            name, dstd::OpenOptions{.access = dstd::Access::ReadWrite,
+                                    .creation = dstd::Creation::IfNeeded});
     };
-    const LockIds none;
     for (;;) {
         auto opened = open_lock();
         if (!opened) {
@@ -368,7 +364,7 @@ dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
                         : dstd::Condition::Io,
                     path.str(), opened.error().message()));
         }
-        const auto mine = (held != nullptr ? *held : none).identify(*opened);
+        const auto mine = held.identify(*opened);
         if (!mine) return dstd::Unexpected<dstd::Error>(mine.error());
         if (mine->held) {
             return dstd::Unexpected<dstd::Error>(
@@ -395,10 +391,9 @@ dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
                     locked.error().message(),
                     common::constants::store::STORE_SINGLE_WRITER_ENV));
         }
-        // A replaced directory leaves this lock on a file that the path no
-        // longer names, which no later process locks.
-        const auto named =
-            pinned != nullptr ? pinned->stat(name) : dstd::fs::stat(path);
+        // A removal unlinks the lock file, and no later process locks a file
+        // that the root no longer names.
+        const auto named = pinned.stat(name);
         if (named && named->id == mine->id) {
             return PublishLock{std::move(*opened), mine->id};
         }
@@ -577,8 +572,8 @@ class LocalHold {
 };
 
 /// The root lifecycle lock file of the root `dir`: `.<name>.root.lock` in
-/// the parent of the root after symlinks, never inside the root, so no swap
-/// or delete of the root removes it.
+/// the parent of the root after symlinks, never inside the root, so no
+/// rename or delete of the root removes it.
 dstd::Path root_lock_path(dstd::PathView dir) {
     auto resolved = dstd::fs::weakly_canonical(dir);
     const dstd::Path root =
@@ -646,7 +641,7 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void unlock_lifecycle(
 }
 
 /// The lifecycle locks of a set of roots, held until release. They order
-/// root create, install, replace, adopt and removal; a root's fence is
+/// root create, install, adopt and removal; a root's fence is
 /// always taken after them. A lock file named by an open directory is the
 /// same file at a later take of the same target whatever an ancestor
 /// rename does. Released on the thread that took them.
@@ -1625,8 +1620,8 @@ class TreeDelete {
             if (single_writer() && !held_.holds_local(identity)) {
                 held_.add(dstd::make_unique<LocalHold>(identity));
             }
-            auto fence = take_publish_lock(shown, true, &sub, &held_.ids(),
-                                           LockWait::Try);
+            auto fence =
+                take_publish_lock(shown, true, sub, held_.ids(), LockWait::Try);
             if (!fence) return dstd::Unexpected<dstd::Error>(fence.error());
             count_change(held_.add(std::move(*fence), identity)).discard();
         }
@@ -2240,9 +2235,9 @@ Store::State::enter_fence(State& state) {
             co_return std::move(fence);
         }
         fence.release();
-        // The lifecycle lock comes after the fence is let go, and a replace
-        // or a removal under it has ended: either the root is back at its
-        // path, or the retire path removed it.
+        // The lifecycle lock comes after the fence is let go, and a removal
+        // under it has ended: either the root is back at its path, or the
+        // retire path removed it.
         auto checked = state.recheck_root(unlinked);
         if (!checked) co_return dstd::Unexpected<dstd::Error>(checked.error());
         reopen = true;
@@ -2619,7 +2614,7 @@ Store::State::get_or_open(dstd::PathView dir) {
     // The stat of the check runs outside the registry lock.
     if (known && !known->forked() && known->is_current()) return known;
     // The root is made, and its identity read and registered, under its
-    // lifecycle lock, so a later replace or removal finds the state to retire.
+    // lifecycle lock, so a later removal finds the state to retire.
     // The holder of that lock may wait for a task of the pool, so the wait
     // gives its run slot to a stand-in worker.
     const dstd::PathView roots[] = {key.view()};
@@ -2630,7 +2625,7 @@ Store::State::get_or_open(dstd::PathView dir) {
     bool made_now = false;
     if (!locks) {
         // A reader of a root in a directory it cannot write takes no lock;
-        // it never writes, so no change of its is cut by a replace.
+        // it never writes, so no change of its is cut by a removal.
         if (dstd::is_out_of_resources(locks.error()))
             return dstd::Unexpected<dstd::Error>(locks.error());
         const auto there = dstd::fs::is_directory(key.view());
@@ -2715,7 +2710,7 @@ Store::State::writer_for_use() {
         if (writer) return writer;
     }
     // A new writer makes its files under the lifecycle lock, in the pinned
-    // root by its descriptor, so no replace or removal moves the root
+    // root by its descriptor, so no removal moves the root
     // between the check and the create. The state mutex comes after it.
     coro::BlockingRegion blocking;
     // An open store makes no folder: a parent that is gone is NotFound.
@@ -4488,9 +4483,6 @@ void Store::State::close_all_at_exit() {
 
 namespace {
 
-dstd::Expected<dstd::TempDir, dstd::Error> container_next_to(
-    dstd::PathView dst, dstd::StringView tag);
-
 /// A claimed removal container in `parent` for the tree `tree_name`, which
 /// sweep_removed() of that tree owns once its claim goes.
 dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
@@ -4557,10 +4549,8 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
     dstd::Vector<dstd::SharedPtr<void>> keep;
     {
         coro::BlockingRegion blocking;
-        // Both lifecycle locks, in the order of their paths: no replace,
-        // install, removal or other adopt of either root runs until the move
-        // is done, and a source between the two renames of a replacement is
-        // waited for.
+        // Both lifecycle locks, in the order of their paths: no install,
+        // removal or other adopt of either root runs until the move is done.
         const dstd::PathView roots[] = {from_key.view(), key.view()};
         auto locks = RootLocks::take(roots, false);
         if (!locks) return dstd::Unexpected<dstd::Error>(locks.error());
@@ -4656,14 +4646,14 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
         const PinnedRoot& one = from_first ? *from : *into;
         const PinnedRoot& other = from_first ? *into : *from;
         auto first_lock =
-            take_publish_lock(one.path.view(), false, &one.dir, &held.ids());
+            take_publish_lock(one.path.view(), false, one.dir, held.ids());
         if (!first_lock) {
             return dstd::Unexpected<dstd::Error>(first_lock.error());
         }
         const dstd::File& first =
             held.add(std::move(*first_lock), one.identity());
-        auto second_lock = take_publish_lock(other.path.view(), false,
-                                             &other.dir, &held.ids());
+        auto second_lock =
+            take_publish_lock(other.path.view(), false, other.dir, held.ids());
         if (!second_lock) {
             return dstd::Unexpected<dstd::Error>(second_lock.error());
         }
@@ -4920,19 +4910,18 @@ internal::StoreAccess::copy_scopes(Store& store, const Snapshot& from,
 namespace {
 
 #if DFTRACER_UTILS_TEST_PROBES
-std::atomic<bool> g_no_exchange{false};
-std::atomic<bool> g_fail_second_rename{false};
+std::atomic<bool> g_no_exclusive_rename{false};
 #endif
 
-/// A private container next to `dst` for a staged or retired root: a
+/// A private container next to `dst` for a staged root: a
 /// directory this call made with a name no other call or host picks. Only
 /// the container is removed, never a path another builder owns.
 dstd::Expected<dstd::TempDir, dstd::Error> container_next_to(
-    dstd::PathView dst, dstd::StringView tag) {
+    dstd::PathView dst) {
     const dstd::PathView parent = dst.parent();
     const dstd::Path in = parent.empty() ? dstd::Path(".") : dstd::Path(parent);
     dstd::fs::create_directories(in.view()).discard();
-    auto made = dstd::TempDir::create(dstd::fmt<".{}.{}.">(dst.filename(), tag),
+    auto made = dstd::TempDir::create(dstd::fmt<".{}.install.">(dst.filename()),
                                       in.view());
     if (!made) {
         return dstd::Unexpected<dstd::Error>(
@@ -4961,9 +4950,8 @@ dstd::Expected<void, dstd::Error> move_tree(dstd::PathView src,
     return {};
 }
 
-/// The error of an install or a replace that did not put the tree `staged`
-/// in place: the tree goes back to `src`, or the container stays and the
-/// error names it.
+/// The error of an install that did not put the tree `staged` in place: the
+/// tree goes back to `src`, or the container stays and the error names it.
 dstd::Error give_back(dstd::PathView staged, dstd::PathView src,
                       dstd::TempDir& container, const dstd::Error& error) {
     if (dstd::fs::rename(staged, src)) return error;
@@ -4990,11 +4978,10 @@ struct StagedTree {
 };
 
 dstd::Expected<StagedTree, dstd::Error> stage_tree(dstd::PathView src,
-                                                   dstd::PathView dst_dir,
-                                                   dstd::StringView tag) {
+                                                   dstd::PathView dst_dir) {
     auto dst = resolve_root(dst_dir);
     if (!dst) return dstd::Unexpected<dstd::Error>(dst.error());
-    auto container = container_next_to(dst->view(), tag);
+    auto container = container_next_to(dst->view());
     if (!container) return dstd::Unexpected<dstd::Error>(container.error());
     dstd::Path tree = container->path() / "root";
     auto moved = move_tree(src, tree.view());
@@ -5008,7 +4995,7 @@ dstd::Expected<StagedTree, dstd::Error> stage_tree(dstd::PathView src,
 dstd::Expected<bool, dstd::Error> rename_exclusive(dstd::PathView from,
                                                    dstd::PathView to) {
 #if DFTRACER_UTILS_TEST_PROBES
-    if (g_no_exchange.load()) {
+    if (g_no_exclusive_rename.load()) {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error(dstd::Condition::Unsupported, "rename: simulated"));
     }
@@ -5034,36 +5021,12 @@ dstd::Expected<bool, dstd::Error> rename_into_place(dstd::PathView from,
     return true;
 }
 
-/// The rename that puts the new root in place after the old one moved aside.
-dstd::Expected<void, dstd::Error> rename_second(dstd::PathView from,
-                                                dstd::PathView to) {
-#if DFTRACER_UTILS_TEST_PROBES
-    if (g_fail_second_rename.exchange(false)) {
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error(dstd::Condition::Io, "rename: simulated"));
-    }
-#endif
-    return dstd::fs::rename(from, to);
-}
-
-/// Swaps the roots `staged` and `dst` in one step, or reports Unsupported.
-dstd::Expected<void, dstd::Error> exchange_roots(dstd::PathView staged,
-                                                 dstd::PathView dst) {
-#if DFTRACER_UTILS_TEST_PROBES
-    if (g_no_exchange.load()) {
-        return dstd::Unexpected<dstd::Error>(
-            dstd::Error(dstd::Condition::Unsupported, "exchange: simulated"));
-    }
-#endif
-    return dstd::fs::rename_exchange(staged, dst);
-}
-
 }  // namespace
 
 dstd::Expected<bool, dstd::Error> internal::install_dir(
     dstd::PathView src, dstd::PathView dst_dir) {
     coro::BlockingRegion blocking;
-    auto staged = stage_tree(src, dst_dir, "install");
+    auto staged = stage_tree(src, dst_dir);
     if (!staged) return dstd::Unexpected<dstd::Error>(staged.error());
     const dstd::PathView dst = staged->dst.view();
     fence_probe(FencePoint::InstallStaged);
@@ -5079,130 +5042,6 @@ dstd::Expected<bool, dstd::Error> internal::install_dir(
     }
     // A loser's tree goes with its container.
     return *installed;
-}
-
-dstd::Expected<void, dstd::Error> internal::replace_dir(
-    dstd::PathView src, dstd::PathView dst_dir) {
-    coro::BlockingRegion blocking;
-    // Declared before the locks, so a retired state closes after them.
-    dstd::Vector<dstd::SharedPtr<void>> keep;
-    auto prepared = stage_tree(src, dst_dir, "replace");
-    if (!prepared) return dstd::Unexpected<dstd::Error>(prepared.error());
-    const dstd::PathView dst = prepared->dst.view();
-    const dstd::Path& staged = prepared->tree;
-    dstd::TempDir& container = prepared->container;
-    // Until the swap, a refusal gives the tree back to `src`.
-    const auto refuse = [&](const dstd::Error& error) {
-        return prepared->refuse(error);
-    };
-    const dstd::PathView roots[] = {dst};
-    auto locks = RootLocks::take(roots, false);
-    if (!locks) return refuse(locks.error());
-    // The removal box of the old root, claimed until every lock below goes.
-    dstd::Optional<RemovalBox> box;
-    // Every lock of the replace, each with its handle, until it ends.
-    HeldLocks held;
-    held.add(std::move(*locks));
-    const auto present = dstd::fs::stat(dst);
-    if (!present.has_value() && !detail::path_is_gone(present.error())) {
-        return refuse(present.error());
-    }
-    if (!present.has_value()) {
-        auto installed = rename_into_place(staged.view(), dst);
-        if (!installed.has_value()) return refuse(installed.error());
-        if (*installed) return {};
-        return refuse(dstd::Error::from_format<
-                      "store: {} appeared while {} was installed there">(
-            dstd::Condition::Io, dst.str(), src.str()));
-    }
-    const RootIdentity old_identity = present->id;
-    // The process side of the old root's fence, before any flock, as every
-    // fence orders the two.
-    held.add(dstd::make_unique<LocalHold>(old_identity));
-    // The lock of the new root is held before the swap: a publish that finds
-    // it waits until the swap is done.
-    const auto fresh_id = dstd::fs::stat(staged.view());
-    if (!fresh_id) return refuse(fresh_id.error());
-    auto fresh_lock =
-        take_publish_lock(staged.view(), false, nullptr, &held.ids());
-    if (!fresh_lock) return refuse(fresh_lock.error());
-    const dstd::File& fresh = held.add(std::move(*fresh_lock), fresh_id->id);
-    auto old_lock = take_publish_lock(dst, false, nullptr, &held.ids());
-    if (!old_lock) return refuse(old_lock.error());
-    const dstd::File& old = held.add(std::move(*old_lock), old_identity);
-    const std::uint64_t locked_ns = dstd::steady_now_ns();
-    // Each handle with a cached view of either root reads it again.
-    count_change(old).discard();
-    count_change(fresh).discard();
-    auto swapped = exchange_roots(staged.view(), dst);
-    if (!swapped && !swapped.error().is(dstd::Condition::Unsupported)) {
-        return refuse(swapped.error());
-    }
-    // Where the old root is after the swap.
-    dstd::Path retired = staged;
-    if (!swapped) {
-        // Two renames. The path is free between them, and every creator of
-        // it waits on the lifecycle lock this call holds.
-        retired = container.path() / "old";
-        if (auto aside = dstd::fs::rename(dst, retired.view()); !aside) {
-            return refuse(
-                dstd::Error::from_format<"store: cannot move {} aside: {}">(
-                    dstd::Condition::Io, dst.str(), aside.error().message()));
-        }
-        fence_probe(FencePoint::ReplaceMoved);
-        if (auto placed = rename_second(staged.view(), dst); !placed) {
-            auto back = dstd::fs::rename(retired.view(), dst);
-            if (!back) {
-                // Neither root is in place: keep both where they are.
-                const dstd::Path kept = container.release();
-                return dstd::Unexpected<dstd::Error>(
-                    dstd::Error::from_format<
-                        "store: cannot move {} to {} ({}) nor the old root "
-                        "back ({}); both roots are in {}">(
-                        dstd::Condition::Io, staged.str(), dst.str(),
-                        placed.error().message(), back.error().message(),
-                        kept.str()));
-            }
-            // The old root is back and keeps its handles; the new tree goes
-            // back to the caller.
-            return refuse(
-                dstd::Error::from_format<"store: cannot move {} to {}: {}">(
-                    dstd::Condition::Io, staged.str(), dst.str(),
-                    placed.error().message()));
-        }
-    }
-    // The old root is out of every path: its handles are retired, and it is
-    // removed before the lifecycle lock goes, so a handle that rechecks under
-    // that lock finds it gone.
-    StoreAccess::mark_retired(old_identity, keep);
-    // It moves into a removal box, which a delete that stops leaves to a
-    // sweep; else it goes with the container.
-    auto up = dstd::Dir::open(dst.parent());
-    if (up) {
-        auto made = make_removal_box(*up, dst.filename());
-        if (made) box.emplace(std::move(*made));
-    }
-    if (box) {
-        const dstd::Path in_box = dst.parent() / box->name / REMOVAL_TREE;
-        if (!dstd::fs::rename(retired.view(), in_box.view())) {
-            box->dir.unlink(REMOVAL_CLAIM).discard();
-            up->remove_dir(box->name).discard();
-            box.reset();
-        }
-    }
-    fence_probe(FencePoint::Replaced);
-    log_fence_hold(dst, "replace", dstd::steady_now_ns() - locked_ns);
-    // The old root goes by the delete, which takes the lock of each store in
-    // it; a container it cannot remove stays. Both fences stay held until it
-    // ends.
-    if (box) {
-        delete_or_log(*up, box->name, dst.parent() / box->name, held, keep);
-    } else {
-        const dstd::Path kept = container.release();
-        if (up) delete_or_log(*up, kept.view().filename(), kept, held, keep);
-    }
-    held.release();
-    return {};
 }
 
 namespace {
@@ -5239,7 +5078,7 @@ dstd::Expected<bool, dstd::Error> retire_locked(
         // another process is cut in half, and without flock the process side
         // alone orders this process.
         held.add(dstd::make_unique<LocalHold>(pin->identity()));
-        auto fence = take_publish_lock(root, true, &pin->dir, &held.ids());
+        auto fence = take_publish_lock(root, true, pin->dir, held.ids());
         if (!fence) {
             drop_box();
             return dstd::Unexpected<dstd::Error>(fence.error());
@@ -5455,7 +5294,7 @@ dstd::Expected<void, dstd::Error> retire_all(
         }
         // The process side first, as every fence takes them.
         held.add(dstd::make_unique<LocalHold>(identity));
-        auto fence = take_publish_lock(shown.view(), true, &*dir, &held.ids());
+        auto fence = take_publish_lock(shown.view(), true, *dir, held.ids());
         if (!fence) return dstd::Unexpected<dstd::Error>(fence.error());
         fenced.push_back(
             Retiring{identity, &held.add(std::move(*fence), identity)});
@@ -5934,12 +5773,8 @@ void internal::set_lock_errno(int error, std::uint32_t times) noexcept {
     g_lock_errno.store(error);
 }
 
-void internal::set_no_exchange(bool simulated) noexcept {
-    g_no_exchange.store(simulated);
-}
-
-void internal::fail_next_second_rename() noexcept {
-    g_fail_second_rename.store(true);
+void internal::set_no_exclusive_rename(bool simulated) noexcept {
+    g_no_exclusive_rename.store(simulated);
 }
 
 void internal::fail_next_retire_rename() noexcept {

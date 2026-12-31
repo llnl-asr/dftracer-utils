@@ -220,26 +220,6 @@ TEST_CASE("rename_no_replace never replaces") {
     dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
-TEST_CASE("rename_exchange swaps two directories in one step") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_rename_exchange");
-    REQUIRE(dstd::fs::create_directory(in(dir, "a").view()).has_value());
-    REQUIRE(dstd::fs::create_directory(in(dir, "b").view()).has_value());
-    dir.create_file("a/x.txt", "from-a");
-    dir.create_file("b/y.txt", "from-b");
-
-    auto swapped =
-        dstd::fs::rename_exchange(in(dir, "a").view(), in(dir, "b").view());
-    if (!swapped && swapped.error().is(dstd::Condition::Unsupported)) return;
-    REQUIRE(swapped.has_value());
-    CHECK(read_text(in(dir, "a/y.txt")) == "from-b");
-    CHECK(read_text(in(dir, "b/x.txt")) == "from-a");
-
-    auto missing =
-        dstd::fs::rename_exchange(in(dir, "a").view(), in(dir, "nope").view());
-    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
-    CHECK(read_text(in(dir, "a/y.txt")) == "from-b");
-}
-
 TEST_CASE("copy_file honours the mode") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_copy");
     dir.create_file("from.txt", "hello");

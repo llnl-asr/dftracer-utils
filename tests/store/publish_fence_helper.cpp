@@ -4,9 +4,9 @@
 // with the result, or "ERR" with the error.
 //
 // "open <dir>" makes the store in <dir> the one later commands use.
-// "lockerrno <errno name> [times]", "noexchange 0|1", "failrename" and
-// "failretire" set the test probes of the flock, the root exchange, the
-// second rename of a replace and the rename of a retire; "failmove <n>"
+// "lockerrno <errno name> [times]", "noexclusive 0|1" and "failretire" set
+// the test probes of the flock, the rename of an install that does not
+// replace and the rename of a retire; "failmove <n>"
 // fails the n-th data file move of an adopt and "failundo <n>" the n-th move
 // back; "failfloor 0|1" fails every floor read while set; "failretireof
 // <root>" fails the next retire of that root; "movesupport <n>" takes away
@@ -144,10 +144,8 @@ int point_of(dstd::StringView name) {
         {"contended", FencePoint::Contended},
         {"batchchecked", FencePoint::BatchChecked},
         {"installstaged", FencePoint::InstallStaged},
-        {"replaced", FencePoint::Replaced},
         {"localwait", FencePoint::LocalWait},
         {"closesettled", FencePoint::CloseSettled},
-        {"replacemoved", FencePoint::ReplaceMoved},
         {"adoptheld", FencePoint::AdoptHeld},
         {"drained", FencePoint::Drained},
         {"stagederase", FencePoint::StagedErase},
@@ -379,10 +377,6 @@ class Session {
             return dstd::fmt<"OK {} {}">(packed->copies_written,
                                          packed->copies_skipped);
         }
-        if (cmd == "replace") {
-            return done(internal::replace_dir(dstd::PathView(w[1]),
-                                              dstd::PathView(w[2])));
-        }
         if (cmd == "install") {
             auto installed = internal::install_dir(dstd::PathView(w[1]),
                                                    dstd::PathView(w[2]));
@@ -439,12 +433,8 @@ class Session {
             internal::set_lock_errno(error, times);
             return "OK";
         }
-        if (cmd == "noexchange") {
-            internal::set_no_exchange(w[1] == "1");
-            return "OK";
-        }
-        if (cmd == "failrename") {
-            internal::fail_next_second_rename();
+        if (cmd == "noexclusive") {
+            internal::set_no_exclusive_rename(w[1] == "1");
             return "OK";
         }
         if (cmd == "failretire") {

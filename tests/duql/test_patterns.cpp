@@ -775,6 +775,17 @@ TEST_CASE("a thread scans with any pattern after any other one") {
         }
 }
 
+TEST_CASE("a pair of letters after a run is searched backward in any length") {
+    auto p = compile_regex("^c+cb[^x]{130,}a{20}.*", false);
+    REQUIRE(p);
+    for (const std::size_t n : {200, 300, 5000}) {
+        CAPTURE(n);
+        const dstd::String run(n, 'a');
+        CHECK(match(**p, dstd::fmt<"ccb{}">(run)) == MatchResult::Yes);
+        CHECK(match(**p, dstd::fmt<"cb{}">(run)) == MatchResult::No);
+    }
+}
+
 TEST_CASE("the engine path gives exact results") {
     auto m = [](dstd::StringView re, bool icase, dstd::StringView s,
                 bool whole = false) {

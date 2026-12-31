@@ -1000,7 +1000,7 @@ function(need_vectorscan)
       -DBUILD_CHIMERA=OFF
       -DFAT_RUNTIME=${hs_fat})
 
-  dftracer_utils_patch_args(hs_patch ${hs_version} vectorscan_double_shufti)
+  dftracer_utils_patch_args(hs_patch ${hs_version} vectorscan_fixes)
   list(GET hs_patch 1 hs_source_key)
 
   # Everything that changes the installed library. An existing install is

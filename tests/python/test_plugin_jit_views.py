@@ -46,7 +46,7 @@ def _total(results, name):
 def test_a_big_file_that_is_only_counted_and_compared_interns_nothing(trace, tmp_path):
     big = tmp_path / "big.txt"
     count = 200_000
-    big.write_text("".join(f"line{i}\n" for i in range(count)), encoding="utf-8")
+    big.write_text("".join(f"line{i}\n" for i in range(count)), encoding="utf-8", newline="\n")
     module = load_module(
         tmp_path,
         "view_count",
@@ -86,7 +86,7 @@ class Count:
 
 def test_a_line_stored_in_a_set_is_interned_and_the_result_is_right(trace, tmp_path):
     data = tmp_path / "some.txt"
-    data.write_text("b\na\nb\nc\n", encoding="utf-8")
+    data.write_text("b\na\nb\nc\n", encoding="utf-8", newline="\n")
     module = load_module(
         tmp_path,
         "view_set",

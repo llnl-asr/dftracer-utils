@@ -888,7 +888,7 @@ def _error(ex):
     """An error as a comparable value: an address and a NamedAgg, which the step
     keeps as the plain pair it is, are written the same."""
     text = tuple(
-        re.sub(r"0x[0-9a-f]+", "0xADDR", str(arg)).replace(
+        re.sub(r"0x[0-9a-fA-F]+", "0xADDR", str(arg)).replace(
             "NamedAgg(column='a', aggfunc='sum')", "('a', 'sum')"
         )
         for arg in ex.args

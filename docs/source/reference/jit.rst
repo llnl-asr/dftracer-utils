@@ -448,7 +448,8 @@ and closes it on every way out of the block: the end, a ``raise``, ``SkipRest``,
 a caught error. ``path`` is a string literal or a ``str`` config field. One file
 is read one way:
 
-- ``for line in f`` gives the text lines without their newline, as strings. A gzip
+- ``for line in f`` gives the text lines without their newline, as strings. The
+  ``\r`` of a Windows line end stays in the line, on every system. A gzip
   file is inflated; any other file is read as it is. A file whose last gzip member
   is cut short gives its complete lines.
 - ``x = f.read(n)`` gives the next ``n`` raw bytes of the file (``n`` is a positive

@@ -8,7 +8,6 @@ import json
 import os
 import select
 import shutil
-import signal
 import subprocess
 import sys
 import textwrap
@@ -69,8 +68,9 @@ def test_a_streamed_sink_patches_the_row_count_and_every_reader_reads_it(tmp_pat
     assert header_of(path)["format_version"] == ext.TABLE_FORMAT_VERSION
     text = zlib_multi_member(path)
     assert text.splitlines() == lines(path)
-    cli = subprocess.run(["gzip", "-dc", path], capture_output=True, text=True, check=True)
-    assert cli.stdout.splitlines() == lines(path)
+    if shutil.which("gzip"):
+        cli = subprocess.run(["gzip", "-dc", path], capture_output=True, text=True, check=True)
+        assert cli.stdout.splitlines() == lines(path)
     assert TraceViewer(path).collect().num_rows == 20
 
 
@@ -370,7 +370,9 @@ def _kill_a_write(tmp_path, name, frame_line, sink_line, staging_prefix, has_dat
     if staging is None:
         child.wait()
         pytest.skip("the write ended before it could be killed")
-    child.send_signal(signal.SIGKILL)
+    # The process that writes: python.exe of a virtual environment on Windows only
+    # starts it.
+    os.kill(int(staging.removeprefix(staging_prefix).split("-")[0]), 9)
     child.wait()
     return target, staging
 
@@ -546,7 +548,6 @@ def _run_stream(kind, path, out):
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_records_sink_holds_memory_bounded_by_the_budget(tmp_path):
     from .test_table_viewer import _compressible_table, _row
 
@@ -597,7 +598,6 @@ _EVENTS_PEAK_FACTOR = 10
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_an_events_sink_holds_memory_bounded_by_the_budget(tmp_path):
     rows = 3_000_000
     src = str(tmp_path / "ev.pfw.gz")
@@ -627,7 +627,6 @@ _SLOW_STREAM_SCRIPT = PEAK_SOURCE + textwrap.dedent(
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_stream_held_by_a_slow_consumer_stays_bounded_by_the_budget(tmp_path):
     rows = 3_000_000
     src = str(tmp_path / "ev.pfw.gz")
@@ -644,17 +643,15 @@ def test_a_stream_held_by_a_slow_consumer_stays_bounded_by_the_budget(tmp_path):
     assert after - before < _EVENTS_PEAK_FACTOR * _SINK_BUDGET
 
 
-_COLLECT_SCRIPT = textwrap.dedent(
+_COLLECT_SCRIPT = PEAK_SOURCE + textwrap.dedent(
     """
-    import ctypes, resource, sys
+    import ctypes
     if sys.platform == "linux":
         # PR_SET_THP_DISABLE: a huge page counts 2 MiB for the first byte used.
         ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
     from dftracer.utils import DataFrame, col
     from dftracer.utils.trace import TraceViewer
     path, budget, how = sys.argv[1:4]
-    def peak():
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     DataFrame.from_dict({"i": [1]}).to_pandas()
     print(peak(), flush=True)
     sys.stdin.readline()
@@ -732,7 +729,6 @@ def _small_unit_peak_factor() -> float:
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 @pytest.mark.parametrize("how", ["collect", "stream", "head", "join", "asof"])
 def test_a_scan_of_small_units_stays_bounded_by_the_budget(how, tmp_path):
     rows = 3_000_000
@@ -817,7 +813,9 @@ HIVE_DEFAULT = "__HIVE_DEFAULT_PARTITION__"
 
 def _walk(root):
     return sorted(
-        os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs
+        os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+        for d, _, fs in os.walk(root)
+        for f in fs
     )
 
 
@@ -1010,7 +1008,7 @@ def test_a_write_that_fails_late_while_the_index_is_fed_stops_cleanly(tmp_path):
 
 _FAILING_PLAN_SCRIPT = textwrap.dedent(
     """
-    import os, tempfile
+    import json, os, tempfile
     import numpy as np
     import dftracer.utils as dft
     from dftracer.utils import DataFrame, col
@@ -1038,7 +1036,7 @@ _FAILING_PLAN_SCRIPT = textwrap.dedent(
         lambda o: plan.sink_table(o, partition_by=["pid"]),
         lambda o: plan.sink_table(o + ".pfw.gz"),
         lambda o: view.duql(
-            f'from "{src}" | derive j = bomb(ts) | sink table "{o}" partition_by "pid"'
+            f'from {json.dumps(src)} | derive j = bomb(ts) | sink table {json.dumps(o)} partition_by "pid"'
         ).collect(),
     )
     for k, run in enumerate(runs):
@@ -1169,7 +1167,6 @@ _PARTITION_SCRIPT = PEAK_SOURCE + textwrap.dedent(
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_a_partitioned_sink_larger_than_the_budget_stays_bounded(tmp_path):
     rows = 1_500_000
     src = str(tmp_path / "in.pfw.gz")
@@ -1220,18 +1217,26 @@ def test_a_duql_trace_or_table_sink_writes_what_the_verbs_write(tmp_path):
     out = str(tmp_path / "out")
     got = (
         TraceViewer(src)
-        .duql(f'from "{src}" | sink trace "{out}" partition_by "pid" mode "overwrite"')
+        .duql(
+            f'from {json.dumps(src)} | sink trace {json.dumps(out)} partition_by "pid" mode "overwrite"'
+        )
         .collect()
     )
     assert got["rows"].to_list() == [4]
     assert sorted(_parts(out)) == ["pid=1/part-00000.pfw.gz", "pid=2/part-00000.pfw.gz"]
     assert TraceViewer(out).collect().num_rows == 4
     tab = str(tmp_path / "tab.pfw.gz")
-    got = TraceViewer(src).duql(f'from "{src}" | select name, dur | sink table "{tab}"').collect()
+    got = (
+        TraceViewer(src)
+        .duql(f"from {json.dumps(src)} | select name, dur | sink table {json.dumps(tab)}")
+        .collect()
+    )
     assert got["rows"].to_list() == [4]
     assert TraceViewer(tab).collect().num_rows == 4
     with pytest.raises(Exception, match="unknown sink option"):
-        TraceViewer(src).duql(f'from "{src}" | sink table "{tmp_path}/z" nope "1"').collect()
+        TraceViewer(src).duql(
+            f'from {json.dumps(src)} | sink table {json.dumps(str(tmp_path / "z"))} nope "1"'
+        ).collect()
 
 
 MIXED = {

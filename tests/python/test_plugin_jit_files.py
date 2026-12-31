@@ -39,9 +39,9 @@ def trace(tmp_path_factory):
 @pytest.fixture()
 def files(tmp_path):
     plain = tmp_path / "plain.txt"
-    plain.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    plain.write_text("alpha\nbeta\ngamma\n", encoding="utf-8", newline="\n")
     packed = tmp_path / "packed.txt.gz"
-    with gzip.open(packed, "wt", encoding="utf-8") as fh:
+    with gzip.open(packed, "wt", encoding="utf-8", newline="\n") as fh:
         fh.write("one\ntwo\n\nfour\n")
     raw = tmp_path / "raw.bin"
     raw.write_bytes(b"abcdefghij")

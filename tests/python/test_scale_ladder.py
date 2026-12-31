@@ -3,6 +3,11 @@ import csv
 import importlib.util
 import os
 import stat
+import sys
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="a script for clusters")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "..", "scripts", "bench", "scale_ladder.py")

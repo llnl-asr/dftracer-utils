@@ -4,20 +4,18 @@ docs/source/guides/plugins/jit-plugins.rst include: each tutorial step prints wh
 its expected file holds, and each reference file runs and checks its own results."""
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from .jit_common import requires_cxx
+
 pytest.importorskip("pandas")
 pytest.importorskip("pyarrow")
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
-    reason="no C++ compiler available for the jit backend",
-)
+pytestmark = requires_cxx
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "jit"
 STEPS = sorted(p.stem for p in EXAMPLES.glob("step*.py"))

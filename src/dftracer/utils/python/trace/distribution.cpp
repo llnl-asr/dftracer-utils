@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/descriptor.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
@@ -585,31 +586,65 @@ static PyObject *start_shard_run_fn(PyObject * /*self*/, PyObject *args) {
     const char *root;
     if (!PyArg_ParseTuple(args, "s", &root)) return NULL;
     dftracer::utils::trace::views::ShardRun run;
+    int lock = -1;
     if (!run_blocking([&] {
             run = dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::start_shard_run(
                     dftracer::utils::trace::index::index_root_in(root)));
+            lock = dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::python::core::to_descriptor(run.lock));
         }))
         return NULL;
-    PyObject *out = Py_BuildValue("(s#i)", run.dir.str().data(),
-                                  static_cast<Py_ssize_t>(run.dir.str().size()),
-                                  run.lock.native_handle());
-    if (out) run.lock.release();
-    return out;
+    PyObject *result =
+        Py_BuildValue("(s#i)", run.dir.str().data(),
+                      static_cast<Py_ssize_t>(run.dir.str().size()), lock);
+    if (!result) dftracer::utils::python::core::close_descriptor(lock);
+    return result;
 }
 
 static PyObject *hold_shard_run_fn(PyObject * /*self*/, PyObject *args) {
     const char *run_dir;
     if (!PyArg_ParseTuple(args, "s", &run_dir)) return NULL;
-    dftracer::utils::dstd::File lock;
+    int lock = -1;
     if (!run_blocking([&] {
-            lock = dftracer::utils::python::core::py_unwrap(
+            auto file = dftracer::utils::python::core::py_unwrap(
                 dftracer::utils::trace::views::hold_shard_run(run_dir));
+            lock = dftracer::utils::python::core::py_unwrap(
+                dftracer::utils::python::core::to_descriptor(file));
         }))
         return NULL;
-    PyObject *out = PyLong_FromLong(lock.native_handle());
-    if (out) lock.release();
-    return out;
+    PyObject *result = PyLong_FromLong(lock);
+    if (!result) dftracer::utils::python::core::close_descriptor(lock);
+    return result;
+}
+
+static PyObject *try_lock_fn(PyObject * /*self*/, PyObject *args) {
+    int descriptor = -1;
+    if (!PyArg_ParseTuple(args, "i", &descriptor)) return NULL;
+    const auto handle = dftracer::utils::python::core::handle_of(descriptor);
+    if (handle == dftracer::utils::dstd::INVALID_HANDLE) {
+        errno = EBADF;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    bool is_locked = false;
+    bool has_locks = true;
+    if (!run_blocking([&] {
+            auto file = dftracer::utils::dstd::File::from_native_handle(handle);
+            auto locked = file.try_lock();
+            file.release();
+            has_locks = locked.has_value() ||
+                        !locked.error().is(
+                            dftracer::utils::dstd::Condition::Unsupported);
+            if (has_locks)
+                is_locked =
+                    dftracer::utils::python::core::py_unwrap(std::move(locked));
+        }))
+        return NULL;
+    if (!has_locks) {
+        errno = ENOTSUP;
+        return PyErr_SetFromErrno(PyExc_OSError);
+    }
+    return PyBool_FromLong(is_locked);
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +739,10 @@ static PyMethodDef DistributionMethods[] = {
      "Take the lock of a folder that `_start_shard_run` made, for a task that "
      "builds a shard in it. Returns the descriptor, which the caller closes "
      "with `os.close`. Raises when the folder is gone."},
+    {"_try_lock", DFTRACER_UTILS_PYCFUNCTION(try_lock_fn), METH_VARARGS,
+     "_try_lock(fd) -> bool\n"
+     "Take the lock that the library takes on a lock file, without waiting. "
+     "False when another open file holds it. It goes when `fd` closes."},
     {NULL, NULL, 0, NULL}};
 
 int dftracer::utils::python::trace::init_distribution(PyObject *m) {

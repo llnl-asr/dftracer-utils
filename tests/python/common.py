@@ -11,6 +11,7 @@ import gzip
 import os
 import platform
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -30,13 +31,34 @@ _NATIVE_MAGIC = (
 # bytes, that the child itself held. On Linux ru_maxrss starts at the peak of
 # the process that spawned the child, so a growth below that reads as zero.
 PEAK_SOURCE = """
-import resource, sys
+import sys
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+else:
+    import resource
 def peak():
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD
+        ]
+        # PROCESS_MEMORY_COUNTERS: two DWORDs, then the peak and seven more sizes.
+        counters = (ctypes.c_size_t * 9)()
+        size = ctypes.sizeof(counters)
+        ctypes.cast(counters, ctypes.POINTER(wintypes.DWORD))[0] = size
+        if not kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), counters, size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters[1]
     if sys.platform == "darwin":
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     with open("/proc/self/status") as status:
         return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
 """
+
+# Whether a folder without the write bit refuses a new file here.
+FOLDER_MODES_APPLY = sys.platform != "win32" and os.geteuid() != 0
 
 
 def eval_null_by_zero(frame, text: str):
@@ -262,7 +284,7 @@ class Environment:
         gc.collect()
 
     def _start_trace(self, filename, num_events):
-        file_path = os.path.join(self.temp_dir, filename)
+        file_path = os.path.join(self.temp_dir, os.path.normpath(filename))
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         return file_path, num_events if num_events is not None else self.lines
 
@@ -413,7 +435,7 @@ class Environment:
         Some events have extra fields (offset, whence, size) that others don't.
         This tests that the Arrow writer handles schema evolution correctly.
         """
-        file_path = os.path.join(self.temp_dir, filename)
+        file_path = os.path.join(self.temp_dir, os.path.normpath(filename))
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
         with gzip.open(file_path, "wt", encoding="utf-8") as f:

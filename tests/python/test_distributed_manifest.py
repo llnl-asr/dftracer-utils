@@ -6,6 +6,7 @@ correctness vs a serial single-node build.
 """
 
 import contextlib
+import faulthandler
 import os
 import shutil
 import signal
@@ -34,7 +35,7 @@ from dftracer.utils.index import (
 )
 from dftracer.utils.trace import TraceViewer
 
-from .common import Environment
+from .common import FOLDER_MODES_APPLY, Environment
 
 AGG_CFG = AggregationConfig(time_interval_ms=5000)
 
@@ -456,6 +457,8 @@ def _broken_shard(monkeypatch, n):
 
     def break_store(shard_dirs):
         store = os.path.join(shard_dirs[n], "store")
+        # Windows renames no folder that is open.
+        close_index_root(shard_dirs[n])
         os.rename(store, store + ".held")
         with open(store, "w") as f:
             f.write("not a store")
@@ -537,9 +540,7 @@ class TestFailedMerge:
             assert _missing(files, root).needs_work == []
             assert _agg_event_count(files, root) == _serial_event_count(env, files)
 
-    @pytest.mark.skipif(
-        hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores folder permissions"
-    )
+    @pytest.mark.skipif(not FOLDER_MODES_APPLY, reason="a read-only folder takes new files")
     def test_a_copied_set_that_did_not_move_is_finished(self, monkeypatch):
         """The root shows the files of the shard after the copy, so the files
         alone do not tell that the merge is open."""
@@ -581,6 +582,14 @@ def _time_limit(seconds):
     def stop(signum, frame):
         pytest.fail(f"still running after {seconds} s")
 
+    if sys.platform == "win32":
+        # It has no SIGALRM, so the whole run ends with the stack of each thread.
+        faulthandler.dump_traceback_later(seconds, exit=True)
+        try:
+            yield
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+        return
     before = signal.signal(signal.SIGALRM, stop)
     signal.alarm(seconds)
     try:
@@ -674,7 +683,7 @@ class TestOneCallOwnsItsShards:
                         os.close(os.open(killed, os.O_CREAT | os.O_EXCL))
                     except FileExistsError:
                         return
-                    os.kill(os.getpid(), signal.SIGKILL)
+                    os._exit(9)
 
                 _index.build_index_batch = build_and_die
 
@@ -862,6 +871,7 @@ class TestOneCallOwnsItsShards:
                 close_index_root(pending)
                 write_shard_set(root, [pending])
                 store = os.path.join(pending, "store")
+                close_index_root(pending)
                 os.rename(store, store + ".held")
                 with open(store, "w") as f:
                     f.write("not a store")

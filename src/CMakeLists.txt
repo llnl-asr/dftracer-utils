@@ -3557,17 +3557,25 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
 
   dftracer_utils_ok("Building Python bindings")
 
+  if(WIN32)
+    set(python_platform_sources
+        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/descriptor_windows.cpp)
+  else()
+    set(python_platform_sources
+        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/descriptor_posix.cpp)
+  endif()
+
   # Python C API binding sources
   python_add_library(
     dftracer_utils_ext
     MODULE
     WITH_SOABI
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/module.cpp
+      ${python_platform_sources}
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/call.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/in_use.h
-      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api.def
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api_methods.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/index/indexer.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/index/indexer.h

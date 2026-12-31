@@ -7,7 +7,6 @@ import gzip
 import json
 import os
 import pathlib
-import resource
 import subprocess
 import sys
 import time
@@ -568,6 +567,7 @@ print("ANSWERS " + json.dumps([refused, answer()]))
 """
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="sets a limit on the open files")
 class TestFewOpenFiles:
     def _answers(self, root, limit):
         return self._run(_COUNT_WITH_FEW_FILES, root, str(limit))
@@ -585,6 +585,8 @@ class TestFewOpenFiles:
 
     def test_a_count_over_folders_is_right_or_names_the_lack_of_open_files(self):
         folders, events, enough = 60, 5, 2048
+        import resource
+
         hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
         # A machine with a lower hard limit cannot have enough open files.
         has_enough = hard == resource.RLIM_INFINITY or hard >= enough

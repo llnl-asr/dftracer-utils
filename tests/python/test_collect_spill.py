@@ -3,7 +3,6 @@
 unlinked file in DFTRACER_UTILS_SPILL_DIR and returns the unbudgeted values."""
 
 import os
-import resource
 import subprocess
 import sys
 import textwrap
@@ -66,6 +65,7 @@ STEPS = {
 
 @pytest.mark.parametrize("step", STEPS)
 def test_a_failed_spill_write_tells_the_cause_and_the_way_out(step, tmp_path, monkeypatch):
+    resource = pytest.importorskip("resource", reason="sets a limit on the size of a file")
     monkeypatch.setenv("DFTRACER_UTILS_SPILL_DIR", str(tmp_path))
     plan = STEPS[step](_frame().lazy().memory_budget(1))
     # No file grows past the limit, as on a disk with no room. Python ignores SIGXFSZ.

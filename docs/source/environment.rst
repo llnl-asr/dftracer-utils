@@ -407,8 +407,8 @@ Index storage and indexing
        fails with ``Timeout``, which a later try can pass.
    * - ``DFTRACER_UTILS_SCHEMA_PATH``
      - unset
-     - Record schema spec files or directories, ``:``-separated, registered
-       on first use of the schema registry. See
+     - Record schema spec files or directories, ``:``-separated (``;`` on
+       Windows), registered on first use of the schema registry. See
        :doc:`reference/record-schema`.
    * - ``DFTRACER_UTILS_INDEX_SIZE_FACTOR``
      - ``3``
@@ -532,6 +532,7 @@ console-script.
        ``shutil.which("c++")`` then ``shutil.which("clang++")`` then
        ``"c++"`` when unset; it always selects a C++ compiler regardless of
        what ``CXX`` names.
+       On Windows it is ``clang-cl`` or ``cl`` from ``PATH``, else the one of the newest Visual Studio.
    * - ``DFTRACER_UTILS_PLUGINS``
      - unset
      - Plugin shared libraries that every dftracer tool, the Python extension and the server load once.
@@ -555,6 +556,7 @@ console-script.
      - ``~/.cache/dftracer-utils/jit``
      - Directory for content-hashed compiled plugin/JIT shared objects, so an
        unchanged source never recompiles.
+       On Windows the default is ``%LOCALAPPDATA%\dftracer-utils\jit``.
 
 See also
 ---------

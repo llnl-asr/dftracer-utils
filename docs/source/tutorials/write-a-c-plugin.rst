@@ -119,7 +119,7 @@ On macOS they add ``-undefined dynamic_lookup``, since a plugin
 .. code-block:: console
 
    $ dftracer_plugin cflags
-   -std=c++20 -fPIC -shared -I/path/to/dftracer-utils/include -I/path/to/cache/abi_version_include
+   -std=c++20 -fPIC -shared -I/path/to/dftracer-utils/include -I/path/to/cache/abi_version_include-0
 
 Either invoke your own compiler with those flags, or let the CLI do it:
 

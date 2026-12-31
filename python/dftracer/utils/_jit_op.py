@@ -398,8 +398,8 @@ def _emit(op_obj: Op) -> str:
         "#ifdef __cplusplus",
         'extern "C"',
         "#endif",
-        "dftu_status dftracer_build_op(dftu_ctx* ctx, const dftu_plugin_host* host,",
-        "                              dftu_job** out) {",
+        "DFTU_PLUGIN_EXPORT dftu_status dftracer_build_op(",
+        "    dftu_ctx* ctx, const dftu_plugin_host* host, dftu_job** out) {",
         "    const dftu_svc_task* t = (const dftu_svc_task*)"
         "host->get_service(host->h, DFTU_SVC_TASK);",
         '    if (!t) return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "the host has no task service");',

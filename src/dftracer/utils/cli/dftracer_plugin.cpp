@@ -297,7 +297,9 @@ dstd::String self_path(dstd::StringView argv0) {
 int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
               bool record) {
     const dstd::String self = self_path(argv0);
-    const dstd::String lib_path(lib.str());
+    // The loader looks for a bare name in the folders of the system only.
+    const auto full = dstd::fs::absolute(lib);
+    const dstd::String lib_path(full ? full->str() : lib.str());
     const dstd::String tests_path(tests.str());
     dstd::Vector<dstd::CStringView> args{CHECK_CHILD_FLAG, lib_path};
     if (!tests.empty()) {

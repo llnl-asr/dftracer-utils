@@ -8,11 +8,21 @@ import tempfile
 
 import pytest
 
+from dftracer.utils._build import BuildError, compiler
+
 # A set-union aggregate finalizes to one String cell per group: the distinct
 # reprs, sorted, joined by this separator.
 SET_SEP = "\x1e"
 
-HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
+
+def _has_compiler() -> bool:
+    try:
+        return shutil.which(compiler()) is not None
+    except BuildError:
+        return False
+
+
+HAS_CXX = _has_compiler()
 
 requires_cxx = pytest.mark.skipif(
     not HAS_CXX, reason="no C++ compiler available for the jit backend"

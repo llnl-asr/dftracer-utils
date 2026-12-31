@@ -519,8 +519,8 @@ class TestIndexerDfanalyzerAPIs:
     @pytest.mark.parametrize("query", ["all", "info", "one", "summaries"])
     def test_queries_across_folders(self, shared, query):
         with Environment() as env:
-            a = env.create_dft_trace_file_with_pid("left/t.pfw.gz", 3)
-            b = env.create_dft_trace_file_with_pid("right/t.pfw.gz", 5)
+            a = env.create_dft_trace_file_with_pid(os.path.join("left", "t.pfw.gz"), 3)
+            b = env.create_dft_trace_file_with_pid(os.path.join("right", "t.pfw.gz"), 5)
             target = os.path.join(env.temp_dir, "idx") if shared else ""
             with dftu_utils.index.Indexer(files=[a, b], index_dir=target) as indexer:
                 for _ in range(2):

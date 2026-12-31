@@ -31,18 +31,24 @@ _REFUSING_ALLOC = (
     "    const unsigned long _call = dftu_test_calls.fetch_add(1) + 1;\n"
     "    if (_call == dftu_test_refuse_at.load()) return NULL;\n" + _ALLOC
 )
-_COUNTERS = """#include <atomic>
+_COUNTERS = """#include <dftracer/utils/common/export.h>
+
+#include <atomic>
 static std::atomic<unsigned long> dftu_test_calls{0};
 static std::atomic<unsigned long> dftu_test_refuse_at{0};
 static std::atomic<unsigned long> dftu_test_effects[3];
 static void dftu_test_note(int kind) { dftu_test_effects[kind].fetch_add(1); }
-extern "C" void dftu_test_refuse(unsigned long at) {
+extern "C" DFTU_PLUGIN_EXPORT void dftu_test_refuse(unsigned long at) {
     dftu_test_calls.store(0);
     dftu_test_refuse_at.store(at);
     for (auto& e : dftu_test_effects) e.store(0);
 }
-extern "C" unsigned long dftu_test_alloc_calls(void) { return dftu_test_calls.load(); }
-extern "C" unsigned long dftu_test_effect(int kind) { return dftu_test_effects[kind].load(); }
+extern "C" DFTU_PLUGIN_EXPORT unsigned long dftu_test_alloc_calls(void) {
+    return dftu_test_calls.load();
+}
+extern "C" DFTU_PLUGIN_EXPORT unsigned long dftu_test_effect(int kind) {
+    return dftu_test_effects[kind].load();
+}
 """
 
 # Each host side effect of a batch, counted where the plugin makes it: a port

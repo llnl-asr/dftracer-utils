@@ -4,18 +4,15 @@
 materialized like any other jit plugin result."""
 
 import gzip
-import shutil
 
 import pytest
 
 from dftracer.utils import jit
 from dftracer.utils.plugins import Plugins
 
-from .jit_common import trace_dir
+from .jit_common import requires_cxx, trace_dir
 
 pa = pytest.importorskip("pyarrow")
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
-_needs_cxx = pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler for the jit backend")
 
 
 def _write_trace(path, durs, pids=None):
@@ -39,7 +36,7 @@ def _keyed(result, name, key):
     return dict(zip(pdf[key].tolist(), pdf["value"].tolist()))
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_scalar_sum():
     @jit.vfold
     class Busy:
@@ -56,7 +53,7 @@ def test_vfold_scalar_sum():
     assert float(_value(result, "total").sum()) == float(sum(durs))  # 150
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_scalar_min_max():
     @jit.vfold
     class Bounds:
@@ -76,7 +73,7 @@ def test_vfold_scalar_min_max():
     assert int(_value(result, "hi").sum()) == 50
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_sum_per_pid():
     @jit.vfold
     class PerPid:
@@ -94,7 +91,7 @@ def test_vfold_keyed_sum_per_pid():
     assert got == {1: 40.0, 2: 60.0}  # pid1: 10+30, pid2: 20+40
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_sum_per_name(tmp_path):
     @jit.vfold
     class ByName:
@@ -117,7 +114,7 @@ def test_vfold_keyed_sum_per_name(tmp_path):
     assert got == {"read": 60.0, "write": 300.0}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_max_per_pid():
     @jit.vfold
     class Peak:
@@ -133,7 +130,7 @@ def test_vfold_keyed_max_per_pid():
     assert got == {1: 30, 2: 90}  # per-pid max
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_count_per_pid():
     @jit.vfold
     class Hits:
@@ -149,7 +146,7 @@ def test_vfold_keyed_count_per_pid():
     assert got == {1: 2, 2: 3}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_pct_per_pid():
     # A per-key percentile through DFTU_SVC_AGG's DDSketch quantile.
     @jit.vfold
@@ -180,7 +177,7 @@ _MOM_DURS = [10, 20, 30, 40, 50, 100, 200, 300]
 _MOM_PIDS = [1, 1, 1, 1, 1, 2, 2, 2]
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_moments():
     # var/std/skew/sumsq/count_valid reach vfold through DFTU_SVC_AGG; none was
     # expressible on the legacy group_by/row-fold map path.
@@ -220,7 +217,7 @@ def test_vfold_keyed_moments():
     assert nvalid[2] == 3
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_set_union():
     @jit.vfold
     class Distinct:
@@ -244,7 +241,7 @@ def test_vfold_keyed_set_union():
     assert _members(got[2]) == {100, 200}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_first_last():
     @jit.vfold
     class Ends:
@@ -275,7 +272,7 @@ def _keyed_arrow(result, name, key):
     return {r[key]: r["value"] for r in tbl.to_pylist()}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_hist():
     @jit.vfold
     class Hist:
@@ -300,7 +297,7 @@ def test_vfold_keyed_hist():
             assert any(b["lo"] <= v <= b["hi"] for b in bins)
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_argmax():
     # argmax reads a (value, by) pair: the value at the row maximizing by, per
     # key. Here: the dur of the latest (max ts) event per pid.
@@ -320,7 +317,7 @@ def test_vfold_keyed_argmax():
     assert got == {1: "30", 2: "40"}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_occupancy(tmp_path):
     # busy = interval-union length where depth > 0; active = peak overlap depth.
     # Both read the (ts, dur) pair.
@@ -353,7 +350,7 @@ def test_vfold_keyed_occupancy(tmp_path):
     assert active[2] == 1.0
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_multi_key_groups_by_both_columns(tmp_path):
     @jit.vfold
     class Both:
@@ -377,7 +374,7 @@ def test_vfold_multi_key_groups_by_both_columns(tmp_path):
     assert got == {(1, "read"): 15.0, (1, "write"): 100.0, (2, "read"): 20.0}
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_multi_quantile():
     @jit.vfold
     class Lat:
@@ -397,7 +394,7 @@ def test_vfold_keyed_multi_quantile():
     assert pdf["p90"][0] == pytest.approx(90.0, rel=0.05)
 
 
-@_needs_cxx
+@requires_cxx
 def test_vfold_keyed_regr_slope():
     # dur = 2 * (ts - 1000): a perfect line, so the least-squares slope is 2.
     @jit.vfold

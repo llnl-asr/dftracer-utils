@@ -11,14 +11,15 @@ value column sums to the scanned event count.
 import ctypes
 import gzip
 import os
-import shutil
+import sys
+from pathlib import Path
 
 import pytest
 
 from dftracer.utils import plugin_cli
 from dftracer.utils.plugins import Plugins
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
+from .jit_common import requires_cxx
 
 
 def _write_trace(path: str, n: int) -> None:
@@ -64,8 +65,8 @@ def test_ops_unknown_prefix_errors(capsys):
 def test_cflags_prints_include_dir(capsys):
     assert plugin_cli.main(["cflags"]) == 0
     out = capsys.readouterr().out.strip()
-    assert "-std=c++20" in out
-    assert "-shared" in out
+    assert ("/std:c++20" if sys.platform == "win32" else "-std=c++20") in out
+    assert ("/LD" if sys.platform == "win32" else "-shared") in out
     assert "-I" in out
     assert "include" in out
 
@@ -92,23 +93,44 @@ def test_generated_abi_version_header_carries_the_host_version(tmp_path, monkeyp
     monkeypatch.setenv("DFTRACER_UTILS_JIT_CACHE", str(tmp_path / "cache"))
     overlay = _build._ensure_abi_version_header(str(tmp_path / "no_include"))
     assert overlay is not None
-    text = (
-        tmp_path
-        / "cache"
-        / "abi_version_include"
-        / "dftracer"
-        / "utils"
-        / "plugins"
-        / "abi_version.h"
-    ).read_text()
+    header = Path(overlay) / "dftracer" / "utils" / "plugins" / "abi_version.h"
+    text = header.read_text()
     assert f"#define DFTRACER_UTILS_PLUGIN_ABI_VERSION 0x{PLUGIN_ABI_VERSION:X}u" in text
+
+
+def test_two_host_versions_share_no_header(tmp_path, monkeypatch):
+    from dftracer.utils import _build
+
+    monkeypatch.setenv("DFTRACER_UTILS_JIT_CACHE", str(tmp_path / "cache"))
+    include = str(tmp_path / "no_include")
+    first = _build._ensure_abi_version_header(include)
+    monkeypatch.setattr(_build, "_host_abi_version", lambda: 0x10203)
+    assert _build._ensure_abi_version_header(include) != first
+
+
+def test_no_compiler_is_a_message(monkeypatch, capsys):
+    from dftracer.utils import _build
+
+    def absent():
+        raise _build.BuildError("no C++ compiler found")
+
+    monkeypatch.setattr(_build, "cflags", absent)
+    assert plugin_cli.main(["cflags"]) == 1
+    assert "no C++ compiler found" in capsys.readouterr().err
 
 
 def test_build_missing_source_errors(tmp_path):
     assert plugin_cli.main(["build", str(tmp_path / "nope.c")]) == 1
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@pytest.mark.parametrize("module", ["m", "no_such_module"])
+def test_a_module_and_class_are_no_path(module, capsys):
+    # On Windows "m:" could also be a drive.
+    assert plugin_cli.main(["build", f"{module}:Class"]) == 1
+    assert f"cannot import module '{module}'" in capsys.readouterr().err
+
+
+@requires_cxx
 def test_new_build_load_run_c(tmp_path):
     pa = pytest.importorskip("pyarrow")
     assert plugin_cli.main(["new", "mycount", "-o", str(tmp_path)]) == 0
@@ -118,7 +140,7 @@ def test_new_build_load_run_c(tmp_path):
     assert so.is_file()
 
     # It is a real loadable shared object with the ABI entry symbol.
-    lib = ctypes.CDLL(str(so), mode=os.RTLD_LAZY)
+    lib = ctypes.CDLL(str(so), mode=getattr(os, "RTLD_LAZY", ctypes.DEFAULT_MODE))
     assert hasattr(lib, "dftracer_plugin")
 
     n = 40
@@ -135,7 +157,7 @@ def test_new_build_load_run_c(tmp_path):
     assert run.stats["events_scanned"] == n
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_new_build_load_run_cpp(tmp_path):
     pa = pytest.importorskip("pyarrow")
     assert plugin_cli.main(["new", "mycount", "--cpp", "-o", str(tmp_path)]) == 0
@@ -155,7 +177,7 @@ def test_new_build_load_run_cpp(tmp_path):
     assert int(val.sum()) == n
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_plugin_out_of_memory_raises_memory_error(tmp_path):
     assert plugin_cli.main(["new", "oom", "-o", str(tmp_path)]) == 0
     src = tmp_path / "oom.c"
@@ -193,13 +215,15 @@ def test_cflags_drop_gnu_unique_only_for_gcc(tmp_path, monkeypatch, banner, want
         _build._is_gcc.cache_clear()
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler available")
+@requires_cxx
 def test_threads_building_one_source_all_get_the_library(tmp_path):
     import threading
 
     from dftracer.utils import _build
 
-    source = 'extern "C" int answer() { return 42; }\n'
+    source = """#include <dftracer/utils/common/export.h>
+extern "C" DFTU_PLUGIN_EXPORT int answer() { return 42; }
+"""
     paths, errors = [], []
 
     def build():
@@ -218,7 +242,15 @@ def test_threads_building_one_source_all_get_the_library(tmp_path):
     assert ctypes.CDLL(paths[0]).answer() == 42
 
 
-@pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler")
+@requires_cxx
+def test_check_takes_the_bare_name_of_a_library(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert plugin_cli.main(["new", "bare", "--cpp", "-o", "."]) == 0
+    assert plugin_cli.main(["build", "bare.cpp", "-o", "bare.so"]) == 0
+    assert plugin_cli.main(["check", "bare.so"]) == 0
+
+
+@requires_cxx
 def test_check_runs_the_native_checker(tmp_path, capfd):
     assert plugin_cli.main(["new", "checked", "--cpp", "-o", str(tmp_path)]) == 0
     library = tmp_path / "checked.so"

@@ -2263,6 +2263,12 @@ def _hold_shard_run(run_dir: str) -> int:
     ...
 
 
+def _try_lock(fd: int) -> bool:
+    """Take the lock that the library takes on a lock file, without waiting.
+    ``False`` when another open file holds it. It goes when ``fd`` closes."""
+    ...
+
+
 def set_log_level(
     level: Literal["trace", "debug", "info", "warn", "warning", "error", "off", "none"],
 ) -> None:
@@ -2955,6 +2961,7 @@ _EXPORTS = (
     "discard_shard_run",
     "_start_shard_run",
     "_hold_shard_run",
+    "_try_lock",
     "set_log_level",
     "_LiveTraceViewer",
     "TraceViewer",

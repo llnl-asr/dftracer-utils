@@ -301,8 +301,8 @@ def test_safe_no_code_or_names_outside_the_columns_are_reachable(tmp_path):
     d = _frame()
     marker = tmp_path / "pwned"
     for evil in (
-        f"__import__('os').system('touch {marker}')",
-        f"open('{marker}', 'w')",
+        f"__import__('os').system('touch {marker.as_posix()}')",
+        f"open('{marker.as_posix()}', 'w')",
         "a.__class__",
         "(lambda: 1)()",
         "().__class__.__mro__",

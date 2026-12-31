@@ -254,7 +254,6 @@ def test_right_rows_leave_when_none_has_a_match(how, keys):
 
 
 @pytest.mark.serial
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_the_right_rows_with_no_match_take_no_more_than_the_budget():
     # All of them at once take 160 MB, and the right side fits the budget.
     rows, budget = 4_000_000, 64 << 20

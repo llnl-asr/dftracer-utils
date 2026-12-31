@@ -2291,6 +2291,11 @@ def _hold_shard_run(run_dir: str) -> int:
     with ``os.close``. Raises when the folder is gone."""
     ...
 
+def _try_lock(fd: int) -> bool:
+    """Take the lock that the library takes on a lock file, without waiting.
+    ``False`` when another open file holds it. It goes when ``fd`` closes."""
+    ...
+
 def set_log_level(
     level: Literal["trace", "debug", "info", "warn", "warning", "error", "off", "none"],
 ) -> None:

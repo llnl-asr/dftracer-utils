@@ -272,7 +272,6 @@ def test_a_value_holds_its_batch_and_a_dropped_one_does_not(tmp_path):
     assert sys.getrefcount(batch) == base
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="peak memory is read with resource")
 def test_read_records_holds_about_one_batch(tmp_path):
     path = tmp_path / "big.jsonl.gz"
     line = compact({"name": "event", "cat": "posix", "args": {"fd": 3, "pad": "z" * 80}})
@@ -627,7 +626,7 @@ NON_CANONICAL = [
 
 def test_a_record_written_unchanged_makes_the_same_bytes_for_any_input(tmp_path):
     src = tmp_path / "in.jsonl"
-    src.write_text("".join(line + "\n" for line in NON_CANONICAL), encoding="utf-8")
+    src.write_text("".join(line + "\n" for line in NON_CANONICAL), encoding="utf-8", newline="")
     out = tmp_path / "out.jsonl"
     with fjson.Writer(out) as w:
         for batch in fjson.read_records(src, batch_bytes=1):
@@ -655,7 +654,7 @@ def test_parse_and_read_keep_the_source_text_as_raw(tmp_path):
     value = fjson.parse(text)
     assert value.raw == text.strip()
     path = tmp_path / "doc.json"
-    path.write_text(text)
+    path.write_text(text, newline="")
     assert fjson.read(path).raw == text.strip()
     one = tmp_path / "one.jsonl"
     with fjson.Writer(one) as w:

@@ -200,7 +200,7 @@ def test_frame_conveniences():
         "a": [1, 3],
         "b": [2, 4],
     }
-    assert df.to_csv().startswith("a,b,s\n1,1.5,x")
+    assert df.to_csv().splitlines()[:2] == ["a,b,s", "1,1.5,x"]
     assert '"a"' in df.to_json() and "1.5" in df.to_string()
     assert (
         df.pipe(len) == 4
@@ -296,7 +296,7 @@ def test_series_surface_matches_pandas():
         a.iloc[9]
     with pytest.raises(TypeError, match="immutable"):
         a.iloc[0] = 1
-    assert a.to_csv().startswith("0\n1.0")
+    assert a.to_csv().splitlines()[:2] == ["0", "1.0"]
     assert "1.0" in a.to_json() and "2.0" in a.to_string()
 
 

@@ -25,8 +25,8 @@ def _trace(tmp_path):
 def test_the_explain_prefix_gives_the_plan_as_rows(tmp_path):
     path = _trace(tmp_path)
     tv = dftu.trace.TraceViewer(path)
-    plain = tv.explain_duql(f'from "{path}" | where dur > 100')
-    got = tv.duql(f'explain from "{path}" | where dur > 100').collect().to_dict()
+    plain = tv.explain_duql(f"from {json.dumps(path)} | where dur > 100")
+    got = tv.duql(f"explain from {json.dumps(path)} | where dur > 100").collect().to_dict()
     assert list(got) == ["plan"]
     assert "\n".join(got["plan"]) + "\n" == plain
 
@@ -34,13 +34,17 @@ def test_the_explain_prefix_gives_the_plan_as_rows(tmp_path):
 def test_explain_analyze_runs_the_plan_and_measures_each_stage(tmp_path):
     path = _trace(tmp_path)
     tv = dftu.trace.TraceViewer(path)
-    text = tv.explain_duql(f'explain analyze from "{path}" | where dur > 100 | select name')
+    text = tv.explain_duql(
+        f"explain analyze from {json.dumps(path)} | where dur > 100 | select name"
+    )
     assert "run:" in text
     assert "analyze:" in text
     assert "scan: rows out " in text
     assert ", time " in text
     # The plain explain of the same query runs nothing.
-    assert "analyze:" not in tv.explain_duql(f'from "{path}" | where dur > 100 | select name')
+    assert "analyze:" not in tv.explain_duql(
+        f"from {json.dumps(path)} | where dur > 100 | select name"
+    )
 
 
 def test_the_builder_asks_for_analyze(tmp_path):

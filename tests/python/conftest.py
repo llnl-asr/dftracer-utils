@@ -6,6 +6,7 @@ import gc
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 import pytest
@@ -33,7 +34,8 @@ def pytest_configure(config):
     except ImportError:
         pass
     else:
-        _set_fatal_fd(os.dup(2))
+        # A pytest-xdist worker on Windows has the null device there.
+        _set_fatal_fd(os.dup(sys.stderr.fileno() if sys.platform == "win32" else 2))
     config.addinivalue_line(
         "markers",
         "valgrind: representative case exercising a native path; the Valgrind "
@@ -66,7 +68,8 @@ def pytest_terminal_summary(terminalreporter):
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item):
     run_id = getattr(item.config, "workerinput", {}).get("testrunuid")
-    if run_id is None:
+    # Windows has no fcntl, and there scripts/run_python_tests.py runs the serial tests apart.
+    if run_id is None or sys.platform == "win32":
         return (yield)
     import fcntl
 

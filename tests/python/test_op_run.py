@@ -8,7 +8,6 @@ import collections
 import gzip
 import math
 import os
-import shutil
 
 import pytest
 
@@ -17,8 +16,7 @@ from dftracer.utils import jit
 from dftracer.utils._jit_op import JitOpError
 from dftracer.utils.plugins import Plugins
 
-_HAS_CXX = bool(shutil.which("c++") or shutil.which("clang++") or shutil.which("g++"))
-_needs_cxx = pytest.mark.skipif(not _HAS_CXX, reason="no C++ compiler for the jit backend")
+from .jit_common import requires_cxx
 
 
 @jit.op
@@ -36,7 +34,7 @@ def half(x: jit.f64) -> jit.f64:
     return x / 2
 
 
-@_needs_cxx
+@requires_cxx
 class TestStandalone:
     def test_single_op(self):
         assert double(5) == 10
@@ -72,7 +70,7 @@ class TestAuthoring:
                 return x
 
 
-@_needs_cxx
+@requires_cxx
 class TestInlineInPlugin:
     def test_op_inlined_into_each_event(self, tmp_path):
         tr = os.path.join(str(tmp_path), "t.pfw.gz")
@@ -163,7 +161,7 @@ def add_self(x: jit.i64) -> jit.i64:
     return x + x
 
 
-@_needs_cxx
+@requires_cxx
 class TestFusedExprLowering:
     """@jit.op over an array: the fused columnar Expr path vs. the existing
     per-element compose path, and the inspectable fuse/fallback decision."""
@@ -283,19 +281,19 @@ class TestStrOps:
     compose ABI as an opaque, variable-length record, not a fixed-size value
     this DSL can compare."""
 
-    @_needs_cxx
+    @requires_cxx
     def test_str_equality_produces_correct_result(self):
         # jit_run_op builds a fresh compose host per call and interns "POSIX"
         # (this op's only literal) before running, so it always lands at id 0.
         assert jit_op.run_op(is_posix, 0) == 1
         assert jit_op.run_op(is_posix, 1) == 0
 
-    @_needs_cxx
+    @requires_cxx
     def test_str_literal_with_control_bytes_compiles_and_matches(self):
         assert jit_op.run_op(is_awkward, 0) == 1
         assert jit_op.run_op(is_awkward, 1) == 0
 
-    @_needs_cxx
+    @requires_cxx
     def test_str_inequality_produces_correct_result(self):
         assert jit_op.run_op(not_posix, 0) == 0
         assert jit_op.run_op(not_posix, 1) == 1
@@ -334,7 +332,7 @@ class TestStrOps:
         # _FUSABLE_TYPE_ID, so a str op always takes the scalar path.
         assert not jit_op.can_fuse(is_posix)
 
-    @_needs_cxx
+    @requires_cxx
     def test_str_op_array_scalar_path_is_correct(self):
         result, fused = jit_op.run_op_array(is_posix, [0, 1, 0])
         assert not fused

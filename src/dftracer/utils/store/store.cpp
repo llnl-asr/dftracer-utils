@@ -44,7 +44,6 @@
 #include <dftracer/utils/store/store_id.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
-#include <fcntl.h>
 
 #include <algorithm>
 #include <array>
@@ -261,18 +260,17 @@ dstd::Error needs_flock_error(dstd::PathView path, const dstd::Error& cause) {
         common::constants::store::STORE_SINGLE_WRITER_ENV);
 }
 
-bool same_file(const dstd::fs::FileStat& a, const dstd::fs::FileStat& b) {
-    return a.dev == b.dev && a.ino == b.ino;
-}
+using dstd::fs::FileId;
+using dstd::fs::same_file;
 
-/// An open lock file by its (dev, ino), and whether the operation that
+/// An open lock file by its id, and whether the operation that
 /// opened it holds that file already.
 struct LockIdentity {
-    dstd::fs::FileStat id{};
+    FileId id;
     bool held = false;
 };
 
-/// The (dev, ino) of the open lock files that their owner holds. A flock of
+/// The ids of the open lock files that their owner holds. A flock of
 /// a second open of a held file waits for the owner itself, so each flock
 /// checks its file here first.
 class LockIds {
@@ -283,22 +281,22 @@ class LockIds {
         const dstd::File& file) const {
         auto id = file.stat();
         if (!id) return dstd::Unexpected<dstd::Error>(id.error());
-        return LockIdentity{*id, holds(*id)};
+        return LockIdentity{id->id, holds(id->id)};
     }
-    bool holds(const dstd::fs::FileStat& id) const {
-        for (const dstd::fs::FileStat& one : ids_) {
-            if (same_file(one, id)) return true;
+    bool holds(const FileId& id) const {
+        for (const FileId& one : ids_) {
+            if (one == id) return true;
         }
         return false;
     }
-    void add(const dstd::fs::FileStat& id) { ids_.push_back(id); }
+    void add(const FileId& id) { ids_.push_back(id); }
     void add(const LockIds& other) {
-        for (const dstd::fs::FileStat& one : other.ids_) ids_.push_back(one);
+        for (const FileId& one : other.ids_) ids_.push_back(one);
     }
     void clear() { ids_.clear(); }
 
    private:
-    dstd::Vector<dstd::fs::FileStat> ids_;
+    dstd::Vector<FileId> ids_;
 };
 
 /// How a lock is taken: Block waits while another holds it, Try never
@@ -334,7 +332,7 @@ dstd::Error shared_lock_error(dstd::PathView dir, dstd::StringView kind) {
 /// A held publish lock and the identity of its file.
 struct PublishLock {
     dstd::File file;
-    dstd::fs::FileStat id{};
+    FileId id;
 };
 
 /// The flock of the publish lock file of `dir`, held while the file stays
@@ -352,14 +350,10 @@ dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
         common::constants::store::STORE_PUBLISH_LOCK_NAME;
     const dstd::Path path = dir / name;
     const auto open_lock = [&]() -> dstd::Expected<dstd::File, dstd::Error> {
-        if (pinned == nullptr) {
-            return dstd::File::open(path,
-                                    {.access = dstd::Access::ReadWrite,
-                                     .creation = dstd::Creation::IfNeeded});
-        }
-        auto fd = pinned->open_file(name, O_RDWR | O_CREAT);
-        if (!fd) return dstd::Unexpected<dstd::Error>(fd.error());
-        return dstd::File::from_native_handle(fd->release());
+        const dstd::OpenOptions options{.access = dstd::Access::ReadWrite,
+                                        .creation = dstd::Creation::IfNeeded};
+        if (pinned == nullptr) return dstd::File::open(path, options);
+        return pinned->open_file(name, options);
     };
     const LockIds none;
     for (;;) {
@@ -405,7 +399,7 @@ dstd::Expected<PublishLock, dstd::Error> take_publish_lock(
         // longer names, which no later process locks.
         const auto named =
             pinned != nullptr ? pinned->stat(name) : dstd::fs::stat(path);
-        if (named && same_file(*named, mine->id)) {
+        if (named && named->id == mine->id) {
             return PublishLock{std::move(*opened), mine->id};
         }
         if (!named && !detail::path_is_gone(named.error())) {
@@ -450,7 +444,7 @@ struct LocalFence {
     std::atomic<bool> held{false};
 };
 
-using RootIdentity = dstd::Pair<std::uint64_t, std::uint64_t>;
+using RootIdentity = dstd::fs::FileId;
 
 /// The objects of a process table by key, shared by every holder of a key.
 /// An entry lives while a holder keeps its object, so the table is empty
@@ -720,7 +714,7 @@ class RootLocks {
     }
 
     /// The locks of `targets`, each opened by its directory or path and taken
-    /// in the order of the (dev, ino) of the files, none of them a lock of
+    /// in the order of the ids of the files, none of them a lock of
     /// `outer`, which the caller holds. One file under two names is
     /// refused, as its second flock would wait for the first. With
     /// `skip_gone`, a target whose directory was removed is left out: its
@@ -735,7 +729,7 @@ class RootLocks {
             struct Opened {
                 std::size_t target = 0;
                 dstd::File file;
-                dstd::fs::FileStat id{};
+                FileId id;
                 bool again = false;
             };
             dstd::Vector<Opened> opened;
@@ -765,8 +759,7 @@ class RootLocks {
             }
             const auto key = [&](const Opened& item) {
                 return dstd::make_tuple(
-                    item.id.dev, item.id.ino,
-                    dstd::StringView(targets[item.target].name));
+                    item.id, dstd::StringView(targets[item.target].name));
             };
             dstd::sort(opened.begin(), opened.end(),
                        [&](const Opened& a, const Opened& b) {
@@ -775,7 +768,7 @@ class RootLocks {
             for (std::size_t at = 1; at < opened.size(); ++at) {
                 Opened& item = opened[at];
                 const Opened& before = opened[at - 1];
-                if (!same_file(item.id, before.id)) continue;
+                if (item.id != before.id) continue;
                 // One name of one directory given twice is one lock.
                 const Target& mine = targets[item.target];
                 const Target& theirs = targets[before.target];
@@ -800,7 +793,8 @@ class RootLocks {
                 if (item.again) continue;
                 const Target& one = targets[item.target];
                 Held held;
-                held.key = dstd::fmt<"{}:{}">(item.id.dev, item.id.ino);
+                held.key = dstd::fmt<"{}:{}:{}">(item.id.dev, item.id.ino_high,
+                                                 item.id.ino);
                 held.local = lifecycle_mutexes().get(held.key);
                 if (wait == LockWait::Try && !try_lock_lifecycle(*held.local)) {
                     forget(held);
@@ -838,7 +832,7 @@ class RootLocks {
                 const auto named = one.parent != nullptr
                                        ? one.parent->stat(one.name)
                                        : dstd::fs::stat(one.shown.view());
-                if (!named || !same_file(*named, item.id)) {
+                if (!named || named->id != item.id) {
                     stale = true;
                     break;
                 }
@@ -884,18 +878,15 @@ class RootLocks {
     /// took the old one.
     static dstd::Expected<dstd::File, dstd::Error> open_target(
         const Target& one) {
-        if (one.parent == nullptr) {
-            const dstd::PathView up = one.shown.view().parent();
-            if (one.make_parent && !up.empty()) {
-                dstd::fs::create_directories(up).discard();
-            }
-            return dstd::File::open(one.shown,
-                                    {.access = dstd::Access::ReadWrite,
-                                     .creation = dstd::Creation::IfNeeded});
+        const dstd::OpenOptions options{.access = dstd::Access::ReadWrite,
+                                        .creation = dstd::Creation::IfNeeded};
+        if (one.parent != nullptr)
+            return one.parent->open_file(one.name, options);
+        const dstd::PathView up = one.shown.view().parent();
+        if (one.make_parent && !up.empty()) {
+            dstd::fs::create_directories(up).discard();
         }
-        auto fd = one.parent->open_file(one.name, O_RDWR | O_CREAT);
-        if (!fd) return dstd::Unexpected<dstd::Error>(fd.error());
-        return dstd::File::from_native_handle(fd->release());
+        return dstd::File::open(one.shown, options);
     }
     /// The identity of the directory that holds the lock file of `one`.
     static dstd::Expected<dstd::fs::FileStat, dstd::Error> parent_of(
@@ -934,7 +925,7 @@ class HeldLocks {
 
     /// The lock files held, for the flocks the operation takes next.
     const LockIds& ids() const { return ids_; }
-    bool holds(const dstd::fs::FileStat& id) const { return ids_.holds(id); }
+    bool holds(const FileId& id) const { return ids_.holds(id); }
 
     void add(RootLocks locks) {
         ids_.add(locks.ids());
@@ -1079,22 +1070,22 @@ struct PinnedRoot {
     dstd::Path path;
     dstd::Dir parent;
     dstd::Dir dir;
-    dstd::fs::FileStat parent_id{};
-    dstd::fs::FileStat id{};
+    FileId parent_id;
+    FileId id;
 
     dstd::StringView name() const { return path.view().filename(); }
-    RootIdentity identity() const { return RootIdentity(id.dev, id.ino); }
+    RootIdentity identity() const { return id; }
 
     /// True when the path still names this directory in this parent.
     bool at_path() const {
         const auto named = parent.lstat(name());
-        if (!named || !same_file(*named, id)) return false;
+        if (!named || named->id != id) return false;
         const auto now = dstd::fs::stat(path.view());
-        if (!now || !same_file(*now, id)) return false;
+        if (!now || now->id != id) return false;
         const dstd::PathView up = path.view().parent();
         const auto up_now =
             dstd::fs::stat(up.empty() ? dstd::PathView(".") : up);
-        return up_now && same_file(*up_now, parent_id);
+        return up_now && up_now->id == parent_id;
     }
 };
 
@@ -1114,17 +1105,12 @@ dstd::Expected<PinnedRoot, dstd::Error> pin_root(dstd::PathView path) {
     if (!id) return dstd::Unexpected<dstd::Error>(id.error());
     pin.parent = std::move(*parent);
     pin.dir = std::move(*dir);
-    pin.parent_id = *parent_id;
-    pin.id = *id;
+    pin.parent_id = parent_id->id;
+    pin.id = id->id;
     if (!pin.at_path()) {
         return dstd::Unexpected<dstd::Error>(moved_error(path));
     }
     return pin;
-}
-
-/// The descriptor `fd` as a File that owns it.
-dstd::File file_of(dstd::ScopedFd fd) {
-    return dstd::File::from_native_handle(fd.release());
 }
 
 }  // namespace
@@ -1381,7 +1367,7 @@ struct internal::StoreAccess {
     /// caller holds the root's lifecycle lock and fence, and keeps the
     /// states in `keep` until it let them go, so no last owner closes one
     /// under them.
-    static void mark_retired(dstd::Pair<std::uint64_t, std::uint64_t> identity,
+    static void mark_retired(const RootIdentity& identity,
                              dstd::Vector<dstd::SharedPtr<void>>& keep);
 };
 
@@ -1449,7 +1435,7 @@ constexpr int DELETE_ROUNDS = 16;
 /// each step opened by descriptor with no symlink followed.
 dstd::Expected<dstd::Dir, dstd::Error> open_below(const dstd::Dir& top,
                                                   dstd::StringView rel) {
-    auto at = dstd::Dir::open_fd(top.fd());
+    auto at = dstd::Dir::open_handle(top.native_handle());
     if (!at) return at;
     while (!rel.empty()) {
         const std::size_t cut = rel.find('/');
@@ -1612,15 +1598,15 @@ class TreeDelete {
             if (detail::path_is_gone(id.error())) return dstd::nullopt;
             return dstd::Unexpected<dstd::Error>(id.error());
         }
-        const RootIdentity identity(id->dev, id->ino);
-        const bool lock_held = lock_now && held_.holds(*lock_now);
-        const bool fence_held = fence_now && held_.holds(*fence_now);
+        const RootIdentity identity = id->id;
+        const bool lock_held = lock_now && held_.holds(lock_now->id);
+        const bool fence_held = fence_now && held_.holds(fence_now->id);
         const bool root_held = held_.holds_root(identity);
         const bool need_fence =
             !fence_held && (!root_held || fence_now.has_value());
         if (lock_held && !need_fence) return identity;
         if (!lock_held) {
-            auto up = dstd::Dir::open_fd(parent.fd());
+            auto up = dstd::Dir::open_handle(parent.native_handle());
             if (!up) return dstd::Unexpected<dstd::Error>(up.error());
             dstd::Vector<RootLocks::Target> targets;
             targets.push_back(RootLocks::Target{
@@ -1709,7 +1695,7 @@ struct Store::State {
     std::atomic<bool> marker_invalid{false};
     /// The physical root this state opened, verified under its lifecycle
     /// lock before the state was registered.
-    dstd::fs::FileStat dir_identity;
+    RootIdentity dir_identity;
     /// The directory, held open so its inode number stays taken after the
     /// directory is deleted and `dir_identity` cannot match a new one.
     dstd::File dir_hold;
@@ -1717,7 +1703,7 @@ struct Store::State {
     /// first fence and kept, with its device and inode. Only a holder of
     /// `local_fence` touches them.
     dstd::File lock_file;
-    RootIdentity lock_identity{0, 0};
+    RootIdentity lock_identity;
     mutable std::mutex mutex;
     dstd::SharedPtr<Runtime> runtime;
     dstd::SharedPtr<engine::Writer> writer;
@@ -1748,7 +1734,7 @@ struct Store::State {
     /// the file system has no flock.
     dstd::SharedPtr<LocalFence> local_fence;
     /// The physical root that `local_fence` is shared by, when known.
-    dstd::Optional<dstd::Pair<std::uint64_t, std::uint64_t>> fence_key;
+    dstd::Optional<RootIdentity> fence_key;
     /// The last fenced snapshot with the change count and the local epoch it
     /// was opened at, under published_mutex. Its generations stay a floor
     /// while both are the same: the count moves with each counted change of
@@ -2183,7 +2169,7 @@ dstd::Expected<void, dstd::Error> Store::State::open_lock_file() {
     }
     auto opened_stat = opened->stat();
     if (!opened_stat) return dstd::Unexpected<dstd::Error>(opened_stat.error());
-    lock_identity = RootIdentity(opened_stat->dev, opened_stat->ino);
+    lock_identity = opened_stat->id;
     lock_file = std::move(*opened);
     return {};
 }
@@ -2233,12 +2219,10 @@ Store::State::enter_fence(State& state) {
                 // names. The root is its directory: a lock file hard-linked
                 // into another tree at the path names the same inode.
                 const auto named = dstd::fs::stat(lock_path);
-                same = named && named->dev == state.lock_identity.first &&
-                       named->ino == state.lock_identity.second;
+                same = named && named->id == state.lock_identity;
                 if (same) {
                     const auto root = dstd::fs::stat(state.dir.view());
-                    same = root && root->dev == state.dir_identity.dev &&
-                           root->ino == state.dir_identity.ino;
+                    same = root && root->id == state.dir_identity;
                 }
                 if (same) {
                     auto held = fence.hold(&state.lock_file);
@@ -2295,7 +2279,7 @@ dstd::Expected<void, dstd::Error> Store::State::recheck_root(
     const auto now = dstd::fs::stat(dir.view());
     // The root is this one, and only its lock file was replaced: the next
     // fence opens the new one.
-    if (now && now->dev == dir_identity.dev && now->ino == dir_identity.ino) {
+    if (now && now->id == dir_identity) {
         // A missing lock file is made here, under the lifecycle lock, so
         // no retire moves the root meanwhile.
         auto made = dstd::File::open_at(
@@ -2335,7 +2319,7 @@ Store::State::open_fenced() {
     coro::BlockingRegion blocking;
     // The view reads the root this store holds by descriptor, so a fence
     // never reads another store made at the path.
-    auto base = dstd::Dir::open_fd(dir_hold.native_handle());
+    auto base = dstd::Dir::open_handle(dir_hold.native_handle());
     if (!base) return engine::open_error(dir.view(), base.error());
     auto opened = engine::Snapshot::open(
         dir.str(), verified,
@@ -2506,7 +2490,7 @@ bool Store::State::is_pinned() const {
     // never matches.
     const auto now = dstd::fs::stat(dir.view());
     if (!now) return !detail::path_is_gone(now.error());
-    return now->dev == dir_identity.dev && now->ino == dir_identity.ino;
+    return now->id == dir_identity;
 }
 
 void Store::State::ensure_marker(std::uint64_t id) const {
@@ -2669,7 +2653,7 @@ Store::State::get_or_open(dstd::PathView dir) {
     auto identity = held->stat();
     if (!identity) return dstd::Unexpected<dstd::Error>(identity.error());
     const auto named = dstd::fs::stat(key.view());
-    if (!named || named->dev != identity->dev || named->ino != identity->ino) {
+    if (!named || !same_file(*named, *identity)) {
         return dstd::Unexpected<dstd::Error>(stale_root_error(key.view()));
     }
     {
@@ -2681,8 +2665,7 @@ Store::State::get_or_open(dstd::PathView dir) {
             // state found above failed its check, so it is never taken.
             other = found->second.lock();
             if (other && other != known && !other->forked() &&
-                other->dir_identity.dev == identity->dev &&
-                other->dir_identity.ino == identity->ino &&
+                other->dir_identity == identity->id &&
                 !other->retired.load(std::memory_order_acquire)) {
                 return other;
             }
@@ -2698,9 +2681,9 @@ Store::State::get_or_open(dstd::PathView dir) {
                 dstd::Condition::Internal, "store: the pool table is full"));
         }
         created->self = created;
-        created->dir_identity = *identity;
+        created->dir_identity = identity->id;
         created->dir_hold = std::move(*held);
-        created->fence_key = RootIdentity(identity->dev, identity->ino);
+        created->fence_key = identity->id;
         created->local_fence = local_fences().get(*created->fence_key);
         states.insert_or_assign(dstd::String(key.str()), created);
         open_count.fetch_add(1, std::memory_order_relaxed);
@@ -4527,8 +4510,7 @@ dstd::Expected<std::size_t, dstd::Error> internal::adopt_retire(
 }
 
 void internal::StoreAccess::mark_retired(
-    dstd::Pair<std::uint64_t, std::uint64_t> identity,
-    dstd::Vector<dstd::SharedPtr<void>>& keep) {
+    const RootIdentity& identity, dstd::Vector<dstd::SharedPtr<void>>& keep) {
     dstd::Vector<dstd::SharedPtr<Store::State>> live;
     {
         std::lock_guard<std::mutex> lock(registry_mutex());
@@ -4536,8 +4518,7 @@ void internal::StoreAccess::mark_retired(
             auto state = entry.second.lock();
             if (!state) continue;
             fence_probe(internal::FencePoint::RegistryScan);
-            if (state->dir_identity.dev == identity.first &&
-                state->dir_identity.ino == identity.second) {
+            if (state->dir_identity == identity) {
                 state->retired.store(true, std::memory_order_release);
                 live.push_back(state);
             }
@@ -4627,7 +4608,7 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
                     dstd::Condition::Io, key.str(), into.error().message()));
         }
         // One folder under two names is one store.
-        if (same_file(from->id, into->id)) return std::size_t{0};
+        if (from->id == into->id) return std::size_t{0};
         // A move is a rename, which one file system holds.
         bool other_device = from->id.dev != into->id.dev;
 #if DFTRACER_UTILS_TEST_PROBES
@@ -4747,9 +4728,9 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
             !shared) {
             return dstd::Unexpected<dstd::Error>(shared.error());
         }
-        auto from_view = dstd::Dir::open_fd(from->dir.fd());
+        auto from_view = dstd::Dir::open_handle(from->dir.native_handle());
         if (!from_view) return dstd::Unexpected<dstd::Error>(from_view.error());
-        auto into_view = dstd::Dir::open_fd(into->dir.fd());
+        auto into_view = dstd::Dir::open_handle(into->dir.native_handle());
         if (!into_view) return dstd::Unexpected<dstd::Error>(into_view.error());
         auto overlap = engine::conflicting_scope(
             from_key.view(), key.view(), settled, retire_source,
@@ -5134,7 +5115,7 @@ dstd::Expected<void, dstd::Error> internal::replace_dir(
                       "store: {} appeared while {} was installed there">(
             dstd::Condition::Io, dst.str(), src.str()));
     }
-    const RootIdentity old_identity(present->dev, present->ino);
+    const RootIdentity old_identity = present->id;
     // The process side of the old root's fence, before any flock, as every
     // fence orders the two.
     held.add(dstd::make_unique<LocalHold>(old_identity));
@@ -5145,8 +5126,7 @@ dstd::Expected<void, dstd::Error> internal::replace_dir(
     auto fresh_lock =
         take_publish_lock(staged.view(), false, nullptr, &held.ids());
     if (!fresh_lock) return refuse(fresh_lock.error());
-    const dstd::File& fresh = held.add(
-        std::move(*fresh_lock), RootIdentity(fresh_id->dev, fresh_id->ino));
+    const dstd::File& fresh = held.add(std::move(*fresh_lock), fresh_id->id);
     auto old_lock = take_publish_lock(dst, false, nullptr, &held.ids());
     if (!old_lock) return refuse(old_lock.error());
     const dstd::File& old = held.add(std::move(*old_lock), old_identity);
@@ -5373,10 +5353,10 @@ dstd::Expected<dstd::Vector<dstd::Path>, dstd::Error> roots_inside(
     for (const dstd::Path& removal : removals) {
         auto inner = open_below(box, removal.str());
         if (!inner) continue;
-        auto claim_fd = inner->open_file(REMOVAL_CLAIM, O_RDWR);
-        if (!claim_fd) continue;
-        const dstd::File claim = file_of(std::move(*claim_fd));
-        const auto free = claim.try_lock();
+        const auto claim = inner->open_file(
+            REMOVAL_CLAIM, {.access = dstd::Access::ReadWrite});
+        if (!claim) continue;
+        const auto free = claim->try_lock();
         if (free.has_value() && !*free) {
             return dstd::Unexpected<dstd::Error>(
                 busy_error(box_path, dstd::fmt<"it holds the live removal {}">(
@@ -5467,7 +5447,7 @@ dstd::Expected<void, dstd::Error> retire_all(
         const auto now = dir->stat(".");
         if (!now) return dstd::Unexpected<dstd::Error>(now.error());
         const dstd::Path shown = box_path / root->str();
-        const RootIdentity identity(now->dev, now->ino);
+        const RootIdentity identity = now->id;
         if (auto fault = retire_fault(shown.view(), identity); !fault) {
             return dstd::Unexpected<dstd::Error>(
                 dstd::Error::from_format<"store: cannot retire {}: {}">(
@@ -5521,12 +5501,14 @@ dstd::Expected<RemovalBox, dstd::Error> make_removal_box(
             if (detail::path_is_gone(dir.error())) continue;
             return dstd::Unexpected<dstd::Error>(dir.error());
         }
-        auto claim = dir->open_file(REMOVAL_CLAIM, O_RDWR | O_CREAT);
+        auto claim = dir->open_file(REMOVAL_CLAIM,
+                                    {.access = dstd::Access::ReadWrite,
+                                     .creation = dstd::Creation::IfNeeded});
         if (!claim) {
             if (detail::path_is_gone(claim.error())) continue;
             return dstd::Unexpected<dstd::Error>(claim.error());
         }
-        box.claim = file_of(std::move(*claim));
+        box.claim = std::move(*claim);
         if (auto locked = box.claim.lock();
             !locked && !locked.error().is(dstd::Condition::Unsupported)) {
             return dstd::Unexpected<dstd::Error>(locked.error());
@@ -5635,12 +5617,14 @@ dstd::Expected<bool, dstd::Error> internal::remove_container(
     // The claim before anything else: a live removal holds it from the
     // birth of its container. One without a claim file is older, or a
     // stage whose maker died before its claim.
-    auto claim_fd = box->open_file(REMOVAL_CLAIM, O_RDWR | O_CREAT);
-    if (!claim_fd) {
-        if (detail::path_is_gone(claim_fd.error())) return false;
-        return dstd::Unexpected<dstd::Error>(claim_fd.error());
+    auto opened_claim =
+        box->open_file(REMOVAL_CLAIM, {.access = dstd::Access::ReadWrite,
+                                       .creation = dstd::Creation::IfNeeded});
+    if (!opened_claim) {
+        if (detail::path_is_gone(opened_claim.error())) return false;
+        return dstd::Unexpected<dstd::Error>(opened_claim.error());
     }
-    const dstd::File claim = file_of(std::move(*claim_fd));
+    const dstd::File claim = std::move(*opened_claim);
     auto claimed = claim.try_lock();
     if (!claimed.has_value()) {
         if (claimed.error().is(dstd::Condition::Unsupported)) return false;
@@ -5969,7 +5953,7 @@ void internal::fail_retire_rename_of(dstd::PathView root) {
     g_fail_retire_root.emplace(resolved ? std::move(*resolved)
                                         : dstd::Path(root));
     g_fail_retire_identity.reset();
-    if (found) g_fail_retire_identity.emplace(found->dev, found->ino);
+    if (found) g_fail_retire_identity = found->id;
 }
 #endif
 

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/string.h>
@@ -33,6 +34,10 @@ int errno_from_windows(DWORD error) noexcept;
 /// An error with the condition of @p error, its text and its number. Also sets
 /// what GetLastError gives, as some calls that fail do not.
 Error windows_error(DWORD error, StringView first, StringView second = {});
+
+/// The kind of an entry with these attributes. The tag counts only for a
+/// reparse point.
+fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept;
 
 /// What is known of the open @p handle. A symlink or junction shows as itself
 /// when the handle holds it. @p name goes in an error.
@@ -90,6 +95,11 @@ struct RelativeOpen {
 DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
                     HANDLE& out, bool* is_new = nullptr);
 
+/// Opens the entry @p name of the open directory @p root itself, whatever its
+/// kind. A link is not followed.
+Expected<File, Error> open_entry(HANDLE root, StringView name,
+                                 ACCESS_MASK access);
+
 /// Removes the entry that @p entry holds open, which needs DELETE access. The
 /// name is gone at once where the file system can do that, also while others
 /// have the file open. Returns 0 or a GetLastError code.
@@ -106,6 +116,11 @@ DWORD remove_entry(StringView path, bool wants_directory);
 /// null. Returns 0 or a GetLastError code: ERROR_ALREADY_EXISTS without
 /// @p replace when the name is taken.
 DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace);
+
+/// Makes @p name in the directory @p root a hard link to the file that
+/// @p entry holds open. Returns 0 or a GetLastError code:
+/// ERROR_ALREADY_EXISTS when the name is taken.
+DWORD link_open(HANDLE entry, HANDLE root, StringView name);
 
 }  // namespace dftracer::utils::dstd::internal
 

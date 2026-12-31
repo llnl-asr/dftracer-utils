@@ -1,47 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/dir.h>
-#include <dftracer/utils/dstd/file_probe.h>
+#include <dftracer/utils/dstd/dir_internal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/fs_internal.h>
 #include <dftracer/utils/dstd/os.h>
-#include <dftracer/utils/dstd/rename.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
 
 #include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include <ctime>
+#include <cstddef>
+#include <cstdint>
 
-namespace dftracer::utils::dstd::fs {
+namespace dftracer::utils::dstd {
 
-using internal::errno_error;
-using internal::make_message;
-using internal::PathCString;
-
-namespace {
-
-constexpr std::uint64_t NANOSECONDS_PER_SECOND = 1000000000ULL;
-constexpr std::size_t COPY_BUFFER_SIZE = 64 * 1024;
-constexpr std::uint32_t PERMISSION_BITS = 017777;
-
-Error not_a_directory_error(PathView path) {
-    return Error(Condition::Io,
-                 make_message(path.str(), {}, "exists and is not a directory"));
-}
-
-Error invalid_error(StringView what) {
-    return Error(Condition::InvalidArgument, what);
-}
-
-/// The path without trailing separators, so lstat names a symlink itself and
-/// not its target. A bare root keeps its separator.
-StringView strip_trailing_separators(StringView path) noexcept {
+StringView internal::strip_trailing_separators(StringView path) noexcept {
     const std::size_t root = path_detail::root_size(path, HOST_PATH_STYLE);
     std::size_t end = path.size();
     while (end > root && end > 1 &&
@@ -51,14 +24,24 @@ StringView strip_trailing_separators(StringView path) noexcept {
     return path.substr(0, end);
 }
 
-Expected<Dir, Error> open_dir_nofollow(int parent, StringView name,
-                                       StringView shown) {
-    const PathCString relative(name);
-    const int fd = ::openat(parent, relative.c_str(),
-                            O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
-    if (fd < 0) return Unexpected(errno_error(errno, shown));
-    return Dir(ScopedFd(fd));
+Expected<bool, Error> internal::accept_directory(PathView path) {
+    const Expected<fs::FileStat, Error> found = fs::stat(path);
+    if (!found) return Unexpected(found.error());
+    if (found->kind == fs::FileKind::Directory) return false;
+    return Unexpected(
+        Error(Condition::Io,
+              make_message(path.str(), {}, "exists and is not a directory")));
 }
+
+}  // namespace dftracer::utils::dstd
+
+namespace dftracer::utils::dstd::fs {
+
+using internal::errno_error;
+using internal::make_message;
+using internal::strip_trailing_separators;
+
+namespace {
 
 struct NamedEntry {
     std::size_t offset;
@@ -76,8 +59,15 @@ struct Listing {
     }
 };
 
+/// The error of a call on an entry of the directory shown as @p parent, with
+/// the whole path of the entry.
+Error child_error(const Error& error, StringView parent) {
+    return reword_error<"{}{}{}">(error, error.condition(), parent,
+                                  PATH_SEPARATOR, error.message());
+}
+
 /// Reads every entry of dir into out and closes the listing, so a caller
-/// that descends holds one descriptor per level.
+/// that descends holds one handle per level.
 Expected<void, Error> list_entries(const Dir& dir, StringView shown,
                                    Listing& out) {
     Expected<DirEntries, Error> entries = dir.entries();
@@ -118,7 +108,7 @@ Expected<void, Error> walk_children(const Dir& dir, WalkState& state) {
                 if (found.error().is(Condition::NotFound) && !state.strict) {
                     continue;
                 }
-                return Unexpected(found.error());
+                return Unexpected(child_error(found.error(), *state.path));
             }
             kind = found->kind;
         }
@@ -130,9 +120,11 @@ Expected<void, Error> walk_children(const Dir& dir, WalkState& state) {
             state.stopped = true;
         } else if (kind == FileKind::Directory &&
                    action != WalkAction::SkipDir) {
-            Expected<Dir, Error> child =
-                open_dir_nofollow(dir.fd(), name, StringView(*state.path));
-            if (!child) return Unexpected(child.error());
+            Expected<Dir, Error> child = dir.open_dir_nofollow(name);
+            if (!child) {
+                state.path->resize(parent_size);
+                return Unexpected(child_error(child.error(), *state.path));
+            }
             const Expected<void, Error> below = walk_children(*child, state);
             if (!below) return below;
         }
@@ -141,9 +133,10 @@ Expected<void, Error> walk_children(const Dir& dir, WalkState& state) {
     return {};
 }
 
-/// Removes everything below dir by name relative to the held descriptor, so a
-/// subdirectory swapped for a symlink during the run is never followed.
-Expected<std::uint64_t, Error> remove_children(Dir& dir, String& shown) {
+/// Removes everything below dir by name relative to the held directory, so a
+/// subdirectory swapped for a symlink during the run is never followed. shown
+/// is the path of dir.
+Expected<std::uint64_t, Error> remove_children(const Dir& dir, String& shown) {
     Listing listing;
     const Expected<void, Error> listed =
         list_entries(dir, StringView(shown), listing);
@@ -152,124 +145,85 @@ Expected<std::uint64_t, Error> remove_children(Dir& dir, String& shown) {
     const std::size_t parent_size = shown.size();
     for (const NamedEntry& entry : listing.entries) {
         const StringView name = listing.name(entry);
-        shown.push_back(PATH_SEPARATOR);
-        shown.append(name);
-        const PathCString relative{name};
-        struct stat info;
-        if (::fstatat(dir.fd(), relative.c_str(), &info, AT_SYMLINK_NOFOLLOW) !=
-            0) {
-            const int error = errno;
-            if (error == ENOENT) {
-                shown.resize(parent_size);
-                continue;
-            }
-            return Unexpected(errno_error(error, StringView(shown)));
+        const Expected<FileStat, Error> found = dir.lstat(name);
+        if (!found) {
+            if (found.error().is(Condition::NotFound)) continue;
+            return Unexpected(child_error(found.error(), shown));
         }
-        if (S_ISDIR(info.st_mode)) {
-            Expected<Dir, Error> child =
-                open_dir_nofollow(dir.fd(), name, StringView(shown));
-            if (!child) return Unexpected(child.error());
-            const Expected<std::uint64_t, Error> below =
-                remove_children(*child, shown);
-            if (!below) return below;
-            count += *below;
-            if (::unlinkat(dir.fd(), relative.c_str(), AT_REMOVEDIR) != 0 &&
-                errno != ENOENT) {
-                return Unexpected(errno_error(errno, StringView(shown)));
+        if (found->kind == FileKind::Directory) {
+            {
+                const Expected<Dir, Error> child = dir.open_dir_nofollow(name);
+                if (!child)
+                    return Unexpected(child_error(child.error(), shown));
+                shown.push_back(PATH_SEPARATOR);
+                shown.append(name);
+                const Expected<std::uint64_t, Error> below =
+                    remove_children(*child, shown);
+                if (!below) return below;
+                count += *below;
+                shown.resize(parent_size);
             }
-        } else if (::unlinkat(dir.fd(), relative.c_str(), 0) != 0 &&
-                   errno != ENOENT) {
-            return Unexpected(errno_error(errno, StringView(shown)));
+            const Expected<bool, Error> removed = dir.remove_dir(name);
+            if (!removed.has_value()) {
+                if (!removed.error().is(Condition::NotFound))
+                    return Unexpected(child_error(removed.error(), shown));
+            } else if (!*removed) {
+                return Unexpected(
+                    child_error(errno_error(ENOTEMPTY, name), shown));
+            }
+        } else {
+            const Expected<void, Error> removed = dir.unlink(name);
+            if (!removed && !removed.error().is(Condition::NotFound))
+                return Unexpected(child_error(removed.error(), shown));
         }
         ++count;
-        shown.resize(parent_size);
     }
     return count;
+}
+
+Expected<void, Error> copy_link(PathView from, PathView to, CopyMode mode) {
+    const Expected<internal::Symlink, Error> link =
+        internal::read_symlink(from);
+    if (!link) return Unexpected(link.error());
+    Expected<bool, Error> made = internal::make_symlink(*link, to);
+    if (made.has_value() && !*made && mode == CopyMode::Overwrite) {
+        const internal::PathCString name(to.str());
+        const int error = internal::remove_file(name.view());
+        if (error != 0 && error != ENOENT)
+            return Unexpected(errno_error(error, to.str()));
+        made = internal::make_symlink(*link, to);
+    }
+    if (!made.has_value()) return Unexpected(made.error());
+    if (!*made) return Unexpected(errno_error(EEXIST, to.str(), link->target));
+    return {};
 }
 
 Expected<void, Error> copy_entry(PathView from, PathView to, CopyMode mode) {
     const Expected<FileStat, Error> found = lstat(from);
     if (!found) return Unexpected(found.error());
-    if (found->kind == FileKind::Directory) {
-        const PathCString target(to.str());
-        if (::mkdir(target.c_str(), 0777) != 0) {
-            const int error = errno;
-            if (error != EEXIST || mode == CopyMode::FailIfExists) {
-                return Unexpected(errno_error(error, to.str()));
-            }
-            const Expected<bool, Error> is_dir = is_directory(to);
-            if (!is_dir.has_value()) return Unexpected(is_dir.error());
-            if (!*is_dir) return Unexpected(not_a_directory_error(to));
-        }
-        const Expected<Dir, Error> dir = Dir::open(from);
-        if (!dir) return Unexpected(dir.error());
-        Expected<DirEntries, Error> listing = dir->entries();
-        if (!listing) return Unexpected(listing.error());
-        for (const DirEntry& entry : *listing) {
-            const Path child_from = from / entry.name;
-            const Path child_to = to / entry.name;
-            const Expected<void, Error> copied =
-                copy_entry(child_from.view(), child_to.view(), mode);
-            if (!copied) return copied;
-        }
-        if (listing->error() != 0) {
-            return Unexpected(errno_error(listing->error(), from.str()));
-        }
-        if (::chmod(target.c_str(), found->mode & 07777) != 0) {
-            return Unexpected(errno_error(errno, to.str()));
-        }
-        return {};
+    if (found->kind == FileKind::Symlink) return copy_link(from, to, mode);
+    if (found->kind != FileKind::Directory) return copy_file(from, to, mode);
+    const Expected<bool, Error> made = mode == CopyMode::FailIfExists
+                                           ? internal::make_directory(to, 0777)
+                                           : create_directory(to);
+    if (!made.has_value()) return Unexpected(made.error());
+    if (!*made && mode == CopyMode::FailIfExists)
+        return Unexpected(errno_error(EEXIST, to.str()));
+    const Expected<Dir, Error> dir = Dir::open(from);
+    if (!dir) return Unexpected(dir.error());
+    Expected<DirEntries, Error> listing = dir->entries();
+    if (!listing) return Unexpected(listing.error());
+    for (const DirEntry& entry : *listing) {
+        const Path child_from = from / entry.name;
+        const Path child_to = to / entry.name;
+        const Expected<void, Error> copied =
+            copy_entry(child_from.view(), child_to.view(), mode);
+        if (!copied) return copied;
     }
-    if (found->kind != FileKind::Symlink) return copy_file(from, to, mode);
-    const PathCString source(from.str());
-    char target_text[PATH_MAX];
-    const ssize_t length =
-        ::readlink(source.c_str(), target_text, sizeof target_text - 1);
-    if (length < 0) return Unexpected(errno_error(errno, from.str()));
-    target_text[length] = '\0';
-    const PathCString link(to.str());
-    if (::symlink(target_text, link.c_str()) == 0) return {};
-    const int error = errno;
-    if (error != EEXIST || mode == CopyMode::FailIfExists) {
-        return Unexpected(errno_error(error, to.str()));
-    }
-    if (::unlink(link.c_str()) != 0 ||
-        ::symlink(target_text, link.c_str()) != 0) {
-        return Unexpected(errno_error(errno, to.str()));
-    }
-    return {};
+    if (listing->error() != 0)
+        return Unexpected(errno_error(listing->error(), from.str()));
+    return set_permissions(to, found->mode & 07777);
 }
-
-}  // namespace
-
-Expected<FileStat, Error> stat(PathView path) {
-    const PathCString name(path.str());
-    struct stat info;
-    if (::stat(name.c_str(), &info) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return internal::make_file_stat(info);
-}
-
-Expected<FileStat, Error> lstat(PathView path) {
-    const PathCString name(path.str());
-    struct stat info;
-    if (::lstat(name.c_str(), &info) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return internal::make_file_stat(info);
-}
-
-Expected<bool, Error> exists(PathView path) {
-    const PathCString name(path.str());
-    struct stat info;
-    if (::stat(name.c_str(), &info) == 0) return true;
-    const int error = errno;
-    if (error == ENOENT || error == ENOTDIR) return false;
-    return Unexpected(errno_error(error, path.str()));
-}
-
-namespace {
 
 Expected<bool, Error> is_kind(PathView path, FileKind kind) {
     const Expected<FileStat, Error> found = stat(path);
@@ -288,23 +242,11 @@ Expected<bool, Error> is_regular_file(PathView path) {
     return is_kind(path, FileKind::File);
 }
 
-Expected<bool, Error> create_directory(PathView path) {
-    const PathCString name(path.str());
-    if (::mkdir(name.c_str(), 0777) == 0) return true;
-    const int error = errno;
-    if (error != EEXIST) return Unexpected(errno_error(error, path.str()));
-    const Expected<FileStat, Error> found = stat(path);
-    if (!found) return Unexpected(found.error());
-    if (found->kind != FileKind::Directory) {
-        return Unexpected(not_a_directory_error(path));
-    }
-    return false;
-}
-
 Expected<bool, Error> create_directories(PathView path) {
     const StringView bytes = path.str();
     if (bytes.empty()) {
-        return Unexpected(invalid_error("empty path, no directory to create"));
+        return Unexpected(Error(Condition::InvalidArgument,
+                                "empty path, no directory to create"));
     }
     const std::size_t root = path_detail::root_size(bytes, HOST_PATH_STYLE);
     std::size_t end = bytes.size();
@@ -327,261 +269,80 @@ Expected<bool, Error> create_directories(PathView path) {
     return created;
 }
 
-Expected<bool, Error> remove(PathView path) {
-    const StringView bytes = strip_trailing_separators(path.str());
-    const Expected<FileStat, Error> found = lstat(PathView(bytes));
-    if (!found) {
-        if (found.error().is(Condition::NotFound)) return false;
-        return Unexpected(found.error());
-    }
-    const PathCString name(bytes);
-    const int failed = found->kind == FileKind::Directory
-                           ? ::rmdir(name.c_str())
-                           : ::unlink(name.c_str());
-    if (failed == 0) return true;
-    const int error = errno;
-    if (error == ENOENT || error == ENOTDIR) return false;
-    return Unexpected(errno_error(error, path.str()));
-}
-
 Expected<std::uint64_t, Error> remove_all(PathView path) {
-    const StringView bytes = strip_trailing_separators(path.str());
-    const Expected<FileStat, Error> found = lstat(PathView(bytes));
+    const PathView named(strip_trailing_separators(path.str()));
+    const Expected<FileStat, Error> found = lstat(named);
     if (!found) {
         if (found.error().is(Condition::NotFound)) return std::uint64_t{0};
         return Unexpected(found.error());
     }
-    if (found->kind != FileKind::Directory) {
-        const Expected<bool, Error> removed = remove(PathView(bytes));
-        if (!removed.has_value()) return Unexpected(removed.error());
-        return static_cast<std::uint64_t>(*removed);
-    }
-    Expected<Dir, Error> dir = open_dir_nofollow(AT_FDCWD, bytes, bytes);
-    if (!dir) {
-        if (dir.error().is(Condition::NotFound)) return std::uint64_t{0};
-        return Unexpected(dir.error());
-    }
-    String shown(bytes);
-    const Expected<std::uint64_t, Error> below = remove_children(*dir, shown);
-    if (!below) return below;
-    const PathCString name(bytes);
-    if (::rmdir(name.c_str()) != 0) {
-        const int error = errno;
-        if (error == ENOENT) return *below;
-        return Unexpected(errno_error(error, bytes));
-    }
-    return *below + 1;
-}
-
-Expected<void, Error> rename(PathView from, PathView to) {
-    const PathCString source(from.str());
-    const PathCString target(to.str());
-    const int status = internal::probed_rename(
-        internal::rename_at, AT_FDCWD, source.view(), AT_FDCWD, target.view());
-    if (status != 0) {
-        return Unexpected(errno_error(errno, from.str(), to.str()));
-    }
-    return {};
-}
-
-Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
-    const PathCString source(from.str());
-    const PathCString target(to.str());
-    const int status =
-        internal::probed_rename(internal::rename_exclusive, AT_FDCWD,
-                                source.view(), AT_FDCWD, target.view());
-    if (status == 0) return true;
-    const int error = errno;
-    if (error == EEXIST) return false;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
-        error == EOPNOTSUPP) {
-        return Unexpected(Error(
-            Condition::Unsupported,
-            make_message(from.str(), to.str(),
-                         "the file system cannot rename without replacing")));
-    }
-    return Unexpected(errno_error(error, from.str(), to.str()));
-}
-
-Expected<void, Error> rename_exchange(PathView a, PathView b) {
-    const PathCString first(a.str());
-    const PathCString second(b.str());
-    if (internal::rename_swap(first.view(), second.view()) == 0) return {};
-    const int error = errno;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
-        error == EOPNOTSUPP) {
-        return Unexpected(
-            Error(Condition::Unsupported,
-                  make_message(a.str(), b.str(),
-                               "the file system cannot swap two entries")));
-    }
-    return Unexpected(errno_error(error, a.str(), b.str()));
-}
-
-namespace {
-
-ScopedFd open_fd(const PathCString& path, int flags) {
-    ssize_t fd = -1;
-    do {
-        fd = detail::probed(detail::FileCall::Open, 0, [&](std::size_t) {
-            return ::open(path.c_str(), flags | O_CLOEXEC, 0644);
-        });
-    } while (fd < 0 && errno == EINTR);
-    return ScopedFd(static_cast<int>(fd));
-}
-
-Expected<void, Error> write_all(const ScopedFd& fd, StringView data,
-                                PathView path) {
-    while (!data.empty()) {
-        const ssize_t put = detail::probed(
-            detail::FileCall::Write, data.size(), [&](std::size_t size) {
-                return ::write(fd.get(), data.data(), size);
-            });
-        if (put < 0 && errno == EINTR) continue;
-        if (put <= 0)
-            return Unexpected(errno_error(put < 0 ? errno : EIO, path.str()));
-        data.remove_prefix(static_cast<std::size_t>(put));
-    }
-    return {};
-}
-
-/// A network disk can report a full disk only here.
-Expected<void, Error> close_written(ScopedFd fd, PathView path) {
-    const ssize_t status =
-        detail::probed(detail::FileCall::Close, 0,
-                       [&](std::size_t) { return ::close(fd.release()); });
-    if (status != 0 && errno != EINTR)
-        return Unexpected(errno_error(errno, path.str()));
-    return {};
-}
-
-}  // namespace
-
-Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode) {
-    const PathCString source(from.str());
-    const PathCString target(to.str());
-    const ScopedFd in = open_fd(source, O_RDONLY);
-    if (!in.valid()) return Unexpected(errno_error(errno, from.str()));
-    bool created = true;
-    ScopedFd out;
-    if (mode == CopyMode::FailIfExists) {
-        out = open_fd(target, O_WRONLY | O_CREAT | O_EXCL);
-    } else {
-        out = open_fd(target, O_WRONLY);
-        created = false;
-        if (!out.valid() && errno == ENOENT) {
-            out = open_fd(target, O_WRONLY | O_CREAT | O_EXCL);
-            created = true;
+    if (found->kind == FileKind::Directory) {
+        std::uint64_t below = 0;
+        // Closed before the removal: some file systems of Windows keep the name
+        // of an open folder.
+        {
+            const Expected<Dir, Error> dir = internal::open_dir_nofollow(named);
+            if (!dir) {
+                if (dir.error().is(Condition::NotFound))
+                    return std::uint64_t{0};
+                return Unexpected(dir.error());
+            }
+            String shown(named.str());
+            const Expected<std::uint64_t, Error> removed =
+                remove_children(*dir, shown);
+            if (!removed) return removed;
+            below = *removed;
         }
+        const internal::PathCString name(named.str());
+        const int error = internal::remove_empty_directory(name.view());
+        if (error == ENOENT) return below;
+        if (error != 0) return Unexpected(errno_error(error, named.str()));
+        return below + 1;
     }
-    if (!out.valid()) return Unexpected(errno_error(errno, to.str()));
-    const auto fail = [&](Error error) -> Expected<void, Error> {
-        if (created) ::unlink(target.c_str());
-        return Unexpected(std::move(error));
-    };
-    struct stat in_info;
-    struct stat out_info;
-    if (::fstat(in.get(), &in_info) != 0) {
-        return fail(errno_error(errno, from.str()));
-    }
-    if (::fstat(out.get(), &out_info) != 0) {
-        return fail(errno_error(errno, to.str()));
-    }
-    if (in_info.st_dev == out_info.st_dev &&
-        in_info.st_ino == out_info.st_ino) {
-        return fail(invalid_error("source and target are the same file"));
-    }
-    if (::fchmod(out.get(), in_info.st_mode & 07777) != 0) {
-        return fail(errno_error(errno, to.str()));
-    }
-    if (!created && ::ftruncate(out.get(), 0) != 0) {
-        return fail(errno_error(errno, to.str()));
-    }
-    char buffer[COPY_BUFFER_SIZE];
-    for (;;) {
-        const ssize_t got = ::read(in.get(), buffer, sizeof buffer);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            return fail(errno_error(errno, from.str()));
-        }
-        if (got == 0) break;
-        const StringView read(buffer, static_cast<std::size_t>(got));
-        if (auto wrote = write_all(out, read, to); !wrote)
-            return fail(std::move(wrote.error()));
-    }
-    if (auto closed = close_written(std::move(out), to); !closed)
-        return fail(std::move(closed.error()));
-    return {};
+    const Expected<bool, Error> removed = remove(named);
+    if (!removed.has_value()) return Unexpected(removed.error());
+    return std::uint64_t{*removed ? 1U : 0U};
 }
 
 Expected<void, Error> copy_tree(PathView from, PathView to, CopyMode mode) {
     return copy_entry(from, to, mode);
 }
 
-Expected<void, Error> set_permissions(PathView path, std::uint32_t mode) {
-    if ((mode & ~PERMISSION_BITS) != 0) {
-        return Unexpected(invalid_error("mode has a bit above 017777"));
-    }
-    const PathCString name(path.str());
-    if (::chmod(name.c_str(), static_cast<mode_t>(mode)) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return {};
+Expected<std::uint64_t, Error> file_size(PathView path) {
+    const Expected<FileStat, Error> found = stat(path);
+    if (!found) return Unexpected(found.error());
+    return found->size;
 }
 
-Expected<void, Error> create_symlink(PathView target, PathView link) {
-    const PathCString to(target.str());
-    const PathCString from(link.str());
-    if (::symlink(to.c_str(), from.c_str()) != 0) {
-        return Unexpected(errno_error(errno, link.str(), target.str()));
+Expected<std::uint64_t, Error> mtime_ns(PathView path) {
+    const Expected<FileStat, Error> found = stat(path);
+    if (!found) return Unexpected(found.error());
+    return found->mtime_ns;
+}
+
+Expected<Path, Error> weakly_canonical(PathView path) {
+    if (path.empty()) return Path();
+    StringView head = strip_trailing_separators(path.str());
+    String tail;
+    for (;;) {
+        const Expected<Path, Error> resolved = canonical(PathView(head));
+        if (resolved) {
+            Path joined = *resolved;
+            if (!tail.empty()) joined /= StringView(tail);
+            return normalize(joined.view());
+        }
+        if (!resolved.error().is(Condition::NotFound)) {
+            return Unexpected(resolved.error());
+        }
+        const PathView view{head};
+        const StringView name = view.filename();
+        // "." is the current directory, so a failure there ends the climb.
+        if (name.empty() || name == ".") return Unexpected(resolved.error());
+        tail = tail.empty() ? String(name) : fmt<"{}/{}">(name, tail);
+        head = view.parent().str();
+        if (head.empty()) head = ".";
     }
-    return {};
 }
-
-Expected<Path, Error> absolute(PathView path) {
-    if (path_detail::is_absolute(path.str(), HOST_PATH_STYLE)) {
-        return Path(path);
-    }
-    char cwd[PATH_MAX];
-    if (::getcwd(cwd, sizeof cwd) == nullptr) {
-        return Unexpected(errno_error(errno, "getcwd"));
-    }
-    return PathView(StringView(cwd)) / path.str();
-}
-
-Expected<Path, Error> canonical(PathView path) {
-    const PathCString name(path.str());
-    // Not a null buffer: in a forked child under TSan, realpath is the oldest
-    // one of glibc, which refuses it.
-    char resolved[PATH_MAX];
-    if (::realpath(name.c_str(), resolved) == nullptr) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return Path(resolved);
-}
-
-Expected<String, Error> read_file(PathView path) {
-    const PathCString name(path.str());
-    const ScopedFd fd = open_fd(name, O_RDONLY);
-    if (!fd.valid()) return Unexpected(errno_error(errno, path.str()));
-    String out;
-    const int error = internal::read_to_end(fd.get(), out);
-    if (error != 0) return Unexpected(errno_error(error, path.str()));
-    return out;
-}
-
-namespace {
-
-Expected<void, Error> write_with_flags(PathView path, StringView data,
-                                       int flags) {
-    const PathCString name(path.str());
-    ScopedFd fd = open_fd(name, flags | O_WRONLY | O_CREAT);
-    if (!fd.valid()) return Unexpected(errno_error(errno, path.str()));
-    if (auto wrote = write_all(fd, data, path); !wrote) return wrote;
-    return close_written(std::move(fd), path);
-}
-
-}  // namespace
 
 bool match_name(StringView pattern, StringView name) noexcept {
     std::size_t at = 0;
@@ -700,114 +461,6 @@ bool glob_match_name(StringView pattern, StringView name) noexcept {
     }
 }
 
-Expected<void, Error> write_file(PathView path, StringView data) {
-    return write_with_flags(path, data, O_TRUNC);
-}
-
-Expected<void, Error> append_file(PathView path, StringView data) {
-    return write_with_flags(path, data, O_APPEND);
-}
-
-Expected<void, Error> sync_directory(PathView path) {
-    const Expected<Dir, Error> dir = Dir::open(path);
-    if (!dir) return Unexpected(dir.error());
-    int error = 0;
-    do {
-        error = ::fsync(dir->fd()) == 0 ? 0 : errno;
-    } while (error == EINTR);
-    if (error == 0 || error == EINVAL || error == ENOTSUP ||
-        error == EOPNOTSUPP)
-        return {};
-    return Unexpected(errno_error(error, path.str()));
-}
-
-Expected<Path, Error> weakly_canonical(PathView path) {
-    if (path.empty()) return Path();
-    StringView head = strip_trailing_separators(path.str());
-    String tail;
-    for (;;) {
-        const Expected<Path, Error> resolved = canonical(PathView(head));
-        if (resolved) {
-            Path joined = *resolved;
-            if (!tail.empty()) joined /= StringView(tail);
-            return normalize(joined.view());
-        }
-        if (!resolved.error().is(Condition::NotFound)) {
-            return Unexpected(resolved.error());
-        }
-        const PathView view{head};
-        const StringView name = view.filename();
-        // "." is the current directory, so a failure there ends the climb.
-        if (name.empty() || name == ".") return Unexpected(resolved.error());
-        tail = tail.empty() ? String(name) : fmt<"{}/{}">(name, tail);
-        head = view.parent().str();
-        if (head.empty()) head = ".";
-    }
-}
-
-Path temp_directory() {
-    // dstd sits below common, so TMPDIR is read here and not through Env.
-    const char* dir = std::getenv("TMPDIR");
-    if (dir != nullptr && dir[0] != '\0') return Path(StringView(dir));
-    return Path(StringView("/tmp"));
-}
-
-Expected<Path, Error> current_path() {
-    char buffer[PATH_MAX];
-    if (::getcwd(buffer, sizeof buffer) == nullptr) {
-        return Unexpected(errno_error(errno, "getcwd"));
-    }
-    return Path(StringView(buffer));
-}
-
-Expected<SpaceInfo, Error> space(PathView path) {
-    const PathCString name(path.str());
-    struct statvfs info;
-    if (::statvfs(name.c_str(), &info) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    const std::uint64_t unit =
-        info.f_frsize != 0 ? info.f_frsize : info.f_bsize;
-    SpaceInfo out;
-    out.capacity = static_cast<std::uint64_t>(info.f_blocks) * unit;
-    out.free = static_cast<std::uint64_t>(info.f_bfree) * unit;
-    out.available = static_cast<std::uint64_t>(info.f_bavail) * unit;
-    return out;
-}
-
-Expected<std::uint64_t, Error> file_size(PathView path) {
-    const Expected<FileStat, Error> found = stat(path);
-    if (!found) return Unexpected(found.error());
-    return found->size;
-}
-
-Expected<std::uint64_t, Error> mtime_ns(PathView path) {
-    const Expected<FileStat, Error> found = stat(path);
-    if (!found) return Unexpected(found.error());
-    return found->mtime_ns;
-}
-
-Expected<void, Error> resize_file(PathView path, std::uint64_t size) {
-    const PathCString name(path.str());
-    if (::truncate(name.c_str(), static_cast<off_t>(size)) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return {};
-}
-
-Expected<void, Error> set_mtime_ns(PathView path, std::uint64_t ns) {
-    const PathCString name(path.str());
-    struct timespec times[2];
-    times[0].tv_sec = 0;
-    times[0].tv_nsec = UTIME_OMIT;
-    times[1].tv_sec = static_cast<time_t>(ns / NANOSECONDS_PER_SECOND);
-    times[1].tv_nsec = static_cast<long>(ns % NANOSECONDS_PER_SECOND);
-    if (::utimensat(AT_FDCWD, name.c_str(), times, 0) != 0) {
-        return Unexpected(errno_error(errno, path.str()));
-    }
-    return {};
-}
-
 Expected<std::uint64_t, Error> walk(
     PathView root, FunctionRef<WalkAction(PathView path, FileKind kind)> fn) {
     const StringView bytes = strip_trailing_separators(root.str());
@@ -820,7 +473,7 @@ Expected<std::uint64_t, Error> walk(
     if (action == WalkAction::Stop) return state.count;
     if (found->kind != FileKind::Directory) return state.count;
     if (action == WalkAction::SkipDir) return state.count;
-    Expected<Dir, Error> dir = open_dir_nofollow(AT_FDCWD, bytes, bytes);
+    Expected<Dir, Error> dir = internal::open_dir_nofollow(PathView(bytes));
     if (!dir) return Unexpected(dir.error());
     const Expected<void, Error> below = walk_children(*dir, state);
     if (!below) return Unexpected(below.error());

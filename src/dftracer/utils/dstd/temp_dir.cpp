@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/dir_internal.h>
+#include <dftracer/utils/dstd/fs_internal.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 
 #include <cerrno>
-#include <cstdlib>
 
 namespace dftracer::utils::dstd {
 
 Expected<TempDir, Error> TempDir::create(StringView prefix, PathView parent) {
     if (parent.str().find('\0') != StringView::npos ||
-        prefix.find('/') != StringView::npos ||
+        PathView(prefix).filename() != prefix ||
         prefix.find('\0') != StringView::npos)
         return Unexpected(
             internal::errno_error(EINVAL, "temporary directory prefix"));
     auto root = fs::absolute(parent);
     if (!root) return Unexpected(root.error());
-    String path((root->view() / fmt<"{}XXXXXX">(prefix)).str());
-    if (!::mkdtemp(path.data()))
-        return Unexpected(internal::errno_error(errno, path));
-    return TempDir(Path::from_string(std::move(path)));
+    // By path, because a parent that can be written need not be readable.
+    const auto name = internal::make_unique(prefix, [&](StringView made) {
+        return internal::make_directory((root->view() / made).view(), 0700);
+    });
+    if (!name) return Unexpected(name.error());
+    return TempDir(root->view() / *name);
 }
 TempDir::~TempDir() {
     if (!path_.empty()) fs::remove_all(path_).discard();

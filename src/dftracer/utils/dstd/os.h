@@ -35,6 +35,9 @@ Error errno_error(int error, StringView first, StringView second = {});
 /// An error with the condition of the errno value @p error and this text.
 Error error_with_text(int error, StringView text);
 
+/// The error of a file system that refuses direct I/O.
+Error direct_refused(StringView path);
+
 /// The error of an unlink that failed on the new temporary file at @p path.
 /// Closes @p file and tries once more to remove the path. The result is the
 /// first unlink error, also when the second removal fails.
@@ -71,6 +74,13 @@ Expected<void, Error> check_can_add_files(CStringView dir);
 /// Removes the empty folder at @p path, but no file and no link that took its
 /// place. Returns 0 or an errno value.
 int remove_empty_directory(CStringView path) noexcept;
+
+/// Removes the file or the link itself at @p path, never a directory, and gives
+/// an errno value, or 0.
+int remove_file(CStringView path) noexcept;
+
+/// Closes the open @p handle, which gives back its lock, and drops an error.
+void drop_handle(NativeHandle handle) noexcept;
 
 /// Whether reads and writes of @p file take an offset. A pipe and a terminal
 /// have none. Does no I/O.

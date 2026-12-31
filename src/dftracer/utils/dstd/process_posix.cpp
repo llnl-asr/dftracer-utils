@@ -235,6 +235,8 @@ String user_name() {
                                                        : String();
 }
 
+void ignore_closed_pipes() noexcept { (void)::signal(SIGPIPE, SIG_IGN); }
+
 String kill_reason(int code) {
     return fmt<"signal {} ({})">(code, signal_name(code));
 }

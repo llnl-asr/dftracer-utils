@@ -61,6 +61,7 @@ endfunction()
 set(browser_targets "")
 foreach(
   test
+  dstd/test_dir
   dstd/test_file
   dstd/test_fs
   common/test_spill_dir

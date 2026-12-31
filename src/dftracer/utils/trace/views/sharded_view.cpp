@@ -606,7 +606,7 @@ dstd::Result<ShardRun> start_shard_run(dstd::PathView root) {
     if (!into) return into.error();
     const auto shared = dstd::fs::stat(shards);
     if (!shared) return shared.error();
-    if (shared->dev != into->dev) {
+    if (shared->id.dev != into->id.dev) {
         return common::make_error<
             "{} is on another file system than the index, so no shard in it "
             "can be merged">(common::ErrorCode::InvalidArgument, shards.str());
@@ -656,7 +656,7 @@ dstd::Result<dstd::File> hold_shard_run(dstd::PathView run_dir) {
     if (!named || (locked.has_value() && !*locked))
         return gone("its call has ended");
     const auto held = lock->stat();
-    if (!held || held->dev != named->dev || held->ino != named->ino)
+    if (!held || !dstd::fs::same_file(*held, *named))
         return gone("its call has ended");
     return std::move(*lock);
 }

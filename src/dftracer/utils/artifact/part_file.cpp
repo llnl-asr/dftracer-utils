@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/dir_internal.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -13,7 +14,6 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
-#include <fcntl.h>
 
 #include <cstdlib>
 #include <utility>
@@ -67,13 +67,12 @@ Neighbours ask_neighbours(dstd::PathView path, const dstd::Dir& beside,
             return;
         }
         if (stat->kind != dstd::fs::FileKind::File) return;
-        auto opened =
-            beside.open_file(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        auto opened = dstd::internal::open_file_nofollow(beside, name);
         if (!opened) {
             out.has_unknown = true;
             return;
         }
-        const auto file = dstd::File::from_native_handle(opened->release());
+        const dstd::File& file = *opened;
         // A copy that somebody writes now reads as damaged, and as no artifact
         // when its first bytes are not there yet.
         const auto is_written_now = [&] {
@@ -159,9 +158,9 @@ void touch_parts(const dstd::Dir& beside, dstd::Span<const DroppedFile> files) {
         }
         if (!folder) continue;
         // The owner needs no right to write for that.
-        auto file = folder->open_file(path->file, O_RDONLY | O_NOFOLLOW);
-        if (file)
-            dstd::File::from_native_handle(file->release()).touch().discard();
+        const auto file =
+            dstd::internal::open_file_nofollow(*folder, path->file);
+        if (file) file->touch().discard();
     }
 }
 

@@ -3913,7 +3913,7 @@ TEST_SUITE("store publish fence") {
         // The destination's file is the one it had.
         const auto kept = dstd::fs::stat(copy.view());
         REQUIRE(kept.has_value());
-        CHECK(kept->ino == copied->ino);
+        CHECK(dstd::fs::same_file(*kept, *copied));
         CHECK(data_files_in(from).size() == 2);
         Helper source(from);
         CHECK(value_of(source, "raw", "/a", "k") == "1");
@@ -3989,7 +3989,7 @@ TEST_SUITE("store publish fence") {
         CHECK(refused.starts_with("ERR"));
         const auto kept = dstd::fs::stat(copy.view());
         REQUIRE(kept.has_value());
-        CHECK(kept->ino == copied->ino);
+        CHECK(dstd::fs::same_file(*kept, *copied));
         CHECK(data_files_in(from).size() == 1);
         Helper source(from);
         CHECK(value_of(source, "raw", "/a", "k") == "1");

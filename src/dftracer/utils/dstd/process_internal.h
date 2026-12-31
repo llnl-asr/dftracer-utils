@@ -54,6 +54,10 @@ struct EnvVar {
     StringView value;
 };
 
+/// Makes a write to a pipe with no reader an error and not the end of this
+/// process, as it always is on Windows. Only a tool may call it.
+void ignore_closed_pipes() noexcept;
+
 enum class ProgramEnd : std::uint8_t { Exited, Killed };
 
 struct ProgramResult {

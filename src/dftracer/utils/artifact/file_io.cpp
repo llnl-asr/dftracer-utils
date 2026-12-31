@@ -104,7 +104,7 @@ dstd::Vector<ByteRange> RangeReads::join(dstd::Vector<ByteRange> ranges) {
             ByteRange& last = out.back();
             const std::uint64_t end = std::max(last.end(), r.end());
             const bool is_near =
-                r.offset <= last.end() || r.offset - last.end() < NEAR;
+                r.offset <= last.end() || r.offset - last.end() < NEAR_BYTES;
             if (r.end() <= last.end() ||
                 (is_near && end - last.offset <= MAX_READ)) {
                 last.size = end - last.offset;
@@ -218,7 +218,7 @@ dstd::Result<bool> link_file(dstd::PathView from, dstd::PathView to) {
         return other.error();
     }
     DFTRACER_UTILS_TRY(const dstd::fs::FileStat one, dstd::fs::lstat(from));
-    return one.ino == other->ino && one.dev == other->dev;
+    return dstd::fs::same_file(one, *other);
 }
 
 }  // namespace

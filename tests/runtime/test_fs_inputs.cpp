@@ -411,6 +411,18 @@ TEST_CASE("a hard link and the file it links name one file") {
     }
 }
 
+TEST_CASE("files of a file system that numbers no file stay apart") {
+    Tree t;
+    const common::InputStatScope kept;
+    common::InputFileStat stat;
+    stat.id.dev = 7;
+    stat.is_regular_file = true;
+    for (const char* name : {"a.pfw.gz", "b.txt"})
+        common::remember_input(t.at(name).view(), stat);
+    CHECK(t.expand_rel({"a.pfw.gz", "b.txt", "a.pfw.gz"}) ==
+          names({"a.pfw.gz", "b.txt"}));
+}
+
 TEST_CASE("staging names are skipped by scans and globs, not by name") {
     Tree t;
     Names in;

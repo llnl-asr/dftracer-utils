@@ -20,9 +20,7 @@ struct InputFileStat {
     std::int64_t mtime = 0;
     /// Nanoseconds since the epoch, to tell two writes within one second.
     std::int64_t mtime_ns = 0;
-    /// Two paths with the same pair name one file.
-    std::uint64_t dev = 0;
-    std::uint64_t ino = 0;
+    dstd::fs::FileId id{};
     bool is_directory = false;
     bool is_regular_file = false;
 };
@@ -32,8 +30,7 @@ inline InputFileStat input_stat_of(const dstd::fs::FileStat& st) noexcept {
     out.size = st.size;
     out.mtime_ns = static_cast<std::int64_t>(st.mtime_ns);
     out.mtime = out.mtime_ns / 1000000000;
-    out.dev = st.dev;
-    out.ino = st.ino;
+    out.id = st.id;
     out.is_directory = st.kind == dstd::fs::FileKind::Directory;
     out.is_regular_file = st.kind == dstd::fs::FileKind::File;
     return out;

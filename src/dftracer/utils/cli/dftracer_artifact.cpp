@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -32,13 +33,11 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/plugins/host/global_plugins.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <utility>
 
@@ -248,7 +247,7 @@ class Sink {
                     "stdout">(ErrorCode::InvalidArgument, output);
             DFTRACER_UTILS_TRY(const dstd::fs::FileStat source,
                                dstd::fs::stat(artifact));
-            if (old.dev == source.dev && old.ino == source.ino)
+            if (dstd::fs::same_file(old, source))
                 return make_error<
                     "-o {} is the artifact itself: give another "
                     "file">(ErrorCode::InvalidArgument, output);
@@ -256,34 +255,26 @@ class Sink {
         }
         const dstd::PathView target = out.target_;
         DFTRACER_UTILS_TRY(
-            out.staged_,
-            artifact::detail::PrivateFile::make(
-                target.parent() /
-                    dstd::fmt<".{}.tmp-{}-{}">(target.filename(), ::getpid(),
-                                               artifact::detail::new_id()),
-                mode));
+            out.staged_, artifact::detail::PrivateFile::make(
+                             target.parent() / dstd::fmt<".{}.tmp-{}-{}">(
+                                                   target.filename(),
+                                                   dstd::internal::process_id(),
+                                                   artifact::detail::new_id()),
+                             mode));
         return out;
     }
 
-    /// False when nothing reads the other end of the pipe any more.
+    /// False when stdout takes no more. The end of the tool says why.
     dstd::Result<bool> write(dstd::ByteView bytes) {
         const coro::BlockingRegion blocking;
-        const int fd =
-            staged_ ? staged_->file().native_handle() : STDOUT_FILENO;
-        while (!bytes.empty()) {
-            const ::ssize_t n =
-                ::write(fd, bytes.data(),
-                        std::min(bytes.size(), dstd::File::MAX_IO_BYTES));
-            if (n >= 0) {
-                bytes = bytes.subspan(static_cast<std::size_t>(n));
-            } else if (errno == EPIPE) {
-                return false;
-            } else if (errno != EINTR) {
-                return dstd::internal::errno_error(
-                    errno, staged_ ? target_.str() : "stdout");
-            }
+        if (staged_) {
+            DFTRACER_UTILS_TRY_VOID(staged_->file().write_all_at(at_, bytes));
+            at_ += bytes.size();
+            return true;
         }
-        return true;
+        return cli::write_output(stdout, {bytes.as<char>(), bytes.size()}) ==
+                   0 &&
+               cli::flush_output(stdout) == 0;
     }
 
     dstd::Result<void> finish() {
@@ -301,6 +292,8 @@ class Sink {
 
     dstd::Path target_;
     dstd::Optional<artifact::detail::PrivateFile> staged_;
+    /// The bytes that `staged_` has.
+    std::uint64_t at_ = 0;
 };
 
 dstd::Result<int> print(dstd::StringView text) {
@@ -474,7 +467,7 @@ dstd::Result<void> read_bytes(const ArtifactArgs& cli,
             "--limit counts the rows of a table, and '{}' is a "
             "{}">(ErrorCode::InvalidArgument, item.name, item.kind_name);
     if (item.kind != Kind::Note && cli.output.empty() &&
-        ::isatty(STDOUT_FILENO) != 0)
+        dstd::internal::is_terminal(stdout))
         return make_error<
             "'{}' is a {}, and its bytes are not for a terminal: "
             "write them to a file with -o">(ErrorCode::InvalidArgument,
@@ -638,7 +631,7 @@ dstd::String description() {
 
 int main(int argc, char** argv) {
     // A closed pipe is the end of the output and no crash.
-    std::signal(SIGPIPE, SIG_IGN);
+    dstd::internal::ignore_closed_pipes();
     return cli::cli_main<ArtifactArgs>(
         argc, argv, "dftracer_artifact", description(),
         [](const ArtifactArgs& cli) {

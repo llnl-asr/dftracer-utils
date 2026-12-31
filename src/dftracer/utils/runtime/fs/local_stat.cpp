@@ -26,8 +26,8 @@ dstd::fs::FileStat make_file_stat(const io::Statx& info) noexcept {
     out.mtime_ns =
         static_cast<std::uint64_t>(info.mtime.sec) * NANOS_PER_SECOND +
         info.mtime.nsec;
-    out.dev = makedev(info.dev_major, info.dev_minor);
-    out.ino = info.ino;
+    out.id.dev = makedev(info.dev_major, info.dev_minor);
+    out.id.ino = info.ino;
     out.mode = info.mode;
     out.kind = kind_from_mode(out.mode);
     return out;

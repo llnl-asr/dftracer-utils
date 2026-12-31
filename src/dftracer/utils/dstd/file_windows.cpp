@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_windows.h>
@@ -225,35 +226,10 @@ Expected<File, Error> cut_if_asked(File file, const OpenOptions& options,
     return file;
 }
 
-Expected<File, Error> open_entry(HANDLE dir, StringView name,
-                                 ACCESS_MASK access) {
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    const DWORD error = internal::open_relative(
-        dir, name,
-        {access | SYNCHRONIZE, FILE_OPEN,
-         FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT},
-        handle);
-    if (error != 0) return Unexpected(windows_error(error, name));
-    return File::from_native_handle(internal::from_system(handle));
-}
-
 }  // namespace
 
-File::~File() {
-    if (is_open()) (void)::CloseHandle(to_system(handle_));
-}
-
-File::File(File&& other) noexcept : handle_(other.handle_) {
-    other.handle_ = INVALID_HANDLE;
-}
-
-File& File::operator=(File&& other) noexcept {
-    if (this != &other) {
-        if (is_open()) (void)::CloseHandle(to_system(handle_));
-        handle_ = other.handle_;
-        other.handle_ = INVALID_HANDLE;
-    }
-    return *this;
+void internal::drop_handle(NativeHandle handle) noexcept {
+    (void)::CloseHandle(to_system(handle));
 }
 
 Expected<int, Error> File::native_open_flags(OpenOptions options) {
@@ -282,8 +258,14 @@ Expected<File, Error> File::open(PathView path, OpenOptions options) {
     HANDLE handle =
         ::CreateFileW(name.c_str(), words.access, internal::SHARE_ALL, nullptr,
                       words.creation, words.attributes | open_flags, nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-        return Unexpected(windows_error(::GetLastError(), path.str()));
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = ::GetLastError();
+        if (options.caching == Caching::Bypass &&
+            error == ERROR_INVALID_PARAMETER) {
+            return Unexpected(internal::direct_refused(path.str()));
+        }
+        return Unexpected(windows_error(error, path.str()));
+    }
     const bool is_new = words.creation == OPEN_ALWAYS &&
                         ::GetLastError() != ERROR_ALREADY_EXISTS;
     File file(internal::from_system(handle));
@@ -369,14 +351,13 @@ Expected<std::size_t, Error> File::append(ByteView data) const {
     return write_piece(to_system(handle_), AT_THE_END, data);
 }
 
-Expected<fs::FileStat, Error> File::stat() const { return stat_of(handle_); }
-
 Expected<fs::FileStat, Error> File::stat_of(NativeHandle handle) {
     return internal::stat_handle(to_system(handle), "stat");
 }
 
 Expected<fs::FileStat, Error> File::stat_at(StringView name) const {
-    auto entry = open_entry(to_system(handle_), name, FILE_READ_ATTRIBUTES);
+    auto entry =
+        internal::open_entry(to_system(handle_), name, FILE_READ_ATTRIBUTES);
     if (!entry) return Unexpected(entry.error());
     return internal::stat_handle(to_system(entry->handle_), name);
 }
@@ -390,8 +371,8 @@ Expected<std::uint64_t, Error> File::link_count() const {
 }
 
 Expected<void, Error> File::remove_at(StringView name) const {
-    auto entry =
-        open_entry(to_system(handle_), name, DELETE | FILE_READ_ATTRIBUTES);
+    auto entry = internal::open_entry(to_system(handle_), name,
+                                      DELETE | FILE_READ_ATTRIBUTES);
     if (!entry) return Unexpected(entry.error());
     const auto found = entry->stat();
     if (!found) return Unexpected(found.error());
@@ -403,7 +384,7 @@ Expected<void, Error> File::remove_at(StringView name) const {
 }
 
 Expected<void, Error> File::rename_at(StringView from, StringView to) const {
-    auto entry = open_entry(to_system(handle_), from, DELETE);
+    auto entry = internal::open_entry(to_system(handle_), from, DELETE);
     if (!entry) return Unexpected(entry.error());
     const DWORD error = internal::rename_open(
         to_system(entry->handle_), to_system(handle_), to, /*replace=*/true);
@@ -515,6 +496,23 @@ Expected<void, Error> File::resize(std::uint64_t size) const {
     if (!::SetFileInformationByHandle(to_system(handle_), FileEndOfFileInfo,
                                       &end, sizeof(end)))
         return Unexpected(windows_error(::GetLastError(), "resize"));
+    return {};
+}
+
+Expected<void, Error> File::touch() const {
+    const std::uint64_t now = system_now_ns();
+    DWORD error = internal::set_mtime(to_system(handle_), now);
+    if (error == ERROR_ACCESS_DENIED) {
+        // A file that is open for reads only.
+        HANDLE writer =
+            ::ReOpenFile(to_system(handle_), FILE_WRITE_ATTRIBUTES,
+                         internal::SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS);
+        error = writer == INVALID_HANDLE_VALUE
+                    ? ::GetLastError()
+                    : internal::set_mtime(writer, now);
+        if (writer != INVALID_HANDLE_VALUE) (void)::CloseHandle(writer);
+    }
+    if (error != 0) return Unexpected(windows_error(error, "touch"));
     return {};
 }
 

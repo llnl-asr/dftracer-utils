@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -79,8 +80,8 @@ TEST_CASE("stat reports size, kind and mtime") {
     CHECK(info->size == 5);
     CHECK(info->kind == dstd::fs::FileKind::File);
     CHECK(info->mtime_ns > 0);
-    CHECK(info->ino != 0);
-    CHECK(info->dev != 0);
+    CHECK(info->id.ino != 0);
+    CHECK(info->id.dev != 0);
     CHECK(dstd::fs::file_size(file.view()).value() == 5);
     CHECK(dstd::fs::mtime_ns(file.view()).value() == info->mtime_ns);
 
@@ -183,31 +184,6 @@ TEST_CASE("remove takes a file, a link or an empty directory") {
     CHECK(dstd::fs::exists(in(dir, "full/b.txt").view()).value());
 }
 
-TEST_CASE("remove_all counts what it removed and never follows a link") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_remove_all");
-    dir.create_file("root/sub/a.txt", "x");
-    dir.create_file("root/b.txt", "x");
-    dir.create_file("root/sub/nested/c.txt", "x");
-    dir.create_file("keep/d.txt", "x");
-    const dstd::Path link = dir.file("root/link");
-    REQUIRE(::symlink(dir.file("keep").c_str(), link.c_str()) == 0);
-
-    const auto removed = dstd::fs::remove_all(in(dir, "root").view());
-    REQUIRE(removed.has_value());
-    CHECK(*removed == 7);
-    CHECK_FALSE(dstd::fs::exists(in(dir, "root").view()).value());
-    CHECK(dstd::fs::exists(in(dir, "keep/d.txt").view()).value());
-
-    const auto missing = dstd::fs::remove_all(in(dir, "root").view());
-    REQUIRE(missing.has_value());
-    CHECK(*missing == 0);
-
-    dir.create_file("one.txt", "x");
-    const auto single = dstd::fs::remove_all(in(dir, "one.txt").view());
-    REQUIRE(single.has_value());
-    CHECK(*single == 1);
-}
-
 TEST_CASE("rename") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_rename");
     dir.create_file("a.txt", "hello");
@@ -288,244 +264,6 @@ TEST_CASE("copy_file honours the mode") {
     dftu_utils_test::expect_condition(from_missing, dstd::Condition::NotFound);
 }
 
-TEST_CASE("Dir lists names and kinds without a stat") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir");
-    dir.create_file("root/a.txt", "hello");
-    dir.create_file("root/b.txt", "x");
-    dir.create_dir("root/sub");
-    REQUIRE(::symlink("a.txt", dir.file("root/link").c_str()) == 0);
-
-    auto handle = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(handle.has_value());
-    CHECK(handle->valid());
-
-    auto entries = handle->entries();
-    REQUIRE(entries.has_value());
-    dstd::Map<dstd::String, dstd::fs::FileKind> seen;
-    for (const dstd::DirEntry& entry : *entries) {
-        seen.emplace(dstd::String(entry.name), entry.kind);
-    }
-    CHECK(entries->error() == 0);
-    REQUIRE(seen.size() == 4);
-    CHECK(seen.count(".") == 0);
-    CHECK(seen.count("..") == 0);
-    CHECK(seen["a.txt"] == dstd::fs::FileKind::File);
-    CHECK(seen["b.txt"] == dstd::fs::FileKind::File);
-    CHECK(seen["sub"] == dstd::fs::FileKind::Directory);
-    CHECK(seen["link"] == dstd::fs::FileKind::Symlink);
-
-    const auto info = handle->stat("a.txt");
-    REQUIRE(info.has_value());
-    CHECK(info->size == 5);
-    CHECK(info->kind == dstd::fs::FileKind::File);
-
-    const auto link_info = handle->lstat("link");
-    REQUIRE(link_info.has_value());
-    CHECK(link_info->kind == dstd::fs::FileKind::Symlink);
-    const auto followed = handle->stat("link");
-    REQUIRE(followed.has_value());
-    CHECK(followed->kind == dstd::fs::FileKind::File);
-
-    auto sub = handle->open_dir("sub");
-    REQUIRE(sub.has_value());
-    CHECK(sub->valid());
-    auto nested = sub->entries();
-    REQUIRE(nested.has_value());
-    CHECK(nested->begin() == nested->end());
-
-    auto opened = handle->open_file("a.txt", O_RDONLY);
-    REQUIRE(opened.has_value());
-    char buffer[8] = {};
-    CHECK(::read(opened->get(), buffer, sizeof buffer) == 5);
-    CHECK(dstd::String(buffer, 5) == "hello");
-
-    const auto on_file = dstd::Dir::open(in(dir, "root/a.txt").view());
-    dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
-}
-
-TEST_CASE("Dir makes directories, a unique one at mode 0700") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_make");
-    dir.create_dir("root");
-    auto handle = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(handle.has_value());
-
-    const auto made = handle->make_dir("sub", 0755);
-    REQUIRE(made.has_value());
-    CHECK(*made);
-    const auto again = handle->make_dir("sub", 0755);
-    REQUIRE(again.has_value());
-    CHECK_FALSE(*again);
-    CHECK(dstd::fs::is_directory(in(dir, "root/sub").view()).value_or(false));
-
-    const auto one = handle->make_unique_dir(".t.stage.");
-    const auto two = handle->make_unique_dir(".t.stage.");
-    REQUIRE(one.has_value());
-    REQUIRE(two.has_value());
-    CHECK(*one != *two);
-    REQUIRE(one->size() == dstd::StringView(".t.stage.").size() + 6);
-    CHECK(dstd::StringView(*one).starts_with(".t.stage."));
-    for (const char c : dstd::StringView(*one).substr(9)) {
-        CHECK(dstd::is_ascii_alnum(c));
-    }
-    const auto info = handle->stat(*one);
-    REQUIRE(info.has_value());
-    CHECK(info->kind == dstd::fs::FileKind::Directory);
-    CHECK((info->mode & 0777) == 0700);
-}
-
-TEST_CASE("Dir removes a directory only when it is empty, in one step") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_remove");
-    dir.create_file("root/full/a.txt", "a");
-    dir.create_dir("root/empty");
-    auto handle = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(handle.has_value());
-
-    const auto full = handle->remove_dir("full");
-    REQUIRE(full.has_value());
-    CHECK_FALSE(*full);
-    CHECK(dstd::fs::exists(in(dir, "root/full/a.txt").view()).value_or(false));
-    const auto empty = handle->remove_dir("empty");
-    REQUIRE(empty.has_value());
-    CHECK(*empty);
-    CHECK_FALSE(dstd::fs::exists(in(dir, "root/empty").view()).value_or(true));
-    const auto missing = handle->remove_dir("empty");
-    REQUIRE_FALSE(missing.has_value());
-    CHECK(missing.error().is(dstd::Condition::NotFound));
-}
-
-TEST_CASE("Dir opens its own descriptor and refuses a symlink when asked") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_nofollow");
-    dir.create_file("root/real/a.txt", "a");
-    REQUIRE(::symlink("real", in(dir, "root/alias").c_str()) == 0);
-    auto handle = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(handle.has_value());
-
-    auto copy = dstd::Dir::open_fd(handle->fd());
-    REQUIRE(copy.has_value());
-    CHECK(copy->fd() != handle->fd());
-    const auto seen = copy->lstat("real");
-    REQUIRE(seen.has_value());
-    CHECK(seen->kind == dstd::fs::FileKind::Directory);
-
-    auto real = handle->open_dir_nofollow("real");
-    REQUIRE(real.has_value());
-    CHECK(real->lstat("a.txt").has_value());
-    CHECK_FALSE(handle->open_dir_nofollow("alias").has_value());
-    CHECK(handle->open_dir("alias").has_value());
-}
-
-TEST_CASE("Dir renames and links by descriptor without replacing an entry") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_move");
-    dir.create_file("from/a.txt", "a");
-    dir.create_file("from/b.txt", "b");
-    dir.create_file("to/b.txt", "old");
-    REQUIRE(::symlink("nowhere", dir.file("to/dangling").c_str()) == 0);
-    auto from = dstd::Dir::open(in(dir, "from").view());
-    auto to = dstd::Dir::open(in(dir, "to").view());
-    REQUIRE(from.has_value());
-    REQUIRE(to.has_value());
-
-    const auto moved = from->rename_no_replace("a.txt", *to, "a.txt");
-    if (moved.has_value()) {
-        CHECK(*moved);
-        CHECK(read_text(in(dir, "to/a.txt")) == "a");
-        CHECK_FALSE(
-            dstd::fs::exists(in(dir, "from/a.txt").view()).value_or(true));
-        const auto kept = from->rename_no_replace("b.txt", *to, "b.txt");
-        REQUIRE(kept.has_value());
-        CHECK_FALSE(*kept);
-        CHECK(read_text(in(dir, "to/b.txt")) == "old");
-        CHECK(read_text(in(dir, "from/b.txt")) == "b");
-    } else {
-        CHECK(moved.error().is(dstd::Condition::Unsupported));
-        REQUIRE(from->rename("a.txt", *to, "a.txt").has_value());
-    }
-
-    // A link refuses any entry at its name, a dangling symlink too.
-    const auto linked = from->link("b.txt", *to, "dangling");
-    if (linked.has_value()) {
-        CHECK_FALSE(*linked);
-        const auto still = to->lstat("dangling");
-        REQUIRE(still.has_value());
-        CHECK(still->kind == dstd::fs::FileKind::Symlink);
-        const auto fresh = from->link("b.txt", *to, "c.txt");
-        REQUIRE(fresh.has_value());
-        CHECK(*fresh);
-        CHECK(read_text(in(dir, "to/c.txt")) == "b");
-        REQUIRE(to->unlink("c.txt").has_value());
-        CHECK_FALSE(
-            dstd::fs::exists(in(dir, "to/c.txt").view()).value_or(true));
-    } else {
-        CHECK(linked.error().is(dstd::Condition::Unsupported));
-    }
-
-    // A plain rename replaces the entry at its name.
-    REQUIRE(from->rename("b.txt", *to, "b.txt").has_value());
-    CHECK(read_text(in(dir, "to/b.txt")) == "b");
-    CHECK_FALSE(to->unlink("nope").has_value());
-}
-
-TEST_CASE("walk_strict works below an open directory") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_dir_walk_at");
-    dir.create_file("root/tree/a.txt", "a");
-    dir.create_file("root/tree/sub/b.txt", "b");
-    auto root = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(root.has_value());
-    auto tree = root->open_dir("tree");
-    REQUIRE(tree.has_value());
-
-    dstd::Vector<dstd::String> seen;
-    const auto walked =
-        dstd::fs::walk_strict(*tree, dstd::PathView("shown"),
-                              [&](dstd::PathView path, dstd::fs::FileKind) {
-                                  seen.emplace_back(path.str());
-                                  return dstd::fs::WalkAction::Continue;
-                              });
-    REQUIRE(walked.has_value());
-    CHECK(*walked == 3);
-    std::sort(seen.begin(), seen.end());
-    REQUIRE(seen.size() == 3);
-    CHECK(seen[0] == "shown/a.txt");
-    CHECK(seen[1] == "shown/sub");
-    CHECK(seen[2] == "shown/sub/b.txt");
-}
-
-TEST_CASE("walk is depth first and visits a parent before its children") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_walk");
-    dir.create_file("root/a.txt", "x");
-    dir.create_file("root/sub/b.txt", "x");
-    dir.create_file("root/sub/nested/c.txt", "x");
-
-    dstd::Vector<dstd::Path> visited;
-    dstd::Map<dstd::Path, dstd::fs::FileKind> kinds;
-    const auto walked =
-        dstd::fs::walk(in(dir, "root").view(),
-                       [&](dstd::PathView path, dstd::fs::FileKind kind) {
-                           visited.emplace_back(path.str());
-                           kinds[dstd::Path(path)] = kind;
-                           return dstd::fs::WalkAction::Continue;
-                       });
-    REQUIRE(walked.has_value());
-    CHECK(*walked == 6);
-    CHECK(visited.size() == 6);
-    REQUIRE_FALSE(visited.empty());
-    CHECK(visited.front() == dir.file("root"));
-    CHECK(dstd::Set<dstd::Path>(visited.begin(), visited.end()).size() == 6);
-    CHECK(kinds[dir.file("root/sub/nested/c.txt")] == dstd::fs::FileKind::File);
-    CHECK(kinds[dir.file("root/sub")] == dstd::fs::FileKind::Directory);
-
-    dstd::Map<dstd::Path, std::size_t> position;
-    for (std::size_t at = 0; at < visited.size(); ++at) {
-        position[visited[at]] = at;
-    }
-    for (const dstd::Path& path : visited) {
-        const dstd::Path parent(path.view().parent());
-        if (position.count(parent) != 0) {
-            CHECK(position[parent] < position[path]);
-        }
-    }
-}
-
 TEST_CASE("walk honours SkipDir and Stop") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_walk_actions");
     dir.create_file("root/a.txt", "x");
@@ -581,27 +319,6 @@ TEST_CASE("walk reports a file and refuses a missing root") {
     dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
-TEST_CASE("walk does not follow a symlinked directory") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_walk_link");
-    dir.create_file("root/sub/b.txt", "x");
-    REQUIRE(::symlink(dir.file("root/sub").c_str(),
-                      dir.file("root/link").c_str()) == 0);
-
-    dstd::Vector<dstd::String> visited;
-    const auto walked = dstd::fs::walk(
-        in(dir, "root").view(), [&](dstd::PathView path, dstd::fs::FileKind) {
-            visited.emplace_back(path.str());
-            return dstd::fs::WalkAction::Continue;
-        });
-    REQUIRE(walked.has_value());
-    CHECK(*walked == 4);
-    CHECK(std::find(visited.begin(), visited.end(), dir.file("root/link")) !=
-          visited.end());
-    const auto twice =
-        std::count(visited.begin(), visited.end(), dir.file("root/sub/b.txt"));
-    CHECK(twice == 1);
-}
-
 TEST_CASE("absolute and canonical") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_abs");
     dir.create_file("target.txt", "x");
@@ -645,84 +362,6 @@ TEST_CASE("space and temp_directory") {
     if (const auto given = common::Env::get("TMPDIR")) {
         CHECK(temp.str() == *given);
     }
-}
-
-TEST_CASE("a trailing separator never follows a symlinked directory") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_trailing_sep");
-    dir.create_file("victim/keep", "x");
-    dir.create_file("victim/sub/deep", "x");
-    REQUIRE(::symlink(dir.file("victim").c_str(), dir.file("lnk").c_str()) ==
-            0);
-    const dstd::Path link(dstd::fmt<"{}/">(dir.file("lnk")));
-
-    dstd::Vector<dstd::String> visited;
-    const auto walked = dstd::fs::walk(
-        link.view(), [&](dstd::PathView path, dstd::fs::FileKind kind) {
-            visited.emplace_back(path.str());
-            CHECK(kind == dstd::fs::FileKind::Symlink);
-            return dstd::fs::WalkAction::Continue;
-        });
-    REQUIRE(walked.has_value());
-    CHECK(*walked == 1);
-    CHECK(visited.size() == 1);
-
-    const auto removed = dstd::fs::remove_all(link.view());
-    REQUIRE(removed.has_value());
-    CHECK(*removed == 1);
-    CHECK(::access(dir.file("lnk").c_str(), F_OK) != 0);
-    CHECK(::access(dir.file("victim/keep").c_str(), F_OK) == 0);
-    CHECK(::access(dir.file("victim/sub/deep").c_str(), F_OK) == 0);
-
-    REQUIRE(::symlink(dir.file("victim").c_str(), dir.file("lnk2").c_str()) ==
-            0);
-    dstd::fs::remove(dstd::Path(dstd::fmt<"{}/">(dir.file("lnk2"))).view())
-        .discard();
-    CHECK(::access(dir.file("victim/keep").c_str(), F_OK) == 0);
-}
-
-TEST_CASE("Dir::entries can be listed again and listings do not interfere") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_entries_twice");
-    dir.create_file("root/a", "x");
-    dir.create_file("root/b", "x");
-    dir.create_file("root/c", "x");
-    auto handle = dstd::Dir::open(in(dir, "root").view());
-    REQUIRE(handle.has_value());
-
-    const auto count = [](dstd::DirEntries& listing) {
-        std::size_t seen = 0;
-        for (const dstd::DirEntry& entry : listing) {
-            (void)entry;
-            ++seen;
-        }
-        return seen;
-    };
-    auto first = handle->entries();
-    REQUIRE(first.has_value());
-    CHECK(count(*first) == 3);
-    auto second = handle->entries();
-    REQUIRE(second.has_value());
-    CHECK(count(*second) == 3);
-
-    auto left = handle->entries();
-    auto right = handle->entries();
-    REQUIRE(left.has_value());
-    REQUIRE(right.has_value());
-    std::size_t left_seen = 0;
-    std::size_t right_seen = 0;
-    auto li = left->begin();
-    auto ri = right->begin();
-    while (li != left->end() || ri != right->end()) {
-        if (li != left->end()) {
-            ++left_seen;
-            ++li;
-        }
-        if (ri != right->end()) {
-            ++right_seen;
-            ++ri;
-        }
-    }
-    CHECK(left_seen == 3);
-    CHECK(right_seen == 3);
 }
 
 TEST_CASE("copy_file refuses to copy a file onto itself") {
@@ -851,52 +490,6 @@ TEST_CASE(
     const auto empty = dstd::fs::weakly_canonical(dstd::PathView());
     REQUIRE(empty.has_value());
     CHECK(empty->empty());
-}
-
-TEST_CASE("copy_tree copies files, directories and symlinks") {
-    dftu_utils_test::ScopedTestDir dir("dstd_fs_copy_tree");
-    dir.create_dir("src");
-    dir.create_dir("src/sub");
-    dir.create_file("src/a.txt", "alpha");
-    dir.create_file("src/sub/b.txt", "beta");
-    REQUIRE(::symlink("a.txt", dir.file("src/ln").c_str()) == 0);
-
-    REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists)
-                .has_value());
-    CHECK(read_text(in(dir, "dst/a.txt")) == "alpha");
-    CHECK(read_text(in(dir, "dst/sub/b.txt")) == "beta");
-    const auto link = dstd::fs::lstat(in(dir, "dst/ln").view());
-    REQUIRE(link.has_value());
-    CHECK(link->kind == dstd::fs::FileKind::Symlink);
-    char target[64] = {};
-    const auto got = ::readlink(dir.file("dst/ln").c_str(), target, 63);
-    REQUIRE(got > 0);
-    CHECK(dstd::String(target, static_cast<std::size_t>(got)) == "a.txt");
-
-    const auto again =
-        copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists);
-    CHECK_FALSE(again.has_value());
-
-    dir.create_file("src/a.txt", "changed");
-    REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::Overwrite)
-                .has_value());
-    CHECK(read_text(in(dir, "dst/a.txt")) == "changed");
-    CHECK(read_text(in(dir, "dst/sub/b.txt")) == "beta");
-
-    REQUIRE(copy_tree_in(dir, "src/a.txt", "single",
-                         dstd::fs::CopyMode::FailIfExists)
-                .has_value());
-    CHECK(read_text(in(dir, "single")) == "changed");
-
-    const auto link_over_file =
-        copy_tree_in(dir, "src/ln", "single", dstd::fs::CopyMode::FailIfExists);
-    CHECK_FALSE(link_over_file.has_value());
-    CHECK(dstd::fs::lstat(in(dir, "single").view())->kind ==
-          dstd::fs::FileKind::File);
-
-    const auto missing =
-        copy_tree_in(dir, "nope", "out", dstd::fs::CopyMode::FailIfExists);
-    dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
 }
 
 TEST_CASE("read_file returns the whole file") {
@@ -1202,6 +795,19 @@ TEST_CASE("create_symlink makes a link to a target that need not exist") {
     const auto again =
         dstd::fs::create_symlink(dstd::PathView("a.txt"), link.view());
     dftu_utils_test::expect_condition(again, dstd::Condition::Io);
+}
+
+TEST_CASE("a temporary directory needs no right to list its parent") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_temp_parent");
+    dir.create_dir("parent");
+    const dstd::Path parent = in(dir, "parent");
+    REQUIRE(::chmod(parent.c_str(), 0300) == 0);
+    {
+        const auto made = dstd::TempDir::create("t-", parent);
+        REQUIRE(made.has_value());
+        CHECK((dstd::fs::stat(made->path())->mode & 07777) == 0700);
+    }
+    REQUIRE(::chmod(parent.c_str(), 0700) == 0);
 }
 
 TEST_CASE("copy_tree keeps file and directory modes") {

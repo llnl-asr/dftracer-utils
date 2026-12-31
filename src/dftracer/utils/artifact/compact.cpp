@@ -53,7 +53,7 @@ dstd::Result<void> copy_places(const dstd::File& from,
         std::uint64_t end = start + places[first].size;
         std::size_t last = first + 1;
         while (last < places.size() && *places[last].offset >= end &&
-               *places[last].offset - end < detail::RangeReads::NEAR &&
+               *places[last].offset - end < detail::RangeReads::NEAR_BYTES &&
                *places[last].offset + places[last].size - start <=
                    detail::Output::WRITE_BYTES) {
             end = *places[last].offset + places[last].size;

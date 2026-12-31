@@ -113,7 +113,7 @@ dstd::Optional<dstd::String> pid_space() {
 #if defined(__linux__)
     const auto pids = dstd::fs::stat("/proc/self/ns/pid");
     if (!pids) return dstd::nullopt;
-    return dstd::fmt<"-{}">(pids->ino);
+    return dstd::fmt<"-{}">(pids->id.ino);
 #else
     return dstd::String();
 #endif
@@ -198,8 +198,7 @@ bool is_directory(dstd::PathView dir) {
 bool is_same_dir(dstd::PathView a, dstd::PathView b) {
     const auto first = dstd::fs::stat(a);
     const auto second = dstd::fs::stat(b);
-    return first && second && first->dev == second->dev &&
-           first->ino == second->ino;
+    return first && second && dstd::fs::same_file(*first, *second);
 }
 
 // Login shells set TMPDIR to /tmp and macOS sets it to a folder of its own, so
@@ -343,7 +342,7 @@ dstd::Optional<std::uint64_t> disk_of(dstd::PathView dir) {
 #endif
     const auto info = dstd::fs::stat(dir);
     if (!info) return dstd::nullopt;
-    return info->dev;
+    return info->id.dev;
 }
 
 dstd::String size(std::uint64_t n) {

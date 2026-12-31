@@ -43,7 +43,7 @@ dstd::Vector<dstd::Path> private_names_of(const dstd::File& file,
     for_each_name(*folder, [&](dstd::StringView name) {
         if (!is_private_name(name, path.filename())) return;
         const auto found = folder->lstat(name);
-        if (found && found->ino == stat->ino && found->dev == stat->dev)
+        if (found && dstd::fs::same_file(*found, *stat))
             out.push_back(path.parent() / name);
     });
     return out;

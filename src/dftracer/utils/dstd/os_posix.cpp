@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/os.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -74,6 +75,10 @@ int remove_empty_directory(CStringView path) noexcept {
     return ::rmdir(path.c_str()) == 0 ? 0 : errno;
 }
 
+int remove_file(CStringView path) noexcept {
+    return ::unlink(path.c_str()) == 0 ? 0 : errno;
+}
+
 bool has_offsets(NativeHandle file) noexcept {
     return ::lseek(file, 0, SEEK_CUR) >= 0;
 }
@@ -88,8 +93,8 @@ fs::FileStat make_file_stat(const struct stat& info) noexcept {
     fs::FileStat out;
     out.size = static_cast<std::uint64_t>(info.st_size);
     out.mtime_ns = mtime_nanoseconds(info);
-    out.dev = static_cast<std::uint64_t>(info.st_dev);
-    out.ino = static_cast<std::uint64_t>(info.st_ino);
+    out.id.dev = static_cast<std::uint64_t>(info.st_dev);
+    out.id.ino = static_cast<std::uint64_t>(info.st_ino);
     out.mode = static_cast<std::uint32_t>(info.st_mode);
     out.kind = kind_from_mode(out.mode);
     return out;

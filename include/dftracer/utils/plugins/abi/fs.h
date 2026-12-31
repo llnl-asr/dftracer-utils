@@ -60,12 +60,14 @@ typedef struct dftu_find_options {
 } dftu_find_options;
 
 /** What stat_batch reports for one path, which it follows if it is a symlink;
- * `mtime_ns` is nanoseconds since the epoch. */
+ * `mtime_ns` is nanoseconds since the epoch. `dev`, `ino` and `ino_high`
+ * together name the file; `ino_high` is 0 but on Windows. */
 typedef struct dftu_fs_stat {
     uint64_t size;
     uint64_t mtime_ns;
     uint64_t dev;
     uint64_t ino;
+    uint64_t ino_high;
     uint32_t mode;
     dftu_file_kind kind;
 } dftu_fs_stat;

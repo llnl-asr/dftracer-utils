@@ -190,7 +190,7 @@ TEST_CASE("a scan stays in its memory budget") {
 TEST_CASE("ranges that are near come from one read") {
     using artifact::detail::ByteRange;
     using artifact::detail::RangeReads;
-    constexpr std::uint64_t NEAR = RangeReads::NEAR;
+    constexpr std::uint64_t NEAR_BYTES = RangeReads::NEAR_BYTES;
     const auto check = [](dstd::Vector<ByteRange> ranges,
                           dstd::Vector<ByteRange> want) {
         const auto same = [&](dstd::Span<const ByteRange> got) {
@@ -207,8 +207,8 @@ TEST_CASE("ranges that are near come from one read") {
     check({}, {});
     check({{5, 0}}, {});
     check({{100, 10}, {0, 10}, {0, 10}}, {{0, 110}});
-    check({{0, 1}, {NEAR, 1}}, {{0, NEAR + 1}});
-    check({{0, 1}, {NEAR + 1, 1}}, {{0, 1}, {NEAR + 1, 1}});
+    check({{0, 1}, {NEAR_BYTES, 1}}, {{0, NEAR_BYTES + 1}});
+    check({{0, 1}, {NEAR_BYTES + 1, 1}}, {{0, 1}, {NEAR_BYTES + 1, 1}});
     check({{0, RangeReads::MAX_READ}, {RangeReads::MAX_READ, 1}},
           {{0, RangeReads::MAX_READ}, {RangeReads::MAX_READ, 1}});
 }

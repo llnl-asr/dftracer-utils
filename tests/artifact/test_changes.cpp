@@ -425,13 +425,13 @@ TEST_CASE("compact copies items of every size and keeps the mode") {
     ScopedTestDir dir("artifact_compact");
     const dstd::Path path = dir.file("a.dfa");
     constexpr std::size_t PIECE = artifact::detail::Output::WRITE_BYTES;
-    constexpr std::size_t NEAR = artifact::detail::RangeReads::NEAR;
+    constexpr std::size_t NEAR_BYTES = artifact::detail::RangeReads::NEAR_BYTES;
     Random random(5);
     dstd::Vector<Bytes> blobs;
     for (const std::size_t size :
-         {std::size_t{0}, std::size_t{1}, NEAR, PIECE - 100, std::size_t{200},
-          PIECE, PIECE + 1, std::size_t{0}, 2 * PIECE + 77, std::size_t{9},
-          std::size_t{0}}) {
+         {std::size_t{0}, std::size_t{1}, NEAR_BYTES, PIECE - 100,
+          std::size_t{200}, PIECE, PIECE + 1, std::size_t{0}, 2 * PIECE + 77,
+          std::size_t{9}, std::size_t{0}}) {
         Bytes bytes(size);
         for (std::uint8_t& b : bytes) b = static_cast<std::uint8_t>(random());
         blobs.push_back(std::move(bytes));
@@ -442,7 +442,7 @@ TEST_CASE("compact copies items of every size and keeps the mode") {
             const dstd::String name = dstd::to_string(i);
             require_ok(writer.add_blob(name, blobs[i], "a/b"), "add_blob");
             // What is dropped leaves gaps, small ones and large ones.
-            Bytes gap(i % 2 != 0 ? 100 : 2 * NEAR);
+            Bytes gap(i % 2 != 0 ? 100 : 2 * NEAR_BYTES);
             for (std::uint8_t& b : gap) b = static_cast<std::uint8_t>(random());
             require_ok(writer.add_blob("gap", gap, "a/b"), "add_blob");
         }
@@ -466,7 +466,7 @@ TEST_CASE("compact copies items of every size and keeps the mode") {
     require_ok(artifact::compact(path), "compact");
     const auto stat = dstd::fs::stat(path);
     CHECK((stat->mode & 07777) == 0640);
-    CHECK(stat->size < before - 5 * NEAR);
+    CHECK(stat->size < before - 5 * NEAR_BYTES);
     CHECK(others_in(dir.path(), {"a.dfa"}) ==
           dstd::Vector<dstd::String>{"a.dfa.0123456789abcdef.new",
                                      "a.dfa.lock.other",

@@ -2,12 +2,9 @@
 #ifndef DFTRACER_UTILS_DSTD_FILE_PROBE_H
 #define DFTRACER_UTILS_DSTD_FILE_PROBE_H
 
-#include <sys/types.h>
-
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace dftracer::utils::dstd::detail {
 
@@ -48,6 +45,10 @@ enum class FileFault : std::uint8_t {
 /// off.
 void set_disk_room(std::int64_t bytes) noexcept;
 
+/// Takes `bytes` of the room of @ref set_disk_room. False with ENOSPC when they
+/// do not fit.
+bool take_disk_room(std::size_t bytes) noexcept;
+
 /// The call of kind `call` after the next `skip` ones of this process runs
 /// `before` and then ends with `fault`, once. A second plan for the same kind
 /// replaces the first.
@@ -63,6 +64,7 @@ std::uint32_t cut_writes(bool is_on) noexcept;
 
 FileFault take_file_fault(FileCall call) noexcept;
 #else
+constexpr bool take_disk_room(std::size_t) noexcept { return true; }
 constexpr FileFault take_file_fault(FileCall) noexcept {
     return FileFault::None;
 }
@@ -70,8 +72,7 @@ constexpr FileFault take_file_fault(FileCall) noexcept {
 
 /// `io(size)`, or the fault that a test planned for this call.
 template <class Io>
-std::invoke_result_t<Io&, std::size_t> probed(FileCall call, std::size_t size,
-                                              Io io) {
+auto probed(FileCall call, std::size_t size, Io io) -> decltype(io(size)) {
     switch (take_file_fault(call)) {
         case FileFault::None:
             break;

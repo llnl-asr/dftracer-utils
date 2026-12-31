@@ -4,8 +4,8 @@
 
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/result.h>
-#include <unistd.h>
 
 #include <cstdint>
 
@@ -40,13 +40,15 @@ class PrivateFile {
 
    private:
     PrivateFile(dstd::Path path, dstd::File file)
-        : path_(std::move(path)), file_(std::move(file)), maker_(::getpid()) {}
+        : path_(std::move(path)),
+          file_(std::move(file)),
+          maker_(dstd::internal::process_id()) {}
     void remove();
 
     /// Empty when there is nothing to remove.
     dstd::Path path_;
     dstd::File file_;
-    pid_t maker_ = 0;
+    std::uint64_t maker_ = 0;
 };
 
 }  // namespace dftracer::utils::artifact::detail

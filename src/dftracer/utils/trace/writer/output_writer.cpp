@@ -19,7 +19,6 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/process.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -35,7 +34,6 @@
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/trace_writer.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>

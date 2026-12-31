@@ -121,7 +121,11 @@ set(DFTRACER_UTILS_DSTD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/error.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fatal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fmt.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_buffer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_probe.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/path.cpp
@@ -135,6 +139,7 @@ set(DFTRACER_UTILS_DSTD_SOURCES
 # The files that hold the calls of one system.
 if(WIN32)
   list(APPEND DFTRACER_UTILS_DSTD_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_windows.cpp
@@ -147,23 +152,23 @@ if(WIN32)
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_windows.cpp)
 else()
   list(APPEND DFTRACER_UTILS_DSTD_SOURCES
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_posix.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_posix.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shared_library_posix.cpp
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_posix.cpp)
 endif()
 if(EMSCRIPTEN)
   list(REMOVE_ITEM DFTRACER_UTILS_DSTD_SOURCES
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp)
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename_posix.cpp)
   set(wasmfs_sources
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/browser_storage.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename_wasm.cpp)
@@ -3044,9 +3049,12 @@ endif()
   endif()
 endif()
 
-set(emscripten_headers "")
+set(headers_of_others "")
 if(NOT EMSCRIPTEN)
-  set(emscripten_headers PATTERN "browser_storage.h" EXCLUDE)
+  list(APPEND headers_of_others PATTERN "browser_storage.h" EXCLUDE)
+endif()
+if(WIN32)
+  list(APPEND headers_of_others PATTERN "scoped_fd.h" EXCLUDE)
 endif()
 
 # Install headers: <includedir>/dftracer/utils/<subpath>, so a consumer includes
@@ -3057,7 +3065,7 @@ install(
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dftracer/utils
   FILES_MATCHING
   PATTERN "*.h"
-  ${emscripten_headers})
+  ${headers_of_others})
 
 install(
   DIRECTORY ${CMAKE_BINARY_DIR}/include/dftracer/utils/

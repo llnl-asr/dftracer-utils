@@ -54,6 +54,11 @@ Error error_with_text(int error, StringView text) {
     return Error(condition_from_errno(error), text);
 }
 
+Error direct_refused(StringView path) {
+    return Error(Condition::Unsupported,
+                 make_message(path, {}, "no direct I/O here"));
+}
+
 Error unlink_failed(File file, StringView path, int error) {
     Error result = errno_error(error, path);
     file.close().discard();

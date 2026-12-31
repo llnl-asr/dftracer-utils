@@ -58,7 +58,7 @@ bool same_device(dstd::PathView a, dstd::PathView b) noexcept {
     const auto sa = dstd::fs::stat(a);
     const auto sb = dstd::fs::stat(b);
     if (!sa || !sb) return false;
-    return sa->dev == sb->dev;
+    return sa->id.dev == sb->id.dev;
 }
 
 // Decode /proc/mounts octal escapes (e.g. "\040" for space).

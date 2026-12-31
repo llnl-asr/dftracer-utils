@@ -225,3 +225,33 @@ def test_a_row_number_does_not_hide_the_columns_of_a_waiting_group_by(keys, last
 
     frame = DataFrame(BASE)
     assert query(frame.lazy()).collect().to_dicts() == query(frame).to_dicts()
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        lambda f, c: f.group_by(["i"]).agg(col(c).sum().alias("h")),
+        lambda f, c: f.filter(col(c) > 0),
+        lambda f, c: f.select(["i", c]),
+        lambda f, c: f.with_columns((col(c) + 1).alias("q")),
+    ],
+)
+@pytest.mark.parametrize("name", ["w", "a"])
+@pytest.mark.parametrize("step", ["asof", "interval", "compare_agg"])
+def test_a_row_number_does_not_hide_the_columns_of_a_join_with_a_pivot(step, name, last):
+    side = DataFrame({"k": [1, 2, 3], "w": [100, 200, 300]})
+
+    def query(left, right):
+        if step == "asof":
+            joined = left.asof(right, on="k")
+        elif step == "interval":
+            joined = left.interval(right, "k", "k", "b")
+        else:
+            joined = right.compare_agg(right, on="k")
+        return joined.with_row_index("i")
+
+    made = query(side, _frame())
+    if name not in made.columns:
+        name = made.columns[-1]
+    lazy = last(query(side.lazy(), _plan()), name)
+    assert lazy.collect().to_dicts() == last(made, name).to_dicts()

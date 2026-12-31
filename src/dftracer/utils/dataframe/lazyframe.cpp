@@ -5591,8 +5591,13 @@ bool added_data_named(const LazyOp& op, const LazyFrame& added) {
     return known ? *known : data_named(added);
 }
 
-// Whether `op` names its output columns by the data it reads.
+// Whether `op` names its output columns by the data it reads. A frame op or a
+// deferred op that lists no name does.
 bool names_by_data(const LazyOp& op) {
+    if (const auto* f = std::get_if<FrameOp>(&op.node))
+        return f->out_names.empty();
+    if (const auto* d = std::get_if<DeferredOp>(&op.node))
+        return d->names.empty();
     return std::holds_alternative<PivotOp>(op.node) ||
            std::holds_alternative<ToDummiesOp>(op.node) ||
            std::holds_alternative<DescribeOp>(op.node);
@@ -5763,15 +5768,10 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     const bool opens_rest = added && (added_can_carry_rest(op, *added) ||
                                       added_named || names_right);
     const bool omits = rest_rule(op, {}) == RestRule::Omits;
-    const std::uint64_t listed = listed_after(op, flags);
-    flags.schema = schema_after(op, flags.schema, listed != 0);
-    flags.listed = listed;
-    // A step that can name no column yet, such as a waiting group by, leaves
-    // the names to the data as a pivot does.
     if (opens_named)
         flags.named = true;
     else if (omits)
-        flags.named = flags.schema == detail::SchemaState::Empty;
+        flags.named = false;
     if (opens_rest) {
         flags.rest = true;
         flags.rest_from_source = true;
@@ -5794,6 +5794,9 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
         for (const LazyFrame& frame : f->args->frames()) reads(frame);
     flags.has_mask_step = flags.has_mask_step || holds_mask_step(op);
+    const std::uint64_t listed = listed_after(op, flags);
+    flags.schema = schema_after(op, flags.schema, listed != 0);
+    flags.listed = listed;
     return flags;
 }
 

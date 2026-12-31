@@ -1968,3 +1968,42 @@ TEST_CASE("asof with an empty side of no declared type follows its morsel") {
         CHECK(row_numbers(lazy) == row_numbers(eager));
     }
 }
+
+TEST_CASE("a side of no row and no declared type still has to fit") {
+    const auto text = [](dstd::Vector<S> v) { return strs(std::move(v)); };
+    const DataFrame ints[] = {
+        frame({"ts", "v"}, i64s({I{3}, I{1}}), i64s({I{0}, I{1}}))};
+    const DataFrame no_ints[] = {frame({"ts", "v"}, i64s({}), i64s({}))};
+    const DataFrame texts[] = {
+        frame({"ts", "id"}, text({dstd::String("a")}), i64s({I{1}}))};
+    const DataFrame no_texts[] = {frame({"ts", "id"}, text({}), i64s({}))};
+    const auto open = [](dstd::Span<const DataFrame> parts) {
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(parts, 2));
+    };
+    const dstd::Pair<const DataFrame*, const DataFrame*> cases[] = {
+        {ints, no_texts}, {no_ints, texts}, {no_ints, no_texts}};
+    for (const auto& [left, right] : cases) {
+        CAPTURE(left->num_rows());
+        CAPTURE(right->num_rows());
+        REQUIRE_FALSE(dataframe::asof(*left, *right, "ts", {},
+                                      AsofDirection::Backward, dstd::nullopt));
+        for (const std::uint64_t budget :
+             {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30,
+              std::uint64_t{1}}) {
+            CAPTURE(budget);
+            CHECK_FALSE(
+                open({left, 1})
+                    .memory_budget(budget)
+                    .asof(open({right, 1}), "ts", {}, AsofDirection::Backward)
+                    .collect()
+                    .get());
+            CHECK_FALSE(
+                open({left, 1})
+                    .memory_budget(budget)
+                    .interval(open({right, 1}), "ts", "ts", "id", {}, true)
+                    .collect()
+                    .get());
+        }
+    }
+}

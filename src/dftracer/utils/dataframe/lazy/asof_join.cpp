@@ -309,15 +309,11 @@ class DoublesCursor final : public MapCursor<DoublesCursor> {
     Series like_ = Series::nulls(TypeId::Float64, 0);
 };
 
-struct Peeked {
-    dstd::Vector<DataType> types;  // none when there is no morsel
-    bool has_rows = false;
-};
-
-// Takes the next morsel of `in` that has rows, or the last one when none has,
-// and puts it back before the others.
-coro::CoroTask<dstd::Result<Peeked>> peek_types(dstd::UniquePtr<Cursor>& in,
-                                                std::int64_t max_rows) {
+// Puts the types of the next rows of `in` in `types`, which hold those that its
+// plan declares. A side of no row keeps them, and only names the unknown ones.
+coro::CoroTask<dstd::Result<void>> peek_types(dstd::UniquePtr<Cursor>& in,
+                                              std::int64_t max_rows,
+                                              dstd::Vector<DataType>& types) {
     dstd::Optional<Morsel> first;
     while (in && (!first || first->rows == 0)) {
         auto task = in->next(max_rows);
@@ -327,14 +323,17 @@ coro::CoroTask<dstd::Result<Peeked>> peek_types(dstd::UniquePtr<Cursor>& in,
         else
             in.reset();
     }
-    Peeked out;
     if (first) {
-        out.has_rows = first->rows > 0;
-        for (const Series& c : first->columns)
-            out.types.push_back(c.data_type());
+        const std::size_t count = std::min(types.size(), first->columns.size());
+        for (std::size_t c = 0; c < count; ++c) {
+            const DataType got = first->columns[c].data_type();
+            if (first->rows > 0 ||
+                (types[c].id == TypeId::Unknown && !got.is_untyped()))
+                types[c] = got;
+        }
         in = dstd::make_unique<ReplayCursor>(std::move(*first), std::move(in));
     }
-    co_return out;
+    co_return dstd::Result<void>{};
 }
 
 // Reads the right side in sorted order, one morsel at a time, as Segs.
@@ -480,54 +479,43 @@ class OrderedJoin : public EndingCursor {
     static constexpr std::size_t OUTPUT_INDEX_BYTES =
         sizeof(std::int64_t) + sizeof(Ref);
 
-    // Sorts both sides. An asof join asks for the types of the rows first: the
-    // keys that it compares as doubles have to come in the order of those. A
-    // right side of no row has the types that its plan declares, and those of
-    // its morsel where the plan declares none.
+    // Sorts both sides. The types of the rows come first: they have to fit, and
+    // an asof join sorts the keys that it compares as doubles as those.
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         dstd::Vector<std::size_t> left_keys = lay_.lby;
         left_keys.push_back(lay_.lt);
         dstd::Vector<std::size_t> right_keys = lay_.rby;
         right_keys.push_back(lay_.rt);
-        dstd::Vector<std::uint8_t> doubles(left_keys.size(), 0);
+        // The interval join takes ties in lo in the order of hi.
+        if (lay_.has_hi) right_keys.push_back(lay_.rhi);
+        dstd::Vector<std::uint8_t> doubles(right_keys.size(), 0);
         dstd::UniquePtr<Cursor> right;
-        bool is_sorted_by_plan = true;
-        auto peeking = peek_types(left_, max_rows);
-        const Peeked left = co_await std::move(peeking).or_fail();
-        const dstd::Vector<DataType>& left_types = left.types;
+        dstd::Vector<DataType> left_types(lsch_.size());
+        auto peeking = peek_types(left_, max_rows, left_types);
+        co_await std::move(peeking).or_fail();
         dstd::Vector<DataType> right_types;
         for (const Field& f : lay_.rfields) right_types.push_back(f.type);
-        if (lay_.has_hi) {
-            // The interval join takes ties in lo in the order of hi.
-            right_keys.push_back(lay_.rhi);
-        } else {
-            const auto meets = [&](std::size_t k) {
-                return left.has_rows &&
-                       ops::asof_as_doubles(left_types[left_keys[k]],
-                                            right_types[right_keys[k]]);
-            };
-            is_sorted_by_plan = has_sure_types(*right_);
-            for (std::size_t k = 0; k < right_keys.size(); ++k)
-                is_sorted_by_plan =
-                    is_sorted_by_plan && !meets(k) &&
-                    right_types[right_keys[k]].id != TypeId::Unknown;
-            if (!is_sorted_by_plan) {
-                right = dstd::make_unique<PlanCursor>(
-                    with_row_numbers(*right_, free_name("[asof]row", rsch_)),
-                    rsch_);
-                auto peeking_right = peek_types(right, max_rows);
-                const Peeked told = co_await std::move(peeking_right).or_fail();
-                for (std::size_t c = 0;
-                     c < std::min(told.types.size(), right_types.size()); ++c)
-                    if (told.has_rows || right_types[c].id == TypeId::Unknown)
-                        right_types[c] = told.types[c];
-                for (std::size_t k = 0; k < doubles.size(); ++k)
-                    doubles[k] = meets(k) ? 1 : 0;
-            }
+        const auto meets = [&](std::size_t k) {
+            return !lay_.has_hi &&
+                   ops::asof_as_doubles(left_types[left_keys[k]],
+                                        right_types[right_keys[k]]);
+        };
+        bool is_sorted_by_plan = lay_.has_hi || has_sure_types(*right_);
+        for (std::size_t k = 0; k < right_keys.size(); ++k)
+            is_sorted_by_plan =
+                is_sorted_by_plan && !meets(k) &&
+                right_types[right_keys[k]].id != TypeId::Unknown;
+        if (!is_sorted_by_plan) {
+            right = dstd::make_unique<PlanCursor>(
+                with_row_numbers(*right_, free_name("[asof]row", rsch_)),
+                rsch_);
+            auto peeking_right = peek_types(right, max_rows, right_types);
+            co_await std::move(peeking_right).or_fail();
+            for (std::size_t k = 0; k < doubles.size(); ++k)
+                doubles[k] = meets(k) ? 1 : 0;
         }
-        if (left.has_rows)
-            if (auto met = check_key_types(left_types, right_types); !met)
-                co_return met.error();
+        if (auto met = check_key_types(left_types, right_types); !met)
+            co_return met.error();
         memory::detail::Scope scope{run_};
         if (left_) {
             auto sorted =
@@ -558,8 +546,8 @@ class OrderedJoin : public EndingCursor {
         co_return dstd::Result<void>{};
     }
 
-    // The checks of the eager op on the types of both sides, also when the
-    // right one has no row.
+    // The checks of the eager op on the types of both sides, also when one has
+    // no row.
     dstd::Result<void> check_key_types(
         dstd::Span<const DataType> left_types,
         dstd::Span<const DataType> right_types) const {

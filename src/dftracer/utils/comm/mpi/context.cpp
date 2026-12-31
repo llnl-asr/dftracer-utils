@@ -6,13 +6,14 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/os_thread.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -203,11 +204,12 @@ dstd::Result<dstd::SharedPtr<Context>> Context::make(const void* app_comm) {
         int provided = 0;
         if (!ready) {
             // A value the user set wins.
-            ::setenv(MV2_SHMEM_COLL_ENV, "0", 0);
+            if (dstd::internal::environment_value(MV2_SHMEM_COLL_ENV).empty())
+                dstd::internal::set_environment(MV2_SHMEM_COLL_ENV, "0");
             MPI_Init_thread(nullptr, nullptr, MPI_THREAD_MULTIPLE, &provided);
             if (!g_exit_hook) {
                 g_exit_hook = true;
-                std::atexit(&finalize_at_exit);
+                memory::detail::at_process_exit(&finalize_at_exit);
             }
         } else {
             MPI_Query_thread(&provided);

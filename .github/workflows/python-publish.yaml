@@ -40,6 +40,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       native-version: ${{ steps.plan.outputs.native-version }}
       native-published: ${{ steps.plan.outputs.native-published }}
+      native-windows-published: ${{ steps.plan.outputs.native-windows-published }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -113,7 +114,7 @@ jobs:
     with:
       os: macos-latest
 
-  # Only a warning: neither lane needs one of these two until it was green for 10 nights in a row.
+  # Only a warning: no lane for Linux or macOS needs one of these two until it was green for 10 nights in a row.
   test-windows:
     needs: [check, web]
     if: needs.check.outputs.tests == 'true'
@@ -174,6 +175,22 @@ jobs:
       version: ${{ needs.check.outputs.version }}
       native-version: ${{ needs.check.outputs.native-version }}
       native-published: ${{ needs.check.outputs.native-published == 'true' }}
+
+  # Only a warning, as test-windows.
+  wheel-windows:
+    needs: [check, web]
+    if: needs.check.outputs.run == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/wheel.yml
+    secrets: inherit
+    with:
+      os: windows-2025
+      publish: true
+      all-tests: ${{ github.event_name == 'release' && '["312"]' || needs.check.outputs.full != 'true' && '["310","315"]' || '' }}
+      version: ${{ needs.check.outputs.version }}
+      native-version: ${{ needs.check.outputs.native-version }}
+      native-published: ${{ needs.check.outputs.native-windows-published == 'true' }}
 
   # The C and C++ install layout per platform.
   package-linux:
@@ -343,6 +360,42 @@ jobs:
         with:
           subject-path: dist/*/*
 
+  # No other lane waits for this one, so a version can lack its Windows files.
+  windows-lane:
+    name: Windows lane
+    needs: [check, wheel-windows, test-windows]
+    if: >-
+      ${{ !cancelled() && needs.wheel-windows.result == 'success'
+      && (needs.check.outputs.tests != 'true' || needs.test-windows.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-main-Windows-*
+          path: dist/main
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        if: needs.check.outputs.native-windows-published != 'true'
+        with:
+          pattern: cibw-native-Windows-*
+          path: dist/native
+          merge-multiple: true
+      - name: Check that no file is missing
+        run: |
+          for package in main ${{ needs.check.outputs.native-windows-published != 'true' && 'native' || '' }}; do
+            python3 scripts/ci/packaging.py check "dist/$package" --lane windows
+          done
+      - uses: actions/attest@v4.2.2
+        if: needs.check.outputs.upload == 'true'
+        with:
+          subject-path: dist/*/*
+
   # pypi-publish may run once per job, and PyPI trusts only a job of this file.
   native-linux:
     name: Publish dftracer-utils-native to PyPI (Linux)
@@ -408,7 +461,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: cibw-native-*
+          pattern: cibw-native-{Linux-*,macOS-*,sdist}
           path: dist
           merge-multiple: true
       - run: python3 scripts/ci/packaging.py check dist --lane all
@@ -431,7 +484,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: cibw-main-*
+          pattern: cibw-main-{Linux-*,macOS-*,sdist}
           path: dist
           merge-multiple: true
       - run: python3 scripts/ci/packaging.py check dist --lane all
@@ -439,6 +492,53 @@ jobs:
         if: needs.check.outputs.upload == 'true' && needs.check.outputs.native-published == 'true'
         run: test "$(python3 scripts/ci/packaging.py published dftracer-utils-native ${{ needs.check.outputs.native-version }})" = complete
       - run: rm dist/*manylinux*
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
+        with:
+          skip-existing: true
+
+  native-windows:
+    name: Publish dftracer-utils-native to PyPI (Windows)
+    needs: [check, windows-lane, main-mac]
+    if: ${{ !cancelled() && needs.windows-lane.result == 'success' && needs.main-mac.result == 'success' && needs.check.outputs.native-windows-published != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-native-Windows-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/ci/packaging.py check dist --lane windows
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        if: needs.check.outputs.upload == 'true'
+        with:
+          skip-existing: true
+
+  main-windows:
+    name: Publish dftracer-utils to PyPI (Windows)
+    needs: [check, windows-lane, main-mac, native-windows]
+    if: ${{ !cancelled() && needs.windows-lane.result == 'success' && needs.main-mac.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.native-windows.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: cibw-main-Windows-*
+          path: dist
+          merge-multiple: true
+      - run: python3 scripts/ci/packaging.py check dist --lane windows
+      - name: Check that PyPI still has the native package it pins
+        if: needs.check.outputs.upload == 'true' && needs.check.outputs.native-windows-published == 'true'
+        run: test "$(python3 scripts/ci/packaging.py published dftracer-utils-native ${{ needs.check.outputs.native-version }} --lane windows)" = complete
       - uses: pypa/gh-action-pypi-publish@v1.14.3
         if: needs.check.outputs.upload == 'true'
         with:
@@ -493,7 +593,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: cibw-*
+          pattern: cibw-*-{Linux-*,macOS-*,sdist}
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
@@ -512,7 +612,7 @@ jobs:
     secrets: inherit
 
   report:
-    needs: [check, web, linux-tests, test-macos, test-windows, wasm, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, package-wasm, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
+    needs: [check, web, linux-tests, test-macos, test-windows, wasm, wheel-linux, wheel-linux-arm, wheel-macos, wheel-windows, package-linux, package-linux-arm, package-macos, package-wasm, sdist, linux-lane, mac-lane, windows-lane, native-linux, main-linux, native-mac, main-mac, native-windows, main-windows, github-linux, github-mac, pypi-cleanup]
     if: always() && github.ref == 'refs/heads/develop' && (needs.check.result != 'success' || needs.check.outputs.run == 'true')
     name: Report on the develop issue
     runs-on: ubuntu-latest

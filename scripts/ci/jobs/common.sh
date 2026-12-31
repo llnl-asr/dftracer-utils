@@ -21,6 +21,14 @@ brew_install() {
   done
 }
 
+on_windows() { [[ "${OS:-}" == Windows_NT ]]; }
+
+# The folder of the programs in a virtual environment.
+venv_programs() { if on_windows; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
+
+# The folder of the packages in a virtual environment.
+venv_packages() { if on_windows; then echo "$1/Lib/site-packages"; else echo "$1"/lib/python*/site-packages; fi; }
+
 gcc_is_too_old() {
   [[ "$(uname)" == Linux ]] && command -v gcc >/dev/null && [[ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]]
 }

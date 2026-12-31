@@ -169,6 +169,10 @@ test-environment = { UV_HTTP_RETRIES = "6", DFTRACER_UTILS_SKIP_PYLINT = "1" }
 # [tool.cibuildwheel.macos]
 # dependency-versions = { packages = ["delocate==0.12.0"] }
 
+[tool.cibuildwheel.windows]
+# The wheel needs only DLLs that Windows and Python have.
+repair-wheel-command = ""
+
 [tool.cibuildwheel.macos.environment]
 MACOSX_DEPLOYMENT_TARGET = "11.3"
 

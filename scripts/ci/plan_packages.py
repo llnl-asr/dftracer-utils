@@ -51,8 +51,8 @@ def script(*args: str) -> str:
     ).stdout.strip()
 
 
-def published(project: str, version: str) -> str:
-    return script("packaging.py", "published", project, version)
+def published(project: str, version: str, lane: str = "all") -> str:
+    return script("packaging.py", "published", project, version, "--lane", lane)
 
 
 def runs(event: str) -> list[dict]:
@@ -207,6 +207,9 @@ def plan(event: str, ref: str, sha: str, run: int, say: Callable[[str], None] = 
         "version": own,
         "native-version": native,
         "native-published": native != own,
+        # An older one may lack this file, which then comes from this run.
+        "native-windows-published": native != own
+        and published(NATIVE, native, "windows") == "complete",
     }
 
 

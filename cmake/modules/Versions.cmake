@@ -7,9 +7,13 @@
 # a minor no greater than the engine's.
 
 # Sets DFTRACER_UTILS_VERSION and its _MAJOR, _MINOR and _PATCH parts.
+# DFTRACER_UTILS_NATIVE_VERSION wins: a native package can be older than the
+# Python package that it is built with.
 macro(dftracer_utils_release_version)
   set(_release "")
-  if(DEFINED SKBUILD_PROJECT_VERSION)
+  if(DFTRACER_UTILS_NATIVE_VERSION)
+    set(_release "${DFTRACER_UTILS_NATIVE_VERSION}")
+  elseif(DEFINED SKBUILD_PROJECT_VERSION)
     set(_release "${SKBUILD_PROJECT_VERSION}")
   else()
     find_package(Git QUIET)

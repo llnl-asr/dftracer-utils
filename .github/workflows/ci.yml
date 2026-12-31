@@ -385,6 +385,18 @@ jobs:
       rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
     secrets: inherit
 
+  # Only a warning, as test-windows.
+  wheel-windows:
+    permissions:
+      contents: read
+    needs: [changes, web]
+    if: needs.changes.outputs.wheels == 'true' && needs.changes.outputs.full == 'true'
+    uses: ./.github/workflows/wheel.yml
+    with:
+      os: windows-2025
+      rest: '[]'
+    secrets: inherit
+
   # The one check that a pull request needs. A job that this change does not need is
   # skipped; a job that got no machine is "abandoned", which GitHub does not show as red.
   summary:

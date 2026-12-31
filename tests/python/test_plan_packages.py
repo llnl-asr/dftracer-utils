@@ -3,6 +3,7 @@
 
 import subprocess
 import sys
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -34,7 +35,13 @@ class World:
         monkeypatch.setattr(plan_packages, "lanes_passed", lambda run: run in self.passed)
         monkeypatch.setattr(plan_packages, "title", lambda run: self.title)
         monkeypatch.setattr(plan_packages, "valgrind_passed", lambda: self.valgrind)
-        monkeypatch.setattr(plan_packages, "published", lambda *key: self.pypi.get(key, "absent"))
+        monkeypatch.setattr(
+            plan_packages,
+            "published",
+            create_autospec(
+                plan_packages.published, side_effect=lambda *key: self.pypi.get(key, "absent")
+            ),
+        )
         monkeypatch.setattr(plan_packages, "script", self.script)
 
     def git(self, *args):
@@ -95,6 +102,7 @@ def test_a_night_with_a_new_commit_tests_and_publishes(world):
         "version": OWN,
         "native-version": OWN,
         "native-published": False,
+        "native-windows-published": False,
     }
 
 
@@ -220,6 +228,17 @@ def test_a_python_change_pins_the_newest_native_package_that_is_complete(world):
     world.commit("src/a.cpp")
     result = world.plan()
     assert (result["native-version"], result["native-published"]) == (OWN, False)
+
+
+def test_a_pinned_native_package_without_its_windows_file_gets_it_from_this_run(world):
+    world.nightly("0.1.2.dev1")
+    world.commit("python/a.py")
+    result = world.plan()
+    assert result["native-published"] and not result["native-windows-published"]
+    world.pypi["dftracer-utils-native", "0.1.2.dev1", "windows"] = "complete"
+    assert world.plan()["native-windows-published"]
+    world.commit("src/a.cpp")
+    assert not world.plan()["native-windows-published"]
 
 
 def test_a_release_pins_a_release_and_never_a_dev_build(world):

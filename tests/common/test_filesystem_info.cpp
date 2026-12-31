@@ -87,9 +87,9 @@ TEST_CASE("only a mount that shares its locks proves a cluster flock") {
         CHECK(common::has_cluster_flock(shared, mounts));
     }
     for (const char* hidden :
-         {"/p/local/run", "/p/none/run", "/p/bare/run", "/n/nolock/run",
-          "/n/all/run", "/n/bare/run", "/n/flock", "/g/run", "/fuse/run",
-          "/n/a b/run", "/early/nolock/run"}) {
+         {"/p/local/run", "/p/local/", "/p/none/run", "/p/bare/run",
+          "/n/nolock/run", "/n/all/run", "/n/bare/run", "/n/flock", "/g/run",
+          "/fuse/run", "/n/a b/run", "/early/nolock/run"}) {
         CAPTURE(hidden);
         CHECK_FALSE(common::has_cluster_flock(hidden, mounts));
     }

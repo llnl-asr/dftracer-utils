@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/inputs.h>
 
@@ -82,23 +83,16 @@ struct Step {
 // are scanned with `scan`.
 coro::CoroTask<Files> expand_glob(coro::Scope& scope, dstd::StringView pattern,
                                   const FindOptions& scan) {
+    dstd::Path root(dstd::PathView(pattern).root());
+    dstd::StringView rest = pattern.substr(root.str().size());
     dstd::Vector<dstd::String> parts;
-    {
-        dstd::StringView rest = pattern;
-        while (!rest.empty()) {
-            const std::size_t cut = rest.find('/');
-            const dstd::StringView head = rest.substr(0, cut);
-            if (!head.empty()) parts.emplace_back(head);
-            rest.remove_prefix(cut == dstd::StringView::npos ? rest.size()
-                                                             : cut + 1);
-        }
-    }
-    const bool rooted = !pattern.empty() && pattern.front() == '/';
+    for (dstd::StringView part = dstd::internal::take_component(rest);
+         !part.empty(); part = dstd::internal::take_component(rest))
+        parts.emplace_back(part);
     std::size_t literal = 0;
     while (literal < parts.size() && !dstd::fs::has_glob_chars(parts[literal]))
         ++literal;
 
-    dstd::Path root = rooted ? dstd::Path("/") : dstd::Path();
     for (std::size_t i = 0; i < literal; ++i) root /= parts[i];
 
     dstd::Vector<FoundFile> matched;
@@ -281,8 +275,10 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
         };
         const auto& stat = stats[i];
         const bool gone = !stat && stat.error().is(dstd::Condition::NotFound);
-        const bool is_glob =
-            !stat && globs && dstd::fs::has_glob_chars(input.str());
+        // The root of a Windows path such as \\?\C: is no pattern.
+        const bool is_glob = !stat && globs &&
+                             dstd::fs::has_glob_chars(input.str().substr(
+                                 input.view().root().size()));
         if (!is_glob && !(stat && stat->is_directory)) {
             FoundFile file = found_input(input, stat);
             if (add(file) && gone) out.missing.push_back(input);

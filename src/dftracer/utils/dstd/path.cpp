@@ -73,7 +73,12 @@ Path& Path::operator/=(StringView rhs) {
         path_.assign(rhs);
         return *this;
     }
-    if (!path_detail::is_separator(path_.back(), HOST_PATH_STYLE)) {
+    // "C:" names the current folder of the drive, not its root.
+    const bool is_drive =
+        path_detail::root_size(path_, HOST_PATH_STYLE) == path_.size() &&
+        !path_detail::is_absolute(path_, HOST_PATH_STYLE);
+    if (!path_detail::is_separator(path_.back(), HOST_PATH_STYLE) &&
+        !is_drive) {
         path_.push_back(PATH_SEPARATOR);
     }
     path_.append(rhs);
@@ -97,7 +102,11 @@ Path normalize(PathView path, PathStyle style) {
     const std::size_t root = path_detail::root_size(bytes, style);
     String out;
     out.reserve(bytes.size() + 1);
-    out.append(bytes.substr(0, root));
+    for (const char c : bytes.substr(0, root)) {
+        out.push_back(path_detail::is_separator(c, style)
+                          ? path_detail::preferred_separator(style)
+                          : c);
+    }
     std::size_t at = root;
     for (StringView component = next_component(bytes, at, style);
          !component.empty(); component = next_component(bytes, at, style)) {

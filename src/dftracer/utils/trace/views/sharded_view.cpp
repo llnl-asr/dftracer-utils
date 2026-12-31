@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
@@ -247,15 +248,6 @@ dstd::Result<dstd::File> lock_shard_set(dstd::PathView root) {
 
 using trace::index::store::IndexShardManifest;
 
-// `path` relative to `base`, or empty when it lies elsewhere or is `base`.
-// Both are real paths.
-dstd::Path path_below(dstd::PathView path, dstd::PathView base) {
-    dstd::Path rel = dstd::relative(path, base);
-    if (rel.str() == "." || rel.str() == ".." || rel.str().starts_with("../"))
-        return {};
-    return rel;
-}
-
 // The index root of a shard of the set, which its entry may name by the
 // folder of its traces.
 dstd::Path root_of_shard(dstd::PathView root,
@@ -279,7 +271,8 @@ dstd::Result<IndexShardManifest> catalog_shards(
 
         trace::index::store::IndexShardEntry entry;
         entry.file_count = static_cast<std::uint64_t>(indexed->size());
-        entry.path = dstd::String(path_below(real_path(dir), real_root).str());
+        entry.path =
+            dstd::String(dstd::internal::part_below(real_path(dir), real_root));
         // A reader joins the entry to the root, so a shard elsewhere is
         // absolute, and so is one whose folder below the root would name
         // another index. It keeps its links, since the name tells an index from
@@ -311,9 +304,9 @@ dstd::Result<dstd::Set<dstd::String>> named_folders(dstd::PathView root,
         const auto real = dstd::fs::weakly_canonical(
             trace::index::index_root_in(root / shard.path));
         if (!real) return real.error();
-        const dstd::Path below = path_below(*real, shards);
+        dstd::StringView below = dstd::internal::part_below(*real, shards);
         if (!below.empty())
-            names.emplace(below.str().substr(0, below.str().find('/')));
+            names.emplace(dstd::internal::take_component(below));
     }
     return names;
 }
@@ -538,12 +531,14 @@ void remove_shards(dstd::PathView root, const IndexShardManifest& manifest,
         const dstd::Path shard_root = root_of_shard(root, shard);
         // A root that is one of its own shards holds the merged index now.
         if (shard_root == real_root) continue;
-        const bool inside = !path_below(shard_root, shards).empty();
+        const bool inside =
+            !dstd::internal::part_below(shard_root, shards).empty();
         if (!inside && !merged) continue;
         remove_shard(shard_root, merged);
         // A run folder with no lock file goes with its last shard.
         const dstd::PathView run = shard_root.view().parent();
-        if (inside && !path_below(run, shards).empty()) remove_empty(run);
+        if (inside && !dstd::internal::part_below(run, shards).empty())
+            remove_empty(run);
     }
     sweep_shards_dir(root).discard();
 }

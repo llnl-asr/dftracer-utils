@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/filesystem_info_internal.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #ifdef DFTRACER_UTILS_HAVE_LUSTREAPI
@@ -106,17 +107,6 @@ bool has_option(dstd::StringView options, dstd::StringView wanted) noexcept {
     return false;
 }
 
-bool is_below(dstd::StringView path, dstd::StringView mountpoint) noexcept {
-    const auto is_separator = [](char c) {
-        return c == '/' || c == dstd::PATH_SEPARATOR;
-    };
-    // The root of a file system ends with a separator of its own.
-    return path.starts_with(mountpoint) &&
-           (path.size() == mountpoint.size() ||
-            (!mountpoint.empty() && is_separator(mountpoint.back())) ||
-            is_separator(path[mountpoint.size()]));
-}
-
 }  // namespace
 
 // A line with fewer than three fields is skipped.
@@ -140,11 +130,13 @@ dstd::Vector<MountInfo> parse_mount_table(dstd::StringView text) {
 
 bool has_cluster_flock(dstd::PathView path,
                        dstd::Span<const MountInfo> mounts) {
+    const dstd::Path whole = dstd::normalize(path);
     // The deepest mount holds the path, and a later one covers an earlier one.
     const MountInfo* held = nullptr;
     for (const MountInfo& mount : mounts) {
         const std::size_t depth = mount.mountpoint.str().size();
-        if (is_below(path.str(), mount.mountpoint.str()) &&
+        if ((whole.str() == mount.mountpoint.str() ||
+             !dstd::internal::part_below(whole, mount.mountpoint).empty()) &&
             (!held || depth >= held->mountpoint.str().size()))
             held = &mount;
     }

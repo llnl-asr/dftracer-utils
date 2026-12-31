@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 
 #include <chrono>
@@ -78,11 +79,6 @@ bool resolve_color(ColorMode mode, std::FILE* sink) {
     const auto term = Env::get<dstd::StringView>("TERM");
     if (term && *term == "dumb") return false;
     return true;
-}
-
-dstd::StringView base_name(dstd::StringView path) {
-    const std::size_t slash = path.rfind('/');
-    return slash == dstd::StringView::npos ? path : path.substr(slash + 1);
 }
 
 dstd::StringView make_timestamp(char* out, std::size_t n) {
@@ -188,16 +184,16 @@ void emit(Level lvl, dstd::StringView file, int line, dstd::StringView msg) {
             r = dstd::fmt_to<
                 "\x1b[2m[{}]\x1b[0m {}{}\x1b[0m {} \x1b[2m({}:{})\x1b[0m">(
                 out, sizeof(out) - 1, stamp, style.color, style.name, msg,
-                base_name(file), line);
+                dstd::PathView(file).filename(), line);
         } else {
             r = dstd::fmt_to<"\x1b[2m[{}]\x1b[0m {}{}\x1b[0m {}">(
                 out, sizeof(out) - 1, stamp, style.color, style.name, msg);
         }
     } else {
         if (loc) {
-            r = dstd::fmt_to<"[{}] {} {} ({}:{})">(out, sizeof(out) - 1, stamp,
-                                                   style.name, msg,
-                                                   base_name(file), line);
+            r = dstd::fmt_to<"[{}] {} {} ({}:{})">(
+                out, sizeof(out) - 1, stamp, style.name, msg,
+                dstd::PathView(file).filename(), line);
         } else {
             r = dstd::fmt_to<"[{}] {} {}">(out, sizeof(out) - 1, stamp,
                                            style.name, msg);

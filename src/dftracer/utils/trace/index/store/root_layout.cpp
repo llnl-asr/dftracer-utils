@@ -2,6 +2,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -93,33 +94,37 @@ dstd::Optional<dstd::Path> nested_root_of(dstd::PathView path_view) {
     // Runs for every index path a query resolves, so it scans the text and
     // allocates only for a match. The deepest match wins.
     dstd::Optional<dstd::StringView> found;
+    const auto is_separator = [](char c) {
+        return dstd::path_detail::is_separator(c, dstd::HOST_PATH_STYLE);
+    };
     std::size_t from = 0;
     while (from < path.size()) {
         const std::size_t at = path.find(INDEX_ROOT_NAME, from);
         if (at == dstd::StringView::npos) break;
         from = at + 1;
-        if (at != 0 && path[at - 1] != '/') continue;
+        if (at != 0 && !is_separator(path[at - 1])) continue;
         std::size_t kind = at + INDEX_ROOT_NAME.size();
-        if (kind >= path.size() || path[kind] != '/') continue;
+        if (kind >= path.size() || !is_separator(path[kind])) continue;
         ++kind;
         dstd::StringView rest = path.substr(kind);
         std::size_t name = 0;
         if (rest.starts_with(VIEWS_DIR) && rest.size() > VIEWS_DIR.size() &&
-            rest[VIEWS_DIR.size()] == '/') {
+            is_separator(rest[VIEWS_DIR.size()])) {
             name = kind + VIEWS_DIR.size() + 1;
         } else if (rest.starts_with(SHARDS_DIR) &&
                    rest.size() > SHARDS_DIR.size() &&
-                   rest[SHARDS_DIR.size()] == '/') {
+                   is_separator(rest[SHARDS_DIR.size()])) {
             name = kind + SHARDS_DIR.size() + 1;
             if (path.substr(name).starts_with(SHARD_RUN_PREFIX)) {
-                const std::size_t shard = path.find('/', name);
+                const std::size_t shard =
+                    dstd::internal::find_separator(path, name);
                 if (shard == dstd::StringView::npos) continue;
                 name = shard + 1;
             }
         } else {
             continue;
         }
-        const std::size_t end = path.find('/', name);
+        const std::size_t end = dstd::internal::find_separator(path, name);
         if (end == name || name >= path.size()) continue;
         found =
             path.substr(0, end == dstd::StringView::npos ? path.size() : end);

@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_STORE_IO_FAULT_H
 #define DFTRACER_UTILS_STORE_IO_FAULT_H
 
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <cstddef>
@@ -47,7 +48,7 @@ struct Event {
 /// Test-only recorder of the writes and syncs one descriptor issues. It is off
 /// until start() and off for every other descriptor, so on_write and on_sync
 /// cost one relaxed load and nothing else while neither it nor counting is on.
-void start(int fd);
+void start(dstd::NativeHandle file);
 dstd::Vector<Event> stop();
 
 /// Turns counting on for every descriptor and clears the counts. Counting and
@@ -57,9 +58,9 @@ dstd::Vector<Event> stop();
 void start_counting();
 Counts stop_counting();
 
-void on_write(int fd, WriteKind kind, std::uint64_t offset,
+void on_write(dstd::NativeHandle file, WriteKind kind, std::uint64_t offset,
               const std::uint8_t* data, std::uint64_t length);
-void on_sync(int fd);
+void on_sync(dstd::NativeHandle file);
 
 }  // namespace dftracer::utils::store::engine::io_fault
 

@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -633,13 +634,9 @@ coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
         }
     }
     const auto index_root = [&](dstd::PathView path) -> dstd::Path {
-        const dstd::StringView text = path.str();
         for (const dstd::Path& folder : folders) {
             const dstd::StringView base = folder.str();
-            if (!text.starts_with(base) || text.size() <= base.size() ||
-                !dstd::path_detail::is_separator(text[base.size()],
-                                                 dstd::HOST_PATH_STYLE))
-                continue;
+            if (dstd::internal::part_below(path, folder).empty()) continue;
             dstd::PathView at = path.parent();
             while (at.str().size() >= base.size()) {
                 if (common::input_exists(trace::index::store_of(at)))

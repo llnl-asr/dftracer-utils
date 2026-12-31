@@ -50,4 +50,13 @@
 #define DFTRACER_UTILS_EMPTY_CONTAINERS_ALLOCATE 0
 #endif
 
+/// The capacity that a full vector of @p capacity takes next, if that is
+/// enough: half as much more in the C++ library of Visual Studio, else twice as
+/// much.
+#if defined(_MSC_VER)
+#define DFTRACER_UTILS_NEXT_CAPACITY(capacity) ((capacity) + (capacity) / 2)
+#else
+#define DFTRACER_UTILS_NEXT_CAPACITY(capacity) ((capacity) * 2)
+#endif
+
 #endif  // DFTRACER_UTILS_DSTD_COMPILER_H

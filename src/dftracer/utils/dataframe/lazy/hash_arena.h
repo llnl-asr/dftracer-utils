@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 #define DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/allocator.h>
@@ -83,16 +84,16 @@ class HashArena {
         std::size_t values = head_.values().capacity();
         while (entries > cap) {
             if (buckets < GROWTH_FROM) {
-                values = doubled(values, cap + 1);
+                values = grown(values, cap + 1);
                 buckets *= 2;
             } else {
-                values = doubled(values, cap);
+                values = grown(values, cap);
                 buckets *= GROWTH;
                 values = std::max(values, table_capacity(buckets));
             }
             cap = table_capacity(buckets);
         }
-        values = doubled(values, entries);
+        values = grown(values, entries);
         return records_after(keys, key_bytes, max_size) +
                values * sizeof(Head::value_type) +
                buckets * sizeof(Head::bucket_type);
@@ -124,14 +125,12 @@ class HashArena {
                                         head_.max_load_factor());
     }
 
-    // A vector grown one element at a time doubles its capacity, in libc++
-    // and libstdc++ alike.
-    static std::size_t doubled(std::size_t capacity,
-                               std::size_t need) noexcept {
-        if (need <= capacity) return capacity;
-        std::size_t c = capacity == 0 ? 1 : capacity;
-        while (c < need) c *= 2;
-        return c;
+    // The capacity of a vector grown one element at a time up to `need`.
+    static std::size_t grown(std::size_t capacity, std::size_t need) noexcept {
+        while (capacity < need)
+            capacity =
+                std::max(capacity + 1, DFTRACER_UTILS_NEXT_CAPACITY(capacity));
+        return capacity;
     }
 
     // A chunk switch leaves less than one record unused, so a chunk holds at

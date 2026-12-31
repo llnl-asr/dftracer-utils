@@ -249,6 +249,15 @@ jobs:
     with:
       os: macos-latest
 
+  # Only a warning: Summary does not need it until it was green for 10 nights in a row.
+  test-windows:
+    needs: [changes, web]
+    if: needs.changes.outputs.full == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-tests.yml
+    secrets: inherit
+
   sanitizers:
     needs: [changes, web]
     if: needs.changes.outputs.risky == 'true' && needs.changes.outputs.full != 'true'

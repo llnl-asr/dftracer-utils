@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/host/fold_adapter/ext.h>
+#include <dftracer/utils/plugins/host/fold_adapter/task_start.h>
 #include <dftracer/utils/plugins/host/host_status.h>
 #include <dftracer/utils/plugins/task_abi.h>
 #include <dftracer/utils/runtime/fs/filesystem.h>
@@ -64,14 +65,6 @@ void fail_with(plugins::AbiTask* task, dstd::StringView op,
                const dstd::Error& error) {
     task->fail(common::to_status(error.condition()),
                dstd::fmt<"{}: {}">(op, error.message()));
-}
-
-template <class Make>
-dftu_status start_task(::dftu_ctx* ctx, ::dftu_task** out, Make&& make) {
-    if (out == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "the task slot is NULL");
-    *out = plugins::make_abi_task(std::forward<Make>(make));
-    return DFTU_OK;
 }
 
 template <class Body>

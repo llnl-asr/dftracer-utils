@@ -185,6 +185,22 @@ def test_band_per_pid(tmp_path, where):
         assert mean[e["tid"]] == (pytest.approx(sum(later) / len(later)) if later else None)
 
 
+@pytest.mark.parametrize("where", ["tid >= 0", "(tid >= 0) or false"])
+def test_a_sum_past_int64_is_null_and_comes_back(tmp_path, where):
+    huge = 2**62
+    values = [huge, huge, -huge]
+    head = {"ph": 1, "name": "n", "cat": "c", "pid": 1, "dur": 1}
+    events = [
+        {**head, "tid": i, "ts": 10 * (i + 1), "args": {"v": v}} for i, v in enumerate(values)
+    ]
+    side = "from data | where pid == ^.pid and ts <= ^.ts | agg { s = sum(int(args.v)) }"
+    viewer = _viewer(tmp_path, events)
+    got = viewer.duql(f"where {where} | derive s = ({side}) | sort tid | select s").collect()
+    assert got["s"].to_list() == [huge, None, huge]
+    kept = viewer.duql(f"where ({side}) > 0 | sort tid | select tid").collect()
+    assert kept["tid"].to_list() == [0, 2]
+
+
 @pytest.mark.parametrize("negated", [False, True])
 def test_an_earlier_row_of_the_same_name(tmp_path, negated):
     events = _events(6, 800)

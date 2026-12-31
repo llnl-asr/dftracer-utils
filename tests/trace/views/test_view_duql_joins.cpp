@@ -1883,13 +1883,36 @@ TEST_SUITE("View duql joins") {
               "args.r { w = max(args.r) }) on args.r == m | select args.r, v, "
               "w",
               "where args.r > 9 | select c = first(args.l), d = last(args.l), "
-              "e = first(args.none)"}) {
+              "e = first(args.none)",
+              "where args.r > 9 | select c = args.l[-1], d = args.l[args.r], "
+              "e = args.none[-1]"}) {
             CAPTURE(text);
             const auto f = flat_frame(view_of(gz).duql(text));
             CHECK(f.num_rows() == 0);
             REQUIRE(f.columns.size() == 3);
             for (const auto& c : f.columns)
                 CHECK(c.type() == dataframe::TypeId::Int64);
+        }
+        const auto lists = flat_frame(
+            view_of(gz).duql("where args.r > 9 | select c = args.l"));
+        CHECK(lists.columns.at(0).type() == dataframe::TypeId::List);
+    }
+
+    TEST_CASE("a cast reads the sum of a window by its type") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "sum",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2}})"});
+        for (const char* window :
+             {"window sort args.r { w = sum(args.r) }",
+              "window sort args.r { w = running_sum(args.r) }"}) {
+            CAPTURE(window);
+            const auto f = flat_frame(view_of(gz).duql(
+                dstd::fmt<"{} | where args.r >= 0 | select c = float(w), w">(
+                    window)));
+            CHECK(f.columns.at(0).type() == dataframe::TypeId::Float64);
+            CHECK(f.columns.at(1).type() == dataframe::TypeId::Int64);
         }
     }
 }

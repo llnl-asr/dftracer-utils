@@ -719,7 +719,9 @@ The stages after the scan read columns. There a missing field and a JSON
 - ``x is missing`` is the same test as ``x is null``, and ``exists(x)`` the
   same as ``x is not null``;
 - a field that no record holds is a column of nulls, which takes the type of
-  the value it meets.
+  the value it meets;
+- an item of a value that is no list is null, and a column of only such items
+  is ``int64``.
 
 A field that holds only lists is a list column. A null list, an empty list and a
 list of nulls stay three values.
@@ -2077,7 +2079,7 @@ How such a sub-query ends:
 The types are those of ``agg``:
 
 - Counts are integers.
-- ``sum`` of integers is an exact integer, and a sum past int64 is a query error.
+- ``sum`` of integers is an exact integer, and a sum past int64 is null, as in a group.
 - ``sum`` of floats and ``mean`` are floats.
 - ``min`` and ``max`` keep the column's type.
 - ``sum`` and ``mean`` read a typed number column.

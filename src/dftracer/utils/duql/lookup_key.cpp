@@ -326,12 +326,8 @@ duql::RangeAnswer range_answer(const TLookup& l, const LookupTable& table,
             if (acc.count == 0) break;
             if (!ix.integral) {
                 out.number = Number{acc.fsum};
-            } else if (acc.isum < std::numeric_limits<std::int64_t>::min() ||
-                       acc.isum > std::numeric_limits<std::int64_t>::max()) {
-                range_fail(
-                    l, dstd::fmt<"'sum' of the sub-query '{}' overflows int64">(
-                           table.name));
-            } else {
+            } else if (acc.isum >= std::numeric_limits<std::int64_t>::min() &&
+                       acc.isum <= std::numeric_limits<std::int64_t>::max()) {
                 out.number = Number{static_cast<std::int64_t>(acc.isum)};
             }
             break;

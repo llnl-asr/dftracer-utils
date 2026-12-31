@@ -3850,6 +3850,29 @@ TEST_CASE("window - a sum past its type is a null in a large partition") {
     }
 }
 
+TEST_CASE("window - a running sum past its type comes back in any chunk") {
+    constexpr std::int64_t BIG = std::int64_t{1} << 62;
+    const dstd::Vector<std::int64_t> v{BIG, BIG, -BIG, BIG, BIG, BIG, -BIG};
+    const dstd::Vector<std::int64_t> p{1, 1, 1, 2, 2, 2, 2};
+    const dstd::Vector<std::int64_t> o{0, 1, 2, 3, 4, 5, 6};
+    const DataFrame df =
+        test_types::frame({"p", "o", "v"}, plain(p), plain(o), plain(v));
+    dstd::Vector<dftu_window_spec> specs{
+        lazy_spec(DFTU_WINDOW_RUNNING_SUM, "v")};
+    specs[0].out = "s";
+    const char* by[] = {"p"};
+    for (const std::int64_t rows : {1, 2, 3}) {
+        CAPTURE(rows);
+        const Col sums =
+            ints(test_types::run(lazy_window(df.lazy(), by, "o", specs)
+                                     .memory_budget(1)
+                                     .collect(rows)),
+                 "s");
+        CHECK(sums ==
+              Col{Opt{BIG}, Opt{}, Opt{BIG}, Opt{BIG}, Opt{}, Opt{}, Opt{}});
+    }
+}
+
 TEST_CASE("window - a rank beside a frame is the same in any budget") {
     const std::int64_t n = 40;
     dstd::Vector<std::int64_t> p(static_cast<std::size_t>(n)), o(p.size()),

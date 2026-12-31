@@ -203,6 +203,74 @@ def typed(kind):
     return Series.from_list([1, 0, 4, 2]).cast(getattr(DType, kind))
 
 
+SIGNED = [HUGE, HUGE, -HUGE, None, -HUGE, -HUGE, -HUGE, -1, 1, 5]
+SIGNED_SUMS = [HUGE, None, HUGE, None, 0, -HUGE, -(2**63), None, -(2**63), -(2**63) + 5]
+UNSIGNED = [2**63, 2**63, None, 1, 0]
+UNSIGNED_SUMS = [2**63, None, None, None, None]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "want"),
+    [
+        (DType.INT64, SIGNED, SIGNED_SUMS),
+        (DType.UINT64, UNSIGNED, UNSIGNED_SUMS),
+        (DType.UINT64, [2**64 - 1, None, 0], [2**64 - 1, None, 2**64 - 1]),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_a_plain_cum_sum_past_its_type_is_the_null_of_one_with_over(batch, dtype, values, want):
+    x = Series.from_list(values, dtype=dtype)
+    frame = DataFrame({"k": [1] * len(values), "x": x})
+    plain, over_k = col("x").cum_sum().alias("y"), col("x").cum_sum().over("k").alias("y")
+    answers = [x.cum_sum(), x.cumsum(), frame.with_columns(plain)["y"]]
+    for step in (plain, over_k):
+        plan = frame.lazy().with_columns(step)
+        answers += [
+            plan.collect(batch)["y"],
+            plan.memory_budget(1).collect(batch)["y"],
+            plan.memory_budget(1 << 20).collect()["y"],
+        ]
+    for got in answers:
+        assert got.dtype == dtype
+        assert got.to_list() == want
+
+
+def test_a_plain_cum_sum_of_a_duration_past_its_type_is_null():
+    pa = pytest.importorskip("pyarrow")
+    ticks = Series.from_arrow(pa.array([HUGE, HUGE, -HUGE], type=pa.duration("us")))
+    got = ticks.cum_sum()
+    assert got.dtype == ticks.dtype
+    assert got.to_arrow().cast(pa.int64()).to_pylist() == [HUGE, None, HUGE]
+
+
+@pytest.mark.parametrize("batch", [1, 2, 5])
+@pytest.mark.parametrize("part", [[], ["k"]], ids=["whole", "groups"])
+@pytest.mark.parametrize("kind", ["signed", "unsigned"])
+def test_a_running_sum_in_a_budget_comes_back_into_its_type(kind, part, batch):
+    signed = kind == "signed"
+    values, want = (SIGNED, SIGNED_SUMS) if signed else (UNSIGNED, UNSIGNED_SUMS)
+    dtype = DType.INT64 if signed else DType.UINT64
+    size = len(values)
+    # A window gives the sum so far at a null row, where cum_sum gives null.
+    want = [
+        want[i - 1] if v is None and i > 0 and want[i - 1] is not None else want[i]
+        for i, v in enumerate(values)
+    ]
+    rows = DataFrame(
+        {
+            "k": [1] * size + [2] * size,
+            "o": list(range(2 * size)),
+            "x": Series.from_list(values + values, dtype=dtype),
+        }
+    )
+    if not part:
+        rows = rows.head(size)
+    plan = rows.lazy().memory_budget(1).window(part, ["o"], [("running_sum", "x", "w")])
+    got = plan.collect(batch).sort("o")["w"]
+    assert got.dtype == dtype
+    assert got.to_list() == (want * 2 if part else want)
+
+
 KINDS = [
     "BOOL",
     "INT8",

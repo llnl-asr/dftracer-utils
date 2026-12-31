@@ -246,6 +246,7 @@ dstd::Result<dataframe::DataType> Applier::sum_type(dstd::StringView in,
     const dataframe::TypeId t = type_of(in).id;
     if (t != dataframe::TypeId::Unknown && !is_number(t))
         return refuse<"'{}' in a window needs numbers">(text);
+    if (t == dataframe::TypeId::Unknown) return dataframe::scalar(t);
     return dataframe::scalar(is_integer(t) ? dataframe::TypeId::Int64
                                            : dataframe::TypeId::Float64);
 }

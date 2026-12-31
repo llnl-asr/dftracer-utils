@@ -127,7 +127,6 @@ ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols);
 ScanPlan name_columns(const ScanPlan& plan,
                       dstd::Vector<dataframe::Field> columns,
                       dstd::Vector<dstd::String> scalar);
-ScanPlan refuse_unlisted(const ScanPlan& plan);
 ScanPlan limit(const ScanPlan& plan, std::uint64_t n);
 ScanPlan offset(const ScanPlan& plan, std::uint64_t n);
 ScanPlan sort_by(const ScanPlan& plan, dstd::String column,

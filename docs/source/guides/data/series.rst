@@ -372,6 +372,8 @@ A moving window gives what the same function gives for its rows alone.
 - A ``NaN`` makes ``rolling_sum`` and ``rolling_mean`` ``NaN`` only while it is in the window.
 
 ``cum_sum`` and ``cum_prod`` are ``NaN`` from the first ``NaN`` on, and ``cum_min`` and ``cum_max`` take a number before a ``NaN``.
+A ``cum_sum`` of integers that leaves the 64-bit type is null, and a later sum that fits has its value.
+pandas and Polars wrap around there.
 ``forward_fill`` and ``backward_fill`` keep a ``NaN`` as a value, and ``ffill`` and ``bfill`` fill it like a null.
 All of these, the ``rolling_*`` functions and ``rank`` give the same answer and type with ``over()``.
 

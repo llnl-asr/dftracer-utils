@@ -19,6 +19,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -626,6 +628,33 @@ DFTRACER_UTILS_NUMERIC_KERNEL(CumMinKernel, CumMinParallel)
 #undef DFTRACER_UTILS_NUMERIC_KERNEL
 #undef DFTRACER_UTILS_SCAN_PROLOGUE
 
+// The bits of `v` that tell how large its cells are: a cell with no bit at or
+// above k in them is below 2^k in size.
+template <bool IsSigned>
+std::uint64_t SizeBitsImpl(const std::uint64_t* HWY_RESTRICT v, std::size_t n) {
+    const hwy::HWY_NAMESPACE::CappedTag<std::uint64_t, 4> d;
+    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
+    auto bits = hwy::HWY_NAMESPACE::Zero(d);
+    std::size_t i = 0;
+    for (; i + lanes <= n; i += lanes) {
+        const auto x = hwy::HWY_NAMESPACE::LoadU(d, v + i);
+        bits = hwy::HWY_NAMESPACE::Or(
+            bits, IsSigned ? hwy::HWY_NAMESPACE::Xor(
+                                 x, hwy::HWY_NAMESPACE::ShiftLeft<1>(x))
+                           : x);
+    }
+    std::uint64_t out = 0;
+    for (; i < n; ++i) out |= IsSigned ? v[i] ^ (v[i] << 1) : v[i];
+    HWY_ALIGN std::uint64_t each[hwy::HWY_NAMESPACE::MaxLanes(d)];
+    hwy::HWY_NAMESPACE::Store(bits, d, each);
+    for (std::size_t k = 0; k < lanes; ++k) out |= each[k];
+    return out;
+}
+std::uint64_t SizeBitsKernel(const std::uint64_t* v, std::size_t n,
+                             bool is_signed) {
+    return is_signed ? SizeBitsImpl<true>(v, n) : SizeBitsImpl<false>(v, n);
+}
+
 void FillKernel(std::int32_t type, const void* a, const std::uint8_t* valid,
                 dftu_scalar s, void* out, std::size_t n) {
     DFTRACER_UTILS_NUMERIC_DISPATCH(static_cast<TypeId>(type), FillImpl, a,
@@ -655,6 +684,7 @@ HWY_EXPORT(CumSumKernel);
 HWY_EXPORT(CumProdKernel);
 HWY_EXPORT(CumMaxKernel);
 HWY_EXPORT(CumMinKernel);
+HWY_EXPORT(SizeBitsKernel);
 
 namespace {
 
@@ -1253,6 +1283,183 @@ dftu_series* bool_scan(const dftu_series* a,
 
 }  // namespace
 
+namespace dftracer::utils::dataframe {
+
+namespace {
+
+// The rows of a running sum that one look at the sizes of the cells covers, and
+// the bits of cells whose sum over a block, or over a chunk of the parallel
+// scan, is below 2^61.
+constexpr std::int64_t SUM_BLOCK = 2048;
+constexpr int BLOCK_CELL_BITS = 50;
+constexpr int CHUNK_CELL_BITS = 40;
+static_assert(HWY_NAMESPACE::CUM_SCAN_GRAIN <= std::int64_t{1} << 21);
+
+// Whether `sum` is so far from the limits of T that adding cells of a total
+// size below 2^61 to it stays in T.
+template <class T>
+bool has_room(T sum) {
+    constexpr T FAR = T{1} << 62;
+    if constexpr (std::is_signed_v<T>)
+        if (sum < -FAR) return false;
+    return sum <= FAR;
+}
+
+template <class T>
+std::uint64_t size_bits(const T* in, std::int64_t n) {
+    return HWY_DYNAMIC_DISPATCH(SizeBitsKernel)(
+        reinterpret_cast<const std::uint64_t*>(in), static_cast<std::size_t>(n),
+        std::is_signed_v<T>);
+}
+
+// The running sums of `n` cells after `sum`, and the last one of them.
+std::uint64_t sums_of_small(const std::uint64_t* in, std::uint64_t* out,
+                            std::int64_t n, std::uint64_t sum) {
+    std::int64_t i = 0;
+    // Each step waits for one add of the step before, not for two.
+    for (; i + 2 <= n; i += 2) {
+        const std::uint64_t first = in[i];
+        const std::uint64_t both = first + in[i + 1];
+        out[i] = sum + first;
+        out[i + 1] = sum += both;
+    }
+    if (i < n) out[i] = sum += in[i];
+    return sum;
+}
+
+// The running sums of the rows [begin, end) after `sum`, a null as 0. False
+// when one of them does not fit T. `sizes` takes the size bits of the cells.
+template <class T, class Step>
+bool sum_rows(const T* in, const std::uint8_t* valid, T* out,
+              std::int64_t begin, std::int64_t end, Step& sum,
+              std::uint64_t& sizes) {
+    const auto cell = [&](std::int64_t i) {
+        return valid ? static_cast<T>(in[i] * ((valid[i >> 3] >> (i & 7)) & 1))
+                     : in[i];
+    };
+    bool all_fit = true;
+    for (std::int64_t b = begin; b < end; b += SUM_BLOCK) {
+        const std::int64_t e = std::min(end, b + SUM_BLOCK);
+        Step now = sum;
+        const std::uint64_t bits = size_bits(in + b, e - b);
+        sizes |= bits;
+        if (now.fits() && has_room(now.acc) && bits >> BLOCK_CELL_BITS == 0) {
+            if (valid)
+                for (std::int64_t i = b; i < e; ++i)
+                    out[i] = now.acc += cell(i);
+            else
+                now.acc = static_cast<T>(sums_of_small(
+                    reinterpret_cast<const std::uint64_t*>(in + b),
+                    reinterpret_cast<std::uint64_t*>(out + b), e - b,
+                    static_cast<std::uint64_t>(now.acc)));
+        } else {
+            for (std::int64_t i = b; i < e; ++i) {
+                now.add(cell(i));
+                all_fit &= now.fits();
+                out[i] = now.acc;
+            }
+        }
+        sum = now;
+    }
+    return all_fit;
+}
+
+// The running sums of the rows of `a` that come after those in `sum`. A row
+// whose sum does not fit T is null.
+template <class T, class Step>
+dftu_series* cumsum_rows(const dftu_series& a, Step& sum) {
+    dftu_series* out = alloc_like(&a, true);
+    keep_time_params(out, &a);
+    const T* in = reinterpret_cast<const T*>(a.data.data());
+    const std::uint8_t* present =
+        a.validity.block() ? a.validity.data() : nullptr;
+    Step again = sum;
+    std::uint64_t sizes = 0;
+    if (sum_rows(in, present, reinterpret_cast<T*>(writable(out->data)), 0,
+                 a.length, sum, sizes))
+        return out;
+    dstd::Vector<std::uint8_t> valid(buffer_bytes(TypeId::Bool, a.length), 0);
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < a.length; ++i) {
+        const bool is_present = is_valid(a, i);
+        if (is_present) again.add(in[i]);
+        if (is_present && again.fits())
+            valid[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
+        else
+            ++nulls;
+    }
+    out->validity = new_buffer(valid.size());
+    std::memcpy(writable(out->validity), valid.data(), valid.size());
+    out->null_count = nulls;
+    return out;
+}
+
+// The running sums of `n` integers, in parallel. False when one of them does
+// not fit T.
+template <class T, class Step>
+bool dense_cumsum(const T* in, T* out, std::int64_t n) {
+    constexpr std::int64_t GRAIN = HWY_NAMESPACE::CUM_SCAN_GRAIN;
+    std::atomic<bool> all_fit{true};
+    dstd::Vector<std::uint64_t> sizes(static_cast<std::size_t>(n / GRAIN + 1),
+                                      0);
+    parallel_prefix_scan<T>(
+        n, GRAIN, T{0},
+        [&](std::int64_t b, std::int64_t e) -> T {
+            Step sum;
+            std::uint64_t seen = 0;
+            // The sums of a later chunk are whole only with its offset.
+            if (!sum_rows(in, nullptr, out, b, e, sum, seen) && b == 0)
+                all_fit.store(false, std::memory_order_relaxed);
+            sizes[static_cast<std::size_t>(b / GRAIN)] = seen;
+            return sum.acc;
+        },
+        [&](std::int64_t b, std::int64_t e, T before) {
+            const std::uint64_t seen =
+                sizes[static_cast<std::size_t>(b / GRAIN)];
+            if (has_room(before) && seen >> CHUNK_CELL_BITS == 0) {
+                for (std::int64_t i = b; i < e; ++i)
+                    out[i] = wrap_add(before, out[i]);
+                return;
+            }
+            bool wraps = false;
+            for (std::int64_t i = b; i < e; ++i) {
+                out[i] = wrap_add(before, out[i]);
+                T sum;
+                wraps |= dstd::bits::add_overflow(wrap_sub(out[i], in[i]),
+                                                  in[i], &sum);
+            }
+            if (wraps) all_fit.store(false, std::memory_order_relaxed);
+        },
+        [](T x, T y) { return wrap_add(x, y); });
+    return all_fit.load(std::memory_order_relaxed);
+}
+
+// cumsum() of a flat column with the cells T, from an empty `sum`.
+template <class T, class Step>
+dftu_series* integer_cumsum(const dftu_series& a, Step& sum) {
+    if (a.validity.block()) return cumsum_rows<T>(a, sum);
+    dftu_series* out = alloc_like(&a, false);
+    keep_time_params(out, &a);
+    if (dense_cumsum<T, Step>(reinterpret_cast<const T*>(a.data.data()),
+                              reinterpret_cast<T*>(writable(out->data)),
+                              a.length))
+        return out;
+    dftu_series_free(out);
+    return cumsum_rows<T>(a, sum);
+}
+
+}  // namespace
+
+Series cumsum_on(const Series& v, IntegerSum& so_far) {
+    const dftu_series& a = *v.handle();
+    return Series{a.type == TypeId::Uint64
+                      ? cumsum_rows<std::uint64_t>(a, so_far.u)
+                      : cumsum_rows<std::int64_t>(a, so_far.i)};
+}
+
+}  // namespace dftracer::utils::dataframe
+
 // The running scans skip a null and keep the row null (pandas / polars). A
 // dense column takes the SIMD scan and a column with nulls the scalar one. A
 // temporal type that `temporal` takes scans as its physical integer and keeps
@@ -1308,6 +1515,13 @@ static DFTRACER_UTILS_CUM_SCAN_ENTRY(cumsum_scan, CumSumKernel, cumsum_one,
     dftu_series* dftu_series_cumsum(const dftu_series* a) {
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cumsum(flat_a));
     using namespace dftracer::utils::dataframe;
+    if (a->encoding == Encoding::Flat) {
+        IntegerSum sum;
+        if (a->type == TypeId::Uint64)
+            return integer_cumsum<std::uint64_t>(*a, sum.u);
+        if (a->type == TypeId::Int64 || a->type == TypeId::Duration)
+            return integer_cumsum<std::int64_t>(*a, sum.i);
+    }
     dftu_series* out = cumsum_scan(a);
     if (!out || out->type != TypeId::Float64 || out->length == 0) return out;
     // The scan stays infinite after a partial sum past the largest double.

@@ -16,7 +16,9 @@ Its pandas column and ours are the same code (``df[df["v"] > 0.5]``, ``groupby("
 They are checked for the same result and timed side by side, see :doc:`../runtime/performance`.
 
 A float group ``sum`` or ``mean`` adds with plain adds in an order the frame fixes: fixed chunks of rows, or fixed lanes of rows, merged in a fixed order, so all threads read the rows at once.
-Its bits are the same on every run and for any thread count, but can differ from pandas' bits, which come from a Kahan sum in row order.
+For a frame collected whole, its bits are the same on every run and for any thread count.
+They can differ from pandas' bits, which come from a Kahan sum in row order.
+A lazy plan that reads its rows in batches, or a trace, can also differ from the whole frame in the last digits.
 Most often only the last digits differ, by about 1e-15 of the sum of the group's magnitudes.
 When large values of both signs cancel, more digits can differ.
 A partial sum that passes the largest double where the rows in order do not is not the result.

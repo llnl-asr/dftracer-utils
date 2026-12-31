@@ -414,11 +414,12 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     const auto [op, ol] = lookup_of(
         "derive v = (from data | where pid == ^.pid and ts between ^.lo and "
         "^.hi | agg { v = sum(dur) })");
-    const auto overflow =
-        dftracer::utils::dataframe::query::lookup_column(*ol, keys, 7);
-    REQUIRE(!overflow.has_value());
-    CHECK(dstd::String(overflow.error().message()).find("overflows int64") !=
-          dstd::String::npos);
+    // A sum past int64 is a null, as in a group, and the others keep theirs.
+    const dataframe::Series past = dftu_utils_test::ok(
+        dftracer::utils::dataframe::query::lookup_column(*ol, keys, 7));
+    CHECK(past.type() == dataframe::TypeId::Int64);
+    CHECK(ints(past)[0] == "null");
+    CHECK(past.null_count() < 7);
     side->columns[0] = dataframe::Series::flat_i64(dur, 6, dur_valid);
 
     const std::int64_t one_lo[] = {10, 0};

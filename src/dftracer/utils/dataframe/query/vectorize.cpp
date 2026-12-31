@@ -1009,9 +1009,11 @@ class Vectorizer {
             case duql::Fn::Int:
             case duql::Fn::Float: {
                 const V v = arg(c, 0);
-                if (v.k == K::Nul || v.k == K::List || v.k == K::Other)
-                    return null();
                 const bool i = c.fn == duql::Fn::Int;
+                if (v.k == K::Nul || v.k == K::List || v.k == K::Other) {
+                    const K k = i ? K::Int : K::Float;
+                    return {dataframe::expr_lit_null(type_of(k)), k};
+                }
                 if (i && v.k == K::Int) return v;
                 if (!i && v.k == K::Float) return v;
                 return {dataframe::expr_convert(i ? dataframe::ConvertOp::Int
@@ -1095,6 +1097,9 @@ bool holds(const VectorColumn& c, const duql::Term& t) {
 // Whether `t` is an item of a list, which has the type of a field no record
 // holds when nothing tells the type of the items.
 static bool is_item(const duql::Term& t) {
+    if (std::holds_alternative<duql::TIndex>(t.node)) return true;
+    if (const auto* f = std::get_if<duql::TField>(&t.node))
+        return f->neg_at < f->steps.size();
     const auto* c = std::get_if<duql::TCall>(&t.node);
     return c && (c->fn == duql::Fn::First || c->fn == duql::Fn::Last);
 }

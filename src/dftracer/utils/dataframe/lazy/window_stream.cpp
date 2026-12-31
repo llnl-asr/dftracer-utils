@@ -570,8 +570,8 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // chunk may end inside a partition and the next one is given what the
 // functions need from the rows before it, so memory is a chunk and its
 // result, whatever the size of a partition:
-//   running functions (sum, product, min, max, forward fill) get a seed row
-//   that holds their value so far (set_aside), or are summed on from their
+//   running functions (product, min, max, forward fill) get a seed row that
+//   holds their value so far (set_aside), and a running sum goes on from its
 //   state (fold_on); counts and ranks are shifted by
 //   the rows already emitted; lag, lead, delta, rate and the frames that are a
 //   function of their rows alone (min, max, count, integer sums, quantiles,
@@ -1047,12 +1047,10 @@ class WindowStreamCursor : public EndingCursor {
                 break;
             }
             case DFTU_WINDOW_RUNNING_SUM:
-                if (vt == TypeId::Int64 || vt == TypeId::Uint64)
-                    s.acc = Acc::Seed;
-                else if (narrow_int(vt) || vt == TypeId::Float64)
-                    s.acc = Acc::Fold;
-                else
-                    return false;
+                // A row of the sum cannot seed the next chunk: a sum past its
+                // type is null.
+                if (!any_int(vt) && vt != TypeId::Float64) return false;
+                s.acc = Acc::Fold;
                 n.acc = true;
                 n.acc_cols.push_back(w.value);
                 break;

@@ -653,6 +653,8 @@ class Series {
     Series fill_nan(T fill) const {
         return fill_nan(as_scalar(fill));
     }
+    /// The running sum. A null row stays null, and so does a row whose sum does
+    /// not fit the 64-bit integer type; a later sum that fits has its value.
     Series cumsum() const;
     Series cummax() const;
     Series cummin() const;

@@ -3362,6 +3362,43 @@ TEST_SUITE("vec") {
         CHECK(cm.data<std::int64_t>()[3] == 10);
     }
 
+    TEST_CASE("cumsum - a sum past its type is a null that comes back") {
+        constexpr std::int64_t HUGE_VALUE = std::int64_t{1} << 62;
+        // Long enough for the scan in parallel chunks too.
+        for (const std::int64_t n : {std::int64_t{6}, std::int64_t{3} << 20}) {
+            CAPTURE(n);
+            dstd::Vector<std::int64_t> v(static_cast<std::size_t>(n), 0);
+            v[0] = v[static_cast<std::size_t>(n / 2)] = HUGE_VALUE;
+            v[static_cast<std::size_t>(n - 2)] = -HUGE_VALUE;
+            v[static_cast<std::size_t>(n - 1)] = 5;
+            dstd::Vector<std::uint8_t> all(static_cast<std::size_t>(n / 8 + 1),
+                                           0xFF);
+            all[0] = 0xFD;  // row 1 is null
+            for (const std::uint8_t* valid :
+                 {static_cast<const std::uint8_t*>(nullptr),
+                  static_cast<const std::uint8_t*>(all.data())}) {
+                const Series sum =
+                    dataframe::cumsum(Series::flat_i64(v.data(), n, valid));
+                REQUIRE(sum.type() == TypeId::Int64);
+                const std::int64_t holes = valid ? 1 : 0;
+                CHECK(sum.null_count() == n - 2 - n / 2 + holes);
+                CHECK(sum.is_null(1) == (valid != nullptr));
+                CHECK(sum.data<std::int64_t>()[n / 2 - 1] == HUGE_VALUE);
+                CHECK(sum.is_null(n / 2));
+                CHECK(sum.is_null(n - 3));
+                CHECK(sum.data<std::int64_t>()[n - 2] == HUGE_VALUE);
+                CHECK(sum.data<std::int64_t>()[n - 1] == HUGE_VALUE + 5);
+            }
+        }
+        const std::uint64_t u[] = {std::uint64_t{1} << 63,
+                                   std::uint64_t{1} << 63, 0};
+        const Series sum =
+            dataframe::cumsum(Series::flat(TypeId::Uint64, u, 3));
+        CHECK(sum.data<std::uint64_t>()[0] == u[0]);
+        CHECK(sum.is_null(1));
+        CHECK(sum.is_null(2));
+    }
+
     TEST_CASE("take with a negative index gathers a null (join OUTER fill)") {
         dstd::Vector<std::int64_t> v{10, 20, 30};
         Series g = take(Series::flat_i64(v.data(), 3),

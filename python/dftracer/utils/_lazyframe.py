@@ -2132,7 +2132,8 @@ def scan_file(path: str, index_dir: str = "", format: str = "") -> LazyFrame:
     ``index_dir`` is the index directory an :class:`Indexer` built for the file
     (``Indexer([path], index_dir=...)``); the scan skips the chunks that index
     proves hold no matching row. Empty means the index beside the file. A file
-    with no index, or one that changed since it was indexed, is read whole.
+    with no index, or one that changed since it was indexed, is read whole. A
+    field of a trace that no record holds is a column of nulls.
     """
     return _ext.scan_file(path, index_dir, format)
 

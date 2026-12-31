@@ -1669,10 +1669,12 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         if (detail::row_column_type(sel, by_path) != dataframe::TypeId::List)
             return resolve(detail::canonical_row_column_name(sel, by_path));
         const dstd::StringView field = detail::select_source_field(sel);
+        bool is_known = true;
         if (sel == detail::list_token("a", field)) {
             const auto item = noted_item(field);
             if (item && item->id != dataframe::TypeId::Unknown)
                 return dataframe::list_of(*item);
+            is_known = item.has_value();
         }
         // The type that the reader gives the list.
         const dstd::String reads[] = {dstd::String(sel)};
@@ -1680,7 +1682,21 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
                                        dftracer::utils::dstd::StringIntern(),
                                        reads, 1.0, by_path)
             .columns[0]
-            .data_type();
+            .data_type()
+            .set_untyped(!is_known);
+    };
+    // The rows give a list for a field that has only the paths of its items,
+    // unless the plan asks for a scalar.
+    const auto as_rows_give = [&](dstd::StringView sel,
+                                  dataframe::DataType type) {
+        if (detail::is_own_token(sel)) sel = detail::window_inner(sel);
+        const dstd::StringView field = detail::select_source_field(sel);
+        const auto& scalars = plan_->scalar_columns;
+        if (type.id != dataframe::TypeId::Unknown ||
+            std::find(scalars.begin(), scalars.end(), field) != scalars.end() ||
+            !noted_item(field))
+            return type;
+        return noted(detail::list_token("a", field));
     };
     // open_stream() gives exactly the columns of a non-empty select, so the
     // schema lists those, not the broader row_schema(), under the names that
@@ -1690,8 +1706,19 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         for (const dstd::String& sel : plan_->select) {
             dstd::String col_name =
                 detail::canonical_row_column_name(sel, by_path);
-            const dataframe::DataType type =
-                after_scan ? noted(sel) : resolve(col_name);
+            const dstd::StringView path = detail::select_source_field(
+                detail::is_own_token(sel) ? detail::window_inner(sel)
+                                          : dstd::StringView(sel));
+            const bool may_hold_lists =
+                sel == path ||
+                sel == detail::value_or_list_token(path, by_path) ||
+                sel == detail::value_or_list_token(detail::own_token(path),
+                                                   by_path);
+            const dstd::StringView read = may_hold_lists ? path : sel;
+            dataframe::DataType type =
+                after_scan ? noted(read) : resolve(col_name);
+            if (after_scan && may_hold_lists)
+                type = as_rows_give(path, std::move(type));
             s.fields.push_back(
                 dataframe::Field{std::move(col_name), type, true});
         }
@@ -1709,14 +1736,8 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
             named.name = detail::canonical_row_column_name(f.name, by_path);
             if (after_scan && named.type.id == dataframe::TypeId::Unknown)
                 named.type = noted(f.name);
-            // The rows give a list there, unless the plan asks for a scalar.
-            const dstd::StringView field = detail::select_source_field(f.name);
-            if (after_scan && named.type.id == dataframe::TypeId::Unknown &&
-                std::find(plan_->scalar_columns.begin(),
-                          plan_->scalar_columns.end(),
-                          field) == plan_->scalar_columns.end() &&
-                noted_item(field))
-                named.type = noted(detail::list_token("a", field));
+            if (after_scan)
+                named.type = as_rows_give(f.name, std::move(named.type));
             if (std::find(names.begin(), names.end(),
                           dstd::StringView(named.name)) == names.end())
                 s.fields.push_back(std::move(named));
@@ -1811,6 +1832,8 @@ dstd::Result<dataframe::DataFrame> ViewSource::frame_without_rows() const {
             f, 0, "collect", "no event has the field");
         dataframe::Series column =
             made ? std::move(*made) : dataframe::untyped_nulls(0);
+        if (f.type.id == dataframe::TypeId::List && f.type.is_untyped())
+            column = dataframe::weak_lists(std::move(column));
         frame.names.emplace_back(f.name);
         frame.columns.push_back(f.type.is_json() ? column.as_json()
                                                  : std::move(column));

@@ -1779,12 +1779,6 @@ ScanPlan name_columns(const ScanPlan& plan,
     return next;
 }
 
-ScanPlan refuse_unlisted(const ScanPlan& plan) {
-    auto next = clone(plan);
-    next->refuses_unlisted = true;
-    return next;
-}
-
 ScanPlan limit(const ScanPlan& plan, std::uint64_t n) {
     auto next = clone(plan);
     next->limit = n;

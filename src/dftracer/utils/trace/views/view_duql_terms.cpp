@@ -517,13 +517,17 @@ bool is_open(const dataframe::query::VectorColumn& c) {
 // gives nulls with that mark, or of Bool, which no scan reads.
 bool is_guess(const dataframe::Series& c) {
     const dataframe::DataType type = c.data_type();
-    return c.length() > 0 &&
-           (type.is_untyped() || type.id == dataframe::TypeId::Bool) &&
+    return (type.is_untyped() ||
+            (type.id == dataframe::TypeId::Bool && c.length() > 0)) &&
            !dataframe::has_value(c);
 }
 
-// Whether the lists of `c` hold no item, so its item type is a guess.
+// Whether the lists of `c` hold no item, so its item type is a guess. A column
+// of no rows has the type that the plan knows, if it knows one.
 bool has_no_items(const dataframe::Series& c) {
+    if (c.length() == 0)
+        return c.type() == dataframe::TypeId::List &&
+               c.data_type().is_untyped();
     const dataframe::Series rows = c.is_flat() ? c.share() : c.materialize();
     const auto n = static_cast<std::size_t>(rows.length());
     if (rows.type() == dataframe::TypeId::List)
@@ -931,6 +935,8 @@ dstd::Result<dataframe::DataFrame> run_udf_batch(
 // `rows` nulls for the call `t`, of the type it gives for each input when it
 // has one.
 dataframe::Series null_call(const duql::Term& t, std::int64_t rows) {
+    if (std::holds_alternative<duql::TIndex>(t.node))
+        return dataframe::untyped_nulls(rows);
     const auto* c = std::get_if<duql::TCall>(&t.node);
     if (!c || (c->fn != duql::Fn::Split && c->fn != duql::Fn::Keys))
         return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
@@ -1244,8 +1250,9 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     if (!called) return refuse<"'{}': {}">(text, called.error().message());
     dstd::Optional<dataframe::DataType> type = *called;
     if (!type) {
-        if (auto done = with_column(
-                name, dataframe::expr_lit_null(dataframe::TypeId::Bool), text);
+        const auto none =
+            ix ? dataframe::TypeId::Int64 : dataframe::TypeId::Bool;
+        if (auto done = with_column(name, dataframe::expr_lit_null(none), text);
             !done)
             return done;
         cols_.back().type = dataframe::scalar(dataframe::TypeId::Unknown);

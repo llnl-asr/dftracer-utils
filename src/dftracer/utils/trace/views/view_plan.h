@@ -204,9 +204,6 @@ struct ViewPlan {
     /// Paths a row scan with an empty select names as schema columns after
     /// its own; the scan still returns every path.
     dstd::Vector<dataframe::Field> named_columns;
-    /// A plan of scan_file(): a name that the indexes do not list is unknown,
-    /// where a view reads nulls.
-    bool refuses_unlisted = false;
     /// Of `named_columns`, those that read a list or object value as null.
     dstd::Vector<dstd::String> scalar_columns;
 

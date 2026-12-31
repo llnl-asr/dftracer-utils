@@ -509,7 +509,6 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
             }
             // A base the left side lacks is renamed by nothing.
             if (is_base) continue;
-            if (plan->refuses_unlisted) return dstd::nullopt;
             // A field of only lists, or one no record holds: only the rows
             // tell its type, as without an index.
             named.push_back(dataframe::Field{

@@ -513,8 +513,8 @@ def test_an_arrow_stream_of_no_rows_has_the_metadata_of_one_with_rows(name: str)
 
 
 LISTS: tuple[dict[str, object], ...] = (
-    {"r": 1, "l": [1, 2], "t": "x"},
-    {"r": 2, "l": [3], "t": "y"},
+    {"r": 1, "l": [1, 2], "w": ["a"], "d": [1.5], "t": "x"},
+    {"r": 2, "l": [3], "w": ["b", "c"], "d": [2.5, 3.5], "t": "y"},
 )
 MAX_OF = "lookup (from data | group {0} = args.r {{ {1} = max(args.r) }}) on args.r == {0}"
 
@@ -529,9 +529,29 @@ MAX_OF = "lookup (from data | group {0} = args.r {{ {1} = max(args.r) }}) on arg
         ("first(args.l) + 1", "int64"),
         ("first(args.l) == 1", "bool"),
         ("first(args.none) == 1", "bool"),
+        ("args.l[0]", "int64"),
+        ("args.l[-1]", "int64"),
+        ("args.l[args.r]", "int64"),
+        ("args.l[args.r - 5] + 1", "int64"),
+        ("args.none[-1]", "int64"),
+        ("args.t[-1]", "int64"),
+        ("args.w[-1]", "string"),
+        ("args.w[args.r]", "string"),
+        ("last(args.w)", "string"),
+        ("args.d[-1]", "double"),
+        ("first(args.d)", "double"),
+        ("float(args.l[-1])", "double"),
+        ("float(args.l[-1]) + 1", "double"),
+        ("int(args.d[-1])", "int64"),
+        ("float(args.none[-1])", "double"),
+        ("int(args.none[-1])", "int64"),
+        ("args.none[args.r]", "int64"),
+        ("args.t[args.r]", "int64"),
+        ("args.none[args.r] ?? 'a'", "string"),
+        ("args.none[-1] ?? 'a'", "string"),
     ],
 )
-def test_an_item_of_no_list_is_an_integer(
+def test_an_item_of_a_list_keeps_its_type(
     made: str, want: str, scanned: bool, tmp_path: Path
 ) -> None:
     path = _write(tmp_path / "t.pfw.gz", *LISTS)
@@ -586,6 +606,70 @@ def test_a_plan_names_a_field_no_record_holds(rows: str, scanned: bool, tmp_path
     }
     assert plan.filter(col("args.a") > 5).collect().to_dict() == {"args.r": [], "args.a": []}
     assert plan.filter(col("args.a").is_null()).collect()["args.r"].to_list() == [1, 2]
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    "steps",
+    [
+        "select l = args.l, w = args.w, d = args.d",
+        "sort args.r | select l = args.l, w = args.w, d = args.d",
+        "select l = args.l, w = args.w, d = args.d, i = args.l[0], j = args.w[-1]",
+        "derive l = args.l, w = args.w, d = args.d | select l, w, d",
+    ],
+)
+def test_a_list_field_stays_a_list(steps: str, scanned: bool, tmp_path: Path) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    none, some = (
+        _types(TraceViewer(path).duql(f"where args.r > {low} | {steps}").collect())
+        for low in (9, 0)
+    )
+    assert none == some
+    assert [none[name].split("<")[0] for name in "lwd"] == ["list"] * 3
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("name", ["float", "int"])
+def test_a_cast_of_a_field_no_record_holds_has_its_type(
+    name: str, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    want = {"c": "double" if name == "float" else "int64"}
+    for low in (9, 0):
+        for term in (f"{name}(args.none)", f"{name}(args.none) + 1", f"{name}(null)"):
+            got = TraceViewer(path).duql(f"where args.r > {low} | select c = {term}").collect()
+            assert _types(got) == want
+            assert set(got["c"].to_list()) <= {None}
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("low", [9, 0], ids=["no rows", "rows"])
+@pytest.mark.parametrize("fn", ["sum(args.r)", "running_sum(args.r)", "max(args.r)"])
+@pytest.mark.parametrize(
+    ("steps", "want"),
+    [
+        ("select c = float(w)", "double"),
+        ("where w >= 0 | select c = float(w)", "double"),
+        ("derive c = float(w) | select c", "double"),
+        ("select c = float(w + 1)", "double"),
+        ("group name { c = sum(float(w)) } | select c", "double"),
+        ("select c = int(w)", "int64"),
+        ("select c = w", "int64"),
+        ("select c = string(w)", "string"),
+    ],
+)
+def test_a_cast_of_a_window_sum_has_its_type(
+    steps: str, want: str, fn: str, low: int, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    query = f"where args.r > {low} | window sort args.r {{ w = {fn} }} | {steps}"
+    assert _types(TraceViewer(path).duql(query).collect()) == {"c": want}
 
 
 def test_a_concat_of_a_tail_and_a_frame_keeps_both() -> None:

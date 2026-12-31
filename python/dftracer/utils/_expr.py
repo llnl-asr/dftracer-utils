@@ -788,7 +788,9 @@ class Expr(_Namespaces):
     def cum_sum(self) -> Expr:
         """The running sum (``cum_prod`` / ``cum_max`` / ``cum_min`` /
         ``cum_count`` likewise): a column op, the whole column at once; in a
-        plan a breaker step. ``.over(keys)`` makes it group-wise."""
+        plan a breaker step. An integer sum that does not fit the 64-bit type is
+        null, and a later sum that fits has its value. ``.over(keys)`` makes it
+        group-wise."""
         return self._op("dftu.series.cumsum")
 
     def cum_max(self) -> Expr:

@@ -1231,6 +1231,36 @@ TEST_SUITE("output morsels") {
         }
     }
 
+    TEST_CASE("a cumsum keeps its exact sum from morsel to morsel") {
+        const std::int64_t v[] = {
+            std::int64_t{1} << 62, std::int64_t{1} << 62, std::int64_t{1} << 62,
+            -(std::int64_t{1} << 62), -(std::int64_t{1} << 62)};
+        const DataFrame df = test_types::frame(
+            {"v"},
+            Series::flat_i64(v, static_cast<std::int64_t>(std::size(v))));
+        dftu_scalar zero{};
+        zero.kind = DFTU_SCALAR_TAG_I64;
+        OpArgs args;
+        args.str(1, "v")
+            .str(2, "dftu.series.cumsum")
+            .str(3, "")
+            .scalar(4, zero)
+            .scalar(5, zero)
+            .str(6, "");
+        for (const std::int64_t rows : {1, 2, 5}) {
+            CAPTURE(rows);
+            const DataFrame got =
+                joined(morsels(df.lazy().memory_budget(64 << 10).frame_op(
+                                   "dftu.frame.column_op", args, {},
+                                   dstd::to_strings(df.names)),
+                               rows));
+            const Series& sum = got.columns.at(0);
+            CHECK(sum.data<std::int64_t>()[0] == v[0]);
+            CHECK(sum.null_count() == 3);
+            CHECK(sum.data<std::int64_t>()[4] == v[0]);
+        }
+    }
+
     TEST_CASE("with_column of a column runs one morsel at a time") {
         const DataFrame df = ints(
             dftu_utils_test::span_of<dstd::String>({"t", "v"}), 6000, 5000);

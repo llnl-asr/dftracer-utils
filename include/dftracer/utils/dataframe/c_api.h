@@ -1226,7 +1226,8 @@ DFTU_EXPORT dftu_series* dftu_series_unique_nulls(const dftu_series* v,
 
 /** Elementwise transforms -> a new FLAT column (caller owns); abs of a Bool
  * column shares the input in its own encoding. abs/clip/round are SIMD;
- * fillna clears nulls; cumsum is a running sum. */
+ * fillna clears nulls; cumsum is a running sum, null where an integer sum does
+ * not fit its 64-bit type (a later sum that fits has its value). */
 DFTU_EXPORT dftu_series* dftu_series_abs(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_clip(const dftu_series* v, dftu_scalar lo,
                                           dftu_scalar hi);
@@ -1878,9 +1879,10 @@ enum {
     DFTU_GROUPWISE_CUMPROD = 18
 };
 /** `kind` (a dftu_groupwise_op) over the groups of the `n_keys` `keys`
- * columns. CUMSUM / CUMPROD (Int64 or UInt64 over an integer column, wrapping)
- * / CUMMAX / CUMMIN / DIFF / PCT_CHANGE / RANK take every numeric non-key
- * column, SHIFT every non-key column, each output under the column's own name;
+ * columns. CUMSUM / CUMPROD (Int64 or UInt64 over an integer column: a sum that
+ * does not fit is null, a product wraps) / CUMMAX / CUMMIN / DIFF / PCT_CHANGE
+ * / RANK take every numeric non-key column, SHIFT every non-key column, each
+ * output under the column's own name;
  * CUMCOUNT / NGROUP are one Int64 column of that name; HEAD / TAIL / NTH keep
  * the input columns of the selected rows; FFILL / BFILL fill each non-key
  * column's nulls within the group from the nearest present value before /

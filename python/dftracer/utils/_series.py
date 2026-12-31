@@ -1601,9 +1601,11 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         return super().pct_change()
 
     def cum_sum(self) -> Self:
-        """The running sum; a null row stays null. A Duration column sums its
-        ticks and stays a Duration of its unit. A date, time or timestamp
-        column raises ``TypeError``, as pandas raises."""
+        """The running sum; a null row stays null. An integer sum that does
+        not fit the 64-bit type is null, and a later sum that fits has its
+        value. A Duration column sums its ticks and stays a Duration of its
+        unit. A date, time or timestamp column raises ``TypeError``, as pandas
+        raises."""
         refuse_scan(self.dtype, "cumsum", DURATION_ONLY)
         return super().cum_sum()
 

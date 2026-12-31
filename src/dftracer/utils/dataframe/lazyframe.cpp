@@ -5777,9 +5777,9 @@ bool collects_operand(const LazyOp& op) {
 // reads, when `is_named` says so of its input.
 bool names_after(bool is_named, const LazyOp& op) {
     if (is_named || names_by_data(op)) return true;
-    const LazyFrame* given = given_plan(op);
-    if (!given) return false;
-    const detail::PlanFlags& flags = detail::PlanAccess::flags(*given);
+    const LazyFrame* added = added_plan(op);
+    if (!added) return false;
+    const detail::PlanFlags& flags = detail::PlanAccess::flags(*added);
     return flags.names_columns || lists_no_column(flags);
 }
 

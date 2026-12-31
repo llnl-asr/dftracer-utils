@@ -1731,7 +1731,7 @@ TEST_SUITE("lazy frame ops") {
                      .join(f, {"k"}, JoinHow::Nest, "all")
                      .with_row_index("i");
              }},
-            {"nest join of a pivot, with_row_index",
+            {"nest join of to_dummies, with_row_index",
              [](const LazyFrame& f) {
                  return f
                      .join(scan(test_types::frame(

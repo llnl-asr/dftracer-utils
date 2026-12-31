@@ -475,6 +475,7 @@ class Manager {
     ReclaimEntry* reclaimers_ = nullptr;
     ExternalEntry* externals_ = nullptr;
     std::atomic<std::uint32_t> fresh_{0};
+    std::atomic<std::uint32_t> reaped_{0};
     std::atomic<std::uint64_t> free_head_{0};
     std::atomic<std::size_t> budget_{0};
     std::atomic<std::size_t> limit_headroom_{0};

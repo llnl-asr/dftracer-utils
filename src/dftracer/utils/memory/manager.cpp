@@ -751,11 +751,19 @@ void ManagerAccess::repair_slots(Manager& m) noexcept {
 }
 
 Pool* ManagerAccess::reap(Manager& m) noexcept {
-    std::size_t n = slot_count(m);
-    for (std::size_t i = GENERAL_POOL_ID + 1; i < n; ++i) {
-        Pool& p = m.table_[i];
+    constexpr std::size_t FIRST = GENERAL_POOL_ID + 1;
+    const std::size_t n = slot_count(m) - FIRST;
+    // Starts at the last slot taken, so the closed pools before it that still
+    // hold memory are not looked at again for each claim.
+    const std::size_t start = m.reaped_.load(std::memory_order_relaxed);
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t at = (start + k) % n;
+        Pool& p = m.table_[FIRST + at];
         if (p.state_.load(std::memory_order_relaxed) != STATE_CLOSED) continue;
-        if (PoolInternals::take_closed(m, p)) return &p;
+        if (!PoolInternals::take_closed(m, p)) continue;
+        m.reaped_.store(static_cast<std::uint32_t>(at),
+                        std::memory_order_relaxed);
+        return &p;
     }
     return nullptr;
 }
@@ -769,7 +777,10 @@ Pool* ManagerAccess::claim(Manager& m) noexcept {
             return init_slot(m, n);
         }
     }
-    return reap(m);
+    if (Pool* p = reap(m); p != nullptr) return p;
+    // A pool that closed during the search is on the free list.
+    const std::uint16_t id = pop_free(m);
+    return id != 0 ? &m.table_[id] : nullptr;
 }
 
 std::ptrdiff_t ManagerAccess::exported_total(Manager& m) noexcept {

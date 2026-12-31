@@ -49,6 +49,23 @@ project(
   VERSION ${DFTRACER_UTILS_VERSION}
   LANGUAGES C CXX)
 
+if(MSVC)
+  # CMake builds RelWithDebInfo with /Ob1, which inlines only what is marked
+  # inline, and links it with /INCREMENTAL, which adds a jump to each call.
+  foreach(lang C CXX)
+    string(REPLACE "/Ob1" "/Ob2" CMAKE_${lang}_FLAGS_RELWITHDEBINFO
+                   "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+  endforeach()
+  foreach(kind EXE MODULE SHARED)
+    string(
+      REGEX REPLACE "(^| )/INCREMENTAL(:[A-Za-z]+)?" "\\1/INCREMENTAL:NO"
+              CMAKE_${kind}_LINKER_FLAGS_RELWITHDEBINFO
+              "${CMAKE_${kind}_LINKER_FLAGS_RELWITHDEBINFO}")
+  endforeach()
+  # Equal functions and equal constants keep an address each.
+  add_link_options($<$<NOT:$<CONFIG:Debug>>:/OPT:REF,NOICF>)
+endif()
+
 find_program(CCACHE_EXECUTABLE ccache)
 if(CCACHE_EXECUTABLE)
   foreach(lang C CXX ASM)
@@ -110,6 +127,19 @@ option(DFTRACER_UTILS_BUILD_SHARED "Build shared library" ON)
 option(DFTRACER_UTILS_BUILD_STATIC "Build static library" ON)
 option(DFTRACER_UTILS_SINGLE_LIBRARY
        "Build one library dftracer_utils instead of one per area" OFF)
+if(WIN32)
+  # Our libraries read thread_local variables of each other, and a DLL cannot
+  # export one.
+  set(DFTRACER_UTILS_SINGLE_LIBRARY
+      ON
+      CACHE BOOL "" FORCE)
+  # The tests read such variables too.
+  if(DFTRACER_UTILS_TESTS)
+    set(DFTRACER_UTILS_BUILD_STATIC
+        ON
+        CACHE BOOL "" FORCE)
+  endif()
+endif()
 option(DFTRACER_UTILS_BUILD_BINARIES "Build command-line binaries" ON)
 option(DFTRACER_UTILS_BUILD_PYTHON "Build Python bindings" OFF)
 option(DFTRACER_UTILS_ENABLE_PCH "Enable precompiled headers" OFF)

@@ -11,7 +11,7 @@ namespace dftracer::utils::domains::server {
 bool CancelToken::cancelled() const {
     // Shutdown cancels everything, including work started without a token, so
     // Ctrl-C does not wait out a long scan.
-    if (g_shutdown_requested.load(std::memory_order_acquire)) return true;
+    if (is_shutdown_requested()) return true;
     if (!state_) return false;
     if (state_->flag.load(std::memory_order_relaxed)) return true;
     if (state_->peer_fd == dstd::INVALID_SOCKET_HANDLE) return false;

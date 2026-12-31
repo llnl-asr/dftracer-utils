@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_COMMON_LOGGING_H
 
 #include <dftracer/utils/common/config.h>
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -53,7 +54,7 @@ namespace detail {
 
 /// Current runtime threshold; a message at Level L is emitted when L >=
 /// g_level.
-extern std::atomic<int> g_level;
+extern DFTRACER_UTILS_DATA std::atomic<int> g_level;
 
 inline bool enabled(Level lvl) noexcept {
     return static_cast<int>(lvl) >= g_level.load(std::memory_order_relaxed);

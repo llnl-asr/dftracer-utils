@@ -1452,7 +1452,7 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
         }
     }
 
-    if (g_shutdown_requested.load(std::memory_order_acquire)) {
+    if (is_shutdown_requested()) {
         DFTRACER_UTILS_LOG_INFO("viz: summary build abandoned (shutting down)");
         co_return true;
     }

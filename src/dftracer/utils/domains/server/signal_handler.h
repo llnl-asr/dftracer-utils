@@ -10,8 +10,11 @@
 namespace dftracer::utils::domains::server {
 
 /// Global shutdown flag, set by the signal handler.
-/// Check this in accept loops and long-running operations.
 extern std::atomic<bool> g_shutdown_requested;
+
+/// Check this in long-running operations. A tool calls it too, because it
+/// cannot read a variable of the DLL.
+bool is_shutdown_requested() noexcept;
 
 /// The listener whose accept ends on shutdown. The accept loop sets this at its
 /// start and calls @ref take_listener_back at its end.

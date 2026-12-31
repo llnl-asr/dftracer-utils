@@ -161,6 +161,7 @@ Pass with ``-D`` at configure time, for example
      - ``OFF``
      - Build one ``libdftracer_utils`` from every area, and install only that library and its ``dftracer_utils`` package.
        The per-area packages such as ``dftracer_utils_runtime`` are not built or installed.
+       Always ``ON`` on Windows, where the files are ``dftracer_utils.dll`` and ``dftracer_utils_static.lib``.
    * - ``DFTRACER_UTILS_BUILD_BINARIES``
      - ``ON``
      - Build the ``dftracer_*`` command-line tools.

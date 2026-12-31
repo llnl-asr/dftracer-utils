@@ -606,7 +606,7 @@ BasicDDSketch<BINS> BasicDDSketch<BINS>::deserialize(const std::uint8_t* data,
     return try_deserialize(data, len).value_or(BasicDDSketch{});
 }
 
-template class BasicDDSketch<2048>;
-template class BasicDDSketch<2304>;
+template class DFTRACER_UTILS_TEMPLATE_EXPORT BasicDDSketch<2048>;
+template class DFTRACER_UTILS_TEMPLATE_EXPORT BasicDDSketch<2304>;
 
 }  // namespace dftracer::utils::dataframe

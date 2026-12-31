@@ -57,7 +57,7 @@ coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,
         auto accepted =
             co_await runtime::io::accept_connection(listener_.get());
         if (!accepted) {
-            if (!g_shutdown_requested.load(std::memory_order_acquire))
+            if (!is_shutdown_requested())
                 DFTRACER_UTILS_LOG_ERROR("The server takes no more clients: {}",
                                          accepted.error().message());
             break;

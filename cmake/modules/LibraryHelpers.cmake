@@ -6,6 +6,45 @@ include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 include(${CMAKE_CURRENT_LIST_DIR}/InstallHelpers.cmake)
 
+# Exports the functions and variables of the DLL TARGET, as a shared library of
+# the other systems does. The target property DFTRACER_UTILS_EXPORTED_OBJECTS
+# lists its object files.
+function(_export_all_names TARGET)
+  if(NOT TARGET dftracer_utils_list_exports)
+    add_executable(dftracer_utils_list_exports
+                   ${PROJECT_SOURCE_DIR}/cmake/tools/list_exports.cpp)
+    target_compile_features(dftracer_utils_list_exports PRIVATE cxx_std_20)
+  endif()
+  set(_base ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}-$<CONFIG>)
+  set(_objects $<TARGET_PROPERTY:${TARGET},DFTRACER_UTILS_EXPORTED_OBJECTS>)
+  file(
+    GENERATE
+    OUTPUT ${_base}.objects.txt
+    CONTENT "$<JOIN:$<TARGET_GENEX_EVAL:${TARGET},${_objects}>,\n>\n")
+  add_custom_command(
+    TARGET ${TARGET}
+    PRE_LINK
+    COMMAND dftracer_utils_list_exports ${_base}.objects.txt ${_base}.def
+    VERBATIM)
+  target_link_options(${TARGET} PRIVATE LINKER:/DEF:${_base}.def)
+  set_property(
+    TARGET ${TARGET}
+    APPEND
+    PROPERTY LINK_DEPENDS $<TARGET_FILE:dftracer_utils_list_exports>)
+endfunction()
+
+# Adds the objects of OBJECT_TARGET to the shared or static library TARGET.
+function(_add_library_objects TARGET OBJECT_TARGET)
+  target_sources(${TARGET} PRIVATE $<TARGET_OBJECTS:${OBJECT_TARGET}>)
+  if(WIN32)
+    set_property(
+      TARGET ${TARGET}
+      APPEND
+      PROPERTY DFTRACER_UTILS_EXPORTED_OBJECTS
+               $<TARGET_OBJECTS:${OBJECT_TARGET}>)
+  endif()
+endfunction()
+
 # Version, output location, Mach-O versions and undefined-symbol check of a
 # shared library target.
 function(_set_shared_library_properties TARGET_NAME OUTPUT_NAME)
@@ -16,6 +55,15 @@ function(_set_shared_library_properties TARGET_NAME OUTPUT_NAME)
                SOVERSION ${DFTRACER_UTILS_ABI_VERSION}
                LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
                ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+  if(WIN32)
+    # A program finds the DLLs in its own folder.
+    set_target_properties(
+      ${TARGET_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                ${CMAKE_BINARY_DIR}/bin)
+    target_compile_definitions(${TARGET_NAME} INTERFACE DFTRACER_UTILS_SHARED)
+    _export_all_names(${TARGET_NAME})
+  endif()
 
   # A wheel holds copies, not links, so its one file takes the name that loads.
   if(SKBUILD)
@@ -48,6 +96,17 @@ function(_set_shared_library_properties TARGET_NAME OUTPUT_NAME)
   endif()
 endfunction()
 
+# File name of the static library of OUTPUT_NAME. On Windows the shared library
+# has a file OUTPUT_NAME.lib too.
+function(_set_static_library_properties TARGET_NAME OUTPUT_NAME)
+  if(WIN32)
+    string(APPEND OUTPUT_NAME _static)
+  endif()
+  set_target_properties(
+    ${TARGET_NAME} PROPERTIES OUTPUT_NAME ${OUTPUT_NAME} ARCHIVE_OUTPUT_DIRECTORY
+                                                         ${CMAKE_BINARY_DIR}/lib)
+endfunction()
+
 # Creates the empty one-library targets of DFTRACER_UTILS_SINGLE_LIBRARY on the
 # first call. create_library adds each library's objects to them, so an ALIAS
 # such as dftracer_utils_runtime::shared has a target before runtime is
@@ -68,10 +127,7 @@ function(_create_single_library_targets)
 
   if(DFTRACER_UTILS_BUILD_STATIC)
     add_library(dftracer_utils_static STATIC)
-    set_target_properties(
-      dftracer_utils_static PROPERTIES OUTPUT_NAME dftracer_utils
-                                       ARCHIVE_OUTPUT_DIRECTORY
-                                       ${CMAKE_BINARY_DIR}/lib)
+    _set_static_library_properties(dftracer_utils_static dftracer_utils)
     add_library(dftracer_utils::static ALIAS dftracer_utils_static)
     if(NOT DFTRACER_UTILS_BUILD_SHARED)
       add_library(dftracer_utils ALIAS dftracer_utils_static)
@@ -492,8 +548,7 @@ function(create_library)
       if(BUILD_${VARIANT_UPPER}_LIB)
         set(SINGLE_TARGET_NAME dftracer_utils_${VARIANT})
         add_library(${LIB_NAMESPACE}::${VARIANT} ALIAS ${SINGLE_TARGET_NAME})
-        target_sources(${SINGLE_TARGET_NAME}
-                       PRIVATE $<TARGET_OBJECTS:${OBJECTS_TARGET_NAME}>)
+        _add_library_objects(${SINGLE_TARGET_NAME} ${OBJECTS_TARGET_NAME})
         setup_variant_target(${SINGLE_TARGET_NAME} ${VARIANT})
         list(APPEND CREATED_TARGETS ${SINGLE_TARGET_NAME})
         set(${LIB_NAME}_${VARIANT_UPPER}_TARGET
@@ -508,8 +563,8 @@ function(create_library)
   # ============================================================================
   if(BUILD_SHARED_LIB AND (NOT DFTRACER_UTILS_SINGLE_LIBRARY OR STANDALONE_LIB))
     set(SHARED_TARGET_NAME ${LIB_NAME}_shared)
-    add_library(${SHARED_TARGET_NAME} SHARED
-                $<TARGET_OBJECTS:${OBJECTS_TARGET_NAME}>)
+    add_library(${SHARED_TARGET_NAME} SHARED)
+    _add_library_objects(${SHARED_TARGET_NAME} ${OBJECTS_TARGET_NAME})
     add_library(${LIB_NAMESPACE}::shared ALIAS ${SHARED_TARGET_NAME})
 
     get_filename_component(BASE_NAME ${LIB_NAME} NAME)
@@ -532,6 +587,13 @@ function(create_library)
       INCLUDES
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+    # On Windows the DLL holds these packages.
+    if(WIN32)
+      set(SHARED_BUNDLED_PACKAGES)
+    else()
+      set(SHARED_BUNDLED_PACKAGES ${LIB_BUNDLED_PACKAGES})
+    endif()
+
     # Create package configs for shared
     _create_library_package_configs(
       NAME
@@ -551,7 +613,7 @@ function(create_library)
       FIND_DEPENDENCIES
       ${LIB_FIND_DEPENDENCIES}
       BUNDLED_PACKAGES
-      ${LIB_BUNDLED_PACKAGES}
+      ${SHARED_BUNDLED_PACKAGES}
       OUTPUT_NAME
       ${BASE_NAME})
   endif()
@@ -561,16 +623,13 @@ function(create_library)
   # ============================================================================
   if(BUILD_STATIC_LIB AND (NOT DFTRACER_UTILS_SINGLE_LIBRARY OR STANDALONE_LIB))
     set(STATIC_TARGET_NAME ${LIB_NAME}_static)
-    add_library(${STATIC_TARGET_NAME} STATIC
-                $<TARGET_OBJECTS:${OBJECTS_TARGET_NAME}>)
+    add_library(${STATIC_TARGET_NAME} STATIC)
+    _add_library_objects(${STATIC_TARGET_NAME} ${OBJECTS_TARGET_NAME})
     add_library(${LIB_NAMESPACE}::static ALIAS ${STATIC_TARGET_NAME})
 
     # Set output name to base name (without _static suffix)
     get_filename_component(BASE_NAME ${LIB_NAME} NAME)
-    set_target_properties(
-      ${STATIC_TARGET_NAME}
-      PROPERTIES OUTPUT_NAME ${BASE_NAME} ARCHIVE_OUTPUT_DIRECTORY
-                                          ${CMAKE_BINARY_DIR}/lib)
+    _set_static_library_properties(${STATIC_TARGET_NAME} ${BASE_NAME})
 
     setup_variant_target(${STATIC_TARGET_NAME} static)
 
@@ -588,6 +647,8 @@ function(create_library)
       RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
       INCLUDES
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+    get_target_property(STATIC_FILE_NAME ${STATIC_TARGET_NAME} OUTPUT_NAME)
 
     # Create package configs for static
     _create_library_package_configs(
@@ -611,7 +672,7 @@ function(create_library)
       ${LIB_BUNDLED_PACKAGES}
       ${LIB_STATIC_BUNDLED_PACKAGES}
       OUTPUT_NAME
-      ${BASE_NAME})
+      ${STATIC_FILE_NAME})
   endif()
 
   # Install public headers if specified
@@ -932,9 +993,13 @@ function(create_unified_library_config)
   # ==========================================================================
   # Create unified pkg-config file
   # ==========================================================================
+  set(_link_name ${CFG_NAME})
+  if(WIN32 AND NOT DFTRACER_UTILS_BUILD_SHARED)
+    set(_link_name ${CFG_NAME}_static)
+  endif()
   create_pkgconfig_file(
     TARGET
-    ${CFG_NAME}
+    ${_link_name}
     NAME
     ${CFG_NAME}
     VERSION

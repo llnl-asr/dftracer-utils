@@ -401,6 +401,11 @@ TEST_CASE("a spill folder that another process removes is made again") {
     REQUIRE_FALSE(never.has_value());
     CHECK(calls < 20);
     CHECK(never.error().message().find(dir.str()) != dstd::String::npos);
+    // Also for a caller that only asks which folder it is.
+    CHECK(common::spill_dir().value() == dir);
+    REQUIRE(::rmdir(dir.c_str()) == 0);
+    CHECK(common::spill_dir().value() == dir);
+    CHECK(dstd::fs::exists(dir).value());
 }
 
 TEST_CASE("without a variable or a local disk the first usable fallback wins") {
@@ -427,6 +432,21 @@ TEST_CASE("an existing folder that cannot be written is passed over") {
     ::chmod(locked.c_str(), 0700);
     REQUIRE(second.has_value());
     CHECK(second->str() == good);
+}
+
+TEST_CASE("a folder in use that can no longer be written is passed over") {
+    if (::geteuid() == 0) return;
+    DiskDir d("spill_dir_locked_later");
+    const dstd::Path first = d.path() / "first";
+    const dstd::Path good = d.path() / "good";
+    const dstd::String both = dstd::fmt<"{}:{}">(first.str(), good.str());
+    dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV, both);
+    REQUIRE(common::spill_dir().value().str() == first);
+    REQUIRE(::chmod(first.c_str(), 0500) == 0);
+    const auto dir = common::spill_dir();
+    ::chmod(first.c_str(), 0700);
+    REQUIRE(dir.has_value());
+    CHECK(dir->str() == good);
 }
 
 TEST_CASE("a small writable mount does not win over a large per-user disk") {

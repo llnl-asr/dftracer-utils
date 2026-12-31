@@ -58,6 +58,14 @@ std::size_t open_file_limit() noexcept;
 /// The files this process can still open, counted up to @p enough.
 std::size_t free_files(std::size_t enough) noexcept;
 
+/// Whether a process may keep very many files open. Windows has no low limit,
+/// and an open of a changed file waits there for the virus scanner.
+#ifdef _WIN32
+inline constexpr bool CAN_KEEP_FILES_OPEN = true;
+#else
+inline constexpr bool CAN_KEEP_FILES_OPEN = false;
+#endif
+
 /// The descriptor of standard error.
 inline constexpr int STDERR_DESCRIPTOR = 2;
 

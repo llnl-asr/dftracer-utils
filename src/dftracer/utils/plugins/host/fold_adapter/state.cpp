@@ -26,7 +26,7 @@ namespace dftracer::utils::plugins::host {
 
 dstd::Result<void> StateAccum::write_run(dstd::StringView blob) {
     coro::BlockingRegion blocking;
-    auto file = common::SpillFile::create(common::SpillFile::Name::Kept);
+    auto file = common::SpillFile::create(common::SpillFile::MANY);
     if (!file) return file.error();
     if (auto wrote = (*file)->append(blob.data(), blob.size()); !wrote)
         return wrote.error();

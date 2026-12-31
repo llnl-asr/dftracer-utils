@@ -182,9 +182,10 @@ _CASE_PAIRS = [
 ]
 
 
-@pytest.mark.skipif(int(pd.__version__.split(".")[0]) < 3, reason="pandas 3 changed the rules")
 @pytest.mark.parametrize("pat,row", _CASE_PAIRS)
 def test_contains_that_ignores_case_agrees_with_pandas(pat, row):
+    if int(pd.__version__.split(".")[0]) < 3 and not (pat + row).isascii():
+        pytest.skip("pandas 3 changed the rules for these letters")
     rows = [row, "zz", None]
     for regex, text in ((False, pat), (True, re.escape(pat))):
         theirs = pd.Series(rows, dtype="str").str.contains(text, case=False, regex=regex)

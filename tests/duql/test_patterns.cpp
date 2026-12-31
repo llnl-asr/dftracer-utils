@@ -775,14 +775,35 @@ TEST_CASE("a thread scans with any pattern after any other one") {
         }
 }
 
-TEST_CASE("a pair of letters after a run is searched backward in any length") {
-    auto p = compile_regex("^c+cb[^x]{130,}a{20}.*", false);
-    REQUIRE(p);
+TEST_CASE("a long value gets the answer of a short one") {
+    const auto check = [](dstd::StringView pattern, dstd::StringView value,
+                          MatchResult want, bool bytes = false) {
+        auto p = compile_regex(pattern, false, false, bytes);
+        REQUIRE(p);
+        CAPTURE(pattern);
+        CAPTURE(value);
+        CHECK(match(**p, value) == want);
+    };
     for (const std::size_t n : {200, 300, 5000}) {
-        CAPTURE(n);
         const dstd::String run(n, 'a');
-        CHECK(match(**p, dstd::fmt<"ccb{}">(run)) == MatchResult::Yes);
-        CHECK(match(**p, dstd::fmt<"cb{}">(run)) == MatchResult::No);
+        const dstd::StringView pair = "^c+cb[^x]{130,}a{20}.*";
+        check(pair, dstd::fmt<"ccb{}">(run), MatchResult::Yes);
+        check(pair, dstd::fmt<"cb{}">(run), MatchResult::No);
+        check("\\p{L}\\Q(\\E.*", dstd::fmt<"a({}">(run), MatchResult::Yes);
+        check("\\p{L}\\Q(\\E.*", dstd::fmt<"1({}">(run), MatchResult::No);
+    }
+    const dstd::StringView no_c =
+        "[^\\x00\\x11\\x22\\x35\\x44\\x58c\\x79\\x8a\\x9b\\xac\\xbd]{1,1000}";
+    const dstd::String either = dstd::fmt<
+        "(foobar{}hatstand|teakettle{}"
+        "badgerbrush).*">(no_c, no_c);
+    const dstd::String tail(300, 'e');
+    for (const std::size_t n : {3, 8, 30, 100}) {
+        const dstd::String run(n, 'm');
+        check(either, dstd::fmt<"foobar{}mmhatstand{}">(run, tail),
+              MatchResult::Yes, true);
+        check(either, dstd::fmt<"foobar{}cmhatstand{}">(run, tail),
+              MatchResult::No, true);
     }
 }
 

@@ -765,6 +765,10 @@ endfunction()
 # and the text of the patch instead.
 function(dftracer_utils_patch_args out version patch)
   set(script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../patches/${patch}.cmake")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${script}")
   file(SHA256 "${script}" hash)
   string(SUBSTRING "${hash}" 0 12 hash)
   set(${out}

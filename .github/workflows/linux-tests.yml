@@ -168,7 +168,7 @@ jobs:
 
       - name: Run single library tests
         run: |
-          lscpu | grep 'Model name'
+          lscpu | grep 'Model name' || true
           ulimit -c unlimited || true
           make test-single CTEST_ARGS='-E "^naming$$"'
 

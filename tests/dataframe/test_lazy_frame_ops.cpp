@@ -1697,6 +1697,14 @@ TEST_SUITE("lazy frame ops") {
                  return f.select({"k", "n"})
                      .compare_agg(scan(make_variant()), 1);
              }},
+            {"compare_agg of the start",
+             [](const LazyFrame& f) { return f.compare_agg(f, 1); }},
+            {"asof of the start",
+             [](const LazyFrame& f) {
+                 return f.asof(scan(test_types::frame({"k", "w"}, i64s({1, 3}),
+                                                      i64s({15, 7}))),
+                               "k", {}, AsofDirection::Backward);
+             }},
             {"asof",
              [](const LazyFrame& f) {
                  return f.sort_by("k").asof(

@@ -21,7 +21,8 @@
 namespace dftracer::utils::duql {
 
 /// The rules of the text functions and the regex classes. A stored result has
-/// them in its key, so a copy made under other rules is not used.
+/// them in its key, so a copy made under other rules is not used. The server
+/// writes the same text in TraceIndex::compute_folder_fingerprint().
 inline constexpr dstd::StringView TEXT_RULES = "text=unicode";
 
 /// The outcome of one match: LIMIT when a regex reached its work limit.

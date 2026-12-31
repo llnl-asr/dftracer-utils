@@ -26,7 +26,6 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/io/backend_type.h>
@@ -1213,8 +1212,8 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     // calls with no duration.
     w.str(
         "fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all,"
-        "forks=made,bytes=io,host=name,calls=all");
-    w.str(duql::TEXT_RULES);
+        "forks=made,bytes=io,host=name,calls=all,"
+        "text=unicode");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

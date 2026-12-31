@@ -6,8 +6,13 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
+#include <cstdint>
+#include <string>
 
 namespace dftu_utils_test {
 
@@ -20,6 +25,8 @@ struct ProcessResult {
     int exit_code = -1;
     int signal = 0;
     dftracer::utils::dstd::String text;
+    /// The most memory that the child held.
+    std::uint64_t peak_bytes = 0;
 };
 
 /// Run `binary` with `args`, capturing the output `capture` names. The output
@@ -30,6 +37,14 @@ inline ProcessResult run_process_result(
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> args,
     Capture capture) {
     ProcessResult result;
+#ifdef _WIN32
+    using unix_process::Stream;
+    const int status = unix_process::run_program(
+        binary, args, 0,
+        capture != Capture::Stderr ? Stream::Captured : Stream::Ours,
+        capture != Capture::Stdout ? Stream::Captured : Stream::Ours,
+        &result.text, &result.peak_bytes);
+#else
     int fds[2];
     if (::pipe(fds) != 0) return result;
 
@@ -63,7 +78,13 @@ inline ProcessResult run_process_result(
     ::close(fds[0]);
 
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    struct rusage used{};
+    ::wait4(pid, &status, 0, &used);
+    result.peak_bytes = static_cast<std::uint64_t>(used.ru_maxrss);
+#if !defined(__APPLE__)
+    result.peak_bytes *= 1024;
+#endif
+#endif
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     result.signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
     return result;

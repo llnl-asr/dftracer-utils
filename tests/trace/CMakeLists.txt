@@ -143,13 +143,18 @@ if(DFTRACER_UTILS_TEST_PROBES)
        test_bootstrap_peak.cpp)
 endif()
 
+if(WIN32)
+  # Windows sets no limit on the open files of a process.
+  list(REMOVE_ITEM TRACE_TEST_SOURCES views/test_open_file_limit.cpp)
+endif()
+
 foreach(test_file ${TRACE_TEST_SOURCES})
   string(REPLACE ".cpp" "" bin_exec ${test_file})
   string(REPLACE "/" "_" target_name "trace_${bin_exec}")
 
   add_executable(${target_name} ${test_file})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils testing_utilities)
+  target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} testing_utilities)
   target_set_warnings(${target_name})
   target_enable_coroutine(${target_name})
 

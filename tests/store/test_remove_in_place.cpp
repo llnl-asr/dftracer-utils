@@ -23,10 +23,9 @@
 #include <store/fence_process.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
-#include <utility>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::store;
@@ -281,8 +280,11 @@ TEST_SUITE("store remove in place") {
                 old.ok("close");
             }
             const dstd::Path mark = dir / store::detail::REMOVAL_MARK;
-            REQUIRE((is_hard ? ::link(outside.c_str(), mark.c_str())
-                             : ::symlink(outside.c_str(), mark.c_str())) == 0);
+            if (is_hard) {
+                REQUIRE(::link(outside.c_str(), mark.c_str()) == 0);
+            } else if (!dftu_utils_test::has_symlink(outside, mark)) {
+                return;
+            }
             CHECK(internal::remove_root(dir).has_value());
             CHECK_FALSE(exists(dir));
             const auto kept = dstd::fs::read_file(outside);
@@ -537,7 +539,7 @@ TEST_SUITE("store remove in place") {
             old.ok("put raw /a k v");
             old.ok("close");
         }
-        REQUIRE(::symlink(dir.c_str(), alias.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dir, alias)) return;
         CHECK(internal::remove_root(alias).has_value());
         CHECK_FALSE(exists(dir));
         CHECK(dstd::fs::lstat(alias).has_value());

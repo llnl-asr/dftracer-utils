@@ -29,13 +29,12 @@
 #include <dftracer/utils/trace/reader/internal/stream_config.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 #include <trace/index/build_batch_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -185,7 +184,7 @@ std::size_t members_lines(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const dstd::NativeHandle fd = fd_file->native_handle();
-    const auto size = static_cast<std::uint64_t>(::lseek(fd, 0, SEEK_END));
+    const auto size = dftu_utils_test::ok(fd_file->size());
     std::size_t lines = 0;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         auto gen = fileio::compress::decode_gzip_members(fd, size, BOUND_BYTES);

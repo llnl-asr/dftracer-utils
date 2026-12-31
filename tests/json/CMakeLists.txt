@@ -3,7 +3,7 @@ foreach(name test_dom_form test_fmt test_room test_value test_writer
                      test_dom_value)
   set(target json_${name})
   add_executable(${target} ${name}.cpp)
-  target_link_libraries(${target} PRIVATE doctest::doctest dftracer_utils)
+  target_link_libraries(${target} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY})
   target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   target_set_warnings(${target})
   set_target_properties(${target} PROPERTIES OUTPUT_NAME ${name})

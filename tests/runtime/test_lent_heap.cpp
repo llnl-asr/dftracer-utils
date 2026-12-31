@@ -5,7 +5,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/clock.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
+#include <dftracer/utils/dstd/scoped_socket.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
@@ -23,7 +23,12 @@
 #include <doctest/doctest.h>
 #include <runtime/cap_wait.h>
 #include <task_result.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifdef _WIN32
+#include <sockets.h>
+#else
+#include <dftracer/utils/dstd/scoped_fd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -134,6 +139,34 @@ TEST_CASE_FIXTURE(NoIdlePages, "a parked driver lends its idle pages") {
     driver.join();
 }
 
+#ifdef _WIN32
+/// Two sockets, because a read of a pipe holds a thread of the pool.
+struct Ends {
+    dftu_utils_test::SocketPair pair;
+    dstd::ScopedSocket read = std::move(pair.server);
+    dstd::ScopedSocket write = std::move(pair.client);
+
+    static bool send_byte(const dstd::ScopedSocket& to) {
+        return dftu_utils_test::send_text(to.get(), "x");
+    }
+};
+#else
+struct Ends {
+    dstd::ScopedFd read;
+    dstd::ScopedFd write;
+
+    Ends() {
+        int fds[2];
+        REQUIRE(::pipe(fds) == 0);
+        read.reset(fds[0]);
+        write.reset(fds[1]);
+    }
+    static bool send_byte(const dstd::ScopedFd& to) {
+        return ::write(to.get(), "x", 1) == 1;
+    }
+};
+#endif
+
 /// One worker of @p config sleeps while its read of an empty pipe is pending.
 /// @p read starts that read.
 template <class Read>
@@ -141,31 +174,36 @@ void check_park_beside_read(const ExecutorConfig& config, Read read) {
     Blocks live;
     char byte = 0;
     std::atomic<bool> started{false};
-    int fds[2];
-    REQUIRE(::pipe(fds) == 0);
-    const dstd::ScopedFd read_end(fds[0]);
+    Ends ends;
     Runtime rt(config);
     // Closed before the runtime ends, which waits for the read.
-    const dstd::ScopedFd write_end(fds[1]);
+    const auto write_end = std::move(ends.write);
     const auto reads = [&]() -> coro::CoroTask<ssize_t> {
         leave_idle_pages(live);
         started.store(true);
-        co_return co_await read(read_end.get(), &byte);
+        co_return co_await read(ends.read.get(), &byte);
     };
     auto result = rt.submit(reads());
     // Before that, the worker lends in the park that the task ends.
     REQUIRE(cap_wait::until([&] { return started.load(); }));
     CHECK(one_heap_is_lent());
     CHECK(takes_room_at_once());
-    REQUIRE(::write(write_end.get(), "x", 1) == 1);
+    REQUIRE(Ends::send_byte(write_end));
     CHECK(dftu_utils_test::ok(result.get()) == 1);
 }
 
 TEST_CASE_FIXTURE(
     NoIdlePages, "a worker parked beside a pending read lends its idle pages") {
-    check_park_beside_read(
-        ExecutorConfig{.thread_count = 1},
+    check_park_beside_read(ExecutorConfig{.thread_count = 1},
+#ifdef _WIN32
+                           [](dstd::NativeSocket from, char* byte) {
+                               return runtime::io::recv(
+                                   from, byte, 1,
+                                   runtime::io::MessageFlags::None);
+                           });
+#else
         [](int fd, char* byte) { return runtime::io::read(fd, byte, 1); });
+#endif
 }
 
 #ifdef DFTRACER_UTILS_HAVE_IO_URING

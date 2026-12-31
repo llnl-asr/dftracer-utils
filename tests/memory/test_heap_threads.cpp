@@ -4,7 +4,7 @@
 #include <dftracer/utils/memory/os_thread.h>
 #include <doctest/doctest.h>
 #include <memory/block_mailbox.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <condition_variable>

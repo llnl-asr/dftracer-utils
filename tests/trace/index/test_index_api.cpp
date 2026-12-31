@@ -39,11 +39,10 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2396,12 +2395,11 @@ TEST_CASE("a dotted trace directory keeps its index separate from its parent") {
 }
 
 TEST_CASE("a legacy index path normalizes to the root-local .dftindex") {
+    const dstd::Path root = dstd::PathView("/data/run") / ".dftindex";
     CHECK(trace::index::normalize_index_root("/data/run/trace.pfw.gz.idx") ==
-          "/data/run/.dftindex");
-    CHECK(trace::index::normalize_index_root("/data/run/.dftindex") ==
-          "/data/run/.dftindex");
-    CHECK(trace::index::normalize_index_root("/data/run") ==
-          "/data/run/.dftindex");
+          root);
+    CHECK(trace::index::normalize_index_root(root) == root);
+    CHECK(trace::index::normalize_index_root("/data/run") == root);
 }
 
 TEST_CASE("a view or shard root normalizes to itself") {
@@ -2424,7 +2422,7 @@ TEST_CASE("a view or shard root normalizes to itself") {
     CHECK(trace::index::normalize_index_root("/d/.dftindex/shards/run-1a/2") ==
           "/d/.dftindex/shards/run-1a/2");
     CHECK(trace::index::normalize_index_root("/d/views/q/t.pfw.gz") ==
-          "/d/views/q/.dftindex");
+          dstd::PathView("/d/views/q") / ".dftindex");
 }
 
 TEST_CASE("opening a view root keeps its store inside the view root") {
@@ -2491,7 +2489,7 @@ TEST_CASE("an index handle kept across a delete is not served again") {
 
 #if DFTRACER_UTILS_TEST_PROBES
 namespace {
-/// Moves the root away when the fence opens its second view.
+/// Takes the root away when the fence opens its second view.
 struct LostRoot {
     static inline dstd::Path root;
     static inline dstd::Path aside;
@@ -2501,7 +2499,11 @@ struct LostRoot {
         using dftracer::utils::store::internal::FencePoint;
         if (point != FencePoint::FencedViewRead || views.fetch_add(1) != 1)
             return;
+#ifdef _WIN32  // which moves no folder that has an open file
+        REQUIRE(dstd::fs::remove_all(root).has_value());
+#else
         REQUIRE(dstd::fs::rename(root, aside).has_value());
+#endif
     }
 };
 }  // namespace
@@ -2545,7 +2547,7 @@ TEST_CASE("reopening an unchanged index keeps its store") {
     CHECK(dftracer::utils::store::internal::opens() == opens);
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
+#if DFTRACER_UTILS_TEST_PROBES && !defined(_WIN32)
 TEST_CASE("a child can reopen an index while its store is opening") {
     OpenIndex fixture;
     static dstd::PathView root;
@@ -2576,6 +2578,7 @@ TEST_CASE("a child can reopen an index while its store is opening") {
 }
 #endif
 
+#ifndef _WIN32
 TEST_CASE("a child of a fork opens a retained root without waiting") {
     IndexRoot fixture;
     const dstd::Path& root = fixture.root;
@@ -2602,6 +2605,7 @@ TEST_CASE("a child of a fork opens a retained root without waiting") {
     REQUIRE_MESSAGE(WIFEXITED(status), "the child died or hung: ", status);
     CHECK(WEXITSTATUS(status) == 0);
 }
+#endif
 
 TEST_CASE(
     "an install makes the folders of a root but not those of an ended run") {

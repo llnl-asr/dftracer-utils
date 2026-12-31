@@ -619,7 +619,7 @@ TEST_CASE("arrow stream: a query that was stopped holds nothing") {
 
 TEST_CASE("arrow stream: a shutdown while the query waits ends the reader") {
     using cap_wait::MIB;
-    const query_waits::Times times(query_waits::LONG);
+    const query_waits::Times times(query_waits::LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     query_waits::Query other(1);
     const LazyFrame plan = query_waits::wide_sort();

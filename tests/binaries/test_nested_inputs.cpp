@@ -170,7 +170,7 @@ TEST_SUITE("NestedInputs") {
         REQUIRE(dstd::fs::create_directories(in).has_value());
         dftu_utils_test::write_gz_trace(a, trace(0));
         dftu_utils_test::write_gz_trace(b, trace(1));
-        REQUIRE(dstd::fs::create_symlink(a.view(), link.view()).has_value());
+        if (!dftu_utils_test::has_symlink(a, link)) return;
 
         // `texts` gives what the output holds for so many files and events.
         dstd::String binary;

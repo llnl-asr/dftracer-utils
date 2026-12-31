@@ -10,7 +10,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
-#include <unistd.h>
+#include <unix_sleep.h>
 
 static const dftu_svc_task* task_of(const dftu_plugin_host* h) {
     return (const dftu_svc_task*)h->get_service(h->h, DFTU_SVC_TASK);

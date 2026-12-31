@@ -16,7 +16,7 @@
 #include <mpi_launcher.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -470,7 +470,7 @@ TEST_SUITE("dftracer_view_mpi") {
         const dstd::Path runs = trace::index::shards_dir(root_of("0"));
         REQUIRE(dstd::fs::create_directories(runs).has_value());
         const dstd::Path link = trace::index::shards_dir(root_of("1"));
-        REQUIRE(::symlink(runs.c_str(), link.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(runs, link)) return;
 
         dstd::Vector<dstd::Path> shards;
         for (const char* name : {"r0.pfw.gz", "r1.pfw.gz"}) {
@@ -639,8 +639,8 @@ TEST_SUITE("dftracer_view_mpi") {
         const auto link = b.view().parent() / "a";
         for (const auto& dir : {a / ".dftindex", b, link})
             REQUIRE(dstd::fs::create_directories(dir).has_value());
-        REQUIRE(::symlink((a / ".dftindex").c_str(),
-                          (link / ".dftindex").c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(a / ".dftindex", link / ".dftindex"))
+            return;
         write_two_shards(a);
         write_two_shards(b);
         const auto done = c.exits_of(2, "o.json", dstd::PathView("in"));

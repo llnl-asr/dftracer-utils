@@ -159,9 +159,9 @@ TEST_SUITE("DDSketch") {
             CHECK(std::abs(sketch.quantile(0.5) - sign * 7) <= 0.07);
             const auto bins = sketch.bins();
             REQUIRE(bins.size() == 2);
-            const auto& near = sign > 0 ? bins.front() : bins.back();
-            CHECK(near.lower <= sign * 7);
-            CHECK(near.upper >= sign * 7);
+            const auto& closest = sign > 0 ? bins.front() : bins.back();
+            CHECK(closest.lower <= sign * 7);
+            CHECK(closest.upper >= sign * 7);
         }
     }
 

@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/external_sort.h>
 #include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -9,8 +10,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -148,24 +148,59 @@ TEST_CASE("a pull of an empty block takes no record") {
     }
 }
 
+#ifdef _WIN32
+// A new handle takes any free number, so the spill file is found by its size.
+// The process can have other files of that size from its start.
+dstd::Vector<dstd::NativeHandle> handles_of_size(std::uint64_t size) {
+    dstd::Vector<dstd::NativeHandle> found;
+    for (dstd::NativeHandle handle = 4; handle < 1 << 16; handle += 4) {
+        const auto file = reinterpret_cast<HANDLE>(handle);
+        LARGE_INTEGER bytes{};
+        if (::GetFileType(file) == FILE_TYPE_DISK &&
+            ::GetFileSizeEx(file, &bytes) != 0 &&
+            static_cast<std::uint64_t>(bytes.QuadPart) == size)
+            found.push_back(handle);
+    }
+    return found;
+}
+#endif
+
 TEST_CASE("a pull from a spill file that was cut short is an error") {
     const auto in = shuffled(4096);
+#ifndef _WIN32
     // The spill file takes the lowest free descriptor.
-    const int fd = ::open("/dev/null", O_RDONLY);
-    REQUIRE(fd >= 0);
-    REQUIRE(::close(fd) == 0);
+    const int spill = ::open("/dev/null", O_RDONLY);
+    REQUIRE(spill >= 0);
+    REQUIRE(::close(spill) == 0);
+#else
+    const auto others = handles_of_size(in.size() * sizeof(Rec));
+#endif
     dftracer::utils::common::ExternalSorter<Rec, Less> s(Less{},
                                                          1024 * sizeof(Rec));
     for (const Rec& r : in) REQUIRE(s.add(r).has_value());
     REQUIRE(s.runs() == 4);
-    struct stat st{};
-    REQUIRE(::fstat(fd, &st) == 0);
-    REQUIRE(static_cast<std::size_t>(st.st_size) == in.size() * sizeof(Rec));
+#ifdef _WIN32
+    auto spills = handles_of_size(in.size() * sizeof(Rec));
+    std::erase_if(spills, [&](dstd::NativeHandle handle) {
+        return std::find(others.begin(), others.end(), handle) != others.end();
+    });
+    REQUIRE(spills.size() == 1);
+    const dstd::NativeHandle spill = spills.front();
+#endif
+    // The sorter owns the handle, so it is given back before any check.
+    auto file = dstd::File::from_native_handle(spill);
+    const auto size = file.size();
+    file.release();
+    REQUIRE(size.has_value());
+    REQUIRE(*size == in.size() * sizeof(Rec));
     dstd::Vector<Rec> part(100);
     const auto first = s.next(part);
     REQUIRE(first.has_value());
     REQUIRE(*first == part.size());
-    REQUIRE(::ftruncate(fd, 0) == 0);
+    file = dstd::File::from_native_handle(spill);
+    const auto cut = file.resize(0);
+    file.release();
+    REQUIRE(cut.has_value());
     auto got = s.next(part);
     while (got && *got == part.size()) got = s.next(part);
     REQUIRE_FALSE(got.has_value());

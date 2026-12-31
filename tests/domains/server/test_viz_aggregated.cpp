@@ -1258,7 +1258,7 @@ TEST_SUITE("viz_aggregated") {
         auto total1 = [&](dstd::StringView name) {
             dstd::String file;
             for (const auto& f : index->files())
-                if (dstd::StringView(f.path.str()).ends_with(name))
+                if (dftu_utils_test::with_slashes(f.path.str()).ends_with(name))
                     file = f.path.str();
             REQUIRE(!file.empty());
             const dstd::String body =

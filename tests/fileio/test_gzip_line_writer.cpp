@@ -14,7 +14,6 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -25,7 +24,6 @@
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
-#include <dirent.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <few_files.h>
@@ -35,7 +33,10 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <dftracer/utils/dstd/scoped_fd.h>
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -95,17 +96,11 @@ coro::CoroTask<dstd::Result<WriteSummary>> run_producers(
 // True while a file the writer made for `path` is on disk. The layout may name
 // it `path` or add a suffix, so this matches the file name as a prefix.
 bool has_output(dstd::PathView path) {
-    const auto slash = path.str().rfind('/');
-    const dstd::String dir(path.str().substr(0, slash));
-    const dstd::String base(path.str().substr(slash + 1));
-    DIR* d = opendir(dir.c_str());
-    if (!d) return false;
-    bool found = false;
-    while (const dirent* e = readdir(d))
-        if (std::strncmp(e->d_name, base.c_str(), base.size()) == 0)
-            found = true;
-    closedir(d);
-    return found;
+    if (!dstd::fs::is_directory(path.parent()).value()) return false;
+    for (const auto& entry : dftu_utils_test::list_dir(path.parent()))
+        if (entry.path.view().filename().starts_with(path.filename()))
+            return true;
+    return false;
 }
 
 dstd::String line(std::size_t i, std::size_t pad = 0) {
@@ -411,6 +406,7 @@ TEST_CASE("GzipLineWriter - errors") {
         CHECK(seen->message() == "fold boom");
         CHECK(!has_output(dstd::String(path.str())));
     }
+#ifndef _WIN32
     SUBCASE("an unwritable directory fails open") {
         if (geteuid() == 0) return;
         auto dir = dftu_utils_test::make_unique_test_path("glw_ro");
@@ -431,6 +427,7 @@ TEST_CASE("GzipLineWriter - errors") {
         CHECK(!has_output(path));
         dstd::fs::remove_all(dir).discard();
     }
+#endif
 }
 
 TEST_CASE("GzipLineWriterBlocking - round trip") {
@@ -1366,7 +1363,7 @@ TEST_CASE("gzip reports the cause of open and write failures") {
         const dftu_utils_test::SmallFiles guard(1);
         auto result = writer->close("tail");
         REQUIRE_FALSE(result);
-        CHECK(result.error().message().find("File too large") !=
+        CHECK(result.error().message().find(dftu_utils_test::PAST_LIMIT_TEXT) !=
               dstd::StringView::npos);
         CHECK(result.error().message().find(backing.str()) !=
               dstd::StringView::npos);
@@ -1411,6 +1408,7 @@ TEST_CASE("gzip reports the cause of open and write failures") {
     }
 }
 
+#ifndef _WIN32
 TEST_CASE("an open that fails keeps an older output") {
     dftu_utils_test::TestEnvironment env(0);
     const auto output = env.dir() / "out.jsonl";
@@ -1439,6 +1437,7 @@ TEST_CASE("an open that fails keeps an older output") {
     }
     CHECK(slurp(dstd::String(output.str())) == "older\n");
 }
+#endif
 
 namespace {
 // Plain text whose write fails after the output is open and before its bytes.
@@ -1487,6 +1486,7 @@ TEST_CASE("a write that fails removes its own file from another directory") {
     }
 }
 
+#ifndef _WIN32
 TEST_CASE("a write follows its directory to another name") {
     dftu_utils_test::TestEnvironment env(0);
     const auto dir = dstd::fs::canonical(env.dir()).value();
@@ -1516,6 +1516,7 @@ TEST_CASE("a write follows its directory to another name") {
     for (const auto name : {"out.jsonl", "out.jsonl.shard_0"})
         CHECK(slurp(dstd::String((work / name).str())) == "other\n");
 }
+#endif
 
 TEST_CASE("an output with no name leaves the files beside its directory") {
     dftu_utils_test::TestEnvironment env(0);
@@ -1545,8 +1546,9 @@ TEST_CASE("a write that fails keeps a pipe or a link and removes a file") {
                              ? env.dir() / "out.jsonl.shard_0"
                              : output;
     const auto file = dstd::fs::canonical(env.dir()).value() / "file";
-    dstd::ScopedFd reader;
     bool is_pipe = false;
+#ifndef _WIN32  // where a pipe has no place in a folder
+    dstd::ScopedFd reader;
     SUBCASE("pipe") {
         is_pipe = true;
         REQUIRE(::mkfifo(file.c_str(), 0600) == 0);
@@ -1554,34 +1556,38 @@ TEST_CASE("a write that fails keeps a pipe or a link and removes a file") {
         reader.reset(::open(file.c_str(), O_RDWR));
         REQUIRE(reader.get() >= 0);
     }
+#endif
     SUBCASE("file") {}
-    REQUIRE(::symlink(file.c_str(), backing.c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(file, backing)) return;
     auto writer = GzipLineWriterBlocking::open(output, make_failing_options());
     REQUIRE(writer);
     CHECK(dstd::fs::exists(file).value());
     CHECK_FALSE(writer->close("line\n"));
     CHECK(dstd::fs::exists(file).value() == is_pipe);
-    char first;
-    CHECK(::readlink(backing.c_str(), &first, 1) == 1);
+    CHECK(dstd::fs::lstat(backing)->kind == dstd::fs::FileKind::Symlink);
 }
 
 TEST_CASE("a merge that fails keeps a pipe or a link and removes a file") {
     dftu_utils_test::TestEnvironment env(0);
     const auto pipe = env.dir() / "pipe";
+#ifndef _WIN32
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     // The merge can open a pipe for writing only while it has a reader.
     const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDWR));
     REQUIRE(reader.get() >= 0);
+#endif
     const auto file = dstd::fs::canonical(env.dir()).value() / "file";
     const auto link = env.dir() / "link";
-    REQUIRE(::symlink(file.c_str(), link.c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(file, link)) return;
     for (const auto& target : {pipe, file, link}) {
+#ifdef _WIN32
+        if (target == pipe) continue;
+#endif
         dstd::Vector<dstd::Path> shards;
         shards.push_back(env.dir() / "missing");
         CHECK(parallel::merge_shards(target, std::move(shards)).get().value() <
               0);
         CHECK(dstd::fs::exists(target).value() == (target == pipe));
     }
-    char first;
-    CHECK(::readlink(link.c_str(), &first, 1) == 1);
+    CHECK(dstd::fs::lstat(link)->kind == dstd::fs::FileKind::Symlink);
 }

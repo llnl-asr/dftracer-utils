@@ -294,9 +294,9 @@ dftu_plugin* make_plugin(const dftu_value* config) {
         });
     };
 
-    vt.on_finalize = [](dftu_ctx* ctx, void* slice,
-                        const dftu_plugin_host* host,
-                        dftu_task** pending) noexcept -> dftu_status {
+    vt.on_finalize =
+        [](dftu_ctx* ctx, void* slice, const dftu_plugin_host* host,
+           [[maybe_unused]] dftu_task** pending) noexcept -> dftu_status {
         return detail::to_status(ctx, [&]() -> dftu_status {
             if constexpr (detail::AsyncFinalize<Slice>) {
                 auto proxy = dstd::make_unique<detail::ProxyCtx>(ctx);

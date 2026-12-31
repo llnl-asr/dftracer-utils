@@ -12,10 +12,8 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <doctest/doctest.h>
 #include <few_files.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <cstdlib>
@@ -122,9 +120,10 @@ TEST_SUITE("DFTracerInfo") {
                                          "dftracer_info", 2, 20);
     }
 
+#ifndef _WIN32
     TEST_CASE("info reads more folders than the soft open-file limit allows") {
         constexpr int FOLDERS = 60;
-        constexpr rlim_t FEW = 64;
+        constexpr std::uint64_t FEW = 64;
         const dftu_utils_test::ScopedTestDir root("info_few_files");
         for (int i = 0; i < FOLDERS; ++i) {
             const dstd::Path dir = root.path() / dstd::fmt<"f{}">(i);
@@ -145,6 +144,7 @@ TEST_SUITE("DFTracerInfo") {
         dftu_utils_test::check_all(text,
                                    {"TotalFiles:60\n", "Successful:60\n"});
     }
+#endif
 
     TEST_CASE("info counts every selected trace across folders") {
         dftu_utils_test::check_report_roots(

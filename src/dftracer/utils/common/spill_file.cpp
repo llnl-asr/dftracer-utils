@@ -68,6 +68,13 @@ SpillFile::SpillFile(Key, Name name,
                      dstd::SharedPtr<const detail::SpillDirs> dirs)
     : name_(name), dirs_(std::move(dirs)) {}
 
+SpillFile::Name SpillFile::many() noexcept {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (detail::g_keep_spill_names.load()) return Name::Kept;
+#endif
+    return dstd::internal::CAN_KEEP_FILES_OPEN ? Name::None : Name::Kept;
+}
+
 dstd::Result<dstd::UniquePtr<SpillFile>> SpillFile::create(Name name) {
     auto dirs = detail::spill_dirs();
     if (!dirs) return dstd::Unexpected(std::move(dirs).error());

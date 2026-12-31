@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -11,8 +12,7 @@
 #include <dftracer/utils/memory/asan.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -38,17 +38,11 @@ enum Code : int {
     NotReached = 18,
 };
 
-/// Runs `body` in a forked child so the shutdown it causes does not reach
-/// this process. Returns the child's exit code. A hang there ends by the alarm.
+/// Runs `body` in a child so the shutdown it causes does not reach this
+/// process. Returns the child's exit code. A hang there ends by the limit.
 template <typename Body>
 int in_child(Body body) {
-    const pid_t pid = fork();
-    if (pid == 0) {
-        ::alarm(30);
-        _exit(body());
-    }
-    int status = -1;
-    waitpid(pid, &status, 0);
+    int status = dftu_utils_test::status_in_child(body, 30);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -62,7 +56,7 @@ bool eventually(Fn done) {
 
 /// Whether a timeout on the process timers fires. The callback owns the flag,
 /// as it can run after this gave up.
-bool fires() {
+[[maybe_unused]] bool fires() {
     auto fired = dstd::make_shared<std::atomic<bool>>(false);
     coro::process_timers().register_timeout(std::chrono::milliseconds(1),
                                             [fired] { fired->store(true); });
@@ -77,7 +71,7 @@ void no_leak_check() {}
 #endif
 
 // The blocks of the parent's timer thread stay live in the child.
-void allow_inherited_blocks() {
+[[maybe_unused]] void allow_inherited_blocks() {
     no_leak_check();
     memory::detail::set_exit_check(false);
 }
@@ -91,6 +85,7 @@ int stay_stopped(Code when_running) {
     return id == coro::TimerService::NO_TIMER ? Ok : RegisteredAfterStop;
 }
 
+#ifndef _WIN32
 /// A child of a process whose timers run ends through exit(), which runs the
 /// shutdown hooks.
 template <typename Body>
@@ -101,7 +96,9 @@ int exits_in_child(Body body) {
     });
 }
 
-#ifndef DFTRACER_UTILS_TSAN_ENABLED
+#endif
+
+#if !defined(DFTRACER_UTILS_TSAN_ENABLED) && !defined(_WIN32)
 // Set when the thread that touched t_leaves is gone.
 std::atomic<bool> g_left{false};
 struct Leaves {
@@ -172,7 +169,7 @@ void shut_down_at_first_use(Probe point) noexcept {
 }
 
 #if !defined(DFTRACER_UTILS_TSAN_ENABLED) && \
-    !defined(DFTRACER_UTILS_MEMORY_ASAN)
+    !defined(DFTRACER_UTILS_MEMORY_ASAN) && !defined(_WIN32)
 std::atomic<bool> g_fork_waits{false};
 #ifdef DFTRACER_UTILS_MEMORY_ASAN
 constexpr bool STARTS_BESIDE_FORK = false;
@@ -221,6 +218,7 @@ TEST_SUITE("ProcessTimers") {
         CHECK(code == Ok);
     }
 
+#ifndef _WIN32
     TEST_CASE("a fork during the shutdown leaves the child stopped timers") {
         const int code = in_child([]() -> int {
             static std::atomic<bool> in_hook{false};
@@ -240,6 +238,7 @@ TEST_SUITE("ProcessTimers") {
         });
         CHECK(code == Ok);
     }
+#endif
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     TEST_CASE("a shutdown inside the first use leaves the timers stopped") {
@@ -255,7 +254,7 @@ TEST_SUITE("ProcessTimers") {
 // The fork meets a thread start, and a lock of ASan that the start holds stays
 // held in the child.
 #if !defined(DFTRACER_UTILS_TSAN_ENABLED) && \
-    !defined(DFTRACER_UTILS_MEMORY_ASAN)
+    !defined(DFTRACER_UTILS_MEMORY_ASAN) && !defined(_WIN32)
     TEST_CASE("a fork beside the first use leaves the child its own timers") {
         const int code = in_child([]() -> int {
             coro::TimerService::set_probe(hold_first_use);
@@ -279,6 +278,7 @@ TEST_SUITE("ProcessTimers") {
 #endif
 #endif
 
+#ifndef _WIN32
     // This process uses the timers from here on.
     TEST_CASE("a forked child's process timers fire and stop") {
         REQUIRE(fires());
@@ -313,8 +313,9 @@ TEST_SUITE("ProcessTimers") {
         CHECK(eventually([&] { return late.load(); }));
         CHECK(fires());
     }
+#endif
 
-#ifndef DFTRACER_UTILS_TSAN_ENABLED
+#if !defined(DFTRACER_UTILS_TSAN_ENABLED) && !defined(_WIN32)
     TEST_CASE("a fork inside a callback leaves the child its own timers") {
         CHECK(fork_in_callback(false, false) == Ok);
         CHECK(fork_in_callback(false, true) == Ok);

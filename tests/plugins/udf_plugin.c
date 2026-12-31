@@ -14,7 +14,7 @@
 
 #include <plugins/c_api_ops_plugin.h>
 #include <stdatomic.h>
-#include <unistd.h>
+#include <unix_sleep.h>
 
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_binds(void);
 DFTU_PLUGIN_EXPORT int64_t udf_plugin_frees(void);

@@ -15,9 +15,7 @@
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <fileio/file_utility.h>
-#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -53,9 +51,7 @@ dstd::Pair<dstd::String, dstd::Vector<char>> decode_members(
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const dstd::NativeHandle fd = fd_file->native_handle();
-    struct stat st;
-    REQUIRE(::fstat(fd, &st) == 0);
-    const auto size = static_cast<std::uint64_t>(st.st_size);
+    const auto size = dftu_utils_test::ok(fd_file->size());
 
     dstd::String out;
     dstd::Vector<char> last_bytes;
@@ -96,11 +92,9 @@ bool needs_rechunk(dstd::PathView path, std::size_t cap) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const dstd::NativeHandle fd = fd_file->native_handle();
-    struct stat st;
-    REQUIRE(::fstat(fd, &st) == 0);
     return dftu_utils_test::ok(
                fileio::compress::gzip_first_member(
-                   fd, static_cast<std::uint64_t>(st.st_size), cap)
+                   fd, dftu_utils_test::ok(fd_file->size()), cap)
                    .get())
         .exceeds_cap;
 }
@@ -172,9 +166,7 @@ TEST_SUITE("gzip_rechunker") {
         auto fd_file = dstd::File::open(gz, {});
         REQUIRE(fd_file);
         const dstd::NativeHandle fd = fd_file->native_handle();
-        struct stat st;
-        REQUIRE(::fstat(fd, &st) == 0);
-        const auto size = static_cast<std::uint64_t>(st.st_size);
+        const auto size = dftu_utils_test::ok(fd_file->size());
         constexpr std::size_t CAP = 10 * 1024 * 1024;
 
         // Without a sample only the "[" member is read.

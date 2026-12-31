@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -493,21 +494,36 @@ TEST_SUITE("ViewIndexGrow") {
             holed = first + zeros + third.substr(0, 9);
             full = first + second + third.substr(0, 9);
         }
-        TestEnvironment env(10);
-        REQUIRE(env.is_valid());
-        const dstd::Path dir = env.dir();
-        const dstd::Path gz = dir / "t.pfw.gz";
-        const auto check_step = [&](std::int64_t second_rows) {
-            CHECK(rows(dir, R"(name == "second")") == second_rows);
-            CHECK(count_of(dir, "b") == second_rows);
-            const auto saved =
-                dir_view(dir).duql(R"(name == "second")").materialize().get();
+        // The hole is read while the write is new. A machine that takes longer
+        // begins again with another folder.
+        constexpr std::uint64_t NEW_NS = 2'000'000'000;
+        dstd::Optional<TestEnvironment> env;
+        dstd::Path dir;
+        dstd::Path gz;
+        std::uint64_t written = 0;
+        bool was_new = false;
+        for (int i = 0; i < 20 && !was_new; ++i) {
+            env.emplace(10);
+            REQUIRE(env->is_valid());
+            dir = env->dir();
+            gz = dir / "t.pfw.gz";
+            append_bytes(gz, holed);
+            written = write_now(gz);
+            const auto second_rows = rows(dir, R"(name == "second")");
+            const auto second_count = count_of(dir, "b");
+            const bool was_saved = dir_view(dir)
+                                       .duql(R"(name == "second")")
+                                       .materialize()
+                                       .get()
+                                       .has_value();
+            was_new = dstd::system_now_ns() <= written + NEW_NS;
+            if (!was_new) continue;
+            CHECK(second_rows == 0);
+            CHECK(second_count == 0);
             // Nothing that the next bytes make wrong is kept.
-            CHECK_FALSE(saved.has_value());
-        };
-        append_bytes(gz, holed);
-        const std::uint64_t written = write_now(gz);
-        check_step(0);
+            CHECK_FALSE(was_saved);
+        }
+        REQUIRE(was_new);
         write_at(gz, 0, full);
         REQUIRE(dstd::fs::set_mtime_ns(gz, written).has_value());
         const Rebuilt fresh(gz);

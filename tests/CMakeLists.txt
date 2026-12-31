@@ -11,18 +11,38 @@ if(EMSCRIPTEN)
   target_compile_options(ZLIB::ZLIB INTERFACE --use-port=zlib)
   target_link_options(ZLIB::ZLIB INTERFACE --use-port=zlib)
   list(APPEND CMAKE_CROSSCOMPILING_EMULATOR ${CMAKE_CURRENT_SOURCE_DIR}/wasm/run.mjs)
+elseif(WIN32)
+  # Windows brings no zlib, so the tests call our zlib-ng by the names of zlib.
+  configure_file(zlib_ng_names.h ${CMAKE_CURRENT_BINARY_DIR}/zlib_ng/zlib.h COPYONLY)
+  add_library(ZLIB::ZLIB INTERFACE IMPORTED)
+  target_include_directories(ZLIB::ZLIB INTERFACE ${CMAKE_CURRENT_BINARY_DIR}/zlib_ng)
+  target_link_libraries(ZLIB::ZLIB INTERFACE dftracer::zlib)
 else()
   find_package(ZLIB 1.2 REQUIRED)
+endif()
+
+if(WIN32)
+  # A DLL cannot export the thread-local variables that the tests read.
+  set(DFTU_TEST_LIBRARY dftracer_utils::static)
+  # The names of Unix that the C library of Windows has too.
+  add_compile_definitions(_CRT_NONSTDC_NO_WARNINGS)
+else()
+  set(DFTU_TEST_LIBRARY dftracer_utils)
 endif()
 
 get_target_property(doctest_target doctest::doctest ALIASED_TARGET)
 if(NOT doctest_target)
   set(doctest_target doctest::doctest)
 endif()
+if(MSVC)
+  set(include_first "/FI")
+else()
+  set(include_first "-include ")
+endif()
 target_compile_options(
   ${doctest_target}
   INTERFACE
-    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/doctest_text.h\">"
+    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:${include_first}\"${CMAKE_CURRENT_SOURCE_DIR}/doctest_text.h\">"
 )
 
 if(EMSCRIPTEN)
@@ -37,20 +57,33 @@ endif()
 # Testing Utilities
 # ##############################################################################
 
-add_library(testing_utilities STATIC testing_utilities.cpp)
-target_set_warnings(testing_utilities)
-target_include_directories(testing_utilities PUBLIC ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(
-  testing_utilities
-  PUBLIC dftracer_utils
-  PRIVATE doctest::doctest)
-if(DFTRACER_UTILS_ENABLE_UBSAN)
-  target_compile_definitions(testing_utilities
-                             PUBLIC DFTRACER_UTILS_TEST_UBSAN=1)
-endif()
-# The tests write their .gz input with the system zlib. A test that includes a
-# private gzip header of ours also gets zlib-ng, whose zng_ names do not clash.
-target_link_libraries(testing_utilities PUBLIC ZLIB::ZLIB dftracer::zlib)
+function(add_testing_utilities name library)
+  add_library(${name} STATIC ${CMAKE_SOURCE_DIR}/tests/testing_utilities.cpp)
+  target_set_warnings(${name})
+  target_include_directories(${name} PUBLIC ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(
+    ${name}
+    PUBLIC ${library}
+    PRIVATE doctest::doctest)
+  if(DFTRACER_UTILS_ENABLE_UBSAN)
+    target_compile_definitions(${name} PUBLIC DFTRACER_UTILS_TEST_UBSAN=1)
+  endif()
+  # The tests write their .gz input with the system zlib. A test that includes a
+  # private gzip header of ours also gets zlib-ng, whose zng_ names do not clash.
+  target_link_libraries(${name} PUBLIC ZLIB::ZLIB dftracer::zlib)
+  if(WIN32)
+    target_link_libraries(${name} PUBLIC ws2_32) # sockets.h
+  endif()
+endfunction()
+add_testing_utilities(testing_utilities ${DFTU_TEST_LIBRARY})
+
+# The named tests find the DLL of the engine.
+function(tests_find_dll)
+  if(WIN32)
+    set_property(TEST ${ARGV} PROPERTY ENVIRONMENT_MODIFICATION
+                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:dftracer_utils::shared>")
+  endif()
+endfunction()
 
 # Pure-C ABI guard: compile every public C ABI header (*abi.h and c_api*.h under include/)
 # with the C compiler so any C++ leak into one of them fails the build. The
@@ -199,6 +232,7 @@ add_test(NAME blame_ignore_revs
 # Arrow with nanoarrow, imports it back and checks the values and nulls.
 if(TARGET arrow_convert)
   add_test(NAME arrow_convert COMMAND arrow_convert)
+  tests_find_dll(arrow_convert)
 endif()
 set_tests_properties(blame_ignore_revs PROPERTIES SKIP_REGULAR_EXPRESSION
                      "blame_ignore_revs: (shallow clone|not a git checkout), skipping")
@@ -239,8 +273,13 @@ if(DFTRACER_UTILS_BUILD_SHARED)
     endif()
   endforeach()
   list(REMOVE_DUPLICATES CODEC_EXPORT_LIBS)
+  set(export_lister ${CMAKE_NM})
+  if(WIN32)
+    find_program(DUMPBIN_EXECUTABLE dumpbin REQUIRED)
+    set(export_lister ${DUMPBIN_EXECUTABLE})
+  endif()
   add_test(NAME codec_exports
-           COMMAND ${CMAKE_COMMAND} "-DLIBS=${CODEC_EXPORT_LIBS}" -DNM=${CMAKE_NM}
+           COMMAND ${CMAKE_COMMAND} "-DLIBS=${CODEC_EXPORT_LIBS}" -DNM=${export_lister}
                    -DSUFFIX=${CMAKE_SHARED_LIBRARY_SUFFIX} -P
                    ${CMAKE_SOURCE_DIR}/cmake/scripts/check_no_codec_exports.cmake)
 endif()
@@ -251,6 +290,7 @@ add_test(NAME z_defs
                  ${CMAKE_SOURCE_DIR}/tests/zdefs/run.cmake)
 set_tests_properties(z_defs PROPERTIES SKIP_REGULAR_EXPRESSION
                      "z_defs: skipped on Apple")
+if(NOT WIN32) # Needs sh or awk. These read the source, the same everywhere.
 add_test(NAME layering_scripts
          COMMAND sh ${CMAKE_SOURCE_DIR}/tests/layering/run_layering_scripts.sh
                  ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
@@ -432,7 +472,7 @@ add_test(
   NAME one_getenv
   COMMAND
     sh -c
-    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/dstd/os_posix\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/memory/(child|fresh_process|unix_process)\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/dstd/os_posix\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/unix_process\\.h|tests/memory/(child|fresh_process)\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 # With the allow list off, the scan must find a raw read, so a scanner that
 # matches nothing cannot pass.
@@ -492,22 +532,9 @@ endif()
 add_test(NAME naming COMMAND sh ${CMAKE_SOURCE_DIR}/scripts/check_naming.sh
                              ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
 set_tests_properties(naming PROPERTIES SKIP_RETURN_CODE 77)
-add_test(NAME single_runtime
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_single_runtime.cmake)
 add_test(NAME coro_conditions
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_conditions.cmake)
-add_test(NAME cxx_plugins_no_c_abi
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_cxx_plugins_no_c_abi.cmake)
-# With the allow list off, the scan must find the raw names the ABI fixtures
-# use on purpose, so a scanner that matches nothing cannot pass.
-add_test(NAME cxx_plugins_no_c_abi_self
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_cxx_plugins_no_c_abi.cmake)
-set_tests_properties(cxx_plugins_no_c_abi_self PROPERTIES
-                     PASS_REGULAR_EXPRESSION "borrowed_frame_plugin.cpp: dftu_")
 add_test(NAME dstd_only
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/dstd_only_work -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_dstd_only.cmake)
@@ -520,9 +547,6 @@ add_test(NAME param_ownership
 add_test(NAME param_ownership_self
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/param_ownership_self_work -DSELF_TEST=ON -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_param_ownership.cmake)
-add_test(NAME explicit_hard_cap_reads
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_explicit_hard_cap_reads.cmake)
 add_test(NAME no_raw_new
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                  -DWORK_DIR=${CMAKE_BINARY_DIR}/no_raw_new -P
@@ -539,6 +563,35 @@ add_test(NAME no_raw_new_self
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                  -DWORK_DIR=${CMAKE_BINARY_DIR}/no_raw_new_self -DSELF_TEST=ON -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_no_raw_new.cmake)
+add_test(NAME coro_lambdas
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_lambdas.cmake)
+add_test(NAME coro_temp_args
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_temp_args.cmake)
+add_test(NAME coro_temp_args_self
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_temp_args.cmake)
+add_test(NAME coro_lambdas_self
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_lambdas.cmake)
+endif()
+add_test(NAME single_runtime
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_single_runtime.cmake)
+add_test(NAME cxx_plugins_no_c_abi
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_cxx_plugins_no_c_abi.cmake)
+# With the allow list off, the scan must find the raw names the ABI fixtures
+# use on purpose, so a scanner that matches nothing cannot pass.
+add_test(NAME cxx_plugins_no_c_abi_self
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_cxx_plugins_no_c_abi.cmake)
+set_tests_properties(cxx_plugins_no_c_abi_self PROPERTIES
+                     PASS_REGULAR_EXPRESSION "borrowed_frame_plugin.cpp: dftu_")
+add_test(NAME explicit_hard_cap_reads
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_explicit_hard_cap_reads.cmake)
 add_test(
   NAME public_third_party_headers
   COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
@@ -564,18 +617,6 @@ add_test(
     "-DGENERATOR=${CMAKE_GENERATOR}" -DC_COMPILER=${CMAKE_C_COMPILER}
     -DCXX_COMPILER=${CMAKE_CXX_COMPILER} "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" -P
     ${CMAKE_SOURCE_DIR}/cmake/scripts/check_plugin_no_exceptions.cmake)
-add_test(NAME coro_lambdas
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_lambdas.cmake)
-add_test(NAME coro_temp_args
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_temp_args.cmake)
-add_test(NAME coro_temp_args_self
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_temp_args.cmake)
-add_test(NAME coro_lambdas_self
-         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
-                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_coro_lambdas.cmake)
 add_test(NAME no_exceptions_self
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_no_exceptions.cmake)
@@ -830,6 +871,18 @@ if(WIN32)
     runtime/io/test_io_ring_windows.cpp
     runtime/io/test_socket_windows.cpp
     runtime/io/test_windows_backend.cpp)
+  list(REMOVE_ITEM TEST_CPP_SOURCES
+    # io_uring is a part of Linux.
+    runtime/test_io_uring_charge.cpp
+    runtime/test_io_uring_ring.cpp
+    runtime/test_io_uring_setup.cpp
+    # They call the operations on descriptors of Unix. The files of runtime/io
+    # with "windows" in their names test the ones on handles.
+    runtime/test_io_op.cpp
+    runtime/io/test_async_io.cpp
+    runtime/io/test_socket.cpp
+    # It counts calls through a library that the loader of Unix puts in a tool.
+    trace/index/test_input_syscalls.cpp)
 endif()
 
 # A WebAssembly program opens no other library.
@@ -845,12 +898,14 @@ endif()
 
 # Test-only syscall counter injected into the CLI tools by
 # trace/index/test_input_syscalls. It links none of our libraries.
-add_library(input_syscalls_interpose SHARED trace/index/input_syscalls_interpose.cpp)
-set_target_properties(input_syscalls_interpose PROPERTIES
-  CXX_VISIBILITY_PRESET default VISIBILITY_INLINES_HIDDEN OFF)
-target_set_warnings(input_syscalls_interpose)
-if(UNIX AND NOT APPLE)
-  target_link_libraries(input_syscalls_interpose PRIVATE ${CMAKE_DL_LIBS})
+if(NOT WIN32)
+  add_library(input_syscalls_interpose SHARED trace/index/input_syscalls_interpose.cpp)
+  set_target_properties(input_syscalls_interpose PROPERTIES
+    CXX_VISIBILITY_PRESET default VISIBILITY_INLINES_HIDDEN OFF)
+  target_set_warnings(input_syscalls_interpose)
+  if(NOT APPLE)
+    target_link_libraries(input_syscalls_interpose PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 endif()
 
 # These read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
@@ -927,6 +982,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
 
   set_target_properties(${target_name} PROPERTIES OUTPUT_NAME ${bin_name})
 
+  # It looks for the name of a function of its own, which the .pdb file has.
+  if(bin_exec STREQUAL "common/test_system_info_windows")
+    target_compile_options(${target_name} PRIVATE /Z7)
+    target_link_options(${target_name} PRIVATE /DEBUG)
+  endif()
+
   # Apply coverage flags if enabled
   if(DFTRACER_UTILS_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(${target_name} PRIVATE --coverage -fprofile-arcs
@@ -944,6 +1005,10 @@ foreach(test_file ${TEST_CPP_SOURCES})
 
   # Default timeout for all tests (safety net against hangs in CI)
   set(default_test_timeout 120)
+  # The virus scanner reads each file that a test opens.
+  if(WIN32)
+    set(default_test_timeout 600)
+  endif()
   # A coverage build is barely optimized and counts every branch, so the heavy
   # store, index and reader tests take several times their usual time.
   # WebAssembly in Node is slow too.
@@ -1001,11 +1066,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
   if(bin_exec STREQUAL "runtime/test_executor_wakeups"
      OR bin_exec STREQUAL "dstd/test_process_info"
      OR bin_exec STREQUAL "runtime/io/test_io_ring_windows"
+     OR bin_exec STREQUAL "runtime/io/test_windows_backend"
      OR bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  # Eight forked writers, each with an I/O pool of one thread per hardware
+  # Eight writer processes, each with an I/O pool of one thread per hardware
   # thread, can pass the per-user thread limit when other tests run beside them.
   if(bin_exec STREQUAL "store/test_processes")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
@@ -1286,7 +1352,9 @@ add_subdirectory(layout)
 # Benchmark Scripts
 # +++++++++++++++++++++++++++++++++++++++++
 
-add_subdirectory(bench)
+if(NOT WIN32) # scale_ladder.py measures with wait4.
+  add_subdirectory(bench)
+endif()
 
 # +++++++++++++++++++++++++++++++++++++++++
 # Binary Integration Tests
@@ -1322,7 +1390,7 @@ set(TEST_BINARY_SOURCES
 # it. Built where the loader test points its path variable.
 if(DFTRACER_UTILS_BUILD_SHARED)
   add_library(dftu_fake_comm_backend MODULE comm/fake_backend/c_api.cpp)
-  target_link_libraries(dftu_fake_comm_backend PRIVATE dftracer_utils)
+  target_link_libraries(dftu_fake_comm_backend PRIVATE ${DFTU_TEST_LIBRARY})
   target_set_warnings(dftu_fake_comm_backend)
   target_include_directories(dftu_fake_comm_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   set_target_properties(
@@ -1330,10 +1398,11 @@ if(DFTRACER_UTILS_BUILD_SHARED)
     PROPERTIES PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
                OUTPUT_NAME dftracer_utils_comm_mpi
                SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+               ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/fake_backend"
                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/fake_backend")
   # The same library with this build's stamp and another API version.
   add_library(dftu_fake_comm_api_backend MODULE comm/fake_backend/api/c_api.cpp)
-  target_link_libraries(dftu_fake_comm_api_backend PRIVATE dftracer_utils)
+  target_link_libraries(dftu_fake_comm_api_backend PRIVATE ${DFTU_TEST_LIBRARY})
   target_set_warnings(dftu_fake_comm_api_backend)
   target_include_directories(dftu_fake_comm_api_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   target_compile_definitions(
@@ -1344,6 +1413,8 @@ if(DFTRACER_UTILS_BUILD_SHARED)
     PROPERTIES PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
                OUTPUT_NAME dftracer_utils_comm_mpi
                SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
+               ARCHIVE_OUTPUT_DIRECTORY
+               "${CMAKE_BINARY_DIR}/tests/fake_api_backend"
                LIBRARY_OUTPUT_DIRECTORY
                "${CMAKE_BINARY_DIR}/tests/fake_api_backend")
   add_dependencies(comm_test_loader dftu_fake_comm_backend
@@ -1495,7 +1566,12 @@ foreach(test_file ${TEST_BINARY_SOURCES})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                                                  ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(${target_name} PRIVATE doctest::doctest testing_utilities)
-  if(TARGET dftracer_utils_cli)
+  if(WIN32 AND TARGET dftracer_utils_cli)
+    # As a file, because the target brings the DLL beside the static library.
+    target_link_libraries(${target_name}
+                          PRIVATE $<TARGET_LINKER_FILE:dftracer_utils_cli>)
+    add_dependencies(${target_name} dftracer_utils_cli)
+  elseif(TARGET dftracer_utils_cli)
     target_link_libraries(${target_name} PRIVATE dftracer_utils_cli)
   endif()
   target_set_warnings(${target_name})
@@ -1653,12 +1729,14 @@ endif()
 foreach(example comm_basics comm_fault)
   if(TARGET ${example})
     add_test(NAME examples/comm/${example} COMMAND $<TARGET_FILE:${example}>)
+    tests_find_dll(examples/comm/${example})
     set_tests_properties(examples/comm/${example} PROPERTIES TIMEOUT 120)
   endif()
 endforeach()
 if(TARGET comm_rank_report)
   add_test(NAME examples/comm/comm_rank_report
            COMMAND $<TARGET_FILE:comm_rank_report> local)
+  tests_find_dll(examples/comm/comm_rank_report)
   set_tests_properties(examples/comm/comm_rank_report PROPERTIES TIMEOUT 120)
 endif()
 
@@ -1878,14 +1956,16 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
   endif()
 
   # Test unified library
-  add_test(
-    NAME test_pkgconfig_discovery_unified
-    COMMAND
-      ${CMAKE_COMMAND}
-      -DPKG_CONFIG_PATH=${TEST_INSTALL_PREFIX}/lib/pkgconfig:${TEST_INSTALL_PREFIX}/lib64/pkgconfig:${TEST_INSTALL_PREFIX}/lib/${CMAKE_LIBRARY_ARCHITECTURE}/pkgconfig
-      -DLIBRARY_NAME=dftracer_utils
-      -DTEST_TYPE=pkgconfig -P
-      ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
+  if(NOT WIN32) # No pkg-config there.
+    add_test(
+      NAME test_pkgconfig_discovery_unified
+      COMMAND
+        ${CMAKE_COMMAND}
+        -DPKG_CONFIG_PATH=${TEST_INSTALL_PREFIX}/lib/pkgconfig:${TEST_INSTALL_PREFIX}/lib64/pkgconfig:${TEST_INSTALL_PREFIX}/lib/${CMAKE_LIBRARY_ARCHITECTURE}/pkgconfig
+        -DLIBRARY_NAME=dftracer_utils
+        -DTEST_TYPE=pkgconfig -P
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
+  endif()
 
   # ==========================================================================
   # CMake find_package discovery tests
@@ -2095,8 +2175,10 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
     list(APPEND PACKAGE_TEST_VARIANTS static)
   endif()
 
-  set(PACKAGE_DISCOVERY_TESTS test_pkgconfig_discovery_unified
-                              test_cmake_discovery_unified)
+  set(PACKAGE_DISCOVERY_TESTS test_cmake_discovery_unified)
+  if(NOT WIN32)
+    list(APPEND PACKAGE_DISCOVERY_TESTS test_pkgconfig_discovery_unified)
+  endif()
   if(NOT DFTRACER_UTILS_SINGLE_LIBRARY)
     list(
       APPEND

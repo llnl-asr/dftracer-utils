@@ -11,7 +11,7 @@
 #include <store/test_support.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstring>
@@ -41,13 +41,8 @@ void drop_footer(dstd::PathView dir) {
         reinterpret_cast<const std::uint8_t*>(bytes.data()) + bytes.size() -
         store::engine::FILE_TRAILER_BYTES + 8U);
     REQUIRE(footer < bytes.size());
-    REQUIRE(::truncate(path.c_str(), static_cast<off_t>(footer)) == 0);
+    REQUIRE(dstd::fs::resize_file(path, footer).has_value());
     ::unlink((dir / store::engine::SUMMARY_FILE_NAME).c_str());
-}
-
-int descriptor_of_data_file(dstd::PathView dir) {
-    const dstd::String found = data_file_of(dir);
-    return found.empty() ? -1 : store::test_support::descriptor_of(found);
 }
 
 }  // namespace
@@ -89,15 +84,8 @@ TEST_CASE("cursor_next returns the failure of a scan that cannot read") {
     dftu_store_snapshot_t* snapshot = nullptr;
     REQUIRE(dftu_store_snapshot(store, &snapshot, nullptr) == DFTU_OK);
 
-    // A directory in place of the data file's descriptor makes every read of
-    // the file fail with EISDIR.
-    const int data_fd = descriptor_of_data_file(root);
-    REQUIRE(data_fd >= 0);
-    const int saved_fd = ::dup(data_fd);
-    REQUIRE(saved_fd >= 0);
-    const int dir_fd = ::open(root.c_str(), O_RDONLY);
-    REQUIRE(dir_fd >= 0);
-    REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
+    store::test_support::UnreadableFile no_reads{
+        dstd::Path(data_file_of(root))};
 
     dftu_store_cursor_t* cursor = nullptr;
     REQUIRE(dftu_store_snapshot_scan_prefix(
@@ -120,9 +108,7 @@ TEST_CASE("cursor_next returns the failure of a scan that cannot read") {
     dftu_error_release(&again);
     CHECK(dftu_store_cursor_next(cursor, nullptr) == first);
 
-    REQUIRE(::dup2(saved_fd, data_fd) == data_fd);
-    ::close(saved_fd);
-    ::close(dir_fd);
+    no_reads.restore();
     dftu_store_cursor_free(cursor);
     dftu_store_snapshot_free(snapshot);
     dftu_store_ns_free(ns);

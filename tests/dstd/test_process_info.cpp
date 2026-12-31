@@ -14,7 +14,7 @@
 #include <fcntl.h>
 #include <io.h>
 #else
-#include <unistd.h>
+#include <unix_process.h>
 #endif
 
 #include <cerrno>

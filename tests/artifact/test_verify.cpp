@@ -30,8 +30,8 @@ using dstd::Condition;
 
 namespace {
 
-const DataType INT32 = dataframe::scalar(TypeId::Int32);
-const DataType INT64 = dataframe::scalar(TypeId::Int64);
+const DataType INT32_TYPE = dataframe::scalar(TypeId::Int32);
+const DataType INT64_TYPE = dataframe::scalar(TypeId::Int64);
 const DataType TEXT = dataframe::scalar(TypeId::String);
 
 Report report_of(dstd::PathView path) {
@@ -331,8 +331,8 @@ TEST_CASE("a good file has no problem") {
     check();
     require_ok(save_part(path, rows_of(3, LARGE), 3), "save_part");
     require_ok(save_part(path, rows_of(1), 1), "save_part");
-    require_ok(save_part(path, one("c", nulls_of(INT64, 5)), 0, dstd::nullopt,
-                         "mixed"),
+    require_ok(save_part(path, one("c", nulls_of(INT64_TYPE, 5)), 0,
+                         dstd::nullopt, "mixed"),
                "save_part");
     require_ok(save_part(path, one("c", texts_column({"x", "y"})), 1,
                          dstd::nullopt, "mixed"),
@@ -571,12 +571,12 @@ TEST_CASE("bounds that hide a row are found") {
     constexpr dstd::StringView OUTSIDE =
         "the part 0: the column 'c' has a value outside its bounds";
     SUBCASE("a signed minimum") {
-        RawTable raw = one_part<std::int32_t>(INT32, {-2, 3, 4});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {-2, 3, 4});
         add_bounds(raw, StatisticForm::Int64, -1, 4);
         check(raw, dataframe::i64(-2), OUTSIDE);
     }
     SUBCASE("a signed maximum") {
-        RawTable raw = one_part<std::int32_t>(INT32, {-2, 3, 4});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {-2, 3, 4});
         add_bounds(raw, StatisticForm::Int64, -2, 3);
         check(raw, dataframe::i64(4), OUTSIDE);
     }
@@ -625,7 +625,7 @@ TEST_CASE("bounds that hide a row are found") {
         check_bad(path, "t", {"bounds, which its type cannot have"});
     }
     SUBCASE("only in the last part and beside nulls") {
-        RawTable raw = one_part<std::int32_t>(INT32, {1, 2, 3});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, 2, 3});
         raw.directory.parts.push_back(3);
         Bytes piece{0b101};
         put(piece, 1, bytes_of(dstd::Span<const std::int32_t>({4, 6})));
@@ -640,7 +640,7 @@ TEST_CASE("bounds that hide a row are found") {
         CHECK(report_of(path).problems.size() == 1);
     }
     SUBCASE("a number of a piece twice") {
-        RawTable raw = one_part<std::int32_t>(INT32, {1, 2, 3});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, 2, 3});
         add_bounds(raw, StatisticForm::Int64, 1, 3);
         add_bounds(raw, StatisticForm::Int64, 1, 3);
         write_bytes(path, raw.file());
@@ -654,7 +654,7 @@ TEST_CASE("filters that hide a row are found") {
     constexpr dstd::StringView MISSING =
         "the part 0: the column 'c' has a value that its filter does not have";
     SUBCASE("a number") {
-        RawTable raw = one_part<std::int32_t>(INT32, {1, -2, 3});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, -2, 3});
         add_filter(raw, {dstd::hash::value_hash_int64(1),
                          dstd::hash::value_hash_int64(3)});
         write_bytes(path, raw.file());
@@ -675,7 +675,7 @@ TEST_CASE("filters that hide a row are found") {
         check_bad(path, "t", {MISSING});
     }
     SUBCASE("a row of filters with a bad checksum") {
-        RawTable raw = one_part<std::int32_t>(INT32, {1, -2, 3});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, -2, 3});
         add_filter(raw, {dstd::hash::value_hash_int64(1)},
                    dstd::hash::VALUE_HASH_VERSION + 1);
         raw.item.back() ^= 1;
@@ -683,7 +683,7 @@ TEST_CASE("filters that hide a row are found") {
         check_bad(path, "t", {"a filter: the checksum does not match"});
     }
     SUBCASE("a group with a bad place, and the rows are still checked") {
-        RawTable raw = one_part<std::int32_t>(INT32, {1, -2, 3});
+        RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, -2, 3});
         add_filter(raw, {dstd::hash::value_hash_int64(1)});
         raw.directory.groups[0].block_count = 1000;
         add_bounds(raw, StatisticForm::Int64, 1, 3);
@@ -732,7 +732,7 @@ TEST_CASE("a value that is not in the last row of large filters is found") {
 TEST_CASE("facts that are true or that no query believes are no problem") {
     ScopedTestDir dir("artifact_verify_wide");
     const dstd::Path path = dir.file("a.dfa");
-    RawTable raw = one_part<std::int32_t>(INT32, {1, -2, 3});
+    RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, -2, 3});
     SUBCASE("wide bounds") { add_bounds(raw, StatisticForm::Int64, -9, 9); }
     SUBCASE("bounds of another form") {
         add_bounds(raw, StatisticForm::Uint64, 9, 9);
@@ -748,7 +748,7 @@ TEST_CASE("facts that are true or that no query believes are no problem") {
     }
     SUBCASE("bounds and a filter of nulls alone") {
         raw = RawTable();
-        raw.directory.add_node(Field{"c", INT32, true}, false);
+        raw.directory.add_node(Field{"c", INT32_TYPE, true}, false);
         raw.directory.parts.push_back(3);
         raw.piece(3, 3, 0, {});
         add_bounds(raw, StatisticForm::Int64, 5, 5);
@@ -762,7 +762,7 @@ TEST_CASE("a false null count is found") {
     ScopedTestDir dir("artifact_verify_nulls");
     const dstd::Path path = dir.file("a.dfa");
     RawTable raw;
-    raw.directory.add_node(Field{"c", INT32, true}, false);
+    raw.directory.add_node(Field{"c", INT32_TYPE, true}, false);
     raw.directory.parts.push_back(3);
     // The bitmap has two nulls.
     Bytes piece{0b001};
@@ -775,7 +775,7 @@ TEST_CASE("a false null count is found") {
 TEST_CASE("a column that a later version wrote is a problem of its item") {
     ScopedTestDir dir("artifact_verify_encoding");
     const dstd::Path path = dir.file("a.dfa");
-    RawTable raw = one_part<std::int32_t>(INT32, {1, 2});
+    RawTable raw = one_part<std::int32_t>(INT32_TYPE, {1, 2});
     raw.directory.pieces[0].encoding = 9;
     write_bytes(path, raw.file());
     check_bad(path, "t", {"the part 0: the column 'c' has an encoding that"});
@@ -819,13 +819,13 @@ TEST_CASE("what the list says about a table is checked") {
         DataFrame frame = rows_of(1);
         frame.columns[1] = numbers_column(dstd::Vector<std::int64_t>(SMALL, 1));
         dstd::Vector<Series> fields;
-        fields.push_back(nulls_of(INT64, SMALL));
+        fields.push_back(nulls_of(INT64_TYPE, SMALL));
         frame.names.emplace_back("s");
         const dstd::String names[] = {dstd::String("f")};
         frame.columns.push_back(Series::structs(
             dstd::Span<const dstd::String>(names), std::move(fields)));
         frame.names.emplace_back("n");
-        frame.columns.push_back(nulls_of(INT64, SMALL));
+        frame.columns.push_back(nulls_of(INT64_TYPE, SMALL));
         require_ok(save_part(path, frame, 0), "save_part");
         require_ok(save_part(path, frame, 2), "save_part");
         check_good(path);
@@ -887,7 +887,8 @@ TEST_CASE("what the list says about a table is checked") {
         check_bad(path, "t", {"the partition 2: the column 's' has nulls"});
     }
     SUBCASE("a column of another type that is never null") {
-        require_ok(save_part(path, one("c", nulls_of(INT64, 5)), 0), "save");
+        require_ok(save_part(path, one("c", nulls_of(INT64_TYPE, 5)), 0),
+                   "save");
         require_ok(save_part(path, one("c", texts_column({"x"})), 1), "save");
         change_list(path, [&](ItemList& l) {
             schema_of(l)[0].flags |= artifact::detail::NODE_NEVER_NULL;
@@ -949,7 +950,7 @@ TEST_CASE("the problems of an item stop at 20 with a count") {
     for (const std::size_t bad : {std::size_t{20}, std::size_t{33}}) {
         CAPTURE(bad);
         RawTable raw;
-        raw.directory.add_node(Field{"c", INT32, true}, false);
+        raw.directory.add_node(Field{"c", INT32_TYPE, true}, false);
         for (std::size_t p = 0; p < 40; ++p) {
             raw.directory.parts.push_back(1);
             raw.piece(1, 0, 1, bytes_of(dstd::Span<const std::int32_t>({7})));
@@ -977,7 +978,7 @@ TEST_CASE("a table that no reader can open is a problem") {
             Field{"c", dataframe::scalar(TypeId::Unknown), true}, false);
     }
     SUBCASE("a number of columns that makes the size of a part zero") {
-        raw.directory.add_node(Field{"c", INT32, true}, false);
+        raw.directory.add_node(Field{"c", INT32_TYPE, true}, false);
         columns = 1383505805528216371;
     }
     write_bytes(path, raw.file(columns));
@@ -1049,7 +1050,7 @@ TEST_CASE("one changed byte anywhere is found when a reader uses it") {
     for (int n = 0; n < 6; ++n) {
         Base base;
         base.path = dir.file(dstd::fmt<"{}.dfa">(n));
-        dstd::Vector<DataType> types{TEXT, INT64};
+        dstd::Vector<DataType> types{TEXT, INT64_TYPE};
         for (int i = 0; i < 4; ++i) types.push_back(random_type(random, 2));
         // Then both start pages are there, and bytes that no item uses.
         if (n % 2 == 0) add_note(base.path, "note", "old");
@@ -1070,9 +1071,9 @@ TEST_CASE("one changed byte anywhere is found when a reader uses it") {
     for (int n = 0; n < 300; ++n) {
         const Base& base = bases[below(random, bases.size())];
         // Most of a small file is the space between the start pages.
-        const Region& near = base.regions[below(random, base.regions.size())];
-        const std::size_t at = n % 4 != 0 && near.size != 0
-                                   ? near.first + below(random, near.size)
+        const Region& region = base.regions[below(random, base.regions.size())];
+        const std::size_t at = n % 4 != 0 && region.size != 0
+                                   ? region.first + below(random, region.size)
                                    : below(random, base.size);
         const bool is_used = std::any_of(
             base.regions.begin(), base.regions.end(), [&](const Region& r) {

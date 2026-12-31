@@ -13,7 +13,8 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
-#include <unistd.h>
+#include <testing_utilities.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -1031,7 +1032,8 @@ TEST_SUITE("tz") {
 
         ::unsetenv("DFTRACER_UTILS_TZDIR");
         ::unsetenv("TZDIR");
-        const dstd::String list = dstd::fmt<"{}:{}">(set_dir, second);
+        const dstd::String list =
+            dftu_utils_test::path_list({set_dir.str(), second.str()});
         dftu_tz_set_search_path(list.data(),
                                 static_cast<std::int32_t>(list.size()));
         dstd::Vector<dstd::String> dirs = tz::search_dirs();

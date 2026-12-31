@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/no_destructor.h>
@@ -38,6 +39,18 @@ DWORD widen_relative(StringView name, Vector<wchar_t>& out) {
     const DWORD error = widen(name, out);
     if (error == 0) std::replace(out.begin(), out.end(), L'/', L'\\');
     return error;
+}
+
+/// Turns the ASCII @p name into what widen_relative gives, with no allocation.
+/// Gives false for another name, for one that is long and for an empty one.
+bool widen_short(StringView name, Span<wchar_t> out) noexcept {
+    if (name.empty() || name == "." || name.size() > out.size()) return false;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char c = name[i];
+        if (c <= 0) return false;
+        out[i] = c == '/' ? L'\\' : static_cast<wchar_t>(c);
+    }
+    return true;
 }
 
 /// The file system does not know the flags of a newer call.
@@ -115,6 +128,11 @@ class NewName {
 std::uint64_t join(DWORD high, DWORD low) noexcept {
     return static_cast<std::uint64_t>(high) << 32 | low;
 }
+
+/// STATUS_DELETE_PENDING of ntstatus.h, which redefines names of windows.h.
+constexpr NTSTATUS DELETE_PENDING = static_cast<NTSTATUS>(0xC0000056);
+/// STATUS_FILE_IS_A_DIRECTORY.
+constexpr NTSTATUS IS_A_DIRECTORY = static_cast<NTSTATUS>(0xC00000BA);
 
 /// 1970 in steps of 100 ns since 1601.
 constexpr std::uint64_t UNIX_EPOCH = 116444736000000000ULL;
@@ -526,13 +544,17 @@ void WidePath::add_long_prefix() {
 
 DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
                     HANDLE& out, bool* is_new) {
+    // A removal of a tree comes here for each entry.
+    wchar_t small[256];
     Vector<wchar_t> wide;
-    const DWORD error = widen_relative(name, wide);
+    const bool is_short = widen_short(name, small);
+    const DWORD error = is_short ? 0 : widen_relative(name, wide);
     if (error != 0) return error;
-    const std::size_t bytes = (wide.size() - 1) * sizeof(wchar_t);
+    const std::size_t bytes =
+        (is_short ? name.size() : wide.size() - 1) * sizeof(wchar_t);
     if (bytes > USHRT_MAX) return ERROR_FILENAME_EXCED_RANGE;
     UNICODE_STRING text{static_cast<USHORT>(bytes), static_cast<USHORT>(bytes),
-                        wide.data()};
+                        is_short ? small : wide.data()};
     OBJECT_ATTRIBUTES entry;
     InitializeObjectAttributes(&entry, &text, OBJ_CASE_INSENSITIVE, root,
                                nullptr);
@@ -542,8 +564,8 @@ DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
         how.disposition, how.options, nullptr, 0);
     // The entry, or the directory that `root` holds open, was removed. The code
     // of the system for it is "access denied".
-    constexpr NTSTATUS DELETE_PENDING = static_cast<NTSTATUS>(0xC0000056);
     if (result == DELETE_PENDING) return ERROR_FILE_NOT_FOUND;
+    if (result == IS_A_DIRECTORY) return ERROR_DIRECTORY_NOT_SUPPORTED;
     if (result < 0) return ::RtlNtStatusToDosError(result);
     if (is_new != nullptr) *is_new = status.Information == FILE_CREATED;
     return 0;
@@ -611,6 +633,9 @@ DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace) {
     constexpr ULONG RENAME_INFORMATION_EX = 65;
     NewName target(root, name);
     if (target.error() != 0) return target.error();
+    if (detail::probed(detail::FileCall::Rename, 0,
+                       [](std::size_t) { return 0; }) < 0)
+        return errno == EIO ? ERROR_IO_DEVICE : ERROR_NOT_SUPPORTED;
     const auto set = [&](FILE_INFO_BY_HANDLE_CLASS by_path, ULONG by_root) {
         if (root != nullptr) return target.set(entry, by_root);
         return ::SetFileInformationByHandle(entry, by_path, target.info(),

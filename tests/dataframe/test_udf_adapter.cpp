@@ -27,7 +27,7 @@ using namespace dftracer::utils::dataframe;
 
 namespace {
 
-dftu_type_info type_info(TypeId id) {
+dftu_type_info type_info_of(TypeId id) {
     dftu_type_info t{};
     t.struct_size = sizeof(dftu_type_info);
     t.id = static_cast<dftu_dtype>(id);
@@ -146,7 +146,7 @@ TEST_CASE("a UDF adapter runs exec and gives its column to the host") {
     CHECK(desc.min_args == 1);
     CHECK(desc.max_args == 1);
 
-    dftu_type_info arg = type_info(TypeId::Int64);
+    dftu_type_info arg = type_info_of(TypeId::Int64);
     dftu_type_info out{};
     void* bound = nullptr;
     REQUIRE(desc.bind(nullptr, nullptr, &arg, 1, nullptr, &out, &bound) ==
@@ -178,7 +178,7 @@ TEST_CASE("a UDAF adapter finalizes a Result<Column> per state") {
                          static_cast<std::uint32_t>(DFTU_AGG_STATE_POD)));
     CHECK(desc.state_size == sizeof(Sum::State));
 
-    dftu_type_info arg = type_info(TypeId::Int64);
+    dftu_type_info arg = type_info_of(TypeId::Int64);
     dftu_type_info out{};
     void* bound = nullptr;
     REQUIRE(desc.bind(nullptr, nullptr, &arg, 1, nullptr, &out, &bound) ==
@@ -212,7 +212,7 @@ TEST_CASE("a failing exec reports its error and its message as a status") {
     const dftu_udf_desc desc =
         detail::udf_desc_of<Fails>("fails", UdfOptions{});
     Captured host;
-    dftu_type_info arg = type_info(TypeId::Int64);
+    dftu_type_info arg = type_info_of(TypeId::Int64);
     dftu_type_info out{};
     void* bound = nullptr;
     REQUIRE(desc.bind(nullptr, nullptr, &arg, 1, nullptr, &out, &bound) ==
@@ -246,9 +246,9 @@ TEST_CASE("the flag helpers read a flag set") {
 
 TEST_CASE("UdfBind::constant gives a ScalarView of every kind") {
     dftu_type_info args[5] = {
-        type_info(TypeId::Int64), type_info(TypeId::Uint64),
-        type_info(TypeId::Float64), type_info(TypeId::String),
-        type_info(TypeId::Int64)};
+        type_info_of(TypeId::Int64), type_info_of(TypeId::Uint64),
+        type_info_of(TypeId::Float64), type_info_of(TypeId::String),
+        type_info_of(TypeId::Int64)};
     const dftu_scalar signed_one = i64(-7);
     const dftu_scalar unsigned_one = u64(7);
     const dftu_scalar floating = f64(1.5);

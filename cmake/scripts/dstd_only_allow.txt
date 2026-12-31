@@ -12,6 +12,7 @@ tests/memory/fresh_process.h | string, string_view, to_string | memory tests lin
 tests/memory/test_allocator.cpp | list | memory tests link only memory
 tests/memory/test_budget.cpp | nullopt, ofstream, string_view | memory tests link only memory
 tests/memory/test_debug.cpp | string, string_view | memory tests link only memory
+tests/memory/test_dll_windows.cpp | string, string_view | memory tests link only memory
 tests/memory/test_global_new.cpp | make_unique, string | memory tests link only memory
 tests/memory/test_heap.cpp | deque, set | memory tests link only memory
 tests/memory/test_heap_interposed.cpp | make_unique | memory tests link only memory
@@ -21,7 +22,7 @@ tests/memory/test_pool.cpp | string | memory tests link only memory
 tests/memory/test_pool_threads.cpp | deque | memory tests link only memory
 tests/memory/test_pressure.cpp | string | memory tests link only memory
 tests/memory/test_system_backend.cpp | set | memory tests link only memory
-tests/memory/unix_process.h | string, string_view | memory tests link only memory
+tests/unix_process.h | string_view, thread, unique_ptr | memory tests link only memory
 tests/memory/old_abi/dftracer/utils/memory/pool.h | string, string_view | a copy of an older pool.h, kept as it was, for the ABI test
 
 # These headers and sources define the dstd type on top of the std one.

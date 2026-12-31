@@ -18,7 +18,6 @@
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/plugins/task_abi.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dirent.h>
 #include <doctest/doctest.h>
 #include <plugins/abi_c_consumers.h>
 #include <plugins/c_test_frame.h>
@@ -750,13 +749,8 @@ dstd::Vector<dstd::String> read_line_range(
 // How many entries of `dir` start with `prefix`.
 int entries_with_prefix(dstd::PathView dir, dstd::CStringView prefix) {
     int count = 0;
-    DIR* d = ::opendir(dstd::String(dir.str()).c_str());
-    if (d == nullptr) return 0;
-    while (const struct dirent* e = ::readdir(d)) {
-        if (std::strncmp(e->d_name, prefix.c_str(), prefix.size()) == 0)
-            ++count;
-    }
-    ::closedir(d);
+    for (const auto& entry : dftu_utils_test::list_dir(dir))
+        count += entry.path.view().filename().starts_with(prefix.view());
     return count;
 }
 
@@ -1035,7 +1029,7 @@ TEST_CASE("C ABI: the file helpers answer for an existing file") {
     CHECK(dftu_test_logical_path(c.get(), &host, path.c_str(), logical,
                                  sizeof(logical)) == DFTU_OK);
     CHECK(dstd::String(logical).find("helper.txt") != dstd::String::npos);
-    CHECK(logical[0] == '/');
+    CHECK(dstd::PathView(logical).is_absolute());
     std::int64_t mtime = 0;
     CHECK(dftu_test_mtime(c.get(), &host, path.c_str(), &mtime) == DFTU_OK);
     CHECK(mtime > 0);

@@ -11,8 +11,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <doctest/doctest.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include <mapped_pages.h>
 
 #include <cmath>
 #include <cstddef>
@@ -67,25 +66,21 @@ void check_repairs(dstd::Span<const Repair> cases) {
 class AtPageEnd {
    public:
     explicit AtPageEnd(dstd::StringView text)
-        : page_(static_cast<std::size_t>(sysconf(_SC_PAGESIZE))),
-          size_(text.size()) {
-        void* map = mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANON, -1, 0);
-        REQUIRE(map != MAP_FAILED);
-        base_ = static_cast<char*>(map);
-        REQUIRE(mprotect(base_ + page_, page_, PROT_NONE) == 0);
-        std::memcpy(base_ + page_ - size_, text.data(), size_);
+        : pages_(2 * PAGE), size_(text.size()) {
+        pages_.forbid(PAGE, PAGE);
+        std::memcpy(pages_.data() + PAGE - size_, text.data(), size_);
     }
-    AtPageEnd(const AtPageEnd&) = delete;
-    AtPageEnd& operator=(const AtPageEnd&) = delete;
-    ~AtPageEnd() { munmap(base_, 2 * page_); }
 
-    dstd::StringView view() const { return {base_ + page_ - size_, size_}; }
+    dstd::StringView view() const {
+        return {pages_.data() + PAGE - size_, size_};
+    }
 
    private:
-    std::size_t page_;
+    // As large as a page of any system.
+    static constexpr std::size_t PAGE = 64 << 10;
+
+    dftu_utils_test::MappedPages pages_;
     std::size_t size_;
-    char* base_ = nullptr;
 };
 
 }  // namespace

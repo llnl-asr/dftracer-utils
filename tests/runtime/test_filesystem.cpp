@@ -11,7 +11,8 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
-#include <unistd.h>
+#include <testing_utilities.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -269,11 +270,9 @@ TEST_CASE("file system: an unknown scheme is an error everywhere") {
 }
 
 TEST_CASE("file system: a file:// path and a plain path are one local file") {
-    char name[] = "/tmp/dftu_fs_XXXXXX";
-    const int fd = ::mkstemp(name);
-    REQUIRE(fd >= 0);
-    ::close(fd);
-    const dstd::String uri = dstd::fmt<"file://{}">(name);
+    const dftu_utils_test::ScopedTestDir dir("fs_uri");
+    const dstd::Path name = dir.file("one");
+    const dstd::String uri = dstd::fmt<"file://{}">(name.str());
     Runtime rt(ExecutorConfig{.thread_count = 2});
     auto body = [&]() -> coro::CoroTask<void> {
         auto written = co_await runtime::fs::write_file(dstd::PathView(uri),
@@ -284,7 +283,6 @@ TEST_CASE("file system: a file:// path and a plain path are one local file") {
         CHECK(*read == "through the uri");
     };
     dftu_utils_test::ok(rt.block_on(body()));
-    ::unlink(name);
 }
 
 TEST_CASE(

@@ -12,9 +12,8 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdlib>
 using namespace dftracer::utils;
@@ -112,6 +111,14 @@ dftu_utils_test::ProcessResult check_failed(dftu_utils_test::ToolFixture& f,
     dftu_utils_test::check_all(checked.text, std::move(found));
     return checked;
 }
+
+// What the tool says of a child that called abort().
+#ifdef _WIN32
+const dstd::Vector<dstd::String> CRASH_REPORT = {"died from status",
+                                                 "fail fast"};
+#else
+const dstd::Vector<dstd::String> CRASH_REPORT = {"died from signal", "SIGABRT"};
+#endif
 
 // The plugin tool with its duration_udfs plugin over a fresh golden folder of
 // `events` events, so every golden case starts from the same state. `golden`
@@ -285,7 +292,7 @@ TEST_SUITE("DFTracerPlugin") {
         if (!f.is_ready()) return;
 
         dftu_utils_test::ProcessResult checked =
-            check_failed(f, "crash", "1\n", {"died from signal", "SIGABRT"});
+            check_failed(f, "crash", "1\n", CRASH_REPORT);
         // The tool itself returns; only the child died.
         CHECK(checked.signal == 0);
     }

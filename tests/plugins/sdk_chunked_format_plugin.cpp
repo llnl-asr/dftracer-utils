@@ -66,7 +66,7 @@ class SdkFile : public FormatFile {
                                                 const ScanView& view) override {
         counter("chunks", 1);
         if (const char* log = std::getenv("SDK_CHUNKED_LOG")) {
-            if (std::FILE* f = std::fopen(log, "a")) {
+            if (std::FILE* f = std::fopen(log, "ab")) {
                 std::fprintf(f, "%lld\n", static_cast<long long>(chunk));
                 std::fclose(f);
             }

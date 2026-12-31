@@ -35,13 +35,14 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <few_files.h>
+#include <kept_spill_names.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -163,6 +164,7 @@ struct SpillRoot {
     dstd::TempDir dir = dftu_utils_test::make_temp_dir("dftu_spill_root_");
     dftu_utils_test::ScopedEnv var{common::constants::SPILL_DIR_ENV,
                                    dir.path()};
+    dftu_utils_test::KeptSpillNames names;
 
     // The files in it, not its folders.
     dstd::Vector<dstd::Path> files() const {
@@ -580,6 +582,7 @@ TEST_SUITE("spill") {
     }
 
     TEST_CASE("compressed morsels read back exactly and take less room") {
+        const dftu_utils_test::KeptSpillNames names;
         constexpr std::int64_t N = 20000;
         dstd::Vector<std::int64_t> a(N);
         dstd::Vector<dstd::String> s(N);
@@ -686,6 +689,7 @@ TEST_CASE("a plan made before any runtime reads the budget of the process") {
 }
 
 TEST_SUITE("spill errors") {
+#ifndef _WIN32
     TEST_CASE("a sort of more runs than a process may open files ends") {
         constexpr std::int64_t RUNS = 300;
         const LazyFrame sorted = sort_of_runs(RUNS);
@@ -826,6 +830,7 @@ TEST_SUITE("spill errors") {
         CHECK(got.columns[1].data<std::int64_t>()[0] == 1);
         CHECK(got.columns[1].data<std::int64_t>()[RUNS] == RUNS + 2);
     }
+#endif
 
     TEST_CASE("a run in a missing directory cannot be opened") {
         const RunPtr gone = run_of("abcdefgh");
@@ -912,6 +917,7 @@ TEST_SUITE("spill errors") {
 #endif
 
     TEST_CASE("a truncated run is an error, not the end of the run") {
+        const dftu_utils_test::KeptSpillNames names;
         dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6, 7, 8};
         dstd::Vector<Series> cols;
         cols.push_back(Series::flat_i64(a.data(), 8));
@@ -950,6 +956,7 @@ TEST_SUITE("spill errors") {
     }
 
     TEST_CASE("a run cut between two morsels or to nothing is an error") {
+        const dftu_utils_test::KeptSpillNames names;
         dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6, 7, 8};
         dstd::Vector<Series> cols;
         cols.push_back(Series::flat_i64(a.data(), 8));
@@ -1095,6 +1102,7 @@ TEST_SUITE("spill errors") {
     }
 
     TEST_CASE("a compressed morsel with a wrong raw size is an error") {
+        const dftu_utils_test::KeptSpillNames names;
         constexpr std::int64_t ROWS = 8192;
         const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS),
                                               1);
@@ -1341,6 +1349,7 @@ TEST_SUITE("spill errors") {
         }
     }
 
+#ifndef _WIN32
     TEST_CASE(
         "opening a run file that blocks leaves the worker to other tasks") {
         const RunPtr file = run_of("abcdefgh");
@@ -1379,4 +1388,5 @@ TEST_SUITE("spill errors") {
         CHECK(ran_while_blocked);
         CHECK(opened.load());
     }
+#endif
 }

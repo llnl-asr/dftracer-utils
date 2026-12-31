@@ -127,7 +127,7 @@ struct AggSpiller::Impl {
     dstd::Result<void> write(AggState& state) {
         if (files.empty()) {
             coro::BlockingRegion blocking;
-            auto file = common::SpillFile::create(common::SpillFile::MANY);
+            auto file = common::SpillFile::create(common::SpillFile::many());
             if (!file) return file.error();
             files.push_back({dstd::to_shared_ptr(std::move(*file)), {}});
         }

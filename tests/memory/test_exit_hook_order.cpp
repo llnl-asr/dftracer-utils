@@ -10,7 +10,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #include <cstddef>
 #include <cstdlib>
@@ -125,8 +125,14 @@ TEST_CASE("exit hook order: a thread_local and a process object hold blocks" *
     memory::detail::set_exit_check(true);
     static thread_local Freed freed;
     CHECK(freed.block != nullptr);
+    // A leak checker finds the block through this variable.
+    static void* kept = nullptr;
     memory::detail::run_for_process(
-        [](void*) { (void)memory::detail::allocate(HELD_BYTES, 16); }, nullptr);
+        [](void* to) {
+            *static_cast<void**>(to) = memory::detail::allocate(HELD_BYTES, 16);
+        },
+        &kept);
+    CHECK(kept != nullptr);
 }
 
 TEST_CASE("exit hook order: only blocks that nothing frees fail the check") {

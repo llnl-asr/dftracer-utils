@@ -7,18 +7,13 @@
 #include <dftracer/utils/runtime/io/io_thread_pool.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <doctest/doctest.h>
+#include <process_usage.h>
 #include <testing_runtime.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <thread>
-
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#elif defined(__linux__)
-#include <dirent.h>
-#endif
 
 using namespace dftracer::utils;
 using namespace std::chrono_literals;
@@ -35,36 +30,13 @@ bool wait_until(Pred pred, std::chrono::milliseconds limit = 10s) {
     return true;
 }
 
-std::size_t process_threads() {
-#if defined(__APPLE__)
-    thread_act_array_t list = nullptr;
-    mach_msg_type_number_t count = 0;
-    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return 0;
-    for (mach_msg_type_number_t i = 0; i < count; ++i)
-        mach_port_deallocate(mach_task_self(), list[i]);
-    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list),
-                  count * sizeof(thread_act_t));
-    return count;
-#elif defined(__linux__)
-    std::size_t n = 0;
-    if (DIR* d = ::opendir("/proc/self/task")) {
-        while (const dirent* e = ::readdir(d))
-            if (e->d_name[0] != '.') ++n;
-        ::closedir(d);
-    }
-    return n;
-#else
-    return 0;
-#endif
-}
-
 std::size_t settled_threads() {
-    std::size_t last = process_threads();
+    std::size_t last = dftu_utils_test::process_thread_count();
     int stable = 0;
     const auto deadline = dstd::steady_now() + 10s;
     while (stable < 5 && dstd::steady_now() < deadline) {
         std::this_thread::sleep_for(10ms);
-        const std::size_t now = process_threads();
+        const std::size_t now = dftu_utils_test::process_thread_count();
         stable = now == last ? stable + 1 : 0;
         last = now;
     }
@@ -162,6 +134,12 @@ TEST_CASE("idle threads retire to the floor after the keepalive") {
 }
 
 TEST_CASE("a request submitted while threads retire still runs") {
+#ifdef _WIN32
+    // A timed wait there ends at the next tick, up to 16 ms late.
+    constexpr auto PAUSE_STEP = 8ms;
+#else
+    constexpr auto PAUSE_STEP = 700us;
+#endif
     runtime::io::IoThreadPool pool(CAP, 0, elastic(1ms));
     REQUIRE(pool.start().has_value());
     std::atomic<std::size_t> done{0};
@@ -175,9 +153,12 @@ TEST_CASE("a request submitted while threads retire still runs") {
                 std::this_thread::sleep_for(500us);
                 done.fetch_add(1);
             });
-        std::this_thread::sleep_for(std::chrono::microseconds(round % 5 * 700));
+        std::this_thread::sleep_for(round % 5 * PAUSE_STEP);
         pool.submit([&] { done.fetch_add(1); });
         ++submitted;
+        // Where a short sleep takes long, the rounds run ahead of the pool.
+        if (submitted - done.load() > 4 * CAP)
+            REQUIRE(wait_until([&] { return done.load() == submitted; }));
     }
     REQUIRE(wait_until([&] { return done.load() == submitted; }));
     CHECK(pool.retirements() >= 20);
@@ -241,7 +222,7 @@ TEST_CASE("an eager executor holds more threads than an elastic one") {
         executor->shutdown();
         return during - before;
     };
-    if (process_threads() == 0) return;
+    if (dftu_utils_test::process_thread_count() == 0) return;
     const std::size_t eager = held(0);
     const std::size_t elastic_held = held(1);
     // Eager holds at least all but two of the I/O threads more than elastic:

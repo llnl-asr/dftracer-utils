@@ -9,7 +9,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/budget.h>
 #include <doctest/doctest.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdlib>
 

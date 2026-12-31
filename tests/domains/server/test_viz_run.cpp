@@ -27,7 +27,7 @@ using namespace dftracer::utils::domains::server::viz_test;
 
 namespace {
 
-dstd::String start_event(long ts, long pid) {
+dstd::String start_event(std::int64_t ts, long pid) {
     return "{\"name\":\"start\",\"cat\":\"dftracer\",\"ts\":" +
            dstd::to_string(ts) +
            ",\"dur\":0,\"ph\":1,\"pid\":" + dstd::to_string(pid) +
@@ -40,7 +40,7 @@ dstd::String event(long ts, long pid, int ph = 1) {
            ",\"pid\":" + dstd::to_string(pid) + ",\"tid\":1}\n";
 }
 
-dstd::String end_record(long ts, long pid) {
+dstd::String end_record(std::int64_t ts, long pid) {
     return "{\"name\":\"end\",\"cat\":\"dftracer\",\"ts\":" +
            dstd::to_string(ts) +
            ",\"dur\":0,\"ph\":1,\"pid\":" + dstd::to_string(pid) +

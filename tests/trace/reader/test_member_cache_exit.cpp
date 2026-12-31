@@ -13,11 +13,11 @@
 #include <doctest/doctest.h>
 #include <generator_ok.h>
 #include <memory/fresh_process.h>
-#include <sys/wait.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/exit_check_helpers.h>
 #include <trace/reader/member_cache_helpers.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstdlib>

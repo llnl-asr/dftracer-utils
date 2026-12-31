@@ -8,7 +8,6 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -18,12 +17,11 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <memory/fresh_process.h>
-#include <pthread.h>
 #include <scoped_env.h>
-#include <signal.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #if defined(__linux__)
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <sys/syscall.h>
 #endif
 

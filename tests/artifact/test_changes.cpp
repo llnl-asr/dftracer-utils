@@ -8,7 +8,6 @@
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/json/writer.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +35,9 @@ dstd::String nested(int depth) {
     return out;
 }
 
+/// Of each process or thread in a test.
+constexpr int NOTES = 8;
+
 /// Works in @p folder until its end.
 class WorkingFolder {
    public:
@@ -51,25 +53,42 @@ class WorkingFolder {
     dstd::Path before_;
 };
 
+/// Checks that @p path still has the mode 0640. Windows has no such modes.
+void check_mode([[maybe_unused]] const dstd::Path& path) {
+#ifndef _WIN32
+    CHECK((dstd::fs::stat(path)->mode & 07777) == 0640);
+#endif
+}
+
 }  // namespace
 
 // These run first: a child of a process with the threads of a runtime can
 // hang.
+TEST_CASE("child: dies in its first sync" * doctest::skip()) {
+    const dstd::Path path = child_path();
+    const ChangeHook die([](IoStep step) -> dstd::Result<void> {
+        if (step == IoStep::Sync) ::_exit(0);
+        return {};
+    });
+    Writer writer = open_writer(path);
+    require_ok(writer.add_note("lost", "x"), "add_note");
+    writer.commit().discard();
+    FAIL("the commit did no sync");
+}
+
+TEST_CASE("child: saves its notes" * doctest::skip()) {
+    const dstd::Path path = child_path();
+    const int child = child_number();
+    for (int n = 0; n < NOTES; ++n)
+        add_note(path, dstd::fmt<"{}-{}">(child, n),
+                 dstd::fmt<"{}-{}">(child, n));
+}
+
 TEST_CASE("the lock of a process that died is taken over") {
     ScopedTestDir dir("artifact_dead");
     const dstd::Path path = dir.file("a.dfa");
     add_note(path, "one", "1");
-    const pid_t child = start_child([&] {
-        const ChangeHook die([](IoStep step) -> dstd::Result<void> {
-            if (step == IoStep::Sync) ::_exit(0);
-            return {};
-        });
-        auto writer = Writer::open(path);
-        if (!writer || !writer->add_note("lost", "x")) return 1;
-        writer->commit().discard();
-        return 2;
-    });
-    REQUIRE(code_of(child) == 0);
+    run_children("child: dies in its first sync", path);
     REQUIRE(*dstd::fs::exists(dir.file("a.dfa.lock")));
     add_note(path, "two", "2");
     CHECK(names_in(path) == dstd::Vector<dstd::String>{"one", "two"});
@@ -80,20 +99,7 @@ TEST_CASE("writers in many processes lose no item") {
     ScopedTestDir dir("artifact_processes");
     const dstd::Path path = dir.file("a.dfa");
     constexpr int CHILDREN = 4;
-    constexpr int NOTES = 8;
-    dstd::Vector<pid_t> children;
-    for (int c = 0; c < CHILDREN; ++c)
-        children.push_back(start_child([&] {
-            for (int n = 0; n < NOTES; ++n) {
-                const dstd::String name = dstd::fmt<"{}-{}">(c, n);
-                auto writer = Writer::open(path);
-                if (!writer || !writer->add_note(name, name) ||
-                    !writer->commit())
-                    return 1;
-            }
-            return 0;
-        }));
-    for (const pid_t child : children) CHECK(code_of(child) == 0);
+    run_children("child: saves its notes", path, CHILDREN);
     auto file = File::open(path);
     REQUIRE(file.has_value());
     CHECK(file->items().size() == CHILDREN * NOTES);
@@ -101,6 +107,7 @@ TEST_CASE("writers in many processes lose no item") {
         CHECK(text_of(*file, item.name) == item.name);
 }
 
+#ifndef _WIN32  // which has no fork
 TEST_CASE("a writer that a child process inherits changes nothing") {
     ScopedTestDir dir("artifact_forked");
     const dstd::Path path = dir.file("a.dfa");
@@ -137,12 +144,12 @@ TEST_CASE("a writer that a child process inherits changes nothing") {
     CHECK(file->items().size() == (is_new ? 1 : 2));
     CHECK(text_of(*file, "two") == "2");
 }
+#endif
 
 TEST_CASE("writers in many threads lose no item") {
     ScopedTestDir dir("artifact_threads");
     const dstd::Path path = dir.file("a.dfa");
     constexpr int THREADS = 4;
-    constexpr int NOTES = 8;
     dstd::Vector<dstd::Thread> threads;
     for (int t = 0; t < THREADS; ++t)
         threads.emplace_back([&, t] {
@@ -168,7 +175,8 @@ TEST_CASE("a held lock gives Busy and says who holds it") {
         CHECK(other.error().is_code(ArtifactError::Busy));
         CHECK(other.error().is(dstd::Condition::Timeout));
         CHECK(dstd::StringView(other.error().message())
-                  .find(dstd::to_string(::getpid())) != dstd::StringView::npos);
+                  .find(dstd::to_string(dstd::internal::process_id())) !=
+              dstd::StringView::npos);
         lock->release();
         CHECK(LockFile::take(path, milliseconds(0)).has_value());
     }
@@ -316,7 +324,7 @@ TEST_CASE("items are added, replaced and removed") {
         REQUIRE(dstd::fs::set_permissions(path, 0640).has_value());
         REQUIRE(artifact::compact(path).has_value());
         CHECK(dstd::fs::stat(path)->size < before);
-        CHECK((dstd::fs::stat(path)->mode & 0777) == 0640);
+        check_mode(path);
         CHECK(others_in(dir.path(), {"a.dfa"}).empty());
         CHECK(same_frame(*load(path, "t"), numbers(7000)));
         CHECK(text_of(*file, "note") == "hello");
@@ -465,7 +473,7 @@ TEST_CASE("compact copies items of every size and keeps the mode") {
     }
     require_ok(artifact::compact(path), "compact");
     const auto stat = dstd::fs::stat(path);
-    CHECK((stat->mode & 07777) == 0640);
+    check_mode(path);
     CHECK(stat->size < before - 5 * NEAR_BYTES);
     CHECK(others_in(dir.path(), {"a.dfa"}) ==
           dstd::Vector<dstd::String>{"a.dfa.0123456789abcdef.new",
@@ -699,7 +707,7 @@ TEST_CASE("a change stays with the file that it was opened for") {
     SUBCASE("when a symlink names it") {
         const dstd::Path link = dir.file("link.dfa");
         add_note(path, "one", "1");
-        REQUIRE(::symlink("a.dfa", link.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink("a.dfa", link)) return;
         {
             // Both names have one lock.
             const ChangeHook look([&](IoStep step) -> dstd::Result<void> {

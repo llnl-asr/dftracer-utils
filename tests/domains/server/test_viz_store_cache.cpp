@@ -30,7 +30,7 @@
 #include <simdjson.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstring>

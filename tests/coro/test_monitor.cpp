@@ -28,11 +28,9 @@
 #include <fcntl.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
-#include <signal.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -321,7 +319,7 @@ coro::CoroTask<void> each_shape() {
 }
 
 // Spawns nothing, so it needs no worker.
-coro::CoroTask<void> branched() {
+[[maybe_unused]] coro::CoroTask<void> branched() {
     co_await late();
     (void)co_await ready();
 }
@@ -361,6 +359,7 @@ void run_and_leave(coro::CoroTask<void> (*task)(), int count) {
     while (g_waiting.load() < count) std::this_thread::yield();
 }
 
+#ifndef _WIN32
 // Forks a child that runs coroutines and ends as a program does. A child that
 // hangs is stopped and fails the case. Its stderr is `child_stderr`.
 void fork_a_child(int child_stderr = STDERR_FILENO) {
@@ -390,6 +389,27 @@ void fork_a_child(int child_stderr = STDERR_FILENO) {
     CHECK(status == 0);
 }
 
+#endif
+
+// Writes to the pipe end `to` until it takes no more.
+void fill(int to) {
+#ifdef _WIN32
+    const auto pipe = reinterpret_cast<HANDLE>(::_get_osfhandle(to));
+    DWORD mode = PIPE_NOWAIT;
+    REQUIRE(::SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) != 0);
+    for (DWORD wrote = 1; wrote == 1;)
+        REQUIRE(::WriteFile(pipe, "", 1, &wrote, nullptr) != 0);
+    mode = PIPE_WAIT;
+    REQUIRE(::SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) != 0);
+#else
+    const int flags = ::fcntl(to, F_GETFL);
+    REQUIRE(::fcntl(to, F_SETFL, flags | O_NONBLOCK) == 0);
+    while (::write(to, "", 1) == 1) {
+    }
+    REQUIRE(::fcntl(to, F_SETFL, flags) == 0);
+#endif
+}
+
 // Starts a runtime whose workers print to a stderr that is full, and returns
 // the end to read it from.
 int start_printers() {
@@ -397,12 +417,8 @@ int start_printers() {
     static Runtime* rt = new Runtime(2);
     int ends[2];
     REQUIRE(::pipe(ends) == 0);
-    const int flags = ::fcntl(ends[1], F_GETFL);
-    REQUIRE(::fcntl(ends[1], F_SETFL, flags | O_NONBLOCK) == 0);
-    while (::write(ends[1], "", 1) == 1) {
-    }
-    REQUIRE(::fcntl(ends[1], F_SETFL, flags) == 0);
-    REQUIRE(::dup2(ends[1], STDERR_FILENO) == STDERR_FILENO);
+    fill(ends[1]);
+    REQUIRE(::dup2(ends[1], STDERR_FILENO) != -1);
     for (int i = 0; i < PRINTERS; ++i) (void)rt->submit(ends_at_once());
     while (g_waiting.load() < 1) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -449,6 +465,7 @@ TEST_CASE("leave spinning" * doctest::skip()) {
 // The monitor prints a line for each end, and nobody reads stderr until the
 // report had time to pass the workers that wait in that print.
 TEST_CASE("leave printing" * doctest::skip()) { read_later(start_printers()); }
+#ifndef _WIN32
 TEST_CASE("fork printing" * doctest::skip()) {
     const int from = start_printers();
     // The runtime of the child logs a line, which must not wait for a reader.
@@ -479,6 +496,7 @@ TEST_CASE("fork idle" * doctest::skip()) {
     dftu_utils_test::ok(rt->block_on(leaf()));
     fork_a_child();
 }
+#endif
 
 namespace {
 
@@ -934,6 +952,7 @@ TEST_CASE("a coroutine that ended has its row when the report comes first") {
           }) == PRINTERS);
 }
 
+#ifndef _WIN32
 TEST_CASE("a forked child writes no report and no row") {
     for (const char* mode : {"1", "tree", "deep", "trace"}) {
         CAPTURE(mode);
@@ -955,6 +974,7 @@ TEST_CASE("a forked child ends while a worker of its parent prints") {
               return r.kind == "task";
           }) == PRINTERS);
 }
+#endif
 
 // Linux only: there the name of a function without a symbol starts with the
 // program's. macOS always has a symbol, which has no comma or quote.
@@ -963,9 +983,9 @@ TEST_CASE("a name with a comma and a quote is one field") {
     dftu_utils_test::ScopedTestDir dir("monitor");
     const dstd::String csv(dir.file("run.csv").str());
     const auto program = dir.file("a,\"b");
-    REQUIRE(dstd::fs::create_symlink(
-                dstd::PathView(fresh_process::self_path().c_str()), program)
-                .has_value());
+    if (!dftu_utils_test::has_symlink(
+            dstd::PathView(fresh_process::self_path().c_str()), program))
+        return;
     const dftu_utils_test::ScopedEnv f("DFTRACER_UTILS_MONITOR_FILE", csv);
     const dstd::String args[] = {"--test-case=run top", "--no-skip"};
     int code = -1;
@@ -1033,7 +1053,7 @@ TEST_CASE("the variables pick what is written") {
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE", "/dev/full"}),
               "rows are missing: write: No space"));
 #endif
-#if !defined(__EMSCRIPTEN__)  // which cannot fork
+#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)  // which cannot fork
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE",
                         dstd::String(dir.file("none/run.csv").str())},
                        "fork at start"),

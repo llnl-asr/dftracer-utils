@@ -136,6 +136,10 @@ dstd::Result<dstd::Vector<std::int64_t>> order_of(
     const dstd::SharedPtr<const Parts>& parts, const SortPlan& plan,
     Hook hook = {}) {
     dstd::Vector<std::int64_t> rows;
+    // The caps are for the sort, and not for how the vector grows.
+    std::int64_t count = 0;
+    for (const DataFrame& part : *parts) count += part.num_rows();
+    rows.reserve(static_cast<std::size_t>(count));
     auto read = read_sorted(
         parts, plan,
         [&](const DataFrame& block) {
@@ -545,6 +549,7 @@ TEST_CASE("a large morsel is cut under a hard limit far below its size") {
     CHECK(rows == ROWS);
 }
 
+#ifndef _WIN32
 TEST_CASE("a sort with few open files merges in small groups") {
     // A spill on a network disk is compressed.
     const dftu_utils_test::ScopedEnv raw(common::constants::SPILL_COMPRESS_ENV,
@@ -564,6 +569,7 @@ TEST_CASE("a sort with few open files merges in small groups") {
     // More than one pass over the rows.
     CHECK(common::spill_bytes().written - before > 64 * ROWS * 1000);
 }
+#endif
 
 TEST_CASE("a row of 8 MiB before many small rows fits a small sort") {
     if (memory::config().backend == memory::Backend::System) return;

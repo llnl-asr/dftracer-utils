@@ -507,7 +507,7 @@ dstd::Vector<AggSpec> lane_specs() {
 // first as Int32, one of two values, one of values far apart and the pair key
 // with nulls.
 struct LaneKeys {
-    dstd::Vector<std::int64_t> small, grow, pair, far, step;
+    dstd::Vector<std::int64_t> small, grow, pair, far_off, step;
     dstd::Vector<dstd::String> long_text;
     dstd::Vector<dstd::StringView> long_views;
     dstd::Vector<std::int32_t> small32;
@@ -519,7 +519,7 @@ struct LaneKeys {
         small.resize(n);
         grow.resize(n);
         pair.resize(n);
-        far.resize(n);
+        far_off.resize(n);
         step.resize(n);
         long_text.resize(n);
         small32.resize(n);
@@ -529,7 +529,7 @@ struct LaneKeys {
             small32[i] = static_cast<std::int32_t>(small[i] / 4);
             grow[i] = static_cast<std::int64_t>(i) / (rows / 10) * 3;
             pair[i] = static_cast<std::int64_t>(rng() % 2) - 7;
-            far[i] = static_cast<std::int64_t>(rng() % 100) * 1000003 - 5;
+            far_off[i] = static_cast<std::int64_t>(rng() % 100) * 1000003 - 5;
             step[i] = static_cast<std::int64_t>(i) / (rows / 27) * 1000003;
             long_text[i] =
                 dstd::fmt<"a_rather_long_function_name_{}">(rng() % 20);
@@ -540,7 +540,7 @@ struct LaneKeys {
         kg = Series::flat_i64(grow.data(), rows);
         kp = Series::flat_i64(pair.data(), rows);
         k32 = Series::flat(TypeId::Int32, small32.data(), rows);
-        kf = Series::flat_i64(far.data(), rows);
+        kf = Series::flat_i64(far_off.data(), rows);
         kn = Series::flat_i64(pair.data(), rows, valid.data());
         kstep = Series::flat_i64(step.data(), rows);
         for (const dstd::String& t : long_text) long_views.push_back(t);

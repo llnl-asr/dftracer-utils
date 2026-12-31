@@ -40,8 +40,8 @@ inline WaitTimes times_of(int part) {
 
 /// For a wait that must end by an event, also one of a slow child process.
 inline constexpr WaitTimes::Span LONG_WAIT{120'000 * SCALE};
-inline constexpr WaitTimes LONG{LONG_WAIT, WaitTimes::Span(1000),
-                                WaitTimes::Span(50), LONG_WAIT};
+inline constexpr WaitTimes LONG_TIMES{LONG_WAIT, WaitTimes::Span(1000),
+                                      WaitTimes::Span(50), LONG_WAIT};
 
 /// What the hard cap leaves free now.
 inline std::size_t free_room() {

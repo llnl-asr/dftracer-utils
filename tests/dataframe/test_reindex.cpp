@@ -157,9 +157,9 @@ TEST_CASE("pad, backfill and nearest fill from monotonic labels") {
     CHECK(b.values<double>()[1] == 2.0);
     CHECK(b.is_null(3));
 
-    ReindexOptions near;
-    near.method = FillMethod::Nearest;
-    const Series n = reindexed(ladder(), i64s({5, 14, 16, 25, 40}), near);
+    ReindexOptions nearby;
+    nearby.method = FillMethod::Nearest;
+    const Series n = reindexed(ladder(), i64s({5, 14, 16, 25, 40}), nearby);
     CHECK(ints(n) == Ints{1, 1, 2, 3, 3});
 }
 
@@ -406,10 +406,10 @@ TEST_CASE("nanosecond timestamps compare in exact integers") {
     CHECK(r.values<double>()[1] == 2.0);
     CHECK(r.is_null(2));
 
-    ReindexOptions near;
-    near.method = FillMethod::Nearest;
+    ReindexOptions nearby;
+    nearby.method = FillMethod::Nearest;
     const Series m = reindexed(
-        s, stamps({T0 + 499, T0 + 500, T0 + 501}, TimeUnit::Nano), near);
+        s, stamps({T0 + 499, T0 + 500, T0 + 501}, TimeUnit::Nano), nearby);
     CHECK(ints(m) == Ints{1, 2, 2});
 }
 

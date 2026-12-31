@@ -19,7 +19,6 @@
 #include <dftracer/utils/plugins/plugin.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/internal/utils.h>
-#include <dirent.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <fileio/gunzip.h>
@@ -212,7 +211,7 @@ TEST_CASE("plugin host: trace close writes line-ended members and the tail") {
     REQUIRE(tr != nullptr);
 
     const dstd::Path dir = env.dir() / "tw";
-    ::mkdir(dir.c_str(), 0755);
+    REQUIRE(dstd::fs::create_directory(dir).has_value());
     const dstd::Path trace = dir / "big.pfw.gz";
     dftu_trace_writer* w = nullptr;
     REQUIRE(tr->trace_open_write(fx.ctx(), host.h, trace.c_str(), &w) ==
@@ -236,14 +235,7 @@ TEST_CASE("plugin host: trace close writes line-ended members and the tail") {
     CHECK(last.size() > 1);
     for (std::size_t i = 0; i + 1 < last.size(); ++i) CHECK(last[i] == '\n');
 
-    std::size_t files = 0;
-    for (auto* d = ::opendir(dir.c_str()); d;) {
-        while (auto* e = ::readdir(d))
-            if (e->d_name[0] != '.') ++files;
-        ::closedir(d);
-        break;
-    }
-    CHECK(files == 1);
+    CHECK(dftu_utils_test::list_dir(dir).size() == 1);
 }
 
 TEST_CASE("plugin host: trace write prints a float arg with 17 digits") {
@@ -320,8 +312,12 @@ TEST_CASE("trace_close reports the cause of a failed write") {
     REQUIRE(frame.df != nullptr);
     REQUIRE(tr->trace_write(fx.ctx(), host.h, writer, frame.df) == DFTU_OK);
     const dftu_utils_test::SmallFiles guard(1);
-    CHECK(tr->trace_close(fx.ctx(), host.h, writer) == DFTU_E_IO);
+    CHECK(tr->trace_close(fx.ctx(), host.h, writer) ==
+          (dftu_utils_test::PAST_LIMIT_CODE == common::ErrorCode::NoSpace
+               ? DFTU_E_NO_SPACE
+               : DFTU_E_IO));
     const auto message = fx.ctx_.message();
-    CHECK(message.find("File too large") != dstd::StringView::npos);
+    CHECK(message.find(dftu_utils_test::PAST_LIMIT_TEXT) !=
+          dstd::StringView::npos);
     CHECK(message.find(path.str()) != dstd::StringView::npos);
 }

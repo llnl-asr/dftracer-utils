@@ -10,7 +10,7 @@
 #include <dftracer/utils/runtime/io/io_uring_register.h>
 #include <dftracer/utils/runtime/io/io_uring_wrapper.h>
 #include <sched.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cerrno>
 #include <cstdint>

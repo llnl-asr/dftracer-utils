@@ -23,16 +23,19 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
-#include <poll.h>
-#include <sys/socket.h>
+#include <sockets.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/uio.h>
+#else
+#define AT_FDCWD (-100)
+#endif
 
 #include <array>
 #include <cstdint>
@@ -99,6 +102,7 @@ dstd::Path write_scratch(dftu_utils_test::TestEnvironment& env,
 constexpr dstd::OpenOptions NEW_FILE{dstd::Access::ReadWrite,
                                      dstd::Creation::AlwaysNew};
 
+#ifndef _WIN32  // the host has no such system calls there
 // Vectored write then vectored positional read back, with an lseek in between.
 dftracer::utils::plugins::Task vectored_roundtrip(
     dftracer::utils::plugins::Host h, dstd::String path, std::int64_t* wrote,
@@ -143,6 +147,7 @@ dftracer::utils::plugins::Task sendfile_to_fd(dftracer::utils::plugins::Host h,
     co_await io.sendfile(out_fd, in, 0, count, sent);
     co_await io.close(in);
 }
+#endif
 
 // pwrite a payload, then pwritev-append after it, and pread the whole back.
 dftracer::utils::plugins::Task positional_vectored(
@@ -307,6 +312,7 @@ Task size_missing_sdk(Host h, dstd::CStringView path) {
     (void)co_await h.fileio().size(path);
 }
 
+#ifndef _WIN32  // an open file has no position there
 // Write a payload with io.write and read it back with io.read, both through a
 // view, then fstat the file and report its size.
 Task buffer_roundtrip_sdk(Host h, dstd::CStringView path, dstd::ByteView in,
@@ -329,9 +335,11 @@ Task buffer_roundtrip_sdk(Host h, dstd::CStringView path, dstd::ByteView in,
     *stat_size = st.size();
     co_await io.close(fd);
 }
+#endif
 
 }  // namespace
 
+#ifndef _WIN32
 TEST_CASE("plugin cxx: vectored io writev/preadv and lseek round-trip") {
     dftu_utils_test::TestEnvironment env(0);
     dstd::Path path = env.dir() / "vec.bin";
@@ -347,6 +355,7 @@ TEST_CASE("plugin cxx: vectored io writev/preadv and lseek round-trip") {
     CHECK(off == 20);  // lseek SEEK_CUR reported the post-write offset
     CHECK(got == "hello vectored world");
 }
+#endif
 
 TEST_CASE("plugin cxx: positional vectored pwritev/pwrite round-trip") {
     dftu_utils_test::TestEnvironment env(0);
@@ -359,6 +368,7 @@ TEST_CASE("plugin cxx: positional vectored pwritev/pwrite round-trip") {
     CHECK(got == "AAAABBCC");
 }
 
+#ifndef _WIN32
 TEST_CASE("plugin cxx: io.write and io.read round-trip a ByteView") {
     dftu_utils_test::TestEnvironment env(0);
     const dstd::Path path = env.dir() / "sdk_view.bin";
@@ -386,23 +396,21 @@ TEST_CASE("plugin cxx: sendfile transfers a file into a socket") {
         dstd::fs::write_file(src, body).discard();
     }
 
-    int sv[2] = {-1, -1};
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    dftu_utils_test::SocketPair ends;
 
     HostFixture fx;
     std::int64_t sent = 0;
     drive_task(fx.host(), [&](dftracer::utils::plugins::Host h) {
-        return sendfile_to_fd(h, src.c_str(), sv[1], body.size(), &sent);
+        return sendfile_to_fd(h, src.c_str(), ends.server.get(), body.size(),
+                              &sent);
     });
 
     CHECK(sent == static_cast<std::int64_t>(body.size()));
-    char buf[64] = {};
-    ssize_t n = ::read(sv[0], buf, sizeof(buf));
-    CHECK(n == static_cast<ssize_t>(body.size()));
-    CHECK(dstd::String(buf, body.size()) == body);
-    ::close(sv[0]);
-    ::close(sv[1]);
+    dstd::String got;
+    CHECK(dftu_utils_test::receive_some(ends.client.get(), got));
+    CHECK(got == body);
 }
+#endif
 
 TEST_CASE(
     "plugin cxx: spawn joined with all() and a later spawn sequence work") {
@@ -477,13 +485,15 @@ namespace {
 // status and a Linux-only op, which refuses off Linux.
 dftracer::utils::plugins::Task sdk_dir_ops(
     dftracer::utils::plugins::Host h, dstd::String dir, dstd::String a,
-    dstd::String b, dstd::String missing, dftu_status* unlink_status,
-    dftracer::utils::plugins::Statx* sx) {
+    [[maybe_unused]] dstd::String b, dstd::String missing,
+    dftu_status* unlink_status, dftracer::utils::plugins::Statx* sx) {
     dftracer::utils::plugins::Io io = h.io();
     co_await io.mkdir(dir, 0755);
     co_await io.rename(dir, a);
+#ifndef _WIN32
     co_await io.symlinkat(a, AT_FDCWD, b);
     co_await io.unlink(b);
+#endif
     auto bad = io.unlink(missing);
     auto outcome = co_await bad.expected();
     *unlink_status =
@@ -496,8 +506,8 @@ dftracer::utils::plugins::Task sdk_dir_ops(
 plugins::SocketAddress name_of(std::int64_t sock) {
     struct sockaddr_in addr{};
     socklen_t len = sizeof(addr);
-    ::getsockname(static_cast<int>(sock), reinterpret_cast<sockaddr*>(&addr),
-                  &len);
+    ::getsockname(static_cast<dstd::NativeSocket>(sock),
+                  reinterpret_cast<sockaddr*>(&addr), &len);
     return plugins::SocketAddress(
         dstd::ByteView(reinterpret_cast<const char*>(&addr), len));
 }
@@ -542,12 +552,17 @@ dftracer::utils::plugins::Task sdk_loopback(dftracer::utils::plugins::Host h,
                                        dstd::ByteView("-v", 2)};
     co_await io.sendv(cli, pieces, MessageFlags::None, &out->sent);
     char in[8] = {};
-    co_await io.recv(conn, dstd::MutableByteView(in, 5),
-                     MessageFlags::Peek | MessageFlags::WaitAll, &out->peeked);
+#ifdef _WIN32  // no system call there waits for all bytes of a peek
+    constexpr MessageFlags PEEK = MessageFlags::Peek;
+#else
+    constexpr MessageFlags PEEK = MessageFlags::Peek | MessageFlags::WaitAll;
+#endif
+    co_await io.recv(conn, dstd::MutableByteView(in, 5), PEEK, &out->peeked);
     co_await io.recv(conn, dstd::MutableByteView(in, 5), MessageFlags::WaitAll,
                      &out->received);
     out->text.assign(in, 5);
 
+#ifndef _WIN32
     char text[] = "sdk";
     struct iovec oi = {text, 3};
     struct msghdr om{};
@@ -562,6 +577,7 @@ dftracer::utils::plugins::Task sdk_loopback(dftracer::utils::plugins::Host h,
     im.msg_iov = &ii;
     im.msg_iovlen = 1;
     co_await io.recvmsg(conn, &im, 0, &out->in_message);
+#endif
     co_await io.shutdown(cli, plugins::ShutdownSide::Send);
     co_await io.close_socket(conn);
     co_await io.close_socket(cli);
@@ -606,7 +622,9 @@ TEST_CASE("plugin cxx: Io socket ops carry a message over loopback") {
     CHECK(got.peeked == 5);
     CHECK(got.received == 5);
     CHECK(got.text == "sdk-v");
+#ifndef _WIN32
     CHECK(got.in_message == 3);
+#endif
 }
 
 namespace {

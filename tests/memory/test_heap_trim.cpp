@@ -7,7 +7,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -24,7 +23,6 @@
 #endif
 
 #include <memory/block_mailbox.h>
-#include <memory/child.h>
 #include <memory/fresh_process.h>
 
 using namespace dftracer::utils::memory;
@@ -284,7 +282,8 @@ TEST_CASE("idle memory of an ended thread past the cap goes back") {
     const std::size_t base = reserved();
     std::vector<void*> kept;
     std::thread([&] {
-        std::vector<void*> blocks(2 * IDLE_BACKED_CAP / SMALL_BLOCK);
+        // Below the cap, past which the thread itself gives its pages back.
+        std::vector<void*> blocks(IDLE_BACKED_CAP / 4 * 3 / SMALL_BLOCK);
         for (void*& p : blocks) p = page_allocate(SMALL_BLOCK, 16);
         // With a block in use in each span, the heap keeps them all.
         for (std::size_t i = 0; i < blocks.size(); ++i) {
@@ -295,13 +294,15 @@ TEST_CASE("idle memory of an ended thread past the cap goes back") {
             }
         }
     }).join();
+    page_set_idle_cap(0);
     // This thread has a heap, so it takes over no other one.
-    for (int i = 0; i < 10 && reserved() - base > IDLE_BACKED_CAP; ++i) {
+    for (int i = 0; i < 10 && reserved() - base > IDLE_BACKED_CAP / 4; ++i) {
         sleep_ms(RELIEF_INTERVAL_MS + 1);
         void* p = page_allocate(MEDIUM_MAX / 2, 16);
         page_deallocate(p, MEDIUM_MAX / 2);
     }
     CHECK(reserved() - base <= IDLE_BACKED_CAP / 4);
+    page_set_idle_cap(LARGE_IDLE_CAP);
     for (void* p : kept) page_deallocate(p, SMALL_BLOCK);
 }
 
@@ -392,10 +393,17 @@ TEST_CASE("trim runs while other threads allocate and free across tiers") {
     CHECK(reserved() <= base_reserved + 32 * MIB);
 }
 
-// Run only by the ctest memory_bad_decay_value, which sets a bad delay before
-// the first allocation of the process.
 TEST_CASE("bad decay value" * doctest::skip()) {
-    int status = memory_test::run_in_child([] { config(); });
-    CHECK(WIFSIGNALED(status));
-    CHECK(WTERMSIG(status) == SIGABRT);
+    fresh_process::announce_abort();
+    config();
+}
+
+TEST_CASE("a decay time that is not a whole number aborts") {
+    // This process reads its own value before the change.
+    config();
+    ::setenv(constants::DECAY_MS_ENV, "fast", 1);
+    const auto result = fresh_process::run("bad decay value");
+    ::unsetenv(constants::DECAY_MS_ENV);
+    CHECK(result.aborted_with(
+        "DFTRACER_UTILS_MEM_DECAY_MS must be a whole number"));
 }

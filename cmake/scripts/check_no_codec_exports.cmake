@@ -4,7 +4,8 @@
 # The zlib-ng and zstd archives are linked with hidden visibility, so a process
 # that also loads another zlib or zstd binds none of its own calls to ours.
 #
-# Usage: cmake "-DLIBS=<lib;lib>" -DNM=<nm> -DSUFFIX=<.so|.dylib> -P <this file>
+# Usage: cmake "-DLIBS=<lib;lib>" -DNM=<nm, or dumpbin for .dll>
+#              -DSUFFIX=<.so|.dylib|.dll> -P <this file>
 
 if(NOT LIBS OR NOT NM OR NOT SUFFIX)
   message(FATAL_ERROR "check_no_codec_exports: LIBS, NM and SUFFIX are required")
@@ -13,6 +14,8 @@ set(libs ${LIBS})
 
 if(SUFFIX STREQUAL ".dylib")
   set(nm_args -gU)
+elseif(SUFFIX STREQUAL ".dll")
+  set(nm_args /NOLOGO /EXPORTS)
 else()
   set(nm_args -D --defined-only)
 endif()
@@ -45,7 +48,9 @@ foreach(lib IN LISTS libs)
   endif()
   string(REPLACE "\n" ";" lines "${out}")
   foreach(line IN LISTS lines)
-    string(REGEX REPLACE "^.* " "" sym "${line}")
+    # dumpbin can add " = <the name inside>" to an export.
+    string(REGEX REPLACE " = .*$" "" sym "${line}")
+    string(REGEX REPLACE "^.* " "" sym "${sym}")
     string(REGEX REPLACE "^_" "" sym "${sym}")
     if(sym MATCHES "${zlib_name}"
        OR sym MATCHES "${zstd_name}"

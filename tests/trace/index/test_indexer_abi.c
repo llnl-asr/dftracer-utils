@@ -8,8 +8,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 #include <unity.h>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 static test_environment_handle_t g_env = NULL;
 
@@ -175,6 +178,7 @@ static void test_build_then_status(void) {
     free(trace);
 }
 
+#ifndef _WIN32
 static void test_build_failure_names_the_trace(void) {
     if (geteuid() == 0) TEST_IGNORE_MESSAGE("root reads every file");
     char* trace = test_environment_create_dft_gzip_file(g_env, 10);
@@ -192,6 +196,7 @@ static void test_build_failure_names_the_trace(void) {
     dftu_indexer_free(ix);
     free(trace);
 }
+#endif
 
 static void test_file_list(void) {
     char* a = test_environment_create_dft_gzip_file(g_env, 10);
@@ -494,7 +499,9 @@ int main(void) {
     RUN_TEST(test_options_struct_size);
     RUN_TEST(test_free_null);
     RUN_TEST(test_build_then_status);
+#ifndef _WIN32
     RUN_TEST(test_build_failure_names_the_trace);
+#endif
     RUN_TEST(test_file_list);
     RUN_TEST(test_build_then_count_through_view);
     RUN_TEST(test_truncated_count);

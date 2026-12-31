@@ -6,6 +6,8 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread_probe.h>
 #include <dftracer/utils/runtime/io/io.h>
@@ -15,12 +17,13 @@
 #include <doctest/doctest.h>
 #include <runtime/scheduler/gated_tasks.h>
 #include <task_result.h>
-#include <unistd.h>
+#include <testing_utilities.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
+#include <cstdint>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -129,11 +132,17 @@ TEST_SUITE("thread_start_failure") {
 
     TEST_CASE("a write at the file position needs no new thread") {
         ProbeOff off;
-        std::FILE* const file = std::tmpfile();
-        REQUIRE(file != nullptr);
+        const dftu_utils_test::ScopedTestDir dir("start_failure");
+        const dstd::Path path = dir.file("out.txt");
+        // Windows keeps no file position but the end.
+        const auto file =
+            dstd::File::open(path, {.access = dstd::Access::Append,
+                                    .creation = dstd::Creation::OnlyIfNew});
+        REQUIRE(file);
+        const dstd::NativeHandle handle = file->native_handle();
         ssize_t written = 0;
         const auto write_text = [&]() -> coro::CoroTask<void> {
-            written = co_await runtime::io::write(::fileno(file), "0123", 4);
+            written = co_await runtime::io::write(handle, "0123", 4);
         };
         {
             Runtime rt(1);
@@ -141,10 +150,7 @@ TEST_SUITE("thread_start_failure") {
             dftu_utils_test::ok(rt.submit(write_text()).get());
         }
         CHECK(written == 4);
-        char text[8] = {};
-        CHECK(::pread(::fileno(file), text, sizeof(text), 0) == 4);
-        CHECK(dstd::StringView(text) == "0123");
-        std::fclose(file);
+        CHECK(dftu_utils_test::read_text(path) == "0123");
     }
 
     TEST_CASE("an I/O pool whose thread could not start can start later") {

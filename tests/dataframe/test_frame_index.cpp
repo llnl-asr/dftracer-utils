@@ -2,6 +2,7 @@
 // The native row index: every frame op has a rule, and each rule (keep,
 // rebuild, drop) holds for a two-level index.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <capture_log.h>
 #include <dataframe/frame_values.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
@@ -558,20 +559,13 @@ TEST_CASE("the C ABI filter logs why it returned NULL") {
     const Series short_mask = Series::flat(TypeId::Bool, bits, 5);
     const Series not_bool = i64s({1, 0, 1, 0, 1, 0});
 
-    char* buf = nullptr;
-    std::size_t size = 0;
-    std::FILE* sink = ::open_memstream(&buf, &size);
-    REQUIRE(sink != nullptr);
-    common::logger::init({.level = common::logger::Level::Error,
-                          .color = common::logger::ColorMode::Never,
-                          .sink = sink});
-    CHECK(dftu_dataframe_filter(frame, short_mask.handle()) == nullptr);
-    CHECK(dftu_dataframe_filter(frame, not_bool.handle()) == nullptr);
-    std::fflush(sink);
-    const dstd::String logged(buf, size);
-    common::logger::init({});
-    std::fclose(sink);
-    std::free(buf);
+    const dstd::String logged = dftu_utils_test::capture_log(
+        {.level = common::logger::Level::Error,
+         .color = common::logger::ColorMode::Never},
+        [&] {
+            CHECK(dftu_dataframe_filter(frame, short_mask.handle()) == nullptr);
+            CHECK(dftu_dataframe_filter(frame, not_bool.handle()) == nullptr);
+        });
     dftu_dataframe_free(frame);
 
     CHECK(logged.find("the mask has 5 flags for 6 rows") != dstd::String::npos);

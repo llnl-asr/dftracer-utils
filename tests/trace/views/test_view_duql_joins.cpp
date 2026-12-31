@@ -959,28 +959,27 @@ TEST_SUITE("View duql joins") {
             env, "ua", {R"({"x":1,"y":"p"})", R"({"x":2,"y":"q"})"});
         const dstd::Path b =
             write_records(env, "ub", {R"({"x":2.5,"z":true})"});
-        const auto n = flat_frame(view_of(a).duql("union (from \"" +
-                                                  dstd::String(b.str()) +
-                                                  "\") | agg { n = count() }"));
+        const dstd::String from_b =
+            "from \"" + dftu_utils_test::with_slashes(b.str()) + "\"";
+        const auto n = flat_frame(
+            view_of(a).duql("union (" + from_b + ") | agg { n = count() }"));
         CHECK(bnum(n, 0, "n") == 3);
-        const auto u = flat_frame(
-            view_of(a).duql("select x, y | union (from \"" +
-                            dstd::String(b.str()) + "\" | select x, z)"));
+        const auto u = flat_frame(view_of(a).duql("select x, y | union (" +
+                                                  from_b + " | select x, z)"));
         CHECK(dstd::to_strings(u.names) ==
               dstd::Vector<dstd::String>{"x", "y", "z"});
         CHECK(column_texts(u, "x") ==
               dstd::Vector<dstd::String>{"1", "2", "2.500000"});
         CHECK(column_texts(u, "y") ==
               dstd::Vector<dstd::String>{"p", "q", "null"});
-        const auto both = flat_frame(view_of(a).duql(
-            "let one = where x == 1; let two = from \"" +
-            dstd::String(b.str()) + "\"; from one, two | select x"));
+        const auto both = flat_frame(
+            view_of(a).duql("let one = where x == 1; let two = " + from_b +
+                            "; from one, two | select x"));
         CHECK(column_texts(both, "x") ==
               dstd::Vector<dstd::String>{"1", "2.500000"});
         CHECK(has(error_of([&] {
-                      return view_of(a).duql("select y | union (from \"" +
-                                             dstd::String(b.str()) +
-                                             "\" | select y = z)");
+                      return view_of(a).duql("select y | union (" + from_b +
+                                             " | select y = z)");
                   }),
                   {"'y'", "union"}));
     }

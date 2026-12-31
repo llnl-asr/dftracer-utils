@@ -285,10 +285,10 @@ TEST_CASE("a frame groups arg_max by doubles and the digits they lost") {
     dstd::Vector<std::int64_t> k, v, by, lost;
     dstd::Vector<double> doubles;
     for (std::int64_t i = 0; i < rows; ++i) {
-        const std::int64_t near = top - (i * 7919) % 1000;
+        const std::int64_t close_by = top - (i * 7919) % 1000;
         k.push_back(i % 37);
         v.push_back(i);
-        by.push_back(i % 3 ? near : -near);
+        by.push_back(i % 3 ? close_by : -close_by);
         doubles.push_back(static_cast<double>(by.back()));
         lost.push_back(dataframe::lost_by_double(by.back()));
     }

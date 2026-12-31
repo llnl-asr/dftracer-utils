@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
@@ -14,7 +14,11 @@
 #include <small_files.h>
 #include <sys/stat.h>
 #include <testing_runtime.h>
-#include <unistd.h>
+#include <testing_utilities.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <dftracer/utils/dstd/scoped_fd.h>
+#endif
 
 #include <cstdio>
 
@@ -38,12 +42,14 @@ void cleanup(dstd::Span<const dstd::Path> paths) {
     for (const auto& p : paths) std::remove(p.c_str());
 }
 
+#ifndef _WIN32
 dstd::String read_pipe(const dstd::ScopedFd& reader) {
     char text[64];
     const ssize_t got = ::read(reader.get(), text, sizeof(text));
     return got < 0 ? dstd::String()
                    : dstd::String(text, static_cast<std::size_t>(got));
 }
+#endif
 
 }  // namespace
 
@@ -124,7 +130,8 @@ TEST_CASE("ShardedWriter - a chunk that fits in part is an error") {
     }
     const dstd::Path shards[] = {
         dftu_utils_test::with_suffix(base, ".shard_0")};
-    CHECK(dftu_utils_test::read_text(shards[0]) == "0123");
+    CHECK(dftu_utils_test::read_text(shards[0]) ==
+          (dftu_utils_test::WRITES_UP_TO_LIMIT ? "0123" : ""));
     cleanup(shards);
 }
 
@@ -177,6 +184,7 @@ TEST_CASE("merge_shards - joins the shards in order") {
     std::remove(base.c_str());
 }
 
+#ifndef _WIN32
 TEST_CASE("shards and a merge can go to a pipe") {
     const dstd::Path base = tmp_path("test_pipe");
     const auto shard = dftu_utils_test::with_suffix(base, ".shard_0");
@@ -186,7 +194,7 @@ TEST_CASE("shards and a merge can go to a pipe") {
     const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDWR | O_NONBLOCK));
     REQUIRE(reader.valid());
     SUBCASE("a shard") {
-        REQUIRE(dstd::fs::create_symlink(pipe, shard));
+        if (!dftu_utils_test::has_symlink(pipe, shard)) return;
         const Write writes[] = {header(sv("HDR")), chunk(0, sv("one")),
                                 footer(sv("END"))};
         CHECK(run_writes(make_sharded_writer, base, {.workers = 1}, writes,
@@ -234,14 +242,15 @@ TEST_CASE("merge_shards - reads a shard that is a pipe") {
     CHECK(written == 5);
     CHECK(dftu_utils_test::ok(dstd::fs::read_file(target)) == "piped");
 }
+#endif
 
 TEST_CASE("cleanup keeps a file with the same inode on another device") {
     const dftu_utils_test::ScopedTestDir dir("output_file_device");
     const dstd::Path path = dir.path() / "out";
     REQUIRE(dstd::fs::write_file(path.view(), "keep").has_value());
-    const dstd::ScopedFd fd(::open(path.c_str(), O_RDONLY));
-    REQUIRE(fd.valid());
-    auto recorded = make_output_file(path, fd.get());
+    const auto file = dstd::File::open(path, {});
+    REQUIRE(file.has_value());
+    auto recorded = make_output_file(path, file->native_handle());
     ++recorded.stat.id.dev;
     remove_partial_output(recorded);
     CHECK(dstd::fs::exists(path.view()).value());

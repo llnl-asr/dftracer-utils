@@ -49,7 +49,7 @@
 #include <trace/index/agg_rows_helpers.h>
 #include <trace/index/build_batch_helpers.h>
 #include <trace/index/trace_index_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <array>

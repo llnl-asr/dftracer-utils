@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <capture_log.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
@@ -28,10 +29,9 @@
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
-#include <sys/wait.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -207,6 +207,7 @@ void check_chunks_zero_and_two_stored(const PluginData& data) {
 // of a process with busy threads can wait on one forever.
 #if DFTRACER_UTILS_TEST_PROBES && \
     (defined(__clang__) || !defined(__SANITIZE_ADDRESS__))
+#ifndef _WIN32
 TEST_CASE("a fork child can use a process table held by another thread") {
     Registered reg;
     dftu_utils_test::TestEnvironment env;
@@ -280,6 +281,7 @@ TEST_CASE("a fork child can use a process table held by another thread") {
         CHECK_MESSAGE(status == 0, "child wait status ", status);
     }
 }
+#endif
 #endif
 
 TEST_CASE("an extension is found by name until it is unregistered") {
@@ -526,22 +528,10 @@ dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> one_event_chunks(
 // The warnings `fn` logs.
 template <typename F>
 dstd::String capture_warnings(F&& fn) {
-    ::unsetenv("DFTRACER_UTILS_LOG_LEVEL");
-    ::unsetenv("DFTRACER_UTILS_LOG_FILE");
-    char* buf = nullptr;
-    std::size_t size = 0;
-    std::FILE* fp = ::open_memstream(&buf, &size);
-    REQUIRE(fp != nullptr);
-    common::logger::init({.level = common::logger::Level::Warn,
-                          .color = common::logger::ColorMode::Never,
-                          .sink = fp});
-    fn();
-    std::fflush(fp);
-    dstd::String out(buf, size);
-    common::logger::init({});
-    std::fclose(fp);
-    std::free(buf);
-    return out;
+    return dftu_utils_test::capture_log(
+        {.level = common::logger::Level::Warn,
+         .color = common::logger::ColorMode::Never},
+        fn);
 }
 
 }  // namespace

@@ -11,22 +11,18 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <domains/workload/replay/gz_trace_writer.h>
-#include <read_child.h>
-#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 using namespace dftracer::utils;
-
-extern char** environ;
 
 // ============================================================================
 // Helpers
@@ -47,58 +43,19 @@ dstd::String find_replay_binary() {
                                                 "dftracer_replay");
 }
 
-// This test process links a threaded runtime, so a hand-rolled fork+exec is
-// unsafe (the child may run only async-signal-safe code before exec). Use
-// posix_spawn, which is built to launch a process safely from a multithreaded
-// parent, for every replay invocation.
-dstd::Vector<char*> make_argv(dstd::CStringView binary,
-                              dstd::Span<const dstd::String> args) {
-    dstd::Vector<char*> argv;
-    argv.push_back(const_cast<char*>(binary.c_str()));
-    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-    return argv;
-}
-
 dstd::String run_replay_capture(dstd::CStringView binary,
                                 dstd::Vector<dstd::String> args,
-                                int* exit_code);
+                                int* exit_code) {
+    auto result = dftu_utils_test::run_process_result(
+        binary, args, dftu_utils_test::Capture::StdoutAndStderr);
+    if (exit_code) *exit_code = result.exit_code;
+    return std::move(result.text);
+}
 
 int run_replay(dstd::CStringView binary, dstd::Vector<dstd::String> args) {
     int rc = -1;
     run_replay_capture(binary, args, &rc);
     return rc;
-}
-
-dstd::String run_replay_capture(dstd::CStringView binary,
-                                dstd::Vector<dstd::String> args,
-                                int* exit_code) {
-    int pipefd[2];
-    if (::pipe(pipefd) < 0) return "";
-
-    auto argv = make_argv(binary, args);
-
-    posix_spawn_file_actions_t fa;
-    ::posix_spawn_file_actions_init(&fa);
-    ::posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-    ::posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDERR_FILENO);
-    ::posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-    ::posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-
-    pid_t pid = 0;
-    int spawn_rc =
-        ::posix_spawn(&pid, binary.c_str(), &fa, nullptr, argv.data(), environ);
-    ::posix_spawn_file_actions_destroy(&fa);
-    ::close(pipefd[1]);
-    if (spawn_rc != 0) {
-        ::close(pipefd[0]);
-        if (exit_code) *exit_code = -1;
-        return "";
-    }
-    int status = 0;
-    dstd::String output = dftu_utils_test::read_child(pipefd[0], pid, status);
-    if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return output;
 }
 
 // True when the real trace `path` (a folder, or a file) is there; otherwise
@@ -488,6 +445,7 @@ TEST_SUITE("DFTracerReplay") {
         CHECK(output.find("Replay Summary") != dstd::String::npos);
     }
 
+#ifndef _WIN32
     TEST_CASE("an input that is no file or folder is named and left out") {
         auto binary = find_replay_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_replay");
@@ -506,6 +464,7 @@ TEST_SUITE("DFTracerReplay") {
         CHECK(rc == 0);
         CHECK(output.find("Found 1 trace file(s)") != dstd::String::npos);
     }
+#endif
 
     TEST_CASE("the thread count does not change the result") {
         auto binary = find_replay_binary();

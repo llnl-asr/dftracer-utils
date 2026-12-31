@@ -50,25 +50,6 @@ class ScopedHandle {
     HANDLE handle_ = nullptr;
 };
 
-/// Appends @p arg so that the C runtime of the program reads it back as it is:
-/// a backslash is itself, except before a quote.
-void append_quoted(String& line, StringView arg) {
-    if (!line.empty()) line.push_back(' ');
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == StringView::npos) {
-        line.append(arg);
-        return;
-    }
-    line.push_back('"');
-    std::size_t backslashes = 0;
-    for (const char c : arg) {
-        if (c == '"') line.append(backslashes + 1, '\\');
-        backslashes = c == '\\' ? backslashes + 1 : 0;
-        line.push_back(c);
-    }
-    line.append(backslashes, '\\');
-    line.push_back('"');
-}
-
 /// The name in "NAME=value". The name of a drive's folder starts with a '='.
 Span<const wchar_t> name_of(Span<const wchar_t> entry) noexcept {
     const auto equals = std::find(entry.begin() + 1, entry.end(), L'=');
@@ -118,36 +99,6 @@ DWORD environment_with(Span<const EnvVar> changes, Vector<wchar_t>& out) {
     return 0;
 }
 
-/// Starts the program with @p output as its standard output and error, and
-/// with no other handle of this process. Returns 0 or a GetLastError code.
-DWORD start(const WidePath& path, wchar_t* line, wchar_t* environment,
-            HANDLE output, PROCESS_INFORMATION& started) {
-    SIZE_T room = 0;
-    (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &room);
-    Vector<std::uint64_t> storage(room / sizeof(std::uint64_t) + 1);
-    STARTUPINFOEXW setup{};
-    setup.StartupInfo.cb = sizeof(setup);
-    setup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    setup.StartupInfo.hStdOutput = output;
-    setup.StartupInfo.hStdError = output;
-    setup.lpAttributeList =
-        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    if (!::InitializeProcThreadAttributeList(setup.lpAttributeList, 1, 0,
-                                             &room))
-        return ::GetLastError();
-    DWORD error = 0;
-    if (!::UpdateProcThreadAttribute(setup.lpAttributeList, 0,
-                                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &output,
-                                     sizeof(output), nullptr, nullptr) ||
-        !::CreateProcessW(
-            path.c_str(), line, nullptr, nullptr, TRUE,
-            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            environment, nullptr, &setup.StartupInfo, &started))
-        error = ::GetLastError();
-    ::DeleteProcThreadAttributeList(setup.lpAttributeList);
-    return error;
-}
-
 /// Appends all that comes out of @p pipe. Returns 0 or a GetLastError code.
 DWORD read_pipe(HANDLE pipe, String& out) {
     char chunk[64 * 1024];
@@ -189,6 +140,63 @@ StringView fault_name(DWORD status) noexcept {
 }
 
 }  // namespace
+
+void append_quoted(String& line, StringView arg) {
+    if (!line.empty()) line.push_back(' ');
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == StringView::npos) {
+        line.append(arg);
+        return;
+    }
+    line.push_back('"');
+    // A backslash is itself, except before a quote.
+    std::size_t backslashes = 0;
+    for (const char c : arg) {
+        if (c == '"') line.append(backslashes + 1, '\\');
+        backslashes = c == '\\' ? backslashes + 1 : 0;
+        line.push_back(c);
+    }
+    line.append(backslashes, '\\');
+    line.push_back('"');
+}
+
+DWORD start_program(const wchar_t* path, wchar_t* line, wchar_t* environment,
+                    DWORD flags, const ProgramStreams& streams,
+                    PROCESS_INFORMATION& started) {
+    SIZE_T room = 0;
+    (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &room);
+    Vector<std::uint64_t> storage(room / sizeof(std::uint64_t) + 1);
+    STARTUPINFOEXW setup{};
+    setup.StartupInfo.cb = sizeof(setup);
+    setup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    setup.StartupInfo.hStdInput = streams.input;
+    setup.StartupInfo.hStdOutput = streams.output;
+    setup.StartupInfo.hStdError = streams.error;
+    setup.lpAttributeList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    // The system refuses a list that names a handle twice.
+    HANDLE inherited[3];
+    HANDLE* end = inherited;
+    for (HANDLE stream : {streams.input, streams.output, streams.error})
+        if (stream != nullptr && std::find(inherited, end, stream) == end)
+            *end++ = stream;
+    if (!::InitializeProcThreadAttributeList(setup.lpAttributeList, 1, 0,
+                                             &room))
+        return ::GetLastError();
+    DWORD error = 0;
+    if ((end != inherited &&
+         !::UpdateProcThreadAttribute(
+             setup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+             inherited,
+             static_cast<std::size_t>(end - inherited) * sizeof(HANDLE),
+             nullptr, nullptr)) ||
+        !::CreateProcessW(
+            path, line, nullptr, nullptr, end != inherited,
+            flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment, nullptr, &setup.StartupInfo, &started))
+        error = ::GetLastError();
+    ::DeleteProcThreadAttributeList(setup.lpAttributeList);
+    return error;
+}
 
 bool is_process_id(std::uint64_t pid) noexcept {
     return pid != 0 && pid <= UINT32_MAX;
@@ -282,9 +290,10 @@ Result<ProgramResult> run_program(CStringView path,
         !::SetHandleInformation(read.get(), HANDLE_FLAG_INHERIT, 0))
         return windows_error(::GetLastError(), "cannot make a pipe");
     PROCESS_INFORMATION started{};
-    error = start(program, line.data(),
-                  environment.empty() ? nullptr : environment.data(),
-                  write.get(), started);
+    error =
+        start_program(program.c_str(), line.data(),
+                      environment.empty() ? nullptr : environment.data(), 0,
+                      {.output = write.get(), .error = write.get()}, started);
     if (error != 0) return windows_error(error, path);
     (void)::CloseHandle(started.hThread);
     ScopedHandle process;

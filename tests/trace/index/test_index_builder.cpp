@@ -29,7 +29,7 @@
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::index::build;
@@ -308,7 +308,7 @@ TEST_SUITE("IndexBuilder") {
         const dstd::NativeHandle fd = fd_file->native_handle();
         const unsigned char macos = 19;
         for (const std::uint64_t at : c_offsets)
-            REQUIRE(::pwrite(fd, &macos, 1, static_cast<off_t>(at + 9)) == 1);
+            REQUIRE(fd_file->write_all_at(at + 9, {&macos, 1}).has_value());
         const std::uint64_t file_size = dstd::fs::file_size(gz_file).value();
         dstd::Vector<dftracer::utils::trace::index::gzip::GzipMember> found;
         bool ok = false;

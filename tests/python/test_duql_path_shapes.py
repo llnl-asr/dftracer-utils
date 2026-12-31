@@ -263,7 +263,7 @@ def wrong_answers(folder, place, shapes):
             here = folder / f"{warm}{is_other_warm}"
             mine = write(here / "mine", records[:-1], warm)
             other = write(here / "other", records[-1:], is_other_warm)
-            union = f'union (from "{other[0]}") | '
+            union = f"union (from {json.dumps(str(other[0]))}) | "
             sources.append((f"{warm=} {is_other_warm=}", mine, union, (n - 1,)))
     for route, paths, before, added in sources:
         for program, read, want in programs(place, shapes, added):

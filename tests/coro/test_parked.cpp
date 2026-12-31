@@ -28,6 +28,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -499,6 +500,11 @@ TEST_CASE("a wait that parks at a full heap ends at a cancel") {
         REQUIRE(memory::detail::debug_allocation_count() > 0);
         FullHeapExecutor& exec = waits.exec;
         REQUIRE(exec.timer_service.start());
+        // A thread that still starts may allocate, which the full heap refuses.
+        std::atomic<bool> is_running{false};
+        exec.timer_service.register_timeout(std::chrono::milliseconds(0),
+                                            [&] { is_running.store(true); });
+        while (!is_running.load()) std::this_thread::yield();
         std::atomic<bool> done{false};
         dstd::Optional<dstd::Error> error;
         // The future of a task that the cancel of the waiter does not reach.

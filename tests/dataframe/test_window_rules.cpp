@@ -108,7 +108,7 @@ struct Answer {
 
 // A finite number at a scale, or infinite where it passes the largest double.
 // A `mean` of finite values never does.
-Answer near(double at_scale, double slack, double scale, bool mean) {
+Answer near_answer(double at_scale, double slack, double scale, bool mean) {
     Answer a;
     a.d = at_scale;
     a.slack = slack;
@@ -219,7 +219,7 @@ Answer reference(WindowFunc func, const Values& v,
               [](double l, double r) { return std::fabs(l) > std::fabs(r); });
     for (const double d : x) sum += d * DOWN;
     const double k = mean ? static_cast<double>(n) : 1.0;
-    return near(sum / k, all / k * 1e-13 + 1e-320, DOWN, mean);
+    return near_answer(sum / k, all / k * 1e-13 + 1e-320, DOWN, mean);
 }
 
 void check_cell(const Series& got, std::size_t row, const Answer& want) {

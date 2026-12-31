@@ -28,9 +28,15 @@ constexpr std::size_t MIB = std::size_t{1} << 20;
 
 std::size_t live() { return memory::detail::Manager::get().root().live(); }
 
-// A sanitizer keeps its own operator new, so the bytes of simdjson do not show
-// in the pool.
-bool counts_simdjson() { return !instrumentation::active(); }
+// A sanitizer keeps its own operator new and Windows that of the C++ runtime,
+// so the bytes of simdjson do not show in the pool.
+bool counts_simdjson() {
+#ifdef _WIN32
+    return false;
+#else
+    return !instrumentation::active();
+#endif
+}
 
 // `taken` bytes are no more than `asked` with the round-up of large blocks, but
 // for a few pages, and no less than the bytes asked for.

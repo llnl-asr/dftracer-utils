@@ -9,7 +9,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #ifndef _WIN32
 #include <few_files.h>

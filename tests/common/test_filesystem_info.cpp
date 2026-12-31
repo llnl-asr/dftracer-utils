@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/scratch.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -8,10 +9,9 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <working_directory.h>
 
 #include <cstdint>
@@ -25,7 +25,8 @@ namespace {
 // Force a usable scratch root before anything caches it, so ScratchSession is
 // exercisable on any host (including macOS, where no mount root is writable).
 const int g_force_scratch = [] {
-    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+           1);
     return 0;
 }();
 }  // namespace
@@ -34,7 +35,8 @@ TEST_CASE("filesystem_kind classifies the root filesystem") {
     const common::FilesystemKind k = common::filesystem_kind("/");
     CHECK(k != common::FilesystemKind::Unknown);
     // A not-yet-created path resolves to its parent's filesystem.
-    CHECK(common::filesystem_kind("/tmp/does/not/exist/yet") !=
+    CHECK(common::filesystem_kind(dstd::fs::temp_directory() /
+                                  "does/not/exist/yet") !=
           common::FilesystemKind::Unknown);
 }
 
@@ -56,11 +58,12 @@ TEST_CASE("list_mounts reports the root mount") {
     REQUIRE_FALSE(mounts.empty());
     bool has_root = false;
     for (const auto& m : mounts)
-        if (m.mountpoint.str() == "/") has_root = true;
+        if (m.mountpoint == dftu_utils_test::root_directory()) has_root = true;
     CHECK(has_root);
 }
 
 TEST_CASE("only a mount that shares its locks proves a cluster flock") {
+#ifndef _WIN32  // the table names folders of Unix
     constexpr dstd::StringView TABLE =
         "srv:/z /early/nolock nfs rw,nolock 0 0\n"
         "rootfs / rootfs rw 0 0\n"
@@ -94,19 +97,22 @@ TEST_CASE("only a mount that shares its locks proves a cluster flock") {
         CHECK_FALSE(common::has_cluster_flock(hidden, mounts));
     }
     CHECK_FALSE(common::has_cluster_flock("/home", {}));
-    const dstd::Path here = dftu_utils_test::ok(dstd::fs::canonical("/tmp"));
+#endif
+    const dstd::Path here =
+        dftu_utils_test::ok(dstd::fs::canonical(dstd::fs::temp_directory()));
     CHECK(common::has_cluster_flock(here) ==
           common::is_local_filesystem(common::filesystem_kind(here)));
 }
 
 TEST_CASE("find_mountpoint returns a mounted ancestor") {
     const dstd::String mp(
-        common::find_mountpoint("/tmp/a/b/c/deep/path").str());
+        common::find_mountpoint(dstd::fs::temp_directory() / "a/b/c/deep/path")
+            .str());
     REQUIRE_FALSE(mp.empty());
     // The result must be a prefix of the queried path and a real directory.
     CHECK(dstd::fs::exists(mp).value());
     // A mount root maps to itself.
-    CHECK(common::find_mountpoint("/").str() == "/");
+    CHECK(common::find_mountpoint("/") == dftu_utils_test::root_directory());
 }
 
 TEST_CASE("a new folder in new folders is on the file system above them") {
@@ -130,8 +136,7 @@ TEST_CASE("a new folder in new folders is on the file system above them") {
 
     const auto folder = dftu_utils_test::make_temp_dir("dftu_mount");
     const dstd::Path link = folder.path() / "link";
-    dftu_utils_test::require_ok(dstd::fs::create_symlink(other, link),
-                                "create_symlink");
+    if (!dftu_utils_test::has_symlink(other, link)) return;
     CHECK(common::find_mountpoint(link / "dftu_none/a").str() == other);
 }
 
@@ -157,7 +162,8 @@ TEST_CASE("an off word for the scratch root turns scratch off") {
         CHECK_FALSE(session.valid());
         CHECK_FALSE(dstd::fs::exists(off).value());
     }
-    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+           1);
 }
 
 TEST_CASE("ScratchSession release keeps the directory") {
@@ -185,7 +191,8 @@ TEST_CASE("a scratch session removes what dead processes of this host left") {
     const dstd::StringView host = name.substr(0, at);
     const dstd::PathView mine = first.view().parent();
     const dstd::Path dead = mine / dstd::fmt<"{}_2147483646_0">(host);
-    const dstd::Path live = mine / dstd::fmt<"{}_{}_0">(host, ::getppid());
+    const dstd::Path live =
+        mine / dstd::fmt<"{}_{}_0">(host, dftu_utils_test::running_process());
     const dstd::Path other = mine / "index_otherhost_2147483646_0";
     for (const dstd::Path* left : {&dead, &live, &other})
         REQUIRE(dstd::fs::create_directories(*left / "sub").has_value());
@@ -193,7 +200,8 @@ TEST_CASE("a scratch session removes what dead processes of this host left") {
     CHECK_FALSE(dstd::fs::exists(dead).value());
     CHECK(dstd::fs::exists(live).value());
     CHECK(dstd::fs::exists(other).value());
-    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+           1);
 }
 
 TEST_CASE("a dead build leaves its space to one that needs it") {
@@ -210,7 +218,8 @@ TEST_CASE("a dead build leaves its space to one that needs it") {
     // More than any disk has free.
     CHECK_FALSE(common::ScratchSession(std::uint64_t{1} << 62).valid());
     CHECK_FALSE(dstd::fs::exists(dead).value());
-    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+           1);
 }
 
 TEST_CASE("a scratch session is of the process and folder that made it") {
@@ -221,6 +230,7 @@ TEST_CASE("a scratch session is of the process and folder that made it") {
     REQUIRE(session->valid());
     CHECK(session->dir().view().is_absolute());
     const dstd::Path made = session->dir();
+#ifndef _WIN32
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
@@ -232,10 +242,12 @@ TEST_CASE("a scratch session is of the process and folder that made it") {
     REQUIRE(::waitpid(pid, &status, 0) == pid);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+#endif
     CHECK(dstd::fs::exists(made).value());
     session.reset();
     CHECK_FALSE(dstd::fs::exists(made).value());
-    setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+           1);
 }
 
 TEST_CASE("should_stage honors the never override") {

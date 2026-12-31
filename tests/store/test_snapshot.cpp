@@ -36,7 +36,7 @@
 #include <store/test_support.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <array>
@@ -2049,6 +2049,7 @@ TEST_SUITE("index store snapshot") {
         check_text(*snapshot, spec, scope, "key-a", "a");
     }
 
+#ifndef _WIN32
     TEST_CASE("a file that lacks a descriptor is an error, a cut one a skip") {
         auto [dir, scope, spec] =
             snapshot_case("snapshot_few_files", "/traces/few.pfw");
@@ -2083,7 +2084,7 @@ TEST_SUITE("index store snapshot") {
             CAPTURE(with_summary);
             if (!with_summary) drop_summary(dir.path());
             int failures = 0;
-            for (rlim_t limit = 0; limit < 32; ++limit) {
+            for (std::uint64_t limit = 0; limit < 32; ++limit) {
                 CAPTURE(limit);
                 const dftu_utils_test::FewFiles few(limit);
                 const auto read = is_whole();
@@ -2099,6 +2100,7 @@ TEST_SUITE("index store snapshot") {
             CHECK(read.has_value());
         }
     }
+#endif
 
     TEST_CASE("scans follow the given scope order and fold across scopes") {
         dftu_utils_test::ScopedTestDir dir("snapshot_scopes");
@@ -2811,15 +2813,7 @@ TEST_SUITE("index store snapshot") {
         ScopedDefaultRuntime runtime(1);
         auto snapshot = open_snapshot(dir.path());
 
-        // A directory put in place of the snapshot's descriptor makes every
-        // read of the file fail with EISDIR, an error that is not a bad crc.
-        const int data_fd = descriptor_of(path);
-        REQUIRE(data_fd >= 0);
-        const int saved_fd = ::dup(data_fd);
-        REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(dir.path().c_str(), O_RDONLY);
-        REQUIRE(dir_fd >= 0);
-        REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
+        UnreadableFile no_reads(path);
 
         auto failed = snapshot->get(spec, scopes[0], key);
         CHECK_FALSE(failed.has_value());
@@ -2830,9 +2824,7 @@ TEST_SUITE("index store snapshot") {
         CHECK(snapshot->state(spec, scopes[2]) == ScopeState::Bad);
         CHECK(snapshot->read_stats().commits_verified == 0);
 
-        REQUIRE(::dup2(saved_fd, data_fd) == data_fd);
-        ::close(saved_fd);
-        ::close(dir_fd);
+        no_reads.restore();
         auto still = snapshot->get(spec, scopes[0], key);
         CHECK_FALSE(still.has_value());
         auto fresh = snapshot->get(spec, scopes[3], key);
@@ -2909,20 +2901,12 @@ TEST_SUITE("index store snapshot") {
         check_text(*snapshot, spec, both, both_key, value_of(0));
         CHECK(snapshot->read_stats().extents_read == 2);
 
-        const int data_fd = descriptor_of(copy_path);
-        REQUIRE(data_fd >= 0);
-        const int saved_fd = ::dup(data_fd);
-        REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(copy_dir.path().c_str(), O_RDONLY);
-        REQUIRE(dir_fd >= 0);
-        REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
+        UnreadableFile no_reads(copy_path);
         const dstd::String first_key = dstd::fmt<"b0-{}">(key_of(0));
         auto unreadable = snapshot->get(spec, both, view_of(first_key));
         REQUIRE_FALSE(unreadable.has_value());
         CHECK(unreadable.error().is(dstd::Condition::Io));
-        REQUIRE(::dup2(saved_fd, data_fd) == data_fd);
-        ::close(saved_fd);
-        ::close(dir_fd);
+        no_reads.restore();
         auto still = snapshot->get(spec, both, view_of(first_key));
         REQUIRE_FALSE(still.has_value());
         CHECK(still.error().is(dstd::Condition::Io));
@@ -3334,13 +3318,7 @@ TEST_SUITE("index store snapshot") {
         CHECK(snapshot->state(spec, late) == ScopeState::Bad);
         CHECK(snapshot->read_stats().commits_verified == 1);
 
-        const int data_fd = descriptor_of(copy_path);
-        REQUIRE(data_fd >= 0);
-        const int saved_fd = ::dup(data_fd);
-        REQUIRE(saved_fd >= 0);
-        const int dir_fd = ::open(copy_dir.path().c_str(), O_RDONLY);
-        REQUIRE(dir_fd >= 0);
-        REQUIRE(::dup2(dir_fd, data_fd) == data_fd);
+        UnreadableFile no_reads(copy_path);
 
         const dstd::String key_text = "b0-key-0000";
         check_missing(*snapshot, spec, both, key_text);
@@ -3350,9 +3328,7 @@ TEST_SUITE("index store snapshot") {
         CHECK_FALSE(cursor.error().has_value());
         CHECK(snapshot->state(spec, both) == ScopeState::Bad);
 
-        REQUIRE(::dup2(saved_fd, data_fd) == data_fd);
-        ::close(saved_fd);
-        ::close(dir_fd);
+        no_reads.restore();
     }
 
     TEST_CASE("a cut past a run drops the extents it leaves behind") {

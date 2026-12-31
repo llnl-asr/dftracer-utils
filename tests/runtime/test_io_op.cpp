@@ -34,10 +34,9 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #ifdef __linux__
 #include <sys/epoll.h>
@@ -48,7 +47,6 @@
 #include <cerrno>
 #include <chrono>
 #include <coroutine>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>

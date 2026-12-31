@@ -78,9 +78,9 @@ using agg_events::check_pid_spans;
 using agg_events::Ev;
 using agg_events::file_hash_for;
 using agg_events::has_transfer_name;
+using agg_events::is_near;
 using agg_events::is_transfer;
 using agg_events::lower;
-using agg_events::near;
 using agg_events::next;
 using agg_events::set_kind;
 
@@ -244,8 +244,8 @@ void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
     CHECK(a.min == b.min);
     CHECK(a.max == b.max);
     agg_events::check_central_moments(a, b, MOMENT_TOL);
-    CHECK(near(a.moment_mean(), b.moment_mean(),
-               std::max(std::abs(a.moment_mean()), 1.0), MOMENT_TOL));
+    CHECK(is_near(a.moment_mean(), b.moment_mean(),
+                  std::max(std::abs(a.moment_mean()), 1.0), MOMENT_TOL));
 }
 
 using quantile_reference::exact_rule;
@@ -546,8 +546,8 @@ void check_same_stat(const dataframe::FieldStat& a,
     INFO("field: ", what);
     REQUIRE(a.n == b.n);
     if (a.n == 0) return;
-    CHECK(near(a.sum, b.sum, std::max(std::abs(a.sum), std::abs(b.sum)),
-               MOMENT_TOL));
+    CHECK(is_near(a.sum, b.sum, std::max(std::abs(a.sum), std::abs(b.sum)),
+                  MOMENT_TOL));
     CHECK(a.min == b.min);
     CHECK(a.max == b.max);
     agg_events::check_central_moments(a, b, MOMENT_TOL);

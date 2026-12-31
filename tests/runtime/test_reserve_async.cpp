@@ -24,7 +24,7 @@
 #include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_runtime.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -1011,6 +1011,14 @@ void warm_waits(Runtime& rt, memory::Pool& pool) {
     dftu_utils_test::ok(
         rt.submit(wait_at_cap(&pool, MIB, nullptr, &warm)).get());
     CHECK(warm.status.load() == memory::Status::Ok);
+    // The timer thread gives its credit back at its first look for a waiter,
+    // which would be room that the wait gets.
+    std::atomic<bool> gave{false};
+    rt.executor()->timers()->register_timeout(0ms, [&] {
+        memory::detail::return_thread_credit();
+        gave.store(true, std::memory_order_release);
+    });
+    REQUIRE(until([&] { return gave.load(std::memory_order_acquire); }));
 }
 
 CoroTask<void> on_worker(dstd::Function<void()> step) {

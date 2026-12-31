@@ -4,7 +4,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <doctest/doctest.h>
-#include <no_core_dump.h>
+#include <unix_process.h>
 
 using namespace dftracer::utils;
 
@@ -41,7 +41,7 @@ TEST_CASE("fatal without a detail writes no empty part") {
 
 int main(int argc, char** argv) {
     if (argc == 3 && dstd::StringView(argv[1]) == "die") {
-        no_core_dump::disable();
+        unix_process::default_abort();
         dstd::fatal("test", argv[2]);
     }
     g_program = argv[0];

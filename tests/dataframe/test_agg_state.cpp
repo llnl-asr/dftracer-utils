@@ -18,6 +18,7 @@
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/base64.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
@@ -27,6 +28,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
 #include <doctest/doctest.h>
+#include <grown_room.h>
 #include <memory/fresh_process.h>
 #include <span_list.h>
 #include <task_result.h>
@@ -5517,7 +5519,7 @@ TEST_CASE("a merge of two full groups leaves room for their next value") {
 
 #if DFTRACER_UTILS_TEST_PROBES
 TEST_CASE("the price of a fold covers a state that grows or changes its form") {
-    constexpr std::int64_t GROUPS = 1 << 16;
+    constexpr std::int64_t GROUPS = dftu_utils_test::grown_room(1 << 16);
     dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(GROUPS));
     std::iota(ints.begin(), ints.end(), std::int64_t{0});
     dstd::Vector<double> floats(ints.begin(), ints.end());
@@ -6038,11 +6040,12 @@ TEST_CASE("only the arrays that are full grow") {
     const auto growth = [&](std::size_t fresh) {
         return growth_of(*at.states[0], at.bytes, fresh);
     };
-    constexpr std::int64_t FULL = 1 << 16;
+    constexpr std::int64_t FULL = dftu_utils_test::grown_room(1 << 16);
     fold(0, FULL);
-    CHECK(growth(1) > at.bytes.held);
+    CHECK(growth(1) >
+          at.bytes.held / (dftu_utils_test::VECTORS_DOUBLE ? 1 : 2));
     CHECK(growth(0) == 0);
-    // All have twice the room now.
+    // All have more room now.
     fold(FULL, 1);
     CHECK(growth(1) == 0);
     // The buckets of the keys are full before the arrays are.
@@ -6050,7 +6053,7 @@ TEST_CASE("only the arrays that are full grow") {
     const auto most = static_cast<std::int64_t>(
         static_cast<double>(buckets.bucket_count()) *
         static_cast<double>(buckets.max_load_factor()));
-    REQUIRE(most < 2 * FULL);
+    REQUIRE(most < DFTRACER_UTILS_NEXT_CAPACITY(FULL));
     fold(FULL + 1, most - FULL - 1);
     CHECK(growth(1) > 0);
     CHECK(growth(1) < at.bytes.held / 2);
@@ -6207,7 +6210,7 @@ TEST_CASE("one wrap more than the table of wraps holds has a price") {
 }
 
 TEST_CASE("a state grows no more than the groups that can still come") {
-    constexpr std::int64_t FULL = 1 << 14;
+    constexpr std::int64_t FULL = dftu_utils_test::grown_room(1 << 14);
     constexpr std::int64_t FRESH = 100;
     dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(FULL + FRESH));
     std::iota(ints.begin(), ints.end(), std::int64_t{0});

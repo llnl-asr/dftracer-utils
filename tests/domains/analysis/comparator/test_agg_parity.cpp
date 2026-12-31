@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <doctest/doctest.h>
 #include <simdjson.h>
 #include <span_list.h>
@@ -598,7 +599,9 @@ dstd::String replace_all(dstd::String s, dstd::StringView from,
 // The scratch directory name and the wall-clock time differ on every run, so
 // both are fixed to constants.
 dstd::String normalize_report(dstd::String text) {
-    text = replace_all(std::move(text), fixtures().root.path().str(), "<DIR>");
+    const dstd::String root =
+        dstd::fmt<"{}{}">(fixtures().root.path().str(), dstd::PATH_SEPARATOR);
+    text = replace_all(std::move(text), json::fmt<"{}">(root), "<DIR>/");
     const dstd::StringView tag = "\"execution_time_ms\":";
     for (auto p = text.find(tag); p != dstd::String::npos;
          p = text.find(tag, p + 1)) {

@@ -499,13 +499,11 @@ TEST_CASE("UnboundedChannel never refuses and ends after the last producer") {
 }
 
 TEST_CASE("channel zero capacity child" * doctest::skip()) {
-    fresh_process::announce();
+    fresh_process::announce_abort();
     Channel<int> channel(0);
 }
 
 TEST_CASE("Channel with capacity 0 aborts with a message") {
     auto result = fresh_process::run("channel zero capacity child");
-    CHECK(result.announced);
-    CHECK(WIFSIGNALED(result.status));
-    CHECK(result.output.find("at least 1") != result.output.npos);
+    CHECK(result.aborted_with("at least 1"));
 }

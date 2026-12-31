@@ -26,9 +26,14 @@
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
-#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <unix_process.h>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -178,18 +183,64 @@ inline auto add_ns(engine::Writer& writer, const NamespaceSpec& spec) {
     return id;
 }
 
-inline int descriptor_of(dstd::CStringView path) {
-    struct stat file_stat{};
-    if (::stat(path.c_str(), &file_stat) != 0) return -1;
-    for (int fd = 0; fd < 4096; ++fd) {
-        struct stat fd_stat{};
-        if (::fstat(fd, &fd_stat) == 0 && fd_stat.st_dev == file_stat.st_dev &&
-            fd_stat.st_ino == file_stat.st_ino) {
-            return fd;
-        }
+/// While it lives, every read of the file at `path` through a handle that is
+/// open fails with an error that is not a bad crc.
+class UnreadableFile {
+   public:
+#ifdef _WIN32
+    explicit UnreadableFile(dstd::PathView path)
+        : file_(dftu_utils_test::ok(dstd::File::open(path, {}))) {
+        // Windows refuses a read of bytes that another handle has locked.
+        OVERLAPPED from_start{};
+        REQUIRE(::LockFileEx(reinterpret_cast<HANDLE>(file_.native_handle()),
+                             LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD,
+                             &from_start) != 0);
     }
-    return -1;
-}
+    void restore() { file_.close().discard(); }
+
+   private:
+    dstd::File file_;
+#else
+    explicit UnreadableFile(dstd::PathView path) : fd_(open_as(path)) {
+        REQUIRE(fd_ >= 0);
+        saved_ = ::dup(fd_);
+        REQUIRE(saved_ >= 0);
+        // A read of a folder fails with EISDIR.
+        const int folder = ::open("/", O_RDONLY);
+        REQUIRE(folder >= 0);
+        REQUIRE(::dup2(folder, fd_) == fd_);
+        ::close(folder);
+    }
+    ~UnreadableFile() { restore(); }
+    UnreadableFile(const UnreadableFile&) = delete;
+    UnreadableFile& operator=(const UnreadableFile&) = delete;
+
+    void restore() {
+        if (saved_ < 0) return;
+        CHECK(::dup2(saved_, fd_) == fd_);
+        ::close(saved_);
+        saved_ = -1;
+    }
+
+   private:
+    static int open_as(dstd::PathView path) {
+        struct stat file_stat{};
+        if (::stat(dstd::Path(path).c_str(), &file_stat) != 0) return -1;
+        for (int fd = 0; fd < 4096; ++fd) {
+            struct stat fd_stat{};
+            if (::fstat(fd, &fd_stat) == 0 &&
+                fd_stat.st_dev == file_stat.st_dev &&
+                fd_stat.st_ino == file_stat.st_ino) {
+                return fd;
+            }
+        }
+        return -1;
+    }
+
+    int fd_;
+    int saved_ = -1;
+#endif
+};
 
 inline void commit_ok(engine::Writer& writer, Batch&& batch) {
     REQUIRE(writer.commit(std::move(batch)).has_value());

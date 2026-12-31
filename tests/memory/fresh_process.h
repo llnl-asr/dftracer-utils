@@ -3,8 +3,10 @@
 #define DFTRACER_UTILS_TESTS_MEMORY_FRESH_PROCESS_H
 
 #include <dftracer/utils/dstd/clock.h>
-#include <memory/unix_process.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <unix_process.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -12,16 +14,23 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <poll.h>
 #endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#endif
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+extern char** environ;
 #endif
 
 namespace fresh_process {
@@ -87,7 +96,7 @@ inline void announce() {
 /// Like announce(), for a case that ends in abort().
 inline void announce_abort() {
     announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
 }
 
 #if defined(__EMSCRIPTEN__) || defined(_WIN32)
@@ -155,102 +164,196 @@ inline Result run(std::string_view test_case, int timeout_ms = 0) {
     return result;
 }
 
+/// As below, but it has ended when the constructor returns.
+class Process {
+   public:
+    explicit Process(std::string_view test_case, int timeout_ms = 0)
+        : result_(run(test_case, timeout_ms)) {}
+    Result wait() { return std::move(result_); }
+
+   private:
+    Result result_;
+};
+
 #elif defined(_WIN32)
 
 /// As below, with the announced byte in the standard error.
-inline Result run(std::string_view test_case, int timeout_ms = 0) {
-    std::string args = "\"--test-case=";
-    args.append(test_case).append("\" --no-skip");
-    ::setenv("DFTRACER_UTILS_FRESH_PROCESS_FD", "2", 1);
-    Result result;
-    result.status = memory_test::run_self(
-        args, static_cast<unsigned>(timeout_ms), &result.output);
-    take_announced(result);
-    return result;
-}
+class Process {
+   public:
+    explicit Process(std::string_view test_case, int timeout_ms = 0)
+        : timeout_ms_(timeout_ms),
+          started_(dftracer::utils::dstd::steady_now()) {
+        const std::string filter =
+            std::string("--test-case=").append(test_case);
+        const std::string_view args[] = {filter, "--no-skip"};
+        ::setenv("DFTRACER_UTILS_FRESH_PROCESS_FD", "2", 1);
+        program_.start(dftracer::utils::dstd::internal::program_path(), args,
+                       unix_process::Stream::Ours,
+                       unix_process::Stream::Captured);
+        ::unsetenv("DFTRACER_UTILS_FRESH_PROCESS_FD");
+    }
+
+    Result wait() {
+        const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+            dftracer::utils::dstd::steady_now() - started_);
+        // 0 is no limit.
+        const auto left = std::max<std::int64_t>(timeout_ms_ - used.count(), 1);
+        Result result;
+        result.status = program_.wait(
+            timeout_ms_ > 0 ? static_cast<unsigned>(left) : 0, &result.output);
+        take_announced(result);
+        return result;
+    }
+
+   private:
+    unix_process::CapturedProgram program_;
+    int timeout_ms_;
+    decltype(dftracer::utils::dstd::steady_now()) started_;
+};
 
 #else
 
-/// Runs one test case of this binary that is skipped by default in a new
-/// process, so it starts with no heap, cache or thread state from the tests
-/// that ran before it.
-inline Result run(std::string_view test_case, int timeout_ms = 0) {
-    std::string self = self_path();
-    std::string filter = "--test-case=";
-    filter.append(test_case);
-    int fds[2];
-    int err[2];
-    Result result;
-    if (::pipe(fds) != 0) return result;
-    if (::pipe(err) != 0) {
-        ::close(fds[0]);
-        ::close(fds[1]);
+/// One test case of this binary that is skipped by default, in a new process,
+/// so it starts with no heap, cache or thread state from the tests that ran
+/// before it. An object that ends before wait() kills it.
+class Process {
+   public:
+    /// A process that runs longer than @p timeout_ms, when not 0, is killed.
+    explicit Process(std::string_view test_case, int timeout_ms = 0)
+        : has_limit_(timeout_ms > 0),
+          deadline_(dftracer::utils::dstd::steady_now() +
+                    std::chrono::milliseconds(timeout_ms)) {
+        constexpr std::string_view FD_ENV = "DFTRACER_UTILS_FRESH_PROCESS_FD=";
+        int announced[2];
+        int err[2];
+        if (!make_pipe(announced)) return;
+        announced_ = announced[0];
+        if (!make_pipe(err)) {
+            ::close(announced[1]);
+            return;
+        }
+        err_ = err[0];
+        // The child of a process with threads may not allocate.
+        std::string self = self_path();
+        std::string filter = std::string("--test-case=").append(test_case);
+        std::string no_skip = "--no-skip";
+        std::string fd =
+            std::string(FD_ENV).append(std::to_string(announced[1]));
+        char* const args[] = {self.data(), filter.data(), no_skip.data(),
+                              nullptr};
+        std::vector<char*> env;
+        for (char** entry = environ; *entry != nullptr; ++entry)
+            if (!std::string_view(*entry).starts_with(FD_ENV))
+                env.push_back(*entry);
+        env.push_back(fd.data());
+        env.push_back(nullptr);
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            no_core_dump::disable();
+            ::dup2(err[1], STDERR_FILENO);
+            ::fcntl(announced[1], F_SETFD, 0);
+            ::execve(self.c_str(), args, env.data());
+            ::_exit(127);
+        }
+        ::close(announced[1]);
+        ::close(err[1]);
+    }
+    Process(Process&& other) noexcept
+        : pid_(std::exchange(other.pid_, -1)),
+          announced_(std::exchange(other.announced_, -1)),
+          err_(std::exchange(other.err_, -1)),
+          has_limit_(other.has_limit_),
+          deadline_(other.deadline_) {}
+    Process& operator=(Process&&) = delete;
+    ~Process() {
+        if (pid_ > 0) {
+            ::kill(pid_, SIGKILL);
+            reap(0);
+        }
+        if (announced_ >= 0) ::close(announced_);
+        if (err_ >= 0) ::close(err_);
+    }
+
+    Result wait() {
+        Result result;
+        if (pid_ <= 0) {
+            result.status = -1;
+            return result;
+        }
+        // The limit bounds the read as well as the wait, so a hung child that
+        // keeps its stderr open fails the test instead of hanging it.
+        const bool is_late = !read_output(result.output);
+        std::fputs(result.output.c_str(), stderr);
+        dftracer::utils::dstd::Optional<int> status;
+        if (!is_late && has_limit_)
+            while (!(status = reap(WNOHANG)) && left_ms() > 0) ::usleep(10000);
+        if (!status && has_limit_) ::kill(pid_, SIGKILL);
+        if (!status) status = reap(0);
+        result.status = *status;
+        pid_ = -1;
+        char byte = 0;
+        result.announced = ::read(announced_, &byte, 1) == 1;
         return result;
     }
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        no_core_dump::disable();
-        ::close(fds[0]);
-        ::close(err[0]);
-        ::dup2(err[1], STDERR_FILENO);
-        ::close(err[1]);
-        ::setenv("DFTRACER_UTILS_FRESH_PROCESS_FD",
-                 std::to_string(fds[1]).c_str(), 1);
-        ::execl(self.c_str(), self.c_str(), filter.c_str(), "--no-skip",
-                static_cast<char*>(nullptr));
-        ::_exit(127);
-    }
-    ::close(fds[1]);
-    ::close(err[1]);
-    // A timeout bounds the read as well as the wait, so a hung child that
-    // keeps its stderr open fails the test instead of hanging it.
-    const auto deadline = dftracer::utils::dstd::steady_now() +
-                          std::chrono::milliseconds(timeout_ms);
-    bool timed_out = false;
-    char chunk[512];
-    for (;;) {
-        int wait_ms = -1;
-        if (timeout_ms > 0) {
-            const auto left =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - dftracer::utils::dstd::steady_now());
-            if (left.count() <= 0) {
-                timed_out = true;
-                break;
-            }
-            wait_ms = static_cast<int>(left.count());
-        }
-        pollfd pfd{err[0], POLLIN, 0};
-        const int ready = ::poll(&pfd, 1, wait_ms);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready == 0) {
-            timed_out = true;
-            break;
-        }
-        const ssize_t got = ::read(err[0], chunk, sizeof(chunk));
-        if (got <= 0) break;
-        result.output.append(chunk, static_cast<std::size_t>(got));
-    }
-    ::close(err[0]);
-    std::fputs(result.output.c_str(), stderr);
-    while (!timed_out && timeout_ms > 0 &&
-           ::waitpid(pid, &result.status, WNOHANG) == 0) {
-        if (dftracer::utils::dstd::steady_now() >= deadline) {
-            timed_out = true;
-            break;
-        }
-        ::usleep(10000);
-    }
-    if (timed_out || timeout_ms <= 0) {
-        if (timed_out) ::kill(pid, SIGKILL);
-        ::waitpid(pid, &result.status, 0);
-    }
-    char byte = 0;
-    result.announced = ::read(fds[0], &byte, 1) == 1;
-    ::close(fds[0]);
-    return result;
-}
 
+   private:
+    /// A pipe that no other program inherits.
+    static bool make_pipe(int* ends) {
+        if (::pipe(ends) != 0) return false;
+        ::fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+        return true;
+    }
+
+    /// The wait status, -1 when the call fails, or nothing while the process
+    /// runs and @p flags has WNOHANG.
+    dftracer::utils::dstd::Optional<int> reap(int flags) const {
+        int status = 0;
+        pid_t got = 0;
+        do got = ::waitpid(pid_, &status, flags);
+        while (got < 0 && errno == EINTR);
+        if (got == 0) return {};
+        return got == pid_ ? status : -1;
+    }
+
+    int left_ms() const {
+        return static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline_ - dftracer::utils::dstd::steady_now())
+                .count());
+    }
+
+    /// False when the time is over before the end of the output.
+    bool read_output(std::string& output) const {
+        char chunk[512];
+        for (;;) {
+            const int wait_ms = has_limit_ ? left_ms() : -1;
+            if (has_limit_ && wait_ms <= 0) return false;
+            pollfd ready{err_, POLLIN, 0};
+            const int count = ::poll(&ready, 1, wait_ms);
+            if (count < 0 && errno == EINTR) continue;
+            if (count == 0) return false;
+            const ssize_t got = ::read(err_, chunk, sizeof(chunk));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return true;
+            output.append(chunk, static_cast<std::size_t>(got));
+        }
+    }
+
+    pid_t pid_ = -1;
+    int announced_ = -1;
+    int err_ = -1;
+    bool has_limit_;
+    decltype(dftracer::utils::dstd::steady_now()) deadline_;
+};
+
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+/// Runs one skipped test case of this binary in a new process to its end.
+inline Result run(std::string_view test_case, int timeout_ms = 0) {
+    return Process(test_case, timeout_ms).wait();
+}
 #endif
 
 }  // namespace fresh_process

@@ -1615,10 +1615,10 @@ TEST_CASE("window - frame_sum of uint64 values past 2^63 slides exactly") {
 }
 
 TEST_CASE("window - delta is exact for any pair of 64-bit cells") {
-    const DataFrame near =
+    const DataFrame nearby =
         make3u(span_of<std::int64_t>({1, 1}), span_of<std::int64_t>({1, 2}),
                span_of<std::uint64_t>({BIG + 5, BIG}));
-    CHECK(dbls(win_po(near, {spec(WindowFunc::Delta, "v", "d")}), "d") ==
+    CHECK(dbls(win_po(nearby, {spec(WindowFunc::Delta, "v", "d")}), "d") ==
           Vals{dstd::nullopt, -5.0});
     // A difference past int64 is exact in 128 bits and rounded once into the
     // Float64 the column's difference type gives, so it never overflows.
@@ -3508,6 +3508,7 @@ struct ManyResults {
 
 }  // namespace
 
+#ifndef _WIN32
 TEST_CASE("window - small results of a large partition open no file") {
     const std::int64_t n = 4'000;
     const DataFrame df = one_partition(n);
@@ -3532,6 +3533,7 @@ TEST_CASE("window - small results of a large partition open no file") {
     CHECK(last.data<std::int64_t>()[0] == want);
     CHECK(last.data<std::int64_t>()[n - 1] == want);
 }
+#endif
 
 TEST_CASE("window - the smallest offset of nth_value gives nulls from disk") {
     const dftu_window_spec specs[] = {
@@ -3649,6 +3651,7 @@ TEST_CASE("window - ranks with no order key come from disk") {
     check_lazy(df, "", specs, 64 << 10, 1);
 }
 
+#ifndef _WIN32
 TEST_CASE("window - hundreds of results on disk open a few files") {
     // The results are too large to stay in memory.
     const std::int64_t n = instrumentation::active() ? 6'000 : 12'000;
@@ -3689,6 +3692,7 @@ TEST_CASE("window - hundreds of results on disk open a few files") {
     }
     check(wide, ManyResults(own, own.size()));
 }
+#endif
 
 TEST_CASE("window - hundreds of results share one allowance of memory") {
     // Each result of the small input alone could stay in memory. Those of the

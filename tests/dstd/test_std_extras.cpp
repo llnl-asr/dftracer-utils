@@ -12,8 +12,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
-#include <pthread.h>
 #include <testing_utilities.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -55,6 +55,19 @@ struct Derived : Base, Other {
     char payload[200] = {};
 };
 
+#if defined(_WIN32)
+void name_of_this_thread(char* out, int size) {
+    wchar_t* name = nullptr;
+    REQUIRE(SUCCEEDED(::GetThreadDescription(::GetCurrentThread(), &name)));
+    ::WideCharToMultiByte(CP_UTF8, 0, name, -1, out, size, nullptr, nullptr);
+    ::LocalFree(name);
+}
+#elif !defined(__EMSCRIPTEN__)
+void name_of_this_thread(char* out, std::size_t size) {
+    pthread_getname_np(pthread_self(), out, size);
+}
+#endif
+
 }  // namespace
 
 TEST_CASE("Thread runs its body, joins in its destructor and sets its name") {
@@ -65,7 +78,7 @@ TEST_CASE("Thread runs its body, joins in its destructor and sets its name") {
             [&] {
                 ran.fetch_add(1);
 #if !defined(__EMSCRIPTEN__)  // which sets a name but cannot read it
-                pthread_getname_np(pthread_self(), seen, sizeof seen);
+                name_of_this_thread(seen, sizeof seen);
 #endif
             },
             "dftu-test-thread-long-name");
@@ -232,7 +245,12 @@ TEST_CASE("Thread takes a stack size at start") {
     std::size_t got = 0;
     dstd::Thread t(
         [&] {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+            ULONG_PTR low = 0;
+            ULONG_PTR high = 0;
+            ::GetCurrentThreadStackLimits(&low, &high);
+            got = high - low;
+#elif defined(__APPLE__)
             got = pthread_get_stacksize_np(pthread_self());
 #else
             pthread_attr_t attr;

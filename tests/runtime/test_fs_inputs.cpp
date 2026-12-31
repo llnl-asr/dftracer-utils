@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <initializer_list>
@@ -72,12 +72,12 @@ struct Tree {
             const dstd::String from((base / "a.pfw.gz").str());
             const dstd::String to((base / "hard.pfw.gz").str());
             REQUIRE(::link(from.c_str(), to.c_str()) == 0);
-            REQUIRE(dstd::fs::create_symlink(dstd::PathView("sub"),
-                                             (base / "link").view())
-                        .has_value());
-            REQUIRE(dstd::fs::create_symlink(dstd::PathView("a.pfw.gz"),
-                                             (base / "alias.pfw.gz").view())
-                        .has_value());
+            if (!dftu_utils_test::has_symlink(dstd::PathView("sub"),
+                                              base / "link"))
+                return;
+            if (!dftu_utils_test::has_symlink(dstd::PathView("a.pfw.gz"),
+                                              base / "alias.pfw.gz"))
+                return;
         }
         root = base;
     }
@@ -92,7 +92,7 @@ struct Tree {
             dstd::StringView v = f.path.str();
             if (v.size() > root.str().size() && v.starts_with(root.str()))
                 v.remove_prefix(root.str().size() + 1);
-            out.push_back(dstd::String(v));
+            out.push_back(dftu_utils_test::with_slashes(v));
         }
         return out;
     }
@@ -350,6 +350,7 @@ TEST_CASE("an existing file whose name has a wildcard is taken literally") {
     CHECK(t.expand_rel({"x[1]*"}) == names({"x1.pfw.gz"}));
 }
 
+#ifndef _WIN32
 TEST_CASE("a lack of open files at the first of two globs is an error") {
     Tree t;
     const dstd::Vector<dstd::Path> in{t.at("*.pfw.gz"), t.at("sub/*.pfw.gz")};
@@ -366,6 +367,7 @@ TEST_CASE("a lack of open files at the first of two globs is an error") {
         }))));
     CHECK(dstd::is_out_of_resources(*failure));
 }
+#endif
 
 TEST_CASE("a glob that matches nothing adds nothing and is not missing") {
     Tree t;

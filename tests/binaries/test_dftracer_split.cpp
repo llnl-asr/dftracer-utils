@@ -10,9 +10,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <span_list.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <cstdlib>
@@ -334,7 +333,7 @@ TEST_SUITE("DFTracerSplit") {
         SplitCase c(200);
         if (!c.is_ready()) return;
         const auto link = c.env.dir() / "link";
-        REQUIRE(::symlink(c.in().c_str(), link.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(c.in(), link)) return;
         const auto out = link / "chunks";
         const auto split = [&] {
             return dftu_utils_test::run_tool(

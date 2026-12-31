@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -90,8 +91,9 @@ FakeIndex make_fake_index(dstd::StringView stem) {
     auto dir = dftu_utils_test::make_unique_test_path(dstd::String("kinds_") +
                                                       dstd::String(stem));
     REQUIRE(dstd::fs::create_directories(dir).has_value());
-    return {dstd::String("/fake/") + dstd::String(stem) + ".pfw.gz",
-            (dir / ".dftindex")};
+    const dstd::Path trace = dftu_utils_test::native_path(
+        dftu_utils_test::root_directory(), dstd::fmt<"fake/{}.pfw.gz">(stem));
+    return {dstd::String(trace.str()), (dir / ".dftindex")};
 }
 
 template <class Fill>
@@ -150,7 +152,8 @@ TEST_SUITE("index kinds") {
     TEST_CASE("each kind answers only the leaves it can") {
         auto dir = dftu_utils_test::make_unique_test_path("kinds_conditions");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String trace = "/fake/kinds.pfw.gz";
+        const dstd::Path trace = dftu_utils_test::native_path(
+            dftu_utils_test::root_directory(), "fake/kinds.pfw.gz");
         const auto index = build_index(dstd::String(dir.str()), trace);
 
         using Chunks = dstd::Vector<std::uint64_t>;
@@ -302,7 +305,8 @@ TEST_SUITE("index kinds") {
     TEST_CASE("a ts bound that is not an integer is no error") {
         auto dir = dftu_utils_test::make_unique_test_path("kinds_bad_ts");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String trace = "/fake/bad_ts.pfw.gz";
+        const dstd::Path trace = dftu_utils_test::native_path(
+            dftu_utils_test::root_directory(), "fake/bad_ts.pfw.gz");
         const auto index = build_index(dstd::String(dir.str()), trace);
 
         for (const char* text :

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <coro/failing.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
-#include <no_core_dump.h>
-#include <sys/wait.h>
 #include <task_result.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -20,15 +19,11 @@ namespace {
 
 template <typename Body>
 int run_in_child(Body body) {
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        no_core_dump::disable();
+    return dftu_utils_test::status_in_child([&] {
+        unix_process::default_abort();
         body();
-        ::_exit(0);
-    }
-    int status = -1;
-    ::waitpid(pid, &status, 0);
-    return status;
+        return 0;
+    });
 }
 
 }  // namespace

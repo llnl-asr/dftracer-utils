@@ -241,6 +241,8 @@ struct SpillFakes {
     int (*step)(SpillStep step, dstd::PathView dir) = nullptr;
 };
 inline std::atomic<const SpillFakes*> g_spill_fakes{nullptr};
+/// Makes @ref SpillFile::many keep the names on each system.
+inline std::atomic<bool> g_keep_spill_names{false};
 #endif
 
 /// A writable local directory that can hold spill files, with its free bytes.

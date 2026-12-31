@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -26,11 +27,10 @@
 #include <generator_ok.h>
 #include <index_test_helpers.h>
 #include <instrumentation.h>
-#include <sys/resource.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -638,13 +638,7 @@ TEST_SUITE("Truncated") {
                 Indexer::open({dstd::String(dstd::StringView(cut))},
                               with_runtime(rt)))
                 .build());
-        rusage ru{};
-        getrusage(RUSAGE_SELF, &ru);
-#if defined(__APPLE__)
-        const auto peak = static_cast<std::uint64_t>(ru.ru_maxrss);
-#else
-        const auto peak = static_cast<std::uint64_t>(ru.ru_maxrss) * 1024;
-#endif
+        const auto peak = dstd::internal::peak_memory_bytes();
         if (!instrumentation::active()) CHECK(peak < (std::uint64_t{1} << 30));
         const auto got = indexed(cut);
         CHECK(got.lines == zlib_prefix(cut).lines);

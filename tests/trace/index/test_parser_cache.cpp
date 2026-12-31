@@ -12,8 +12,7 @@
 #include <dftracer/utils/trace/index/file_charge.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cstdint>
@@ -58,6 +57,7 @@ bool child_found(void (*body)()) {
 }  // namespace
 
 TEST_SUITE("ParserCache") {
+#ifndef _WIN32
     // First in the file: a process adds the shutdown hook once. The thread
     // that adds it is not in a child forked meanwhile, so the child adds its
     // own before it keeps a parser.
@@ -81,6 +81,7 @@ TEST_SUITE("ParserCache") {
             if (found) ::_exit(FOUND);
         }));
     }
+#endif
 
     TEST_CASE("a parser counts in the build whose lease holds it") {
         trim_idle_parsers();
@@ -179,6 +180,7 @@ TEST_SUITE("ParserCache") {
         CHECK(idle_parser_bytes() == 0);
     }
 
+#ifndef _WIN32
     // The threads that hold the leases are not in the child.
     TEST_CASE("a forked child has no parser in use and a right count") {
         trim_idle_parsers();
@@ -282,6 +284,7 @@ TEST_SUITE("ParserCache") {
             CHECK(idle_parser_bytes() == 0);
         }
     }
+#endif
 
     // Runs in a child, since a process shuts down once.
     TEST_CASE("the shutdown frees the idle parsers and keeps none after it") {

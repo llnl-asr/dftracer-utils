@@ -794,8 +794,9 @@ TEST_SUITE("vec") {
         CHECK_FALSE(d64.dt_time().valid());
         CHECK_FALSE(Series::flat_i64(ms64, 2).dt_date().valid());
         // A day outside Int32 is an error, not a wrap.
-        const std::int64_t far[1] = {std::numeric_limits<std::int64_t>::max()};
-        Series big = Series::flat(TypeId::Int64, far, 1);
+        const std::int64_t far_off[1] = {
+            std::numeric_limits<std::int64_t>::max()};
+        Series big = Series::flat(TypeId::Int64, far_off, 1);
         big.handle()->type = TypeId::Timestamp;
         big.handle()->set_time_unit(TimeUnit::Second);
         CHECK_FALSE(big.dt_date().valid());

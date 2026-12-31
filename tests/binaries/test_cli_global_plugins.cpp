@@ -108,7 +108,7 @@ TEST_CASE("a plugin path that does not load stops the tool and is named") {
 TEST_CASE("the same path twice, and empty items, load once") {
     Folder folder;
     const dstd::String plugin = chunked_plugin();
-    const dstd::String list = plugin + "::" + plugin;
+    const dstd::String list = dftu_utils_test::path_list({plugin, "", plugin});
     ::setenv(PLUGINS_ENV, list.c_str(), 1);
     int code = -1;
     const dstd::String output = run_index(folder, code);

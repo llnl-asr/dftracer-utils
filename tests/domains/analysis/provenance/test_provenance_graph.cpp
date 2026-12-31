@@ -116,7 +116,7 @@ TEST_CASE("a constant query that does not parse ends the process") {
 }
 
 TEST_CASE("constant query fatal scenario" * doctest::skip()) {
-    fresh_process::announce();
+    fresh_process::announce_abort();
     constant_query("cat ==");
 }
 

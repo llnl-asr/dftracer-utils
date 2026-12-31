@@ -10,14 +10,13 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <instrumentation.h>
 #include <simdjson.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -45,11 +44,21 @@ dstd::Path generate_pfw_gz(dftu_utils_test::TestEnvironment& env,
     dstd::Path out_dir =
         env.dir() / (dstd::String("gen_") + dstd::to_string(id));
     // Generate a tiny trace: 1 rank, 1 epoch, 2 steps
-    dstd::String cmd = gen + " -o '" + dftu_utils_test::cli_arg(out_dir) +
-                       "' --num-processes 1 --num-epochs 1 --steps-per-epoch 2 "
-                       "--num-train-files 1"
-                       " --num-val-files 1 --seed 42 2>/dev/null";
-    if (std::system(cmd.c_str()) != 0) return {};
+    const dstd::String args[] = {"-o",
+                                 dftu_utils_test::cli_arg(out_dir),
+                                 "--num-processes",
+                                 "1",
+                                 "--num-epochs",
+                                 "1",
+                                 "--steps-per-epoch",
+                                 "2",
+                                 "--num-train-files",
+                                 "1",
+                                 "--num-val-files",
+                                 "1",
+                                 "--seed",
+                                 "42"};
+    if (dftu_utils_test::run_process(gen, args) != 0) return {};
 
     dstd::Path src = out_dir / "rank_0.pfw.gz";
     dstd::Path dst =
@@ -65,29 +74,12 @@ dstd::String find_comparator_binary() {
 }
 
 int run_comparator(dstd::CStringView binary, dstd::Vector<dstd::String> args,
-                   dstd::CStringView stdout_file = "") {
-    dstd::Vector<const char*> argv;
-    argv.push_back(binary.c_str());
-    for (const auto& arg : args) argv.push_back(arg.c_str());
-    argv.push_back(nullptr);
-    pid_t pid = ::fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        if (!stdout_file.empty()) {
-            int fd =
-                ::open(stdout_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                ::dup2(fd, STDOUT_FILENO);
-                ::close(fd);
-            }
-        }
-        ::execv(binary.c_str(), const_cast<char* const*>(argv.data()));
-        ::_exit(127);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
+                   dstd::PathView stdout_file = {}) {
+    const auto result = dftu_utils_test::run_process_result(
+        binary, args, dftu_utils_test::Capture::Stdout);
+    if (!stdout_file.empty())
+        REQUIRE(dstd::fs::write_file(stdout_file, result.text).has_value());
+    return result.exit_code;
 }
 
 dstd::String read_file(dstd::String path) {
@@ -131,35 +123,12 @@ void check_summary(const Compared& c) {
     CHECK(contains(c.content, "Comparison:"));
 }
 
-// Peak resident set of the child, from wait4. Returns 0 on a failed run.
-std::uint64_t run_comparator_peak_rss(dstd::String binary,
-                                      dstd::Span<const dstd::String> args,
-                                      dstd::CStringView stdout_file) {
-    dstd::Vector<const char*> argv;
-    argv.push_back(binary.c_str());
-    for (const auto& arg : args) argv.push_back(arg.c_str());
-    argv.push_back(nullptr);
-    pid_t pid = ::fork();
-    if (pid < 0) return 0;
-    if (pid == 0) {
-        int fd =
-            ::open(stdout_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            ::dup2(fd, STDOUT_FILENO);
-            ::close(fd);
-        }
-        ::execv(binary.c_str(), const_cast<char* const*>(argv.data()));
-        ::_exit(127);
-    }
-    int status = 0;
-    struct rusage ru{};
-    ::wait4(pid, &status, 0, &ru);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
-#if defined(__APPLE__)
-    return static_cast<std::uint64_t>(ru.ru_maxrss);
-#else
-    return static_cast<std::uint64_t>(ru.ru_maxrss) * 1024;
-#endif
+// Peak resident set of the child. Returns 0 on a failed run.
+std::uint64_t run_comparator_peak_rss(dstd::CStringView binary,
+                                      dstd::Span<const dstd::String> args) {
+    const auto result = dftu_utils_test::run_process_result(
+        binary, args, dftu_utils_test::Capture::Stdout);
+    return result.exit_code == 0 ? result.peak_bytes : 0;
 }
 
 // `files` small traces, one pid per file, so the number of (pid, tid, file,
@@ -235,14 +204,8 @@ ScaleRss scale_run_rss(dstd::String binary, dstd::String work_dir, int files) {
         "--format",   "json",
         "--no-color"};
     ScaleRss rss;
-    rss.cold = run_comparator_peak_rss(
-        binary, args,
-        dstd::PathView(work_dir) /
-            (dstd::String("cold_") + dstd::to_string(files) + ".json"));
-    rss.warm = run_comparator_peak_rss(
-        binary, args,
-        dstd::PathView(work_dir) /
-            (dstd::String("warm_") + dstd::to_string(files) + ".json"));
+    rss.cold = run_comparator_peak_rss(binary, args);
+    rss.warm = run_comparator_peak_rss(binary, args);
     REQUIRE(rss.cold > 0);
     REQUIRE(rss.warm > 0);
     return rss;
@@ -626,10 +589,10 @@ TEST_SUITE("DFTracerComparator") {
         const auto f = generate_pfw_gz(env, 50, 0);
         REQUIRE(!f.empty());
         const auto config = env.dir() / "config.json";
-        const dstd::String trace(f.str());
-        REQUIRE(dstd::fs::write_file(config, "{\"baseline\":\"" + trace +
-                                                 "\",\"variant\":\"" + trace +
-                                                 "\",\"nodes\":[]}")
+        REQUIRE(dstd::fs::write_file(
+                    config,
+                    json::fmt<R"({"baseline":"{}","variant":"{}","nodes":[]})">(
+                        f, f))
                     .has_value());
         const auto result = dftu_utils_test::run_tool_result(
             binary, {"--config", dftu_utils_test::cli_arg(config)});
@@ -781,11 +744,11 @@ TEST_SUITE("DFTracerComparator") {
         const auto value_of = [&](dstd::StringView metric,
                                   dstd::StringView members,
                                   dstd::Vector<dstd::String> flags) {
-            REQUIRE(
-                dstd::fs::write_file(
-                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}"{}})">(
-                                trace, trace, members))
-                    .has_value());
+            REQUIRE(dstd::fs::write_file(
+                        config,
+                        json::fmt<R"({"baseline":"{}","variant":"{}"{}})">(
+                            trace, trace, dstd::fmt_detail::RawText{members}))
+                        .has_value());
             flags.insert(flags.begin(), {"--config", dstd::String(config.str()),
                                          "--format", "json"});
             int code = 0;
@@ -847,11 +810,11 @@ TEST_SUITE("DFTracerComparator") {
         const auto config = dir.file("config.json");
         const auto with_config = [&](dstd::StringView members,
                                      dstd::StringView why) {
-            REQUIRE(
-                dstd::fs::write_file(
-                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}",{}})">(
-                                trace, trace, members))
-                    .has_value());
+            REQUIRE(dstd::fs::write_file(
+                        config,
+                        json::fmt<R"({"baseline":"{}","variant":"{}",{}})">(
+                            trace, trace, dstd::fmt_detail::RawText{members}))
+                        .has_value());
             refused({"--config", dstd::String(config.str())}, why);
         };
         with_config(R"("nodes":[{"name":"r","filter":"a"}])",
@@ -874,7 +837,7 @@ TEST_SUITE("DFTracerComparator") {
         with_flags({"--preset", "dlio", "--group-by", "tid"},
                    "'tid' is not supported");
         REQUIRE(dstd::fs::write_file(
-                    config, dstd::fmt<R"({"baseline":"{}","variant":"{}"})">(
+                    config, json::fmt<R"({"baseline":"{}","variant":"{}"})">(
                                 trace, trace))
                     .has_value());
         refused({"--config", dstd::String(config.str()), "--group-by", "pid"},

@@ -132,6 +132,24 @@ DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace);
 /// ERROR_ALREADY_EXISTS when the name is taken.
 DWORD link_open(HANDLE entry, HANDLE root, StringView name);
 
+/// Appends @p arg to a command line so that the C runtime of the program reads
+/// it back as it is.
+void append_quoted(String& line, StringView arg);
+
+/// The standard streams of a new program. It has none where the handle is null.
+struct ProgramStreams {
+    HANDLE input = nullptr;
+    HANDLE output = nullptr;
+    HANDLE error = nullptr;
+};
+
+/// Starts a program as CreateProcessW does. It gets @p streams, which must be
+/// inheritable, and no other handle of this process. Returns 0 or a
+/// GetLastError code.
+DWORD start_program(const wchar_t* path, wchar_t* line, wchar_t* environment,
+                    DWORD flags, const ProgramStreams& streams,
+                    PROCESS_INFORMATION& started);
+
 }  // namespace dftracer::utils::dstd::internal
 
 #endif  // DFTRACER_UTILS_DSTD_OS_WINDOWS_H

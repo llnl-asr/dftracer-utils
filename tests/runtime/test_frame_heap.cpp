@@ -5,11 +5,10 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <coroutine>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +42,7 @@ void write_hex(dstd::StringView label, std::uint64_t value) {
 // The fault address does not tell a jump through the poison from a crash on
 // stale bytes: x86-64 reports 0 for a non-canonical address such as the
 // poison. The child prints the frame's resume word instead.
-void report_fault(int, siginfo_t*, void*) { ::_exit(70); }
+void report_fault(int) { ::_exit(70); }
 
 }  // namespace
 
@@ -63,11 +62,10 @@ TEST_CASE("frames are charged to the task's pool") {
 
 TEST_CASE("a resumed destroyed frame child" * doctest::skip()) {
     fresh_process::announce();
-    struct sigaction action = {};
-    action.sa_sigaction = report_fault;
-    action.sa_flags = SA_SIGINFO;
-    ::sigaction(SIGSEGV, &action, nullptr);
-    ::sigaction(SIGBUS, &action, nullptr);
+    std::signal(SIGSEGV, report_fault);
+#ifndef _WIN32
+    std::signal(SIGBUS, report_fault);
+#endif
     std::coroutine_handle<> handle;
     {
         coro::CoroTask<void> task = MAKE_IDLE();

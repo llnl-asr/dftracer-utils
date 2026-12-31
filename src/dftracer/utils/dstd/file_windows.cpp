@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_windows.h>
 #include <windows.h>
@@ -8,6 +9,7 @@
 #include <winternl.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 
@@ -125,8 +127,15 @@ Expected<std::size_t, Error> read_piece(HANDLE file, std::uint64_t offset,
 
 Expected<std::size_t, Error> write_piece(HANDLE file, std::uint64_t offset,
                                          ByteView data) {
-    const auto size =
-        static_cast<DWORD>(std::min(data.size(), File::MAX_IO_BYTES));
+    const std::size_t wanted = std::min(data.size(), File::MAX_IO_BYTES);
+    if (!detail::take_disk_room(wanted))
+        return Unexpected(windows_error(ERROR_DISK_FULL, "write"));
+    const std::int64_t allowed = detail::probed(
+        detail::FileCall::Write, wanted,
+        [](std::size_t size) { return static_cast<std::int64_t>(size); });
+    if (allowed < 0 && errno == EINTR) return write_piece(file, offset, data);
+    if (allowed < 0) return Unexpected(internal::errno_error(errno, "write"));
+    const auto size = static_cast<DWORD>(allowed);
     DWORD moved = 0;
     const DWORD error =
         run_blocking(file, offset, moved, [&](OVERLAPPED* request) {
@@ -259,7 +268,15 @@ Expected<File, Error> File::open(PathView path, OpenOptions options) {
         ::CreateFileW(name.c_str(), words.access, internal::SHARE_ALL, nullptr,
                       words.creation, words.attributes | open_flags, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        const DWORD error = ::GetLastError();
+        DWORD error = ::GetLastError();
+        if (error == ERROR_ACCESS_DENIED && options.access != Access::Read) {
+            const DWORD found = ::GetFileAttributesW(name.c_str());
+            if (found != INVALID_FILE_ATTRIBUTES &&
+                (found & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                error = ERROR_DIRECTORY_NOT_SUPPORTED;
+            // A caller can read it there.
+            ::SetLastError(error);
+        }
         if (options.caching == Caching::Bypass &&
             error == ERROR_INVALID_PARAMETER) {
             return Unexpected(internal::direct_refused(path.str()));
@@ -316,6 +333,10 @@ Expected<void, Error> File::close() noexcept {
     handle_ = INVALID_HANDLE;
     if (!::CloseHandle(handle))
         return Unexpected(windows_error(::GetLastError(), "close"));
+    if (detail::probed(detail::FileCall::Close, 0,
+                       [](std::size_t) { return 0; }) < 0 &&
+        errno != EINTR)
+        return Unexpected(internal::errno_error(errno, "close"));
     return {};
 }
 

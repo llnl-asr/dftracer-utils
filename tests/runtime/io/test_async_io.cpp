@@ -21,15 +21,13 @@
 #include <fcntl.h>
 #include <file_faults.h>
 #include <poll.h>
-#include <pthread.h>
-#include <signal.h>
 #include <small_files.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cerrno>

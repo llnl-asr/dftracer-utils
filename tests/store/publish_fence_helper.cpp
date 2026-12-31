@@ -42,7 +42,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cerrno>
@@ -434,6 +434,11 @@ class Session {
             const auto times =
                 w.size() > 2 ? static_cast<std::uint32_t>(number_of(w[2])) : 0U;
             internal::set_lock_errno(error, times);
+            return "OK";
+        }
+        // holdrecords <0|1>: the commit interval records nothing.
+        if (cmd == "holdrecords") {
+            internal::hold_record_tasks(w[1] == "1");
             return "OK";
         }
         if (cmd == "noexclusive") {

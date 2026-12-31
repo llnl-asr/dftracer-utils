@@ -29,6 +29,7 @@
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -43,8 +44,9 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <few_files.h>
+#include <grown_room.h>
+#include <kept_spill_names.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
@@ -53,7 +55,7 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <array>
@@ -133,13 +135,13 @@ void check_near(const DataFrame& got, const DataFrame& want) {
     for (std::size_t c = 1; c < want.columns.size(); ++c) {
         const Series a = got.columns[c].materialize();
         const Series b = want.columns[c].materialize();
-        std::int64_t far = 0;
+        std::int64_t far_off = 0;
         for (std::int64_t r = 0; r < a.length(); ++r) {
             const double x = a.data<double>()[r], y = b.data<double>()[r];
-            far += std::fabs(x - y) > 1e-12 * std::fabs(y) ? 1 : 0;
+            far_off += std::fabs(x - y) > 1e-12 * std::fabs(y) ? 1 : 0;
         }
         INFO("column " << want.names[c].view().data());
-        CHECK(far == 0);
+        CHECK(far_off == 0);
     }
 }
 
@@ -238,9 +240,8 @@ dstd::Result<DataFrame> capped(std::size_t room, Run run) {
 void truncate_files(const SpillDir& dir, std::size_t sixteenths) {
     for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path()))
         if (e.kind == dstd::fs::FileKind::File)
-            REQUIRE(::truncate(e.path.c_str(),
-                               static_cast<off_t>(e.size / 16 * sixteenths)) ==
-                    0);
+            REQUIRE(dstd::fs::resize_file(e.path, e.size / 16 * sixteenths)
+                        .has_value());
 }
 
 // A sum that two threads must not feed at once; `g_most` counts who did.
@@ -501,7 +502,7 @@ TEST_CASE("the threads and the batches change no order, no type and no value") {
     for (const std::int64_t groups : {std::int64_t{40}, std::int64_t{9000}}) {
         const DataFrame in = make_frame(ROWS, groups);
         const DataFrame want = eager(in, exact_aggs());
-        const DataFrame near = eager(in, rounded_aggs());
+        const DataFrame nearby = eager(in, rounded_aggs());
         for (const std::size_t threads : thread_counts())
             for (const std::int64_t batch : {700, 4096}) {
                 CAPTURE(groups);
@@ -516,7 +517,7 @@ TEST_CASE("the threads and the batches change no order, no type and no value") {
                 CHECK(before.since().partials > 8);
                 check_near(
                     ok(collected(plan.group_by(by_k(), rounded_aggs()), batch)),
-                    near);
+                    nearby);
             }
     }
 }
@@ -527,7 +528,7 @@ TEST_CASE("small morsels make no partial after the first batch") {
     for (const std::int64_t groups : {1000, 50'000}) {
         const DataFrame in = make_frame(ROWS, groups);
         const DataFrame want = eager(in, exact_aggs());
-        const DataFrame near = eager(in, rounded_aggs());
+        const DataFrame nearby = eager(in, rounded_aggs());
         const auto partials_of = [&](std::int64_t morsel) {
             const LazyFrame plan = scan(in, {morsel});
             const Counts before;
@@ -537,7 +538,7 @@ TEST_CASE("small morsels make no partial after the first batch") {
             const std::uint64_t made = before.since().partials;
             check_near(
                 ok(collected(plan.group_by(by_k(), rounded_aggs()), morsel)),
-                near);
+                nearby);
             return made;
         };
         CAPTURE(groups);
@@ -886,7 +887,7 @@ TEST_CASE("a spill after any fold keeps the groups and their values") {
     constexpr std::int64_t MORSEL = 200;
     const DataFrame in = make_frame(ROWS, 3000);
     const DataFrame want = by_key(eager(in, exact_aggs()));
-    const DataFrame near = by_key(eager(in, rounded_aggs()));
+    const DataFrame nearby = by_key(eager(in, rounded_aggs()));
     const SpillDir dir;
     for (const std::int64_t at : {std::int64_t{0}, std::int64_t{1},
                                   std::int64_t{4}, GroupByProbe::EVERY}) {
@@ -906,7 +907,7 @@ TEST_CASE("a spill after any fold keeps the groups and their values") {
               (at == GroupByProbe::EVERY ? did.folds : std::uint64_t{2}));
         check_near(by_key(ok(collected(plan.group_by(by_k(), rounded_aggs()),
                                        MORSEL))),
-                   near);
+                   nearby);
         CHECK(dir.empty());
     }
     CHECK(ops::group_by_probe().most_writing.load() == 1);
@@ -1186,7 +1187,7 @@ TEST_CASE("an eager group-by on disk keeps its float sums") {
         ops::group_by_probe().spill_at = GroupByProbe::EVERY;
         const DataFrame got = in_first_order(
             ok(capped(room, [&] { return in.group_by(by_k(), wide.aggs); })));
-        const DataFrame near = in_first_order(
+        const DataFrame nearby = in_first_order(
             ok(capped(room, [&] { return in.group_by(by_k(), rounded); })));
         if (memory::config().backend != memory::Backend::System) {
             CHECK(before.since().runs == 2);
@@ -1194,10 +1195,10 @@ TEST_CASE("an eager group-by on disk keeps its float sums") {
         }
         check_same(got, want);
         // `at` is an integer column.
-        check_same(ok(near.select(dstd::Vector<dstd::String>{"k", "at"})),
+        check_same(ok(nearby.select(dstd::Vector<dstd::String>{"k", "at"})),
                    ok(want_near.select(dstd::Vector<dstd::String>{"k", "at"})));
         const dstd::Vector<dstd::String> cols{"k", "dsum", "dmean", "dvar"};
-        check_near(ok(near.select(cols)), ok(want_near.select(cols)));
+        check_near(ok(nearby.select(cols)), ok(want_near.select(cols)));
     }
 }
 
@@ -1803,7 +1804,7 @@ TEST_CASE("a part file that cannot be written is an error") {
         const dftu_utils_test::SmallFiles guard(64);
         return collected(plan, 1000);
     }();
-    dftu_utils_test::expect_error(got, common::ErrorCode::Io);
+    dftu_utils_test::expect_error(got, dftu_utils_test::PAST_LIMIT_CODE);
     CHECK(dstd::StringView(got.error().c_str()).find("cannot write") !=
           dstd::StringView::npos);
     CHECK(dir.empty());
@@ -1817,11 +1818,12 @@ TEST_CASE("a part file that cannot be written is an error") {
         const dftu_utils_test::SmallFiles guard(64);
         return wide.group_by(shape.keys, shape.aggs);
     });
-    dftu_utils_test::expect_error(full, common::ErrorCode::Io);
+    dftu_utils_test::expect_error(full, dftu_utils_test::PAST_LIMIT_CODE);
     CHECK(dir.empty());
 }
 
 TEST_CASE("a part file cut short and a stream left half read end cleanly") {
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame in = make_frame(20'000, 5000);
     const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s")};
     const LazyFrame plan = scan(in, {1000}).group_by(by_k(), aggs);
@@ -1919,6 +1921,7 @@ dstd::UniquePtr<ops::GroupByOp> spilled_op(std::int64_t groups,
 }  // namespace
 
 TEST_CASE("the groups read before a part that fails leave before its error") {
+    const dftu_utils_test::KeptSpillNames names;
     constexpr std::int64_t GROUPS = 640;
     const SpillDir dir;
     const auto op = spilled_op(GROUPS);
@@ -1926,11 +1929,10 @@ TEST_CASE("the groups read before a part that fails leave before its error") {
     int spoiled = 0;
     for (const auto& e : dftu_utils_test::walk_dir(dir.dir.path())) {
         if (e.kind != dstd::fs::FileKind::File) continue;
-        const int fd = ::open(e.path.c_str(), O_WRONLY);
-        REQUIRE(fd != -1);
+        const auto file =
+            ok(dstd::File::open(e.path, {.access = dstd::Access::Write}));
         const dstd::String junk(16, '\xff');
-        spoiled += ::pwrite(fd, junk.data(), junk.size(), 0) == 16 ? 1 : 0;
-        ::close(fd);
+        spoiled += file.write_all_at(0, {junk.data(), junk.size()}) ? 1 : 0;
     }
     REQUIRE(spoiled == 1);
     std::int64_t rows = 0;
@@ -2829,6 +2831,7 @@ TEST_CASE("a group past a hard cap is sorted on disk in a new process") {
             .ok());
 }
 
+#ifndef _WIN32
 TEST_CASE("a group-by on disk opens few files") {
     constexpr std::int64_t GROUPS = 20'000;
     const DataFrame in = make_frame(2 * GROUPS, GROUPS);
@@ -2853,8 +2856,10 @@ TEST_CASE("a group-by on disk opens few files") {
     CHECK(before.since().written > 2);
     check_parts(parts, want);
 }
+#endif
 
 TEST_CASE("a damaged list of the groups on disk is an error") {
+    const dftu_utils_test::KeptSpillNames names;
     // Enough spills that the parts keep a list of their pieces in the file.
     constexpr std::int64_t ROWS = 1000;
     constexpr std::int64_t SPILLS = 200;
@@ -3115,7 +3120,7 @@ TEST_CASE("pieces of one group made at once have room for each empty state") {
 }
 
 TEST_CASE("a fold asks for what its state can grow by") {
-    constexpr std::int64_t GROUPS = 1 << 19;
+    constexpr std::int64_t GROUPS = dftu_utils_test::grown_room(400'000);
     const DataFrame in = hot_frame(GROUPS, 1, 0);
     const CapGuard guard(heap_base() + 1024 * MIB);
     if (!cap_holds()) return;
@@ -3136,7 +3141,7 @@ TEST_CASE("a fold asks for what its state can grow by") {
 }
 
 TEST_CASE("rows of groups that are there ask no room for new ones") {
-    constexpr std::int64_t GROUPS = 1 << 19;
+    constexpr std::int64_t GROUPS = dftu_utils_test::grown_room(400'000);
     constexpr std::int64_t ROWS = 1 << 16;
     const DataFrame in = hot_frame(GROUPS + ROWS, 1, 0);
     const SpillDir dir;
@@ -3269,7 +3274,9 @@ TEST_CASE("the order of a million groups counts beside a long blob") {
     auto op =
         group_op(in, dstd::Vector<GroupAgg>{udaf_of(LongBlob::NAME)}, 0, {}, 0);
     sink_rows(*op, in, 0, GROUPS);
-    for (const std::size_t room : {15 * MIB, 32 * MIB}) {
+    constexpr std::size_t ENOUGH =
+        (dftu_utils_test::VECTORS_DOUBLE ? 32 : 36) * MIB;
+    for (const std::size_t room : {15 * MIB, ENOUGH}) {
         CAPTURE(room);
         heap_base();
         const auto taken = leave_only(room);
@@ -3277,7 +3284,7 @@ TEST_CASE("the order of a million groups counts beside a long blob") {
         dftu_utils_test::PeakSampler peak;
         const auto wrote = op->spill();
         CHECK(peak.stop() < before + room);
-        CHECK(wrote.has_value() == (room == 32 * MIB));
+        CHECK(wrote.has_value() == (room == ENOUGH));
     }
 }
 
@@ -3337,11 +3344,14 @@ TEST_CASE("a UDAF state writes in the room of its copies") {
     auto op = group_op(in, dstd::Vector<GroupAgg>{udaf_of(KeepRows::NAME)}, 0);
     sink_rows(*op, in, 0, ROWS);
     // A copy of the state, the bytes that the adapter makes and the blob.
-    const auto taken = leave_only(112 * MIB);
+    constexpr auto ROOM =
+        static_cast<std::size_t>(dftu_utils_test::grown_room(ROWS)) *
+        sizeof(std::int64_t) * 7 / 2;
+    const auto taken = leave_only(ROOM);
     const std::size_t before = dftu_utils_test::live();
     dftu_utils_test::PeakSampler peak;
     CHECK(ok(op->spill()));
-    CHECK(peak.stop() < before + 112 * MIB);
+    CHECK(peak.stop() < before + ROOM);
 }
 
 TEST_CASE("an output with no room says the bytes that it asked") {
@@ -3716,6 +3726,7 @@ TEST_CASE("too many sorted runs are an out-of-memory error") {
 }
 
 TEST_CASE("a large group whose disk fails is an error and leaves no file") {
+    const dftu_utils_test::KeptSpillNames names;
     constexpr std::int64_t ROWS = 200'000;
     const DataFrame in = hot_frame(1, ROWS, 0);
     const LazyFrame plan =
@@ -3725,25 +3736,28 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
     const Forced forced;
     ops::group_by_probe().max_depth = 0;
     ops::group_by_probe().sort_bytes = 64 << 10;
-    const auto expect_failed = [&](const dstd::Result<DataFrame>& got) {
-        dftu_utils_test::expect_error(got, common::ErrorCode::Io);
+    const auto expect_failed = [&](const dstd::Result<DataFrame>& got,
+                                   common::ErrorCode code) {
+        dftu_utils_test::expect_error(got, code);
         CHECK(dstd::StringView(got.error().c_str())
                   .find("cannot write a file in") != dstd::StringView::npos);
         CHECK(dir.empty());
     };
     const auto limited = [&](std::int64_t bytes) {
-        const dftu_utils_test::SmallFiles guard(static_cast<rlim_t>(bytes));
+        const dftu_utils_test::SmallFiles guard(
+            static_cast<std::uint64_t>(bytes));
         return collected(plan, 4096);
     };
     {
         // A piece does not fit the limit, and the first write that fails ends
         // the run.
         const Counts before;
-        expect_failed(limited(4096));
+        expect_failed(limited(4096), dftu_utils_test::PAST_LIMIT_CODE);
         const Counts did = before.since();
         CHECK(did.written == 1);
         CHECK(did.sorted == 0);
     }
+#ifndef _WIN32  // no limit of the size of a file there
     {
         // The file of the parts fits, and the sorted runs, of 16 bytes for each
         // value, go to more than one file.
@@ -3753,12 +3767,13 @@ TEST_CASE("a large group whose disk fails is an error and leaves no file") {
         check_same(by_key(got), want);
         CHECK(dir.empty());
     }
+#endif
     {
         dftu_utils_test::SpillFolders folders;
         folders.first.room = 12 * ROWS;
         folders.first.error = EIO;
         const Counts before;
-        expect_failed(collected(plan, 4096));
+        expect_failed(collected(plan, 4096), common::ErrorCode::Io);
         CHECK(before.since().sorted == 1);
         CHECK(folders.first.refused == 1);
         CHECK(folders.second.writes == 0);
@@ -3941,6 +3956,7 @@ TEST_CASE("a large group with text of each layout is sorted on disk") {
 }
 
 TEST_CASE("a one-byte group-by leaves no empty files between pulls") {
+    const dftu_utils_test::KeptSpillNames names;
     const std::int64_t keys[] = {0, 1, 2, 3};
     const DataFrame in = keys_only(keys, 1.0);
     const dstd::Vector<GroupAgg> sums{agg(Agg::Sum, "v", "s")};

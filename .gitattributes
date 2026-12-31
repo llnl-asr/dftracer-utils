@@ -1,0 +1,2 @@
+# Tests read files of the repository byte by byte, so text has LF on each system.
+* text=auto eol=lf

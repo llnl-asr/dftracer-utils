@@ -41,9 +41,9 @@ using agg_events::check_pid_spans;
 using agg_events::Ev;
 using agg_events::file_hash_for;
 using agg_events::has_transfer_name;
+using agg_events::is_near;
 using agg_events::is_transfer;
 using agg_events::lower;
-using agg_events::near;
 using agg_events::next;
 using agg_events::set_kind;
 
@@ -180,8 +180,8 @@ void check_stat(const dataframe::FieldStat& a, const dataframe::FieldStat& b,
         CHECK(a.ecarry == b.ecarry);
     }
     agg_events::check_central_moments(a, b, tol);
-    CHECK(near(a.moment_mean(), b.moment_mean(),
-               std::max(std::abs(a.moment_mean()), 1.0), tol));
+    CHECK(is_near(a.moment_mean(), b.moment_mean(),
+                  std::max(std::abs(a.moment_mean()), 1.0), tol));
 }
 
 constexpr double QS[] = {0.1, 0.5, 0.9, 0.99};

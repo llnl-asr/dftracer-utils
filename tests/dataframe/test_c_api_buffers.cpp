@@ -85,23 +85,65 @@ TEST_SUITE("c_api_buffers") {
         CHECK(dftu_series_validity(col.handle(), nullptr) == bits);
     }
 
-    TEST_CASE("a bitmap with every row present is not kept") {
-        // Bits past the last row are no rows.
+    TEST_CASE("a bitmap that marks no null is not kept") {
+        // The unused high bits of the last byte are clear.
         const std::uint8_t full[1] = {0x0F};
-        const std::int32_t offsets[5] = {0, 1, 2, 3, 4};
-        const Series made[] = {
-            Series::flat_i64(VALUES, 4, full),
-            Series{dftu_series_new_flat_borrowed(DFTU_TYPE_INT64, VALUES, 4,
-                                                 full, nullptr, nullptr)},
-            Series{dftu_series_new_string_borrowed(DFTU_TYPE_STRING, offsets,
-                                                   "abcd", 4, 4, full, nullptr,
-                                                   nullptr)}};
-        for (const Series& col : made) {
-            REQUIRE(col.valid());
-            CHECK(col.count() == 4);
-            CHECK(dftu_series_validity(col.handle(), nullptr) == nullptr);
-        }
+        ViewFixture fixture;
+        fixture.validity[0] = full[0];
+        Series text = Series::strings(words());
+        const auto* offsets = dftu_series_offsets(text.handle());
+        const void* data = dftu_series_data(text.handle());
+        const auto STR = static_cast<dftu_dtype>(TypeId::String);
 
+        releases = 0;
+        {
+            const Series columns[] = {
+                Series::flat_i64(VALUES, 4, full),
+                Series{dftu_series_new_flat_borrowed(
+                    DFTU_TYPE_INT64, VALUES, 4, full, count_release, nullptr)},
+                Series{dftu_series_new_string(STR, offsets, data, 4, full)},
+                Series{dftu_series_new_string_borrowed(STR, offsets, data,
+                                                       offsets[4], 4, full,
+                                                       count_release, nullptr)},
+                view_column(fixture)};
+            for (const Series& column : columns) {
+                REQUIRE(column.valid());
+                CHECK(dftu_series_validity(column.handle(), nullptr) ==
+                      nullptr);
+                CHECK(column.null_count() == 0);
+                CHECK_FALSE(column.is_null(3));
+            }
+            CHECK(columns[1].data<std::int64_t>()[3] == VALUES[3]);
+            CHECK(columns[3].string_at(3) == "gamma");
+            CHECK(releases == 0);
+        }
+        CHECK(releases == 2);
+    }
+
+    TEST_CASE("rows picked without a null give a column with no bitmap") {
+        const Series some = flat_i64();
+        const Series chunks = chunked_i64();
+        // Too few rows, and in no order, so each one is looked up by itself.
+        const std::int64_t PICKED[] = {10, 0};
+        const Series columns[] = {
+            some.drop_nulls().materialize(), chunks.drop_nulls().materialize(),
+            some.bfill().head(3),
+            some.where(some.notna_mask(), Series::flat_i64(VALUES, 4)),
+            chunks.take(PICKED).materialize()};
+        for (const Series& column : columns) {
+            REQUIRE(column.encoding() == Encoding::Flat);
+            CHECK(column.null_count() == 0);
+            CHECK(dftu_series_validity(column.handle(), nullptr) == nullptr);
+        }
+        CHECK(columns[0].length() == 2);
+        CHECK(columns[1].length() == 6);
+        CHECK(columns[1].data<std::int64_t>()[5] == 30);
+        CHECK(columns[2].data<std::int64_t>()[1] == 30);
+        CHECK(columns[3].data<std::int64_t>()[1] == VALUES[1]);
+        CHECK(columns[4].data<std::int64_t>()[0] == 30);
+    }
+
+    TEST_CASE("a slice without a null gives sums with no bitmap") {
         const std::uint8_t first_null[1] = {0x0E};
         const Series col = Series::flat_i64(VALUES, 4, first_null);
         const Series present = col.slice(1, 3);
@@ -144,10 +186,10 @@ TEST_SUITE("c_api_buffers") {
     }
 
     TEST_CASE("a slice reports its own bitmap from bit 0, aligned or not") {
-        // Rows 0, 2, 4, 6 and 8 to 11 valid, the rest null.
+        // Rows 0, 2, 4, 6 and 8 to 10 valid, the rest null.
         std::int64_t values[16] = {};
         for (int i = 0; i < 16; ++i) values[i] = i;
-        const std::uint8_t bits[2] = {0x55, 0x0F};
+        const std::uint8_t bits[2] = {0x55, 0x07};
         Series parent = Series::flat_i64(values, 16, bits);
 
         std::int64_t parent_offset = -1;
@@ -168,7 +210,14 @@ TEST_SUITE("c_api_buffers") {
         for (std::int64_t i = 0; i < 6; ++i)
             CHECK(((aligned_bits[i >> 3] >> (i & 7)) & 1) ==
                   ((parent_bits[(8 + i) >> 3] >> ((8 + i) & 7)) & 1));
-        CHECK(dftu_series_null_count(aligned.handle()) == 2);
+        CHECK(dftu_series_null_count(aligned.handle()) == 3);
+
+        // A slice with no null row has no bitmap.
+        Series full = parent.slice(8, 3);
+        bit_offset = -1;
+        CHECK(dftu_series_validity(full.handle(), &bit_offset) == nullptr);
+        CHECK(bit_offset == 0);
+        CHECK(dftu_series_null_count(full.handle()) == 0);
 
         // Starting inside a byte: the bitmap is repacked, still from bit 0.
         Series unaligned = parent.slice(3, 4);

@@ -263,7 +263,7 @@ TEST_SUITE("string view") {
         CHECK(empty.encoding() == Encoding::Flat);
     }
 
-    TEST_CASE("buffer_bytes counts the views, validity and each blob once") {
+    TEST_CASE("buffer_bytes counts the views, a null map and each blob once") {
         int released = 0;
         const Series s = make_view(SAMPLE, &released);
         std::int64_t expected = 10 * 16 + 2;
@@ -271,8 +271,9 @@ TEST_SUITE("string view") {
             expected += static_cast<std::int64_t>(b.size());
         CHECK(dftu_series_buffer_bytes(s.handle()) == expected);
         const Series filtered = s.filter(s.str_contains("long"));
+        REQUIRE(filtered.null_count() == 0);
         CHECK(dftu_series_buffer_bytes(filtered.handle()) ==
-              2 * 16 + 1 + (expected - 10 * 16 - 2));
+              2 * 16 + (expected - 10 * 16 - 2));
     }
 
     TEST_CASE("a dictionary over a view column reads and materializes") {

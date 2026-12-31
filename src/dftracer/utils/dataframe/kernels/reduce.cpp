@@ -280,8 +280,10 @@ template <class Acc, class T, class At>
 double float_sum(const dftracer::utils::dataframe::ColumnCells<T>& rows, At at,
                  std::int64_t n) {
     const auto value = [&](std::int64_t i) { return static_cast<Acc>(at(i)); };
+    // The 0 makes a sum of -0.0 cells 0.0, as in numpy.
     if (!rows.maybe_null())
         return static_cast<double>(
+            Acc{0} +
             dftracer::utils::dataframe::pairwise_sum<Acc>(value, 0, n));
     // Each run between two nulls is one pairwise sum, added from the left, as
     // numpy sums with `where=` (pandas on a Float64 column; a numpy float64
@@ -411,9 +413,24 @@ void product_one(const dftu_series& v, dftu_scalar& out) {
         std::conditional_t<std::is_floating_point_v<T>, double, std::uint64_t>;
     Acc acc = 1;
     rows.read([&](auto at) {
-        for (std::int64_t i = 0; i < n; ++i)
-            if (!has_null || rows.valid(i))
-                acc *= static_cast<Acc>(static_cast<sum_acc_t<T>>(at(i)));
+        const auto cell = [&](std::int64_t i) {
+            return static_cast<Acc>(static_cast<sum_acc_t<T>>(at(i)));
+        };
+        std::int64_t i = 0;
+        if (has_null) {
+            for (; i < n; ++i)
+                if (rows.valid(i)) acc *= cell(i);
+            return;
+        }
+        // A wrapped product has the same bits in any order, so four run at
+        // once. A float product keeps the order of the rows.
+        if constexpr (!std::is_floating_point_v<T>) {
+            Acc part[4] = {1, 1, 1, 1};
+            for (; n - i >= 4; i += 4)
+                for (std::int64_t k = 0; k < 4; ++k) part[k] *= cell(i + k);
+            acc = part[0] * part[1] * part[2] * part[3];
+        }
+        for (; i < n; ++i) acc *= cell(i);
     });
     if constexpr (std::is_floating_point_v<T>) {
         out.kind = DFTU_SCALAR_TAG_F64;
@@ -1318,11 +1335,6 @@ dftu_scalar dftu_series_product(const dftu_series* v) {
                                                              v->type);
     dftu_series* promoted = nullptr;
     v = promote_for_arithmetic(v, promoted);
-    if (v->encoding == dftracer::utils::dataframe::Encoding::Flat &&
-        dftracer::utils::dataframe::product_simd(*v, out)) {
-        if (promoted) dftu_series_free(promoted);
-        return out;
-    }
     // Floats stay on the materialized column, as reduce does above.
     if (v->encoding != dftracer::utils::dataframe::Encoding::Flat &&
         serial_only_layout(v->type)) {

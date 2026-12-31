@@ -2000,7 +2000,33 @@ def test_float_sum_has_the_bits_of_numpy_pairwise_sum():
     for n in [*range(0, 260), 1000, 8193, 100003, 1_000_001]:
         a = rng.uniform(-1e3, 1e3, n) * rng.choice([1.0, 1e12, 1e-12], n)
         _check_numpy_sum(Series(a).sum(), float(np.sum(a)), a)
-    assert Series(np.full(9, -0.0)).sum() == float(np.sum(np.full(9, -0.0)))
+    for n in (1, 8, 9, 200):
+        for zeros in (np.full(n, -0.0), pa.array(np.full(n, -0.0))):
+            total = Series(zeros).sum()
+            assert (total, math.copysign(1.0, total)) == (0.0, 1.0), n
+
+
+def test_float_product_multiplies_in_row_order():
+    # Every second value alone overflows, or underflows to 0.
+    a = np.array([2.0**600, 2.0**-600] * 8)
+    assert np.prod(a) == 1.0
+    assert Series(a).product() == 1.0
+    assert Series(pa.array(a)).product() == 1.0
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "int32"])
+def test_integer_product_wraps_as_numpy(dtype):
+    # Odd numbers, so a wrapped product is never 0.
+    odd = (
+        np.random.default_rng(0).integers(1, 1 << 30, 1001) * 2
+        - (1 if dtype[0] == "u" else 1 << 30)
+        | 1
+    )
+    for n in [*range(10), 1000, 1001]:
+        a = odd[:n].astype(dtype)
+        assert Series.from_numpy(a).product() == int(np.prod(a)), n
+        with_null = Series([None, *a.tolist()], dtype=dtype)
+        assert with_null.product() == int(np.prod(a)), n
 
 
 def _group_scale(values, groups, **by):

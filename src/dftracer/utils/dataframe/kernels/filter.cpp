@@ -449,6 +449,7 @@ static BufferView gather_validity(const dftu_series& base, const Idx* idx,
             return nulls;
         },
         [](std::int64_t a, std::int64_t b) { return a + b; });
+    if (null_count == 0) return {};
     return out;
 }
 
@@ -1134,7 +1135,7 @@ static dftu_series* gather_chunked_lookup(const dftu_series& base,
             return nulls;
         },
         [](std::int64_t a, std::int64_t b) { return a + b; });
-    out->validity = std::move(valid);
+    if (out->null_count > 0) out->validity = std::move(valid);
     return out;
 }
 
@@ -1578,6 +1579,7 @@ BufferView where_validity(const dftu_series& m, const dftu_series& a,
         else
             ++null_count;
     }
+    if (null_count == 0) return {};
     return out;
 }
 

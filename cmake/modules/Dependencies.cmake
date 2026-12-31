@@ -948,13 +948,29 @@ endfunction()
 # Vectorscan (static, external build); Ragel and Boost headers are build-only
 # ==============================================================================
 
+# Compiles Ragel in this build, as its own build needs a Unix shell. The target
+# is dftracer_utils_ragel.
+function(_add_ragel source_dir)
+  set(ragel_config "${CMAKE_BINARY_DIR}/_deps/ragel-config")
+  file(WRITE "${ragel_config}/config.h" "")
+  file(WRITE "${ragel_config}/unistd.h" "#include <io.h>\n")
+  file(GLOB ragel_sources "${source_dir}/ragel/*.cpp")
+  add_executable(dftracer_utils_ragel EXCLUDE_FROM_ALL ${ragel_sources})
+  target_include_directories(
+    dftracer_utils_ragel SYSTEM PRIVATE "${ragel_config}" "${source_dir}/ragel"
+                                        "${source_dir}/aapl")
+  target_compile_options(dftracer_utils_ragel PRIVATE /w /EHsc)
+endfunction()
+
 function(need_vectorscan)
   if(TARGET dftracer_utils_vectorscan::hs)
     return()
   endif()
   include(ExternalProject)
 
-  set(hs_version 5.4.12)
+  # The first commit after 5.4.14 with support for clang-cl.
+  set(hs_commit 5e0c4aff680ee54c4a93d43340dbf008d0452fe8)
+  string(SUBSTRING "${hs_commit}" 0 10 hs_version)
   # With libc++ 22 and later an older Boost loses parts of a character set, and
   # [^\D] matches every character.
   set(boost_version 1.92.0)
@@ -962,17 +978,71 @@ function(need_vectorscan)
   if(APPLE)
     set(boost_oldest ${boost_version})
   endif()
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES
-                                            "x86_64|AMD64")
-    set(hs_fat ON)
-  else()
-    set(hs_fat OFF)
-  endif()
   # RelWithDebInfo by default, so Valgrind reports name hs_scan and the
   # suppression for Vectorscan's deliberate over-reads can match it. Wheels
   # set DFTRACER_UTILS_DEPS_BUILD_TYPE=Release.
   set(hs_build_type ${DFTRACER_UTILS_DEPS_BUILD_TYPE})
   set(hs_args "")
+  set(hs_c_compiler "${CMAKE_C_COMPILER}")
+  set(hs_cxx_compiler "${CMAKE_CXX_COMPILER}")
+  set(hs_only_cl OFF)
+  set(hs_patches "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../patches")
+  set(hs_patch "")
+  set(hs_source_key ${hs_version})
+  if(WIN32)
+    dftracer_utils_patch_args(hs_patch ${hs_version} vectorscan_windows)
+    list(GET hs_patch 1 hs_source_key)
+  endif()
+  set(hs_fat OFF)
+  if(CMAKE_SYSTEM_NAME MATCHES "Linux|Windows" AND CMAKE_SYSTEM_PROCESSOR
+                                                   MATCHES "x86_64|AMD64")
+    set(hs_fat ON)
+  endif()
+  if(WIN32)
+    # Debug has a C++ library of its own, and no build for many processors.
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      set(hs_build_type Debug)
+      set(hs_fat OFF)
+    endif()
+    # A build for many processors needs clang-cl, which Visual Studio has as an
+    # option. With cl alone the library takes SSE4.2 on each processor.
+    find_program(DFTRACER_UTILS_CLANG_CL clang-cl
+                 HINTS "$ENV{VCINSTALLDIR}/Tools/Llvm/x64/bin")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+      if(DFTRACER_UTILS_CLANG_CL)
+        set(hs_c_compiler "${DFTRACER_UTILS_CLANG_CL}")
+        set(hs_cxx_compiler "${DFTRACER_UTILS_CLANG_CL}")
+        execute_process(COMMAND "${hs_cxx_compiler}" --version
+                        OUTPUT_VARIABLE hs_built_with)
+      else()
+        dftracer_utils_status(
+          "No clang-cl, so Vectorscan does not use AVX2 or AVX-512")
+        set(hs_only_cl ON)
+        set(hs_fat OFF)
+        foreach(file cl.h cpuid.h)
+          set(file "${hs_patches}/vectorscan_cl/${file}")
+          set_property(
+            DIRECTORY
+            APPEND
+            PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+          file(SHA256 "${file}" hash)
+          string(APPEND hs_built_with ${hash})
+        endforeach()
+      endif()
+      # Another compiler or header gets another build folder.
+      string(SHA256 hash "${hs_built_with}")
+      string(SUBSTRING "${hash}" 0 12 hash)
+      string(APPEND hs_source_key "-${hash}")
+    endif()
+    if(hs_fat)
+      get_filename_component(hs_llvm "${hs_cxx_compiler}" DIRECTORY)
+      foreach(tool nm objcopy)
+        string(TOUPPER "LLVM_${tool}" hs_tool)
+        find_program(${hs_tool} llvm-${tool} HINTS "${hs_llvm}" REQUIRED)
+        list(APPEND hs_args "-D${hs_tool}=${${hs_tool}}")
+      endforeach()
+    endif()
+  endif()
   if(CMAKE_OSX_DEPLOYMENT_TARGET)
     list(APPEND hs_args
          "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
@@ -988,8 +1058,14 @@ function(need_vectorscan)
     if(CMAKE_${lang}_COMPILER_ID STREQUAL "GNU")
       list(APPEND hs_flags -Wno-psabi)
     endif()
-    if(CMAKE_${lang}_COMPILER_ID MATCHES "GNU|Clang")
-      list(APPEND hs_flags -falign-functions=64)
+    if(hs_only_cl)
+      list(APPEND hs_flags "/FI\"${hs_patches}/vectorscan_cl/cl.h\""
+           "/I\"${hs_patches}/vectorscan_cl\"")
+    elseif(WIN32)
+      list(APPEND hs_flags /clang:-falign-functions=64)
+    elseif(CMAKE_${lang}_COMPILER_ID MATCHES "GNU|Clang")
+      # Its parts for one processor type turn the setting for -fPIC off.
+      list(APPEND hs_flags -falign-functions=64 -fPIC)
     endif()
     # Vectorscan sets -Werror, and an older Boost uses std::unary_function.
     if(lang STREQUAL "CXX" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -1009,8 +1085,8 @@ function(need_vectorscan)
       -Wno-dev
       -DCMAKE_BUILD_TYPE=${hs_build_type}
       -DCMAKE_INSTALL_LIBDIR=lib
-      -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-      -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+      -DCMAKE_C_COMPILER=${hs_c_compiler}
+      -DCMAKE_CXX_COMPILER=${hs_cxx_compiler}
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       ${hs_policy_arg}
       -DBUILD_STATIC_LIBS=ON
@@ -1021,10 +1097,8 @@ function(need_vectorscan)
       -DBUILD_BENCHMARKS=OFF
       -DBUILD_DOC=OFF
       -DBUILD_CHIMERA=OFF
-      -DFAT_RUNTIME=${hs_fat})
-
-  dftracer_utils_patch_args(hs_patch ${hs_version} vectorscan_fixes)
-  list(GET hs_patch 1 hs_source_key)
+      -DFAT_RUNTIME=${hs_fat}
+      -DNO_SIMDE_IN_FAT=ON)
 
   # Everything that changes the installed library. An existing install is
   # reused only when the fingerprint stored beside it equals this one, so a
@@ -1071,7 +1145,11 @@ function(need_vectorscan)
     set(ragel_prefix "${CMAKE_BINARY_DIR}/_deps/ragel-install")
     set(ragel_build "${CMAKE_BINARY_DIR}/_deps/ragel-build")
     set(RAGEL "${ragel_prefix}/bin/ragel")
-    if(NOT EXISTS "${RAGEL}")
+    if(WIN32)
+      _add_ragel("${ragel_SOURCE_DIR}")
+      set(RAGEL "$<TARGET_FILE:dftracer_utils_ragel>")
+      set(hs_depends DEPENDS dftracer_utils_ragel)
+    elseif(NOT EXISTS "${RAGEL}")
       dftracer_utils_status("Building Ragel 6.10 for Vectorscan")
       # Extraction leaves Makefile.am newer than Makefile.in, which makes
       # make re-run automake-1.15; touching the generated files prevents it.
@@ -1121,7 +1199,7 @@ function(need_vectorscan)
     NAME
     vectorscan
     URL
-    https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/${hs_version}.tar.gz
+    https://github.com/VectorCamp/vectorscan/archive/${hs_commit}.tar.gz
     DOWNLOAD_ONLY
     YES
     ${hs_patch})
@@ -1130,7 +1208,7 @@ function(need_vectorscan)
     if(CMAKE_${lang}_COMPILER_LAUNCHER)
       set(hs_launcher "${CMAKE_${lang}_COMPILER_LAUNCHER}")
       get_filename_component(hs_launcher_name "${hs_launcher}" NAME)
-      if(hs_launcher_name STREQUAL "sccache")
+      if(hs_launcher_name STREQUAL "sccache" AND NOT WIN32)
         set(hs_launcher
             "${PROJECT_SOURCE_DIR}/cmake/scripts/sccache_launcher.sh")
       endif()
@@ -1149,6 +1227,7 @@ function(need_vectorscan)
                -DRAGEL=${RAGEL}
                ${boost_args}
                ${hs_args}
+    ${hs_depends}
     USES_TERMINAL_BUILD ON)
   # Written only after the install step succeeded, so an interrupted build
   # never leaves a prefix that looks complete.

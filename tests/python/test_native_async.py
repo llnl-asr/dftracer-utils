@@ -386,15 +386,11 @@ class TestHandleCycles:
 
     def test_collection_while_pending_keeps_the_handle_and_the_callback(self):
         called = threading.Event()
-        # A collection of a large process can take longer than the task.
+        # Garbage of earlier tests makes the collections below outlast the task.
         gc.collect()
-        gc.freeze()
-        try:
-            ref = _pending_cycle(called)
-            gc.collect()
-            gc.collect()
-        finally:
-            gc.unfreeze()
+        ref = _pending_cycle(called)
+        gc.collect()
+        gc.collect()
         holder = ref()
         assert holder is not None
         assert not holder.handle.done()

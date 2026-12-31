@@ -21,11 +21,11 @@ import dftracer.utils.dftracer_utils_ext as _dftracer_utils_ext
 from dftracer.utils import collect_all
 from dftracer.utils.dftracer_utils_ext import CheckpointIndexer as NativeIndexer
 
-_NATIVE_MAGIC = (
-    (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
-    if platform.system() == "Darwin"
-    else (b"\x7fELF",)
-)
+_NATIVE_MAGIC = {
+    "Darwin": (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"),
+    "Windows": (b"MZ",),
+}.get(platform.system(), (b"\x7fELF",))
+_LIBRARY_SUFFIXES = ("dll",) if sys.platform == "win32" else ("so", "dylib")
 
 # Python source for the start of a child's script: peak() is the most memory, in
 # bytes, that the child itself held. On Linux ru_maxrss starts at the peak of
@@ -99,7 +99,7 @@ def _is_native_library(path) -> bool:
     a Linux container sits in the same checkout and would never load here."""
     try:
         with open(path, "rb") as f:
-            return f.read(4) in _NATIVE_MAGIC
+            return f.read(4).startswith(_NATIVE_MAGIC)
     except OSError:
         return False
 
@@ -108,7 +108,7 @@ def newest_test_plugin(name: str, repo_root) -> str:
     """The newest built ``tests/plugins/<name>`` shared library of this platform
     under any build tree in the checkout, or an empty string."""
     found = []
-    for suffix in ("dylib", "so"):
+    for suffix in _LIBRARY_SUFFIXES:
         found += [
             p
             for p in Path(repo_root).glob(f"build/**/tests/plugins/{name}.{suffix}")
@@ -161,13 +161,13 @@ def find_example_plugin(name: str, env_var: str, repo_root) -> str:
         # Installed layout (see src/CMakeLists.txt): <prefix>/dftracer/utils/
         # dftracer_utils_ext*.so next to <prefix>/dftracer/bin/examples/plugins/.
         install_root = Path(ext_file).resolve().parent.parent
-        for suffix in ("so", "dylib"):
+        for suffix in _LIBRARY_SUFFIXES:
             candidate = install_root / "bin" / "examples" / "plugins" / f"{name}.{suffix}"
             if candidate.is_file():
                 return str(candidate)
 
     candidates = []
-    for suffix in ("so", "dylib"):
+    for suffix in _LIBRARY_SUFFIXES:
         candidates += glob.glob(
             os.path.join(str(repo_root), "**", "examples", "plugins", f"{name}.{suffix}"),
             recursive=True,
@@ -187,7 +187,7 @@ def find_installed_example_plugin(name: str) -> str:
     if not ext_file:
         return ""
     install_root = Path(ext_file).resolve().parent.parent
-    for suffix in ("so", "dylib"):
+    for suffix in _LIBRARY_SUFFIXES:
         candidate = install_root / "bin" / "examples" / "plugins" / f"{name}.{suffix}"
         if candidate.is_file():
             return str(candidate)

@@ -53,12 +53,12 @@ _FLOAT64 = 11
 
 
 def _library():
-    root = Path(_ext_module.__file__).resolve().parent.parent / "lib"
+    root = Path(_ext_module.__file__).resolve().parent.parent
     found = [
         p
-        for p in sorted(root.glob("libdftracer_utils_dataframe*"))
+        for p in sorted(root.glob("lib/libdftracer_utils_dataframe*"))
         if p.suffix in (".dylib", ".so")
-    ]
+    ] or list(root.glob("bin/dftracer_utils.dll"))
     if not found:
         pytest.skip("no dataframe library next to the extension")
     return ctypes.CDLL(str(found[0]))

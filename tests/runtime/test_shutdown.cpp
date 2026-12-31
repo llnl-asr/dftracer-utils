@@ -19,13 +19,18 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/runtime/fs/filesystem.h>
 #include <dftracer/utils/runtime/io/ops.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -33,6 +38,7 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -362,6 +368,33 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         expect_cancelled_at_shutdown(rt, probe);
         ::close(fds[0]);
         ::close(fds[1]);
+    }
+
+    SUBCASE("read of a silent pipe through the file system") {
+        const dftu_utils_test::ScopedTestDir dir("shutdown_pipe");
+        const dstd::Path pipe = dir.path() / "pipe";
+        REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+        // An open for reading waits until the pipe has a writer.
+        const dstd::ScopedFd writer(::open(pipe.c_str(), O_RDWR));
+        REQUIRE(writer.valid());
+        auto files = runtime::fs::file_system_for(pipe.view());
+        REQUIRE(files.has_value());
+        auto frame = [&]() -> coro::CoroTask<void> {
+            auto opening = (*files)->open(pipe.view(), {});
+            auto file = co_await std::move(opening);
+            probe.entered.store(true);
+            if (file) {
+                std::uint8_t byte = 0;
+                auto reading = (*file)->read_at(0, {&byte, 1});
+                const auto got = co_await std::move(reading);
+                probe.cancelled.store(!got && got.error().message().find(
+                                                  std::strerror(ECANCELED)) !=
+                                                  dstd::String::npos);
+            }
+            probe.finished.store(true);
+        };
+        rt.submit(frame(), "BlockedOnPipe");
+        expect_cancelled_at_shutdown(rt, probe);
     }
 }
 

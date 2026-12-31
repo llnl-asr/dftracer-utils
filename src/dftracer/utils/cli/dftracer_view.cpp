@@ -490,20 +490,12 @@ static bool parse_agg(dstd::StringView spec, dstd::Vector<AggSpec>& out) {
 
 // Print a collect() result as one JSON object per row.
 static void print_table(FILE* out, const dataframe::DataFrame& table) {
+    constexpr std::int64_t ROWS_PER_WRITE = 1024;
     const std::int64_t nrows = table.num_rows();
-    for (std::int64_t r = 0; r < nrows; ++r) {
-        dftracer::utils::dstd::String s = "{";
-        bool first = true;
-        for (std::size_t c = 0; c < table.columns.size(); ++c) {
-            if (!cli::cli_emittable(table.columns[c].type())) continue;
-            if (!first) s += ",";
-            first = false;
-            s += '"';
-            s += table.names[c];
-            s += "\":";
-            cli::append_cell_json(s, table.columns[c], r);
-        }
-        s += "}\n";
+    dftracer::utils::dstd::String s;
+    for (std::int64_t r = 0; r < nrows; r += ROWS_PER_WRITE) {
+        s.clear();
+        cli::append_rows_json(s, table, r, std::min(r + ROWS_PER_WRITE, nrows));
         std::fwrite(s.data(), 1, s.size(), out);
     }
 }
@@ -1634,6 +1626,12 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
 
     print_summary(run.view, run.files.size(), run.stats);
 
+    if (std::fflush(run.out_target) != 0 || std::ferror(run.out_target) != 0) {
+        DFTRACER_UTILS_LOG_ERROR(
+            "Failed to write the output to {}",
+            run.out_file ? run.final_output.str() : dstd::StringView("stdout"));
+        co_return 1;
+    }
     co_return run.verify_failed ? 1 : 0;
 }
 

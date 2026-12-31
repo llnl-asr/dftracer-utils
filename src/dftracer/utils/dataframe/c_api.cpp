@@ -946,7 +946,8 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
         if (parts.size() == 1) return new dftu_series(*parts.front());
         return dftracer::utils::dataframe::make_chunked(std::move(parts));
     }
-    const std::size_t w = byte_width(col->type, col->fixed_size()).value_or(0);
+    const auto width = byte_width(col->type, col->fixed_size());
+    const std::size_t w = width.value_or(0);
     const bool text =
         col->type == TypeId::String || col->type == TypeId::Binary ||
         col->type == TypeId::LargeString || col->type == TypeId::LargeBinary;
@@ -962,7 +963,8 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
             index_width = 16;
             break;
         case Encoding::Flat:
-            if (text ? !col->offsets.block() : (w == 0 || !col->data.block()))
+            if (text ? !col->offsets.block()
+                     : (!width || (w != 0 && !col->data.block())))
                 return nullptr;
             break;
         default:

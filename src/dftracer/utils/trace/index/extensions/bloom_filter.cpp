@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/constants.h>
+#include <dftracer/utils/dstd/hash/split_block.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -17,17 +18,8 @@ namespace {
 constexpr std::size_t HEADER_SIZE = 13;
 constexpr std::size_t BLOCK_BYTES = 32;  // 8 x u32 = 256 bits
 constexpr std::size_t BLOCK_BITS = BLOCK_BYTES * 8;
-constexpr std::size_t BLOCK_WORDS = BLOCK_BYTES / 4;
-
-// Split block Bloom filter SALT array, taken verbatim from the Apache
-// Parquet spec (parquet-format/BloomFilter.md). Eight odd 32-bit
-// constants; each (h2 * SALT[i]) >> 27 picks one of 32 bits in word i
-// of the 256-bit block, with the 8 bit-selectors empirically
-// uncorrelated. See Apple, "Split block Bloom filters", arXiv:2101.01719.
-constexpr std::uint32_t SALT[BLOCK_WORDS] = {
-    0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
-    0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,
-};
+constexpr std::size_t BLOCK_WORDS = dstd::hash::SPLIT_BLOCK_WORDS;
+static_assert(BLOCK_WORDS * 4 == BLOCK_BYTES);
 
 inline std::size_t block_index(std::uint64_t h1, std::size_t block_count) {
     return static_cast<std::size_t>(
@@ -37,10 +29,8 @@ inline std::size_t block_index(std::uint64_t h1, std::size_t block_count) {
 inline void compute_block_mask(std::uint64_t h2,
                                std::uint32_t (&out)[BLOCK_WORDS]) {
     auto h32 = static_cast<std::uint32_t>(h2 ^ (h2 >> 32));
-    for (std::size_t i = 0; i < BLOCK_WORDS; ++i) {
-        std::uint32_t y = h32 * SALT[i];
-        out[i] = 1U << (y >> 27);
-    }
+    for (std::size_t i = 0; i < BLOCK_WORDS; ++i)
+        out[i] = dstd::hash::split_block_bit(h32, i);
 }
 }  // namespace
 

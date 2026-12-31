@@ -24,6 +24,9 @@
 #include <limits.h>
 #include <signal.h>
 #include <sys/resource.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -106,8 +109,6 @@ SpillDirs named_spill_dirs(dstd::StringView env) {
     return out;
 }
 
-namespace {
-
 // A spill root on a shared file system holds the directories of other hosts,
 // whose pids mean nothing here. Nor do those of another container, which can
 // have the same host name but has its own pid namespace. Nothing
@@ -128,7 +129,29 @@ dstd::Optional<dstd::String> pid_space() {
 dstd::String host_name() {
     char host[256] = {};
     ::gethostname(host, sizeof(host) - 1);
-    dstd::String tag(host);
+    return dstd::String(host);
+}
+
+dstd::String boot_id() {
+#if defined(__linux__)
+    const auto text = dstd::fs::read_file("/proc/sys/kernel/random/boot_id");
+    return text ? dstd::String(trim_ws(*text)) : dstd::String();
+#elif defined(__APPLE__)
+    char id[64] = {};
+    std::size_t size = sizeof(id) - 1;
+    if (::sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0)
+        return {};
+    return dstd::String(id);
+#else
+    return {};
+#endif
+}
+
+namespace {
+
+// The name of this host in the name of a directory, where '_' ends a field.
+dstd::String host_tag() {
+    dstd::String tag = host_name();
     for (char& c : tag)
         if (c == '/' || c == '_') c = '-';
     return tag;
@@ -138,7 +161,7 @@ dstd::String host_name() {
 
 dstd::String owned_prefix(dstd::StringView prefix) {
     return dstd::fmt<"{}_{}{}_{}_">(
-        prefix, host_name(), pid_space().value_or(dstd::String()), ::getpid());
+        prefix, host_tag(), pid_space().value_or(dstd::String()), ::getpid());
 }
 
 void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
@@ -148,7 +171,7 @@ void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
     if (!dir) return;
     auto listing = dir->entries();
     if (!listing) return;
-    const dstd::String tag = dstd::fmt<"{}{}_">(host_name(), *pids);
+    const dstd::String tag = dstd::fmt<"{}{}_">(host_tag(), *pids);
     for (const dstd::DirEntry& entry : *listing) {
         const dstd::StringView name = entry.name;
         if (name.size() <= prefix.size() + 1 || !name.starts_with(prefix) ||

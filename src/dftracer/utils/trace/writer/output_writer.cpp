@@ -530,12 +530,8 @@ dstd::Error io_error(dstd::StringView what, dstd::PathView path,
 }
 
 dstd::Result<void> sync_directory(dstd::PathView path) {
-    auto dir = dstd::Dir::open(path);
-    if (!dir)
-        return common::make_error<"cannot open {} to sync it: {}">(
-            ErrorCode::Io, path.str(), dir.error().message());
-    if (::fsync(dir->fd()) != 0)
-        return common::make_error<"cannot sync {}">(ErrorCode::Io, path.str());
+    auto synced = dstd::fs::sync_directory(path);
+    if (!synced) return io_error("cannot sync", path, synced.error());
     return {};
 }
 

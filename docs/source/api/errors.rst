@@ -27,7 +27,8 @@ library error falls through to ``DFTUtilsError``:
 ``DFTUtilsValueError`` also derives ``ValueError``, so ``except ValueError``
 catches it. ``DFTUtilsNotFoundError`` also derives ``KeyError`` (its ``str`` is
 the plain message), so an unknown column name on an eager or a lazy op is
-caught by either. See :doc:`../cpp_api/runtime` for the underlying C++ model.
+caught by either. ``DFTUtilsBusyError``, for a lock that others hold for too
+long, also derives ``TimeoutError``. See :doc:`../cpp_api/runtime` for the underlying C++ model.
 
 .. autoexception:: dftracer.utils.errors.DFTUtilsError
 
@@ -36,6 +37,8 @@ caught by either. See :doc:`../cpp_api/runtime` for the underlying C++ model.
 .. autoexception:: dftracer.utils.errors.DFTUtilsTranspileError
 
 .. autoexception:: dftracer.utils.errors.DFTUtilsNotFoundError
+
+.. autoexception:: dftracer.utils.errors.DFTUtilsBusyError
 
 .. autoexception:: dftracer.utils.errors.DFTUtilsIOError
 

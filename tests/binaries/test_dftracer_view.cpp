@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
 #include <dataframe/builders_types.h>
+#include <dataframe/type_matrix_rows.h>
 #include <dftracer/utils/cli/json_cell_printer.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/env.h>
@@ -837,6 +838,18 @@ TEST_SUITE("DFTracerView") {
         CHECK(sorted_lines(spilled) == sorted_lines(in_mem));
     }
 
+    TEST_CASE("an output that cannot be written is an error") {
+        ViewCase v;
+        if (!v.ready()) return;
+        const dstd::Path trace = v.trace();
+        const int read_only = ::open(trace.c_str(), O_RDONLY | O_CLOEXEC);
+        REQUIRE(read_only >= 0);
+        const dstd::String args[] = {dftu_utils_test::cli_arg(v.env.dir()),
+                                     "--group-by", "name", "--agg", "count"};
+        CHECK(spawn_wait(v.binary, args, STDOUT_FILENO, read_only).code == 1);
+        ::close(read_only);
+    }
+
     TEST_CASE("--memory-budget is the budget of the process") {
         dftu_utils_test::check_memory_budget_flag(
             find_view_binary(), "dftracer_view",
@@ -1030,6 +1043,8 @@ TEST_SUITE("DFTracerView JSON cell printer") {
     TEST_CASE("Binary is escaped the same way String is") {
         auto b = dataframe::test_types::make_binary({"a\tb"});
         CHECK(cell(b, 0) == "\"a\\tb\"");
+        auto raw = dataframe::test_types::make_binary({"\x89\xC3\xA9\xFF"});
+        CHECK(cell(raw, 0) == "\"?\xC3\xA9?\"");
     }
 
     TEST_CASE("FixedSizeBinary reads its declared width") {
@@ -1084,6 +1099,15 @@ TEST_SUITE("DFTracerView JSON cell printer") {
         CHECK(cell(d128, 1) == "\"-9223372036854775807807\"");
         CHECK(cell(d128, 2) == "\"0\"");
 
+        auto scaled = make_decimal128_series({123, -5, 0});
+        scaled.handle()->params = dataframe::decimal128(38, -2).params;
+        CHECK(cell(scaled, 0) == "\"12300\"");
+        CHECK(cell(scaled, 1) == "\"-500\"");
+        CHECK(cell(scaled, 2) == "\"0\"");
+        scaled.handle()->params = dataframe::decimal128(38, 3).params;
+        CHECK(cell(scaled, 0) == "\"0.123\"");
+        CHECK(cell(scaled, 1) == "\"-0.005\"");
+
         auto d256 = make_decimal256_series({big, -big});
         CHECK(cell(d256, 0) == "\"9223372036854775807807\"");
         CHECK(cell(d256, 1) == "\"-9223372036854775807807\"");
@@ -1114,21 +1138,41 @@ TEST_SUITE("DFTracerView JSON cell printer") {
         CHECK(cell(list, 2) == R"([{"n":3,"s":"c"}])");
     }
 
-    TEST_CASE("cli_emittable leaves out the types it cannot render") {
-        const dataframe::TypeId rendered[] = {
-            dataframe::TypeId::List,      dataframe::TypeId::Struct,
-            dataframe::TypeId::LargeList, dataframe::TypeId::Int64,
-            dataframe::TypeId::Bool,      dataframe::TypeId::Decimal128};
-        for (auto type : rendered) {
-            CAPTURE(static_cast<int>(type));
-            CHECK(dftracer::utils::cli::cli_emittable(type));
-        }
-        const dataframe::TypeId left_out[] = {dataframe::TypeId::FixedSizeList,
-                                              dataframe::TypeId::Map};
-        for (auto type : left_out) {
-            CAPTURE(static_cast<int>(type));
-            CHECK_FALSE(dftracer::utils::cli::cli_emittable(type));
-        }
+    TEST_CASE("a fixed-size list and a map render as JSON") {
+        const auto fixed = dataframe::test_types::build_fixed_size_list();
+        CHECK(cell(fixed, 1) == "[1,1]");
+        const auto map = dataframe::test_types::build_map();
+        CHECK(cell(map, 0) == R"([{"key":"c","value":3}])");
+    }
+
+    TEST_CASE("a float prints as valid JSON that reads back as the value") {
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto f64 =
+            flat_series<double>(dataframe::TypeId::Float64,
+                                {std::numeric_limits<double>::quiet_NaN(), inf,
+                                 -inf, 1e-9, 1e300, 0.1});
+        CHECK(cell(f64, 0) == "null");
+        CHECK(cell(f64, 1) == "9e999");
+        CHECK(cell(f64, 2) == "-9e999");
+        CHECK(cell(f64, 3) == "1e-09");
+        CHECK(dftu_utils_test::to_number<double>(cell(f64, 4)) == 1e300);
+        CHECK(cell(f64, 5) == "0.100000");
+        const auto f32 =
+            flat_series<float>(dataframe::TypeId::Float32, {0.1f, 1e-9f});
+        CHECK(cell(f32, 0) == "0.100000");
+        CHECK(cell(f32, 1) == "1e-09");
+    }
+
+    TEST_CASE("rows print one object per line with escaped names") {
+        dataframe::DataFrame table;
+        table.names = {dstd::SharedString("a\"b"), dstd::SharedString("f")};
+        table.columns.push_back(
+            flat_series<std::int64_t>(dataframe::TypeId::Int64, {1, 2, 3}));
+        table.columns.push_back(
+            flat_series<std::int64_t>(dataframe::TypeId::Int64, {4, 5, 6}));
+        dstd::String out;
+        dftracer::utils::cli::append_rows_json(out, table, 1, 3);
+        CHECK(out == "{\"a\\\"b\":2,\"f\":5}\n{\"a\\\"b\":3,\"f\":6}\n");
     }
 }
 

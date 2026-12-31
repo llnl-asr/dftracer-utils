@@ -92,3 +92,15 @@ TEST_CASE("a UTF-8 sequence cut by the end of the text has size 0") {
     CHECK(dstd::utf8_sequence_size(two, 2) == 2);
     CHECK(dstd::utf8_sequence_size(two, 1) == 0);
 }
+
+TEST_CASE("is_utf8 takes whole sequences only") {
+    CHECK(dstd::is_utf8(""));
+    CHECK(dstd::is_utf8("a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\x7F"));
+    CHECK_FALSE(dstd::is_utf8("a\xC3"));
+    CHECK_FALSE(dstd::is_utf8("\xA9"));
+    CHECK_FALSE(dstd::is_utf8("\xC0\xAF"));
+    CHECK_FALSE(dstd::is_utf8("\xED\xA0\x80"));
+    CHECK_FALSE(
+        dstd::is_utf8("ab\xFF"
+                      "cd"));
+}

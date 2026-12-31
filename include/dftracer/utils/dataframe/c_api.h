@@ -132,6 +132,8 @@ DFTU_EXPORT dftu_series* dftu_series_new_flat(dftu_dtype type, const void* data,
  * the column's data buffer points straight at `data`. `validity` is an
  * Arrow-layout bitmap (1 = valid) or NULL for no nulls, and it is borrowed too
  * (no copy), so both buffers must stay valid until `release(release_ctx)` runs.
+ * The bitmap must also not change until then, here and in the functions below
+ * that borrow one, because a column counts its nulls when it is made.
  *
  * Ownership: the column borrows `data` and `validity`. `release(release_ctx)`
  * runs exactly once, when the last column that uses them (this one, or any made

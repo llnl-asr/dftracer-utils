@@ -37,6 +37,11 @@ inline bool is_owned(const BufferView& view) noexcept {
     return !view.block() || view.block().kind() == memory::Block::Kind::Owned;
 }
 
+/// Whether the lender of the bytes of `view` may still write them.
+inline bool is_lent(const BufferView& view) noexcept {
+    return view.block() && view.block().kind() == memory::Block::Kind::Lent;
+}
+
 /// The bytes of `view` for writing while the column that holds it is being
 /// built. The view must be the only reference to an owned block, so no
 /// reader sees the bytes change. Debug builds assert.

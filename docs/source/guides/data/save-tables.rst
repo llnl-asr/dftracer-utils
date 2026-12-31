@@ -116,4 +116,5 @@ What's next
 
 - :doc:`dataframe` to build and reshape the frame you save.
 - :doc:`lazyframe` to plan a query that ends in a table sink.
+- :doc:`artifacts` to keep several tables, notes and plots in one file.
 - :doc:`../analysis/export` to move a frame to pandas, polars, Arrow or Parquet.

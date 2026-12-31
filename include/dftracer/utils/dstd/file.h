@@ -205,6 +205,10 @@ class File {
 
     Expected<void, Error> sync(SyncMode mode = SyncMode::Data) const;
 
+    /// Sets the times of the file to now, by the clock of its file system. A
+    /// network file system gets it at once and not when the file closes.
+    Expected<void, Error> touch() const;
+
     bool is_open() const noexcept { return handle_ != INVALID_HANDLE; }
 
     /// The handle stays owned by this File and is valid until it closes.

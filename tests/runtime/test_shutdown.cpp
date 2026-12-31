@@ -370,6 +370,7 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         ::close(fds[1]);
     }
 
+#if !defined(__EMSCRIPTEN__)  // which has no named pipes
     SUBCASE("read of a silent pipe through the file system") {
         const dftu_utils_test::ScopedTestDir dir("shutdown_pipe");
         const dstd::Path pipe = dir.path() / "pipe";
@@ -396,6 +397,7 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         rt.submit(frame(), "BlockedOnPipe");
         expect_cancelled_at_shutdown(rt, probe);
     }
+#endif
 }
 
 TEST_CASE("a frame that a shutdown gives up on outlives the pool") {

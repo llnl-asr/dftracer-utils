@@ -179,6 +179,34 @@
         "DFTRACER_UTILS_ENABLE_UBSAN": "ON",
         "DFTRACER_UTILS_COVERAGE": "OFF"
       }
+    },
+    {
+      "name": "wasm",
+      "displayName": "WebAssembly (Release)",
+      "description": "Static libraries for a browser or Node, 64-bit with threads and SIMD. Source emsdk_env.sh first",
+      "inherits": "release",
+      "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-pthread -msimd128 -msse2 -m64",
+        "CMAKE_CXX_FLAGS": "-pthread -msimd128 -msse2 -m64",
+        "DFTRACER_UTILS_BUILD_SHARED": "OFF",
+        "DFTRACER_UTILS_BUILD_BINARIES": "OFF",
+        "DFTRACER_UTILS_ENABLE_VECTORSCAN": "OFF",
+        "DFTRACER_UTILS_MEMORY_BACKEND": "system"
+      }
+    },
+    {
+      "name": "wasm-tests",
+      "displayName": "WebAssembly tests in Node (Release)",
+      "description": "C++ tests as WebAssembly programs that Node runs with the real file system",
+      "inherits": "wasm",
+      "cacheVariables": {
+        "CMAKE_CROSSCOMPILING_EMULATOR": "$env{EMSDK_NODE}",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-O1",
+        "CMAKE_EXE_LINKER_FLAGS": "-sNODERAWFS=1 -sPROXY_TO_PTHREAD=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=8GB -sINITIAL_MEMORY=256MB -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=1MB",
+        "DFTRACER_UTILS_TESTS": "ON",
+        "DFTRACER_UTILS_TEST_PROBES": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -275,6 +303,17 @@
       "displayName": "ASAN+UBSAN Build",
       "configurePreset": "asan-ubsan",
       "jobs": 0
+    },
+    {
+      "name": "wasm",
+      "displayName": "Build WebAssembly",
+      "configurePreset": "wasm"
+    },
+    {
+      "name": "wasm-tests",
+      "displayName": "Build WebAssembly Tests",
+      "configurePreset": "wasm-tests",
+      "targets": "wasm_tests"
     }
   ],
   "testPresets": [
@@ -285,6 +324,28 @@
       "environment": {
         "DFTRACER_UTILS_ELASTIC": "0",
         "DFTRACER_UTILS_MEMORY_EXIT_CHECK": "1"
+      },
+      "execution": {
+        "jobs": 4
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "wasm-tests",
+      "displayName": "Run WebAssembly Tests in Node",
+      "configurePreset": "wasm-tests",
+      "environment": {
+        "DFTRACER_UTILS_ELASTIC": "0"
+      },
+      "filter": {
+        "include": {
+          "name": "^(dstd|common|coro|runtime|comm|store|fileio|domains|trace|arrow|json|yaml|duql|dataframe|memory|layout)/"
+        },
+        "exclude": {
+          "name": "^(trace/index/(test_input_syscalls|test_indexer_abi_c)|trace/views/test_dynamic_prune_t224|memory/test_heap_interposed)$"
+        }
       },
       "execution": {
         "jobs": 4

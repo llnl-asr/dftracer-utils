@@ -2096,7 +2096,8 @@ TEST_SUITE("View - batched row plans") {
         CHECK(budget_of(lf) == small);
         CHECK(budget_of(lf.memory_budget(small * 2)) == small * 2);
         CHECK(budget_of(lf.memory_budget(0)) == 0);
-        CHECK(budget_of(lf.auto_spill()) == lf.auto_spill().memory_budget());
+        const dataframe::LazyFrame spilled = lf.auto_spill();
+        CHECK(budget_of(spilled) == spilled.memory_budget());
         CHECK(budget_of(t.memory_budget(small).lazy().memory_budget(
                   small * 2)) == small);
     }

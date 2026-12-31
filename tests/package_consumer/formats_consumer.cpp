@@ -60,5 +60,8 @@ int main() {
     auto record = reader.parse(R"({"args":{"size":1}})");
     if (!query || !record || query->matches(*record, duql::ArgsFallback::Off))
         return 9;
-    return runtime::io::listen_tcp("127.0.0.1", 0) ? 0 : 10;
+#ifndef __EMSCRIPTEN__
+    if (!runtime::io::listen_tcp("127.0.0.1", 0)) return 10;
+#endif
+    return 0;
 }

@@ -7,6 +7,9 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <pthread.h>
 #include <unistd.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/threading.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -99,6 +102,8 @@ void Thread::set_current_name(StringView name) noexcept {
     cut[n] = '\0';
 #if defined(__APPLE__)
     (void)pthread_setname_np(cut);
+#elif defined(__EMSCRIPTEN__)
+    emscripten_set_thread_name(pthread_self(), cut);
 #else
     (void)pthread_setname_np(pthread_self(), cut);
 #endif

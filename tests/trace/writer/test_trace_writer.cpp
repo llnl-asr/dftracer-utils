@@ -9,8 +9,6 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/value.h>
-#include <dftracer/utils/memory/detail/manager.h>
-#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -24,11 +22,14 @@
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <random>
+#include <thread>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::writer;
@@ -314,28 +315,39 @@ TEST_SUITE("trace::writer::TraceWriter") {
         TraceWriterOptions opts;
         opts.compress = false;
         opts.member_size = std::size_t{1} << 20;
-        auto writer = ok(TraceWriter::open(env.dir() / "t.pfw", opts));
         dstd::String large(std::size_t{2} << 20, 'x');
         large.back() = '\n';
-        dstd::String small(large.substr(large.size() * 3 / 4));
-        dstd::Result<void> refused;
-        {
-            const NoFileGrowth full(1024);
-            // The member fails in the back, after the call, and gives its copy
-            // of the text back when it ends.
-            const memory::Pool& root = memory::detail::Manager::get().root();
-            const std::size_t before = root.live();
-            REQUIRE(writer.write_raw(large));
-            REQUIRE(cap_wait::until(
-                [&] { return root.live() < before + large.size() / 2; }));
-            const CapGuard cap(full_cap());
-            refused = writer.write_raw(small);
-        }
-        REQUIRE(!refused);
-        const auto later = writer.close();
-        REQUIRE(!later);
-        CHECK(refused.error().message() == later.error().message());
-        CHECK_FALSE(later.error().is(dstd::Condition::OutOfMemory));
+        const dstd::String small(large.substr(large.size() * 3 / 4));
+        // Each try has a new writer, as a second write can fill the member and
+        // give the error of the file with no refusal. A try does not count when
+        // the member failed before the write returned, when what it gave back
+        // late left room for the small write, or when it had not failed yet.
+        std::chrono::milliseconds pause{1};
+        REQUIRE(cap_wait::until([&] {
+            auto writer = ok(TraceWriter::open(env.dir() / "t.pfw", opts));
+            dstd::Result<void> refused;
+            dstd::Result<void> later;
+            {
+                const NoFileGrowth full(1024);
+                if (const auto early = writer.write_raw(large); !early) {
+                    REQUIRE_FALSE(
+                        early.error().is(dstd::Condition::OutOfMemory));
+                    return false;
+                }
+                std::this_thread::sleep_for(pause);
+                pause = std::min(pause * 2, std::chrono::milliseconds{1000});
+                {
+                    const CapGuard cap(full_cap());
+                    refused = writer.write_raw(small);
+                }
+                later = writer.close();
+            }
+            REQUIRE(!later);
+            if (refused || later.error().is(dstd::Condition::OutOfMemory))
+                return false;
+            CHECK(refused.error().message() == later.error().message());
+            return true;
+        }));
     }
     TEST_CASE("every call gives the first error") {
         CHECK(

@@ -26,7 +26,7 @@ int run_in_child(Body body) {
         body();
         ::_exit(0);
     }
-    int status = 0;
+    int status = -1;
     ::waitpid(pid, &status, 0);
     return status;
 }

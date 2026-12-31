@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/rename.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -383,14 +384,9 @@ Expected<void, Error> rename(PathView from, PathView to) {
 Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
     const PathCString source(from.str());
     const PathCString target(to.str());
-#if defined(__APPLE__)
-    const int status =
-        ::renamex_np(source.c_str(), target.c_str(), RENAME_EXCL);
-#else
-    const int status = ::renameat2(AT_FDCWD, source.c_str(), AT_FDCWD,
-                                   target.c_str(), RENAME_NOREPLACE);
-#endif
-    if (status == 0) return true;
+    if (internal::rename_exclusive(AT_FDCWD, source.view(), AT_FDCWD,
+                                   target.view()) == 0)
+        return true;
     const int error = errno;
     if (error == EEXIST) return false;
     if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
@@ -405,13 +401,7 @@ Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
 Expected<void, Error> rename_exchange(PathView a, PathView b) {
     const PathCString first(a.str());
     const PathCString second(b.str());
-#if defined(__APPLE__)
-    const int status = ::renamex_np(first.c_str(), second.c_str(), RENAME_SWAP);
-#else
-    const int status = ::renameat2(AT_FDCWD, first.c_str(), AT_FDCWD,
-                                   second.c_str(), RENAME_EXCHANGE);
-#endif
-    if (status == 0) return {};
+    if (internal::rename_swap(first.view(), second.view()) == 0) return {};
     const int error = errno;
     if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
         return Unexpected(

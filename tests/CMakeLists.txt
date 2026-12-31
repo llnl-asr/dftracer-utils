@@ -5,7 +5,15 @@
 
 need_test_deps()
 need_zlib()
-find_package(ZLIB 1.2 REQUIRED)
+if(EMSCRIPTEN)
+  # Emscripten builds its own zlib when a target asks for the port.
+  add_library(ZLIB::ZLIB INTERFACE IMPORTED)
+  target_compile_options(ZLIB::ZLIB INTERFACE --use-port=zlib)
+  target_link_options(ZLIB::ZLIB INTERFACE --use-port=zlib)
+  list(APPEND CMAKE_CROSSCOMPILING_EMULATOR ${CMAKE_CURRENT_SOURCE_DIR}/wasm/run.mjs)
+else()
+  find_package(ZLIB 1.2 REQUIRED)
+endif()
 
 get_target_property(doctest_target doctest::doctest ALIASED_TARGET)
 if(NOT doctest_target)
@@ -16,6 +24,14 @@ target_compile_options(
   INTERFACE
     "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/doctest_text.h\">"
 )
+
+if(EMSCRIPTEN)
+  add_library(wasm_shutdown_listener OBJECT wasm/shutdown_listener.cpp)
+  target_include_directories(
+    wasm_shutdown_listener
+    PRIVATE ${CMAKE_SOURCE_DIR}/include
+            $<TARGET_PROPERTY:${doctest_target},INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
 
 # ##############################################################################
 # Testing Utilities
@@ -2111,9 +2127,16 @@ function(dftu_link_global_new_to_tests)
     endforeach()
     if(has_cxx)
       target_link_libraries(${target} PRIVATE ${startup})
+      if(EMSCRIPTEN AND target MATCHES "_test_")
+        target_link_libraries(${target} PRIVATE wasm_shutdown_listener)
+      endif()
     endif()
   endforeach()
 endfunction()
 
 cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL
                dftu_link_global_new_to_tests)
+
+if(EMSCRIPTEN)
+  add_subdirectory(wasm)
+endif()

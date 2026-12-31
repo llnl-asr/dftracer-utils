@@ -193,6 +193,20 @@ TEST_CASE("AsyncIO - sync fallback: open/close without executor") {
     ::unlink(path.c_str());
 }
 
+TEST_CASE("AsyncIO - an async close gives back the lock of the file") {
+    auto path = create_temp_file("x");
+    dstd::File holder = open_for_read(path);
+    const dstd::File waiter = open_for_read(path);
+    REQUIRE(holder.lock().has_value());
+    CHECK_FALSE(waiter.try_lock().value());
+    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+        const int closed = co_await runtime::io::close_file(holder);
+        CHECK(closed == 0);
+    });
+    CHECK(waiter.try_lock().value());
+    ::unlink(path.c_str());
+}
+
 TEST_CASE("AsyncIO - a stop before close_file leaves the file to its owner") {
     auto path = create_temp_file("x");
     dstd::File file = open_for_read(path);

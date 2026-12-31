@@ -77,6 +77,10 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'mozilla-actions/sccache-action@v0.0.11'
+    '.github/workflows/wasm.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'mozilla-actions/sccache-action@v0.0.11'
     '.github/workflows/wheel.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

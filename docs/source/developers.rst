@@ -130,6 +130,9 @@ Presets
      - Tests + debug logging + Python, for the C++ suite.
    * - ``asan`` / ``tsan`` / ``ubsan`` / ``asan-ubsan``
      - Sanitizer builds (each has matching build/test presets).
+   * - ``wasm`` / ``wasm-tests``
+     - The libraries as 64-bit WebAssembly, and the C++ tests as programs for
+       Node.
 
 .. _build-options:
 
@@ -288,8 +291,8 @@ Both suites are the gate for every commit; run them one after the other,
 not side by side (the two builds compete for cores and the slow tests time
 out).
 
-Sanitizers, Valgrind and a second compiler
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sanitizers
+~~~~~~~~~~
 
 The ``asan``, ``ubsan``, ``asan-ubsan`` and ``tsan`` presets build the C++
 suite under the sanitizer and run it the same way (``cmake --preset
@@ -300,6 +303,39 @@ The Hypothesis properties below and the byte-mutation loop in the
 ``agg_deserialize`` tests reach every C entry point.
 So a sanitized run of the suite is the fuzz run, with no separate framework or
 corpus.
+
+.. _webassembly:
+
+WebAssembly
+~~~~~~~~~~~
+
+The ``wasm`` preset builds the static libraries with Emscripten, as 64-bit
+WebAssembly with threads and SIMD.
+The ``wasm-tests`` preset runs the C++ tests with them in Node, on the real file
+system:
+
+.. code-block:: bash
+
+   . <emsdk>/emsdk_env.sh
+   cmake --preset wasm-tests
+   cmake --build --preset wasm-tests
+   ctest --preset wasm-tests
+
+``tests/wasm/skipped.txt`` lists the test cases that cannot run there.
+Four things differ from a native build:
+
+- A program must call ``dstd::shutdown()`` once, on the thread of ``main()``, after
+  the last use of the library and before ``main()`` returns.
+  Emscripten runs the exit handlers on its main thread, which also serves the
+  file calls, so a store that closes there hangs.
+- A file lock holds between the open files of one process, not against another one.
+- A result past the memory budget stays in memory: that of ``collect()`` and of
+  an eager join, group-by, sort or reshape.
+  Use ``stream()`` or a row limit for a large result.
+- Vectorscan, plugins, tools, forks and sockets are not there.
+
+Valgrind and gcc 12
+~~~~~~~~~~~~~~~~~~~
 
 Valgrind and gcc 12 run in Docker (the host's Docker, any platform):
 

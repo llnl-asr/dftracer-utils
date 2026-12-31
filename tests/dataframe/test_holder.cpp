@@ -647,7 +647,7 @@ TEST_CASE("a run with a promise is cut where its rows find no room") {
     Holder h("op", 0, on_disk);
     memory::Reservation other = PoolAccess::reserve(
         memory::detail::current_pool(),
-        static_cast<std::size_t>(Query::hard_left() - 8 * MIB));
+        static_cast<std::size_t>(Query::hard_left() - 6 * MIB));
     // The rows take 8 MiB, and a write of them three copies.
     CHECK_FALSE(spill::write_run(*writer, columns, ROWS, ROWS));
     writer->set_promise(&h.promise());

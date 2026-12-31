@@ -19,9 +19,14 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten.h>
 #endif
 
 namespace fresh_process {
+
+/// What announce() writes: a byte that no test prints.
+inline constexpr char ANNOUNCED = '\x06';
 
 inline std::string self_path() {
     char buffer[4096];
@@ -65,7 +70,7 @@ inline void announce() {
     // exact counters of a fresh process, where an allocation would show.
     const char* fd = std::getenv("DFTRACER_UTILS_FRESH_PROCESS_FD");
     if (fd == nullptr) return;
-    char byte = 'x';
+    char byte = ANNOUNCED;
     ssize_t written = ::write(std::atoi(fd), &byte, 1);
     (void)written;
 }
@@ -76,6 +81,62 @@ inline void announce_abort() {
     announce();
     ::signal(SIGABRT, SIG_DFL);
 }
+
+#if defined(__EMSCRIPTEN__)
+
+EM_JS_DEPS(fresh_process, "$UTF8ToString,$stringToUTF8");
+
+/// As below, in a new Node process. An abort there exits with 1, so the status
+/// comes from the text that Emscripten writes. That text goes to a file,
+/// because a write to a full pipe does not wait there and the text is lost.
+inline Result run(std::string_view test_case, int timeout_ms = 0) {
+    std::string filter = "--test-case=";
+    filter.append(test_case);
+    std::string env;
+    for (char** entry = environ; *entry != nullptr; ++entry) {
+        env += *entry;
+        env += '\n';
+    }
+    env += "DFTRACER_UTILS_FRESH_PROCESS_FD=2";
+    Result result;
+    result.output.resize(std::size_t{1} << 22);
+    // clang-format off
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdollar-in-identifier-extension"
+    EM_ASM({
+        const env = {};
+        for (const entry of UTF8ToString($1).split("\n")) {
+            const at = entry.indexOf("=");
+            if (at > 0) env[entry.slice(0, at)] = entry.slice(at + 1);
+        }
+        const fs = require("node:fs");
+        const file = require("node:os").tmpdir() + "/stderr-" + process.pid;
+        const fd = fs.openSync(file, "w");
+        const child = require("node:child_process").spawnSync(
+            process.execPath, [process.argv[1], UTF8ToString($0), "--no-skip"],
+            { env, stdio: ["ignore", "inherit", fd], timeout: $2,
+              killSignal: "SIGKILL" });
+        fs.closeSync(fd);
+        const text = fs.readFileSync(file, "utf8");
+        fs.rmSync(file);
+        const aborted = text.includes("Aborted(");
+        HEAP32[$3 / 4] = child.signal ? 9 : aborted ? 6 : child.status << 8;
+        stringToUTF8(text, $4, $5);
+    }, filter.c_str(), env.c_str(), timeout_ms, &result.status,
+       result.output.data(), static_cast<int>(result.output.size()));
+#pragma clang diagnostic pop
+    // clang-format on
+    result.output.resize(result.output.find('\0'));
+    if (const auto at = result.output.find(ANNOUNCED);
+        at != std::string::npos) {
+        result.announced = true;
+        result.output.erase(at, 1);
+    }
+    std::fputs(result.output.c_str(), stderr);
+    return result;
+}
+
+#else
 
 /// Runs one test case of this binary that is skipped by default in a new
 /// process, so it starts with no heap, cache or thread state from the tests
@@ -156,6 +217,8 @@ inline Result run(std::string_view test_case, int timeout_ms = 0) {
     ::close(fds[0]);
     return result;
 }
+
+#endif
 
 }  // namespace fresh_process
 

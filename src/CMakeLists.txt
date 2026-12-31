@@ -118,11 +118,13 @@ set(DFTRACER_UTILS_DSTD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/path.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shared_string.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shutdown.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/simd.cpp
@@ -596,6 +598,9 @@ create_library(
 foreach(variant objects shared static)
   dftu_variant_target(VARIANT_TARGET dftracer_utils_memory ${variant})
   if(TARGET ${VARIANT_TARGET})
+    if(EMSCRIPTEN)
+      target_compile_definitions(${VARIANT_TARGET} INTERFACE __trivial_abi__=)
+    endif()
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_memory_objects)
       target_compile_options(dftracer_utils_memory_objects
@@ -2004,16 +2009,18 @@ foreach(variant objects shared static)
     # prefixes an underscore, and does not default to --as-needed, which is why
     # the shared half only ever failed on Linux.
     if(APPLE)
-      set(host_ops_anchor "_dftu_register_host_ops")
+      set(host_ops_anchor "LINKER:-u,_dftu_register_host_ops")
+    elseif(EMSCRIPTEN)
+      # emcc takes a bare -u as an input file.
+      set(host_ops_anchor "LINKER:--undefined=dftu_register_host_ops")
     else()
-      set(host_ops_anchor "dftu_register_host_ops")
+      set(host_ops_anchor "LINKER:-u,dftu_register_host_ops")
     endif()
     # The one library holds every object, so a shared link references it
     # directly and needs neither the anchor nor --no-as-needed.
     if(NOT variant STREQUAL "objects"
        AND NOT (DFTRACER_UTILS_SINGLE_LIBRARY AND variant STREQUAL "shared"))
-      target_link_options(${VARIANT_TARGET} INTERFACE
-                          "LINKER:-u,${host_ops_anchor}")
+      target_link_options(${VARIANT_TARGET} INTERFACE "${host_ops_anchor}")
       # GNU ld does not count -u as a reference when deciding --as-needed, so
       # the shared library is still dropped from DT_NEEDED and its initializer
       # never runs. Keep the dependency explicitly; Mach-O has no --as-needed

@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
@@ -17,11 +18,20 @@
 
 namespace dftracer::utils::dataframe::exec {
 
+#if defined(__EMSCRIPTEN__)
+// mmap there reads the file into memory once and shows no later write.
+inline constexpr bool CAN_MAP_FILES = false;
+#else
+inline constexpr bool CAN_MAP_FILES = true;
+#endif
+
 /// The first part that would exceed `budget` and all later parts share one
-/// unlinked spill file. Nested columns stay in memory.
+/// unlinked spill file, where files can be mapped. Nested columns stay in
+/// memory.
 class PartHolder {
    public:
-    explicit PartHolder(std::uint64_t budget) : budget_(budget) {}
+    explicit PartHolder(std::uint64_t budget)
+        : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET) {}
 
     dstd::Result<void> add(DataFrame&& df);
     dstd::Vector<DataFrame> take() { return std::move(parts_); }

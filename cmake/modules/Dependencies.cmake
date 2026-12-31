@@ -213,6 +213,21 @@ function(need_simdjson)
       # Suppress warnings from simdjson (third-party code)
       target_compile_options(simdjson_static PRIVATE -w)
       target_compile_definitions(simdjson_static PRIVATE SIMDJSON_EXCEPTIONS=0)
+      if(EMSCRIPTEN)
+        # simdjson has no wasm code: its SSE4.2 code runs on the SSE headers of
+        # Emscripten and cmake/wasm/x86intrin.h.
+        target_include_directories(
+          simdjson_static SYSTEM
+          PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/cmake/wasm>)
+        target_compile_options(simdjson_static
+                               PUBLIC $<BUILD_INTERFACE:-msse4.2>)
+        target_compile_definitions(
+          simdjson_static
+          PUBLIC $<BUILD_INTERFACE:__PCLMUL__=1>
+                 $<BUILD_INTERFACE:SIMDJSON_IMPLEMENTATION_WESTMERE=1>
+                 $<BUILD_INTERFACE:SIMDJSON_IMPLEMENTATION_FALLBACK=0>
+                 $<BUILD_INTERFACE:SIMDJSON_BUILTIN_IMPLEMENTATION=westmere>)
+      endif()
       set_target_properties(
         simdjson_static
         PROPERTIES OUTPUT_NAME simdjson
@@ -807,6 +822,11 @@ endfunction()
 
 function(need_pcre2)
   if(NOT pcre2_ADDED AND NOT TARGET pcre2-8-static)
+    # WebAssembly cannot run machine code that a program writes.
+    set(pcre2_jit ON)
+    if(EMSCRIPTEN)
+      set(pcre2_jit OFF)
+    endif()
     cpmaddpackage(
       NAME
       pcre2
@@ -823,7 +843,7 @@ function(need_pcre2)
       "PCRE2_BUILD_PCRE2_8 ON"
       "PCRE2_BUILD_PCRE2_16 OFF"
       "PCRE2_BUILD_PCRE2_32 OFF"
-      "PCRE2_SUPPORT_JIT ON"
+      "PCRE2_SUPPORT_JIT ${pcre2_jit}"
       "PCRE2_SUPPORT_UNICODE ON"
       "PCRE2_BUILD_PCRE2GREP OFF"
       "PCRE2_BUILD_TESTS OFF"

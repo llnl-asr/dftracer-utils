@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       name:
-        description: The platform name in the tarball, such as linux-x86_64.
+        description: The platform name in the tarball, such as linux-x86_64 or wasm.
         required: true
         type: string
       version:
@@ -48,8 +48,8 @@ jobs:
         with:
           xcode-version: "16.2"
 
-      - name: Set up sccache (macOS)
-        if: runner.os == 'macOS'
+      - name: Set up sccache (macOS and wasm)
+        if: runner.os == 'macOS' || inputs.name == 'wasm'
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Cache CPM dependency sources
@@ -70,14 +70,15 @@ jobs:
         run: |
           v=$(scripts/ci/version.sh)
           echo "VERSION=$v" >> "$GITHUB_ENV"
+          mkdir -p .deps
 
       - name: Restore dependency installs
+        if: inputs.name != 'wasm'
         run: |
-          mkdir -p .deps
           scripts/ci/deps_cache.sh restore wheel .deps
 
       - name: Build and pack (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.name != 'wasm'
         run: |
           arch=$(uname -m)
           docker run --rm -v "$PWD:/project" -v "$PWD/.deps:/deps" -w /project \
@@ -95,11 +96,24 @@ jobs:
 
       # The static libraries need the C++ runtime of GCC 14.
       - name: Link the package with the oldest compiler (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.name != 'wasm'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake make gcc-12 g++-12
           CC=gcc-12 CXX=g++-12 scripts/ci/check_package.sh "package/dftracer-utils-$VERSION-${{ inputs.name }}.tar.gz" shared
+
+      - name: Install Emscripten
+        if: inputs.name == 'wasm'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          scripts/ci/install_emsdk.sh "$RUNNER_TEMP/emsdk"
+
+      - name: Build and pack (wasm)
+        if: inputs.name == 'wasm'
+        run: |
+          . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          scripts/ci/package.sh "$PWD/.deps" "$PWD/package/dftracer-utils-$VERSION-wasm.tar.gz" wasm
 
       - name: Build and pack (macOS)
         if: runner.os == 'macOS'
@@ -111,6 +125,7 @@ jobs:
           scripts/ci/package.sh "$PWD/.deps" "$PWD/package/dftracer-utils-$VERSION-${{ inputs.name }}.tar.gz"
 
       - name: Save dependency installs
+        if: inputs.name != 'wasm'
         run: scripts/ci/deps_cache.sh save wheel .deps
 
       - uses: actions/upload-artifact@v7.0.2

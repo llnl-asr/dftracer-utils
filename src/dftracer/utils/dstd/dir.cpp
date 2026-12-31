@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/rename.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -199,14 +200,9 @@ Expected<bool, Error> Dir::rename_no_replace(StringView name, const Dir& to,
                                              StringView to_name) const {
     const PathCString from(name);
     const PathCString target(to_name);
-#if defined(__APPLE__)
-    const int status = ::renameatx_np(fd_.get(), from.c_str(), to.fd(),
-                                      target.c_str(), RENAME_EXCL);
-#else
-    const int status = ::renameat2(fd_.get(), from.c_str(), to.fd(),
-                                   target.c_str(), RENAME_NOREPLACE);
-#endif
-    if (status == 0) return true;
+    if (internal::rename_exclusive(fd_.get(), from.view(), to.fd(),
+                                   target.view()) == 0)
+        return true;
     const int error = errno;
     if (error == EEXIST) return false;
     if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {

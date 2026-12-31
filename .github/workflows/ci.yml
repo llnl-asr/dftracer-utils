@@ -40,6 +40,7 @@ jobs:
       wheels: ${{ steps.tier.outputs.wheels }}
       native: ${{ steps.tier.outputs.native }}
       risky: ${{ steps.tier.outputs.risky }}
+      wasm: ${{ steps.tier.outputs.wasm }}
       all-wheel-tests: ${{ steps.tier.outputs.all-wheel-tests }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -68,6 +69,7 @@ jobs:
               - '.github/workflows/linux-tests.yml'
               - '.github/workflows/naming.yml'
               - '.github/workflows/package.yml'
+              - '.github/workflows/wasm.yml'
               - '.github/actions/**'
               - 'scripts/**'
               - 'examples/**'
@@ -85,6 +87,17 @@ jobs:
               - 'tests/trace/**/*memory*'
               - 'cmake/**'
               - '.github/workflows/{test,sanitizers}.yml'
+            wasm:
+              - 'tests/wasm/**'
+              - 'cmake/**'
+              - 'CMakePresets.json'
+              - '{include/dftracer/utils,src/dftracer/utils}/memory/heap*'
+              - 'include/dftracer/utils/common/platform_compat.h'
+              - 'include/dftracer/utils/dstd/{bits,int128}.h'
+              - 'src/dftracer/utils/dstd/{rename,file_lock}.*'
+              - 'src/dftracer/utils/dataframe/exec/parts.h'
+              - '.github/workflows/wasm.yml'
+              - 'scripts/ci/install_emsdk.sh'
             packaging:
               - 'pyproject.toml'
               - 'setup.py'
@@ -127,14 +140,15 @@ jobs:
           WEB: ${{ steps.filter.outputs.web }}
           NATIVE: ${{ steps.native.outputs.native }}
           RISKY: ${{ steps.filter.outputs.risky }}
+          WASM: ${{ steps.filter.outputs.wasm }}
           PACKAGING: ${{ steps.filter.outputs.packaging }}
         run: |
           if [ "$LEFT" = true ]; then
-            FULL=false CODE=false WEB=false NATIVE=false RISKY=false PACKAGING=false
+            FULL=false CODE=false WEB=false NATIVE=false RISKY=false WASM=false PACKAGING=false
           elif [ "$FULL" = true ]; then
-            CODE=true WEB=true NATIVE=true RISKY=true
+            CODE=true WEB=true NATIVE=true RISKY=true WASM=true
           elif [ "$GITHUB_EVENT_NAME" = push ]; then
-            CODE=true WEB=false NATIVE=false RISKY=false
+            CODE=true WEB=false NATIVE=false RISKY=false WASM=false
           elif [ "$CODE" != true ]; then
             NATIVE=false RISKY=false
           fi
@@ -149,6 +163,7 @@ jobs:
             echo "wheels=$wheels"
             echo "native=$NATIVE"
             echo "risky=$RISKY"
+            echo "wasm=$WASM"
             echo "all-wheel-tests=$all_wheel_tests"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -227,6 +242,16 @@ jobs:
       actions: read
     uses: ./.github/workflows/sanitizers.yml
     secrets: inherit
+
+  wasm:
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/wasm.yml
+    secrets: inherit
+    with:
+      quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
 
   web:
     needs: changes
@@ -339,7 +364,7 @@ jobs:
   # skipped; a job that got no machine is "abandoned", which GitHub does not show as red.
   summary:
     name: Summary
-    needs: [changes, abi-manifest, naming, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
+    needs: [changes, abi-manifest, naming, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, wasm, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
     if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

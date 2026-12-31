@@ -47,7 +47,7 @@ int in_child(Body body) {
         ::alarm(30);
         _exit(body());
     }
-    int status = 0;
+    int status = -1;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
@@ -155,7 +155,7 @@ int fork_in_callback(bool repeats, bool at_end) {
         coro::process_timers().register_timeout(Delay(0), std::move(once));
     }
     REQUIRE(eventually([&] { return child.load() != 0; }));
-    int status = 0;
+    int status = -1;
     waitpid(child.load(), &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
@@ -252,7 +252,7 @@ TEST_SUITE("ProcessTimers") {
                 ::alarm(20);
                 _exit(fires() ? Ok : NeverFired);
             }
-            int status = 0;
+            int status = -1;
             waitpid(pid, &status, 0);
             first.join();
             if (!WIFEXITED(status)) return NeverFired;

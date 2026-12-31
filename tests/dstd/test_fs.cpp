@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
@@ -98,6 +99,27 @@ TEST_CASE("stat reports size, kind and mtime") {
     REQUIRE(via_stat.has_value());
     CHECK(via_stat->kind == dstd::fs::FileKind::File);
     CHECK(via_stat->size == 5);
+}
+
+TEST_CASE("stat of a path and of the open file agree") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_stat_agree");
+    dir.create_file("a.txt", "hello");
+    const dstd::Path path = in(dir, "a.txt");
+    auto file =
+        dstd::File::open(path.view(), {.access = dstd::Access::ReadWrite});
+    REQUIRE(file.has_value());
+    REQUIRE(file->write_all_at(5, dstd::StringView("abc")).has_value());
+
+    const auto by_path = dstd::fs::stat(path.view());
+    const auto by_file = file->stat();
+    REQUIRE(by_path.has_value());
+    REQUIRE(by_file.has_value());
+    CHECK(by_path->size == 8);
+    CHECK(by_path->size == by_file->size);
+    CHECK(by_path->mtime_ns == by_file->mtime_ns);
+    CHECK(by_path->kind == by_file->kind);
+    CHECK(by_path->mode == by_file->mode);
+    CHECK(by_path->id == by_file->id);
 }
 
 TEST_CASE("a failure carries the errno text and its condition") {

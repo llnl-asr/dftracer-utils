@@ -43,6 +43,12 @@ fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept;
 /// when the handle holds it. @p name goes in an error.
 Expected<fs::FileStat, Error> stat_handle(HANDLE handle, StringView name);
 
+/// Fills @p out for the file or directory @p name without opening it. Returns 0
+/// or a GetLastError code. ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND are
+/// final. After another one the caller has to open it: it is a link, or this
+/// Windows or this disk does not know the call.
+DWORD stat_name(const wchar_t* name, fs::FileStat& out);
+
 /// Sets the time of the last write to @p ns nanoseconds since the Unix epoch.
 /// Returns 0 or a GetLastError code.
 DWORD set_mtime(HANDLE handle, std::uint64_t ns) noexcept;

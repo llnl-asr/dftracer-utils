@@ -259,7 +259,12 @@ struct Scratch {
     }
 };
 
-thread_local Scratch t_scratch;
+// A thread_local of the file would take memory in each new thread of a Windows
+// process.
+Scratch& scratch() {
+    thread_local Scratch made;
+    return made;
+}
 
 Value of_element(simdjson::dom::element e) {
     using T = simdjson::dom::element_type;
@@ -292,7 +297,7 @@ Value of_cell(const Cell& c) {
             return VNull{};
         case Cell::Kind::Array:
         case Cell::Kind::Object:
-            return t_scratch.parse(std::get<dstd::String>(c.value));
+            return scratch().parse(std::get<dstd::String>(c.value));
         case Cell::Kind::Value:
             break;
     }
@@ -782,7 +787,7 @@ dstd::Optional<dstd::StringView> str(const Value& v) {
 
 // The container `json` spells, parsed into the scratch arena.
 Value parsed(dstd::StringView json) {
-    const Value v = t_scratch.parse(t_scratch.own(dstd::String(json)));
+    const Value v = scratch().parse(scratch().own(dstd::String(json)));
     if (std::holds_alternative<VMissing>(v)) return VNull{};
     return v;
 }
@@ -862,7 +867,7 @@ Value members(const Value& v, bool keys) {
 Value parse_json(const Value& v) {
     const auto s = str(v);
     if (!s) return VNull{};
-    const Value x = t_scratch.parse(*s);
+    const Value x = scratch().parse(*s);
     if (const auto* el = std::get_if<simdjson::dom::element>(&x))
         return of_element(*el);
     return VNull{};
@@ -969,7 +974,7 @@ Value join(const Value& v, const Value& sep) {
         first = false;
         out += *p;
     }
-    return t_scratch.own(std::move(out));
+    return scratch().own(std::move(out));
 }
 
 template <class Record>
@@ -1286,7 +1291,7 @@ class TermEval {
                     if (!t) return VNull{};
                     out += *t;
                 }
-                return t_scratch.own(std::move(out));
+                return scratch().own(std::move(out));
             }
             case Fn::Lower:
             case Fn::Upper: {
@@ -1297,7 +1302,7 @@ class TermEval {
                     ch = c.fn == Fn::Lower ? dstd::to_ascii_lower(ch)
                                            : dstd::to_ascii_upper(ch);
                 }
-                return t_scratch.own(std::move(out));
+                return scratch().own(std::move(out));
             }
             case Fn::Trim: {
                 const auto s = str(arg(c, 0));
@@ -1337,7 +1342,7 @@ class TermEval {
             case Fn::Json: {
                 auto t = text_of(arg(c, 0), true);
                 if (!t) return VNull{};
-                return t_scratch.own(std::move(*t));
+                return scratch().own(std::move(*t));
             }
             case Fn::Type:
                 return type_name(arg(c, 0));
@@ -1350,7 +1355,7 @@ class TermEval {
                 if (str(v)) return v;
                 auto t = text_of(v, false);
                 if (!t) return VNull{};
-                return t_scratch.own(std::move(*t));
+                return scratch().own(std::move(*t));
             }
             case Fn::Slice:
                 return slice(arg(c, 0), arg(c, 1),
@@ -1397,7 +1402,7 @@ class TermEval {
                     regex_replace(*c.pattern, *c.substitution, *s, out);
                 if (r == MatchResult::Limit) return VNull{};
                 if (r == MatchResult::No) return *s;
-                return t_scratch.own(std::move(out));
+                return scratch().own(std::move(out));
             }
             case Fn::DatePart:
             case Fn::FormatTime: {
@@ -1425,7 +1430,7 @@ class TermEval {
                 dstd::String out;
                 common::format_time(out, ct,
                                     std::get<dstd::String>(fmt->value));
-                return t_scratch.own(std::move(out));
+                return scratch().own(std::move(out));
             }
         }
         return VNull{};
@@ -1476,7 +1481,7 @@ class TermEval {
             pos = hit + from->size();
         }
         out.append(s->substr(pos));
-        return t_scratch.own(std::move(out));
+        return scratch().own(std::move(out));
     }
 };
 
@@ -1848,7 +1853,7 @@ struct OnDemandRecord {
             case OdLeaf::Kind::Double:
                 return l.d;
             case OdLeaf::Kind::Container:
-                return t_scratch.parse(json::detail::value_extent(
+                return scratch().parse(json::detail::value_extent(
                     dstd::StringView(v.raw_json_token().data(),
                                      static_cast<std::size_t>(
                                          event.text.data() + event.text.size() -
@@ -1897,7 +1902,7 @@ Truth eval(const detail::QueryNode& node, const Record& rec) {
             } else if constexpr (std::is_same_v<T, detail::NotNode>) {
                 return t_not(eval(*n.operand, rec));
             } else {
-                t_scratch.reset();
+                scratch().reset();
                 return truth(TermEval<Record>(rec)(*n.term));
             }
         },

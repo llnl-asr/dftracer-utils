@@ -234,6 +234,8 @@ def test_a_row_number_does_not_hide_the_columns_of_a_waiting_group_by(keys, last
         lambda f, c: f.filter(col(c) > 0),
         lambda f, c: f.select(["i", c]),
         lambda f, c: f.with_columns((col(c) + 1).alias("q")),
+        lambda f, c: f.sort(c),
+        lambda f, c: f,
     ],
 )
 @pytest.mark.parametrize("name", ["w", "a"])

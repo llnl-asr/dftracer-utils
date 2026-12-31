@@ -5591,16 +5591,19 @@ bool added_data_named(const LazyOp& op, const LazyFrame& added) {
     return known ? *known : data_named(added);
 }
 
-// Whether `op` names its output columns by the data it reads. A frame op or a
-// deferred op that lists no name does.
+// Whether `op` names its output columns by the data it reads.
 bool names_by_data(const LazyOp& op) {
-    if (const auto* f = std::get_if<FrameOp>(&op.node))
-        return f->out_names.empty();
-    if (const auto* d = std::get_if<DeferredOp>(&op.node))
-        return d->names.empty();
     return std::holds_alternative<PivotOp>(op.node) ||
            std::holds_alternative<ToDummiesOp>(op.node) ||
            std::holds_alternative<DescribeOp>(op.node);
+}
+
+// Whether `op` is a frame op or a deferred op that cannot name its output yet.
+bool lists_no_name(const LazyOp& op) {
+    if (const auto* f = std::get_if<FrameOp>(&op.node))
+        return f->out_names.empty();
+    const auto* d = std::get_if<DeferredOp>(&op.node);
+    return d && d->names.empty();
 }
 
 // Whether the schema of `lf` lists no column.
@@ -5733,11 +5736,15 @@ bool names_after(bool is_named, const LazyOp& op) {
 
 // Whether `op` runs on a frame, not on a chain of cursors, after a plan of
 // `flags`: a deferred op, a concat of a plan that has to be collected first or
-// after a plan that names its columns by data, or any op but a filter after one
-// that names its columns by data.
+// after a plan that names its columns by data, any op but a filter after one
+// that names its columns by data, or a row number after one that lists none.
 bool waits_after(const detail::PlanFlags& flags, const LazyOp& op) {
     if (std::holds_alternative<DeferredOp>(op.node)) return true;
     if (flags.has_data_names && !std::holds_alternative<FilterOp>(op.node))
+        return true;
+    // The row number lists its name, and the other columns have none to go by.
+    if (flags.named && flags.schema == detail::SchemaState::Empty &&
+        std::holds_alternative<WithRowIndexOp>(op.node))
         return true;
     // The test of LazyFrame::concat: a plan that holds a pivot, to_dummies or
     // describe before this op, also in a plan a semi, anti or nest join reads,
@@ -5764,7 +5771,8 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     const bool names_right =
         join && added && names_right_from_data(*added, join->how);
     const bool added_named = added && added_data_named(op, *added);
-    const bool opens_named = names_by_data(op) || added_named || names_right;
+    const bool opens_named =
+        names_by_data(op) || lists_no_name(op) || added_named || names_right;
     const bool opens_rest = added && (added_can_carry_rest(op, *added) ||
                                       added_named || names_right);
     const bool omits = rest_rule(op, {}) == RestRule::Omits;

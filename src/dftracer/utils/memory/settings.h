@@ -207,6 +207,8 @@ void note_refused(Refused why) noexcept;
 /// refused it when the cause is Refused::Cap.
 Refused last_refused() noexcept;
 std::size_t last_refused_cap() noexcept;
+/// The hard cap that the calling thread's last backing met, zero for none.
+std::size_t last_met_cap() noexcept;
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 /// Points inside a cap check where a test runs code to force a schedule.
@@ -314,12 +316,15 @@ void set_cap_probe(CapProbeHook hook) noexcept;
 void cap_probe(CapProbe point) noexcept;
 /// The rounded charge @p pool holds in its parent.
 std::ptrdiff_t pool_charged(const Pool& pool) noexcept;
-/// The next map from the operating system fails, once.
-void fail_next_map() noexcept;
+/// The next @p count maps of the page heap from the operating system fail.
+void fail_next_map(std::uint32_t count = 1) noexcept;
+/// The next @p count times the page heap backs mapped pages fail.
+void fail_next_back(std::uint32_t count = 1) noexcept;
 /// The cap is unresolved again, as at process start, and config() reports
 /// the default.
 void unresolve_hard_cap() noexcept;
 bool take_map_failure() noexcept;
+bool take_back_failure() noexcept;
 /// Replace constants::CAP_STALL_MS; zero restores it.
 void set_cap_stall_ms(std::uint64_t ms) noexcept;
 /// The exact bytes of the reservations the cap admitted and has not released.

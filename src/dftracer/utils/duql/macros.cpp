@@ -326,7 +326,7 @@ PathRegistry& registry() {
             dstd::Set<dstd::String> dropped_loaded;
             dstd::Vector<Macro> dropped_macros;
             std::lock_guard<std::mutex> lock(held.mu);
-            dropped_loaded.swap(held.loaded);
+            dropped_loaded.merge(held.loaded);
             dropped_macros.swap(held.macros);
             held.env_loaded = false;
         });

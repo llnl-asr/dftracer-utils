@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/debug.h>
 #include <dftracer/utils/memory/detail/constants.h>
@@ -7,8 +8,9 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
+#include <dftracer/utils/memory/os_memory.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/settings.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -54,10 +56,7 @@ std::atomic<std::size_t> g_expected_heaps{0};
 // a thread pool said it runs, and at least a worker a processor besides the
 // main thread and the pool monitor.
 std::size_t expected_heaps() noexcept {
-    static const std::size_t cpus = [] {
-        const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
-        return static_cast<std::size_t>(n > 0 ? n : 1) + 2;
-    }();
+    static const std::size_t cpus = online_processors() + 2;
     return std::max(cpus, g_expected_heaps.load(std::memory_order_relaxed));
 }
 
@@ -137,7 +136,7 @@ constexpr Dispatch dispatch_of(Backend backend, bool debug) noexcept {
 
 // The other settings are stored before the dispatch value, which readers load
 // with acquire.
-[[gnu::noinline]] Dispatch resolve_dispatch() noexcept {
+DFTRACER_UTILS_NOINLINE Dispatch resolve_dispatch() noexcept {
     Resolved resolved = resolve_environment();
     g_decay_ms.store(resolved.config.decay_ms, std::memory_order_relaxed);
     g_exit_check.store(resolved.exit_check, std::memory_order_relaxed);
@@ -157,8 +156,8 @@ Dispatch dispatch() noexcept {
 // frame of their own and keep the return address of the public entry as the
 // site. Kept allocations may take the room the cap keeps back.
 template <bool Fatal, bool Kept = Fatal>
-[[gnu::noinline]] void* allocate_other(std::size_t size, std::size_t align,
-                                       void* site) {
+DFTRACER_UTILS_NOINLINE void* allocate_other(std::size_t size,
+                                             std::size_t align, void* site) {
     switch (dispatch()) {
         case Dispatch::PageHeap:
             if constexpr (Fatal) return page_allocate(size, align);
@@ -180,8 +179,8 @@ template <bool Fatal, bool Kept = Fatal>
     abort_with("dftracer-utils memory: unknown backend\n");
 }
 
-[[gnu::noinline]] void deallocate_other(void* p, std::size_t size,
-                                        bool sized) noexcept {
+DFTRACER_UTILS_NOINLINE void deallocate_other(void* p, std::size_t size,
+                                              bool sized) noexcept {
     switch (dispatch()) {
         case Dispatch::PageHeap:
             sized ? page_deallocate(p, size) : page_deallocate(p);
@@ -236,15 +235,16 @@ namespace {
 
 // The one counter the hard cap meets: the bytes the heap backs.
 std::atomic<std::size_t> g_backed{0};
-thread_local const CapSnapshot* t_snapshot = nullptr;
-// Why the thread's last backing failed, and the cap that refused it, for the
-// abort message and a typed refusal.
-thread_local Refused t_refused = Refused::No;
-thread_local std::size_t t_refused_cap = 0;
+constinit thread_local const CapSnapshot* t_snapshot = nullptr;
+// Why the thread's last backing failed, and the hard cap it met, for the abort
+// message, a typed refusal and the retry.
+constinit thread_local Refused t_refused = Refused::No;
+constinit thread_local std::size_t t_met_cap = 0;
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 std::atomic<CapProbeHook> g_cap_probe{nullptr};
-std::atomic<bool> g_fail_map{false};
+std::atomic<std::uint32_t> g_fail_maps{0};
+std::atomic<std::uint32_t> g_fail_backs{0};
 #endif
 
 // One compare-and-swap, so two threads never pass @p cap with the same bytes.
@@ -274,7 +274,7 @@ std::size_t over(std::size_t total, std::size_t bytes,
 // limit readers allocate nothing through this heap, so no reader waits for
 // another, none runs uncapped and a fork leaves no half-made state. One swap
 // publishes it; a configure() that lands first wins.
-[[gnu::noinline]] std::size_t resolve_hard_cap() noexcept {
+DFTRACER_UTILS_NOINLINE std::size_t resolve_hard_cap() noexcept {
     const std::size_t value = std::min(default_hard_cap(), CAP_MAX);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::CapResolve);
@@ -396,12 +396,12 @@ std::size_t backed_total() noexcept {
 
 bool charge_backing(std::size_t bytes, const Limit& limit,
                     BackCharge& out) noexcept {
+    t_met_cap = limit.hard;
     if (limit.hard == 0) {
         g_backed.fetch_add(bytes, std::memory_order_release);
     } else if (!add_within(g_backed, bytes,
                            std::min(limit.hard, limit.fallible))) {
         t_refused = Refused::Cap;
-        t_refused_cap = limit.hard;
         return false;
     }
     t_refused = Refused::No;
@@ -422,8 +422,10 @@ void note_refused(Refused why) noexcept { t_refused = why; }
 Refused last_refused() noexcept { return t_refused; }
 
 std::size_t last_refused_cap() noexcept {
-    return t_refused == Refused::Cap ? t_refused_cap : 0;
+    return t_refused == Refused::Cap ? t_met_cap : 0;
 }
+
+std::size_t last_met_cap() noexcept { return t_met_cap; }
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 void set_cap_probe(CapProbeHook hook) noexcept {
@@ -440,13 +442,24 @@ void cap_probe(CapProbe point) noexcept {
         hook(point);
 }
 
-void fail_next_map() noexcept {
-    g_fail_map.store(true, std::memory_order_release);
+void fail_next_map(std::uint32_t count) noexcept {
+    g_fail_maps.store(count, std::memory_order_release);
 }
 
-bool take_map_failure() noexcept {
-    return g_fail_map.exchange(false, std::memory_order_acq_rel);
+void fail_next_back(std::uint32_t count) noexcept {
+    g_fail_backs.store(count, std::memory_order_release);
 }
+
+static bool take_one(std::atomic<std::uint32_t>& left) noexcept {
+    std::uint32_t seen = left.load(std::memory_order_acquire);
+    while (seen != 0 && !left.compare_exchange_weak(
+                            seen, seen - 1, std::memory_order_acq_rel)) {
+    }
+    return seen != 0;
+}
+
+bool take_map_failure() noexcept { return take_one(g_fail_maps); }
+bool take_back_failure() noexcept { return take_one(g_fail_backs); }
 #endif
 
 std::size_t map_budget() noexcept {
@@ -527,7 +540,7 @@ void* allocate(std::size_t size, std::size_t align) {
             return system_allocate(size, align);
         default:
             return allocate_other<true>(size, align,
-                                        __builtin_return_address(0));
+                                        DFTRACER_UTILS_RETURN_ADDRESS());
     }
 }
 
@@ -567,16 +580,16 @@ void* allocate_at(std::size_t size, std::size_t align, Pool& pool, void* site) {
 }
 
 void* allocate(std::size_t size, std::size_t align, Pool& pool) {
-    return allocate_at(size, align, pool, __builtin_return_address(0));
+    return allocate_at(size, align, pool, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 
 void* try_allocate(std::size_t size, std::size_t align) noexcept {
-    return allocate_other<false>(size, align, __builtin_return_address(0));
+    return allocate_other<false>(size, align, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 
 void* try_allocate_kept(std::size_t size, std::size_t align) noexcept {
     return allocate_other<false, true>(size, align,
-                                       __builtin_return_address(0));
+                                       DFTRACER_UTILS_RETURN_ADDRESS());
 }
 
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
@@ -649,7 +662,7 @@ void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
         case Dispatch::DebugPageHeap:
         case Dispatch::DebugSystem: {
             void* moved = debug_reallocate(p, old_size, new_size, align,
-                                           __builtin_return_address(0));
+                                           DFTRACER_UTILS_RETURN_ADDRESS());
             if (moved == nullptr) out_of_memory(new_size);
             return moved;
         }
@@ -665,7 +678,10 @@ void trim(Mode mode) noexcept {
             page_trim(mode);
             return;
         case Backend::System:
-            if (mode == Mode::All) system_return_credit();
+            if (mode == Mode::All) {
+                collect_ended_threads();
+                system_return_credit();
+            }
             return;
     }
 }

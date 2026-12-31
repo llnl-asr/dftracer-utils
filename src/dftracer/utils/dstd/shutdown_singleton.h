@@ -42,9 +42,10 @@ T& singleton_closed_at_shutdown() {
 
 /// Makes the one T now and gives it renew_in_child() in each forked child. For
 /// a constant of a source file, so that it runs at load and no fork meets a T
-/// that is half made.
+/// that is half made. Does nothing on a system without fork.
 template <class T>
 bool renew_singleton_in_child() {
+    if constexpr (!internal::CAN_FORK) return true;
     Singleton<T>::get();
     memory::detail::add_fork_hook(
         []() noexcept { Singleton<T>::get().renew_in_child(); });
@@ -72,6 +73,7 @@ std::mutex& registry_write() {
 #endif
 template <class T>
 bool renew_registry_in_child() {
+    if constexpr (!internal::CAN_FORK) return true;
     install_shutdown_fork_hooks();
     registry_write<T>();
     const auto unlock = [] { registry_write<T>().unlock(); };

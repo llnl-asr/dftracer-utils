@@ -94,7 +94,7 @@ jobs:
               - 'tests/wasm/**'
               - 'cmake/**'
               - 'CMakePresets.json'
-              - '{include/dftracer/utils,src/dftracer/utils}/memory/{heap,wasm_malloc}*'
+              - '{include/dftracer/utils,src/dftracer/utils}/memory/{budget,cgroup,heap,os_memory,pressure,wasm_malloc}*'
               - 'tests/memory/test_wasm_malloc.cpp'
               - 'include/dftracer/utils/common/platform_compat.h'
               - 'include/dftracer/utils/dstd/{bits,int128}.h'

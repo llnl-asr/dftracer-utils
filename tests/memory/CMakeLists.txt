@@ -17,14 +17,28 @@ set(MEMORY_TEST_SOURCES test_system_backend.cpp test_heap.cpp
 if(EMSCRIPTEN)
   list(APPEND MEMORY_TEST_SOURCES test_wasm_malloc.cpp)
 endif()
+if(DFTRACER_UTILS_TEST_PROBES)
+  list(APPEND MEMORY_TEST_SOURCES test_refused_back.cpp)
+endif()
+
+if(WIN32)
+  # One replaces the global operator new, which a DLL would not see, and the
+  # other wraps a call of Unix.
+  list(REMOVE_ITEM MEMORY_TEST_SOURCES test_global_new.cpp
+       test_heap_interposed.cpp)
+  # Windows has no fork.
+  set(MEMORY_TEST_ARGS "--test-case-exclude=*fork*")
+endif()
 
 find_package(Threads REQUIRED)
 
-if(TARGET dftracer_utils_memory::shared)
-  set(MEMORY_TEST_LIBRARY dftracer_utils_memory::shared)
+# A DLL cannot export the thread-local variables that the tests read.
+if(TARGET dftracer_utils_memory::shared AND NOT WIN32)
+  set(MEMORY_TEST_LINKAGE shared)
 else()
-  set(MEMORY_TEST_LIBRARY dftracer_utils_memory::static)
+  set(MEMORY_TEST_LINKAGE static)
 endif()
+set(MEMORY_TEST_LIBRARY dftracer_utils_memory::${MEMORY_TEST_LINKAGE})
 
 foreach(test_file ${MEMORY_TEST_SOURCES})
   string(REPLACE ".cpp" "" bin_exec ${test_file})
@@ -45,7 +59,13 @@ foreach(test_file ${MEMORY_TEST_SOURCES})
     target_link_libraries(${target_name} PRIVATE --coverage)
   endif()
 
-  add_test(NAME memory/${bin_exec} COMMAND ${target_name})
+  if(MSVC)
+    # The tests compare call sites with the addresses of functions, and a
+    # pointer to a function must not lead to a jump table.
+    target_link_options(${target_name} PRIVATE /INCREMENTAL:NO)
+  endif()
+
+  add_test(NAME memory/${bin_exec} COMMAND ${target_name} ${MEMORY_TEST_ARGS})
   set_tests_properties(
     memory/${bin_exec} PROPERTIES ENVIRONMENT
                                   "DFTRACER_UTILS_MEMORY_BACKEND=system")
@@ -61,13 +81,8 @@ endif()
 # The shutdown hooks are dstd's, so this test links that library. It keeps the C
 # library's operator new, like a benchmark and any other program that does not
 # link the replacement, so the pool and the exit check start in main.
-if(TARGET dftracer_utils_dstd::shared)
-  target_link_libraries(memory_test_exit_hook_order
-                        PRIVATE dftracer_utils_dstd::shared)
-else()
-  target_link_libraries(memory_test_exit_hook_order
-                        PRIVATE dftracer_utils_dstd::static)
-endif()
+target_link_libraries(memory_test_exit_hook_order
+                      PRIVATE dftracer_utils_dstd::${MEMORY_TEST_LINKAGE})
 
 # The global operator new of the executable is our heap; the debug mode counts
 # its allocations. It runs on both backends.
@@ -90,7 +105,7 @@ if(TARGET dftracer_utils_global_new)
   set_tests_properties(
     memory/test_heap_interposed
     PROPERTIES ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
-else()
+elseif(NOT WIN32)
   set_tests_properties(memory/test_global_new memory/test_heap_interposed
                        PROPERTIES DISABLED TRUE)
 endif()
@@ -106,16 +121,21 @@ foreach(bin_exec test_heap test_pool test_pool_threads test_reclaim test_pressur
                  test_allocator test_arena test_block test_block_threads
                  test_reserve_wait test_lent_heap test_old_abi_client
                  test_cache_slots test_held)
-  add_test(NAME memory/${bin_exec}_page_heap COMMAND memory_${bin_exec})
+  add_test(NAME memory/${bin_exec}_page_heap COMMAND memory_${bin_exec}
+                                                     ${MEMORY_TEST_ARGS})
   set_tests_properties(
     memory/${bin_exec}_page_heap PROPERTIES ENVIRONMENT
                                             "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
 endforeach()
 
-# The cap charge tests force page backing schedules, so they need the page heap.
-set_tests_properties(
-  memory/test_cap_charge PROPERTIES ENVIRONMENT
+# These tests force page backing schedules, so they need the page heap.
+foreach(bin_exec test_cap_charge test_refused_back)
+  if(TARGET memory_${bin_exec})
+    set_tests_properties(
+      memory/${bin_exec} PROPERTIES ENVIRONMENT
                                     "DFTRACER_UTILS_MEMORY_BACKEND=page_heap")
+  endif()
+endforeach()
 
 # test_pool closes scratch pools with live blocks on purpose, which sets the
 # leak flag the exit check reads.
@@ -164,7 +184,7 @@ if(DFTRACER_UTILS_ENABLE_ASAN)
 endif()
 
 # A decay time that is not a whole number aborts the process at the first
-# allocation; the test case forks and checks the child aborts.
+# allocation; the test case checks that a child aborts.
 add_test(NAME memory_bad_decay_value
          COMMAND memory_test_heap_trim "--test-case=bad decay value" --no-skip)
 set_tests_properties(
@@ -178,7 +198,8 @@ set_tests_properties(
   memory/test_debug
   PROPERTIES ENVIRONMENT
              "DFTRACER_UTILS_MEMORY_BACKEND=page_heap;DFTRACER_UTILS_MEMORY_DEBUG=1;DFTRACER_UTILS_MEMORY_EXIT_CHECK=0")
-add_test(NAME memory/test_debug_system COMMAND memory_test_debug)
+add_test(NAME memory/test_debug_system COMMAND memory_test_debug
+                                               ${MEMORY_TEST_ARGS})
 set_tests_properties(
   memory/test_debug_system
   PROPERTIES ENVIRONMENT

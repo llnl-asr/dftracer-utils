@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
@@ -91,6 +92,7 @@ TEST_CASE("a thread that exits gives back the idle pages of its heap") {
         idle_before_exit = page_idle_backed();
     });
     worker.join();
+    collect_ended_threads();
     const std::size_t idle_after_exit = page_idle_backed();
     for (void* p : kept) page_deallocate(p, size);
     CHECK(idle_before_exit >= count / 2 * HEAP_PAGE_SIZE);

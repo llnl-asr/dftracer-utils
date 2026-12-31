@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/cgroup.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/pressure.h>
 #include <doctest/doctest.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -21,9 +21,8 @@ namespace {
 class FakeCgroup {
    public:
     explicit FakeCgroup(std::string_view listing) {
-        char name[] = "budget_cgroup_XXXXXX";
-        REQUIRE(::mkdtemp(name) != nullptr);
-        base_ = std::filesystem::current_path() / name;
+        base_ = std::filesystem::current_path() / "budget_cgroup";
+        while (!std::filesystem::create_directory(base_)) base_ += "_";
         file("proc", listing);
     }
     FakeCgroup(const FakeCgroup&) = delete;
@@ -36,8 +35,8 @@ class FakeCgroup {
         std::ofstream(path) << text;
     }
     auto room() const {
-        return memory::detail::read_cgroup_room((base_ / "proc").string(),
-                                                (base_ / "sys").string());
+        return memory::read_cgroup_room((base_ / "proc").string(),
+                                        (base_ / "sys").string());
     }
 
    private:

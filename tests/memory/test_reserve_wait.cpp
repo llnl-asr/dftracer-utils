@@ -55,7 +55,11 @@ struct Waiter {
     }
     Waiter(const Waiter&) = delete;
     Waiter& operator=(const Waiter&) = delete;
-    ~Waiter() { node->drop(); }
+    // A listed node would wake @ref wake after its end.
+    ~Waiter() {
+        node->cancel();
+        node->drop();
+    }
 
     Wake wake;
     ReserveWait* node = nullptr;

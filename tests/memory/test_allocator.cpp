@@ -7,9 +7,8 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
+#include <memory/unix_process.h>
 #include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -140,9 +139,11 @@ TEST_CASE(
             PoolAllocator<std::uint32_t>{*named}};
         for (std::uint32_t i = 0; i < 50000; ++i) v.push_back(i);
         std::list<int, PoolAllocator<int>> nodes{PoolAllocator<int>{*named}};
+        // One in libraries that allocate the end of a list.
+        const std::size_t blocks = named->blocks();
         for (int i = 0; i < 100; ++i) nodes.push_back(i);
         CHECK(named->live() >= 50000 * sizeof(std::uint32_t));
-        CHECK(named->blocks() == 101);
+        CHECK(named->blocks() == blocks + 100);
         CHECK(scope->live() == 0);
         CHECK(scope->blocks() == 0);
     }
@@ -335,17 +336,18 @@ TEST_CASE("reallocate with the wrong old size aborts in a checked build") {
         std::size_t size;
         std::size_t wrong;
     };
-    static Case current;
-    const Case cases[] = {
+    static const Case cases[] = {
         {100, 5000}, {40000, 200000}, {3 * MIB, 5 * MIB}, {70 * MIB, 71 * MIB}};
-    for (const Case& c : cases) {
-        CAPTURE(c.size);
-        current = c;
-        int status = run_in_child([] {
-            void* p = allocate(current.size, 16);
-            p = reallocate(p, current.wrong, current.size + 1, 16);
-            deallocate(p, current.size + 1);
-        });
+    for (int i = 0; i < static_cast<int>(std::size(cases)); ++i) {
+        CAPTURE(cases[i].size);
+        int status = run_in_child(
+            [](int at) {
+                const Case& c = cases[at];
+                void* p = allocate(c.size, 16);
+                p = reallocate(p, c.wrong, c.size + 1, 16);
+                deallocate(p, c.size + 1);
+            },
+            i);
         if (page_checks_enabled()) {
             CHECK(WIFSIGNALED(status));
             CHECK(WTERMSIG(status) == SIGABRT);

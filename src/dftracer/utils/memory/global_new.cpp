@@ -2,6 +2,7 @@
 // Replaces the global operator new and delete with this heap. Link it into
 // executables only, since a shared library would interpose for the whole host
 // process.
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -31,8 +32,8 @@ Pool& new_pool() {
     return *pool;
 }
 
-[[gnu::always_inline]] inline void* get(std::size_t size, std::size_t align,
-                                        void* site) {
+DFTRACER_UTILS_ALWAYS_INLINE inline void* get(std::size_t size,
+                                              std::size_t align, void* site) {
     return memory::detail::allocate_at(size, align, new_pool(), site);
 }
 
@@ -47,37 +48,37 @@ Pool& new_pool() {
 }  // namespace
 
 void* operator new(std::size_t size) {
-    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new[](std::size_t size) {
-    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new(std::size_t size, std::align_val_t align) {
     return get(size, static_cast<std::size_t>(align),
-               __builtin_return_address(0));
+               DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new[](std::size_t size, std::align_val_t align) {
     return get(size, static_cast<std::size_t>(align),
-               __builtin_return_address(0));
+               DFTRACER_UTILS_RETURN_ADDRESS());
 }
 // The nothrow forms end the process too: only third-party code calls them here,
 // and simdjson reports a refusal as bad JSON or an empty text. Code of ours
 // that has another way calls memory::detail::try_allocate.
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
-    return get(size, DEFAULT_ALIGN, __builtin_return_address(0));
+    return get(size, DEFAULT_ALIGN, DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new(std::size_t size, std::align_val_t align,
                    const std::nothrow_t&) noexcept {
     return get(size, static_cast<std::size_t>(align),
-               __builtin_return_address(0));
+               DFTRACER_UTILS_RETURN_ADDRESS());
 }
 void* operator new[](std::size_t size, std::align_val_t align,
                      const std::nothrow_t&) noexcept {
     return get(size, static_cast<std::size_t>(align),
-               __builtin_return_address(0));
+               DFTRACER_UTILS_RETURN_ADDRESS());
 }
 
 void operator delete(void* p) noexcept { memory::detail::deallocate(p); }

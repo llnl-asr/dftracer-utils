@@ -8,7 +8,6 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
-#include <unistd.h>
 
 #include <cstddef>
 #include <thread>

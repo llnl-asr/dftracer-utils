@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/asan.h>
 #include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/debug.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
-#include <dftracer/utils/memory/os_map.h>
+#include <dftracer/utils/memory/os_memory.h>
 #include <dftracer/utils/memory/settings.h>
-#include <sys/mman.h>
 
 #include <algorithm>
 #include <atomic>
@@ -85,26 +85,30 @@ std::size_t hash_of(std::uintptr_t key, std::uint16_t extra = 0) noexcept {
     abort_with(message);
 }
 
+// The table at @p slot, made by the first caller, which finds @p is_maker true.
 template <typename T, std::size_t N>
 T* map_once(std::atomic<T*>& slot, std::size_t bytes,
-            const char (&failure)[N]) noexcept {
+            void* (*map)(std::size_t) noexcept,
+            void (*unmap)(void*, std::size_t) noexcept,
+            const char (&failure)[N], bool* is_maker = nullptr) noexcept {
     T* t = slot.load(std::memory_order_acquire);
     if (t != nullptr) [[likely]]
         return t;
-    void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (raw == MAP_FAILED) abort_with(failure);
+    void* raw = map(bytes);
+    if (raw == nullptr) abort_with(failure);
     T* expected = nullptr;
     if (!slot.compare_exchange_strong(expected, static_cast<T*>(raw),
                                       std::memory_order_acq_rel)) {
-        os_munmap(raw, bytes);
+        unmap(raw, bytes);
         return expected;
     }
+    if (is_maker != nullptr) *is_maker = true;
     return static_cast<T*>(raw);
 }
 
 SiteTotal* totals() noexcept {
-    return map_once(g_totals, DEBUG_SITE_TOTALS * sizeof(SiteTotal),
+    return map_once(g_totals, DEBUG_SITE_TOTALS * sizeof(SiteTotal), map_table,
+                    unmap_table,
                     "dftracer-utils memory: cannot map the site totals\n");
 }
 
@@ -129,16 +133,15 @@ SiteTotal* total_of(std::uintptr_t site) noexcept {
 }
 
 // A thread that finds another snapshot running leaves it.
-[[gnu::noinline]] void snapshot(std::size_t total) noexcept {
+DFTRACER_UTILS_NOINLINE void snapshot(std::size_t total) noexcept {
     if (g_snapshotting.exchange(true, std::memory_order_acquire)) return;
     if (total >= g_snapshot_floor.load(std::memory_order_relaxed)) {
         SiteTotal* t = totals();
         if (g_at_peak == nullptr) {
             constexpr std::size_t bytes =
                 DEBUG_SITE_TOTALS * sizeof(std::atomic<std::ptrdiff_t>);
-            void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-            if (raw == MAP_FAILED) {
+            void* raw = map_table(bytes);
+            if (raw == nullptr) {
                 abort_with("dftracer-utils memory: cannot map the peak\n");
             }
             g_at_peak = static_cast<std::atomic<std::ptrdiff_t>*>(raw);
@@ -199,9 +202,14 @@ void count_free(std::uintptr_t site, std::size_t size) noexcept {
     }
 }
 
+constexpr char NO_TABLE[] =
+    "dftracer-utils memory: cannot map the debug table\n";
+constexpr char NO_HELD_LIST[] =
+    "dftracer-utils memory: cannot map the held list\n";
+
 Slot* table() noexcept {
-    return map_once(g_table, DEBUG_TABLE_SLOTS * sizeof(Slot),
-                    "dftracer-utils memory: cannot map the debug table\n");
+    return map_once(g_table, DEBUG_TABLE_SLOTS * sizeof(Slot), map_sparse,
+                    unmap_sparse, NO_TABLE);
 }
 
 Slot* lookup(const void* p, bool insert) noexcept {
@@ -210,6 +218,11 @@ Slot* lookup(const void* p, bool insert) noexcept {
     std::size_t i = hash_of(key) & TABLE_MASK;
     for (std::size_t n = 0; n < DEBUG_TABLE_SLOTS;
          ++n, i = (i + 1) & TABLE_MASK) {
+        const std::size_t offset = i * sizeof(Slot);
+        if (!is_sparse_backed(t, offset)) {
+            if (!insert) return nullptr;
+            if (!back_sparse(t, offset, sizeof(Slot))) abort_with(NO_TABLE);
+        }
         std::uintptr_t k = t[i].key.load(std::memory_order_acquire);
         if (k == key) return &t[i];
         if (k != 0) continue;
@@ -252,27 +265,16 @@ void release(void* p) noexcept {
     base_deallocate(p);
 }
 
-std::atomic<std::uintptr_t>* held_list() noexcept {
-    auto* h = g_held.load(std::memory_order_acquire);
-    if (h != nullptr) [[likely]]
-        return h;
-    constexpr std::size_t bytes =
-        DEBUG_HELD_BLOCKS * sizeof(std::atomic<std::uintptr_t>);
-    void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (raw == MAP_FAILED) {
-        abort_with("dftracer-utils memory: cannot map the held list\n");
-    }
-    std::atomic<std::uintptr_t>* expected = nullptr;
-    auto* mine = static_cast<std::atomic<std::uintptr_t>*>(raw);
-    if (!g_held.compare_exchange_strong(expected, mine,
-                                        std::memory_order_acq_rel)) {
-        os_munmap(raw, bytes);
-        return expected;
-    }
+using HeldBlock = std::atomic<std::uintptr_t>;
+
+HeldBlock* held_list() noexcept {
+    constexpr std::size_t bytes = DEBUG_HELD_BLOCKS * sizeof(HeldBlock);
+    bool is_new = false;
+    HeldBlock* list = map_once(g_held, bytes, map_sparse, unmap_sparse,
+                               NO_HELD_LIST, &is_new);
     // Held frames are owned until a drain, and this list is their only owner.
-    asan_register_root(mine, bytes);
-    return mine;
+    if (is_new) asan_register_root(list, bytes);
+    return list;
 }
 
 void retire(void* p, std::size_t size, bool sized) noexcept {
@@ -354,8 +356,11 @@ void debug_retain(void* p, std::size_t size) noexcept {
     if (at >= DEBUG_HELD_BLOCKS) {
         abort_with("dftracer-utils memory: the held list is full\n");
     }
-    held_list()[at].store(reinterpret_cast<std::uintptr_t>(p),
-                          std::memory_order_release);
+    HeldBlock* list = held_list();
+    if (!back_sparse(list, at * sizeof(HeldBlock), sizeof(HeldBlock)))
+        abort_with(NO_HELD_LIST);
+    list[at].store(reinterpret_cast<std::uintptr_t>(p),
+                   std::memory_order_release);
 }
 
 void debug_drain_held(std::uint16_t pool) noexcept {
@@ -364,6 +369,7 @@ void debug_drain_held(std::uint16_t pool) noexcept {
     std::size_t count = std::min(g_held_count.load(std::memory_order_relaxed),
                                  DEBUG_HELD_BLOCKS);
     for (std::size_t i = 0; i < count; ++i) {
+        if (!is_sparse_backed(list, i * sizeof(HeldBlock))) continue;
         auto entry = list[i].load(std::memory_order_acquire);
         if (entry == 0) continue;
         if (pool != DEBUG_ALL_POOLS) {
@@ -491,15 +497,20 @@ void debug_for_each_site(std::uint16_t pool, DebugVisit visit,
     Slot* t = g_table.load(std::memory_order_acquire);
     if (t == nullptr) return;
     constexpr std::size_t bytes = GROUP_SLOTS * sizeof(Group);
-    void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (raw == MAP_FAILED) {
+    void* raw = map_table(bytes);
+    if (raw == nullptr) {
         abort_with("dftracer-utils memory: cannot map the leak report\n");
     }
     auto* groups = static_cast<Group*>(raw);
     std::size_t count = 0;
     DebugSite other{DEBUG_ALL_POOLS, 0, 0, 0};
+    constexpr std::size_t CHUNK_SLOTS = SPARSE_CHUNK / sizeof(Slot);
+    static_assert(SPARSE_CHUNK % sizeof(Slot) == 0);
     for (std::size_t i = 0; i < DEBUG_TABLE_SLOTS; ++i) {
+        if (i % CHUNK_SLOTS == 0 && !is_sparse_backed(t, i * sizeof(Slot))) {
+            i += CHUNK_SLOTS - 1;
+            continue;
+        }
         if (t[i].state.load(std::memory_order_acquire) != STATE_LIVE) continue;
         std::uint16_t owner = t[i].pool.load(std::memory_order_relaxed);
         if (pool != DEBUG_ALL_POOLS && owner != pool) continue;
@@ -528,7 +539,7 @@ void debug_for_each_site(std::uint16_t pool, DebugVisit visit,
                                  groups[g].blocks, groups[g].bytes});
     }
     if (other.blocks != 0) visit(context, other);
-    os_munmap(raw, bytes);
+    unmap_table(raw, bytes);
 }
 
 }  // namespace dftracer::utils::memory::detail

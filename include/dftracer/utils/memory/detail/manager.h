@@ -417,15 +417,17 @@ struct Stats {
     /// Sum of the external slots, counted and reported bytes.
     std::size_t external;
     /// Anonymous and shared memory of this process (resident footprint on
-    /// macOS), read when stats() runs.
+    /// macOS, private commit on Windows), read when stats() runs.
     std::size_t measured;
     /// The memory counted against `limit`. In a cgroup it is the anonymous and
-    /// shared memory of every process of the group, else `measured`.
+    /// shared memory of every process of the group, below a job limit the limit
+    /// less what is left of it, else `measured`.
     std::size_t limit_used;
     /// measured minus reserved and counted external, never negative. Memory of
     /// Python, pandas, pyarrow and the C library.
     std::size_t unattributed;
-    /// The cgroup limit, else the available memory at the first read.
+    /// The limit of the cgroup or of the Windows job, else the available memory
+    /// at the first read.
     std::size_t limit;
 };
 
@@ -612,9 +614,9 @@ void report_line(std::string_view line) noexcept;
 /**
  * @brief Turn the exit check on or off.
  *
- * Starts as constants::EXIT_CHECK_ENV set it. When on, exit prints the report
- * and calls _Exit with constants::EXIT_CHECK_STATUS if live minus exported
- * bytes are not zero or a Scratch pool leaked.
+ * constants::EXIT_CHECK_ENV decides until the first call. When on, exit prints
+ * the report and calls _Exit with constants::EXIT_CHECK_STATUS if live minus
+ * exported bytes are not zero or a Scratch pool leaked.
  */
 void set_exit_check(bool enabled) noexcept;
 
@@ -642,8 +644,8 @@ void rearm_exit_check() noexcept;
  * @brief Leave the live blocks of @p pool out of the exit check.
  *
  * For a pool that holds process-lifetime blocks, such as the global operator
- * new. The pool still counts in every counter. Only one pool is exempt and a
- * later call replaces it.
+ * new. The pool still counts in every counter and must stay open. A few are
+ * kept and one more aborts.
  */
 void exempt_from_exit_check(Pool& pool) noexcept;
 

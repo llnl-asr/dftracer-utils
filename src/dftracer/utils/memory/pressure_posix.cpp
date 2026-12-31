@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/memory/cgroup.h>
 #include <dftracer/utils/memory/pressure.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <charconv>
@@ -7,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string_view>
 
 #ifdef __APPLE__
@@ -15,11 +18,43 @@
 
 namespace dftracer::utils::memory::detail {
 
-#ifdef __linux__
+#ifndef __APPLE__
 
 namespace {
 
 constexpr const char* CGROUP_ROOT = "/sys/fs/cgroup";
+
+}  // namespace
+
+// WebAssembly in Node reads these files of its host too.
+std::optional<std::size_t> read_limit_room() {
+    return read_cgroup_room("/proc/self/cgroup", CGROUP_ROOT);
+}
+
+std::optional<std::size_t> read_free_memory_now() noexcept {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return std::nullopt;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            char* p = line + 13;
+            while (*p == ' ') ++p;
+            char* end = nullptr;
+            unsigned long long val = std::strtoull(p, &end, 10);
+            std::fclose(f);
+            return static_cast<std::size_t>(val) * 1024;
+        }
+    }
+    std::fclose(f);
+    return std::nullopt;
+}
+
+#endif
+
+#ifdef __linux__
+
+namespace {
+
 constexpr std::size_t PATH_BYTES = 1024;
 
 enum class Version : std::uint8_t { None, V1, V2 };
@@ -211,6 +246,25 @@ std::size_t read_process_limit() noexcept {
 
 #elif defined(__APPLE__)
 
+std::optional<std::size_t> read_limit_room() { return std::nullopt; }
+
+// The free, inactive and speculative pages, which is what the kernel would
+// hand out without swapping.
+std::optional<std::size_t> read_free_memory_now() noexcept {
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm),
+                          &count) != KERN_SUCCESS)
+        return std::nullopt;
+    vm_size_t page = 0;
+    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS)
+        return std::nullopt;
+    const std::uint64_t pages = static_cast<std::uint64_t>(vm.free_count) +
+                                vm.inactive_count + vm.speculative_count;
+    return static_cast<std::size_t>(pages * page);
+}
+
 std::size_t read_process_memory() noexcept {
     task_vm_info_data_t info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -233,5 +287,12 @@ std::size_t read_limit_memory() noexcept { return 0; }
 std::size_t read_process_limit() noexcept { return 0; }
 
 #endif
+
+std::size_t read_physical_memory() noexcept {
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page <= 0) return 0;
+    return static_cast<std::size_t>(pages) * static_cast<std::size_t>(page);
+}
 
 }  // namespace dftracer::utils::memory::detail

@@ -12,7 +12,7 @@
 #include <memory/child.h>
 #include <memory/fresh_process.h>
 #include <memory/stopped_at.h>
-#include <pthread.h>
+#include <memory/unix_process.h>
 
 #include <algorithm>
 #include <array>

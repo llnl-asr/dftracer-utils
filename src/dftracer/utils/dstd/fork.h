@@ -12,6 +12,12 @@
 
 namespace dftracer::utils::dstd::internal {
 
+#if defined(_WIN32)
+inline constexpr bool CAN_FORK = false;
+#else
+inline constexpr bool CAN_FORK = true;
+#endif
+
 /// Runs @p before in a thread that is about to fork, and @p in_parent or
 /// @p in_child after it. A null function is left out. The last one registered
 /// has its @p before run first. Fatal, with @p owner, when the system has no

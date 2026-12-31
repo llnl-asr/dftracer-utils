@@ -73,7 +73,9 @@ void attrib_switch(AttribEntry& entry, std::uint16_t id) noexcept;
 /// Make @p id the cache's scope.
 void attrib_set_scope(AttribCache& cache, std::uint16_t id) noexcept;
 /// Readies the cache of an ended or lost thread for the next one: no task user,
-/// and the general pool. It never makes the manager.
+/// and the general pool. It never makes the manager: that one registers exit
+/// hooks, and on Windows this waits while another one runs, which can wait for
+/// the caller.
 inline void attrib_leave(AttribCache& cache) noexcept {
     cache.user = nullptr;
     // A fork can cut a switch after the first of these two.
@@ -111,7 +113,7 @@ std::optional<std::ptrdiff_t> attrib_live_total_if_ready() noexcept;
 
 /// The cache of the calling thread's page heap when that is the active
 /// backend, else null. Also null before the thread first allocates.
-extern thread_local AttribCache* t_page_attrib;
+extern constinit thread_local AttribCache* t_page_attrib;
 
 /// The calling thread's cache for the active backend.
 AttribCache& attrib_local();

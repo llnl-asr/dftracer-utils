@@ -1111,7 +1111,7 @@ class RetainedRoots {
     void clear() {
         Held dropped;
         const ChangeLock lock(mutex_, is_changing_);
-        dropped.swap(roots_);
+        dropped.splice(dropped.end(), roots_);
     }
 
     /// Drops the handles of the folder, under any name it was opened by.

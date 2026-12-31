@@ -245,8 +245,9 @@ Memory and kernels
        it for that run. Unset or ``0`` uses a
        third of the available memory. In a cgroup with a limit, available
        memory is at most what is left under the limit, and the file cache
-       counts as free. A
-       value that is not a byte size is an error that names the variable.
+       counts as free. On Windows it is at most the room under the limit of
+       the job. A value that is not a byte size is an error that names the
+       variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``
      - 90% of the process limit
      - Bytes of heap the process may hold from the operating system, in bytes
@@ -254,17 +255,19 @@ Memory and kernels
        a message that names the variable and the size asked for. A write of
        a trace or a table, and the read of a table, fail with ``MemoryError``
        in Python and the ``OutOfMemory`` condition in C++, and a write that
-       failed leaves no file. Unset or ``0`` uses 90% of the cgroup limit,
-       or of the memory of the machine when there is none. A part of it, an
+       failed leaves no file. Unset or ``0`` uses 90% of the limit of the
+       cgroup or the Windows job, or of the memory of the machine when there
+       is none. A part of it, an
        eighth or 320 KiB for each processor when that is more and at most
        64 MiB, is only for allocations that cannot be refused, so queries get
        the rest. A bad value is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_LIMIT_HEADROOM``
      - 5% of the limit, at least 256 MB
      - How far below the limit the memory counted against it may grow before
-       holders are asked to give bytes back. The limit is that of the cgroup,
-       else the memory that is free when it is first read. In a cgroup the
-       memory of every process in the group counts, not only this one. Bytes
+       holders are asked to give bytes back. The limit is that of the cgroup
+       or the Windows job, else the memory that is free when it is first read.
+       In a cgroup or a job the memory of every process in it counts, not only
+       this one. Bytes
        or a unit. A bad value is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_SPILL_HEADROOM``
      - 2% of the budget, at least 32 MB

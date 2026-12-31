@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <doctest/doctest.h>
 #include <memory/block_mailbox.h>
-#include <pthread.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory/unix_process.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -284,12 +283,36 @@ TEST_CASE("a free from a later thread-exit destructor still reaches its page") {
         page_deallocate(page_allocate(8, 16), 8);
         pthread_setspecific(g_late_key, &g_late_size);
     }).join();
+    collect_ended_threads();
     void* again = page_allocate(SIZE, 16);
     CHECK(again == blocks[0]);
     page_deallocate(again, SIZE);
     page_deallocate(blocks[1], SIZE);
     page_deallocate(blocks[2], SIZE);
     pthread_key_delete(g_late_key);
+}
+
+namespace {
+
+struct FreesAtThreadEnd {
+    void* block = nullptr;
+    ~FreesAtThreadEnd() {
+        if (block != nullptr) page_deallocate(block, SAMPLE);
+    }
+};
+thread_local FreesAtThreadEnd t_frees;
+
+}  // namespace
+
+TEST_CASE("a thread_local object frees to its heap, which the next one takes") {
+    const std::size_t base = live();
+    std::size_t heaps = 0;
+    for (int i = 0; i < 20; ++i) {
+        std::thread([] { t_frees.block = page_allocate(SAMPLE, 16); }).join();
+        CHECK(live() == base);
+        if (i == 0) heaps = page_heap_count();
+    }
+    CHECK(page_heap_count() == heaps);
 }
 
 TEST_CASE("a fork child allocates and frees") {

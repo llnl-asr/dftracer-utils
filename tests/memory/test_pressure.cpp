@@ -5,12 +5,15 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/pressure.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
-#include <few_files.h>
 #include <memory/fresh_process.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory/unix_process.h>
+
+#ifndef _WIN32
+#include <few_files.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +81,7 @@ TEST_CASE("measured grows after touching 64 MiB of plain malloc memory") {
     std::free(p);
 }
 
+#ifndef _WIN32
 TEST_CASE("measured is this process while another process allocates") {
     Manager& m = Manager::get();
     int ready[2];
@@ -121,6 +125,61 @@ TEST_CASE("the last readings stay while no file can be opened") {
     CHECK(after.measured >= before.measured / 2);
     CHECK(after.limit_used >= before.limit_used / 2);
 }
+#else
+TEST_CASE("the limits of a job are read and a request past them fails") {
+    CHECK(fresh_process::run("process in a job with a limit").ok());
+}
+
+TEST_CASE("process in a job with a limit" * doctest::skip()) {
+    fresh_process::announce();
+    HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+    REQUIRE(job != nullptr);
+    REQUIRE(::AssignProcessToJobObject(job, ::GetCurrentProcess()) != 0);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    const auto apply = [&] {
+        return ::SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                         &limits, sizeof(limits)) != 0;
+    };
+    CHECK(read_process_limit() == 0);
+    CHECK_FALSE(read_limit_room().has_value());
+
+    const std::size_t wide = read_process_memory() + 512 * MIB;
+    const std::size_t narrow = wide - 256 * MIB;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.JobMemoryLimit = wide;
+    // Not set by a flag, so not a limit.
+    limits.ProcessMemoryLimit = 0;
+    REQUIRE(apply());
+    CHECK(read_process_limit() == wide);
+    // The use of the job is that of its one process.
+    std::uint64_t used[2] = {};
+    REQUIRE(::QueryInformationJobObject(nullptr,
+                                        static_cast<JOBOBJECTINFOCLASS>(28),
+                                        used, sizeof(used), nullptr) != 0);
+    const std::size_t own = read_process_memory();
+    CHECK(used[0] + 8 * MIB > own);
+    CHECK(used[0] < own + 8 * MIB);
+    CHECK(read_limit_memory() + 8 * MIB > own);
+    CHECK(read_limit_memory() < own + 8 * MIB);
+
+    limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = narrow;
+    REQUIRE(apply());
+    CHECK(read_process_limit() == narrow);
+    REQUIRE(read_limit_room().has_value());
+    CHECK(*read_limit_room() <= 256 * MIB);
+
+    // The heap takes its own cap from the limit. With none, the system refuses.
+    Settings settings(0, NO_HARD_CAP);
+    CHECK(page_try_allocate(300 * MIB, 16) == nullptr);
+    CHECK(last_refused() == Refused::Map);
+    void* p = page_try_allocate(64 * MIB, 16);
+    REQUIRE(p != nullptr);
+    touch(static_cast<char*>(p), 64 * MIB);
+    CHECK(*read_limit_room() <= 192 * MIB);
+    page_deallocate(p, 64 * MIB);
+}
+#endif
 
 TEST_CASE("unattributed is measured minus ours") {
     Manager& m = Manager::get();

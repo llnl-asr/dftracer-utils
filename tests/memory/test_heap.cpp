@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/asan.h>
+#include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/os_memory.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
 #include <memory/fresh_process.h>
+#include <memory/unix_process.h>
+
+#ifndef _WIN32
 #include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +27,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <iterator>
 #include <latch>
 #include <random>
 #include <set>
@@ -391,21 +398,43 @@ TEST_CASE("a huge block grows and keeps its contents") {
     CHECK(reserved() == base_reserved);
 }
 
+namespace {
+
+// Keeps a huge block from growing in its place, where it does not own the
+// addresses behind it.
+class Neighbour {
+   public:
+#ifdef _WIN32
+    explicit Neighbour(void*) {}
+#else
+    explicit Neighbour(void* where)
+        : at_(::mmap(where, HEAP_PAGE_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON,
+                     -1, 0)) {
+        REQUIRE(at_ != MAP_FAILED);
+    }
+    ~Neighbour() { ::munmap(at_, HEAP_PAGE_SIZE); }
+
+   private:
+    void* at_;
+
+   public:
+#endif
+    Neighbour(const Neighbour&) = delete;
+    Neighbour& operator=(const Neighbour&) = delete;
+};
+
+}  // namespace
+
 TEST_CASE("a huge block grows again after it had to move") {
     const std::size_t base_live = live();
     const std::size_t base_reserved = reserved();
     std::size_t size = HUGE_RUN;
     auto* p = static_cast<unsigned char*>(page_allocate(size, 64));
-    void* neighbours[3];
+    std::deque<Neighbour> neighbours;
     for (int step = 0; step < 3; ++step) {
         CAPTURE(step);
         p[size - 1] = static_cast<unsigned char>(step);
-        // A mapping right behind the block, so it cannot grow in place.
-        void* behind =
-            ::mmap(p + round_up(size, HEAP_PAGE_SIZE), HEAP_PAGE_SIZE,
-                   PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        REQUIRE(behind != MAP_FAILED);
-        neighbours[step] = behind;
+        neighbours.emplace_back(p + round_up(size, HEAP_PAGE_SIZE));
         const std::size_t larger = size + 16 * MIB;
         void* grown = page_grow_huge(p, larger, 64);
         REQUIRE(grown != nullptr);
@@ -414,7 +443,36 @@ TEST_CASE("a huge block grows again after it had to move") {
         size = larger;
     }
     page_deallocate(p, size);
-    for (void* behind : neighbours) ::munmap(behind, HEAP_PAGE_SIZE);
+    CHECK(live() == base_live);
+    CHECK(reserved() == base_reserved);
+}
+
+TEST_CASE("a huge block of an odd size grows by its difference") {
+    const std::size_t base_live = live();
+    const std::size_t base_reserved = reserved();
+    std::size_t size = HUGE_RUN + 12345;
+    auto* p = static_cast<unsigned char*>(page_allocate(size, 64));
+    p[0] = 1;
+    p[size - 1] = 2;
+    // The second fits in the pages of the first. The third passes what a block
+    // reserves ahead, and the last fits in what that one reserves.
+    std::vector<std::size_t> sizes = {size + 3 * MIB, size + 3 * MIB + 1};
+    const std::size_t past = 9 * size;
+    if (OS_RESERVES_AHEAD) sizes.insert(sizes.end(), {past, past + 3 * MIB});
+    for (const std::size_t larger : sizes) {
+        CAPTURE(larger);
+        auto* grown =
+            static_cast<unsigned char*>(page_grow_huge(p, larger, 64));
+        REQUIRE(grown != nullptr);
+        if (OS_RESERVES_AHEAD) CHECK((grown == p) == (larger != past));
+        CHECK(grown[0] == 1);
+        CHECK(grown[size - 1] == 2);
+        grown[larger - 1] = 3;
+        CHECK(reserved() - base_reserved == huge_bytes(larger));
+        CHECK(live() - base_live == huge_bytes(larger) - HEAP_PAGE_SIZE);
+        p = grown;
+    }
+    page_deallocate(p, sizes.back());
     CHECK(live() == base_live);
     CHECK(reserved() == base_reserved);
 }
@@ -424,20 +482,20 @@ TEST_CASE("a sized free with the wrong size aborts in a checked build") {
         std::size_t size;
         std::size_t wrong;
     };
-    static Case current;
-    const std::vector<Case> cases = {{100, 5000},
-                                     {5000, 100},
-                                     {40 * KIB, 200 * KIB},
-                                     {2 * MIB, 3 * MIB},
-                                     {100 * MIB, 101 * MIB}};
-    for (const Case& c : cases) {
-        CAPTURE(c.size);
-        CAPTURE(c.wrong);
-        current = c;
-        int status = run_in_child([] {
-            void* p = page_allocate(current.size, 16);
-            page_deallocate(p, current.wrong);
-        });
+    static const Case cases[] = {{100, 5000},
+                                 {5000, 100},
+                                 {40 * KIB, 200 * KIB},
+                                 {2 * MIB, 3 * MIB},
+                                 {100 * MIB, 101 * MIB}};
+    for (int i = 0; i < static_cast<int>(std::size(cases)); ++i) {
+        CAPTURE(cases[i].size);
+        CAPTURE(cases[i].wrong);
+        int status = run_in_child(
+            [](int at) {
+                void* p = page_allocate(cases[at].size, 16);
+                page_deallocate(p, cases[at].wrong);
+            },
+            i);
         if (page_checks_enabled()) {
             CHECK(aborted(status));
         } else {
@@ -495,13 +553,13 @@ constexpr std::size_t PLANTED_LEAK_BYTES = 777;
 
 // Drops the only pointer in a frame that scrub_stack then overwrites, so
 // Valgrind finds no pointer to the block.
-__attribute__((noinline)) void plant_leak() {
+DFTRACER_UTILS_NOINLINE void plant_leak() {
     void* p = allocate(PLANTED_LEAK_BYTES, 16);
     std::memset(p, 1, PLANTED_LEAK_BYTES);
-    asm volatile("" : : "r"(p) : "memory");
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 }
 
-__attribute__((noinline)) void scrub_stack() {
+DFTRACER_UTILS_NOINLINE void scrub_stack() {
     volatile char junk[16 * KIB];
     for (std::size_t i = 0; i < sizeof(junk); ++i) junk[i] = 0;
 }
@@ -1202,4 +1260,43 @@ TEST_CASE("trim_thread gives back the idle pages of the calling thread") {
     worker.join();
     // The freed pages stay backed for the decay time until the owner trims.
     CHECK(backed_after_free - backed_after_trim >= count / 2 * HEAP_PAGE_SIZE);
+}
+
+TEST_CASE("the end of a thread makes no manager") {
+    CHECK(fresh_process::run("ended threads with a large count").ok());
+}
+
+// The counts of both threads are in one cache, together past the bytes that a
+// cache keeps to itself.
+TEST_CASE("ended threads with a large count" * doctest::skip()) {
+    fresh_process::announce();
+    const auto has_manager = [] {
+        return attrib_live_total_if_ready().has_value();
+    };
+    void* kept[2] = {};
+    for (void*& p : kept) {
+        bool had_manager = false;
+        std::thread([&] {
+            p = allocate(600 * KIB, 16);
+            had_manager = has_manager();
+        }).join();
+        trim(Mode::All);
+        CHECK(has_manager() == had_manager);
+    }
+    for (void* p : kept) deallocate(p);
+}
+
+TEST_CASE("a new thread has no user of an ended one") {
+    CHECK(fresh_process::run("users of two threads").ok());
+}
+
+// The second thread takes over the heap and the cache of the first.
+TEST_CASE("users of two threads" * doctest::skip()) {
+    fresh_process::announce();
+    int user = 0;
+    std::thread([&] { set_task_user(&user); }).join();
+    trim(Mode::All);
+    void* found = &user;
+    std::thread([&] { found = task_user(); }).join();
+    CHECK(found == nullptr);
 }

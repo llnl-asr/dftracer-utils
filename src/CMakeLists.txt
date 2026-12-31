@@ -103,8 +103,20 @@ set(DFTRACER_UTILS_MEMORY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/heap.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/heap_page.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/heap_system.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/manager.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/pressure.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/manager.cpp)
+
+# The files that hold the calls of one system.
+if(WIN32)
+  list(APPEND DFTRACER_UTILS_MEMORY_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/os_memory_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/os_thread_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/pressure_windows.cpp)
+else()
+  list(APPEND DFTRACER_UTILS_MEMORY_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/os_memory_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/os_thread_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/pressure_posix.cpp)
+endif()
 if(EMSCRIPTEN)
   list(APPEND DFTRACER_UTILS_MEMORY_SOURCES
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/wasm_malloc.cpp)
@@ -734,6 +746,10 @@ create_library(
 foreach(variant objects shared static)
   dftu_variant_target(VARIANT_TARGET dftracer_utils_memory ${variant})
   if(TARGET ${VARIANT_TARGET})
+    if(WIN32)
+      # VirtualAlloc2() is in no other import library.
+      target_link_libraries(${VARIANT_TARGET} PRIVATE onecore)
+    endif()
     if(EMSCRIPTEN)
       target_compile_definitions(${VARIANT_TARGET} INTERFACE __trivial_abi__=)
     endif()
@@ -761,8 +777,12 @@ endforeach()
 
 # The global operator new and delete of an executable. Only executables link
 # it: inside a shared library it would interpose for the whole host process.
-# Sanitizers bring their own allocator, so they keep the system one.
-if(NOT DFTRACER_UTILS_ENABLE_ASAN AND NOT DFTRACER_UTILS_ENABLE_TSAN)
+# Sanitizers bring their own allocator, so they keep the system one. On Windows
+# it would cover the executable and not its DLLs, so a block could pass between
+# two heaps.
+if(NOT DFTRACER_UTILS_ENABLE_ASAN
+   AND NOT DFTRACER_UTILS_ENABLE_TSAN
+   AND NOT WIN32)
   add_library(dftracer_utils_global_new OBJECT
               ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/global_new.cpp)
   target_include_directories(

@@ -60,6 +60,7 @@ memory/test_cap_charge: a charge for a cached run that another took is given bac
 memory/test_cap_charge: a cold thread at a full cap waits for bytes on their way out
 memory/test_cap_charge: a cold thread takes the free heap that a trim held
 memory/test_cap_charge: a fallible request never waits for bytes on their way out
+memory/test_cap_charge: a fallible request takes what an ended thread left
 memory/test_cap_charge: a fork at the first use leaves the child free to reserve
 memory/test_cap_charge: a fork during a pool update leaves the child free to reserve
 memory/test_cap_charge: a fork during a purge leaves a promise nothing to wait for
@@ -71,6 +72,7 @@ memory/test_cap_charge: a give-back that never ends does not hold a promise for 
 memory/test_cap_charge: a give-back that starts or ends inside one attempt is seen
 memory/test_cap_charge: a large request waits once
 memory/test_cap_charge: a promise beside endless short give-backs is refused at once
+memory/test_cap_charge: a promise gets the room of pages that the system does not back
 memory/test_cap_charge: a promise gets the run that another thread is giving back
 memory/test_cap_charge: a promise gets the run that is listed again behind its trim
 memory/test_cap_charge: a promise inside a purge never waits for another purge
@@ -157,6 +159,9 @@ trace/writer/test_output_writer: the next write removes leftover staging sibling
 trace/writer/test_output_writer: the next write removes the container of a stopped removal
 trace/writer/test_output_writer: the sweep keeps the staging of a live process, takes a dead one
 trace/writer/test_output_writer: the sweep takes only ids of the form digits-digits
+
+# The end of the thread_locals of the first thread: it never comes there
+memory/test_exit_hook_order: exit hook order: only blocks that nothing frees fail the check
 
 # A limit on open files or on the size of a file (setrlimit)
 common/test_spill_file: a file size limit gives more files in the same folder
@@ -263,6 +268,7 @@ memory/test_heap_trim: decay purges after the delay with no trim call
 memory/test_heap_trim: freed memory past the idle cap is purged once it has sat idle
 memory/test_heap_trim: trim lowers the resident bytes after a large working set is freed
 memory/test_heap_trim: trim of decayed memory keeps what is not yet idle long enough
+memory/test_heap_trim: trim of decayed memory takes what an ended thread left
 memory/test_pressure: measured grows after touching 64 MiB of plain malloc memory
 memory/test_pressure: measured is this process while another process allocates
 memory/test_pressure: the last readings stay while no file can be opened

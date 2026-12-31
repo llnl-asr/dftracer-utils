@@ -50,6 +50,12 @@ void* allocate(std::size_t size, std::size_t align, Pool& pool);
 void* allocate_at(std::size_t size, std::size_t align, Pool& pool, void* site);
 
 /**
+ * @brief Run @p make with @p arg and leave the blocks it allocates out of the
+ * exit check, for an object that lives as long as the process.
+ */
+void run_for_process(void (*make)(void*), void* arg);
+
+/**
  * @brief Allocate like allocate() and return null instead of ending the
  * process.
  *

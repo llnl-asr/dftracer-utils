@@ -27,9 +27,6 @@ int rename_at(int from_dir, CStringView from, int to_dir,
 Expected<void, Error> rename_over(int from_dir, StringView from, int to_dir,
                                   StringView to);
 
-/// Swaps two entries in one step, with the errors of @ref rename_exclusive.
-int rename_swap(CStringView a, CStringView b) noexcept;
-
 }  // namespace dftracer::utils::dstd::internal
 
 #endif  // DFTRACER_UTILS_DSTD_RENAME_H

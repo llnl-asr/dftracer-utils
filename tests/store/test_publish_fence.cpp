@@ -139,28 +139,6 @@ dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
     return names;
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
-/// A closed root at `live` and one at `staged`. The key k of the scope /x
-/// tells which is which.
-void make_two_roots(const dstd::Path& live, const dstd::Path& staged) {
-    using Root = dstd::Pair<const dstd::Path*, dstd::StringView>;
-    for (const auto& [path, value] :
-         {Root(&live, "live"), Root(&staged, "staged")}) {
-        Helper helper(*path);
-        helper.ok(dstd::fmt<"put raw /x k {}">(value));
-        helper.ok("close");
-    }
-}
-
-/// No staging container of a root next to `dir`/live is left.
-void check_no_container(dstd::PathView dir) {
-    for (const dstd::String& name : names_in(dir)) {
-        INFO(name);
-        CHECK((name == ".live.root.lock" || !name.starts_with(".live.")));
-    }
-}
-#endif
-
 /// Waits until no store of an earlier test is open. A task of a store can hold
 /// it after the test dropped it, and its close would then pass the points that
 /// this test pauses.
@@ -491,7 +469,7 @@ void held_root_second_round(bool single, dstd::StringView test_dir) {
 }
 
 /// The operations that retire a root into a removal box of their own.
-enum class Retirer { Adopt, Replace, Remove };
+enum class Retirer { Adopt, Remove };
 
 /// Two stores, "dst" and "src", with no scope in common.
 void two_roots(dftu_utils_test::ScopedTestDir& root) {
@@ -515,51 +493,9 @@ dstd::String retire_command(dftu_utils_test::ScopedTestDir& root, Retirer op,
     dstd::String command =
         op == Retirer::Adopt
             ? dstd::fmt<"adoptretire {} {}">(dst.str(), src.str())
-        : op == Retirer::Replace
-            ? dstd::fmt<"replace {} {}">(src.str(), dst.str())
             : dstd::fmt<"removeroot {}">(dst.str());
     if (point.empty()) return command;
     return dstd::fmt<"pause {} {}">(point, command);
-}
-
-/// A replace or a removal of "dst" whose delete meets a store inside the
-/// retired root with its fence held stops there: the box stays with that
-/// store, and a later sweep of "dst" removes it once the fence is free.
-void busy_stop_leaves_box(Retirer op, dstd::StringView test_dir) {
-    dftu_utils_test::ScopedTestDir root(test_dir);
-    two_roots(root);
-    const dstd::Path dst = root.file("dst");
-    Helper holder(dst / dstd::StringView("child"));
-    holder.ok("put shared /s a 1");
-    holder.send("pause held put shared /s b 2");
-    REQUIRE(holder.reply() == "PAUSED");
-    Helper retirer(root.file("retirer"));
-    retirer.send(retire_command(root, op, ""));
-    const auto done = retirer.line_within(ADOPT_GUARD_MS);
-    REQUIRE(done.has_value());
-    CHECK(*done == (op == Retirer::Remove ? "OK removed" : "OK"));
-    const auto box = container_in(root.path(), "dst");
-    REQUIRE(box.has_value());
-    const dstd::Path kept = root.path() / dstd::StringView(*box) /
-                            dstd::StringView("tree") /
-                            dstd::StringView("child");
-    CHECK(dstd::fs::exists(
-              (kept / common::constants::store::STORE_PUBLISH_LOCK_NAME).view())
-              .value_or(false));
-    holder.send("GO");
-    CHECK(holder.reply() == "OK");
-    {
-        // The store moved with the old root and lost nothing.
-        Helper reader(kept);
-        CHECK(value_of(reader, "shared", "/s", "b") == "2");
-    }
-    Helper sweeper(root.file("sweeper"));
-    CHECK(sweeper.call(dstd::fmt<"sweep {}">(dst.str())) == "OK");
-    CHECK_FALSE(container_in(root.path(), "dst").has_value());
-    if (op == Retirer::Replace) {
-        Helper reader(dst);
-        CHECK(value_of(reader, "raw", "/b", "k") == "new");
-    }
 }
 
 /// An operation that retires "dst" stops at `point` with its box made: a
@@ -594,32 +530,6 @@ dstd::Path retired_root(dftu_utils_test::ScopedTestDir& root) {
     const auto box = container_in(root.path(), "dst");
     REQUIRE(box.has_value());
     return root.path() / dstd::StringView(*box) / dstd::StringView("tree");
-}
-
-/// An operation that retires "dst" stops after the first clear of the
-/// retired root in its box. Another process that opens that root waits for
-/// the root lock of the delete, then has a store of its own.
-void opener_kept_out(Retirer op, dstd::StringView test_dir) {
-    dftu_utils_test::ScopedTestDir root(test_dir);
-    two_roots(root);
-    Helper retirer(root.file("retirer"));
-    retirer.send(retire_command(root, op, "deletecleared"));
-    REQUIRE(retirer.reply() == "PAUSED");
-    const dstd::Path tree = retired_root(root);
-    Helper opener(root.file("opener"));
-    opener.send(dstd::fmt<"report contended open {}">(tree.str()));
-    REQUIRE(opener.reply() == at_line(internal::FencePoint::Contended));
-    retirer.send("GO");
-    const auto done = retirer.line_within(ADOPT_GUARD_MS);
-    REQUIRE(done.has_value());
-    CHECK(*done == (op == Retirer::Remove ? "OK removed" : "OK"));
-    const auto opened = opener.line_within(ADOPT_GUARD_MS);
-    REQUIRE(opened.has_value());
-    INFO(*opened);
-    REQUIRE(*opened == "OK");
-    CHECK(value_of(opener, "raw", "/a", "k") == "-");
-    opener.ok("put shared /s a 1");
-    CHECK(value_of(opener, "shared", "/s", "a") == "1");
 }
 
 /// A durable namespace of the same name as the helper's "durable".
@@ -1853,8 +1763,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(other, "raw", "/p2", "k") == "two");
     }
 
-    TEST_CASE("a root replacement waits for the fence of another process") {
-        dftu_utils_test::ScopedTestDir root("fence_replace");
+    TEST_CASE("an old handle refuses to write into a root installed later") {
+        dftu_utils_test::ScopedTestDir root("fence_installed_later");
         const dstd::Path live = root.file("live");
         const dstd::Path staged = root.file("staged");
         {
@@ -1863,18 +1773,18 @@ TEST_SUITE("store publish fence") {
             s.ok("close");
         }
         Helper holder(live);
-        Helper replacer(root.file("replacer"));
+        Helper remover(root.file("remover"));
         holder.ok("put raw /x k live");
         holder.send("pause held drop raw /x");
         REQUIRE(holder.reply() == "PAUSED");
-        replacer.send(dstd::fmt<"report contended replace {} {}">(staged.str(),
-                                                                  live.str()));
-        // The replacer found the lock of the live root held.
-        REQUIRE(replacer.reply() == at_line(internal::FencePoint::Contended));
+        remover.send(dstd::fmt<"report contended removeroot {}">(live.str()));
+        // The remover found the lock of the live root held.
+        REQUIRE(remover.reply() == at_line(internal::FencePoint::Contended));
         holder.send("GO");
         CHECK(holder.reply() == "OK");
-        CHECK(replacer.reply() == "OK");
-        // The old handle of the replaced root refuses to write into it.
+        CHECK(remover.reply() == "OK removed");
+        CHECK(remover.call(dstd::fmt<"install {} {}">(staged.str(),
+                                                      live.str())) == "OK won");
         const dstd::String late = holder.call("put raw /y k late");
         CHECK(late.starts_with("ERR"));
         Helper reader(live);
@@ -1882,45 +1792,53 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/y", "k") == "-");
     }
 
-    TEST_CASE("a publish that waits on a root replacement lands nowhere") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_waiter");
-        const dstd::Path live = root.file("live");
-        const dstd::Path staged = root.file("staged");
-        {
-            Helper s(staged);
-            s.ok("put raw /x k staged");
-            s.ok("close");
-        }
-        Helper publisher(live);
-        publisher.ok("put raw /x k live");
-        Helper replacer(root.file("replacer"));
-        replacer.send(dstd::fmt<"pause replaced replace {} {}">(staged.str(),
-                                                                live.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
-        publisher.send("report contended put raw /y k late");
-        // The publisher waits on the lock the replacer holds.
-        REQUIRE(publisher.reply() == at_line(internal::FencePoint::Contended));
-        replacer.send("GO");
-        CHECK(replacer.reply() == "OK");
-        CHECK(publisher.reply().starts_with("ERR"));
-        Helper reader(live);
-        CHECK(value_of(reader, "raw", "/x", "k") == "staged");
-        CHECK(value_of(reader, "raw", "/y", "k") == "-");
-        for (const dstd::String& name : names_in(root.path())) {
-            INFO(name);
-            // The root lifecycle lock file stays, as .publish.lock does.
-            if (name == ".live.root.lock") continue;
-            CHECK_FALSE(name.starts_with(".live."));
+    TEST_CASE("a publish that waits on a root removal lands nowhere") {
+        // The root is still at its path, or already in its container.
+        for (const char* point : {"retireheld", "retiremoved"}) {
+            INFO(point);
+            dftu_utils_test::ScopedTestDir root(
+                dstd::fmt<"fence_remove_waiter_{}">(point));
+            const dstd::Path live = root.file("live");
+            const dstd::Path staged = root.file("staged");
+            {
+                Helper s(staged);
+                s.ok("put raw /x k staged");
+                s.ok("close");
+            }
+            Helper publisher(live);
+            publisher.ok("put raw /x k live");
+            Helper remover(root.file("remover"));
+            remover.send(
+                dstd::fmt<"pause {} removeroot {}">(point, live.str()));
+            REQUIRE(remover.reply() == "PAUSED");
+            publisher.send("report contended put raw /y k late");
+            // The publisher waits on a lock the remover holds.
+            REQUIRE(publisher.reply() ==
+                    at_line(internal::FencePoint::Contended));
+            remover.send("GO");
+            CHECK(remover.reply() == "OK removed");
+            CHECK(publisher.reply().starts_with("ERR"));
+            CHECK(remover.call(dstd::fmt<"install {} {}">(
+                      staged.str(), live.str())) == "OK won");
+            Helper reader(live);
+            CHECK(value_of(reader, "raw", "/x", "k") == "staged");
+            CHECK(value_of(reader, "raw", "/y", "k") == "-");
+            for (const dstd::String& name : names_in(root.path())) {
+                INFO(name);
+                // The root lifecycle lock file stays, as .publish.lock does.
+                if (name == ".live.root.lock") continue;
+                CHECK_FALSE(name.starts_with(".live."));
+            }
         }
     }
 
     TEST_CASE("the loser of two cold installs leaves the winner whole") {
         // "1": no rename that refuses to replace, so the fallback checks the
         // destination and renames under the lifecycle lock.
-        for (const char* no_exchange : {"0", "1"}) {
-            INFO(no_exchange);
+        for (const char* no_exclusive : {"0", "1"}) {
+            INFO(no_exclusive);
             dftu_utils_test::ScopedTestDir root(
-                dstd::fmt<"fence_install_{}">(no_exchange));
+                dstd::fmt<"fence_install_{}">(no_exclusive));
             const dstd::Path first = root.file("first");
             const dstd::Path second = root.file("second");
             const dstd::Path dst = root.file("dst");
@@ -1934,8 +1852,8 @@ TEST_SUITE("store publish fence") {
             }
             Helper loser(root.file("loser"));
             Helper winner(root.file("winner"));
-            loser.ok(dstd::fmt<"noexchange {}">(no_exchange));
-            winner.ok(dstd::fmt<"noexchange {}">(no_exchange));
+            loser.ok(dstd::fmt<"noexclusive {}">(no_exclusive));
+            winner.ok(dstd::fmt<"noexclusive {}">(no_exclusive));
             loser.send(dstd::fmt<"pause installstaged install {} {}">(
                 first.str(), dst.str()));
             REQUIRE(loser.reply() == "PAUSED");
@@ -2031,32 +1949,27 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/s", "k2") == "v2");
     }
 
-    TEST_CASE("a store open between the two renames of a replacement waits") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_gap");
+    TEST_CASE("a store open waits for a removal that moved the root") {
+        dftu_utils_test::ScopedTestDir root("fence_remove_gap");
         const dstd::Path live = root.file("live");
-        const dstd::Path staged = root.file("staged");
         {
-            Helper s(staged);
-            s.ok("put raw /x k staged");
-            s.ok("close");
             Helper l(live);
             l.ok("put raw /x k live");
             l.ok("close");
         }
-        Helper replacer(root.file("replacer"));
+        Helper remover(root.file("remover"));
         Helper contender(root.file("contender"));
-        replacer.ok("noexchange 1");
-        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
-            staged.str(), live.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
+        remover.send(dstd::fmt<"pause retiremoved removeroot {}">(live.str()));
+        REQUIRE(remover.reply() == "PAUSED");
         // The live path names nothing now. The open waits on the lifecycle
         // lock instead of making a root there.
         contender.send(dstd::fmt<"report contended open {}">(live.str()));
         REQUIRE(contender.reply() == at_line(internal::FencePoint::Contended));
-        replacer.send("GO");
-        CHECK(replacer.reply() == "OK");
+        CHECK_FALSE(dstd::fs::exists(live.view()).value_or(true));
+        remover.send("GO");
+        CHECK(remover.reply() == "OK removed");
         CHECK(contender.reply() == "OK");
-        CHECK(value_of(contender, "raw", "/x", "k") == "staged");
+        CHECK(value_of(contender, "raw", "/x", "k") == "-");
         for (const dstd::String& name : names_in(root.path())) {
             INFO(name);
             if (name == ".live.root.lock") continue;
@@ -2064,134 +1977,29 @@ TEST_SUITE("store publish fence") {
         }
     }
 
-    TEST_CASE("a replace whose second rename fails puts the old root back") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_undo");
-        const dstd::Path live = root.file("live");
-        const dstd::Path staged = root.file("staged");
-        make_two_roots(live, staged);
-        // The replacer is the holder's process, so a retired mark would reach
-        // the holder's handle.
-        Helper holder(live);
-        holder.ok("put raw /y k held");
-        holder.ok("close");
-        holder.ok("noexchange 1");
-        holder.ok("failrename");
-        const dstd::String replace =
-            dstd::fmt<"replace {} {}">(staged.str(), live.str());
-        const dstd::String refused = holder.call(replace);
-        INFO(refused);
-        CHECK(refused.starts_with("ERR"));
-        holder.ok("put raw /z k late");
-        holder.ok("close");
-        {
-            Helper old(live);
-            CHECK(value_of(old, "raw", "/x", "k") == "live");
-            CHECK(value_of(old, "raw", "/y", "k") == "held");
-            CHECK(value_of(old, "raw", "/z", "k") == "late");
-            Helper fresh(staged);
-            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
-        }
-        check_no_container(root.path());
-        holder.ok(replace);
-        Helper reader(live);
-        CHECK(value_of(reader, "raw", "/x", "k") == "staged");
-        CHECK(value_of(reader, "raw", "/y", "k") == "-");
-        check_no_container(root.path());
-    }
-
-    TEST_CASE("a replace that cannot name either root says where both are") {
-        // Root renames in a folder of any mode.
-        if (::geteuid() == 0) return;
-        dftu_utils_test::ScopedTestDir root("fence_replace_stuck");
-        const dstd::Path dir = root.file("dir");
-        const dstd::Path live = dir / "live";
-        const dstd::Path staged = root.file("staged");
-        make_two_roots(live, staged);
-        Helper replacer(root.file("replacer"));
-        replacer.ok("noexchange 1");
-        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
-            staged.str(), live.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
-        // The old root is out of its place. No rename works there now.
-        REQUIRE(::chmod(dir.c_str(), 0555) == 0);
-        replacer.send("GO");
-        const dstd::String refused = replacer.reply();
-        REQUIRE(::chmod(dir.c_str(), 0755) == 0);
-        INFO(refused);
-        CHECK(refused.starts_with("ERR"));
-        CHECK_FALSE(dstd::fs::exists(live).value());
-        dstd::Path kept;
-        for (const dstd::String& name : names_in(dir))
-            if (name.starts_with(".live.replace.")) kept = dir / name;
-        REQUIRE_FALSE(kept.empty());
-        CHECK(refused.find(kept.str()) != dstd::String::npos);
-        {
-            Helper old(kept / "old");
-            CHECK(value_of(old, "raw", "/x", "k") == "live");
-            Helper fresh(kept / "root");
-            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
-        }
-        REQUIRE(dstd::fs::rename(kept / "old", live).has_value());
-        Helper reader(live);
-        CHECK(value_of(reader, "raw", "/x", "k") == "live");
-        reader.ok("put raw /x k later");
-        CHECK(value_of(reader, "raw", "/x", "k") == "later");
-    }
-
-    TEST_CASE("a replace in a locked folder leaves both roots") {
-        if (::geteuid() == 0) return;
-        dftu_utils_test::ScopedTestDir root("fence_replace_locked");
-        const dstd::Path dir = root.file("dir");
-        const dstd::Path live = dir / "live";
-        const dstd::Path staged = root.file("staged");
-        make_two_roots(live, staged);
-        Helper replacer(root.file("replacer"));
-        const dstd::String replace =
-            dstd::fmt<"replace {} {}">(staged.str(), live.str());
-        REQUIRE(::chmod(dir.c_str(), 0555) == 0);
-        const dstd::String refused = replacer.call(replace);
-        REQUIRE(::chmod(dir.c_str(), 0755) == 0);
-        INFO(refused);
-        CHECK(refused.starts_with("ERR"));
-        {
-            Helper old(live);
-            CHECK(value_of(old, "raw", "/x", "k") == "live");
-            Helper fresh(staged);
-            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
-        }
-        replacer.ok(replace);
-        Helper reader(live);
-        CHECK(value_of(reader, "raw", "/x", "k") == "staged");
-    }
-
-    TEST_CASE("an adopt waits for a replacement of its source") {
-        dftu_utils_test::ScopedTestDir root("fence_adopt_replace");
+    TEST_CASE("an adopt waits for a removal of its source") {
+        dftu_utils_test::ScopedTestDir root("fence_adopt_remove");
         const dstd::Path from = root.file("from");
-        const dstd::Path staged = root.file("staged");
         const dstd::Path into = root.file("into");
         {
-            Helper s(staged);
-            s.ok("put raw /n k new");
-            s.ok("close");
             Helper f(from);
             f.ok("put raw /o k old");
             f.ok("close");
         }
-        Helper replacer(root.file("replacer"));
+        Helper remover(root.file("remover"));
         Helper adopter(root.file("adopter"));
-        replacer.ok("noexchange 1");
-        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
-            staged.str(), from.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
+        remover.send(dstd::fmt<"pause retiremoved removeroot {}">(from.str()));
+        REQUIRE(remover.reply() == "PAUSED");
         adopter.send(
             dstd::fmt<"report contended adopt {} {}">(from.str(), into.str()));
         REQUIRE(adopter.reply() == at_line(internal::FencePoint::Contended));
-        replacer.send("GO");
-        CHECK(replacer.reply() == "OK");
-        CHECK(adopter.reply() == "OK");
-        Helper reader(into);
-        CHECK(value_of(reader, "raw", "/n", "k") == "new");
-        CHECK(value_of(reader, "raw", "/o", "k") == "-");
+        remover.send("GO");
+        CHECK(remover.reply() == "OK removed");
+        // The source is gone, so nothing moves and no destination is made.
+        const dstd::String refused = adopter.reply();
+        INFO(refused);
+        CHECK(condition_of(refused) == static_cast<int>(dstd::Condition::Io));
+        CHECK_FALSE(dstd::fs::exists(into.view()).value_or(true));
     }
 
     TEST_CASE(
@@ -2274,35 +2082,29 @@ TEST_SUITE("store publish fence") {
         CHECK(holder.reply() == "OK");
     }
 
-    TEST_CASE("adopt and replace are refused without flock") {
+    TEST_CASE("adopt and install are refused without flock") {
         dftu_utils_test::ScopedTestDir root("fence_no_flock_roots");
         const dstd::Path from = root.file("from");
-        const dstd::Path staged = root.file("staged");
         const dstd::Path into = root.file("into");
         {
             Helper f(from);
             f.ok("put raw /a k from");
             f.ok("close");
-            Helper s(staged);
-            s.ok("put raw /a k staged");
-            s.ok("close");
         }
         ::setenv(common::constants::store::STORE_SINGLE_WRITER_ENV, "1", 1);
         internal::set_lock_errno(ENOTSUP);
         auto adopted = Store::adopt(from, into);
-        auto replaced = internal::replace_dir(staged, from);
-        internal::set_lock_errno(0);
         ::unsetenv(common::constants::store::STORE_SINGLE_WRITER_ENV);
+        auto installed = internal::install_dir(from, into);
+        internal::set_lock_errno(0);
         REQUIRE_FALSE(adopted.has_value());
         CHECK(adopted.error().is(dstd::Condition::Unsupported));
-        REQUIRE_FALSE(replaced.has_value());
-        CHECK(replaced.error().is(dstd::Condition::Unsupported));
+        REQUIRE_FALSE(installed.has_value());
+        CHECK(installed.error().is(dstd::Condition::Unsupported));
         CHECK_FALSE(dstd::fs::exists(into.view()).value_or(true));
-        // The refused replacement gave its tree back.
+        // The refused install gave its tree back.
         Helper reader(from);
         CHECK(value_of(reader, "raw", "/a", "k") == "from");
-        Helper kept(staged);
-        CHECK(value_of(kept, "raw", "/a", "k") == "staged");
     }
 
     TEST_CASE("store aliases in one process share one fence without flock") {
@@ -2476,52 +2278,36 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "shared", "/s", "b") == "2");
     }
 
-    TEST_CASE(
-        "a failed second rename that rolls back keeps both trees and the old "
-        "handle") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_rollback");
+    TEST_CASE("a close that waits for a removal that fails shows its join") {
+        dftu_utils_test::ScopedTestDir root("fence_remove_rollback");
         const dstd::Path live = root.file("live");
-        const dstd::Path staged = root.file("staged");
-        {
-            Helper s(staged);
-            s.ok("put raw /x k staged");
-            s.ok("close");
-        }
         Helper holder(live);
         holder.ok("put shared /s a 1");
         // A live join that only a fenced record shows.
         holder.ok("putnf shared /s b 2");
-        Helper replacer(root.file("replacer"));
-        replacer.ok("noexchange 1");
-        replacer.ok("failrename");
-        // The old root is out of its path, and the new one is not in place.
-        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
-            staged.str(), live.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
-        // A close in the gap waits for the fence that the replace holds.
+        Helper remover(root.file("remover"));
+        remover.ok("failretire");
+        remover.send(dstd::fmt<"pause retireheld removeroot {}">(live.str()));
+        REQUIRE(remover.reply() == "PAUSED");
+        // The close waits for the fence that the removal holds.
         holder.send("report contended bg close");
         CHECK(sorted(holder.replies(2)) ==
               sorted({at_line(internal::FencePoint::Contended), "OK"}));
-        replacer.send("GO");
-        const dstd::String refused = replacer.reply();
+        remover.send("GO");
+        const dstd::String refused = remover.reply();
         INFO(refused);
         CHECK(refused.starts_with("ERR"));
-        // The rollback put the old root back, so the close finds it and
-        // its join shows.
+        // The root stayed at its path, so the close finds it.
         CHECK(holder.reply() == "BG OK");
-        // The staged tree went back to its place.
-        Helper kept(staged);
-        CHECK(value_of(kept, "raw", "/x", "k") == "staged");
         Helper reader(live);
         CHECK(value_of(reader, "shared", "/s", "b") == "2");
         CHECK(value_of(reader, "shared", "/s", "a") == "1");
-        CHECK(value_of(reader, "raw", "/x", "k") == "-");
     }
 
     TEST_CASE(
-        "a replacement through a symlink moves the target and an open of the "
-        "alias between the renames makes nothing") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_alias");
+        "a removal through a symlink moves the target and an open of the "
+        "alias meanwhile makes nothing") {
+        dftu_utils_test::ScopedTestDir root("fence_remove_alias");
         const dstd::Path live = root.file("live");
         const dstd::Path alias = root.file("alias");
         const dstd::Path staged = root.file("staged");
@@ -2534,12 +2320,10 @@ TEST_SUITE("store publish fence") {
             l.ok("close");
         }
         REQUIRE(::symlink(live.c_str(), alias.c_str()) == 0);
-        Helper replacer(root.file("replacer"));
+        Helper remover(root.file("remover"));
         Helper contender(root.file("contender"));
-        replacer.ok("noexchange 1");
-        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
-            staged.str(), alias.str()));
-        REQUIRE(replacer.reply() == "PAUSED");
+        remover.send(dstd::fmt<"pause retiremoved removeroot {}">(alias.str()));
+        REQUIRE(remover.reply() == "PAUSED");
         // The alias names nothing now. Its open neither makes a root in the
         // gap nor takes a lifecycle lock of its own name.
         const dstd::String gap =
@@ -2547,8 +2331,10 @@ TEST_SUITE("store publish fence") {
         INFO(gap);
         CHECK(condition_of(gap) ==
               static_cast<int>(dstd::Condition::InvalidArgument));
-        replacer.send("GO");
-        CHECK(replacer.reply() == "OK");
+        remover.send("GO");
+        CHECK(remover.reply() == "OK removed");
+        CHECK(remover.call(dstd::fmt<"install {} {}">(staged.str(),
+                                                      live.str())) == "OK won");
         struct stat link_stat{};
         REQUIRE(::lstat(alias.c_str(), &link_stat) == 0);
         CHECK(S_ISLNK(link_stat.st_mode));
@@ -2562,8 +2348,8 @@ TEST_SUITE("store publish fence") {
         }
     }
 
-    TEST_CASE("a root swap between the writer check and its file create") {
-        dftu_utils_test::ScopedTestDir root("fence_writer_swap");
+    TEST_CASE("a root removal between the writer check and its file create") {
+        dftu_utils_test::ScopedTestDir root("fence_writer_remove");
         const dstd::Path live = root.file("live");
         const dstd::Path staged = root.file("staged");
         {
@@ -2576,20 +2362,21 @@ TEST_SUITE("store publish fence") {
         }
         const std::size_t staged_files = data_files_in(staged).size();
         Helper writer(live);
-        Helper replacer(root.file("replacer"));
+        Helper remover(root.file("remover"));
         // The first put of this process makes its writer. It does not flush:
         // a publish after the lifecycle lock is let go can lose the fence to
-        // the replace.
+        // the removal.
         writer.send("pause writerchecked putnf raw /y k late");
         REQUIRE(writer.reply() == "PAUSED");
         // The writer makes its data file under the lifecycle lock of the
-        // root, so the replace waits until the file is in the old root.
-        replacer.send(dstd::fmt<"report contended replace {} {}">(staged.str(),
-                                                                  live.str()));
-        CHECK(replacer.reply() == at_line(internal::FencePoint::Contended));
+        // root, so the removal waits until the file is in the old root.
+        remover.send(dstd::fmt<"report contended removeroot {}">(live.str()));
+        CHECK(remover.reply() == at_line(internal::FencePoint::Contended));
         writer.send("GO");
         CHECK(writer.reply() == "OK");
-        CHECK(replacer.reply() == "OK");
+        CHECK(remover.reply() == "OK removed");
+        CHECK(remover.call(dstd::fmt<"install {} {}">(staged.str(),
+                                                      live.str())) == "OK won");
         // The old root went with its file, and its handle refuses to write.
         const dstd::String late = writer.call("put raw /z k later");
         INFO(late);
@@ -2679,9 +2466,11 @@ TEST_SUITE("store publish fence") {
         // The footer record is down and the data file is not closed.
         writer.send("pause footermarked close");
         REQUIRE(writer.reply() == "PAUSED");
-        Helper replacer(root.file("replacer"));
-        CHECK(replacer.call(dstd::fmt<"replace {} {}">(staged.str(),
-                                                       live.str())) == "OK");
+        Helper remover(root.file("remover"));
+        CHECK(remover.call(dstd::fmt<"removeroot {}">(live.str())) ==
+              "OK removed");
+        CHECK(remover.call(dstd::fmt<"install {} {}">(staged.str(),
+                                                      live.str())) == "OK won");
         writer.send("GO");
         CHECK(writer.reply() == "OK");
         // The summary of the old root's writer went with the old root.
@@ -2819,9 +2608,11 @@ TEST_SUITE("store publish fence") {
         REQUIRE(dstd::fs::copy_tree(live.view(), copy.view(),
                                     dstd::fs::CopyMode::Overwrite)
                     .has_value());
-        Helper replacer(root.file("replacer"));
-        CHECK(replacer.call(
-                  dstd::fmt<"replace {} {}">(copy.str(), live.str())) == "OK");
+        Helper remover(root.file("remover"));
+        CHECK(remover.call(dstd::fmt<"removeroot {}">(live.str())) ==
+              "OK removed");
+        CHECK(remover.call(dstd::fmt<"install {} {}">(copy.str(),
+                                                      live.str())) == "OK won");
         // The new root has the old id and the old marker, but not the old
         // inode, so the old handle refuses to write into it.
         CHECK(holder.call("put raw /y k late").starts_with("ERR"));
@@ -4090,32 +3881,6 @@ TEST_SUITE("store publish fence") {
         INFO(*refused);
         CHECK(refused->starts_with("ERR"));
         CHECK(data_files_in(from).size() == 1);
-    }
-
-    TEST_CASE("a replace whose new root shares the old lock file is refused") {
-        dftu_utils_test::ScopedTestDir root("fence_replace_shared_lock");
-        const dstd::Path live = root.file("live");
-        const dstd::Path staged = root.file("staged");
-        {
-            Helper holder(live);
-            holder.ok("put raw /a k live");
-            holder.ok("close");
-        }
-        REQUIRE(dstd::fs::create_directories(staged.view()).has_value());
-        const dstd::Path live_lock = live / dstd::StringView(".publish.lock");
-        const dstd::Path staged_lock =
-            staged / dstd::StringView(".publish.lock");
-        REQUIRE(::link(live_lock.c_str(), staged_lock.c_str()) == 0);
-        Helper replacer(root.file("replacer"));
-        replacer.send(dstd::fmt<"replace {} {}">(staged.str(), live.str()));
-        const auto refused = replacer.line_within(ADOPT_GUARD_MS);
-        REQUIRE(refused.has_value());
-        INFO(*refused);
-        CHECK(refused->starts_with("ERR"));
-        CHECK(refused->find("shares its publish lock file") !=
-              dstd::String::npos);
-        Helper reader(live);
-        CHECK(value_of(reader, "raw", "/a", "k") == "live");
     }
 
     TEST_CASE("a tree removal waits for the fence of a root made before it") {
@@ -5573,22 +5338,49 @@ TEST_SUITE("store publish fence") {
         held_root_second_round(true, "fence_tree_held_root_single");
     }
 
-    TEST_CASE("a replace that stops at a busy store leaves a box for a sweep") {
-        busy_stop_leaves_box(Retirer::Replace, "fence_replace_busy_box");
-    }
-
     TEST_CASE(
         "a root removal that stops at a busy store leaves a box for a "
         "sweep") {
-        busy_stop_leaves_box(Retirer::Remove, "fence_remove_busy_box");
+        dftu_utils_test::ScopedTestDir root("fence_remove_busy_box");
+        two_roots(root);
+        const dstd::Path dst = root.file("dst");
+        Helper holder(dst / dstd::StringView("child"));
+        holder.ok("put shared /s a 1");
+        holder.send("pause held put shared /s b 2");
+        REQUIRE(holder.reply() == "PAUSED");
+        Helper retirer(root.file("retirer"));
+        retirer.send(retire_command(root, Retirer::Remove, ""));
+        const auto done = retirer.line_within(ADOPT_GUARD_MS);
+        REQUIRE(done.has_value());
+        CHECK(*done == "OK removed");
+        CHECK(retirer.call(dstd::fmt<"install {} {}">(root.file("src").str(),
+                                                      dst.str())) == "OK won");
+        const auto box = container_in(root.path(), "dst");
+        REQUIRE(box.has_value());
+        const dstd::Path kept = root.path() / dstd::StringView(*box) /
+                                dstd::StringView("tree") /
+                                dstd::StringView("child");
+        CHECK(dstd::fs::exists(
+                  (kept / common::constants::store::STORE_PUBLISH_LOCK_NAME)
+                      .view())
+                  .value_or(false));
+        holder.send("GO");
+        CHECK(holder.reply() == "OK");
+        {
+            // The store moved with the old root and lost nothing.
+            Helper reader(kept);
+            CHECK(value_of(reader, "shared", "/s", "b") == "2");
+        }
+        Helper sweeper(root.file("sweeper"));
+        CHECK(sweeper.call(dstd::fmt<"sweep {}">(dst.str())) == "OK");
+        CHECK_FALSE(container_in(root.path(), "dst").has_value());
+        // The sweep leaves the root that took the path meanwhile.
+        Helper reader(dst);
+        CHECK(value_of(reader, "raw", "/b", "k") == "new");
     }
 
     TEST_CASE("a sweep leaves the box of a live adopt retire") {
         live_box_kept(Retirer::Adopt, "adoptmoved", "fence_adopt_live_box");
-    }
-
-    TEST_CASE("a sweep leaves the box of a live replace") {
-        live_box_kept(Retirer::Replace, "replaced", "fence_replace_live_box");
     }
 
     TEST_CASE("a sweep leaves the box of a live root removal") {
@@ -5596,11 +5388,28 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE("a root removal keeps an opener of its box out until it ends") {
-        opener_kept_out(Retirer::Remove, "fence_remove_opener_out");
-    }
-
-    TEST_CASE("a replace keeps an opener of its box out until it ends") {
-        opener_kept_out(Retirer::Replace, "fence_replace_opener_out");
+        dftu_utils_test::ScopedTestDir root("fence_remove_opener_out");
+        two_roots(root);
+        Helper retirer(root.file("retirer"));
+        retirer.send(retire_command(root, Retirer::Remove, "deletecleared"));
+        REQUIRE(retirer.reply() == "PAUSED");
+        const dstd::Path tree = retired_root(root);
+        Helper opener(root.file("opener"));
+        opener.send(dstd::fmt<"report contended open {}">(tree.str()));
+        REQUIRE(opener.reply() == at_line(internal::FencePoint::Contended));
+        retirer.send("GO");
+        const auto done = retirer.line_within(ADOPT_GUARD_MS);
+        REQUIRE(done.has_value());
+        CHECK(*done == "OK removed");
+        // The opener waited for the root lock of the delete and has a store of
+        // its own now.
+        const auto opened = opener.line_within(ADOPT_GUARD_MS);
+        REQUIRE(opened.has_value());
+        INFO(*opened);
+        REQUIRE(*opened == "OK");
+        CHECK(value_of(opener, "raw", "/a", "k") == "-");
+        opener.ok("put shared /s a 1");
+        CHECK(value_of(opener, "shared", "/s", "a") == "1");
     }
 
     TEST_CASE("a root removal tries a publish lock made in its held root") {
@@ -5695,7 +5504,7 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE("a close that stops with its runtime leaves the writer open") {
         StoppedCloses held("fence_close_stopped");
-        held.pause_at(internal::FencePoint::Replaced);
+        held.pause_at(internal::FencePoint::InstallStaged);
         auto close = held.start_close();
         // Both wait for that close, and go on without it.
         auto closing = default_runtime().submit(held.store.close());
@@ -5743,7 +5552,7 @@ TEST_SUITE("store publish fence") {
     TEST_CASE("two closes that waited for a stopped close share the next one") {
         StoppedCloses held("fence_close_race");
         put_one(held.store, held.ns, "/s", "b", "2");
-        held.pause_at(internal::FencePoint::Replaced);
+        held.pause_at(internal::FencePoint::InstallStaged);
         auto close = held.start_close();
         auto one = default_runtime().submit(held.store.close());
         auto other = default_runtime().submit(held.store.close());

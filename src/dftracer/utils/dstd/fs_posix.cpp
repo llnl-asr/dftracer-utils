@@ -152,21 +152,6 @@ Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
     return internal::rename_new(AT_FDCWD, from.str(), AT_FDCWD, to.str());
 }
 
-Expected<void, Error> rename_exchange(PathView a, PathView b) {
-    const PathCString first(a.str());
-    const PathCString second(b.str());
-    if (internal::rename_swap(first.view(), second.view()) == 0) return {};
-    const int error = errno;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
-        error == EOPNOTSUPP) {
-        return Unexpected(
-            Error(Condition::Unsupported,
-                  make_message(a.str(), b.str(),
-                               "the file system cannot swap two entries")));
-    }
-    return Unexpected(errno_error(error, a.str(), b.str()));
-}
-
 namespace {
 
 ScopedFd open_fd(const PathCString& path, int flags) {

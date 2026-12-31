@@ -460,13 +460,13 @@ TEST_SUITE("LookupStore") {
             dftu_utils_test::ok(
                 trace::index::cache::persist_lookup(*db, *sig, rows));
         }
-        // The handle of `path` stays retained, on the root that the replace
+        // The handle of `path` stays retained, on the root that the removal
         // retires.
         REQUIRE(store::Store::close_all().has_value());
-        REQUIRE(
-            store::internal::replace_dir(trace::index::store_dir(staged.view()),
-                                         trace::index::store_dir(path.view()))
-                .has_value());
+        const dstd::Path live = trace::index::store_dir(path.view());
+        REQUIRE(dftu_utils_test::ok(store::internal::remove_root(live)));
+        REQUIRE(dftu_utils_test::ok(store::internal::install_dir(
+            trace::index::store_dir(staged.view()), live)));
         auto db = trace::index::cache::open_lookup_db(
             path, trace::index::cache::CacheStore::Mode::ReadWrite);
         REQUIRE(db);

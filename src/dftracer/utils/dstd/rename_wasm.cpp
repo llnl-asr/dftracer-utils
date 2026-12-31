@@ -120,9 +120,4 @@ int rename_exclusive(int from_dir, CStringView from, int to_dir,
     return rename_locked(locks, from_dir, from, to_dir, to);
 }
 
-int rename_swap(CStringView, CStringView) noexcept {
-    errno = ENOSYS;
-    return -1;
-}
-
 }  // namespace dftracer::utils::dstd::internal

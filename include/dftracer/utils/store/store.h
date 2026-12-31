@@ -498,7 +498,7 @@ class Store {
     /// `from_dir` is not there.
     /// Timeout, with nothing moved, when a data file of either store cannot
     /// be read; a retry may succeed. Holds the root lifecycle locks and the
-    /// publish locks of both directories while it runs, so no replace or
+    /// publish locks of both directories while it runs, so no removal or
     /// install of either root runs in between. Unsupported without flock
     /// (DFTRACER_UTILS_STORE_SINGLE_WRITER).
     static dstd::Expected<std::size_t, dstd::Error> adopt(

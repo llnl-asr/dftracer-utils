@@ -10,6 +10,7 @@ the variable takes a path list (os.pathsep) and the checks read them as one.
 
 import os
 import re
+import sys
 import zipfile
 from glob import glob
 from pathlib import Path
@@ -29,26 +30,45 @@ FORBIDDEN_PREFIXES = (
     "native/bin/examples/",
     "share/",
 )
-FORBIDDEN_SUFFIXES = (".a",)
+FORBIDDEN_SUFFIXES = (".a", "_static.lib")
+
+IS_WINDOWS = sys.platform == "win32"
+
+# Windows has one DLL beside the tools, for it finds a DLL in the folder of the program.
+# A plugin links its import library.
+LIBRARIES = (
+    (
+        "native/bin/dftracer_utils.dll",
+        "native/bin/dftracer_utils_arrow.dll",
+        "native/lib/dftracer_utils.lib",
+    )
+    if IS_WINDOWS
+    else tuple(
+        f"native/lib/libdftracer_utils_{area}"
+        for area in (
+            "memory",
+            "dstd",
+            "common",
+            "coro",
+            "runtime",
+            "comm",
+            "store",
+            "fileio",
+            "json",
+            "yaml",
+            "duql",
+            "dataframe",
+            "trace",
+            "plugins",
+            "domains",
+        )
+    )
+)
 
 REQUIRED_PATTERNS = (
     "dftracer/utils/__init__.py",
     "dftracer/utils/dftracer_utils_ext",
-    "native/lib/libdftracer_utils_memory",
-    "native/lib/libdftracer_utils_dstd",
-    "native/lib/libdftracer_utils_common",
-    "native/lib/libdftracer_utils_coro",
-    "native/lib/libdftracer_utils_runtime",
-    "native/lib/libdftracer_utils_comm",
-    "native/lib/libdftracer_utils_store",
-    "native/lib/libdftracer_utils_fileio",
-    "native/lib/libdftracer_utils_json",
-    "native/lib/libdftracer_utils_yaml",
-    "native/lib/libdftracer_utils_duql",
-    "native/lib/libdftracer_utils_dataframe",
-    "native/lib/libdftracer_utils_trace",
-    "native/lib/libdftracer_utils_plugins",
-    "native/lib/libdftracer_utils_domains",
+    *LIBRARIES,
     "native/bin/dftracer_index",
     # Plugin headers a pip-installed wheel needs to compile JIT plugins and the
     # dftracer_plugin CLI scaffold: prims.h is included by jit-generated code,
@@ -86,7 +106,7 @@ def _include_tree_names(names):
 
 def _source_tree_headers(repo_root):
     include_root = repo_root / "include" / "dftracer" / "utils"
-    return {str(p.relative_to(include_root)) for p in include_root.rglob("*.h")}
+    return {p.relative_to(include_root).as_posix() for p in include_root.rglob("*.h")}
 
 
 def _find_wheels():
@@ -134,7 +154,7 @@ def test_no_library_ships_twice(wheel):
     with zipfile.ZipFile(wheel) as zf:
         seen = {}
         for info in zf.infolist():
-            if re.search(r"/lib/[^/]+$", info.filename):
+            if re.search(r"/(?:lib/[^/]+(?<!\.lib)|bin/[^/]+\.dll)$", info.filename):
                 name = re.match(r"(?:lib)?([^.]+)", Path(info.filename).name).group(1)
                 seen.setdefault(name, []).append(info.filename)
     twice = [files for files in seen.values() if len(files) > 1]
@@ -171,14 +191,13 @@ def test_runtime_payload_present(wheel_names, required):
 def test_full_include_tree_bundled(wheel_names):
     """The wheel ships the complete include/dftracer/utils tree, not a
     hand-picked subset: every source header must have a matching wheel
-    entry, except the one that only Emscripten installs."""
+    entry, except those that only another system installs."""
     wheel, names = wheel_names
     shipped = {n[len("native/include/dftracer/utils/") :] for n in _include_tree_names(names)}
     expected = _source_tree_headers(REPO_ROOT)
     missing = expected - shipped
-    assert missing == {"dstd/browser_storage.h"}, (
-        f"{wheel} is missing headers: {sorted(missing)[:20]}"
-    )
+    others = {"dstd/browser_storage.h"} | ({"dstd/scoped_fd.h"} if IS_WINDOWS else set())
+    assert missing == others, f"{wheel} is missing headers: {sorted(missing)[:20]}"
 
 
 @pytest.mark.parametrize("wheel", WHEELS)

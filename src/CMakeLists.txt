@@ -118,24 +118,42 @@ set(DFTRACER_UTILS_DSTD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/error.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fatal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fmt.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_buffer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_dir.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/path.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shared_string.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shutdown.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/simd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/string_intern.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread.cpp)
+
+# The files that hold the calls of one system.
+if(WIN32)
+  list(APPEND DFTRACER_UTILS_DSTD_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_windows.cpp)
+else()
+  list(APPEND DFTRACER_UTILS_DSTD_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_posix.cpp)
+endif()
 if(EMSCRIPTEN)
   list(REMOVE_ITEM DFTRACER_UTILS_DSTD_SOURCES
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp)
@@ -723,6 +741,9 @@ create_library(
 foreach(variant objects shared static)
   dftu_variant_target(VARIANT_TARGET dftracer_utils_dstd ${variant})
   if(TARGET ${VARIANT_TARGET})
+    if(WIN32)
+      target_link_libraries(${VARIANT_TARGET} PRIVATE bcrypt ntdll ws2_32)
+    endif()
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_dstd_objects)
       target_compile_options(dftracer_utils_dstd_objects

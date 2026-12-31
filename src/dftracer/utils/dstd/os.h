@@ -9,11 +9,12 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <limits.h>
 #include <sys/stat.h>
 
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 
 namespace dftracer::utils::dstd::internal {
 
@@ -28,6 +29,9 @@ String errno_text(int error);
 
 /// An error with the condition of @p error and its system text.
 Error errno_error(int error, StringView first, StringView second = {});
+
+/// An error with the condition of the errno value @p error and this text.
+Error error_with_text(int error, StringView text);
 
 /// The error of an unlink that failed on the new temporary file at @p path.
 /// Closes @p file and tries once more to remove the path. The result is the
@@ -50,6 +54,29 @@ std::size_t open_file_limit() noexcept;
 /// The files this process can still open, counted up to @p enough.
 std::size_t free_files(std::size_t enough) noexcept;
 
+/// The descriptor of standard error.
+inline constexpr int STDERR_DESCRIPTOR = 2;
+
+/// Writes all of @p text to @p fd with no lock and no buffer of the C library.
+/// Returns 0, or the errno of the write that failed.
+int write_all(int fd, StringView text) noexcept;
+
+/// Writes the calls that led here to @p fd, or nothing where the system cannot
+/// tell them. Allocates nothing.
+void write_backtrace(int fd) noexcept;
+
+/// True when what is written to @p file shows on a terminal.
+bool is_terminal(std::FILE* file) noexcept;
+
+std::tm local_time(std::time_t time) noexcept;
+
+/// Runs @p before in a thread that is about to fork, and @p in_parent or
+/// @p in_child after it. A null function is left out. The last one registered
+/// has its @p before run first. Fatal, with @p owner, when the system has no
+/// room for them. Does nothing on a system without fork.
+void on_fork(StringView owner, void (*before)(), void (*in_parent)(),
+             void (*in_child)()) noexcept;
+
 fs::FileStat make_file_stat(const struct stat& info) noexcept;
 
 /// A path as a syscall needs it, '\0'-terminated. A PathView promises no
@@ -58,7 +85,7 @@ fs::FileStat make_file_stat(const struct stat& info) noexcept;
 class PathCString {
    public:
     explicit PathCString(StringView path) noexcept : size_(path.size()) {
-        if (path.size() < PATH_MAX) {
+        if (path.size() < sizeof(stack_)) {
             if (!path.empty()) std::memcpy(stack_, path.data(), path.size());
             stack_[path.size()] = '\0';
         } else {
@@ -77,7 +104,7 @@ class PathCString {
    private:
     String heap_;
     std::size_t size_;
-    char stack_[PATH_MAX];
+    char stack_[1024];
 };
 
 }  // namespace dftracer::utils::dstd::internal

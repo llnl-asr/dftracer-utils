@@ -2,10 +2,17 @@
 #ifndef DFTRACER_UTILS_DSTD_CLOCK_H
 #define DFTRACER_UTILS_DSTD_CLOCK_H
 
+#ifndef _WIN32
 #include <time.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
+
+#ifdef _WIN32
+// From windows.h, which this header does not bring to its users.
+extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64();
+#endif
 
 namespace dftracer::utils::dstd {
 
@@ -27,6 +34,7 @@ inline std::uint64_t system_now_ns() noexcept {
             .count());
 }
 
+#ifndef _WIN32
 /// Nanoseconds on the POSIX clock @p id, for a clock a syscall takes by id.
 /// @p id must be one the platform knows.
 inline std::uint64_t posix_clock_now_ns(clockid_t id) noexcept {
@@ -35,12 +43,16 @@ inline std::uint64_t posix_clock_now_ns(clockid_t id) noexcept {
     return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL +
            static_cast<std::uint64_t>(ts.tv_nsec);
 }
+#endif
 
 /// Nanoseconds on a coarse monotonic clock of the same kind as
 /// @ref steady_now_ns, at a lower cost: one tick a millisecond or slower, and
-/// no kernel entry on Linux. For an age check that tolerates a late tick.
+/// no kernel entry on Linux and Windows. For an age check that tolerates a late
+/// tick.
 inline std::uint64_t coarse_now_ns() noexcept {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    return ::GetTickCount64() * 1000000ULL;
+#elif defined(__APPLE__)
     return posix_clock_now_ns(CLOCK_MONOTONIC_RAW_APPROX);
 #elif defined(CLOCK_MONOTONIC_COARSE)
     return posix_clock_now_ns(CLOCK_MONOTONIC_COARSE);

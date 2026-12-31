@@ -2,10 +2,10 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/memory/detail/heap.h>
-#include <pthread.h>
 
 #include <atomic>
 #include <mutex>
@@ -48,8 +48,8 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void renew_in_child() noexcept {
 // At load, so no fork meets a half-made registration.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
     dstd::install_shutdown_fork_hooks();
-    if (::pthread_atfork(lock_for_fork, unlock_after_fork, renew_in_child) != 0)
-        dstd::fatal("coro: cannot register the fork handler");
+    dstd::internal::on_fork("coro", lock_for_fork, unlock_after_fork,
+                            renew_in_child);
     return true;
 }();
 

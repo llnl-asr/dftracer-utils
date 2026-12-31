@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_MEMORY_LINK_H
 #define DFTRACER_UTILS_MEMORY_LINK_H
 
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/asan.h>
 #include <dftracer/utils/memory/vg.h>
 
@@ -14,7 +15,7 @@ namespace dftracer::utils::memory::detail {
 // checks.
 #ifdef DFTRACER_UTILS_MEMORY_ASAN
 #define DFTRACER_UTILS_MEMORY_LINK_ATTRS \
-    [[gnu::noinline, gnu::no_sanitize("address")]]
+    [[gnu::no_sanitize("address")]] DFTRACER_UTILS_NOINLINE
 #else
 #define DFTRACER_UTILS_MEMORY_LINK_ATTRS
 #endif

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/arena.h>
 #include <dftracer/utils/memory/asan.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -40,8 +41,8 @@ void* Arena::try_allocate(std::size_t n, std::size_t align) noexcept {
 }
 
 Arena::Chunk* Arena::new_chunk(std::size_t size) noexcept {
-    void* raw = memory::detail::try_allocate_at(size, alignof(Chunk), *pool_,
-                                                __builtin_return_address(0));
+    void* raw = memory::detail::try_allocate_at(
+        size, alignof(Chunk), *pool_, DFTRACER_UTILS_RETURN_ADDRESS());
     if (raw == nullptr) return nullptr;
     auto* chunk = ::new (raw) Chunk{chunks_, size};
     chunks_ = chunk;

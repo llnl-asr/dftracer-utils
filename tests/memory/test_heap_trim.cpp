@@ -2,14 +2,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/pressure.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +24,7 @@
 #endif
 
 #include <memory/block_mailbox.h>
+#include <memory/child.h>
 #include <memory/fresh_process.h>
 
 using namespace dftracer::utils::memory;
@@ -58,28 +53,6 @@ std::size_t drop(std::size_t before, std::size_t after) {
 
 std::size_t live() { return page_stats().live; }
 std::size_t reserved() { return page_stats().reserved; }
-
-std::size_t resident_bytes() {
-#if defined(__APPLE__)
-    task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO,
-                  reinterpret_cast<task_info_t>(&info),
-                  &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    return static_cast<std::size_t>(info.phys_footprint);
-#else
-    std::FILE* f = std::fopen("/proc/self/statm", "r");
-    if (f == nullptr) return 0;
-    unsigned long total = 0;
-    unsigned long resident = 0;
-    int fields = std::fscanf(f, "%lu %lu", &total, &resident);
-    std::fclose(f);
-    if (fields != 2) return 0;
-    return resident * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-#endif
-}
 
 void touch_pages(void* p, std::size_t size, unsigned char tag) {
     auto* c = static_cast<unsigned char*>(p);
@@ -226,17 +199,17 @@ TEST_CASE("cached span scenario" * doctest::skip()) {
 TEST_CASE("trim lowers the resident bytes after a large working set is freed") {
     std::size_t base_live = live();
     WorkingSet set = build_set();
-    std::size_t peak = resident_bytes();
+    std::size_t peak = read_process_memory();
     std::size_t reserved_peak = reserved();
     CHECK(set_intact(set));
     free_set(set);
     CHECK(live() == base_live);
 
-    std::size_t freed = resident_bytes();
+    std::size_t freed = read_process_memory();
     if (!SANITIZED) CHECK(freed + set.bytes / 4 >= peak);
 
     page_trim(Mode::All);
-    std::size_t trimmed = resident_bytes();
+    std::size_t trimmed = read_process_memory();
     CHECK(drop(reserved_peak, reserved()) >= set.bytes * 9 / 10);
     if (!SANITIZED) CHECK(drop(freed, trimmed) >= set.bytes * 7 / 10);
 }
@@ -265,7 +238,7 @@ TEST_CASE("decay purges after the delay with no trim call") {
     WorkingSet set = build_set();
     free_set(set);
     std::size_t reserved_free = reserved();
-    std::size_t resident_free = resident_bytes();
+    std::size_t resident_free = read_process_memory();
     sleep_ms(50);
     CHECK(reserved() == reserved_free);
 
@@ -277,7 +250,7 @@ TEST_CASE("decay purges after the delay with no trim call") {
     }
     CHECK(drop(reserved_free, reserved()) >= goal);
     if (!SANITIZED) {
-        CHECK(drop(resident_free, resident_bytes()) >= set.bytes * 6 / 10);
+        CHECK(drop(resident_free, read_process_memory()) >= set.bytes * 6 / 10);
     }
 }
 
@@ -303,6 +276,47 @@ TEST_CASE("freed memory past the idle cap is purged once it has sat idle") {
     std::size_t held = reserved() - base;
     CHECK(held <= IDLE_BACKED_CAP + bytes / 10);
     CHECK(drop(peak, reserved()) + IDLE_BACKED_CAP + bytes / 10 >= bytes);
+}
+
+TEST_CASE("idle memory of an ended thread past the cap goes back") {
+    page_trim(Mode::All);
+    page_deallocate(page_allocate(SMALL_BLOCK, 16), SMALL_BLOCK);
+    const std::size_t base = reserved();
+    std::vector<void*> kept;
+    std::thread([&] {
+        std::vector<void*> blocks(2 * IDLE_BACKED_CAP / SMALL_BLOCK);
+        for (void*& p : blocks) p = page_allocate(SMALL_BLOCK, 16);
+        // With a block in use in each span, the heap keeps them all.
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (i % (HEAP_SPAN_SIZE / 2 / SMALL_BLOCK) == 0) {
+                kept.push_back(blocks[i]);
+            } else {
+                page_deallocate(blocks[i], SMALL_BLOCK);
+            }
+        }
+    }).join();
+    // This thread has a heap, so it takes over no other one.
+    for (int i = 0; i < 10 && reserved() - base > IDLE_BACKED_CAP; ++i) {
+        sleep_ms(RELIEF_INTERVAL_MS + 1);
+        void* p = page_allocate(MEDIUM_MAX / 2, 16);
+        page_deallocate(p, MEDIUM_MAX / 2);
+    }
+    CHECK(reserved() - base <= IDLE_BACKED_CAP / 4);
+    for (void* p : kept) page_deallocate(p, SMALL_BLOCK);
+}
+
+TEST_CASE("trim of decayed memory takes what an ended thread left") {
+    page_trim(Mode::All);
+    const std::size_t base = reserved();
+    std::size_t bytes = 0;
+    std::thread([&] {
+        WorkingSet set = build_set(4, false);
+        bytes = set.bytes;
+        free_set(set);
+    }).join();
+    sleep_ms(700);
+    page_trim(Mode::Decayed);
+    CHECK(reserved() - base <= bytes / 10);
 }
 
 TEST_CASE("trim of decayed memory keeps what is not yet idle long enough") {
@@ -381,18 +395,7 @@ TEST_CASE("trim runs while other threads allocate and free across tiers") {
 // Run only by the ctest memory_bad_decay_value, which sets a bad delay before
 // the first allocation of the process.
 TEST_CASE("bad decay value" * doctest::skip()) {
-    pid_t pid = ::fork();
-    if (pid == 0) {
-        no_core_dump::disable();
-        int null = ::open("/dev/null", O_WRONLY);
-        ::dup2(null, STDERR_FILENO);
-        ::signal(SIGABRT, SIG_DFL);
-        config();
-        ::_exit(0);
-    }
-    REQUIRE(pid > 0);
-    int status = 0;
-    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    int status = memory_test::run_in_child([] { config(); });
     CHECK(WIFSIGNALED(status));
     CHECK(WTERMSIG(status) == SIGABRT);
 }

@@ -3,11 +3,7 @@
 #define DFTRACER_UTILS_TESTS_MEMORY_FRESH_PROCESS_H
 
 #include <dftracer/utils/dstd/clock.h>
-#include <no_core_dump.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory/unix_process.h>
 
 #include <cerrno>
 #include <chrono>
@@ -17,6 +13,11 @@
 #include <string>
 #include <string_view>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <poll.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #elif defined(__EMSCRIPTEN__)
@@ -28,6 +29,7 @@ namespace fresh_process {
 /// What announce() writes: a byte that no test prints.
 inline constexpr char ANNOUNCED = '\x06';
 
+#if !defined(_WIN32)
 inline std::string self_path() {
     char buffer[4096];
 #if defined(__APPLE__)
@@ -41,6 +43,7 @@ inline std::string self_path() {
     return buffer;
 #endif
 }
+#endif
 
 struct Result {
     int status = 0;
@@ -65,22 +68,39 @@ struct Result {
 /// Called first by a test case that run() starts. doctest exits with 0 when no
 /// test case matches the name, and this tells run() that the case really ran.
 inline void announce() {
+#if !defined(_WIN32)
     no_core_dump::disable();
+#endif
     // Raw read: the memory tests link no common, and this runs before the
     // exact counters of a fresh process, where an allocation would show.
     const char* fd = std::getenv("DFTRACER_UTILS_FRESH_PROCESS_FD");
     if (fd == nullptr) return;
     char byte = ANNOUNCED;
+#if defined(_WIN32)
+    (void)::_write(std::atoi(fd), &byte, 1);
+#else
     ssize_t written = ::write(std::atoi(fd), &byte, 1);
     (void)written;
+#endif
 }
 
-/// Like announce(), for a case that ends in abort(): restores the default
-/// SIGABRT action, or doctest reports the abort as a crash.
+/// Like announce(), for a case that ends in abort().
 inline void announce_abort() {
     announce();
-    ::signal(SIGABRT, SIG_DFL);
+    memory_test::default_abort();
 }
+
+#if defined(__EMSCRIPTEN__) || defined(_WIN32)
+// The announced byte came with the output.
+inline void take_announced(Result& result) {
+    if (const auto at = result.output.find(ANNOUNCED);
+        at != std::string::npos) {
+        result.announced = true;
+        result.output.erase(at, 1);
+    }
+    std::fputs(result.output.c_str(), stderr);
+}
+#endif
 
 #if defined(__EMSCRIPTEN__)
 
@@ -131,12 +151,21 @@ inline Result run(std::string_view test_case, int timeout_ms = 0) {
 #pragma clang diagnostic pop
     // clang-format on
     result.output.resize(result.output.find('\0'));
-    if (const auto at = result.output.find(ANNOUNCED);
-        at != std::string::npos) {
-        result.announced = true;
-        result.output.erase(at, 1);
-    }
-    std::fputs(result.output.c_str(), stderr);
+    take_announced(result);
+    return result;
+}
+
+#elif defined(_WIN32)
+
+/// As below, with the announced byte in the standard error.
+inline Result run(std::string_view test_case, int timeout_ms = 0) {
+    std::string args = "\"--test-case=";
+    args.append(test_case).append("\" --no-skip");
+    ::setenv("DFTRACER_UTILS_FRESH_PROCESS_FD", "2", 1);
+    Result result;
+    result.status = memory_test::run_self(
+        args, static_cast<unsigned>(timeout_ms), &result.output);
+    take_announced(result);
     return result;
 }
 

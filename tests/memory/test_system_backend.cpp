@@ -5,12 +5,12 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_system.h>
+#include <dftracer/utils/memory/os_memory.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <pthread.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory/unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -46,9 +46,7 @@ std::size_t backed_for(std::size_t size, std::size_t align) {
     return (align > SYSTEM_HEADER_SIZE ? align : SYSTEM_HEADER_SIZE) + size;
 }
 
-std::size_t page_bytes() {
-    return static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-}
+std::size_t page_bytes() { return page_size(); }
 
 // A hard cap, with the whole cap open to fallible requests; NO_HARD_CAP is
 // none. The cap goes back to none after.
@@ -591,8 +589,22 @@ TEST_CASE("a thread's exit returns its credit") {
         held = system_thread_credit();
     });
     worker.join();
+    collect_ended_threads();
     CHECK(held != 0);
     CHECK(system_credit_total() == system_thread_credit());
+}
+
+TEST_CASE("a refused block takes the credit of a thread that ended") {
+    constexpr std::size_t ROOM = 128 * 1024;
+    deallocate(allocate(48, 16));
+    collect_ended_threads();
+    std::thread worker([] { deallocate(allocate(48, 16)); });
+    worker.join();
+    system_return_credit();
+    const CapSettings cap(real_backed() + ROOM);
+    void* p = try_allocate(ROOM - SYSTEM_HEADER_SIZE, 16);
+    CHECK(p != nullptr);
+    if (p != nullptr) deallocate(p);
 }
 
 TEST_CASE("a forked child gives back the credit of threads it lost") {
@@ -822,6 +834,7 @@ void cap_change_during(Body body, Change change) {
     change();
     g_resume.store(true, std::memory_order_release);
     worker.join();
+    collect_ended_threads();
     set_cap_probe(nullptr);
 }
 
@@ -918,6 +931,41 @@ TEST_CASE("an infallible refusal names the cap it read and the backed bytes") {
     // The cap the block read, not the one set while it paused.
     CHECK_FALSE(result.aborted_with("is 1152921504606846976 bytes"));
 }
+
+#ifdef _WIN32
+namespace {
+
+std::atomic<bool> g_collects{false};
+std::atomic<bool> g_may_collect{false};
+
+// The thread that collects gives the credit back once the request was refused.
+void collect_late(CapProbe point) noexcept {
+    if (point == CapProbe::RoomRefused) g_may_collect.store(true);
+    if (point == CapProbe::CreditExit && !g_collects.exchange(true))
+        static_cast<void>(wait_for(g_may_collect));
+}
+
+}  // namespace
+
+// Unix runs the hook on the thread that ends, so no other one holds its credit.
+TEST_CASE("a request finds the credit that another thread collects") {
+    deallocate(allocate(48, 16));
+    trim(Mode::All);
+    std::thread([] { deallocate(allocate(48, 16)); }).join();
+    void* got = nullptr;
+    {
+        CapSettings settings(backed_total());
+        set_cap_probe(collect_late);
+        std::thread collector([] { trim(Mode::All); });
+        REQUIRE(wait_for(g_collects));
+        got = try_allocate(SYSTEM_CREDIT_CHUNK / 4, 16);
+        collector.join();
+        set_cap_probe(nullptr);
+    }
+    CHECK(got != nullptr);
+    deallocate(got);
+}
+#endif
 
 namespace {
 
@@ -1103,6 +1151,9 @@ void fork_during_move(CapProbe point) noexcept {
     g_move_released.store(true, std::memory_order_release);
 }
 
+#ifdef _WIN32
+bool fork_and_read(ChildCounters&) { return false; }
+#else
 // Forks from a thread with no cache of its own; the child sends its
 // counters and exits.
 bool fork_and_read(ChildCounters& got) {
@@ -1132,6 +1183,7 @@ bool fork_and_read(ChildCounters& got) {
     ::close(fds[1]);
     return read_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+#endif
 
 // Runs @p prepare on a mover, @p between here, then @p step on the mover; a
 // fork lands while the mover sits at @p point inside its transfer. The child's

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/memory/cgroup.h>
 
+#include <algorithm>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 
 namespace dftracer::utils::memory {
 
@@ -71,6 +72,74 @@ std::string read_cgroup_file(std::string_view dir, std::string_view leaf) {
                              text.back() == ' ' || text.back() == '\t'))
         text.pop_back();
     return text;
+}
+
+namespace {
+
+// Empty when the file cannot be read or holds "max".
+std::optional<std::size_t> read_size_at(std::string_view dir,
+                                        std::string_view leaf) {
+    const std::string text = read_cgroup_file(dir, leaf);
+    char *end = nullptr;
+    const unsigned long long val = std::strtoull(text.c_str(), &end, 10);
+    if (end == text.c_str()) return std::nullopt;
+    return static_cast<std::size_t>(val);
+}
+
+// The file cache in `dir`, which the kernel drops before it refuses memory.
+std::size_t file_cache_at(std::string_view dir, bool v2) {
+    std::string path(dir);
+    path.append("/memory.stat");
+    FILE *f = std::fopen(path.c_str(), "r");
+    if (!f) return 0;
+    const std::string_view active = v2 ? "active_file " : "total_active_file ";
+    const std::string_view inactive =
+        v2 ? "inactive_file " : "total_inactive_file ";
+    std::size_t total = 0;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        for (const std::string_view key : {active, inactive})
+            if (std::string_view(line).starts_with(key))
+                total += static_cast<std::size_t>(
+                    std::strtoull(line + key.size(), nullptr, 10));
+    }
+    std::fclose(f);
+    return total;
+}
+
+std::optional<std::size_t> cgroup_room_at(std::string_view root,
+                                          std::string_view cg_path, bool v2) {
+    const std::string_view limit_leaf =
+        v2 ? "/memory.max" : "/memory.limit_in_bytes";
+    const std::string_view usage_leaf =
+        v2 ? "/memory.current" : "/memory.usage_in_bytes";
+    std::optional<std::size_t> room;
+    if (cg_path == "/") cg_path = {};
+    // A parent group can be tighter than the group of the process.
+    for_each_cgroup_dir(root, cg_path, [&](std::string_view dir) {
+        const auto limit = read_size_at(dir, limit_leaf);
+        if (!limit || *limit >= CGROUP_NO_LIMIT) return false;
+        // The cache first: what comes between the two reads counts as used.
+        const std::size_t cache = file_cache_at(dir, v2);
+        const auto usage = read_size_at(dir, usage_leaf);
+        if (!usage) return false;
+        const std::size_t used = *usage - std::min(*usage, cache);
+        const std::size_t here = used >= *limit ? 0 : *limit - used;
+        room = room ? std::min(*room, here) : here;
+        return false;
+    });
+    return room;
+}
+
+}  // namespace
+
+std::optional<std::size_t> read_cgroup_room(std::string_view proc_file,
+                                            std::string_view root) {
+    const CgroupPaths paths = read_self_cgroup_paths(proc_file, "memory");
+    if (const auto room = cgroup_room_at(root, paths.v2, true)) return room;
+    std::string v1_root(root);
+    v1_root.append("/memory");
+    return cgroup_room_at(v1_root, paths.v1, false);
 }
 
 }  // namespace dftracer::utils::memory

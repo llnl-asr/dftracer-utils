@@ -54,6 +54,8 @@ void system_return_credit() noexcept;
 std::size_t system_credit_total() noexcept;
 std::size_t system_thread_credit() noexcept;
 
+/// Writes @p text to fatal_fd().
+void write_all(std::string_view text) noexcept;
 [[noreturn]] void abort_with(std::string_view message) noexcept;
 
 }  // namespace dftracer::utils::memory::detail

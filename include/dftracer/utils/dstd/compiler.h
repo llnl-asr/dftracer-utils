@@ -42,4 +42,12 @@
 #define DFTRACER_UTILS_FRAME_ADDRESS() __builtin_frame_address(0)
 #endif
 
+/// Whether a map, a set, a list or a deque holds a block while it is empty, as
+/// in the C++ library of Visual Studio.
+#if defined(_MSC_VER)
+#define DFTRACER_UTILS_EMPTY_CONTAINERS_ALLOCATE 1
+#else
+#define DFTRACER_UTILS_EMPTY_CONTAINERS_ALLOCATE 0
+#endif
+
 #endif  // DFTRACER_UTILS_DSTD_COMPILER_H

@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -546,11 +547,13 @@ void renew_in_child() noexcept {
 }
 
 [[maybe_unused]] const bool FORK_HOOKED = [] {
-    dstd::Singleton<Folders>::get();
-    dstd::Singleton<SweptPrefixes>::get();
-    dstd::Singleton<PrivateDirs>::get();
-    spill_slot();
-    memory::detail::add_fork_hook(&renew_in_child);
+    if constexpr (dstd::internal::CAN_FORK) {
+        dstd::Singleton<Folders>::get();
+        dstd::Singleton<SweptPrefixes>::get();
+        dstd::Singleton<PrivateDirs>::get();
+        spill_slot();
+        memory::detail::add_fork_hook(&renew_in_child);
+    }
     return true;
 }();
 

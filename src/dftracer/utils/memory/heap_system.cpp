@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/heap_system.h>
-#include <dftracer/utils/memory/os_map.h>
+#include <dftracer/utils/memory/os_memory.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/settings.h>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -20,7 +17,8 @@
 namespace dftracer::utils::memory::detail {
 
 namespace {
-std::atomic<int> g_fatal_fd{STDERR_FILENO};
+constexpr int STDERR_FD = 2;
+std::atomic<int> g_fatal_fd{STDERR_FD};
 }  // namespace
 
 int fatal_fd() noexcept { return g_fatal_fd.load(std::memory_order_relaxed); }
@@ -29,17 +27,17 @@ void set_fatal_fd(int fd) noexcept {
     g_fatal_fd.store(fd, std::memory_order_relaxed);
 }
 
-void abort_with(std::string_view message) noexcept {
-    const char* data = message.data();
-    std::size_t left = message.size();
+void write_all(std::string_view text) noexcept {
     const int fd = fatal_fd();
-    while (left > 0) {
-        ssize_t n = ::write(fd, data, left);
-        if (n < 0 && errno == EINTR) continue;
+    while (!text.empty()) {
+        const std::ptrdiff_t n = write_some(fd, text);
         if (n <= 0) break;
-        data += n;
-        left -= static_cast<std::size_t>(n);
+        text.remove_prefix(static_cast<std::size_t>(n));
     }
+}
+
+void abort_with(std::string_view message) noexcept {
+    write_all(message);
     std::abort();
 }
 
@@ -64,16 +62,18 @@ struct SystemCache {
     // Set by the owner while it moves bytes between credit and the counter,
     // so a fork never copies a move half done.
     std::atomic<bool> moving{false};
+    ThreadEnd thread_end;
 };
 static_assert(sizeof(SystemCache) <= 4096);
 
-thread_local SystemCache* t_cache = nullptr;
+constinit thread_local SystemCache* t_cache = nullptr;
 std::atomic<SystemCache*> g_system_caches{nullptr};
-pthread_key_t g_system_key;
-pthread_once_t g_system_once = PTHREAD_ONCE_INIT;
+void release_cache(void* arg);
+constinit ThreadEndHook g_thread_end{release_cache};
+constinit Once g_system_once;
 // Held by a fork from prepare to parent or child, by a thread exit and by a
 // new cache, and by a credit move that met a fork.
-pthread_mutex_t g_credit_lock = PTHREAD_MUTEX_INITIALIZER;
+constinit Mutex g_credit_lock;
 // Raised by a fork's prepare under the lock: a move that sees it waits for
 // the fork on the lock.
 std::atomic<bool> g_fork_pending{false};
@@ -91,13 +91,13 @@ class CreditMove {
 #endif
         if (g_fork_pending.load(std::memory_order_seq_cst)) [[unlikely]] {
             c.moving.store(false, std::memory_order_release);
-            ::pthread_mutex_lock(&g_credit_lock);
+            g_credit_lock.lock();
             locked_ = true;
         }
     }
     ~CreditMove() {
         if (locked_) {
-            ::pthread_mutex_unlock(&g_credit_lock);
+            g_credit_lock.unlock();
         } else {
             c_.moving.store(false, std::memory_order_release);
         }
@@ -153,7 +153,12 @@ bool charge_block(SystemCache& c, std::size_t bytes, bool fallible,
         }
         drop_credit(c);
     }
-    return charge_backing(bytes, limit, exact);
+    if (charge_backing(bytes, limit, exact)) return true;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    cap_probe(CapProbe::RoomRefused);
+#endif
+    // An ended thread keeps its credit until a look finds it.
+    return collect_ended_threads() && charge_backing(bytes, limit, exact);
 }
 
 // The owner gives back the @p bytes of a block charge_block() charged on
@@ -179,7 +184,7 @@ void credit_back(SystemCache& c, std::size_t bytes) noexcept {
 // The lock first, so a move that meets the flag waits on it; then the flag,
 // then each cache's move.
 void fork_prepare() noexcept {
-    ::pthread_mutex_lock(&g_credit_lock);
+    g_credit_lock.lock();
     g_fork_pending.store(true, std::memory_order_seq_cst);
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::ForkLocked);
@@ -190,7 +195,7 @@ void fork_prepare() noexcept {
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
         cap_probe(CapProbe::ForkSawMove);
 #endif
-        while (c->moving.load(std::memory_order_seq_cst)) ::sched_yield();
+        while (c->moving.load(std::memory_order_seq_cst)) yield_thread();
     }
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::ForkScanned);
@@ -199,7 +204,7 @@ void fork_prepare() noexcept {
 
 void fork_parent() noexcept {
     g_fork_pending.store(false, std::memory_order_relaxed);
-    ::pthread_mutex_unlock(&g_credit_lock);
+    g_credit_lock.unlock();
 }
 
 // The caches of threads that did not survive the fork are free again, and
@@ -217,7 +222,7 @@ void fork_child() noexcept {
         c->moving.store(false, std::memory_order_relaxed);
         c->in_use.store(false, std::memory_order_relaxed);
     }
-    ::pthread_mutex_unlock(&g_credit_lock);
+    g_credit_lock.unlock();
 }
 
 // The return and the free mark are one step for a fork.
@@ -226,32 +231,30 @@ void release_cache(void* arg) {
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::CreditExit);
 #endif
-    ::pthread_mutex_lock(&g_credit_lock);
+    g_credit_lock.lock();
     drop_credit(*c);
-    attrib_set_scope(c->attrib, GENERAL_POOL_ID);
-    t_cache = nullptr;
+    attrib_leave(c->attrib);
+    if (t_cache == c) t_cache = nullptr;
     c->in_use.store(false, std::memory_order_release);
-    ::pthread_mutex_unlock(&g_credit_lock);
+    g_credit_lock.unlock();
 }
 
 // Before the first cache, so a fork never misses one.
 void system_init() {
-    if (::pthread_key_create(&g_system_key, release_cache) != 0 ||
-        ::pthread_atfork(fork_prepare, fork_parent, fork_child) != 0) {
+    if (!g_thread_end.install() ||
+        !on_fork(fork_prepare, fork_parent, fork_child)) {
         abort_with("dftracer-utils memory: cannot register thread hooks\n");
     }
 }
 
 }  // namespace
 
-void install_system_fork_hooks() noexcept {
-    ::pthread_once(&g_system_once, system_init);
-}
+void install_system_fork_hooks() noexcept { g_system_once.run(system_init); }
 
 namespace {
 
 std::size_t cache_bytes() noexcept {
-    static const auto bytes = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    static const std::size_t bytes = page_size();
     return bytes;
 }
 
@@ -260,13 +263,12 @@ std::size_t cache_bytes() noexcept {
 // the listed cache together.
 SystemCache* new_cache(const Limit& limit) noexcept {
     const std::size_t bytes = cache_bytes();
-    ::pthread_mutex_lock(&g_credit_lock);
+    g_credit_lock.lock();
     BackCharge charge;
     SystemCache* c = nullptr;
     if (charge_backing(bytes, limit, charge)) {
-        void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (raw == MAP_FAILED) {
+        void* raw = map_table(bytes);
+        if (raw == nullptr) {
             refund_backing(charge);
             note_refused(Refused::Map);
         } else {
@@ -277,7 +279,7 @@ SystemCache* new_cache(const Limit& limit) noexcept {
             g_system_caches.store(c, std::memory_order_release);
         }
     }
-    ::pthread_mutex_unlock(&g_credit_lock);
+    g_credit_lock.unlock();
     return c;
 }
 
@@ -291,12 +293,14 @@ SystemCache* take_cache(const Limit& limit) noexcept {
 
 // A thread with no cache takes one, or maps one within @p limit; null when
 // that is refused.
-[[gnu::noinline]] SystemCache* attach_cache(const Limit& limit) noexcept {
-    ::pthread_once(&g_system_once, system_init);
+DFTRACER_UTILS_NOINLINE SystemCache* attach_cache(const Limit& limit) noexcept {
+    g_system_once.run(system_init);
+    collect_ended_threads(ATTACH_LOOKS);
     SystemCache* c = take_cache(limit);
+    if (c == nullptr && collect_ended_threads()) c = take_cache(limit);
     if (c == nullptr) return nullptr;
     t_cache = c;
-    if (::pthread_setspecific(g_system_key, c) != 0) {
+    if (!g_thread_end.watch(c->thread_end, c)) {
         abort_with("dftracer-utils memory: cannot register thread cache\n");
     }
     return c;
@@ -361,8 +365,8 @@ void* system_allocate_in(std::size_t size, std::size_t align);
 
 // A cold thread's cache page and its block meet one limit.
 template <bool Fatal, bool Kept>
-[[gnu::noinline]] void* system_allocate_cold(std::size_t size,
-                                             std::size_t align) {
+DFTRACER_UTILS_NOINLINE void* system_allocate_cold(std::size_t size,
+                                                   std::size_t align) {
     const CapSnapshot snapshot;
     if constexpr (Fatal) {
         local_cache(limit_for(false), size);
@@ -372,8 +376,6 @@ template <bool Fatal, bool Kept>
     return system_allocate_in<Fatal, Kept>(size, align);
 }
 
-// posix_memalign, not aligned_alloc: aligned_alloc rounds the size up to the
-// alignment, and the slack would hide an overrun from ASan.
 template <bool Fatal, bool Kept>
 void* system_allocate_in(std::size_t size, std::size_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
@@ -399,8 +401,8 @@ void* system_allocate_in(std::size_t size, std::size_t align) {
         if constexpr (Fatal) out_of_memory(size);
         return nullptr;
     }
-    void* base = nullptr;
-    if (::posix_memalign(&base, offset, total) != 0) {
+    void* base = c_library_allocate(total, offset);
+    if (base == nullptr) {
         if (exact.bytes != 0) {
             refund_backing(exact);
         } else {
@@ -445,7 +447,7 @@ void system_deallocate(void* p) noexcept {
     } else {
         attrib_direct(pool, -static_cast<std::ptrdiff_t>(size), -1);
     }
-    std::free(static_cast<char*>(p) - header->offset);
+    c_library_free(static_cast<char*>(p) - header->offset);
     if (cache != nullptr) [[likely]] {
         credit_back(*cache, total);
         return;

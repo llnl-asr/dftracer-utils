@@ -391,14 +391,13 @@ add_test(NAME one_hash_constant_self
            "printf '%s\\n' 'h *= 0x9E3779B97F4A7C15ull;' | grep -qiE '9e3779b97f4a7c15|bf58476d1ce4e5b9|94d049bb133111eb|c2b2ae3d27d4eb4f|165667b19e3779f9|ff51afd7ed558ccd|c4ceb9fe1a85ec53|cbf29ce484222325|0*100000001b3|1469598103934665603|14695981039346656037|1099511628211'")
 # Compiler built-ins go through the wrappers in dstd/bits.h, dstd/compiler.h and
 # common/platform_compat.h, so MSVC needs one port. The allow list holds the
-# plugin SDK header (self-contained by design), the plugin examples, and only
-# the __builtin_return_address reads that name the caller of an allocation.
+# plugin SDK header (self-contained by design) and the plugin examples.
 # wasm_malloc.cpp is only for Emscripten.
 add_test(
   NAME no_builtin
   COMMAND
     sh -c
-    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128|compiler)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|tests/memory/test_exit_hook_order\\.cpp):[0-9]+:.*__builtin_return_address\\(|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128|compiler)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(NAME no_builtin_self
          COMMAND
@@ -431,7 +430,7 @@ add_test(
   NAME one_getenv
   COMMAND
     sh -c
-    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/common/env\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/memory/fresh_process\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(std::|::)?(secure_)?getenv[[:space:]]*\\(|_NSGetEnviron|(^|[^A-Za-z0-9_])environ([^A-Za-z0-9_]|$)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(src/dftracer/utils/common/env\\.cpp|src/dftracer/utils/dstd/fs_posix\\.cpp|src/dftracer/utils/dstd/process_posix\\.cpp|tests/binaries/test_dftracer_replay\\.cpp|tests/trace/index/input_syscalls_interpose\\.cpp|tests/comm/test_loader\\.cpp|tests/binaries/test_comm_args\\.cpp|src/dftracer/utils/memory/heap\\.cpp|tests/memory/(child|fresh_process|unix_process)\\.h):|^[^:]*/tests/plugins/'); if [ -n \"$bad\" ]; then echo 'environment read; use common::Env::get() from <dftracer/utils/common/env.h> (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 # With the allow list off, the scan must find a raw read, so a scanner that
 # matches nothing cannot pass.
@@ -446,7 +445,7 @@ add_test(
   NAME no_printf_format
   COMMAND
     sh -c
-    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(v?sn?printf)[[:space:]]*\\(|(^|[^A-Za-z0-9_])std::to_string[[:space:]]*\\(|ostringstream|istringstream|stringstream' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/to_chars\\.h|benchmarks/fmt_bench\\.cpp|benchmarks/memory_probe\\.h|tests/dstd/test_fmt\\.cpp|tests/memory/fresh_process\\.h):|^[^:]*/src/dftracer/utils/memory/|\\.c:'); if [ -n \"$bad\" ]; then echo 'hand formatting; use dstd::fmt, dstd::fmt_append or dstd::fmt_to (<dftracer/utils/dstd/fmt.h>) for text and dstd::to_chars or dstd::to_chars_general (<dftracer/utils/dstd/to_chars.h>) for a number (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(v?sn?printf)[[:space:]]*\\(|(^|[^A-Za-z0-9_])std::to_string[[:space:]]*\\(|ostringstream|istringstream|stringstream' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE ':[0-9]+:[[:space:]]*(//|/\\*)' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/to_chars\\.h|benchmarks/fmt_bench\\.cpp|benchmarks/memory_probe\\.h|tests/dstd/test_fmt\\.cpp|tests/memory/(child|fresh_process)\\.h):|^[^:]*/src/dftracer/utils/memory/|\\.c:'); if [ -n \"$bad\" ]; then echo 'hand formatting; use dstd::fmt, dstd::fmt_append or dstd::fmt_to (<dftracer/utils/dstd/fmt.h>) for text and dstd::to_chars or dstd::to_chars_general (<dftracer/utils/dstd/to_chars.h>) for a number (the allow list and its reasons are in tests/CMakeLists.txt):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(NAME no_printf_format_self
          COMMAND
@@ -478,7 +477,7 @@ add_test(
   NAME memory_no_upward
   COMMAND
     sh -c
-    "bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/' \"$0/include/dftracer/utils/memory\" \"$0/src/dftracer/utils/memory\" | grep -vE '<dftracer/utils/memory/|<dftracer/utils/dstd/clock\\.h>'); if [ -n \"$bad\" ]; then echo \"include from memory/ into another module (only the header-only dstd/clock.h is allowed):\"; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/' \"$0/include/dftracer/utils/memory\" \"$0/src/dftracer/utils/memory\" | grep -vE '<dftracer/utils/memory/|<dftracer/utils/dstd/(clock|compiler)\\.h>'); if [ -n \"$bad\" ]; then echo \"include from memory/ into another module (only the header-only dstd/clock.h and dstd/compiler.h are allowed):\"; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 if(NOT DFTRACER_UTILS_SINGLE_LIBRARY)
   add_test(NAME layering_baseline

@@ -15,8 +15,7 @@
 #include <doctest/doctest.h>
 #include <memory/child.h>
 #include <memory/fresh_process.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory/unix_process.h>
 
 #include <atomic>
 #include <chrono>

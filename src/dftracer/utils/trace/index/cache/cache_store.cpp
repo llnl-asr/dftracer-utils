@@ -126,7 +126,7 @@ struct CacheRoots {
         Held dropped;
         if (root.empty()) {
             const ChangeLock lock(mutex, is_changing);
-            dropped.swap(roots);
+            dropped.splice(dropped.end(), roots);
             return;
         }
         for (const auto& path :

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include <cxxabi.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/attrib.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/debug.h>
@@ -8,18 +8,12 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
-#include <dftracer/utils/memory/os_map.h>
+#include <dftracer/utils/memory/os_memory.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/pressure.h>
 #include <dftracer/utils/memory/settings.h>
-#include <dlfcn.h>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -100,7 +94,7 @@ std::atomic<std::uint64_t> g_settings_seq{0};
 
 // Whether this thread's last failed Pool::reserve was a cap refusal that a
 // release can end.
-thread_local bool t_cap_wait = false;
+constinit thread_local bool t_cap_wait = false;
 
 // Whether the head of the wait queue waits for cap room. Only the grant pass
 // writes it.
@@ -187,11 +181,11 @@ CacheEntry g_cache_entries[CACHE_SLOTS];
 std::uint64_t g_cache_ids = 0;
 std::atomic<std::uint32_t> g_cache_count{0};
 // Asleep, not spinning: near a limit each thread can wait here while one frees.
-pthread_mutex_t g_cache_table_lock = PTHREAD_MUTEX_INITIALIZER;
+constinit Mutex g_cache_table_lock;
 
 struct CacheTable {
-    CacheTable() noexcept { ::pthread_mutex_lock(&g_cache_table_lock); }
-    ~CacheTable() { ::pthread_mutex_unlock(&g_cache_table_lock); }
+    CacheTable() noexcept { g_cache_table_lock.lock(); }
+    ~CacheTable() { g_cache_table_lock.unlock(); }
     CacheTable(const CacheTable&) = delete;
     CacheTable& operator=(const CacheTable&) = delete;
 
@@ -213,16 +207,19 @@ struct CacheTable {
 void forget_caches() noexcept {
     for (CacheEntry& e : g_cache_entries) e = CacheEntry{};
     g_cache_count.store(0, std::memory_order_relaxed);
-    ::pthread_mutex_init(&g_cache_table_lock, nullptr);
+    new (&g_cache_table_lock) Mutex;
 }
 
 alignas(64) std::atomic<Manager*> g_manager{nullptr};
 std::atomic<AttribCache*> g_attrib_caches{nullptr};
 std::atomic<Reporter> g_reporter{nullptr};
-std::atomic<bool> g_exit_check{false};
+enum class ExitCheck : std::uint8_t { Unset, Off, On };
+std::atomic<ExitCheck> g_exit_check{ExitCheck::Unset};
 std::atomic<bool> g_exit_report{false};
-std::atomic<std::uint16_t> g_exit_exempt{0};
+constexpr std::size_t EXIT_EXEMPT_SLOTS = 2;
+std::atomic<std::uint16_t> g_exit_exempt[EXIT_EXEMPT_SLOTS];
 std::atomic<bool> g_exit_hook{false};
+std::atomic<bool> g_exit_began{false};
 std::atomic<bool> g_exit_ran{false};
 constexpr std::size_t EXIT_HOOK_SLOTS = 8;
 std::atomic<void (*)() noexcept> g_exit_hooks[EXIT_HOOK_SLOTS];
@@ -231,22 +228,11 @@ constexpr std::size_t FORK_HOOK_SLOTS = 16;
 std::atomic<void (*)() noexcept> g_fork_hooks[FORK_HOOK_SLOTS];
 std::atomic<std::size_t> g_fork_hook_count{0};
 
-void write_report(std::string_view text) noexcept {
-    const char* data = text.data();
-    std::size_t left = text.size();
-    while (left > 0) {
-        ssize_t n = ::write(STDERR_FILENO, data, left);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        data += n;
-        left -= static_cast<std::size_t>(n);
-    }
-}
-
 void report(std::string_view text) noexcept {
     Reporter reporter = g_reporter.load(std::memory_order_acquire);
-    if (reporter == nullptr) {
-        write_report(text);
+    // The library of the reporter can be gone when the other threads are.
+    if (reporter == nullptr || others_were_ended()) {
+        write_all(text);
     } else {
         reporter(text);
     }
@@ -483,6 +469,7 @@ struct ManagerAccess {
     static Pool* reap(Manager& m) noexcept;
     static Manager* create() noexcept;
     static std::ptrdiff_t exported_total(Manager& m) noexcept;
+    static void begin_exit() noexcept;
     static void exit_check() noexcept;
     static void report_sites(Manager& m, std::uint16_t pool) noexcept;
     static Status push_wait(Manager& m, ReserveWait& w) noexcept;
@@ -780,10 +767,19 @@ Pool* ManagerAccess::reap(Manager& m) noexcept {
     return nullptr;
 }
 
+// Before the slot counts as used, so who reads slot_count() can read it.
+static bool back_slot(Manager& m, const Pool& slot) noexcept {
+    return back_sparse(
+        &m,
+        static_cast<std::size_t>(reinterpret_cast<const char*>(&slot) -
+                                 reinterpret_cast<const char*>(&m)),
+        sizeof(Pool));
+}
+
 Pool* ManagerAccess::claim(Manager& m) noexcept {
     if (std::uint16_t id = pop_free(m); id != 0) return &m.table_[id];
     std::uint32_t n = m.fresh_.load(std::memory_order_relaxed);
-    while (n < POOL_SLOTS) {
+    while (n < POOL_SLOTS && back_slot(m, m.table_[n])) {
         if (m.fresh_.compare_exchange_weak(n, n + 1,
                                            std::memory_order_acq_rel)) {
             return init_slot(m, n);
@@ -839,33 +835,6 @@ void ManagerAccess::report_sites(Manager& m, std::uint16_t pool) noexcept {
 
 constexpr std::size_t TOP_SITES = 20;
 constexpr std::size_t TOP_PEAK_SITES = 25;
-
-static void describe_site(std::uintptr_t site, char* out,
-                          std::size_t capacity) {
-    Dl_info info{};
-    void* address = reinterpret_cast<void*>(site);
-    if (::dladdr(address, &info) == 0) {
-        std::snprintf(out, capacity, "0x%llx",
-                      static_cast<unsigned long long>(site));
-        return;
-    }
-    if (info.dli_sname != nullptr) {
-        int status = 0;
-        char* name =
-            abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
-        std::snprintf(
-            out, capacity, "%s+0x%llx",
-            status == 0 && name != nullptr ? name : info.dli_sname,
-            static_cast<unsigned long long>(
-                site - reinterpret_cast<std::uintptr_t>(info.dli_saddr)));
-        std::free(name);
-        return;
-    }
-    std::snprintf(out, capacity, "%s+0x%llx",
-                  info.dli_fname != nullptr ? info.dli_fname : "?",
-                  static_cast<unsigned long long>(
-                      site - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
-}
 
 static void report_top_sites(DebugRank rank) noexcept {
     const char* order = rank == DebugRank::Live   ? "live bytes"
@@ -933,12 +902,19 @@ static void report_peak_sites() noexcept {
     }
 }
 
-void ManagerAccess::exit_check() noexcept {
-    if (g_exit_ran.exchange(true, std::memory_order_relaxed)) return;
-    const bool check = g_exit_check.load(std::memory_order_relaxed);
-    const bool summary = g_exit_report.load(std::memory_order_relaxed);
-    const bool sites = debug_enabled();
-    if (!check && !summary && !sites) return;
+static bool is_exempt(std::size_t pool) noexcept {
+    for (const auto& exempt : g_exit_exempt) {
+        const std::uint16_t id = exempt.load(std::memory_order_relaxed);
+        if (id != 0 && id == pool) return true;
+    }
+    return false;
+}
+
+void ManagerAccess::begin_exit() noexcept {
+    if (g_exit_began.exchange(true, std::memory_order_relaxed)) return;
+    if (!exit_check_enabled() &&
+        !g_exit_report.load(std::memory_order_relaxed) && !debug_enabled())
+        return;
     std::size_t hooks = std::min(
         g_exit_hook_count.load(std::memory_order_acquire), EXIT_HOOK_SLOTS);
     while (hooks > 0) {
@@ -946,6 +922,18 @@ void ManagerAccess::exit_check() noexcept {
             g_exit_hooks[--hooks].load(std::memory_order_acquire);
         if (hook != nullptr) hook();
     }
+    collect_ended_threads();
+}
+
+void ManagerAccess::exit_check() noexcept {
+    // A process that ended without exit() has no such report.
+    if (!g_exit_began.load(std::memory_order_relaxed)) return;
+    if (g_exit_ran.exchange(true, std::memory_order_relaxed)) return;
+    const bool check = exit_check_enabled();
+    const bool summary = g_exit_report.load(std::memory_order_relaxed);
+    const bool sites = debug_enabled();
+    if (!check && !summary && !sites) return;
+    collect_ended_threads();
     Manager& m = Manager::get();
     if (summary) {
         Stats st = m.stats();
@@ -973,9 +961,11 @@ void ManagerAccess::exit_check() noexcept {
     debug_drain_held(DEBUG_ALL_POOLS);
     // A debug free can leave the calling thread system credit.
     if (active_backend() == Backend::System) system_return_credit();
-    const std::uint16_t exempt = g_exit_exempt.load(std::memory_order_relaxed);
     std::ptrdiff_t live = attrib_live_total() - exported_total(m);
-    if (exempt != 0) live -= PoolInternals::own_totals(m, exempt).bytes;
+    for (const auto& exempt : g_exit_exempt) {
+        const std::uint16_t id = exempt.load(std::memory_order_relaxed);
+        if (id != 0) live -= PoolInternals::own_totals(m, id).bytes;
+    }
     bool leaked = m.leaked_.load(std::memory_order_relaxed);
     if (live == 0 && !leaked) return;
     char text[REPORT_BYTES];
@@ -989,7 +979,7 @@ void ManagerAccess::exit_check() noexcept {
     for (std::size_t i = 0; i < slots; ++i) {
         const Counts held =
             PoolInternals::own_totals(m, static_cast<std::uint16_t>(i));
-        if (held.is_zero() || i == exempt) continue;
+        if (held.is_zero() || is_exempt(i)) continue;
         char where[REPORT_BYTES / 2];
         std::size_t size = PoolInternals::path(m, static_cast<std::uint16_t>(i),
                                                where, sizeof(where) - 1);
@@ -1006,31 +996,60 @@ void ManagerAccess::exit_check() noexcept {
     ::_Exit(constants::EXIT_CHECK_STATUS);
 }
 
-static void register_exit_hook() noexcept {
-    if (!g_exit_hook.exchange(true, std::memory_order_relaxed)) {
-        if (std::atexit([] { ManagerAccess::exit_check(); }) != 0) {
-            abort_with("dftracer-utils memory: cannot register exit hook\n");
-        }
-    }
-}
-
-void set_exit_check(bool enabled) noexcept {
-    g_exit_check.store(enabled, std::memory_order_relaxed);
-    if (enabled) register_exit_hook();
-}
-
-bool exit_check_enabled() noexcept {
-    return g_exit_check.load(std::memory_order_relaxed);
-}
-
 void rearm_exit_check() noexcept {
-    if (std::atexit([] { ManagerAccess::exit_check(); }) != 0) {
+    if (!at_library_end([] { ManagerAccess::exit_check(); }) ||
+        !at_process_exit([] { ManagerAccess::begin_exit(); })) {
         abort_with("dftracer-utils memory: cannot register exit hook\n");
     }
 }
 
+static void register_exit_hook() noexcept {
+    if (!g_exit_hook.exchange(true, std::memory_order_relaxed))
+        rearm_exit_check();
+}
+
+void set_exit_check(bool enabled) noexcept {
+    g_exit_check.store(enabled ? ExitCheck::On : ExitCheck::Off,
+                       std::memory_order_relaxed);
+    if (enabled) register_exit_hook();
+}
+
+/// The variable decides only what no call of set_exit_check() did.
+static void set_exit_check_from_env() noexcept {
+    ExitCheck unset = ExitCheck::Unset;
+    if (exit_check_env() &&
+        g_exit_check.compare_exchange_strong(unset, ExitCheck::On,
+                                             std::memory_order_relaxed))
+        register_exit_hook();
+}
+
+bool exit_check_enabled() noexcept {
+    return g_exit_check.load(std::memory_order_relaxed) == ExitCheck::On;
+}
+
 void exempt_from_exit_check(Pool& pool) noexcept {
-    g_exit_exempt.store(PoolAccess::id(pool), std::memory_order_relaxed);
+    for (auto& exempt : g_exit_exempt) {
+        std::uint16_t free = 0;
+        if (exempt.compare_exchange_strong(free, PoolAccess::id(pool),
+                                           std::memory_order_relaxed))
+            return;
+    }
+    abort_with("dftracer-utils memory: too many pools without exit check\n");
+}
+
+void run_for_process(void (*make)(void*), void* arg) {
+    Manager& manager = Manager::get();
+    alignas(PoolHandle) static unsigned char storage[sizeof(PoolHandle)];
+    static Pool* const pool = [&manager] {
+        auto* handle = new (storage)
+            PoolHandle(manager.root().child("process", PoolKind::Results));
+        if (handle->get() == nullptr)
+            abort_with("dftracer-utils memory: no pool is left\n");
+        exempt_from_exit_check(**handle);
+        return handle->get();
+    }();
+    const Scope scope(*pool);
+    make(arg);
 }
 
 void set_exit_report(bool enabled) noexcept {
@@ -1062,11 +1081,10 @@ void add_fork_hook(void (*hook)() noexcept) noexcept {
 
 namespace {
 
-pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
+constinit Once g_fork_once;
 
 void register_fork_hook() noexcept {
-    if (::pthread_atfork(nullptr, nullptr, PoolInternals::unlock_after_fork) !=
-        0) {
+    if (!on_fork(nullptr, nullptr, PoolInternals::unlock_after_fork)) {
         abort_with("dftracer-utils memory: cannot register the fork hook\n");
     }
 }
@@ -1076,14 +1094,14 @@ void register_fork_hook() noexcept {
 void install_fork_hooks() noexcept {
     install_system_fork_hooks();
     install_page_fork_hooks();
-    ::pthread_once(&g_fork_once, register_fork_hook);
+    g_fork_once.run(register_fork_hook);
 }
 
 // The fork hook is in place before the manager is published, so no fork can
 // copy a pool lock that the child keeps. With no manager the hook does
 // nothing.
 Manager* ManagerAccess::create() noexcept {
-    ::pthread_once(&g_fork_once, register_fork_hook);
+    g_fork_once.run(register_fork_hook);
     constexpr std::size_t entry_align = alignof(ReclaimEntry);
     std::size_t header =
         (sizeof(Manager) + TABLE_ALIGN - 1) & ~(TABLE_ALIGN - 1);
@@ -1092,9 +1110,11 @@ Manager* ManagerAccess::create() noexcept {
     std::size_t bytes = header + pools +
                         RECLAIMER_SLOTS * sizeof(ReclaimEntry) +
                         EXTERNAL_SLOTS * sizeof(ExternalEntry);
-    void* raw = os_mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (raw == MAP_FAILED) {
+    const std::size_t tail = header + pools;
+    void* raw = map_sparse(bytes);
+    if (raw == nullptr ||
+        !back_sparse(raw, 0, header + (GENERAL_POOL_ID + 1) * sizeof(Pool)) ||
+        !back_sparse(raw, tail, bytes - tail)) {
         abort_with("dftracer-utils memory: cannot map the pool table\n");
     }
     auto* m = new (raw) Manager;
@@ -1122,13 +1142,13 @@ Manager* ManagerAccess::create() noexcept {
     Manager* expected = nullptr;
     if (!g_manager.compare_exchange_strong(expected, m,
                                            std::memory_order_acq_rel)) {
-        os_munmap(raw, bytes);
+        unmap_sparse(raw, bytes);
         return expected;
     }
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
     cap_probe(CapProbe::ManagerMade);
 #endif
-    if (exit_check_env()) set_exit_check(true);
+    set_exit_check_from_env();
     if (debug_enabled()) register_exit_hook();
     return m;
 }
@@ -1311,7 +1331,7 @@ bool ManagerAccess::read_settings(Manager& m, Settings& out) noexcept {
 // short.
 ManagerAccess::Settings ManagerAccess::settings(Manager& m) noexcept {
     Settings s;
-    while (!read_settings(m, s)) ::sched_yield();
+    while (!read_settings(m, s)) yield_thread();
     return s;
 }
 
@@ -1320,7 +1340,7 @@ std::uint64_t ManagerAccess::begin_settings() noexcept {
     std::uint64_t seq = g_settings_seq.load(std::memory_order_relaxed);
     while (true) {
         if ((seq & 1) != 0) {
-            ::sched_yield();
+            yield_thread();
             seq = g_settings_seq.load(std::memory_order_relaxed);
             continue;
         }
@@ -1557,7 +1577,7 @@ Config ManagerAccess::asked(const Manager& m) noexcept {
         if ((seq & 1) == 0 &&
             g_settings_seq.load(std::memory_order_relaxed) == seq)
             return out;
-        ::sched_yield();
+        yield_thread();
     }
 }
 
@@ -1731,7 +1751,7 @@ std::size_t PoolInternals::lock(Pool& p) noexcept {
         for (int i = 0; i < LOCK_SPINS && (cur & POOL_LOCK) != 0; ++i)
             cur = p.reserved_.load(std::memory_order_relaxed);
         if ((cur & POOL_LOCK) != 0) {
-            ::sched_yield();
+            yield_thread();
             cur = p.reserved_.load(std::memory_order_relaxed);
         }
     }
@@ -2053,7 +2073,7 @@ void PoolInternals::uncharge(Manager& m, Pool& p, std::size_t bytes) noexcept {
     ManagerAccess::mark_dirty(m);
 }
 
-[[gnu::noinline]] Pool* PoolInternals::claim_forked(
+DFTRACER_UTILS_NOINLINE Pool* PoolInternals::claim_forked(
     Pool* p, std::size_t bytes) noexcept {
     g_own.fetch_add(bytes, std::memory_order_relaxed);
     return tagged(p);
@@ -2252,7 +2272,7 @@ std::size_t PoolAccess::ask_others(const Reservation& r, const Admit& refusal,
     return ManagerAccess::post(m, *untagged(r.pool_), request, own.entry_, 0);
 }
 
-[[gnu::noinline]] void PoolInternals::sub_marked(
+DFTRACER_UTILS_NOINLINE void PoolInternals::sub_marked(
     Manager& m, Pool* held, std::size_t bytes, std::uint32_t waiters) noexcept {
     const bool forked = (waiters & FORKED) != 0;
     if (forked) own_inherited(held, bytes);
@@ -2400,7 +2420,7 @@ std::size_t PoolInternals::path(Manager& m, std::uint16_t id, char* out,
 
 namespace {
 constexpr int CLOSE_READS = 200;
-constexpr timespec CLOSE_READ_WAIT{0, 500000};
+constexpr std::uint64_t CLOSE_READ_WAIT_NS = 500'000;
 }  // namespace
 
 // STATE_CLOSING keeps the slot, and through its child count the pools above it,
@@ -2444,7 +2464,7 @@ void PoolInternals::report_leak(Manager& m, const Pool& p) noexcept {
     for (int read = 0;
          p.kind() == PoolKind::Scratch && read < CLOSE_READS && !held.is_zero();
          ++read) {
-        ::nanosleep(&CLOSE_READ_WAIT, nullptr);
+        sleep_thread(CLOSE_READ_WAIT_NS);
         full_fence();
         held = own_totals(m, p.id_);
     }
@@ -2492,7 +2512,7 @@ ReserveWait* ReserveWait::create(Pool& pool, std::size_t bytes, Resume resume,
     Status why = Status::Ok;
     void* raw = try_allocate_at(sizeof(ReserveWait), alignof(ReserveWait),
                                 Manager::get().general(),
-                                __builtin_return_address(0), why);
+                                DFTRACER_UTILS_RETURN_ADDRESS(), why);
     if (raw == nullptr) {
         if (refusal != nullptr) *refusal = why;
         return nullptr;
@@ -2667,8 +2687,8 @@ void ManagerAccess::forget_waits(Manager& m) noexcept {
 // lowering `granting`, so a caller that loses the flag is served by the holder.
 // Every write to `again` is a read-modify-write, so the holder synchronizes
 // with each caller that raised it.
-[[gnu::noinline]] Status ManagerAccess::grant(Manager& m,
-                                              std::uint64_t self) noexcept {
+DFTRACER_UTILS_NOINLINE Status
+ManagerAccess::grant(Manager& m, std::uint64_t self) noexcept {
     Status self_status = Status::Pending;
     m.again_.exchange(true, std::memory_order_seq_cst);
     while (true) {

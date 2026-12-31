@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/debug.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -8,10 +9,10 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <signal.h>
-#include <sys/wait.h>
+#include <memory/unix_process.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -45,13 +46,13 @@ struct CaptureReports {
 };
 
 // Each planter is a separate function, so each has its own caller address.
-__attribute__((noinline)) void* plant_a(std::size_t size) {
+DFTRACER_UTILS_NOINLINE void* plant_a(std::size_t size) {
     void* p = allocate(size, 16);
     std::memset(p, 1, size);
     return p;
 }
 
-__attribute__((noinline)) void* plant_b(std::size_t size) {
+DFTRACER_UTILS_NOINLINE void* plant_b(std::size_t size) {
     void* p = allocate(size, 16);
     std::memset(p, 2, size);
     return p;
@@ -92,8 +93,6 @@ std::vector<ReportedSite> sites_of(std::string_view text,
     }
     return out;
 }
-
-void plain_abort() { ::signal(SIGABRT, SIG_DFL); }
 
 void expect_abort(std::string_view test_case, std::string_view text) {
     auto result = fresh_process::run(test_case);
@@ -248,7 +247,7 @@ TEST_CASE("many threads allocate and free across threads") {
 
 TEST_CASE("a redzone overrun is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     auto* p = static_cast<char*>(allocate(32, 16));
     p[32] = 1;
     deallocate(p);
@@ -256,7 +255,7 @@ TEST_CASE("a redzone overrun is caught" * doctest::skip()) {
 
 TEST_CASE("a double free is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     void* p = allocate(32, 16);
     deallocate(p);
     deallocate(p);
@@ -264,7 +263,7 @@ TEST_CASE("a double free is caught" * doctest::skip()) {
 
 TEST_CASE("a write to a freed block is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     auto* p = static_cast<char*>(allocate(64, 16));
     deallocate(p);
     p[8] = 1;
@@ -321,7 +320,7 @@ TEST_CASE("the pool overload charges its pool under the debug wrapper") {
 
 TEST_CASE("a resize with the wrong old size is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     void* p = allocate(64, 16);
     p = reallocate(p, 32, 128, 16);
     deallocate(p, 128);
@@ -329,18 +328,18 @@ TEST_CASE("a resize with the wrong old size is caught" * doctest::skip()) {
 
 TEST_CASE("a sized free of another size is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     deallocate(allocate(64, 16), 32);
 }
 
 TEST_CASE("a pointer that was never allocated is caught" * doctest::skip()) {
     fresh_process::announce();
-    plain_abort();
+    memory_test::default_abort();
     char local[64];
     deallocate(local);
 }
 
-TEST_CASE("the debug checks abort in a forked child") {
+TEST_CASE("the debug checks abort in a new process") {
     expect_abort("a redzone overrun is caught", "redzone behind the block");
     expect_abort("a double free is caught", "double free");
     expect_abort("a write to a freed block is caught",
@@ -383,6 +382,21 @@ TEST_CASE("check turned off at exit" * doctest::skip()) {
     set_exit_check(false);
 }
 
+TEST_CASE("busy threads at exit" * doctest::skip()) {
+    fresh_process::announce();
+    plant_a(123);
+    for (int i = 0; i < 4; ++i) {
+        std::thread([] {
+            Pool& root = Manager::get().root();
+            while (true) {
+                PoolHandle pool = root.child("busy");
+                deallocate(allocate(64, 16, *pool));
+            }
+        }).detach();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
 // Run only by the ctest memory_exit_check_leak, which turns the exit check on.
 TEST_CASE("exit check fails a planted leak" * doctest::skip()) {
     auto result = fresh_process::run("planted leak at exit");
@@ -420,4 +434,13 @@ TEST_CASE("exit check subtracts exported bytes" * doctest::skip()) {
 TEST_CASE("exit check can be turned off" * doctest::skip()) {
     auto result = fresh_process::run("check turned off at exit");
     CHECK(result.ok());
+}
+
+// The report takes the locks that the threads take, so they must still run.
+TEST_CASE("exit check ends while threads use the pools" * doctest::skip()) {
+    for (int i = 0; i < 5; ++i) {
+        auto result = fresh_process::run("busy threads at exit", 60000);
+        CHECK(WIFEXITED(result.status));
+        CHECK(WEXITSTATUS(result.status) == 70);
+    }
 }

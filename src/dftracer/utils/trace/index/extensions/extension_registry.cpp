@@ -36,7 +36,7 @@ void clear_registry(Registry& held) {
     dstd::Map<dstd::String, ExtensionPtr> dropped;
     std::unique_lock lock(held.mutex);
     std::lock_guard write(dstd::registry_write<Registry>());
-    dropped.swap(held.by_name);
+    dropped.merge(held.by_name);
 }
 
 Registry& registry() {

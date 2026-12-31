@@ -23,8 +23,9 @@ things during a run, both intermediate memory, never the returned result:
   always held under the ceiling, so a large trace cannot OOM the box.
   This bound is always on.
   With no explicit budget it is ``DFTRACER_UTILS_MEM_BUDGET``, else half of detected memory.
-  Detected memory is ``MemAvailable`` of ``/proc/meminfo``, or the free and inactive pages on macOS.
+  Detected memory is ``MemAvailable`` of ``/proc/meminfo``, the free and inactive pages on macOS, or the free memory on Windows.
   In a cgroup with a limit it is at most what is left under that limit, and the file cache counts as free.
+  On Windows it is at most the room left under the limit of the process's job.
   It is 1 GB where none can be read.
   A single unit larger than the whole ceiling still runs once the scan is otherwise idle rather than deadlocking.
   A scan that cannot make progress fails loudly instead of hanging.

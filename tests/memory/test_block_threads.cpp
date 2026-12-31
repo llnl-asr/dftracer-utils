@@ -17,7 +17,7 @@ namespace {
 
 constexpr int THREADS = 8;
 constexpr int ROUNDS = 20000;
-constexpr std::size_t SIZE = 4096;
+constexpr std::size_t BLOCK_SIZE = 4096;
 
 Pool& root() { return Manager::get().root(); }
 
@@ -48,18 +48,19 @@ TEST_CASE("many threads copy and drop references to one owned block") {
     BlockRef block;
     {
         Scope s{*pool};
-        block = Block::allocate(SIZE);
+        block = Block::allocate(BLOCK_SIZE);
     }
     std::uint8_t* bytes = block.mutable_data();
-    for (std::size_t i = 0; i < SIZE; ++i) bytes[i] = pattern(i);
+    for (std::size_t i = 0; i < BLOCK_SIZE; ++i) bytes[i] = pattern(i);
 
     std::atomic<int> bad{0};
     std::vector<std::thread> threads;
     for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&bad, view = BufferView(block), t] {
             for (int r = 0; r < ROUNDS; ++r) {
-                std::size_t at = static_cast<std::size_t>(r * 7 + t) % SIZE;
-                BufferView part = view.slice(at, SIZE - at);
+                std::size_t at =
+                    static_cast<std::size_t>(r * 7 + t) % BLOCK_SIZE;
+                BufferView part = view.slice(at, BLOCK_SIZE - at);
                 BlockRef copy = part.block();
                 BufferView inner = std::move(part).slice(0, 1);
                 if (inner.data()[0] != pattern(at)) {

@@ -5,10 +5,10 @@
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/os_thread.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <mutex>
 
 namespace dftracer::utils::dstd {
@@ -74,7 +74,7 @@ bool add_shutdown_hook(ShutdownStage stage, void (*hook)() noexcept) {
         // which can come after this one. Registering here too runs the hooks
         // first whichever `atexit` order the process ends with.
         memory::detail::add_exit_hook(&shutdown_noexcept);
-        if (std::atexit(&shutdown_noexcept) != 0) {
+        if (!memory::detail::at_process_exit(&shutdown_noexcept)) {
             fatal("shutdown: cannot register at exit");
         }
         t.armed = true;

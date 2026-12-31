@@ -46,7 +46,13 @@ FLAKY_TESTS = 5
 LOST_VERSION = "another run has the same version"
 DERIVED = {"Summary", "Report on the develop issue"}
 # The jobs of a night or a release that stop nothing when they fail.
-WARN_ONLY = ("wasm / ", "package-wasm / ")
+WARN_ONLY = (
+    "wasm / ",
+    "package-wasm / ",
+    "test-windows / ",
+    "wheel-windows / ",
+    "Windows lane",
+)
 
 NO_MACHINE = re.compile(r"was not acquired by Runner")
 DEAD_RUNNER = re.compile(

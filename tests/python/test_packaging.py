@@ -190,6 +190,21 @@ def test_the_state_of_a_version_names_what_pypi_lacks():
     assert packaging.state([{**files[0], "yanked": True}, *files[1:]]) == "partial"
 
 
+@pytest.mark.parametrize("wheels", [_native_files, _main_files])
+def test_a_windows_file_counts_only_in_its_own_lane(wheels):
+    name = "dftracer_utils_native" if wheels is _native_files else "dftracer_utils"
+    others = [*wheels(LINUX + MACOS), f"{name}-1.2.3.tar.gz"]
+    windows = wheels(["win_amd64"])
+    files = [{"filename": file, "yanked": False} for file in [*others, *windows]]
+    assert packaging.state(files) == "complete"
+    assert packaging.state(files, "windows") == "complete"
+    assert packaging.state(files[: len(others)], "windows") == "absent"
+    assert packaging.is_complete(windows, "windows")
+    assert not packaging.is_complete(windows[1:], "windows")
+    assert not packaging.is_complete([*windows, others[0]], "windows")
+    assert not packaging.is_complete([*others, windows[0]])
+
+
 @pytest.mark.parametrize(
     ("wheels", "sdist"),
     [
@@ -219,7 +234,8 @@ def test_a_lane_has_its_own_files_and_nothing_else(wheels, lane, platforms, sdis
         rest = [name for name in files if name != missing]
         assert not packaging.is_complete(rest, lane), missing
     other = MACOS if lane == "linux" else LINUX
-    assert not packaging.is_complete([*files, wheels(other)[0]], lane)
+    for stray in (wheels(other)[0], wheels(["win_amd64"])[0]):
+        assert not packaging.is_complete([*files, stray], lane), stray
 
 
 def test_a_wheel_of_an_unknown_python_version_is_refused():

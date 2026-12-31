@@ -253,7 +253,16 @@ def test_one_real_failure_stops_the_restart_of_the_run(github):
     assert do(github)[0] == []
 
 
-@pytest.mark.parametrize("name", ["wasm / WebAssembly", "package-wasm / C/C++ package"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "wasm / WebAssembly",
+        "package-wasm / C/C++ package",
+        "test-windows / cpp (Windows, cl)",
+        "wheel-windows / wheels",
+        "Windows lane",
+    ],
+)
 def test_a_job_that_stops_no_release_does_not_hold_back_a_lost_one(name, github):
     broken = job(name, log="ninja: build stopped: x")
     github.release([lost(), dict(broken)])

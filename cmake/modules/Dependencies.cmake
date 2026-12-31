@@ -1099,6 +1099,10 @@ function(need_vectorscan)
       -DBUILD_CHIMERA=OFF
       -DFAT_RUNTIME=${hs_fat}
       -DNO_SIMDE_IN_FAT=ON)
+  if(CMAKE_MSVC_RUNTIME_LIBRARY)
+    list(APPEND hs_fixed_args
+         "-DCMAKE_MSVC_RUNTIME_LIBRARY=${CMAKE_MSVC_RUNTIME_LIBRARY}")
+  endif()
 
   # Everything that changes the installed library. An existing install is
   # reused only when the fingerprint stored beside it equals this one, so a

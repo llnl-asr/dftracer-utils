@@ -3,18 +3,19 @@
 # check_wheel_pair.sh <python tag, such as 312> <wheel>...
 # Install the wheels in the new environment .pair, over dftracer-utils 0.0.14 where it has a wheel,
 # then load the extension, start each tool and compile against the plugin headers.
-set -euo pipefail
+source "$(dirname "$0")/jobs/common.sh"
 
 python="3.${1#3}"
 shift
 uv venv --clear --seed --python "$python" .pair
-if [ "$python" != 3.15 ]; then
-  .pair/bin/pip install --quiet --only-binary dftracer-utils dftracer-utils==0.0.14
+programs=$(venv_programs .pair)
+if [ "$python" != 3.15 ] && ! on_windows; then
+  "$programs/pip" install --quiet --only-binary dftracer-utils dftracer-utils==0.0.14
 fi
-.pair/bin/pip install --quiet "$@"
-.pair/bin/pip check
+"$programs/python" -m pip install --quiet --only-binary dftracer-utils-native "$@"
+"$programs/python" -m pip check
 
-.pair/bin/python - <<'PY'
+"$programs/python" - <<'PY'
 import tempfile
 from pathlib import Path
 
@@ -27,6 +28,6 @@ source = '#include <dftracer/utils/plugins/plugin.h>\nint pair_check() { return 
 with tempfile.TemporaryDirectory() as folder:
     _build.compile_source(source, "pair_check", cache=folder)
 PY
-for tool in .pair/lib/python*/site-packages/dftracer_utils_native/bin/*; do
-  ".pair/bin/$(basename "$tool")" --help >/dev/null
+for tool in "$(venv_packages .pair)"/dftracer_utils_native/bin/*; do
+  if [[ "$tool" != *.dll ]]; then "$programs/$(basename "$tool")" --help >/dev/null; fi
 done

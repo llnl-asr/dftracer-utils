@@ -161,6 +161,14 @@ def test_no_library_ships_twice(wheel):
     assert not twice, f"{Path(wheel).name} holds a library more than once: {twice}"
 
 
+@pytest.mark.parametrize("wheel", [w for w in WHEELS if w.endswith("win_amd64.whl")])
+def test_no_file_needs_the_redistributable_of_visual_studio(wheel):
+    with zipfile.ZipFile(wheel) as zf:
+        programs = [n for n in zf.namelist() if n.endswith((".dll", ".exe", ".pyd"))]
+        needy = [n for n in programs if re.search(rb"(?i)(msvcp|vcruntime)140\w*\.dll", zf.read(n))]
+    assert programs and not needy, needy
+
+
 def test_no_development_artifacts(wheel_names):
     wheel, names = wheel_names
     leaked = [

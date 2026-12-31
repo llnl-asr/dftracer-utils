@@ -34,6 +34,7 @@ LANES = {
     "manylinux.*_x86_64": "linux",
     "manylinux.*_aarch64": "linux",
     "macosx_.*_arm64": "mac",
+    "win_amd64": "windows",
 }
 PYTHONS = ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
 
@@ -183,38 +184,47 @@ def _native_layout(text: str) -> str:
 
 
 def is_complete(filenames: list[str], lane: str = "all") -> bool:
-    """True when ``filenames`` is every file of ``lane``: ``linux``, ``mac`` or ``all``.
+    """True when ``filenames`` is every file of ``lane``.
 
+    ``all`` is Linux and macOS, because Windows only warns.
     The native wheels have no Python version. The sdist belongs to the Mac lane: before the
     macOS wheels are up, pip would build it on macOS in place of taking the last version.
     """
     native = any(name.startswith(f"{NATIVE_DIR}-") for name in filenames)
     tags = ["py3-none"] if native else [f"{python}-{python}" for python in PYTHONS]
-    platforms = [platform for platform, its in LANES.items() if lane in ("all", its)]
+    lanes = ("linux", "mac") if lane == "all" else (lane,)
+    platforms = [platform for platform, its in LANES.items() if its in lanes]
     wanted = [rf"-{tag}-{platform}\.whl" for tag in tags for platform in platforms]
-    if lane != "linux":
+    if "mac" in lanes:
         wanted.append(r"\.tar\.gz")
     return len(filenames) == len(wanted) and all(
         any(re.search(rf"{end}$", name) for name in filenames) for end in wanted
     )
 
 
-def state(files: list[dict]) -> str:
+def state(files: list[dict], lane: str = "all") -> str:
     """``absent``, ``linux``, ``complete`` or ``partial`` from the PyPI file list."""
     if not files:
         return "absent"
-    names = [file["filename"] for file in files if not file["yanked"]]
+    is_windows = lane == "windows"
+    names = [
+        file["filename"]
+        for file in files
+        if not file["yanked"] and file["filename"].endswith("-win_amd64.whl") == is_windows
+    ]
+    if is_windows:
+        return "complete" if is_complete(names, lane) else "partial" if names else "absent"
     if is_complete(names):
         return "complete"
     return "linux" if is_complete(names, "linux") else "partial"
 
 
-def published(project: str, version: str) -> str:
+def published(project: str, version: str, lane: str = "all") -> str:
     try:
         with urllib.request.urlopen(
             f"https://pypi.org/pypi/{project}/{version}/json", timeout=60
         ) as reply:
-            return state(json.load(reply)["urls"])
+            return state(json.load(reply)["urls"], lane)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return "absent"
@@ -275,12 +285,13 @@ def main() -> int:
     command.add_argument("--native-version", required=True)
     command = commands.add_parser("check")
     command.add_argument("folder", type=Path)
-    command.add_argument("--lane", choices=("linux", "mac", "all"), default="all")
+    command.add_argument("--lane", choices=("linux", "mac", "windows", "all"), default="all")
     command = commands.add_parser("check-sdist")
     command.add_argument("sdist", type=Path)
     command = commands.add_parser("published")
     command.add_argument("project", choices=(MAIN, NATIVE))
     command.add_argument("version")
+    command.add_argument("--lane", choices=("windows", "all"), default="all")
     args = parser.parse_args()
 
     if args.command == "split":
@@ -299,7 +310,7 @@ def main() -> int:
     elif args.command == "check-sdist":
         check_sdist(args.sdist)
     else:
-        print(published(args.project, args.version))
+        print(published(args.project, args.version, args.lane))
     return 0
 
 

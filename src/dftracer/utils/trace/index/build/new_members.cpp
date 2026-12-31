@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/zero_run.h>
@@ -24,7 +25,7 @@ constexpr std::size_t MAX_PADDING = 32;
 /// The end of the whole member at `offset`, its CRC checked. Nullopt when it
 /// is short or bad. An error on a read failure.
 coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
-    int fd, std::uint64_t offset, std::uint64_t file_size) {
+    dstd::NativeHandle fd, std::uint64_t offset, std::uint64_t file_size) {
     zng_stream zs{};
     // 31: a gzip wrapper, whose trailer inflate checks.
     if (fileio::compress::open_inflate_stream(zs, 31) != Z_OK) {
@@ -41,7 +42,7 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
     while (pos < file_size) {
         const std::size_t want = static_cast<std::size_t>(
             std::min<std::uint64_t>(CHUNK, file_size - pos));
-        const ssize_t got =
+        const std::int64_t got =
             co_await runtime::io::pread(fd, in.get(), want, pos);
         if (got < 0) {
             co_return common::make_error(common::ErrorCode::Io,
@@ -65,12 +66,13 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> whole_member_end(
 }
 
 /// The first offset at or after `offset` that is not padding.
-coro::CoroTask<std::uint64_t> skip_padding(int fd, std::uint64_t offset,
+coro::CoroTask<std::uint64_t> skip_padding(dstd::NativeHandle fd,
+                                           std::uint64_t offset,
                                            std::uint64_t file_size) {
     unsigned char buf[MAX_PADDING];
     const std::size_t want = static_cast<std::size_t>(
         std::min<std::uint64_t>(MAX_PADDING, file_size - offset));
-    const ssize_t got = co_await runtime::io::pread(fd, buf, want, offset);
+    const std::int64_t got = co_await runtime::io::pread(fd, buf, want, offset);
     if (got <= 0) co_return offset;
     const std::size_t zeros = fileio::compress::leading_zeros(
         dstd::Span<const std::uint8_t>(buf, static_cast<std::size_t>(got)));
@@ -82,7 +84,7 @@ coro::CoroTask<std::uint64_t> skip_padding(int fd, std::uint64_t offset,
 }
 
 coro::CoroTask<dstd::Result<std::uint64_t>> walk_members(
-    int fd, std::uint64_t from, std::uint64_t file_size) {
+    dstd::NativeHandle fd, std::uint64_t from, std::uint64_t file_size) {
     std::uint64_t whole_end = from;
     std::uint64_t at = from;
     while (at < file_size) {
@@ -103,14 +105,14 @@ constexpr std::size_t HEADER_BYTES = 10;
 /// the file is shorter now. `buf` holds CHUNK + HEADER_BYTES bytes. An error on
 /// a read failure.
 coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> last_header(
-    int fd, std::uint64_t from, std::uint64_t limit, std::uint64_t file_size,
-    unsigned char* buf) {
+    dstd::NativeHandle fd, std::uint64_t from, std::uint64_t limit,
+    std::uint64_t file_size, unsigned char* buf) {
     while (limit > from) {
         const std::uint64_t begin = limit - from > CHUNK ? limit - CHUNK : from;
         const std::size_t want = static_cast<std::size_t>(
             std::min(limit + HEADER_BYTES - 1, file_size) - begin);
         for (std::size_t have = 0; have < want;) {
-            const ssize_t got = co_await runtime::io::pread(
+            const std::int64_t got = co_await runtime::io::pread(
                 fd, buf + have, want - have, begin + have);
             if (got < 0) {
                 co_return common::make_error(common::ErrorCode::Io,
@@ -131,7 +133,8 @@ coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>> last_header(
 }  // namespace
 
 coro::CoroTask<dstd::Result<std::uint64_t>> find_new_members_end(
-    int fd, std::uint64_t from, std::uint64_t file_size, bool walk) {
+    dstd::NativeHandle fd, std::uint64_t from, std::uint64_t file_size,
+    bool walk) {
     if (walk) co_return co_await walk_members(fd, from, file_size);
     const auto buf =
         dstd::make_unique_for_overwrite<unsigned char[]>(CHUNK + HEADER_BYTES);
@@ -160,7 +163,8 @@ coro::CoroTask<dstd::Result<std::uint64_t>> find_new_members_end(
 }
 
 coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>>
-find_member_after_hole(int fd, std::uint64_t from, std::uint64_t file_size) {
+find_member_after_hole(dstd::NativeHandle fd, std::uint64_t from,
+                       std::uint64_t file_size) {
     dstd::Vector<gzip::GzipMember> candidates;
     const bool scanned = co_await gzip::enumerate_gzip_member_candidates(
         fd, file_size, candidates, from);
@@ -189,7 +193,7 @@ coro::CoroTask<dstd::Result<std::uint64_t>> find_indexed_end(
     if (!truncated) co_return at;
     const auto file = dstd::File::open(path, {});
     if (!file) co_return file.error();
-    const int fd = file->native_handle();
+    const dstd::NativeHandle fd = file->native_handle();
     // Past the records the file can have a whole member that the index lacks.
     const auto whole = co_await walk_members(fd, last_member, at);
     if (!whole) co_return whole.error();

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/process.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,12 +20,17 @@
 #include <mutex>
 #include <utility>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#endif
+
 extern char** environ;
 
 namespace dftracer::utils::dstd {
 
 bool process_is_alive(std::uint64_t pid) noexcept {
-    if (pid == 0 || pid > INT32_MAX) return false;
+    if (!internal::is_process_id(pid)) return false;
     if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
     return errno != ESRCH;
 }
@@ -55,6 +63,31 @@ Result<Pipe> make_pipe() {
             return errno_error(errno, "cannot make a pipe");
     }
     return pipe;
+}
+
+StringView signal_name(int number) noexcept {
+    switch (number) {
+        case SIGABRT:
+            return "SIGABRT";
+        case SIGSEGV:
+            return "SIGSEGV";
+        case SIGBUS:
+            return "SIGBUS";
+        case SIGFPE:
+            return "SIGFPE";
+        case SIGILL:
+            return "SIGILL";
+        case SIGKILL:
+            return "SIGKILL";
+        case SIGTERM:
+            return "SIGTERM";
+        case SIGPIPE:
+            return "SIGPIPE";
+        case SIGTRAP:
+            return "SIGTRAP";
+        default:
+            return "unknown signal";
+    }
 }
 
 Vector<String> environment_with(Span<const EnvVar> changes) {
@@ -107,8 +140,94 @@ Result<Started> start(StringView path, char* const* argv, char* const* envp) {
 
 }  // namespace
 
+bool is_process_id(std::uint64_t pid) noexcept {
+    return pid != 0 && pid <= INT32_MAX;
+}
+
 std::uint64_t process_id() noexcept {
     return static_cast<std::uint64_t>(::getpid());
+}
+
+String program_path() {
+    char path[4096];
+#if defined(__APPLE__)
+    std::uint32_t size = sizeof(path);
+    if (::_NSGetExecutablePath(path, &size) == 0) return String(path);
+#else
+    const ssize_t got = ::readlink("/proc/self/exe", path, sizeof(path));
+    if (got > 0 && static_cast<std::size_t>(got) < sizeof(path))
+        return String(StringView(path, static_cast<std::size_t>(got)));
+#endif
+    return {};
+}
+
+std::uint64_t peak_memory_bytes() noexcept {
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+    const auto peak = static_cast<std::uint64_t>(usage.ru_maxrss);
+#if defined(__APPLE__)
+    return peak;
+#else
+    return peak * 1024;
+#endif
+}
+
+std::uint64_t raise_open_file_limit() noexcept {
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return 0;
+    if (limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        if (::setrlimit(RLIMIT_NOFILE, &limit) != 0)
+            (void)::getrlimit(RLIMIT_NOFILE, &limit);
+    }
+    return limit.rlim_cur == RLIM_INFINITY
+               ? NO_OPEN_FILE_LIMIT
+               : static_cast<std::uint64_t>(limit.rlim_cur);
+}
+
+std::uint64_t file_size_limit() noexcept {
+    struct rlimit limit{};
+    if (::getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+        limit.rlim_cur == RLIM_INFINITY)
+        return UINT64_MAX;
+    return static_cast<std::uint64_t>(limit.rlim_cur);
+}
+
+String host_name() {
+    char name[256] = {};
+    if (::gethostname(name, sizeof(name) - 1) != 0) return {};
+    return name;
+}
+
+String boot_id() {
+#if defined(__linux__)
+    const auto text = fs::read_file("/proc/sys/kernel/random/boot_id");
+    return text ? String(StringView(*text).substr(0, text->find('\n')))
+                : String();
+#elif defined(__APPLE__)
+    char id[64] = {};
+    std::size_t size = sizeof(id) - 1;
+    if (::sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0)
+        return {};
+    return id;
+#else
+    return {};
+#endif
+}
+
+String user_name() {
+    struct passwd entry;
+    struct passwd* user = nullptr;
+    String text(4096, '\0');
+    while (::getpwuid_r(::getuid(), &entry, text.data(), text.size(), &user) ==
+           ERANGE)
+        text.resize(2 * text.size());
+    return user != nullptr && user->pw_name != nullptr ? String(user->pw_name)
+                                                       : String();
+}
+
+String kill_reason(int code) {
+    return fmt<"signal {} ({})">(code, signal_name(code));
 }
 
 Result<ProgramResult> run_program(CStringView path,

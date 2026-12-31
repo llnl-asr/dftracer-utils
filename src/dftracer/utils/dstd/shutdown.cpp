@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/no_destructor.h>
-#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>

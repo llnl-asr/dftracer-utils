@@ -90,7 +90,7 @@ Values random_values(std::mt19937_64& rng, Of of, std::size_t n) {
         if (of == Of::Real && pick)
             real = special[x % (sizeof special / sizeof *special)];
         v.i.push_back(whole);
-        v.d.push_back(of == Of::Real ? real : static_cast<double>(whole));
+        v.d.push_back(of == Of::Real ? real : dstd::int128_cast<double>(whole));
         v.ok.push_back(rng() % gaps != 0);
     }
     return v;
@@ -203,7 +203,7 @@ Answer reference(WindowFunc func, const Values& v,
                 : static_cast<Int>(std::numeric_limits<std::uint64_t>::max());
         a.fits = mean || (a.i >= low && a.i <= high);
         a.null = !a.fits;
-        a.d = static_cast<double>(a.i) / static_cast<double>(n);
+        a.d = dstd::int128_cast<double>(a.i) / static_cast<double>(n);
         a.slack = std::fabs(a.d) * 4e-16;
         return a;
     }

@@ -12,6 +12,16 @@ function(target_enable_coroutine target)
   # and should not be used
 endfunction()
 
+function(target_disable_exceptions target)
+  if(MSVC)
+    # The standard library then has no try of its own.
+    target_compile_definitions(${target} PRIVATE _HAS_EXCEPTIONS=0)
+  else()
+    target_compile_options(${target}
+                           PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+  endif()
+endfunction()
+
 function(target_enable_coverage target ENABLE_COVERAGE)
   if(ENABLE_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/span.h>
@@ -21,7 +22,8 @@ namespace dftracer::utils::dstd::internal {
 /// Maps OS errors to portable conditions.
 Condition condition_from_errno(int error) noexcept;
 
-/// "first -> second: text", with the arrow part only when @p second is set.
+/// "first -> second: text", with the arrow part only when @p second is set, and
+/// the text alone when @p first is empty.
 String make_message(StringView first, StringView second, StringView text);
 
 /// The system's text for @p error, safe to call from several threads.
@@ -65,6 +67,18 @@ int write_all(int fd, StringView text) noexcept;
 /// tell them. Allocates nothing.
 void write_backtrace(int fd) noexcept;
 
+/// The folder of the system for temporary files that can be large: /var/tmp,
+/// and on Windows the one for all temporary files of the user.
+Path large_temp_directory();
+
+/// The error of a process that may not make files and folders in the folder @p
+/// dir, without the name of the folder.
+Expected<void, Error> check_can_add_files(CStringView dir);
+
+/// Removes the empty folder at @p path, but no file and no link that took its
+/// place. Returns 0 or an errno value.
+int remove_empty_directory(CStringView path) noexcept;
+
 /// Whether reads and writes of @p file take an offset. A pipe and a terminal
 /// have none. Does no I/O.
 bool has_offsets(NativeHandle file) noexcept;
@@ -78,13 +92,6 @@ bool keeps_position(NativeHandle file) noexcept;
 bool is_terminal(std::FILE* file) noexcept;
 
 std::tm local_time(std::time_t time) noexcept;
-
-/// Runs @p before in a thread that is about to fork, and @p in_parent or
-/// @p in_child after it. A null function is left out. The last one registered
-/// has its @p before run first. Fatal, with @p owner, when the system has no
-/// room for them. Does nothing on a system without fork.
-void on_fork(StringView owner, void (*before)(), void (*in_parent)(),
-             void (*in_child)()) noexcept;
 
 fs::FileStat make_file_stat(const struct stat& info) noexcept;
 

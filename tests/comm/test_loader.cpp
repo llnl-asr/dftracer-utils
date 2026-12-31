@@ -5,6 +5,7 @@
 #include <dftracer/utils/comm/backend/loader.h>
 #include <dftracer/utils/comm/group.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <stdlib.h>
@@ -119,8 +120,9 @@ TEST_SUITE("CommLoader") {
         auto started = comm::Communicator::start(comm::BackendKind::Mpi);
         REQUIRE_FALSE(started.has_value());
         CHECK(started.error().is(dstd::Condition::NotFound));
-        CHECK(dftu_comm_test::has_text(started.error(),
-                                       "libdftracer_utils_comm_mpi"));
+        CHECK(dftu_comm_test::has_text(
+            started.error(),
+            dstd::shared_library_name("dftracer_utils_comm_mpi")));
         CHECK(dftu_comm_test::has_text(started.error(),
                                        dstd::String(dir.path().str()).c_str()));
     }

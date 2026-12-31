@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/queue.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -34,7 +35,6 @@
 #include <dftracer/utils/plugins/host/state_registry.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
 #include <dftracer/utils/trace/views/view_plan.h>
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -181,23 +181,13 @@ struct PluginsInternalAccess {
 
 // A plugin built against the dataframe C ABI (a jit plugin builds columns
 // with dftu_series_new_flat and frames with dftu_dataframe_new) resolves
-// those symbols at load. On macOS a two-level-namespace lookup finds them in
-// the loaded dylib; on Linux a library a Python extension pulled in sits in
-// its local scope, so the plugin's RTLD_NOW dlopen would fail on the first
-// dftu_* symbol. Promote the library that holds the ABI to the global scope
-// once (RTLD_NOLOAD | RTLD_GLOBAL re-opens an already loaded library without
-// loading it again); no plugin links the host, as section 17 requires.
+// those symbols at load, and on Linux it does not find the ones of a library
+// that a Python extension pulled in.
 void expose_dataframe_abi() {
     static bool done = false;
     if (done) return;
     done = true;
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&dftu_dataframe_new), &info) ==
-            0 ||
-        !info.dli_fname)
-        return;
-    // Promotes the loaded library to RTLD_GLOBAL; the handle is never closed.
-    dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+    dstd::share_symbols(reinterpret_cast<const void*>(&dftu_dataframe_new));
 }
 
 namespace {
@@ -324,17 +314,16 @@ dstd::Result<ConfigTree> parse_config_json(dstd::PathView path,
 dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
                                                 const dftu_value* config) {
     expose_dataframe_abi();
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        const char* why = dlerror();
+    auto opened = dstd::SharedLibrary::open(path);
+    if (!opened) {
         return common::make_error<"plugin '{}' failed to load: {}">(
-            common::ErrorCode::Io, path, why ? why : "unknown dlopen error");
+            common::ErrorCode::Io, path, opened.error().message());
     }
-    auto library = dstd::make_shared<PluginLibrary>(handle);
+    auto library = dstd::make_shared<PluginLibrary>(std::move(*opened));
 
     using InfoFn = const dftu_plugin_info* (*)();
-    auto info_fn = reinterpret_cast<InfoFn>(
-        dlsym(handle, DFTRACER_UTILS_PLUGIN_INFO_SYMBOL));
+    const auto info_fn =
+        library->library().function<InfoFn>(DFTRACER_UTILS_PLUGIN_INFO_SYMBOL);
     if (!info_fn) {
         return common::make_error<
             "plugin '{}' exports no '{}' symbol; define it with "
@@ -366,12 +355,12 @@ dstd::Result<Plugins::Impl::Loaded> load_plugin(dstd::CStringView path,
 
     // A column that borrows a buffer of this plugin keeps its release callback
     // mapped until the column dies, which is often after this set is gone.
-    Dl_info image{};
-    if (dladdr(reinterpret_cast<const void*>(info_fn), &image) != 0)
-        track_plugin_library(image.dli_fbase, library);
+    if (const void* const base =
+            dstd::module_base(reinterpret_cast<const void*>(info_fn)))
+        track_plugin_library(base, library);
 
-    auto factory = reinterpret_cast<dftu_plugin_factory>(
-        dlsym(handle, DFTRACER_UTILS_PLUGIN_FACTORY_SYMBOL));
+    const auto factory = library->library().function<dftu_plugin_factory>(
+        DFTRACER_UTILS_PLUGIN_FACTORY_SYMBOL);
     if (!factory) {
         return common::make_error<"plugin '{}' exports no '{}' symbol">(
             common::ErrorCode::NotFound, path,

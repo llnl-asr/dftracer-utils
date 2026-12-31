@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -148,9 +149,9 @@ inline dftracer::utils::dstd::String read_stream_from(
 // `sink`; false when the inflater fails.
 template <class Sink>
 dftracer::utils::coro::CoroTask<bool> inflate_into(
-    dftracer::utils::trace::reader::internal::ReaderInflater& inf, int fd,
-    Sink& sink) {
-    off_t offset = 0;
+    dftracer::utils::trace::reader::internal::ReaderInflater& inf,
+    dftracer::utils::dstd::NativeHandle fd, Sink& sink) {
+    std::uint64_t offset = 0;
     auto initialize_result = co_await inf.initialize(fd, offset);
     if (!initialize_result.has_value()) co_return false;
     dftracer::utils::dstd::Vector<unsigned char> buf(1 << 20);

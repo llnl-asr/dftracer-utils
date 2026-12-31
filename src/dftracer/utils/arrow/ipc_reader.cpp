@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_mapping.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -21,10 +22,8 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow_ipc.h>
-#include <sys/mman.h>
 
 #include <atomic>
-#include <cerrno>
 #include <cstring>
 #include <utility>
 
@@ -55,28 +54,6 @@ ArrowBufferView view_at(const std::uint8_t* data, std::int64_t offset,
     view.data.as_uint8 = data + offset;
     view.size_bytes = size;
     return view;
-}
-
-/// A memory mapping that outlives the reader, shared with every frame the
-/// reader produced.
-dstd::SharedPtr<void> map_file(const dstd::File& file, std::size_t size,
-                               const std::uint8_t** out) {
-    void* mapped =
-        mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file.native_handle(), 0);
-    if (mapped == MAP_FAILED) return nullptr;
-    madvise(mapped, size, MADV_SEQUENTIAL);
-    *out = static_cast<const std::uint8_t*>(mapped);
-    struct Mapping {
-        void* data;
-        std::size_t size;
-    };
-    auto* owner = dstd::make_unique<Mapping>().release();
-    owner->data = mapped;
-    owner->size = size;
-    return dstd::adopt_shared_ptr(owner, [](Mapping* m) {
-        munmap(m->data, m->size);
-        dstd::UniquePtr<Mapping>(m).reset();
-    });
 }
 
 }  // namespace
@@ -308,13 +285,15 @@ dstd::Result<Reader> Reader::open(const dstd::Path& path) {
             common::ErrorCode::Parse, path.view());
 
     auto impl = dstd::make_unique<Impl>();
-    const std::uint8_t* data = nullptr;
-    auto mapping = map_file(*opened, static_cast<std::size_t>(*size), &data);
-    if (mapping == nullptr)
-        return common::make_error<"arrow ipc open '{}': mapping failed">(
-            common::ErrorCode::Io, path.view());
+    auto mapping =
+        dstd::FileMapping::open(*opened, static_cast<std::size_t>(*size));
+    if (!mapping)
+        return common::make_error<"arrow ipc open '{}': {}">(
+            common::ErrorCode::Io, path.view(), mapping.error().message());
+    const auto bytes = mapping->bytes();
     dstd::Result<void> error{};
-    if (!impl->start(data, static_cast<std::size_t>(*size), std::move(mapping),
+    if (!impl->start(bytes.data(), bytes.size(),
+                     dstd::make_shared<dstd::FileMapping>(std::move(*mapping)),
                      path.view(), &error))
         return error.error();
     return Reader{std::move(impl)};

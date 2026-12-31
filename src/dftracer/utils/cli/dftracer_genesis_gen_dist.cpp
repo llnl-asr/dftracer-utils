@@ -23,14 +23,13 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/memory/budget.h>
-#include <fcntl.h>
-#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -208,17 +207,6 @@ coro::CoroTask<void> group_feeder(coro::ChannelProducer<std::size_t> producer,
         const auto sent = co_await producer.send(i);
         if (!sent) break;
     }
-}
-
-// Peak resident memory of this process so far, in bytes.
-std::uint64_t peak_rss_bytes() {
-    struct rusage ru{};
-    ::getrusage(RUSAGE_SELF, &ru);
-#if defined(__APPLE__)
-    return static_cast<std::uint64_t>(ru.ru_maxrss);
-#else
-    return static_cast<std::uint64_t>(ru.ru_maxrss) * 1024;
-#endif
 }
 
 dstd::String clock_text(double seconds) {
@@ -421,7 +409,7 @@ class Progress {
             rate_of(std::max(0.0, sort_rate)).c_str(),
             count_of(walked, calls).c_str(),
             rate_of(std::max(0.0, walk_rate)).c_str(),
-            bytes_of(static_cast<double>(peak_rss_bytes()),
+            bytes_of(static_cast<double>(dstd::internal::peak_memory_bytes()),
                      static_cast<double>(budget_))
                 .c_str(),
             eta.c_str());

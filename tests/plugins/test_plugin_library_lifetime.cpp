@@ -15,7 +15,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/plugin_marker.h>
 #include <task_result.h>

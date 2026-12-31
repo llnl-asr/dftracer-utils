@@ -22,7 +22,6 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/failure_check.h>
 #include <plugins/nullable_ints.h>

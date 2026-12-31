@@ -20,7 +20,6 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/duql_trace.h>
 #include <plugins/failure_check.h>

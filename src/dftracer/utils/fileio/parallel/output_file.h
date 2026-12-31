@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_FILEIO_PARALLEL_OUTPUT_FILE_H
 
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 
 namespace dftracer::utils::fileio::parallel {
@@ -15,7 +16,7 @@ struct OutputFile {
 };
 
 /// `fd` is what the open of `path` gave; the caller keeps it.
-OutputFile make_output_file(dstd::Path path, int fd);
+OutputFile make_output_file(dstd::Path path, dstd::NativeHandle fd);
 
 /// Remove an output that a failed write leaves, when one of its paths still
 /// leads to that same file. A pipe or a device stays. Of a symbolic link the

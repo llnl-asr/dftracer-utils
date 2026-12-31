@@ -3,14 +3,16 @@
 #define DFTRACER_UTILS_PLUGINS_HOST_PLUGIN_LIBRARY_H
 
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/plugins/abi/plugin.h>
-#include <dlfcn.h>
+
+#include <utility>
 
 namespace dftracer::utils::plugins::host {
 
-/// A dlopen handle of a plugin library, and the plugin instance its factory
-/// made, closed when the last holder is gone: the plugin's own destroy runs
-/// first, then dlclose.
+/// An open plugin library, and the plugin instance its factory made, closed
+/// when the last holder is gone: the plugin's own destroy runs first, then the
+/// library closes.
 /// The host, never the plugin, takes a reference for every object it makes
 /// that keeps a plugin function pointer or `self` (a registered node,
 /// provider, index extension and the cursors they open), so the library stays
@@ -21,12 +23,12 @@ namespace dftracer::utils::plugins::host {
 /// global state in their own destroy.
 class PluginLibrary {
    public:
-    explicit PluginLibrary(void* handle) noexcept : handle_(handle) {}
+    explicit PluginLibrary(dstd::SharedLibrary library) noexcept
+        : library_(std::move(library)) {}
     PluginLibrary(const PluginLibrary&) = delete;
     PluginLibrary& operator=(const PluginLibrary&) = delete;
     ~PluginLibrary() {
         if (plugin_ && plugin_->destroy) plugin_->destroy(plugin_->self);
-        if (handle_) dlclose(handle_);
     }
 
     /// The checked copy of the plugin instance, owned by the library so it
@@ -39,10 +41,11 @@ class PluginLibrary {
 
     ::dftu_plugin* plugin() const noexcept { return plugin_; }
 
-    void* handle() const noexcept { return handle_; }
+    const dstd::SharedLibrary& library() const noexcept { return library_; }
 
    private:
-    void* handle_;
+    // First, so it closes last.
+    dstd::SharedLibrary library_;
     ::dftu_plugin* plugin_ = nullptr;
     dstd::UniquePtr<::dftu_plugin> plugin_storage_;
 };

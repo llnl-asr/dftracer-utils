@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/span.h>
@@ -15,7 +16,6 @@
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <sys/types.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -26,7 +26,7 @@
 namespace dftracer::utils::fileio::compress {
 
 /// The error of a read that gave `n` where the file has more bytes.
-inline dstd::Error read_failure(ssize_t n) {
+inline dstd::Error read_failure(std::int64_t n) {
     if (n == 0)
         return dstd::Error(common::ErrorCode::Io,
                            "the file got shorter while it was read");
@@ -43,7 +43,7 @@ inline dstd::Error read_failure(ssize_t n) {
 /// (InvalidArgument). Decoding starts at byte `start`, which must be a member
 /// start.
 inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
-    int fd, std::uint64_t file_size,
+    dstd::NativeHandle fd, std::uint64_t file_size,
     std::size_t stream_above = std::size_t{32} << 20,
     bool recover_truncated = true, std::uint64_t start = 0) {
     constexpr std::size_t READ_CHUNK = 1u << 20;
@@ -81,7 +81,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
         unsigned char trailer[4];
         const auto trailer_read = co_await dftracer::utils::runtime::io::pread(
             fd, trailer, sizeof trailer, file_size - sizeof trailer);
-        if (trailer_read == static_cast<ssize_t>(sizeof trailer)) {
+        if (trailer_read == static_cast<std::int64_t>(sizeof trailer)) {
             const std::size_t isize =
                 static_cast<std::size_t>(trailer[0]) |
                 static_cast<std::size_t>(trailer[1]) << 8 |
@@ -197,7 +197,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                 head = 0;
                 tail = held;
             }
-            const ssize_t n = co_await dftracer::utils::runtime::io::pread(
+            const std::int64_t n = co_await dftracer::utils::runtime::io::pread(
                 fd, comp.get() + tail, want, next_read);
             if (n <= 0) {
                 {
@@ -238,7 +238,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                     const std::size_t want =
                         static_cast<std::size_t>(std::min<std::uint64_t>(
                             READ_CHUNK, file_size - stream_read));
-                    const ssize_t n =
+                    const std::int64_t n =
                         co_await dftracer::utils::runtime::io::pread(
                             fd, in.get(), want, stream_read);
                     if (n <= 0) {

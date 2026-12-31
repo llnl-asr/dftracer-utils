@@ -334,7 +334,7 @@ duql::RangeAnswer range_answer(const TLookup& l, const LookupTable& table,
         case RangeRead::Mean:
             if (acc.count == 0) break;
             out.number = Number{
-                (ix.integral ? static_cast<double>(acc.isum) : acc.fsum) /
+                (ix.integral ? dstd::int128_cast<double>(acc.isum) : acc.fsum) /
                 static_cast<double>(acc.count)};
             break;
         case RangeRead::Min:

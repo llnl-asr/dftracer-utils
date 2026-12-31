@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
@@ -94,8 +95,9 @@ class ReaderInflater {
     /// Start reading from `file_offset` (0 = start of file). `expected_out`
     /// (0 = default) pre-sizes the decode buffer to a known uncompressed span.
     coro::CoroTask<dstd::Result<void>> initialize(
-        int fd, off_t& offset, std::uint64_t file_offset = 0,
-        int /*window_bits*/ = 0, std::size_t expected_out = 0) {
+        dstd::NativeHandle fd, std::uint64_t& offset,
+        std::uint64_t file_offset = 0, int /*window_bits*/ = 0,
+        std::size_t expected_out = 0) {
         reset();
         co_return co_await begin_at(fd, offset, file_offset, expected_out);
     }
@@ -105,7 +107,7 @@ class ReaderInflater {
     /// member.c_offset. A HEAD or RESTART piece starts a zlib stream there;
     /// `window` is the 32 KiB window of a RESTART piece.
     coro::CoroTask<dstd::Result<void>> seek_to_member(
-        int fd, off_t& offset,
+        dstd::NativeHandle fd, std::uint64_t& offset,
         const dftracer::utils::trace::index::gzip::GzipMemberRecord& member,
         dstd::StringView window, std::size_t expected_out = 0) {
         DFTRACER_UTILS_LOG_DEBUG(
@@ -159,7 +161,8 @@ class ReaderInflater {
 
     /// Fill up to `len` uncompressed bytes into `buf`. `bytes_out` is the
     /// amount produced; 0 means end of stream.
-    coro::CoroTask<dstd::Result<void>> read(int fd, off_t& offset,
+    coro::CoroTask<dstd::Result<void>> read(dstd::NativeHandle fd,
+                                            std::uint64_t& offset,
                                             unsigned char* buf, std::size_t len,
                                             std::size_t& bytes_out) {
         bytes_out = 0;
@@ -180,7 +183,8 @@ class ReaderInflater {
 
     /// Discard `bytes_to_skip` uncompressed bytes. A skip past the end stops
     /// there, and the next @ref read gives no bytes.
-    coro::CoroTask<dstd::Result<void>> skip_bytes(int fd, off_t& offset,
+    coro::CoroTask<dstd::Result<void>> skip_bytes(dstd::NativeHandle fd,
+                                                  std::uint64_t& offset,
                                                   std::size_t bytes_to_skip) {
         while (bytes_to_skip > 0) {
             if (member_pos_ >= member_size_) {
@@ -236,7 +240,8 @@ class ReaderInflater {
                            "gzip decode failed");
     }
 
-    coro::CoroTask<dstd::Result<void>> begin_at(int fd, off_t& offset,
+    coro::CoroTask<dstd::Result<void>> begin_at(dstd::NativeHandle fd,
+                                                std::uint64_t& offset,
                                                 std::uint64_t file_offset,
                                                 std::size_t expected_out = 0,
                                                 std::uint64_t first_out = 0) {
@@ -246,7 +251,7 @@ class ReaderInflater {
         if (file_end_ > 0) file_size_ = std::min(file_size_, file_end_);
         comp_off_ = file_offset;
         next_read_ = file_offset;
-        offset = static_cast<off_t>(file_offset);
+        offset = file_offset;
         // Pre-size so the first member does not grow the buffer by doubling:
         // to the size of that member when the index gave it, else to the known
         // span. A span past the member has more members, of unknown sizes.
@@ -263,7 +268,8 @@ class ReaderInflater {
     }
 
     /// Decode until a member gives text. False at the end of the file.
-    coro::CoroTask<dstd::Result<bool>> next_text(int fd, off_t& offset) {
+    coro::CoroTask<dstd::Result<bool>> next_text(dstd::NativeHandle fd,
+                                                 std::uint64_t& offset) {
         while (!exhausted_) {
             auto decoded = co_await decode_next_member(fd, offset);
             if (!decoded.has_value()) co_return decoded.error();
@@ -293,8 +299,8 @@ class ReaderInflater {
     /// member_owned_. Bytes after the last newline are held back until more
     /// output or the end of the stream arrives, so a cut file yields only
     /// complete lines.
-    coro::CoroTask<dstd::Result<void>> decode_next_stream(int fd,
-                                                          off_t& offset) {
+    coro::CoroTask<dstd::Result<void>> decode_next_stream(
+        dstd::NativeHandle fd, std::uint64_t& offset) {
         member_size_ = 0;
         member_pos_ = 0;
         member_data_ = nullptr;
@@ -316,8 +322,9 @@ class ReaderInflater {
                 const std::size_t want = static_cast<std::size_t>(
                     std::min<std::uint64_t>(READ_CHUNK, end - next_read_));
                 if (comp_.size() < want) comp_.resize(want);
-                const ssize_t n = co_await dftracer::utils::runtime::io::pread(
-                    fd, comp_.data(), want, next_read_);
+                const std::int64_t n =
+                    co_await dftracer::utils::runtime::io::pread(
+                        fd, comp_.data(), want, next_read_);
                 if (n <= 0) {
                     // The next call goes on from the text held so far.
                     tail_.assign(member_owned_.begin(),
@@ -403,7 +410,7 @@ class ReaderInflater {
             comp_.clear();
             next_read_ = comp_off_;
         }
-        offset = static_cast<off_t>(comp_off_);
+        offset = comp_off_;
         member_data_ = member_owned_.data();
         member_size_ = filled;
         if (filled == 0 && ended && comp_off_ < file_size_) {
@@ -412,8 +419,8 @@ class ReaderInflater {
         co_return dstd::Result<void>{};
     }
 
-    coro::CoroTask<dstd::Result<void>> decode_next_member(int fd,
-                                                          off_t& offset) {
+    coro::CoroTask<dstd::Result<void>> decode_next_member(
+        dstd::NativeHandle fd, std::uint64_t& offset) {
         if (failed_) co_return damaged();
         if (stream_open_) co_return co_await decode_next_stream(fd, offset);
         if (hinted_ && std::binary_search(big_heads_.begin(), big_heads_.end(),
@@ -446,7 +453,7 @@ class ReaderInflater {
     /// Fetch the member at comp_off_ through the cache (one decode shared
     /// across concurrent readers) and point the read window at it.
     coro::CoroTask<dstd::Result<void>> decode_next_member_cached(
-        int fd, off_t& offset) {
+        dstd::NativeHandle fd, std::uint64_t& offset) {
         member_size_ = 0;
         member_pos_ = 0;
         member_data_ = nullptr;
@@ -483,15 +490,15 @@ class ReaderInflater {
         member_data_ = member_shared_->data.data();
         member_size_ = member_shared_->data.size();
         comp_off_ += member_shared_->compressed_size;
-        offset = static_cast<off_t>(comp_off_);
+        offset = comp_off_;
         if (!member_shared_->is_hole) co_return dstd::Result<void>{};
         co_return note_zeros(member_shared_->compressed_size);
     }
 
     /// Decode the member at comp_off_ into the reused local buffer, or leave
     /// member_size_ == 0 at a clean end of file.
-    coro::CoroTask<dstd::Result<void>> decode_next_member_local(int fd,
-                                                                off_t& offset) {
+    coro::CoroTask<dstd::Result<void>> decode_next_member_local(
+        dstd::NativeHandle fd, std::uint64_t& offset) {
         member_size_ = 0;
         member_pos_ = 0;
         member_data_ = nullptr;
@@ -531,7 +538,7 @@ class ReaderInflater {
                 member_size_ = *keep;
                 comp_off_ = file_size_;
                 comp_.clear();
-                offset = static_cast<off_t>(comp_off_);
+                offset = comp_off_;
                 co_return dstd::Result<void>{};
             }
             // Each retry decodes the member from its start, so the buffered
@@ -566,15 +573,16 @@ class ReaderInflater {
     /// Append at most `step` bytes of the file at `next_read` to `comp`.
     template <class In>
     static coro::CoroTask<dstd::Result<void>> read_more(
-        int fd, In& comp, std::uint64_t& next_read, std::uint64_t step,
-        std::uint64_t file_size) {
+        dstd::NativeHandle fd, In& comp, std::uint64_t& next_read,
+        std::uint64_t step, std::uint64_t file_size) {
         const std::size_t want = static_cast<std::size_t>(
             std::min<std::uint64_t>(step, file_size - next_read));
         const std::size_t old = comp.size();
         comp.resize(old + want);
-        const ssize_t n = co_await dftracer::utils::runtime::io::pread(
+        const std::int64_t n = co_await dftracer::utils::runtime::io::pread(
             fd, comp.data() + old, want, next_read);
-        comp.resize(old + static_cast<std::size_t>(std::max<ssize_t>(n, 0)));
+        comp.resize(old +
+                    static_cast<std::size_t>(std::max<std::int64_t>(n, 0)));
         if (n <= 0) co_return fileio::compress::read_failure(n);
         next_read += static_cast<std::uint64_t>(n);
         co_return dstd::Result<void>{};
@@ -589,12 +597,12 @@ class ReaderInflater {
     }
 
     /// Moves comp_off_ past the first `bytes` of comp_, which leave it.
-    void take_input(off_t& offset, std::size_t bytes) {
+    void take_input(std::uint64_t& offset, std::size_t bytes) {
         comp_off_ += bytes;
         const std::size_t rest = comp_.size() - bytes;
         std::memmove(comp_.data(), comp_.data() + bytes, rest);
         comp_.resize(rest);
-        offset = static_cast<off_t>(comp_off_);
+        offset = comp_off_;
     }
 
     /// Decode the single gzip member starting at `off`, returning its bytes
@@ -603,8 +611,8 @@ class ReaderInflater {
     /// Self-contained (own decompressor and buffers) so it is safe to run as a
     /// cache producer independent of any reader's state.
     static coro::CoroTask<dstd::Result<dstd::Optional<DecodedMember>>>
-    decode_member_at(int fd, std::uint64_t off, std::uint64_t file_size,
-                     std::size_t max_out) {
+    decode_member_at(dstd::NativeHandle fd, std::uint64_t off,
+                     std::uint64_t file_size, std::size_t max_out) {
         using Decoded = dstd::Optional<DecodedMember>;
         fileio::compress::GzipMemberDecompressor dec;
         dstd::Vector<unsigned char> comp;

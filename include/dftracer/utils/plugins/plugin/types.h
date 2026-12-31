@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/plugin_frame.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
@@ -83,7 +84,7 @@ class Owned {
     }
 
    private:
-    [[no_unique_address]] Free free_{};
+    DFTRACER_UTILS_NO_UNIQUE_ADDRESS Free free_{};
     T* p_ = nullptr;
 };
 

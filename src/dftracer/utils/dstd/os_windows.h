@@ -30,7 +30,8 @@ inline NativeHandle from_system(HANDLE handle) noexcept {
 /// The errno value closest to the GetLastError code @p error.
 int errno_from_windows(DWORD error) noexcept;
 
-/// An error with the condition of @p error, its text and its number.
+/// An error with the condition of @p error, its text and its number. Also sets
+/// what GetLastError gives, as some calls that fail do not.
 Error windows_error(DWORD error, StringView first, StringView second = {});
 
 /// What is known of the open @p handle. A symlink or junction shows as itself
@@ -47,6 +48,10 @@ DWORD widen(StringView text, Vector<wchar_t>& out);
 
 /// The UTF-8 text of @p size units of UTF-16.
 String narrow(const wchar_t* text, std::size_t size);
+
+/// The file of @p module, or of the program when it is null. Empty when it is
+/// not known.
+String module_file(HMODULE module);
 
 /// A UTF-8 path as the wide calls need it. Short paths stay on the stack. A
 /// path near the old limit of 260 characters gets the prefix that lifts it.
@@ -89,6 +94,12 @@ DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
 /// name is gone at once where the file system can do that, also while others
 /// have the file open. Returns 0 or a GetLastError code.
 DWORD remove_open(HANDLE entry) noexcept;
+
+/// Removes the entry at @p path when it is an empty directory, or with
+/// @p wants_directory false when it is none. A link counts as none and is not
+/// followed. Returns 0 or a GetLastError code: ERROR_DIRECTORY or
+/// ERROR_DIRECTORY_NOT_SUPPORTED for an entry of the other kind.
+DWORD remove_entry(StringView path, bool wants_directory);
 
 /// Renames the entry that @p entry holds open, which needs DELETE access, to
 /// @p name in the directory @p root, or to the path @p name when @p root is

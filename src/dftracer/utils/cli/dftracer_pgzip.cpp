@@ -16,8 +16,6 @@
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/io/ops.h>
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>

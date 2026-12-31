@@ -867,7 +867,7 @@ DiffOut<T> exact_diff(T c, T o) {
     else if constexpr (sizeof(T) < 8)
         return static_cast<R>(std::int64_t{c} - std::int64_t{o});
     else
-        return static_cast<R>(dstd::int128_t(c) - dstd::int128_t(o));
+        return dstd::int128_cast<R>(dstd::int128_t(c) - dstd::int128_t(o));
 }
 
 template <class T>

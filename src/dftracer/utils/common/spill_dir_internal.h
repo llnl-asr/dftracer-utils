@@ -10,9 +10,9 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cstdint>
@@ -128,7 +128,7 @@ struct SpillFolder {
     /// Made by us in the working directory, so ours to remove, in the process
     /// that saw it first.
     std::atomic<bool> is_ours{false};
-    const pid_t maker = ::getpid();
+    const std::uint64_t maker = dstd::internal::process_id();
     std::atomic<bool> is_over_quota{false};
     /// The bytes charged to it.
     std::atomic<std::uint64_t> held{0};
@@ -160,15 +160,17 @@ class ScopedSpillSubdir {
     const dstd::Path& path() const noexcept { return path_; }
 
     /// False in a forked child, whose parent removes what is in the directory.
-    bool is_maker() const noexcept { return maker_ == ::getpid(); }
+    bool is_maker() const noexcept {
+        return maker_ == dstd::internal::process_id();
+    }
 
    private:
     explicit ScopedSpillSubdir(dstd::Path path)
-        : path_(std::move(path)), maker_(::getpid()) {}
+        : path_(std::move(path)), maker_(dstd::internal::process_id()) {}
     void remove() noexcept;
 
     dstd::Path path_;
-    pid_t maker_;
+    std::uint64_t maker_;
 };
 
 namespace detail {
@@ -198,12 +200,6 @@ dstd::Result<dstd::SharedPtr<ScopedSpillSubdir>> private_dir(
 /// Lets the next private_dir() of `root` make a new one, since something
 /// removed the one there.
 void forget_private_dir(dstd::PathView root);
-
-/// The name of this host, as the system says it.
-dstd::String host_name();
-
-/// What the kernel calls this start of the host, empty when it does not tell.
-dstd::String boot_id();
 
 /// The pid namespace that the ids of this process belong to, empty where the
 /// system has one alone. Nothing when it cannot be read, and then no pid of

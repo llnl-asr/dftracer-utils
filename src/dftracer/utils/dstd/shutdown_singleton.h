@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 #define DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/no_destructor.h>
-#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/memory/detail/manager.h>

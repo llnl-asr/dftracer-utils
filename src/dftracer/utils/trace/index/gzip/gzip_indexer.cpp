@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
@@ -35,8 +36,6 @@
 #include <dftracer/utils/trace/index/store/error.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -164,7 +163,7 @@ struct ReadBuf {
     }
 };
 
-static dstd::Error read_failure(dstd::PathView path, ssize_t got) {
+static dstd::Error read_failure(dstd::PathView path, std::int64_t got) {
     if (got == 0)
         return dstd::Error::from_format<"{} got shorter while it was read">(
             common::ErrorCode::Io, path);
@@ -180,15 +179,15 @@ static dstd::Error damaged_error(dstd::PathView path, std::uint64_t offset,
 
 // Appends up to `want` bytes, of those the file has after the held bytes.
 static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_more(
-    int fd, dstd::PathView path, ReadBuf& in, std::uint64_t file_size,
-    std::size_t want) {
+    dstd::NativeHandle fd, dstd::PathView path, ReadBuf& in,
+    std::uint64_t file_size, std::size_t want) {
     const std::uint64_t at = in.end_off();
     want =
         static_cast<std::size_t>(std::min<std::uint64_t>(want, file_size - at));
     in.compact();
     const std::size_t old = in.data.size();
     in.data.resize(old + want);
-    const ssize_t n = co_await dftracer::utils::runtime::io::pread(
+    const std::int64_t n = co_await dftracer::utils::runtime::io::pread(
         fd, in.data.data() + old, want, at);
     if (n <= 0) {
         in.data.resize(old);
@@ -213,8 +212,9 @@ constexpr std::size_t PAST_END_LAST_STEP = std::size_t{64} << 10;
 // Peak memory is one member.
 static dftracer::utils::coro::CoroTask<
     dstd::Result<dstd::Optional<std::uint64_t>>>
-decode_member_at(int fd, dstd::PathView path, std::uint64_t c_off,
-                 std::uint64_t file_size, std::uint64_t read_limit,
+decode_member_at(dstd::NativeHandle fd, dstd::PathView path,
+                 std::uint64_t c_off, std::uint64_t file_size,
+                 std::uint64_t read_limit,
                  const fileio::compress::GzipMemberDecompressor& dec,
                  Bytes& out, ReadBuf& in, std::size_t& out_size,
                  bool& truncated, std::size_t max_out,
@@ -308,8 +308,8 @@ constexpr std::uint64_t MAX_ZERO_GAP = 32;
 // Not every real member start is a candidate (the scanner rejects some
 // writers' headers), so only zeros are skipped.
 static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
-    int fd, dstd::Span<const GzipMember> candidates, std::uint64_t end,
-    std::uint64_t range_c_end) {
+    dstd::NativeHandle fd, dstd::Span<const GzipMember> candidates,
+    std::uint64_t end, std::uint64_t range_c_end) {
     if (end >= range_c_end) co_return end;
     const auto it = std::lower_bound(
         candidates.begin(), candidates.end(), end,
@@ -320,9 +320,9 @@ static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
     if (to == end || to - end > MAX_ZERO_GAP) co_return end;
     unsigned char gap[MAX_ZERO_GAP];
     const std::size_t len = static_cast<std::size_t>(to - end);
-    const ssize_t n =
+    const std::int64_t n =
         co_await dftracer::utils::runtime::io::pread(fd, gap, len, end);
-    if (n != static_cast<ssize_t>(len)) co_return end;
+    if (n != static_cast<std::int64_t>(len)) co_return end;
     for (std::size_t i = 0; i < len; ++i)
         if (gap[i] != 0) co_return end;
     co_return to;
@@ -334,7 +334,8 @@ static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
 // bytes come from `in` when it holds them, and a short read stands in when it
 // does not.
 static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
-    int fd, ReadBuf& in, std::uint64_t file_size, std::uint64_t end) {
+    dstd::NativeHandle fd, ReadBuf& in, std::uint64_t file_size,
+    std::uint64_t end) {
     if (end >= file_size) co_return end;
     in.seek(end);
     unsigned char peek[MAX_ZERO_GAP + GZIP_MAGIC.size()];
@@ -344,9 +345,9 @@ static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
         if (n > 0 && p[0] != 0) co_return end;
         n = static_cast<std::size_t>(
             std::min<std::uint64_t>(sizeof peek, file_size - end));
-        const ssize_t got =
+        const std::int64_t got =
             co_await dftracer::utils::runtime::io::pread(fd, peek, n, end);
-        if (got != static_cast<ssize_t>(n)) co_return end;
+        if (got != static_cast<std::int64_t>(n)) co_return end;
         p = peek;
     }
     std::size_t zeros = 0;
@@ -360,7 +361,7 @@ static dftracer::utils::coro::CoroTask<std::uint64_t> next_member_start(
 }
 
 static dftracer::utils::coro::CoroTask<std::uint64_t> following_member_start(
-    int fd, ReadBuf& in, std::uint64_t file_size,
+    dstd::NativeHandle fd, ReadBuf& in, std::uint64_t file_size,
     const dstd::Span<const GzipMember>* candidates, std::uint64_t range_c_end,
     std::uint64_t end) {
     if (candidates != nullptr)
@@ -438,8 +439,8 @@ static InflateBuffer take_text(InflateBuffer& buf, std::size_t start,
 // cannot be read or are no gzip member. The input starts with the bytes `in`
 // holds at `c_off`, and `in` holds what follows the member on return.
 static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
-    int fd, dstd::PathView path, std::uint64_t c_off, std::uint64_t file_size,
-    std::uint64_t read_limit, std::uint64_t ckpt_size,
+    dstd::NativeHandle fd, dstd::PathView path, std::uint64_t c_off,
+    std::uint64_t file_size, std::uint64_t read_limit, std::uint64_t ckpt_size,
     const dstd::Span<const GzipMember>* candidates, std::uint64_t range_c_end,
     bool strip_leading_partial, bool ship_bytes, InflateBuffers& buffers,
     Outbox& producer, ReadBuf& in, std::uint64_t& in_bytes, bool& stop) {
@@ -624,14 +625,15 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
 // The first byte that is not zero from `from` on, or `to`. Zeros between
 // members are padding, or what a parallel writer has not written yet.
 static dftracer::utils::coro::CoroTask<dstd::Result<std::uint64_t>> skip_zeros(
-    int fd, dstd::PathView path, std::uint64_t from, std::uint64_t to) {
+    dstd::NativeHandle fd, dstd::PathView path, std::uint64_t from,
+    std::uint64_t to) {
     constexpr std::size_t BLOCK = std::size_t{64} << 10;
     Bytes block;
     std::uint64_t at = from;
     while (at < to) {
         block.resize(
             static_cast<std::size_t>(std::min<std::uint64_t>(BLOCK, to - at)));
-        const ssize_t n = co_await dftracer::utils::runtime::io::pread(
+        const std::int64_t n = co_await dftracer::utils::runtime::io::pread(
             fd, block.data(), block.size(), at);
         if (n <= 0) co_return read_failure(path, n);
         const std::size_t zeros =
@@ -648,8 +650,9 @@ static dftracer::utils::coro::CoroTask<dstd::Result<std::uint64_t>> skip_zeros(
 // read them again. Nullopt when there is none.
 static dftracer::utils::coro::CoroTask<
     dstd::Result<dstd::Optional<std::uint64_t>>>
-find_range_start(int fd, dstd::PathView path, std::uint64_t file_size,
-                 std::uint64_t from, std::uint64_t limit, ReadBuf& in) {
+find_range_start(dstd::NativeHandle fd, dstd::PathView path,
+                 std::uint64_t file_size, std::uint64_t from,
+                 std::uint64_t limit, ReadBuf& in) {
     constexpr std::size_t SEARCH_WINDOW = std::size_t{1} << 20;
     constexpr std::size_t HEADER_BYTES = 10;
     in.data.clear();
@@ -703,7 +706,7 @@ find_range_start(int fd, dstd::PathView path, std::uint64_t file_size,
 // when there is none it ends the range with no message. Bytes that are neither
 // members nor zeros between them are an error, which the caller sends.
 static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
-    int fd, dstd::PathView path, std::uint64_t file_size,
+    dstd::NativeHandle fd, dstd::PathView path, std::uint64_t file_size,
     std::uint64_t range_c_start, std::uint64_t range_c_end,
     std::uint64_t search_to, std::uint64_t ckpt_size,
     const dstd::Span<const GzipMember>* candidates, bool strip_leading_partial,
@@ -902,7 +905,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
 // Reads a range and ends its channel, after the error when there is one: only
 // the dispatcher knows if the range started at a real member.
 static dftracer::utils::coro::CoroTask<void> parallel_worker(
-    int fd, dstd::PathView path, std::uint64_t file_size,
+    dstd::NativeHandle fd, dstd::PathView path, std::uint64_t file_size,
     std::uint64_t range_c_start, std::uint64_t range_c_end,
     std::uint64_t search_to, std::uint64_t ckpt_size,
     const dstd::Span<const GzipMember>* candidates, bool strip_leading_partial,
@@ -1021,7 +1024,7 @@ struct InflatePlan {
     InflatePlan(const InflateCut& made, std::size_t workers)
         : InflatePlan(made, workers, std::min(workers + 2, made.count())) {}
 
-    int fd = -1;
+    dstd::NativeHandle fd = dstd::INVALID_HANDLE;
     dstd::PathView path;
     std::uint64_t file_size = 0;
     std::uint64_t ckpt_size = 0;
@@ -1577,7 +1580,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
         recorded_end < plan->file_size) {
         // The cut member can have no record that shows the zeros before it.
         unsigned char first = 0;
-        const ssize_t got =
+        const std::int64_t got =
             co_await runtime::io::pread(plan->fd, &first, 1, recorded_end);
         if (got <= 0) co_return read_failure(plan->path, got);
         if (first == 0) log.note_hole();
@@ -1587,15 +1590,13 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
 }
 
 static dftracer::utils::coro::CoroTask<dstd::Result<bool>>
-process_chunks_parallel(int fd, dstd::PathView path, const InflateCut& cut,
-                        std::uint64_t file_size, std::uint64_t ckpt_size,
-                        std::size_t ways, std::uint64_t member_idx_base,
-                        bool strip_slice_leading_partial,
-                        std::uint64_t& total_lines,
-                        std::uint64_t& total_uc_size, MemberLog& log,
-                        const CheckpointIndexer::VisitorList& visitors,
-                        bool& truncated, std::uint64_t& recovered_bytes,
-                        bool& has_open_line) {
+process_chunks_parallel(
+    dstd::NativeHandle fd, dstd::PathView path, const InflateCut& cut,
+    std::uint64_t file_size, std::uint64_t ckpt_size, std::size_t ways,
+    std::uint64_t member_idx_base, bool strip_slice_leading_partial,
+    std::uint64_t& total_lines, std::uint64_t& total_uc_size, MemberLog& log,
+    const CheckpointIndexer::VisitorList& visitors, bool& truncated,
+    std::uint64_t& recovered_bytes, bool& has_open_line) {
     // Fanning out past the thread count only adds channel and scheduling
     // overhead; on a single-threaded drive (coro::RunLoop, the no-executor
     // .get() path) it collapses to one worker.
@@ -1636,7 +1637,7 @@ process_chunks_parallel(int fd, dstd::PathView path, const InflateCut& cut,
 }
 
 static dftracer::utils::coro::CoroTask<dstd::Result<bool>> process_chunks(
-    int fd, dstd::PathView path, const GzipMemberSlice* slice,
+    dstd::NativeHandle fd, dstd::PathView path, const GzipMemberSlice* slice,
     std::uint64_t ckpt_size, std::size_t ways, std::uint64_t& total_lines,
     std::uint64_t& total_uc_size, MemberLog& log,
     const CheckpointIndexer::VisitorList& visitors, bool& truncated,
@@ -1715,7 +1716,7 @@ build_gzip_index_artifacts(dstd::PathView gz_path, std::uint64_t ckpt_size,
 }
 
 dftracer::utils::coro::CoroTask<dstd::Result<GzipBuildArtifacts>>
-build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
+build_gzip_index_artifacts(dstd::NativeHandle fd, dstd::PathView gz_path,
                            std::uint64_t ckpt_size,
                            const CheckpointIndexer::VisitorList& visitors,
                            coro::Scope* scope, const GzipMemberSlice* slice,
@@ -1755,7 +1756,8 @@ build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
         if (slice != nullptr || !is_refused(processed.error()))
             co_return processed.error();
         unsigned char magic[2] = {0, 0};
-        const ssize_t magic_read = co_await runtime::io::pread(fd, magic, 2, 0);
+        const std::int64_t magic_read =
+            co_await runtime::io::pread(fd, magic, 2, 0);
         const bool is_gzip =
             magic_read == 2 && magic[0] == 0x1F && magic[1] == 0x8B;
         // A file that opens with zeros lacks its first part.

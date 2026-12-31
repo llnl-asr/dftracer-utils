@@ -162,6 +162,8 @@ int errno_from_windows(DWORD error) noexcept {
             return ENOSPC;
         case ERROR_FILE_TOO_LARGE:
             return EFBIG;
+        case ERROR_SEEK_ON_DEVICE:
+            return ESPIPE;
         case ERROR_TOO_MANY_OPEN_FILES:
             return EMFILE;
         case ERROR_NOT_ENOUGH_MEMORY:
@@ -187,7 +189,83 @@ int errno_from_windows(DWORD error) noexcept {
             return ECANCELED;
         case ERROR_SEM_TIMEOUT:
         case WAIT_TIMEOUT:
+        case WSAETIMEDOUT:
             return ETIMEDOUT;
+        // A socket that is closed gives it too, and Unix has EBADF for that.
+        case WSAENOTSOCK:
+        case WSAEBADF:
+            return EBADF;
+        case WSAEINTR:
+            return EINTR;
+        case WSAEACCES:
+            return EACCES;
+        case WSAEFAULT:
+            return EFAULT;
+        case WSAEINVAL:
+            return EINVAL;
+        case WSAEMFILE:
+            return EMFILE;
+        case WSAEWOULDBLOCK:
+            return EAGAIN;
+        case WSAEINPROGRESS:
+            return EINPROGRESS;
+        case WSAEALREADY:
+            return EALREADY;
+        case WSAEDESTADDRREQ:
+            return EDESTADDRREQ;
+        case WSAEMSGSIZE:
+        case ERROR_MORE_DATA:
+            return EMSGSIZE;
+        case WSAEPROTOTYPE:
+            return EPROTOTYPE;
+        case WSAENOPROTOOPT:
+            return ENOPROTOOPT;
+        case WSAEPROTONOSUPPORT:
+        case WSAESOCKTNOSUPPORT:
+            return EPROTONOSUPPORT;
+        case WSAEOPNOTSUPP:
+            return EOPNOTSUPP;
+        case WSAEAFNOSUPPORT:
+        case WSAEPFNOSUPPORT:
+            return EAFNOSUPPORT;
+        case WSAEADDRINUSE:
+        case ERROR_ADDRESS_ALREADY_ASSOCIATED:
+            return EADDRINUSE;
+        case WSAEADDRNOTAVAIL:
+            return EADDRNOTAVAIL;
+        case WSAENETDOWN:
+        case WSASYSNOTREADY:
+            return ENETDOWN;
+        case WSAENETUNREACH:
+        case ERROR_NETWORK_UNREACHABLE:
+            return ENETUNREACH;
+        case WSAEHOSTUNREACH:
+        case WSAEHOSTDOWN:
+        case ERROR_HOST_UNREACHABLE:
+            return EHOSTUNREACH;
+        case WSAENETRESET:
+            return ENETRESET;
+        case WSAECONNABORTED:
+        case ERROR_CONNECTION_ABORTED:
+            return ECONNABORTED;
+        case WSAECONNRESET:
+        case ERROR_NETNAME_DELETED:
+            return ECONNRESET;
+        case WSAECONNREFUSED:
+        case ERROR_CONNECTION_REFUSED:
+        case ERROR_PORT_UNREACHABLE:
+            return ECONNREFUSED;
+        case WSAENOBUFS:
+            return ENOBUFS;
+        case WSAEISCONN:
+        case ERROR_CONNECTION_ACTIVE:
+            return EISCONN;
+        case WSAENOTCONN:
+        case ERROR_CONNECTION_INVALID:
+            return ENOTCONN;
+        case WSAESHUTDOWN:
+        case ERROR_GRACEFUL_DISCONNECT:
+            return EPIPE;
         default:
             return EIO;
     }
@@ -197,6 +275,7 @@ Error windows_error(DWORD error, StringView first, StringView second) {
     const int number = errno_from_windows(error);
     const String text = make_message(
         first, second, fmt<"{} (Windows error {})">(errno_text(number), error));
+    ::SetLastError(error);
     // The C runtime has no errno for these, or shares one with other errors.
     switch (error) {
         case ERROR_DISK_QUOTA_EXCEEDED:
@@ -252,6 +331,18 @@ String narrow(const wchar_t* text, std::size_t size) {
                         static_cast<int>(out.size()), nullptr, nullptr);
     out.resize(static_cast<std::size_t>(bytes));
     return out;
+}
+
+String module_file(HMODULE module) {
+    Vector<wchar_t> name(MAX_PATH);
+    for (;;) {
+        const DWORD size = ::GetModuleFileNameW(
+            module, name.data(), static_cast<DWORD>(name.size()));
+        if (size == 0) return {};
+        // A name that is cut fills the buffer.
+        if (size < name.size()) return narrow(name.data(), size);
+        name.resize(name.size() * 2);
+    }
 }
 
 WidePath::WidePath(StringView path) {
@@ -348,6 +439,33 @@ DWORD remove_open(HANDLE entry) noexcept {
                                         &when_closed, sizeof(when_closed))
                ? 0
                : ::GetLastError();
+}
+
+DWORD remove_entry(StringView path, bool wants_directory) {
+    const WidePath name(path);
+    if (name.error() != 0) return name.error();
+    HANDLE entry = ::CreateFileW(
+        name.c_str(), DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL, nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (entry == INVALID_HANDLE_VALUE) return ::GetLastError();
+    DWORD error = 0;
+    FILE_ATTRIBUTE_TAG_INFO info;
+    if (!::GetFileInformationByHandleEx(entry, FileAttributeTagInfo, &info,
+                                        sizeof(info))) {
+        error = ::GetLastError();
+    } else {
+        const bool is_directory =
+            kind_of(info.FileAttributes, info.ReparseTag) ==
+            fs::FileKind::Directory;
+        if (is_directory == wants_directory)
+            error = remove_open(entry);
+        else
+            error =
+                is_directory ? ERROR_DIRECTORY_NOT_SUPPORTED : ERROR_DIRECTORY;
+    }
+    (void)::CloseHandle(entry);
+    return error;
 }
 
 DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace) {
@@ -454,6 +572,29 @@ void write_backtrace(int fd) noexcept {
     }
 }
 
+Path large_temp_directory() { return fs::temp_directory(); }
+
+Expected<void, Error> check_can_add_files(CStringView dir) {
+    const WidePath name(dir);
+    DWORD error = name.error();
+    if (error == 0) {
+        // Only an open asks the access rules of the folder.
+        const HANDLE opened = ::CreateFileW(
+            name.c_str(), FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, SHARE_ALL,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (opened != INVALID_HANDLE_VALUE) {
+            (void)::CloseHandle(opened);
+            return {};
+        }
+        error = ::GetLastError();
+    }
+    return Unexpected(windows_error(error, {}));
+}
+
+int remove_empty_directory(CStringView path) noexcept {
+    return errno_from_windows(remove_entry(path, /*wants_directory=*/true));
+}
+
 bool has_offsets(NativeHandle file) noexcept {
     return ::GetFileType(to_system(file)) == FILE_TYPE_DISK;
 }
@@ -473,8 +614,6 @@ std::tm local_time(std::time_t time) noexcept {
     (void)::localtime_s(&out, &time);
     return out;
 }
-
-void on_fork(StringView, void (*)(), void (*)(), void (*)()) noexcept {}
 
 String errno_text(int error) {
     char buffer[256] = {};

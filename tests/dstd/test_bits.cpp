@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 using namespace dftracer::utils;
 
@@ -67,6 +69,100 @@ TEST_CASE("sums, products and differences stop at the ends of the type") {
     CHECK(dstd::bits::mul_sat(MOST, std::uint64_t{2}) == MOST);
     CHECK(dstd::bits::sub_sat(std::uint64_t{1}, MOST) == 0);
     CHECK(dstd::bits::sub_sat(MOST, std::uint64_t{1}) == MOST - 1);
+}
+
+TEST_CASE("the position of a bit is right, also for zero") {
+    CHECK(dstd::bits::clz_u64(0) == 64);
+    CHECK(dstd::bits::ctz_u64(0) == 64);
+    CHECK(dstd::bits::ctz_u32(0) == 32);
+    CHECK(dstd::bits::ilog2_u64(0) == 0);
+    CHECK(dstd::bits::bit_width_u64(0) == 0);
+    CHECK(dftu_clz_u64(0) == 64);
+    CHECK(dftu_ctz_u64(0) == 64);
+    CHECK(dftu_ilog2_u64(0) == 0);
+    CHECK(dftu_bit_width_u64(0) == 0);
+    CHECK(dftu_ceil_pow2_u64(0) == 1);
+    CHECK(dftu_floor_pow2_u64(0) == 0);
+    for (int i = 0; i < 64; ++i) {
+        const std::uint64_t one = std::uint64_t{1} << i;
+        CHECK(dstd::bits::clz_u64(one | 1) == 63 - i);
+        CHECK(dstd::bits::ctz_u64(one | std::uint64_t{1} << 63) == i);
+        CHECK(dstd::bits::ilog2_u64(one | 1) == i);
+        CHECK(dstd::bits::bit_width_u64(one | 1) == i + 1);
+        CHECK(dftu_clz_u64(one | 1) == 63 - i);
+        CHECK(dftu_ctz_u64(one | std::uint64_t{1} << 63) == i);
+        CHECK(dftu_ilog2_u64(one | 1) == i);
+        CHECK(dftu_bit_width_u64(one | 1) == i + 1);
+        CHECK(dftu_ceil_pow2_u64(one) == one);
+        if (i > 0) CHECK(dftu_ceil_pow2_u64(one + 1) == one << 1);
+        CHECK(dftu_floor_pow2_u64(one | 1) == one);
+        if (i < 32)
+            CHECK(dstd::bits::ctz_u32(static_cast<std::uint32_t>(one)) == i);
+    }
+}
+
+TEST_CASE_TEMPLATE("sums, differences and products tell when they do not fit",
+                   T, std::int32_t, std::uint32_t, std::int64_t,
+                   std::uint64_t) {
+    constexpr T MAX = std::numeric_limits<T>::max();
+    constexpr T MIN = std::numeric_limits<T>::min();
+    constexpr T HALF = MAX / 2;
+    constexpr T NONE = 0;
+    constexpr T ONE = 1;
+    const auto adds = [MAX](T a, T b, bool is_over, T expected) {
+        T sum = 7;
+        CHECK(dstd::bits::add_overflow(a, b, &sum) == is_over);
+        CHECK(sum == expected);
+        CHECK(dstd::bits::add_sat(a, b) == (is_over ? MAX : expected));
+    };
+    const auto subtracts = [](T a, T b, bool is_over, T expected) {
+        T rest = 7;
+        CHECK(dstd::bits::sub_overflow(a, b, &rest) == is_over);
+        CHECK(rest == expected);
+    };
+    const auto multiplies = [MAX](T a, T b, bool is_over, T expected) {
+        T product = 7;
+        CHECK(dstd::bits::mul_overflow(a, b, &product) == is_over);
+        CHECK(product == expected);
+        CHECK(dstd::bits::mul_sat(a, b) == (is_over ? MAX : expected));
+    };
+    adds(MAX, NONE, false, MAX);
+    adds(HALF, HALF, false, static_cast<T>(MAX - 1));
+    adds(MAX, ONE, true, MIN);
+    subtracts(MAX, MAX, false, NONE);
+    subtracts(MAX, NONE, false, MAX);
+    subtracts(MIN, ONE, true, MAX);
+    subtracts(HALF, MAX, !std::is_signed_v<T>, static_cast<T>(HALF - MAX));
+    multiplies(MAX, NONE, false, NONE);
+    multiplies(MAX, ONE, false, MAX);
+    multiplies(HALF, T{2}, false, static_cast<T>(MAX - 1));
+    multiplies(MAX, T{2}, true, static_cast<T>(-2));
+    multiplies(MAX, MAX, true, ONE);
+    if constexpr (std::is_signed_v<T>) {
+        const T minus = -1;
+        adds(MIN, MAX, false, minus);
+        adds(MIN, minus, true, MAX);
+        subtracts(NONE, MIN, true, MIN);
+        subtracts(minus, MIN, false, MAX);
+        subtracts(MAX, minus, true, MIN);
+        multiplies(MAX, minus, false, static_cast<T>(MIN + 1));
+        multiplies(MIN, ONE, false, MIN);
+        multiplies(MIN, minus, true, MIN);
+        multiplies(minus, minus, false, ONE);
+        multiplies(MIN, T{2}, true, NONE);
+        multiplies(static_cast<T>(HALF + 1), T{-2}, false, MIN);
+    }
+}
+
+TEST_CASE("the high half of a product and a square root are exact") {
+    constexpr std::uint64_t MAX = ~std::uint64_t{0};
+    CHECK(dftu_mul_hi_u64(MAX, MAX) == MAX - 1);
+    CHECK(dftu_mul_hi_u64(MAX, 1) == 0);
+    CHECK(dftu_mul_hi_u64(std::uint64_t{1} << 63, 6) == 3);
+    CHECK(dftu_isqrt_u64(0) == 0);
+    CHECK(dftu_isqrt_u64(24) == 4);
+    CHECK(dftu_isqrt_u64(25) == 5);
+    CHECK(dftu_isqrt_u64(MAX) == 0xFFFFFFFFULL);
 }
 
 // prims.h keeps its own copy of the SplitMix64 numbers, so plugins need no

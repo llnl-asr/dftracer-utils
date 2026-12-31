@@ -16,7 +16,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -1089,8 +1088,7 @@ TEST_SUITE("tz") {
     TEST_CASE(
         "a zone name as long as a path is refused with a short error of the "
         "class of a short name") {
-        for (const std::size_t size :
-             {static_cast<std::size_t>(PATH_MAX), std::size_t{100000}}) {
+        for (const std::size_t size : {tz::NAME_LIMIT, std::size_t{100000}}) {
             const dstd::String name(size, 'a');
             auto got = tz::zone(name);
             REQUIRE_FALSE(got.has_value());
@@ -1108,26 +1106,24 @@ TEST_SUITE("tz") {
             REQUIRE_FALSE(rooted.has_value());
             CHECK(has_code(rooted.error(), common::ErrorCode::InvalidArgument));
         }
-        auto fits = tz::zone(dstd::String(PATH_MAX - 1, 'a'));
+        auto fits = tz::zone(dstd::String(tz::NAME_LIMIT - 1, 'a'));
         REQUIRE_FALSE(fits.has_value());
         CHECK(has_code(fits.error(), common::ErrorCode::NotFound));
         for (const std::size_t size :
-             {std::size_t{10}, std::size_t{PATH_MAX - 2},
-              std::size_t{PATH_MAX - 1}, static_cast<std::size_t>(PATH_MAX),
-              std::size_t{1100}, std::size_t{100000}}) {
+             {std::size_t{10}, tz::NAME_LIMIT - 2, tz::NAME_LIMIT - 1,
+              tz::NAME_LIMIT, tz::NAME_LIMIT + 76, std::size_t{100000}}) {
             CAPTURE(size);
             dstd::String name(size, 'a');
             name.push_back('/');
             auto slash = tz::zone(name);
             REQUIRE_FALSE(slash.has_value());
             CHECK(has_code(slash.error(), common::ErrorCode::InvalidArgument));
-            if (name.size() >= PATH_MAX)
+            if (name.size() >= tz::NAME_LIMIT)
                 CHECK(slash.error().message().size() < 200);
         }
         for (const std::size_t size :
-             {std::size_t{10}, std::size_t{300}, std::size_t{PATH_MAX - 1},
-              static_cast<std::size_t>(PATH_MAX), std::size_t{4096},
-              std::size_t{100000}}) {
+             {std::size_t{10}, std::size_t{300}, tz::NAME_LIMIT - 1,
+              tz::NAME_LIMIT, std::size_t{100000}}) {
             const dstd::String unknown(size, 'Q');
             const dstd::String invalid(size, '!');
             CAPTURE(size);

@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_windows.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/runtime/io/io_ring_windows.h>
@@ -25,6 +26,8 @@ constexpr UINT32 COMPLETION_ENTRIES = 2 * SUBMISSION_ENTRIES;
 // The first version that writes.
 constexpr IORING_VERSION RING_VERSION = IORING_VERSION_3;
 constexpr DWORD LEAVE_WAIT_MS = 10;
+// The completion of a cancel request. An operation has its address.
+constexpr UINT_PTR CANCEL_TAG = 0;
 
 /// The ring functions, which Windows 10 does not have.
 struct RingCalls {
@@ -34,6 +37,7 @@ struct RingCalls {
     decltype(&::SetIoRingCompletionEvent) set_event;
     decltype(&::BuildIoRingReadFile) read;
     decltype(&::BuildIoRingWriteFile) write;
+    decltype(&::BuildIoRingCancelRequest) cancel;
     decltype(&::SubmitIoRing) submit;
     decltype(&::PopIoRingCompletion) pop;
     decltype(&::CloseIoRing) close;
@@ -55,6 +59,7 @@ RingCalls find_ring_calls() noexcept {
         !find(calls.set_event, "SetIoRingCompletionEvent") ||
         !find(calls.read, "BuildIoRingReadFile") ||
         !find(calls.write, "BuildIoRingWriteFile") ||
+        !find(calls.cancel, "BuildIoRingCancelRequest") ||
         !find(calls.submit, "SubmitIoRing") ||
         !find(calls.pop, "PopIoRingCompletion") ||
         !find(calls.close, "CloseIoRing"))
@@ -70,6 +75,10 @@ RingCalls find_ring_calls() noexcept {
 const RingCalls& ring_calls() noexcept {
     static const RingCalls calls = find_ring_calls();
     return calls;
+}
+
+IORING_HANDLE_REF file_of(const IoOp& op) noexcept {
+    return IoRingHandleRefFromHandle(dstd::internal::to_system(op.handle));
 }
 
 std::int64_t negative_errno(HRESULT error) noexcept {
@@ -95,6 +104,8 @@ struct WorkerRings::WorkerRing {
     std::atomic<std::size_t> in_flight{0};
 
     const RingCalls* calls = nullptr;
+    // Of the backend.
+    const std::atomic<bool>* cancelling = nullptr;
     HIORING handle = nullptr;
     HANDLE event = nullptr;
     OpQueue backlog;
@@ -102,7 +113,9 @@ struct WorkerRings::WorkerRing {
     OpQueue ended;
     UINT32 completion_entries = 0;
     UINT32 ended_count = 0;
-    // Built and not yet reaped, submitted or not.
+    // In the ring and with no cancel request, linked through next and prev.
+    IoOp* waiting = nullptr;
+    // Built and not yet reaped, submitted or not, with the cancel requests.
     UINT32 in_ring = 0;
     UINT32 unsubmitted = 0;
     // Set only while something is unsubmitted.
@@ -143,6 +156,9 @@ struct WorkerRings::WorkerRing {
     }
 
     HRESULT build(IoOp& op) noexcept;
+    void link_waiting(IoOp& op) noexcept;
+    void unlink_waiting(IoOp& op) noexcept;
+    void cancel_waiting() noexcept;
     bool start() noexcept;
     HRESULT call_submit() noexcept;
     bool submit() noexcept;
@@ -181,6 +197,10 @@ void WorkerRings::WorkerRing::close() noexcept {
     if (handle == nullptr) return;
     (void)calls->close(handle);
     handle = nullptr;
+    // Cancel requests can be left, as only operations hold back a close.
+    in_ring = 0;
+    unsubmitted = 0;
+    submit_failed = false;
 }
 
 HRESULT WorkerRings::WorkerRing::build(IoOp& op) noexcept {
@@ -191,8 +211,7 @@ HRESULT WorkerRings::WorkerRing::build(IoOp& op) noexcept {
     // The builder refuses a null buffer also for 0 bytes.
     void* const buffer =
         op.buffer == nullptr && size == 0 ? static_cast<void*>(&op) : op.buffer;
-    const auto file =
-        IoRingHandleRefFromHandle(dstd::internal::to_system(op.handle));
+    const auto file = file_of(op);
     const auto memory = IoRingBufferRefFromPointer(buffer);
     const auto offset = static_cast<UINT64>(op.offset);
     const auto tag = reinterpret_cast<UINT_PTR>(&op);
@@ -203,15 +222,57 @@ HRESULT WorkerRings::WorkerRing::build(IoOp& op) noexcept {
                               FILE_WRITE_FLAGS_NONE, tag, IOSQE_FLAGS_NONE);
 }
 
+void WorkerRings::WorkerRing::link_waiting(IoOp& op) noexcept {
+    op.prev = nullptr;
+    op.next = waiting;
+    if (waiting != nullptr) waiting->prev = &op;
+    waiting = &op;
+}
+
+void WorkerRings::WorkerRing::unlink_waiting(IoOp& op) noexcept {
+    (op.prev == nullptr ? waiting : op.prev->next) = op.next;
+    if (op.next != nullptr) op.next->prev = op.prev;
+}
+
+/// Asks the system to end what can wait for a peer, as far as the queues have
+/// room. A file ends by itself, and a cancelled write would lose its bytes.
+void WorkerRings::WorkerRing::cancel_waiting() noexcept {
+    IoOp* op = waiting;
+    while (op != nullptr && in_ring + ended_count < completion_entries) {
+        IoOp* const older = op->next;
+        if (!dstd::internal::has_offsets(op->handle)) {
+            const HRESULT built =
+                calls->cancel(handle, file_of(*op),
+                              reinterpret_cast<UINT_PTR>(op), CANCEL_TAG);
+            if (built == IORING_E_SUBMISSION_QUEUE_FULL) {
+                if (unsubmitted == 0 || !submit()) return;
+                continue;
+            }
+            if (SUCCEEDED(built)) {
+                unlink_waiting(*op);
+                // Tells pop that it left the list.
+                op->prev = op;
+                ++in_ring;
+                ++unsubmitted;
+            }
+        }
+        op = older;
+    }
+}
+
 /// Moves what the queues hold from the backlog to the ring and submits it.
 /// Gives whether anything moved. Stops when the system refuses a submit, which
 /// then shows in `submit_failed`. Runs no completion.
 bool WorkerRings::WorkerRing::start() noexcept {
     bool moved = false;
+    const bool cancels = cancelling->load(std::memory_order_seq_cst);
     // A refused submit loses nothing, but room for each completion avoids it.
-    while (!backlog.empty() && in_ring + ended_count < completion_entries) {
+    // One place stays free, so a full ring can still take a cancel request.
+    while (!backlog.empty() && in_ring + ended_count + 1 < completion_entries) {
         IoOp& op = *backlog.front();
-        const HRESULT built = build(op);
+        const HRESULT built = cancels && !dstd::internal::has_offsets(op.handle)
+                                  ? HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)
+                                  : build(op);
         if (built == IORING_E_SUBMISSION_QUEUE_FULL) {
             if (unsubmitted == 0 || !submit()) return moved;
             continue;
@@ -223,9 +284,11 @@ bool WorkerRings::WorkerRing::start() noexcept {
             end(op);
             continue;
         }
+        link_waiting(op);
         ++in_ring;
         ++unsubmitted;
     }
+    if (cancels) cancel_waiting();
     if (unsubmitted != 0 && submit()) moved = true;
     return moved;
 }
@@ -261,9 +324,12 @@ bool WorkerRings::WorkerRing::submit() noexcept {
 /// The next operation that ended, with its result, or null.
 IoOp* WorkerRings::WorkerRing::pop() noexcept {
     IORING_CQE entry;
-    if (in_ring == 0 || calls->pop(handle, &entry) != S_OK) return nullptr;
-    --in_ring;
+    do {
+        if (in_ring == 0 || calls->pop(handle, &entry) != S_OK) return nullptr;
+        --in_ring;
+    } while (entry.UserData == CANCEL_TAG);
     IoOp& op = *reinterpret_cast<IoOp*>(entry.UserData);
+    if (op.prev != &op) unlink_waiting(op);
     if (SUCCEEDED(entry.ResultCode)) {
         op.result = static_cast<std::int64_t>(entry.Information);
     } else if (op.kind == IoOpKind::Pread &&
@@ -358,8 +424,10 @@ WorkerRings::WorkerRing* WorkerRings::calling_ring() noexcept {
     // A worker that never reads or writes costs no ring.
     if (ring->ring_failed) return nullptr;
     ring->lock();
+    ring->cancelling = &cancelling_;
     const bool opened = ring->open();
-    if (opened) ring->live.store(true, std::memory_order_release);
+    // Sequentially consistent, as cancel_pending() reads it after its own flag.
+    if (opened) ring->live.store(true, std::memory_order_seq_cst);
     ring->unlock();
     ring->ring_failed = !opened;
     return opened ? ring : nullptr;
@@ -478,6 +546,18 @@ std::size_t WorkerRings::in_flight() const noexcept {
     return total;
 }
 
-void WorkerRings::clear() noexcept { rings_.clear(); }
+void WorkerRings::cancel_pending() noexcept {
+    cancelling_.store(true, std::memory_order_seq_cst);
+    // Wakes each worker that waits in its ring. The others see the flag.
+    rings_.for_each([](WorkerRing& ring) {
+        if (ring.live.load(std::memory_order_seq_cst))
+            (void)::SetEvent(ring.event);
+    });
+}
+
+void WorkerRings::clear() noexcept {
+    rings_.clear();
+    cancelling_.store(false, std::memory_order_seq_cst);
+}
 
 }  // namespace dftracer::utils::runtime::io

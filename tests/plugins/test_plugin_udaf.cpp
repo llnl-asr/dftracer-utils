@@ -21,7 +21,6 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/plugins.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/nullable_ints.h>
 #include <plugins/plugin_load.h>

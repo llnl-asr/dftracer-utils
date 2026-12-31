@@ -19,7 +19,7 @@ inline double decimal128_to_double(const void* bytes, std::int32_t scale) {
     // The magnitude, not the words: a negative value's high word times 2^64
     // and its low word are two large terms that cancel in a double.
     const I128 v = load_i128(bytes);
-    const double magnitude = static_cast<double>(abs_u128(v));
+    const double magnitude = dstd::int128_cast<double>(abs_u128(v));
     return (v < 0 ? -magnitude : magnitude) /
            std::pow(10.0, static_cast<double>(scale));
 }

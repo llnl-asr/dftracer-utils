@@ -24,6 +24,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
@@ -819,7 +820,7 @@ TEST_CASE("a failed part holds only what it wrote while an older one lives") {
             ok(dstd::File::open(dir.dir.path() / "write_only",
                                 {.access = dstd::Access::Write,
                                  .creation = dstd::Creation::AlwaysNew}));
-        const int fd = file.place(0).part->file.native_handle();
+        const dstd::NativeHandle fd = file.place(0).part->file.native_handle();
         const int saved = ::dup(fd);
         REQUIRE(saved >= 0);
         REQUIRE(::dup2(closed.native_handle(), fd) == fd);

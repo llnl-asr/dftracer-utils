@@ -14,6 +14,9 @@ set(MEMORY_TEST_SOURCES test_system_backend.cpp test_heap.cpp
                         test_cap_charge.cpp test_lent_heap.cpp
                         test_old_abi_client.cpp test_cache_slots.cpp
                         test_held.cpp)
+if(EMSCRIPTEN)
+  list(APPEND MEMORY_TEST_SOURCES test_wasm_malloc.cpp)
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -47,6 +50,13 @@ foreach(test_file ${MEMORY_TEST_SOURCES})
     memory/${bin_exec} PROPERTIES ENVIRONMENT
                                   "DFTRACER_UTILS_MEMORY_BACKEND=system")
 endforeach()
+
+# Small steps, so that the memory grows many times while the threads allocate.
+if(EMSCRIPTEN)
+  target_link_options(
+    memory_test_wasm_malloc PRIVATE -sINITIAL_MEMORY=32MB
+    -sMEMORY_GROWTH_GEOMETRIC_STEP=0 -sMEMORY_GROWTH_LINEAR_STEP=64KB)
+endif()
 
 # The shutdown hooks are dstd's, so this test links that library. It keeps the C
 # library's operator new, like a benchmark and any other program that does not

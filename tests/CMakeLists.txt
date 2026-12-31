@@ -393,12 +393,13 @@ add_test(NAME one_hash_constant_self
 # common/platform_compat.h, so MSVC needs one port. The allow list holds the
 # plugin SDK header (self-contained by design), the plugin examples, and only
 # the __builtin_return_address and __builtin_frame_address reads that name the
-# caller of an allocation or check a stack frame.
+# caller of an allocation or check a stack frame. wasm_malloc.cpp is only for
+# Emscripten.
 add_test(
   NAME no_builtin
   COMMAND
     sh -c
-    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|src/dftracer/utils/dstd/concurrent_queue\\.cpp|tests/memory/test_exit_hook_order\\.cpp|tests/coro/test_async_mutex\\.cpp):[0-9]+:.*__builtin_(return|frame)_address\\('); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|src/dftracer/utils/dstd/concurrent_queue\\.cpp|tests/memory/test_exit_hook_order\\.cpp|tests/coro/test_async_mutex\\.cpp):[0-9]+:.*__builtin_(return|frame)_address\\(|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(NAME no_builtin_self
          COMMAND

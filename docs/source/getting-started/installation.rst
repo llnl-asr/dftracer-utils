@@ -94,6 +94,10 @@ sees the files of the host and ends when ``main()`` returns.
 A page needs the headers ``Cross-Origin-Opener-Policy: same-origin`` and
 ``Cross-Origin-Embedder-Policy: require-corp``, or the browser gives it no threads.
 
+The libraries replace ``malloc``, ``memset`` and ``memcpy`` of the C library. This prevents
+a crash in Chrome and Node when one thread grows the memory while another one writes to a
+new block.
+
 A page keeps its files in memory and loses them when it closes. To keep an index or a
 trace, add ``-sWASMFS=1`` to the linker flags and mount the storage of the browser before
 the first file call, off the main thread of the page:

@@ -173,9 +173,19 @@ void shut_down_at_first_use(Probe point) noexcept {
 
 #ifndef DFTRACER_UTILS_TSAN_ENABLED
 std::atomic<bool> g_fork_waits{false};
+#ifdef DFTRACER_UTILS_MEMORY_ASAN
+constexpr bool STARTS_BESIDE_FORK = false;
+#else
+constexpr bool STARTS_BESIDE_FORK = true;
+#endif
+std::atomic<bool> g_forked{STARTS_BESIDE_FORK};
 
-// The first use goes on once the other thread's fork waits for it.
+// The first use goes on once the other thread's fork waits for it. With ASan
+// its timer thread starts after the fork: ASan holds a lock while a thread
+// starts, and a child that is forked then can never start one.
 void hold_first_use(Probe point) noexcept {
+    if (point == Probe::Checked)
+        static_cast<void>(eventually([] { return g_forked.load(); }));
     if (point == Probe::ForkWaits) g_fork_waits.store(true);
     if (point != Probe::FirstUse || g_reached.exchange(true)) return;
     static_cast<void>(eventually([] { return g_fork_waits.load(); }));
@@ -248,6 +258,7 @@ TEST_SUITE("ProcessTimers") {
             dstd::Thread first([] { coro::process_timers(); });
             if (!eventually([] { return g_reached.load(); })) return NotReached;
             const pid_t pid = fork();
+            g_forked.store(true);
             if (pid == 0) {
                 ::alarm(20);
                 _exit(fires() ? Ok : NeverFired);

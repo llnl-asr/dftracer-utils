@@ -89,7 +89,11 @@ EM_JS_DEPS(fresh_process, "$UTF8ToString,$stringToUTF8");
 /// As below, in a new Node process. An abort there exits with 1, so the status
 /// comes from the text that Emscripten writes. That text goes to a file,
 /// because a write to a full pipe does not wait there and the text is lost.
+/// Node can hang at its exit after an abort, so there is always a timeout, and
+/// the text of the abort counts more than the kill.
 inline Result run(std::string_view test_case, int timeout_ms = 0) {
+    constexpr int DEFAULT_TIMEOUT_MS = 60'000;
+    if (timeout_ms <= 0) timeout_ms = DEFAULT_TIMEOUT_MS;
     std::string filter = "--test-case=";
     filter.append(test_case);
     std::string env;
@@ -120,7 +124,7 @@ inline Result run(std::string_view test_case, int timeout_ms = 0) {
         const text = fs.readFileSync(file, "utf8");
         fs.rmSync(file);
         const aborted = text.includes("Aborted(");
-        HEAP32[$3 / 4] = child.signal ? 9 : aborted ? 6 : child.status << 8;
+        HEAP32[$3 / 4] = aborted ? 6 : child.signal ? 9 : child.status << 8;
         stringToUTF8(text, $4, $5);
     }, filter.c_str(), env.c_str(), timeout_ms, &result.status,
        result.output.data(), static_cast<int>(result.output.size()));

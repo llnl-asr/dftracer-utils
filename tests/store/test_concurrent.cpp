@@ -142,6 +142,27 @@ void check_extent_refs_announced(dstd::PathView path) {
     }
 }
 
+dstd::Vector<std::uint8_t> read_range(dstd::PathView path, std::uint64_t offset,
+                                      std::size_t length) {
+    const dstd::String text = dftu_utils_test::read_text(path);
+    if (offset >= text.size()) return {};
+    const std::size_t count =
+        std::min(length, text.size() - static_cast<std::size_t>(offset));
+    return dstd::Vector<std::uint8_t>(
+        text.begin() + static_cast<std::ptrdiff_t>(offset),
+        text.begin() + static_cast<std::ptrdiff_t>(offset + count));
+}
+
+/// The offset of the record that the header of a file names, 0 for none.
+std::uint64_t named_record(dstd::PathView path) {
+    const dstd::Vector<std::uint8_t> header =
+        read_range(path, 0, store::engine::FILE_HEADER_BYTES);
+    if (header.size() < store::engine::FILE_HEADER_BYTES) return 0;
+    const std::size_t tail_at = 48 + dstd::read_u16_le(header.data() + 44) +
+                                dstd::read_u16_le(header.data() + 46);
+    return dstd::read_u64_le(header.data() + tail_at);
+}
+
 dstd::String batch_key(int index) {
     const dstd::String digits = dstd::to_string(index);
     return dstd::fmt<"b{}{}-k">(dstd::String(3 - digits.size(), '0'), digits);
@@ -318,6 +339,9 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     const auto sample = [&] {
         const dstd::Path copy =
             copy_out(dstd::String(writer->path()), copies, file_name);
+        // With no record in the header a reader looks for one in the rest of
+        // the file, which the copy took at a later time.
+        if (named_record(copies.file(file_name)) == 0) return;
         check_extent_refs_announced(copies.file(file_name));
         auto snapshot = engine::Snapshot::open(copy);
         if (!snapshot.has_value() ||
@@ -342,6 +366,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
         visible_samples += per_batch.empty() ? 0 : 1;
     };
     while (running.load() > 0) sample();
+    REQUIRE(flush_writer(*writer).has_value());
     for (int i = 0; i < 3; ++i) sample();
 
     for (dstd::Thread& worker : workers) worker.join();
@@ -403,28 +428,12 @@ TEST_CASE("flush makes a committed batch visible in a byte copy") {
     REQUIRE(closed.has_value());
 }
 
-static dstd::Vector<std::uint8_t> read_range(dstd::PathView path,
-                                             std::uint64_t offset,
-                                             std::size_t length) {
-    const dstd::String text = dftu_utils_test::read_text(path);
-    if (offset >= text.size()) return {};
-    const std::size_t count =
-        std::min(length, text.size() - static_cast<std::size_t>(offset));
-    return dstd::Vector<std::uint8_t>(
-        text.begin() + static_cast<std::ptrdiff_t>(offset),
-        text.begin() + static_cast<std::ptrdiff_t>(offset + count));
-}
-
 /// True when the record the file's header names as its tail holds an extent ref
 /// with a segment whose key range is exactly `key`. Reading the tail record
 /// alone keeps the check off the rest of the file, which grows while it runs.
 static bool marker_recorded(dstd::PathView path, dstd::StringView key) {
-    const dstd::Vector<std::uint8_t> header =
-        read_range(path, 0, store::engine::FILE_HEADER_BYTES);
-    if (header.size() < store::engine::FILE_HEADER_BYTES) return false;
-    const std::size_t tail_at = 48 + dstd::read_u16_le(header.data() + 44) +
-                                dstd::read_u16_le(header.data() + 46);
-    const std::uint64_t tail = dstd::read_u64_le(header.data() + tail_at);
+    const std::uint64_t tail = named_record(path);
+    if (tail == 0) return false;
     const dstd::Vector<std::uint8_t> prefix = read_range(path, tail, 16);
     if (prefix.size() != 16) return false;
     const std::size_t record_bytes =

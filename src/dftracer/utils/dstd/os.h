@@ -65,6 +65,15 @@ int write_all(int fd, StringView text) noexcept;
 /// tell them. Allocates nothing.
 void write_backtrace(int fd) noexcept;
 
+/// Whether reads and writes of @p file take an offset. A pipe and a terminal
+/// have none. Does no I/O.
+bool has_offsets(NativeHandle file) noexcept;
+
+/// Whether the system keeps the position of @p file, as Unix does. On Windows
+/// it keeps none for a regular file that @ref File opened, so the caller counts
+/// the offset.
+bool keeps_position(NativeHandle file) noexcept;
+
 /// True when what is written to @p file shows on a terminal.
 bool is_terminal(std::FILE* file) noexcept;
 

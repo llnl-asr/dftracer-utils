@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/runtime/io/ops_posix.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <fcntl.h>
 #include <sys/stat.h>

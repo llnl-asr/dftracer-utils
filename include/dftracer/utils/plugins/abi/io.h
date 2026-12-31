@@ -168,8 +168,11 @@ typedef struct dftu_io {
                         const dftu_open_options* options, int64_t* out_file,
                         dftu_task** out);
     dftu_status (*close)(dftu_ctx* ctx, void* h, int64_t file, dftu_task** out);
+    /** At the file position. A regular file from `open` has none on Windows,
+       where the task fails with DFTU_E_INVALID. pread works everywhere. */
     dftu_status (*read)(dftu_ctx* ctx, void* h, int64_t file, void* buf,
                         uint64_t len, int64_t* out_n, dftu_task** out);
+    /** As read, or at the end of a file opened to append. */
     dftu_status (*write)(dftu_ctx* ctx, void* h, int64_t file, const void* buf,
                          uint64_t len, int64_t* out_n, dftu_task** out);
     dftu_status (*pread)(dftu_ctx* ctx, void* h, int64_t file, void* buf,

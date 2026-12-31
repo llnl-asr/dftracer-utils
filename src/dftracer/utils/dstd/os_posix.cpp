@@ -86,6 +86,12 @@ void write_backtrace([[maybe_unused]] int fd) noexcept {
 #endif
 }
 
+bool has_offsets(NativeHandle file) noexcept {
+    return ::lseek(file, 0, SEEK_CUR) >= 0;
+}
+
+bool keeps_position(NativeHandle /*file*/) noexcept { return true; }
+
 bool is_terminal(std::FILE* file) noexcept {
     return ::isatty(::fileno(file)) != 0;
 }

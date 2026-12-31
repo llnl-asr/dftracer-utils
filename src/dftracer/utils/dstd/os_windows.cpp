@@ -454,6 +454,12 @@ void write_backtrace(int fd) noexcept {
     }
 }
 
+bool has_offsets(NativeHandle file) noexcept {
+    return ::GetFileType(to_system(file)) == FILE_TYPE_DISK;
+}
+
+bool keeps_position(NativeHandle file) noexcept { return !has_offsets(file); }
+
 bool is_terminal(std::FILE* file) noexcept {
     HANDLE console = handle_of(::_fileno(file));
     DWORD mode = 0;

@@ -7,10 +7,8 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
-#include <sys/stat.h>
 
 #include <cstdint>
-#include <ctime>
 #include <shared_mutex>
 
 namespace dftracer::utils::common {
@@ -28,17 +26,6 @@ struct InputFileStat {
     bool is_directory = false;
     bool is_regular_file = false;
 };
-
-/// The modification time of `st` in nanoseconds since the epoch.
-inline std::int64_t stat_mtime_ns(const struct stat& st) {
-#ifdef __APPLE__
-    const struct timespec& ts = st.st_mtimespec;
-#else
-    const struct timespec& ts = st.st_mtim;
-#endif
-    return static_cast<std::int64_t>(ts.tv_sec) * 1000000000 +
-           static_cast<std::int64_t>(ts.tv_nsec);
-}
 
 inline InputFileStat input_stat_of(const dstd::fs::FileStat& st) noexcept {
     InputFileStat out;

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/scoped_socket.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -42,12 +43,15 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <coroutine>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -130,6 +134,14 @@ void write_done(IoOp& op) noexcept {
         write->bad->fetch_add(1, std::memory_order_relaxed);
     }
     write->done->fetch_add(1, std::memory_order_release);
+}
+
+bool wait_true(const std::atomic<bool>& flag, int milliseconds) {
+    for (int waited = 0; waited < milliseconds; ++waited) {
+        if (flag.load(std::memory_order_acquire)) return true;
+        ::usleep(1000);
+    }
+    return flag.load(std::memory_order_acquire);
 }
 
 void wait_for(const std::atomic<int>& count, int target) {
@@ -263,7 +275,7 @@ void check_callback_submits_again(runtime::io::IoBackendType type) {
     CHECK(std::strcmp(read_back, TEXT) == 0);
 }
 
-ssize_t note_thread(void* context) noexcept {
+std::int64_t note_thread(void* context) noexcept {
     *static_cast<dstd::Thread::Id*>(context) = dstd::Thread::current_id();
     return 0;
 }
@@ -427,7 +439,8 @@ constexpr std::uint64_t FILE_KINDS =
     kind_bit(IoOpKind::Waitid) | kind_bit(IoOpKind::FutexWait) |
     kind_bit(IoOpKind::FutexWake) | kind_bit(IoOpKind::FutexWaitv) |
     kind_bit(IoOpKind::EpollCtl) | kind_bit(IoOpKind::EpollWait) |
-    kind_bit(IoOpKind::PollAdd);
+    kind_bit(IoOpKind::PollAdd) | kind_bit(IoOpKind::Rmdir) |
+    kind_bit(IoOpKind::CloseSocket) | kind_bit(IoOpKind::Sendv);
 
 // The ring hides every file op, so each one takes the thread pool.
 dstd::UniquePtr<runtime::io::IoBackend> make_pool_for_files(void*) {
@@ -748,10 +761,18 @@ void fill_ring_case(RingCase& c, IoOpKind kind, const TempDir& dir) {
             write_text(c.from, "x");
             c.op.path = c.from.c_str();
             break;
+        case IoOpKind::Rmdir:
+            REQUIRE(::mkdir(c.from.c_str(), 0755) == 0);
+            c.op.path = c.from.c_str();
+            break;
+        case IoOpKind::CloseSocket:
+            c.op.socket = ::socket(AF_INET, SOCK_STREAM, 0);
+            REQUIRE(c.op.socket >= 0);
+            break;
         case IoOpKind::Linkat:
             write_text(c.from, "x");
             c.op.handle = AT_FDCWD;
-            c.op.out_handle = AT_FDCWD;
+            c.op.out_fd = AT_FDCWD;
             c.op.path = c.from.c_str();
             c.op.path2 = c.to.c_str();
             break;
@@ -789,7 +810,7 @@ void fill_ring_case(RingCase& c, IoOpKind kind, const TempDir& dir) {
         case IoOpKind::Listen:
             c.socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
             REQUIRE(c.socket_fd >= 0);
-            c.op.handle = c.socket_fd;
+            c.op.socket = c.socket_fd;
             c.op.flags = 1;
             break;
         default:
@@ -808,7 +829,7 @@ struct BusyCall {
 };
 
 // Bounded, so a lost release cannot hang the test.
-ssize_t hold_pool_thread(void* context) noexcept {
+std::int64_t hold_pool_thread(void* context) noexcept {
     auto* call = static_cast<BusyCall*>(context);
     call->started.store(true, std::memory_order_release);
     for (int waited = 0;
@@ -822,14 +843,6 @@ ssize_t hold_pool_thread(void* context) noexcept {
 void busy_call_done(IoOp& op) noexcept {
     static_cast<BusyCall*>(op.context)
         ->done.store(true, std::memory_order_release);
-}
-
-bool wait_true(const std::atomic<bool>& flag, int milliseconds) {
-    for (int waited = 0; waited < milliseconds; ++waited) {
-        if (flag.load(std::memory_order_acquire)) return true;
-        ::usleep(1000);
-    }
-    return flag.load(std::memory_order_acquire);
 }
 
 dstd::UniquePtr<runtime::io::IoBackend> make_one_thread_ring(void* context) {
@@ -891,12 +904,12 @@ coro::CoroTask<int> run_after_idle(const TempDir& dir, int rounds) {
     int good = 0;
     for (int i = 0; i < rounds; ++i) {
         ::usleep(20000);
-        const ssize_t fd = co_await runtime::io::open(file.c_str(), O_RDONLY);
+        auto opened = co_await runtime::io::open(file.c_str());
+        const int fd = opened ? opened->release() : -1;
         char buffer[6] = {};
-        const ssize_t got = co_await runtime::io::pread(
-            static_cast<int>(fd), buffer, sizeof(buffer), 0);
-        const ssize_t closed =
-            co_await runtime::io::close(static_cast<int>(fd));
+        const ssize_t got =
+            co_await runtime::io::pread(fd, buffer, sizeof(buffer), 0);
+        const ssize_t closed = co_await runtime::io::close(fd);
         const ssize_t made = co_await runtime::io::mkdir(sub.c_str());
         const ssize_t removed = co_await runtime::io::rmdir(sub.c_str());
         if (fd >= 0 && got == 6 && closed == 0 && made == 0 && removed == 0) {
@@ -1048,11 +1061,11 @@ TEST_CASE("io op: file ops end on the ring while the pool thread is busy") {
     }
     runtime::io::IoUringBackend kernel;
     REQUIRE(kernel.probe());
-    constexpr IoOpKind KINDS[] = {IoOpKind::Statx,     IoOpKind::Mkdir,
-                                  IoOpKind::Unlink,    IoOpKind::Rename,
-                                  IoOpKind::Linkat,    IoOpKind::Symlinkat,
-                                  IoOpKind::Madvise,   IoOpKind::Pipe,
-                                  IoOpKind::FutexWake, IoOpKind::Listen};
+    constexpr IoOpKind KINDS[] = {
+        IoOpKind::Statx,   IoOpKind::Mkdir,  IoOpKind::Unlink,
+        IoOpKind::Rename,  IoOpKind::Linkat, IoOpKind::Symlinkat,
+        IoOpKind::Madvise, IoOpKind::Pipe,   IoOpKind::FutexWake,
+        IoOpKind::Listen,  IoOpKind::Rmdir,  IoOpKind::CloseSocket};
     int tested = 0;
     for (const IoOpKind kind : KINDS) {
         if (!kernel.has_opcode(kind)) continue;
@@ -1119,11 +1132,11 @@ TEST_CASE("io op: a sequential read that fails in part repeats no bytes") {
         ssize_t second = 0;
         char next = 0;
         const auto read_twice = [&]() -> coro::CoroTask<void> {
-            struct iovec part{target, 2 * PAGE_BYTES};
-            struct iovec rest{&next, 1};
+            const runtime::io::Buffer part[] = {{target, 2 * PAGE_BYTES}};
+            const runtime::io::Buffer rest[] = {{&next, 1}};
             if (is_vectored) {
-                first = co_await runtime::io::readv(file.fd(), &part, 1);
-                second = co_await runtime::io::readv(file.fd(), &rest, 1);
+                first = co_await runtime::io::readv(file.fd(), part);
+                second = co_await runtime::io::readv(file.fd(), rest);
             } else {
                 first = co_await runtime::io::read(file.fd(), target,
                                                    2 * PAGE_BYTES);
@@ -1137,9 +1150,9 @@ TEST_CASE("io op: a sequential read that fails in part repeats no bytes") {
         CHECK(next == 'b');
 
         const auto read_sparse = [&]() -> coro::CoroTask<void> {
-            struct iovec part{target, 2 * PAGE_BYTES};
+            const runtime::io::Buffer part[] = {{target, 2 * PAGE_BYTES}};
             if (is_vectored)
-                first = co_await runtime::io::readv(sparse.fd(), &part, 1);
+                first = co_await runtime::io::readv(sparse.fd(), part);
             else
                 first = co_await runtime::io::read(sparse.fd(), target,
                                                    2 * PAGE_BYTES);
@@ -1424,12 +1437,25 @@ class DelayedByte {
     dstd::Thread thread_;
 };
 
-sockaddr_in loopback_address(std::uint16_t port) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(port);
+runtime::io::SocketAddress loopback_address(std::uint16_t port) {
+    sockaddr_in name{};
+    name.sin_family = AF_INET;
+    name.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    name.sin_port = htons(port);
+    runtime::io::SocketAddress address;
+    std::memcpy(address.bytes, &name, sizeof(name));
+    address.size = sizeof(name);
     return address;
+}
+
+const sockaddr* system_name(const runtime::io::SocketAddress& address) {
+    return reinterpret_cast<const sockaddr*>(address.bytes);
+}
+
+std::uint16_t port_of(const runtime::io::SocketAddress& address) {
+    sockaddr_in name{};
+    std::memcpy(&name, address.bytes, sizeof(name));
+    return ntohs(name.sin_port);
 }
 
 std::uint16_t bound_port(int fd) {
@@ -1504,12 +1530,14 @@ TEST_CASE("io op: madvise gives zero, and -EINVAL for an advice it lacks") {
 }
 
 TEST_CASE("io op: a socket connects, sends, receives and sees a shutdown") {
+    using runtime::io::SocketFamily;
+    using runtime::io::SocketKind;
     on_each_backend([](Runtime& rt) {
-        int listener = -1;
-        int client = -1;
-        int server = -1;
-        int duplicate = -1;
-        int closed_listener = -1;
+        dstd::ScopedSocket listener;
+        dstd::ScopedSocket client;
+        dstd::ScopedSocket server;
+        dstd::ScopedSocket duplicate;
+        runtime::io::SocketAddress peer;
         ssize_t bound = 1;
         ssize_t bound_again = 0;
         ssize_t listened = 1;
@@ -1521,75 +1549,66 @@ TEST_CASE("io op: a socket connects, sends, receives and sees a shutdown") {
         ssize_t eof = -1;
         char text[8] = {};
         auto body = [&]() -> coro::CoroTask<void> {
-            const ssize_t listen_fd =
-                co_await runtime::io::socket(AF_INET, SOCK_STREAM, 0);
-            if (listen_fd < 0) co_return;
-            listener = static_cast<int>(listen_fd);
-            sockaddr_in any = loopback_address(0);
-            bound = co_await runtime::io::bind(
-                listener, reinterpret_cast<sockaddr*>(&any), sizeof(any));
-            listened = co_await runtime::io::listen(listener, 4);
-            sockaddr_in server_address = loopback_address(bound_port(listener));
+            auto made = co_await runtime::io::socket(SocketFamily::Ipv4,
+                                                     SocketKind::Stream);
+            if (!made) co_return;
+            listener = std::move(*made);
+            const auto any = loopback_address(0);
+            bound = co_await runtime::io::bind(listener.get(), any);
+            listened = co_await runtime::io::listen(listener.get(), 4);
+            const auto server_address =
+                loopback_address(bound_port(listener.get()));
 
-            const ssize_t dup_fd =
-                co_await runtime::io::socket(AF_INET, SOCK_STREAM, 0);
-            duplicate = static_cast<int>(dup_fd);
-            bound_again = co_await runtime::io::bind(
-                duplicate, reinterpret_cast<sockaddr*>(&server_address),
-                sizeof(server_address));
+            auto second = co_await runtime::io::socket(SocketFamily::Ipv4,
+                                                       SocketKind::Stream);
+            if (!second) co_return;
+            duplicate = std::move(*second);
+            bound_again =
+                co_await runtime::io::bind(duplicate.get(), server_address);
 
-            const ssize_t client_fd =
-                co_await runtime::io::socket(AF_INET, SOCK_STREAM, 0);
-            client = static_cast<int>(client_fd);
-            connected = co_await runtime::io::connect(
-                client, reinterpret_cast<sockaddr*>(&server_address),
-                sizeof(server_address));
-            const ssize_t accepted = co_await runtime::io::accept(listener);
-            server = static_cast<int>(accepted);
+            auto third = co_await runtime::io::socket(SocketFamily::Ipv4,
+                                                      SocketKind::Stream);
+            if (!third) co_return;
+            client = std::move(*third);
+            connected =
+                co_await runtime::io::connect(client.get(), server_address);
+            auto accepted = co_await runtime::io::accept(listener.get(), &peer);
+            if (!accepted) co_return;
+            server = std::move(*accepted);
 
             char ping[] = "ping";
             struct iovec out_vec{ping, 4};
             struct msghdr out_msg{};
             out_msg.msg_iov = &out_vec;
             out_msg.msg_iovlen = 1;
-            sent = co_await runtime::io::sendmsg(client, &out_msg);
+            sent = co_await runtime::io::sendmsg(client.get(), &out_msg);
             struct iovec in_vec{text, sizeof(text) - 1};
             struct msghdr in_msg{};
             in_msg.msg_iov = &in_vec;
             in_msg.msg_iovlen = 1;
-            received = co_await runtime::io::recvmsg(server, &in_msg);
+            received = co_await runtime::io::recvmsg(server.get(), &in_msg);
 
-            shut = co_await runtime::io::shutdown(client, SHUT_WR);
+            shut = co_await runtime::io::shutdown(
+                client.get(), runtime::io::ShutdownSide::Send);
             struct msghdr end_msg{};
             end_msg.msg_iov = &in_vec;
             end_msg.msg_iovlen = 1;
-            eof = co_await runtime::io::recvmsg(server, &end_msg);
+            eof = co_await runtime::io::recvmsg(server.get(), &end_msg);
 
-            const ssize_t gone_fd =
-                co_await runtime::io::socket(AF_INET, SOCK_STREAM, 0);
-            closed_listener = static_cast<int>(gone_fd);
-            sockaddr_in gone_any = loopback_address(0);
-            (void)::bind(closed_listener,
-                         reinterpret_cast<sockaddr*>(&gone_any),
-                         sizeof(gone_any));
-            (void)::listen(closed_listener, 1);
-            sockaddr_in gone_address =
-                loopback_address(bound_port(closed_listener));
-            ::close(closed_listener);
-            closed_listener = -1;
-            const ssize_t probe_fd =
-                co_await runtime::io::socket(AF_INET, SOCK_STREAM, 0);
-            refused = co_await runtime::io::connect(
-                static_cast<int>(probe_fd),
-                reinterpret_cast<sockaddr*>(&gone_address),
-                sizeof(gone_address));
-            ::close(static_cast<int>(probe_fd));
+            dstd::ScopedSocket closed(::socket(AF_INET, SOCK_STREAM, 0));
+            const auto gone_any = loopback_address(0);
+            (void)::bind(closed.get(), system_name(gone_any), gone_any.size);
+            (void)::listen(closed.get(), 1);
+            const auto gone_address =
+                loopback_address(bound_port(closed.get()));
+            closed.reset();
+            auto probe = co_await runtime::io::socket(SocketFamily::Ipv4,
+                                                      SocketKind::Stream);
+            if (!probe) co_return;
+            refused = co_await runtime::io::connect(probe->get(), gone_address);
         };
         dftu_utils_test::ok(rt.block_on(body()));
-        for (const int fd : {listener, client, server, duplicate}) {
-            if (fd >= 0) ::close(fd);
-        }
-        if (listener < 0) {
+        if (!listener.valid()) {
             MESSAGE("skipped: no TCP socket in this environment");
             return;
         }
@@ -1597,12 +1616,385 @@ TEST_CASE("io op: a socket connects, sends, receives and sees a shutdown") {
         CHECK(listened == 0);
         CHECK(bound_again == -EADDRINUSE);
         CHECK(connected == 0);
+        CHECK(peer.size == sizeof(sockaddr_in));
+        CHECK(port_of(peer) == bound_port(client.get()));
+        CHECK((::fcntl(listener.get(), F_GETFD) & FD_CLOEXEC) != 0);
+        CHECK((::fcntl(listener.get(), F_GETFL) & O_NONBLOCK) == 0);
+        CHECK((::fcntl(server.get(), F_GETFD) & FD_CLOEXEC) != 0);
+        CHECK((::fcntl(server.get(), F_GETFL) & O_NONBLOCK) == 0);
         CHECK(sent == 4);
         CHECK(received == 4);
         CHECK(std::strcmp(text, "ping") == 0);
         CHECK(shut == 0);
         CHECK(eof == 0);
         CHECK(refused == -ECONNREFUSED);
+    });
+}
+
+namespace {
+
+struct Connection {
+    dstd::ScopedSocket listener;
+    runtime::io::SocketAddress address;
+
+    Connection() : listener(::socket(AF_INET, SOCK_STREAM, 0)) {
+        REQUIRE(listener.valid());
+        const auto any = loopback_address(0);
+        REQUIRE(::bind(listener.get(), system_name(any), any.size) == 0);
+        REQUIRE(::listen(listener.get(), 16) == 0);
+        address = loopback_address(bound_port(listener.get()));
+    }
+
+    dstd::ScopedSocket connect() const {
+        dstd::ScopedSocket client(::socket(AF_INET, SOCK_STREAM, 0));
+        REQUIRE(client.valid());
+        REQUIRE(::connect(client.get(), system_name(address), address.size) ==
+                0);
+        return client;
+    }
+};
+
+// Waits for the operation and leaves what it made in place.
+template <class Op>
+struct Untaken {
+    Op& op;
+    bool await_ready() noexcept { return op.await_ready(); }
+    void await_suspend(std::coroutine_handle<> waiter) noexcept {
+        op.await_suspend(waiter);
+    }
+    void await_resume() const noexcept {}
+};
+
+coro::CoroTask<void> leave_new_handles(dstd::CStringView path,
+                                       const Connection& connection) {
+    {
+        auto op = runtime::io::open(path);
+        Untaken<runtime::io::FileAwaitable> untaken{op};
+        co_await untaken;
+        CHECK(op.result == 0);
+    }
+    {
+        auto op = runtime::io::socket(runtime::io::SocketFamily::Ipv4,
+                                      runtime::io::SocketKind::Stream);
+        Untaken<runtime::io::SocketAwaitable> untaken{op};
+        co_await untaken;
+        CHECK(op.result == 0);
+    }
+    {
+        const dstd::ScopedSocket client = connection.connect();
+        auto op = runtime::io::accept(connection.listener.get());
+        Untaken<runtime::io::SocketAwaitable> untaken{op};
+        co_await untaken;
+        CHECK(op.result == 0);
+    }
+#ifdef __linux__
+    {
+        runtime::io::OpenHow how{};
+        how.flags = O_RDONLY | O_CLOEXEC;
+        auto op = runtime::io::openat2(AT_FDCWD, path, how);
+        Untaken<runtime::io::FileAwaitable> untaken{op};
+        co_await untaken;
+        CHECK((op.result == 0 || op.result == -ENOSYS));
+    }
+#endif
+}
+
+struct WaitedOp {
+    IoOp op;
+    std::atomic<bool> done{false};
+};
+
+void waited_op_done(IoOp& op) noexcept {
+    static_cast<WaitedOp*>(op.context)
+        ->done.store(true, std::memory_order_release);
+}
+
+std::int64_t run_op(runtime::io::IoBackend& backend, WaitedOp& waited) {
+    waited.done.store(false, std::memory_order_relaxed);
+    waited.op.complete = &waited_op_done;
+    waited.op.context = &waited;
+    backend.submit(waited.op);
+    backend.flush();
+    REQUIRE(wait_true(waited.done, 10000));
+    return waited.op.result;
+}
+
+}  // namespace
+
+TEST_CASE("io op: a new file or socket that nobody takes is closed") {
+    constexpr int ROUNDS = 32;
+    TempDir dir;
+    const dstd::Path path = dir.join("file");
+    write_text(path, "x");
+    const Connection connection;
+    on_each_backend([&](Runtime& rt) {
+        dftu_utils_test::ok(
+            rt.block_on(leave_new_handles(path.c_str(), connection)));
+        const int before = dftu_utils_test::open_descriptor_count();
+        for (int i = 0; i < ROUNDS; ++i) {
+            dftu_utils_test::ok(
+                rt.block_on(leave_new_handles(path.c_str(), connection)));
+        }
+        // A worker may open a ring of its own between the two counts.
+        CHECK(dftu_utils_test::open_descriptor_count() - before < ROUNDS);
+    });
+
+    const int before = dftu_utils_test::open_descriptor_count();
+    for (int i = 0; i < ROUNDS; ++i) {
+        auto file = runtime::io::open(path.c_str());
+        CHECK(file.await_ready());
+        auto socket = runtime::io::socket(runtime::io::SocketFamily::Ipv4,
+                                          runtime::io::SocketKind::Stream);
+        CHECK(socket.await_ready());
+        CHECK(dftu_utils_test::open_descriptor_count() == before + 2);
+        auto moved = std::move(file);
+        CHECK(moved.result == 0);
+    }
+    CHECK(dftu_utils_test::open_descriptor_count() == before);
+}
+
+TEST_CASE("io op: wrong open options give EINVAL and submit nothing") {
+    TempDir dir;
+    const dstd::Path path = dir.join("file");
+    write_text(path, "kept");
+    const dstd::OpenOptions wrong[] = {
+        {.creation = dstd::Creation::TruncateExisting},
+        {.creation = dstd::Creation::OnlyIfNew},
+        {.caching = dstd::Caching::Bypass}};
+    std::atomic<int> ops{0};
+    Runtime counting(ExecutorConfig{.thread_count = 1,
+                                    .io_backend_factory = &make_counting,
+                                    .io_backend_context = &ops},
+                     false);
+    for (const dstd::OpenOptions options : wrong) {
+        int error = 0;
+        auto body = [&]() -> coro::CoroTask<void> {
+            auto opened = co_await runtime::io::open(path.c_str(), options);
+            error = opened ? 0 : opened.error();
+        };
+        dftu_utils_test::ok(counting.block_on(body()));
+        CHECK(error == EINVAL);
+        CHECK(ops.load() == 0);
+        auto op = runtime::io::open(path.c_str(), options);
+        CHECK(op.await_ready());
+        CHECK(op.result == -EINVAL);
+    }
+    on_each_backend([&](Runtime& rt) {
+        for (const dstd::OpenOptions options : wrong) {
+            WaitedOp waited;
+            waited.op.kind = IoOpKind::Open;
+            waited.op.path = path.c_str();
+            std::construct_at(&waited.op.open, options);
+            CHECK(run_op(rt.executor()->io_backend(), waited) == -EINVAL);
+            CHECK(waited.op.handle == dstd::INVALID_HANDLE);
+        }
+    });
+    CHECK(read_text(path) == "kept");
+}
+
+TEST_CASE("io op: open takes the options of a file") {
+    on_each_backend([](Runtime& rt) {
+        TempDir dir;
+        const dstd::Path path = dir.join("file");
+        int again_error = 0;
+        int absent_error = 0;
+        auto body = [&]() -> coro::CoroTask<void> {
+            auto absent = co_await runtime::io::open(path.c_str());
+            absent_error = absent ? 0 : absent.error();
+            const dstd::OpenOptions create{
+                .access = dstd::Access::Write,
+                .creation = dstd::Creation::OnlyIfNew,
+                .mode = 0600};
+            auto made = co_await runtime::io::open(path.c_str(), create);
+            CHECK(made.has_value());
+            if (!made) co_return;
+            const ssize_t put = co_await runtime::io::pwrite(
+                made->native_handle(), "abc", 3, 0);
+            CHECK(put == 3);
+            CHECK((::fcntl(made->native_handle(), F_GETFD) & FD_CLOEXEC) != 0);
+            auto again = co_await runtime::io::open(path.c_str(), create);
+            again_error = again ? 0 : again.error();
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        CHECK(absent_error == ENOENT);
+        CHECK(again_error == EEXIST);
+        CHECK(read_text(path) == "abc");
+        struct stat info;
+        REQUIRE(::stat(path.c_str(), &info) == 0);
+        CHECK((info.st_mode & 0777) == 0600);
+    });
+}
+
+TEST_CASE("io op: one accept operation takes two connections in turn") {
+    on_each_backend([](Runtime& rt) {
+        const Connection connection;
+        runtime::io::SocketAddress peer;
+        WaitedOp waited;
+        waited.op.kind = IoOpKind::Accept;
+        waited.op.socket = connection.listener.get();
+        waited.op.address = &peer;
+        for (int round = 0; round < 2; ++round) {
+            const dstd::ScopedSocket client = connection.connect();
+            waited.op.accepted = dstd::INVALID_SOCKET_HANDLE;
+            CHECK(run_op(rt.executor()->io_backend(), waited) == 0);
+            const dstd::ScopedSocket accepted(waited.op.accepted);
+            CHECK(waited.op.socket == connection.listener.get());
+            CHECK(accepted.valid());
+            CHECK(accepted.get() != connection.listener.get());
+            CHECK(port_of(peer) == bound_port(client.get()));
+        }
+        // The kernel takes the room as in and out, so a failure must reset it.
+        waited.op.socket = -1;
+        CHECK(run_op(rt.executor()->io_backend(), waited) == -EBADF);
+        CHECK(peer.size == 0);
+    });
+}
+
+TEST_CASE("io op: an accept that a cancel meets loses no socket") {
+    const Connection connection;
+    const int before = dftu_utils_test::open_descriptor_count();
+    int taken = 0;
+    int cancelled = 0;
+    for (int round = 0; round < 60; ++round) {
+        on_each_backend([&](Runtime& rt) {
+            runtime::io::IoBackend& backend = rt.executor()->io_backend();
+            WaitedOp waited;
+            waited.op.kind = IoOpKind::Accept;
+            waited.op.socket = connection.listener.get();
+            waited.op.address = nullptr;
+            waited.op.complete = &waited_op_done;
+            waited.op.context = &waited;
+            backend.submit(waited.op);
+            backend.flush();
+            // First the cancel wins, then the connection, then they race.
+            const int order = round % 4;
+            if (order > 1) ::usleep(static_cast<useconds_t>(round) * 5);
+            dstd::Thread canceller([&] {
+                if (order == 1) wait_true(waited.done, 10000);
+                backend.cancel_pending();
+            });
+            if (order == 0) REQUIRE(wait_true(waited.done, 10000));
+            const dstd::ScopedSocket client = connection.connect();
+            canceller.join();
+            REQUIRE(wait_true(waited.done, 10000));
+            if (order < 2)
+                CHECK(waited.op.result == (order == 0 ? -ECANCELED : 0));
+            if (waited.op.result == 0) {
+                ++taken;
+                CHECK(waited.op.accepted != dstd::INVALID_SOCKET_HANDLE);
+                CHECK(::close(waited.op.accepted) == 0);
+                return;
+            }
+            CHECK(waited.op.result == -ECANCELED);
+            ++cancelled;
+            // The connection must still wait on the listener.
+            pollfd ready{connection.listener.get(), POLLIN, 0};
+            REQUIRE(::poll(&ready, 1, 5000) == 1);
+            const int left =
+                ::accept(connection.listener.get(), nullptr, nullptr);
+            CHECK(left >= 0);
+            ::close(left);
+        });
+    }
+    MESSAGE("accepted " << taken << ", cancelled " << cancelled);
+    CHECK(taken > 0);
+    CHECK(cancelled > 0);
+    CHECK(dftu_utils_test::open_descriptor_count() == before);
+}
+
+TEST_CASE("io op: sendv sends its pieces in order, and recv keeps its flags") {
+    using runtime::io::MessageFlags;
+    on_each_backend([](Runtime& rt) {
+        const Connection connection;
+        const dstd::ScopedSocket client = connection.connect();
+        char peeked[16] = {};
+        char text[16] = {};
+        ssize_t sent = 0;
+        ssize_t too_many = 0;
+        ssize_t peek_size = 0;
+        ssize_t got = 0;
+        auto body = [&]() -> coro::CoroTask<void> {
+            auto accepted =
+                co_await runtime::io::accept(connection.listener.get());
+            CHECK(accepted.has_value());
+            if (!accepted) co_return;
+            char one[] = "one ";
+            char two[] = "two ";
+            char three[] = "three";
+            const runtime::io::Buffer pieces[] = {
+                {one, 4}, {nullptr, 0}, {two, 4}, {three, 5}};
+            sent = co_await runtime::io::sendv(accepted->get(), pieces);
+            peek_size = co_await runtime::io::recv(
+                client.get(), peeked, 13,
+                MessageFlags::Peek | MessageFlags::WaitAll);
+            got = co_await runtime::io::recv(client.get(), text, 13,
+                                             MessageFlags::WaitAll);
+            // On a full socket too, where a good send would wait.
+            char full[4096] = {};
+            // macOS waits here in spite of MSG_DONTWAIT.
+            const int flags = ::fcntl(accepted->get(), F_GETFL);
+            ::fcntl(accepted->get(), F_SETFL, flags | O_NONBLOCK);
+            while (::send(accepted->get(), full, sizeof(full), MSG_DONTWAIT) >
+                   0) {
+            }
+            ::fcntl(accepted->get(), F_SETFL, flags);
+            const dstd::Vector<runtime::io::Buffer> many(
+                static_cast<std::size_t>(::sysconf(_SC_IOV_MAX)) + 1,
+                runtime::io::Buffer{one, 1});
+            too_many = co_await runtime::io::sendv(accepted->get(), many);
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        CHECK(sent == 13);
+        CHECK(peek_size == 13);
+        CHECK(std::strcmp(peeked, "one two three") == 0);
+        CHECK(got == 13);
+        CHECK(std::strcmp(text, "one two three") == 0);
+        CHECK(too_many == -EMSGSIZE);
+    });
+}
+
+TEST_CASE("io op: a send to a peer that left gives EPIPE, not a signal") {
+    on_each_backend([](Runtime& rt) {
+        const Connection connection;
+        dstd::ScopedSocket client = connection.connect();
+        ssize_t sent = 0;
+        ssize_t sent_pieces = 0;
+        auto body = [&]() -> coro::CoroTask<void> {
+            auto accepted =
+                co_await runtime::io::accept(connection.listener.get());
+            CHECK(accepted.has_value());
+            if (!accepted) co_return;
+            const ssize_t shut = co_await runtime::io::shutdown(
+                accepted->get(), runtime::io::ShutdownSide::Send);
+            CHECK(shut == 0);
+            char byte = 'x';
+            const runtime::io::Buffer pieces[] = {{&byte, 1}, {&byte, 1}};
+            sent = co_await runtime::io::send(accepted->get(), &byte, 1);
+            sent_pieces = co_await runtime::io::sendv(accepted->get(), pieces);
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        CHECK(sent == -EPIPE);
+        CHECK(sent_pieces == -EPIPE);
+    });
+}
+
+TEST_CASE("io op: close_socket closes a socket once") {
+    on_each_backend([](Runtime& rt) {
+        dstd::ScopedSocket socket(::socket(AF_INET, SOCK_STREAM, 0));
+        REQUIRE(socket.valid());
+        const int number = socket.release();
+        ssize_t closed = 1;
+        ssize_t closed_again = 0;
+        bool is_gone = false;
+        auto body = [&]() -> coro::CoroTask<void> {
+            closed = co_await runtime::io::close_socket(number);
+            is_gone = ::fcntl(number, F_GETFD) == -1;
+            closed_again = co_await runtime::io::close_socket(-1);
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        CHECK(closed == 0);
+        CHECK(is_gone);
+        CHECK(closed_again == -EBADF);
     });
 }
 
@@ -1814,7 +2206,7 @@ TEST_CASE("io op: a splice into a full pipe ends on cancel on the pool") {
     IoOp op{};
     op.kind = IoOpKind::Splice;
     op.handle = file.fd();
-    op.out_handle = fds[1];
+    op.out_fd = fds[1];
     op.offset = 0;
     op.out_offset = -1;
     op.length = 1;
@@ -1833,7 +2225,7 @@ TEST_CASE("io op: a tee into a full pipe ends on cancel on the pool") {
     IoOp op{};
     op.kind = IoOpKind::Tee;
     op.handle = in[0];
-    op.out_handle = out[1];
+    op.out_fd = out[1];
     op.length = 1;
     check_ends_on_cancel(op);
     for (const int fd : {in[0], in[1], out[0], out[1]}) ::close(fd);
@@ -1852,7 +2244,7 @@ TEST_CASE("io op: a send to a closed peer gives EPIPE, not a signal") {
         ssize_t sent = 0;
         ssize_t sent_message = 0;
         auto body = [&]() -> coro::CoroTask<void> {
-            sent = co_await runtime::io::send(fds[0], &byte, 1, 0);
+            sent = co_await runtime::io::send(fds[0], &byte, 1);
             sent_message = co_await runtime::io::sendmsg(fds[0], &message, 0);
         };
         dftu_utils_test::ok(rt.block_on(body()));
@@ -1918,35 +2310,39 @@ TEST_CASE("io op: openat2 opens a file, and its resolve flags refuse a link") {
         plain.flags = O_RDONLY | O_CLOEXEC;
         runtime::io::OpenHow strict = plain;
         strict.resolve = RESOLVE_NO_SYMLINKS;
-        ssize_t opened = -1;
-        ssize_t through_link = -1;
-        ssize_t refused = 0;
-        ssize_t absent = 0;
+        dstd::Vector<dstd::Expected<dstd::File, int>> results;
         auto body = [&]() -> coro::CoroTask<void> {
-            opened =
-                co_await runtime::io::openat2(AT_FDCWD, path.c_str(), plain);
-            through_link =
-                co_await runtime::io::openat2(AT_FDCWD, link.c_str(), plain);
-            refused =
-                co_await runtime::io::openat2(AT_FDCWD, link.c_str(), strict);
-            absent =
-                co_await runtime::io::openat2(AT_FDCWD, missing.c_str(), plain);
+            results.push_back(
+                co_await runtime::io::openat2(AT_FDCWD, path.c_str(), plain));
+            results.push_back(
+                co_await runtime::io::openat2(AT_FDCWD, link.c_str(), plain));
+            results.push_back(
+                co_await runtime::io::openat2(AT_FDCWD, link.c_str(), strict));
+            results.push_back(co_await runtime::io::openat2(
+                AT_FDCWD, missing.c_str(), plain));
         };
         dftu_utils_test::ok(rt.block_on(body()));
-        if (opened == -ENOSYS) {
+        REQUIRE(results.size() == 4);
+        const auto& opened = results[0];
+        const auto& through_link = results[1];
+        const auto& refused = results[2];
+        const auto& absent = results[3];
+        if (!opened && opened.error() == ENOSYS) {
+            for (const auto& result : results) result.discard();
             MESSAGE("skipped: this kernel has no openat2");
             return;
         }
-        REQUIRE(opened >= 0);
+        REQUIRE(opened.has_value());
+        const int fd = opened->native_handle();
         char bytes[16] = {};
-        CHECK(::read(static_cast<int>(opened), bytes, sizeof(bytes) - 1) == 6);
+        CHECK(::read(fd, bytes, sizeof(bytes) - 1) == 6);
         CHECK(std::strcmp(bytes, "opened") == 0);
-        CHECK((::fcntl(static_cast<int>(opened), F_GETFD) & FD_CLOEXEC) != 0);
-        ::close(static_cast<int>(opened));
-        REQUIRE(through_link >= 0);
-        ::close(static_cast<int>(through_link));
-        CHECK(refused == -ELOOP);
-        CHECK(absent == -ENOENT);
+        CHECK((::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+        CHECK(through_link.has_value());
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == ELOOP);
+        REQUIRE_FALSE(absent.has_value());
+        CHECK(absent.error() == ENOENT);
     });
 }
 

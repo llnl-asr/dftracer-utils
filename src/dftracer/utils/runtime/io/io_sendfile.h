@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 
 #ifdef __linux__
 #include <sys/sendfile.h>
@@ -21,8 +22,8 @@ namespace dftracer::utils::runtime::io {
 /// platform's native sendfile where available and a portable pread+write loop
 /// otherwise. Returns the number of bytes transferred, or a negative value on
 /// error (the caller maps a negative return to -errno).
-inline ssize_t platform_sendfile(int out_fd, int in_fd, off_t offset,
-                                 std::size_t count) {
+inline std::int64_t platform_sendfile(int out_fd, int in_fd, off_t offset,
+                                      std::size_t count) {
 #ifdef __linux__
     off_t off = offset;
     return ::sendfile(out_fd, in_fd, &off, count);
@@ -32,7 +33,7 @@ inline ssize_t platform_sendfile(int out_fd, int in_fd, off_t offset,
     return (ret == 0 || errno == EAGAIN) ? len : -1;
 #else
     char tmp[8192];
-    ssize_t result = 0;
+    std::int64_t result = 0;
     off_t off = offset;
     std::size_t remaining = count;
     while (remaining > 0) {

@@ -81,18 +81,18 @@ Expected<void, Error> fallocate_range(int fd, int mode, std::uint64_t offset,
 }  // namespace
 
 File::~File() {
-    if (handle_ >= 0) internal::close_file(handle_);
+    if (is_open()) internal::close_file(handle_);
 }
 
 File::File(File&& other) noexcept : handle_(other.handle_) {
-    other.handle_ = -1;
+    other.handle_ = INVALID_HANDLE;
 }
 
 File& File::operator=(File&& other) noexcept {
     if (this != &other) {
-        if (handle_ >= 0) internal::close_file(handle_);
+        if (is_open()) internal::close_file(handle_);
         handle_ = other.handle_;
-        other.handle_ = -1;
+        other.handle_ = INVALID_HANDLE;
     }
     return *this;
 }
@@ -216,9 +216,9 @@ std::uint32_t File::direct_alignment(PathView path) {
 }
 
 Expected<void, Error> File::close() noexcept {
-    if (handle_ < 0) return {};
+    if (!is_open()) return {};
     const int fd = handle_;
-    handle_ = -1;
+    handle_ = INVALID_HANDLE;
     if (internal::close_file(fd) != 0 && errno != EINTR) {
         return Unexpected(internal::errno_error(errno, "close"));
     }

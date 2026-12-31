@@ -365,6 +365,12 @@ class Ring {
     /// is full.
     struct io_uring_sqe* get_sqe();
 
+    /// The place of `sqe` in the SQ. A new SQE takes it only after the kernel
+    /// has read the one before.
+    std::size_t slot_of(const struct io_uring_sqe* sqe) const {
+        return static_cast<std::size_t>(sqe - sqes_) >> sqe_shift_;
+    }
+
     /// A 128 byte entry, on a ring with IORING_SETUP_SQE128 or
     /// IORING_SETUP_SQE_MIXED. On a mixed ring it pads with a NOP that posts
     /// nothing when the entry would wrap. Null if the SQ has no room.

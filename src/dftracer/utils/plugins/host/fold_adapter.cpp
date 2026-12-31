@@ -37,7 +37,9 @@
 #include <dftracer/utils/plugins/host/frame_check.h>
 #include <dftracer/utils/plugins/host/port_hub.h>
 #include <dftracer/utils/plugins/task_abi.h>
+#include <dftracer/utils/runtime/fs/on_io.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/schema.h>
@@ -45,8 +47,10 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view.h>
-#include <sys/stat.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -133,6 +137,62 @@ bool io_ok(plugins::AbiTask* task, dstd::StringView op, std::int64_t result) {
     return false;
 }
 
+// A plugin gives the numbers of its own system for an open and a socket, and
+// the types of the I/O layer hold only the portable ones. So these two calls
+// run as blocking ones on an I/O thread. `make` gives a new descriptor.
+template <class Make>
+coro::CoroTask<std::int64_t> system_descriptor(Make make) {
+    auto making = runtime::fs::detail::on_io([&make]() noexcept {
+        const int fd = make();
+        return static_cast<std::int64_t>(fd < 0 ? -errno : fd);
+    });
+    const std::int64_t made = co_await std::move(making);
+    if (made >= 0) runtime::io::forget_fd_kind(static_cast<int>(made));
+    co_return made;
+}
+
+// The message of a plugin's send and recv, whose flags are the system's.
+coro::CoroTask<std::int64_t> send_bytes(int fd, const void* buf,
+                                        std::size_t len, int flags) {
+    struct iovec part{const_cast<void*>(buf), len};
+    struct msghdr message{};
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    co_return co_await runtime::io::sendmsg(fd, &message, flags);
+}
+
+coro::CoroTask<std::int64_t> receive_bytes(int fd, void* buf, std::size_t len,
+                                           int flags) {
+    struct iovec part{buf, len};
+    struct msghdr message{};
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    co_return co_await runtime::io::recvmsg(fd, &message, flags);
+}
+
+// The size of `addr` in `addrlen` goes in and the size of the address comes
+// out, as accept(2) does it.
+coro::CoroTask<std::int64_t> accept_socket(int fd, struct sockaddr* addr,
+                                           socklen_t* addrlen) {
+    if (addr != nullptr && addrlen == nullptr) co_return -EFAULT;
+    runtime::io::SocketAddress peer;
+    auto accepting = runtime::io::accept(fd, addr != nullptr ? &peer : nullptr);
+    auto accepted = co_await accepting;
+    if (!accepted) co_return -accepted.error();
+    if (addr != nullptr) {
+        std::memcpy(addr, peer.bytes, std::min(*addrlen, peer.size));
+        *addrlen = peer.size;
+    }
+    co_return accepted->release();
+}
+
+// The cast is safe: system_types.cpp checks that the layouts match.
+dstd::Span<const runtime::io::Buffer> pieces_of(const struct iovec* iov,
+                                                std::int32_t count) {
+    return {reinterpret_cast<const runtime::io::Buffer*>(iov),
+            static_cast<std::size_t>(count)};
+}
+
 // Runs one I/O call and stores its non-negative result in `slot`, if any.
 template <class Slot, class Make>
 coro::CoroTask<void> io_body(plugins::AbiTask* task, dstd::String op,
@@ -190,7 +250,9 @@ dftu_status io_open(::dftu_ctx* ctx, void*, const char* path,
                     ::dftu_task** out) {
     return io_path_start(
         ctx, out, "open", view_of(path), out_fd, [=](dstd::CStringView copy) {
-            return runtime::io::open(copy, flags, static_cast<mode_t>(mode));
+            return system_descriptor([copy, flags, mode]() noexcept {
+                return ::open(copy.c_str(), flags, static_cast<mode_t>(mode));
+            });
         });
 }
 
@@ -245,18 +307,12 @@ dftu_status io_ftruncate(::dftu_ctx* ctx, void*, std::int32_t fd,
 
 coro::CoroTask<void> fstat_body(plugins::AbiTask* task, std::int32_t fd,
                                 dftu_stat* out) {
-    struct stat st{};
-    const ssize_t rc = co_await runtime::io::fstat(fd, &st);
+    dstd::fs::FileStat st;
+    const std::int64_t rc = co_await runtime::io::fstat(fd, &st);
     if (!io_ok(task, "fstat", rc) || out == nullptr) co_return;
-    out->size = static_cast<std::uint64_t>(st.st_size);
-#if defined(__APPLE__)
-    const struct timespec& mt = st.st_mtimespec;
-#else
-    const struct timespec& mt = st.st_mtim;
-#endif
-    out->mtime_ns = static_cast<std::uint64_t>(mt.tv_sec) * 1000000000ull +
-                    static_cast<std::uint64_t>(mt.tv_nsec);
-    out->mode = static_cast<std::uint32_t>(st.st_mode);
+    out->size = st.size;
+    out->mtime_ns = st.mtime_ns;
+    out->mode = st.mode;
 }
 
 dftu_status io_fstat(::dftu_ctx* ctx, void*, std::int32_t fd, dftu_stat* out_st,
@@ -269,31 +325,35 @@ dftu_status io_fstat(::dftu_ctx* ctx, void*, std::int32_t fd, dftu_stat* out_st,
 dftu_status io_readv(::dftu_ctx* ctx, void*, std::int32_t fd,
                      const struct iovec* iov, std::int32_t iovcnt,
                      std::int64_t* out_n, ::dftu_task** out) {
-    return io_start(ctx, out, "readv", out_n,
-                    [=] { return runtime::io::readv(fd, iov, iovcnt); });
+    return io_start(ctx, out, "readv", out_n, [=] {
+        return runtime::io::readv(fd, pieces_of(iov, iovcnt));
+    });
 }
 
 dftu_status io_writev(::dftu_ctx* ctx, void*, std::int32_t fd,
                       const struct iovec* iov, std::int32_t iovcnt,
                       std::int64_t* out_n, ::dftu_task** out) {
-    return io_start(ctx, out, "writev", out_n,
-                    [=] { return runtime::io::writev(fd, iov, iovcnt); });
+    return io_start(ctx, out, "writev", out_n, [=] {
+        return runtime::io::writev(fd, pieces_of(iov, iovcnt));
+    });
 }
 
 dftu_status io_preadv(::dftu_ctx* ctx, void*, std::int32_t fd,
                       const struct iovec* iov, std::int32_t iovcnt,
                       std::uint64_t off, std::int64_t* out_n,
                       ::dftu_task** out) {
-    return io_start(ctx, out, "preadv", out_n,
-                    [=] { return runtime::io::preadv(fd, iov, iovcnt, off); });
+    return io_start(ctx, out, "preadv", out_n, [=] {
+        return runtime::io::preadv(fd, pieces_of(iov, iovcnt), off);
+    });
 }
 
 dftu_status io_pwritev(::dftu_ctx* ctx, void*, std::int32_t fd,
                        const struct iovec* iov, std::int32_t iovcnt,
                        std::uint64_t off, std::int64_t* out_n,
                        ::dftu_task** out) {
-    return io_start(ctx, out, "pwritev", out_n,
-                    [=] { return runtime::io::pwritev(fd, iov, iovcnt, off); });
+    return io_start(ctx, out, "pwritev", out_n, [=] {
+        return runtime::io::pwritev(fd, pieces_of(iov, iovcnt), off);
+    });
 }
 
 dftu_status io_lseek(::dftu_ctx* ctx, void*, std::int32_t fd, std::int64_t off,
@@ -317,14 +377,14 @@ dftu_status io_accept(::dftu_ctx* ctx, void*, std::int32_t fd,
                       struct sockaddr* addr, socklen_t* addrlen,
                       std::int32_t* out_fd, ::dftu_task** out) {
     return io_start(ctx, out, "accept", out_fd,
-                    [=] { return runtime::io::accept(fd, addr, addrlen); });
+                    [=] { return accept_socket(fd, addr, addrlen); });
 }
 
 dftu_status io_recv(::dftu_ctx* ctx, void*, std::int32_t fd, void* buf,
                     std::uint64_t len, std::int32_t flags, std::int64_t* out_n,
                     ::dftu_task** out) {
     return io_start(ctx, out, "recv", out_n, [=] {
-        return runtime::io::recv(fd, buf, static_cast<std::size_t>(len), flags);
+        return receive_bytes(fd, buf, static_cast<std::size_t>(len), flags);
     });
 }
 
@@ -332,7 +392,7 @@ dftu_status io_send(::dftu_ctx* ctx, void*, std::int32_t fd, const void* buf,
                     std::uint64_t len, std::int32_t flags, std::int64_t* out_n,
                     ::dftu_task** out) {
     return io_start(ctx, out, "send", out_n, [=] {
-        return runtime::io::send(fd, buf, static_cast<std::size_t>(len), flags);
+        return send_bytes(fd, buf, static_cast<std::size_t>(len), flags);
     });
 }
 
@@ -364,7 +424,7 @@ dftu_status io_mkdir(::dftu_ctx* ctx, void*, const char* path,
     return io_path_start(
         ctx, out, "mkdir", view_of(path), static_cast<std::int64_t*>(nullptr),
         [=](dstd::CStringView copy) {
-            return runtime::io::mkdir(copy, static_cast<mode_t>(mode));
+            return runtime::io::mkdir(copy, static_cast<std::uint32_t>(mode));
         });
 }
 
@@ -400,7 +460,8 @@ dftu_status io_socket(::dftu_ctx* ctx, void*, std::int32_t domain,
                       std::int32_t type, std::int32_t protocol,
                       std::int32_t* out_fd, ::dftu_task** out) {
     return io_start(ctx, out, "socket", out_fd, [=] {
-        return runtime::io::socket(domain, type, protocol);
+        return system_descriptor(
+            [=]() noexcept { return ::socket(domain, type, protocol); });
     });
 }
 
@@ -408,14 +469,15 @@ dftu_status io_socket(::dftu_ctx* ctx, void*, std::int32_t domain,
 // the call.
 bool copy_sockaddr(::dftu_ctx* ctx, dstd::StringView op,
                    const struct sockaddr* addr, socklen_t addrlen,
-                   struct sockaddr_storage* out) {
-    if (addr == nullptr || addrlen > sizeof(*out)) {
+                   runtime::io::SocketAddress* out) {
+    if (addr == nullptr || addrlen > sizeof(out->bytes)) {
         host_fail(ctx, DFTU_E_INVALID,
                   dstd::fmt<"{}: the socket address is NULL or too long">(op));
         return false;
     }
-    std::memset(out, 0, sizeof(*out));
-    std::memcpy(out, addr, addrlen);
+    std::memset(out->bytes, 0, sizeof(out->bytes));
+    std::memcpy(out->bytes, addr, addrlen);
+    out->size = addrlen;
     return true;
 }
 
@@ -424,13 +486,11 @@ template <class Call>
 dftu_status sockaddr_start(::dftu_ctx* ctx, std::int32_t fd,
                            const struct sockaddr* addr, socklen_t addrlen,
                            ::dftu_task** out, dstd::StringView op, Call call) {
-    struct sockaddr_storage ss;
-    if (!copy_sockaddr(ctx, op, addr, addrlen, &ss)) return DFTU_E_INVALID;
-    return io_start(
-        ctx, out, dstd::String(op), static_cast<std::int64_t*>(nullptr), [=] {
-            return call(fd, reinterpret_cast<const struct sockaddr*>(&ss),
-                        addrlen);
-        });
+    runtime::io::SocketAddress address;
+    if (!copy_sockaddr(ctx, op, addr, addrlen, &address)) return DFTU_E_INVALID;
+    return io_start(ctx, out, dstd::String(op),
+                    static_cast<std::int64_t*>(nullptr),
+                    [=] { return call(fd, address); });
 }
 
 dftu_status io_connect(::dftu_ctx* ctx, void*, std::int32_t fd,
@@ -453,10 +513,24 @@ dftu_status io_listen(::dftu_ctx* ctx, void*, std::int32_t fd,
                     [=] { return runtime::io::listen(fd, backlog); });
 }
 
+// A number that names no side fails as shutdown(2) does.
+coro::CoroTask<std::int64_t> shutdown_socket(int fd, int how) {
+    using runtime::io::ShutdownSide;
+    ShutdownSide side = ShutdownSide::Both;
+    if (how == SHUT_RD) {
+        side = ShutdownSide::Receive;
+    } else if (how == SHUT_WR) {
+        side = ShutdownSide::Send;
+    } else if (how != SHUT_RDWR) {
+        co_return -EINVAL;
+    }
+    co_return co_await runtime::io::shutdown(fd, side);
+}
+
 dftu_status io_shutdown(::dftu_ctx* ctx, void*, std::int32_t fd,
                         std::int32_t how, ::dftu_task** out) {
     return io_start(ctx, out, "shutdown", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::shutdown(fd, how); });
+                    [=] { return shutdown_socket(fd, how); });
 }
 
 dftu_status io_sendmsg(::dftu_ctx* ctx, void*, std::int32_t fd,
@@ -574,10 +648,11 @@ coro::CoroTask<void> openat2_body(plugins::AbiTask* task, std::int32_t dirfd,
                                   dstd::String path, dftu_open_how how,
                                   std::int32_t* out_fd) {
     const runtime::io::OpenHow open_how{how.flags, how.mode, how.resolve};
-    const std::int64_t result = static_cast<std::int64_t>(
-        co_await runtime::io::openat2(dirfd, path, open_how));
-    if (io_ok(task, "openat2", result) && out_fd != nullptr)
-        *out_fd = static_cast<std::int32_t>(result);
+    auto opening = runtime::io::openat2(dirfd, path, open_how);
+    auto opened = co_await opening;
+    if (io_ok(task, "openat2", opened ? 0 : -opened.error()) &&
+        out_fd != nullptr)
+        *out_fd = opened->release();
 }
 
 dftu_status io_openat2(::dftu_ctx* ctx, void*, std::int32_t dirfd,

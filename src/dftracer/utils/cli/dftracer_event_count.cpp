@@ -31,7 +31,6 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <fcntl.h>
 #include <simdjson.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -239,14 +238,14 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
         co_return common::make_error<"cannot open {}">(common::ErrorCode::Io,
                                                        path.str());
     const int fd = file->native_handle();
-    struct stat st;
-    const ssize_t stat_result = co_await runtime::io::fstat(fd, &st);
+    dstd::fs::FileStat st;
+    const std::int64_t stat_result = co_await runtime::io::fstat(fd, &st);
     if (stat_result != 0)
         co_return common::make_error<"cannot stat {}">(common::ErrorCode::Io,
                                                        path.str());
-    const auto size = static_cast<std::uint64_t>(st.st_size);
-    auto detected = trace::index::detect_file_schema(path, *file, size,
-                                                     common::stat_mtime_ns(st));
+    const std::uint64_t size = st.size;
+    auto detected = trace::index::detect_file_schema(
+        path, *file, size, static_cast<std::int64_t>(st.mtime_ns));
     if (!detected) co_return detected.error();
     const auto& schema = **detected;
     const bool by_path = schema.decoder == trace::index::Decoder::Path;

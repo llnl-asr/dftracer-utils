@@ -24,7 +24,7 @@ dstd::Result<void> TcpListener::start() {
 
 class TcpListener::Connection {
    public:
-    Connection(TcpListener& listener, dstd::ScopedFd fd)
+    Connection(TcpListener& listener, dstd::ScopedSocket fd)
         : listener_(listener), fd_(std::move(fd)) {
         std::lock_guard<std::mutex> lock(listener_.active_mu_);
         listener_.active_fds_.insert(fd_.get());
@@ -42,7 +42,7 @@ class TcpListener::Connection {
 
    private:
     TcpListener& listener_;
-    dstd::ScopedFd fd_;
+    dstd::ScopedSocket fd_;
 };
 
 coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,

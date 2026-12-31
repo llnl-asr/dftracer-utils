@@ -15,7 +15,6 @@
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <fcntl.h>
 
 #include <atomic>
 #include <cerrno>
@@ -337,15 +336,17 @@ class PaddedStripedWriter : public ParallelWriter {
                              bool /*gzip_extension*/,
                              coro::Scope* /*scope*/) override {
         PaddedStripedImpl& s = *impl_;
-        ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
-            path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
+        auto opening = ::dftracer::utils::runtime::io::open(
+            path, {.access = dstd::Access::Write,
+                   .creation = dstd::Creation::AlwaysNew});
+        auto opened = co_await opening;
+        if (!opened) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open padded output: {}",
                                      path.str());
-            co_return static_cast<int>(fd);
+            co_return -opened.error();
         }
-        s.output = make_output_file(std::move(path), static_cast<int>(fd));
-        s.file = dstd::File::from_native_handle(static_cast<int>(fd));
+        s.file = std::move(*opened);
+        s.output = make_output_file(std::move(path), s.file.native_handle());
         s.next_stripe_idx.store(0, std::memory_order_relaxed);
         per_worker_last_.assign(worker_count, dstd::nullopt);
 

@@ -36,7 +36,6 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1628,10 +1627,10 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> process_chunks(
     std::uint64_t& total_uc_size, MemberLog& log,
     const CheckpointIndexer::VisitorList& visitors, bool& truncated,
     std::uint64_t& recovered_bytes, bool& has_open_line) {
-    struct stat st;
-    const ssize_t stat_result = co_await runtime::io::fstat(fd, &st);
+    dstd::fs::FileStat st;
+    const std::int64_t stat_result = co_await runtime::io::fstat(fd, &st);
     if (stat_result != 0) co_return false;
-    const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
+    const std::uint64_t file_size = st.size;
 
     // Pre-scanned slice path: caller supplied the member map and a range.
     // Used by the MPI/distributed indexer to split one file across ranks
@@ -1710,10 +1709,9 @@ build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
     // Before the stat, so a write that the stat misses is not before it.
     const auto now_s =
         static_cast<std::int64_t>(dstd::system_now_ns() / 1000000000);
-    struct stat fst{};
-    const ssize_t fst_result = co_await runtime::io::fstat(fd, &fst);
-    const std::uint64_t compressed_bytes =
-        fst_result == 0 ? static_cast<std::uint64_t>(fst.st_size) : 0;
+    dstd::fs::FileStat fst;
+    const std::int64_t fst_result = co_await runtime::io::fstat(fd, &fst);
+    const std::uint64_t compressed_bytes = fst_result == 0 ? fst.size : 0;
     if (!visitors.empty()) {
         const std::size_t estimated = static_cast<std::size_t>(
             compressed_bytes / (ckpt_size > 0 ? ckpt_size : 1));
@@ -1776,7 +1774,8 @@ build_gzip_index_artifacts(int fd, dstd::PathView gz_path,
     artifacts.recovered_bytes = recovered_bytes;
     artifacts.has_open_line = has_open_line;
     artifacts.is_unsettled =
-        artifacts.has_hole && trace::index::can_keep_mtime(fst.st_mtime, now_s);
+        artifacts.has_hole &&
+        trace::index::can_keep_mtime(common::input_stat_of(fst).mtime, now_s);
     co_return artifacts;
 }
 

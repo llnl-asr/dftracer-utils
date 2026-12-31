@@ -6,7 +6,7 @@
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/result.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
+#include <dftracer/utils/dstd/scoped_socket.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstdint>
@@ -53,7 +53,7 @@ class TcpListener {
 
     dstd::String bind_addr_;
     std::uint16_t port_;
-    dstd::ScopedFd listener_;
+    dstd::ScopedSocket listener_;
     std::mutex active_mu_;
     dstd::HashSet<int> active_fds_;
 };

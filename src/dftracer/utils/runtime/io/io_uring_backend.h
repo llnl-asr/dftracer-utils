@@ -103,7 +103,7 @@ class IoUringBackend : public ThreadPoolFileOps {
     void take_incoming() noexcept;
     void fill_ring() noexcept;
     std::size_t reap() noexcept;
-    void fail(IoOp& op, ssize_t result) noexcept;
+    void fail(IoOp& op, std::int64_t result) noexcept;
     void unlink_waiting(IoOp& op) noexcept;
     void cancel_waiting() noexcept;
 
@@ -121,8 +121,13 @@ class IoUringBackend : public ThreadPoolFileOps {
     // 0 until the ring thread enabled the ring, then 1 or a negative errno.
     std::atomic<int> enable_result_{0};
 
+    static constexpr unsigned RING_ENTRIES = 256;
+
     // Only the ring thread touches these.
     uring::Ring ring_;
+    // One for each SQE, because the kernel reads the header of a Sendv when it
+    // takes the request.
+    struct msghdr send_headers_[RING_ENTRIES];
     IoOp* backlog_head_ = nullptr;
     IoOp* backlog_tail_ = nullptr;
     IoOp* waiting_head_ = nullptr;

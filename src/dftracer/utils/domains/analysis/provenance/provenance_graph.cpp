@@ -926,8 +926,10 @@ coro::CoroTask<dstd::Result<ProvenanceGraph>> extract_provenance_graph(
         else if (auto text = io_acc.sh.find(hash); text != io_acc.sh.end())
             cwd = text->second;
         if (!cwd.starts_with('/')) return {};
-        return dstd::String(
-            dstd::normalize(dstd::PathView(cwd) / file.text).str());
+        // Traces come from Unix, also when we read them on another system.
+        return dstd::String(dstd::normalize(dstd::fmt<"{}/{}">(cwd, file.text),
+                                            dstd::PathStyle::Posix)
+                                .str());
     };
     dstd::Map<dstd::String, ProvenanceFile> files;  // by abs path
     dstd::HashSet<dstd::String> dropped;

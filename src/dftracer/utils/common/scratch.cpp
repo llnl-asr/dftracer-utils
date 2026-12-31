@@ -71,6 +71,20 @@ dstd::String current_user() {
     return u.empty() ? dstd::String("nobody") : u;
 }
 
+// Where our folders go on a mount, empty when we may not write to it. The
+// temporary directory when it is on that disk: any user of Windows can make a
+// folder in the root of a drive, and ours do not belong there.
+dstd::Path place_on(const dstd::Path& mountpoint) {
+    if (!detail::usable_dir(mountpoint)) return {};
+    dstd::Path temp = dstd::internal::large_temp_directory();
+    const auto disk = dstd::fs::stat(mountpoint);
+    const auto temp_disk = dstd::fs::stat(temp);
+    if (disk && temp_disk && disk->id.dev == temp_disk->id.dev &&
+        detail::usable_dir(temp))
+        return temp;
+    return mountpoint;
+}
+
 constexpr dstd::StringView SESSION_PREFIX = "index";
 
 // Where the sessions under `root` have their directories.
@@ -104,16 +118,17 @@ dstd::Path compute_scratch_root(std::uint64_t needed) {
     for (const auto& m : list_mounts()) {
         const int tier = locality_tier(m.kind);
         if (tier == 0) continue;
-        if (!detail::usable_dir(m.mountpoint)) continue;
-        sweep_sessions(m.mountpoint);
-        if (!mount_has_room(m.mountpoint.view(), m.kind, needed)) continue;
-        const auto space = dstd::fs::space(m.mountpoint.view());
+        dstd::Path place = place_on(m.mountpoint);
+        if (place.empty()) continue;
+        sweep_sessions(place);
+        if (!mount_has_room(place.view(), m.kind, needed)) continue;
+        const auto space = dstd::fs::space(place.view());
         if (!space) continue;
         if (tier > best_tier ||
             (tier == best_tier && space->available > best_avail)) {
             best_tier = tier;
             best_avail = space->available;
-            best = m.mountpoint;
+            best = std::move(place);
         }
     }
     return best;
@@ -127,12 +142,14 @@ dstd::Vector<dstd::Path> compute_local_spill_roots() {
     dstd::Vector<detail::SpillBase> bases;
     auto add = [&](dstd::Path dir) {
         if (!detail::usable_dir(dir)) return;
+        for (const detail::SpillBase& known : bases)
+            if (known.dir == dir) return;
         const auto space = dstd::fs::space(dir.view());
         if (!space) return;
         bases.push_back({std::move(dir), space->available});
     };
     for (const auto& m : list_mounts())
-        if (m.kind == FilesystemKind::Local) add(m.mountpoint);
+        if (m.kind == FilesystemKind::Local) add(place_on(m.mountpoint));
     if (dstd::Path temp = dstd::internal::large_temp_directory();
         filesystem_kind(temp) == FilesystemKind::Local)
         add(std::move(temp));

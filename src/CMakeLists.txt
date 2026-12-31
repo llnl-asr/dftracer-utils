@@ -1330,6 +1330,8 @@ set(DFTRACER_UTILS_VEC_SOURCES
 # Highway per-target dispatch functions (N_SSE2 etc.) live in the named
 # HWY_NAMESPACE for HWY_EXPORT and are referenced only within their own TU, so
 # they legitimately have no forward declaration.
+set(DFTRACER_UTILS_HIGHWAY_OPTIONS
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-missing-declarations>)
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dataframe/kernels/arithmetic.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dataframe/kernels/cast_simd.cpp
@@ -1345,7 +1347,7 @@ set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dataframe/kernels/sketch_keys.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dataframe/kernels/stats_simd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dataframe/kernels/string_simd.cpp
-    PROPERTIES COMPILE_OPTIONS -Wno-missing-declarations)
+    PROPERTIES COMPILE_OPTIONS "${DFTRACER_UTILS_HIGHWAY_OPTIONS}")
 
 # The columnar engine (DFTRACER_UTILS_VEC_SOURCES) is built as part of the
 # single dftracer_utils_dataframe target below, not its own library.
@@ -1433,10 +1435,9 @@ set(DFTRACER_UTILS_YAML_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/yaml/records.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/yaml/writer.cpp)
 
-# Highway per-target dispatch functions are referenced only within their TU.
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/yaml/line_index_simd.cpp
-    PROPERTIES COMPILE_OPTIONS -Wno-missing-declarations)
+    PROPERTIES COMPILE_OPTIONS "${DFTRACER_UTILS_HIGHWAY_OPTIONS}")
 
 create_library(
   NAME
@@ -1612,10 +1613,9 @@ set(DFTRACER_UTILS_DUQL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/c_api.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/literal_set.cpp)
 
-# Highway per-target dispatch functions are referenced only within their TU.
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/substr_simd.cpp
-    PROPERTIES COMPILE_OPTIONS -Wno-missing-declarations)
+    PROPERTIES COMPILE_OPTIONS "${DFTRACER_UTILS_HIGHWAY_OPTIONS}")
 
 create_library(
   NAME

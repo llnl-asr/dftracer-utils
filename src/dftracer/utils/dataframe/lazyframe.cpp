@@ -5683,7 +5683,9 @@ std::uint64_t listed_key(dstd::StringView name) {
 // the one of its input.
 std::uint64_t listed_after(const LazyOp& op, const detail::PlanFlags& in) {
     return std::visit(
-        Overloaded{[&](const FormPassthrough auto&) { return in.listed; },
+        Overloaded{[&](const FormPassthrough auto&) -> std::uint64_t {
+                       return in.listed;
+                   },
                    [](const WithColumnOp& o) -> std::uint64_t {
                        return o.name == REST_COLUMN ? 0 : listed_key(o.name);
                    },

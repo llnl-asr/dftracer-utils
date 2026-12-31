@@ -29,6 +29,7 @@
 #include <dftracer/utils/dataframe/kernels/stats.h>   // quantile
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>        // parallel_for
+#include <dftracer/utils/dstd/atomic_ref.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -1770,11 +1771,9 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
                 if ((pv[g >> 3] >> (g & 7)) & 1) continue;
                 const auto r = static_cast<std::uint64_t>(
                     rank[static_cast<std::size_t>(at + g)]);
-                // The builtin, not std::atomic_ref: Apple's libc++ of the
-                // wheel toolchain does not have it.
-                __atomic_fetch_and(&bits[r >> 6],
-                                   ~(std::uint64_t{1} << (r & 63)),
-                                   __ATOMIC_RELAXED);
+                dstd::internal::atomic_ref(bits[r >> 6])
+                    .fetch_and(~(std::uint64_t{1} << (r & 63)),
+                               std::memory_order_relaxed);
                 ++nulls;
             }
             nulls_of[c].fetch_add(nulls, std::memory_order_relaxed);
@@ -3756,12 +3755,13 @@ dstd::Vector<std::int64_t> group_row_counts(const std::int32_t* gid,
     dstd::Vector<std::int64_t> cnt(G, 0);
     if (chunks < 2) {
         std::int64_t* c = cnt.data();
-        parallel_for(
-            n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
-                for (std::int64_t r = b; r < e; ++r)
-                    __atomic_fetch_add(&c[gid[static_cast<std::size_t>(r)]], 1,
-                                       __ATOMIC_RELAXED);
-            });
+        parallel_for(n, std::int64_t{1} << 16,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (std::int64_t r = b; r < e; ++r)
+                             dstd::internal::atomic_ref(
+                                 c[gid[static_cast<std::size_t>(r)]])
+                                 .fetch_add(1, std::memory_order_relaxed);
+                     });
         return cnt;
     }
     dstd::Vector<std::int64_t> part(static_cast<std::size_t>(chunks) * G, 0);
@@ -5533,14 +5533,14 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
                 for (std::int64_t r = b; r < e; ++r) {
                     const std::int32_t v = vid[static_cast<std::size_t>(r)];
                     if (v == null_id) continue;
-                    std::uint64_t* w =
-                        &bits[static_cast<std::size_t>(
-                                  gid[static_cast<std::size_t>(r)]) *
-                                  words +
-                              static_cast<std::size_t>(v >> 6)];
+                    const dstd::internal::atomic_ref word(
+                        bits[static_cast<std::size_t>(
+                                 gid[static_cast<std::size_t>(r)]) *
+                                 words +
+                             static_cast<std::size_t>(v >> 6)]);
                     const std::uint64_t bit = std::uint64_t{1} << (v & 63);
-                    if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & bit))
-                        __atomic_fetch_or(w, bit, __ATOMIC_RELAXED);
+                    if (!(word.load(std::memory_order_relaxed) & bit))
+                        word.fetch_or(bit, std::memory_order_relaxed);
                 }
             });
         parallel_for(static_cast<std::int64_t>(groups), 64,
@@ -5567,9 +5567,9 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
                              const auto r = static_cast<std::size_t>(
                                  pfirst[static_cast<std::size_t>(p)]);
                              if (vid[r] == null_id) continue;
-                             __atomic_fetch_add(
-                                 &counts[static_cast<std::size_t>(gid[r])], 1,
-                                 __ATOMIC_RELAXED);
+                             dstd::internal::atomic_ref(
+                                 counts[static_cast<std::size_t>(gid[r])])
+                                 .fetch_add(1, std::memory_order_relaxed);
                          }
                      });
     }

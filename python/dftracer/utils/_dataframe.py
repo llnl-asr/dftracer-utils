@@ -2924,7 +2924,9 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         if len({tuple(_ext.DataFrame.index_names(p)) for p in parts}) > 1:
             # The index that a pivot made of kept rows is a column beside others.
             parts = [
-                _bound(_ext.DataFrame.with_index(p, [])) if _ext.DataFrame._index_is_made(p) else p
+                _bound(_ext.DataFrame.with_index(p, []))
+                if _ext.DataFrame._index_is_implicit(p)
+                else p
                 for p in parts
             ]
         if any(_ext.DataFrame.index_names(p) for p in parts):

@@ -142,7 +142,7 @@ struct RowIndex {
     dstd::SharedPtr<LabelCache> cache;
     /// Whether an op made the index by its keys from rows that had only the
     /// hidden labels of their positions, so no caller asked for it.
-    bool is_made = false;
+    bool is_implicit = false;
 
     /// An index over `names` with a fresh, empty hash.
     static RowIndex make(dstd::Vector<dstd::SharedString> names);

@@ -226,20 +226,20 @@ TEST_CASE("pivot indexes by its index column and unpivot drops the index") {
     CHECK(u2.index_names().empty());
 
     // Only a pivot of rows with nothing but position labels makes its index.
-    CHECK_FALSE(p.row_index->is_made);
+    CHECK_FALSE(p.row_index->is_implicit);
     DataFrame kept = make_frame().with_row_index("__index_level_0__");
     const dstd::StringView hidden[] = {"__index_level_0__"};
     kept = ok(kept.with_index(hidden));
     DataFrame made = ok(kept.pivot("k1", "k2", "v", "sum"));
     REQUIRE(index_is(made, {"k1"}));
-    CHECK(made.row_index->is_made);
-    CHECK(made.share().row_index->is_made);
-    CHECK(made.head(1).row_index->is_made);
-    CHECK_FALSE(ok(made.with_index(one)).row_index->is_made);
+    CHECK(made.row_index->is_implicit);
+    CHECK(made.share().row_index->is_implicit);
+    CHECK(made.head(1).row_index->is_implicit);
+    CHECK_FALSE(ok(made.with_index(one)).row_index->is_implicit);
     const DataFrame* parts[] = {&made, &made};
-    CHECK(ok(concat(parts)).row_index->is_made);
+    CHECK(ok(concat(parts)).row_index->is_implicit);
     const DataFrame* other[] = {&made, &p};
-    CHECK_FALSE(ok(concat(other)).row_index->is_made);
+    CHECK_FALSE(ok(concat(other)).row_index->is_implicit);
 }
 
 TEST_CASE("rebuild: concat keeps a shared index and drops a mixed one") {

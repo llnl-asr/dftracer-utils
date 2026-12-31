@@ -1605,16 +1605,21 @@ TEST_SUITE("lazy frame ops") {
     }
 
     TEST_CASE("each step after one that lists no column names its columns") {
+        const auto numbers = [](std::int64_t rows) {
+            return test_types::frame({"k", "n"}, i64s({2, 1, 3}),
+                                     i64s({10, 20, 30}))
+                .head(rows);
+        };
         const auto prefixed = [] {
             const dstd::Vector<GroupAgg> aggs{{Agg::Count, "", "c", 0.0}};
             const dstd::Vector<AggDynSpec> dyn{{AggOp::Max, 0.0, ""}};
-            return scan(test_types::frame({"k", "arg.n", "arg.z"},
-                                          i64s({2, 1, 2}), i64s({10, 20, 7}),
-                                          i64s({4, 5, 6})))
+            return scan(test_types::frame(
+                            {"k", "arg.n", "arg.z"}, i64s({2, 1, 2, 3}),
+                            i64s({10, 20, 7, 5}), i64s({4, 5, 6, 7})))
                 .group_by({"k"}, aggs, dyn, "arg.");
         };
-        const auto spread = [] {
-            return scan(make_base())
+        const auto spread = [&](std::int64_t rows) {
+            return scan(numbers(rows))
                 .asof(scan(test_types::frame(
                                {"k", "p", "v"}, i64s({1, 1, 2}),
                                Series::strings(
@@ -1661,7 +1666,7 @@ TEST_SUITE("lazy frame ops") {
              }},
             {"filter_mask",
              [](const LazyFrame& f) {
-                 const dstd::Vector<int> keep = {1, 0};
+                 const dstd::Vector<int> keep = {1, 0, 1};
                  return f.filter_mask(bool_column(keep));
              }},
             {"drop_nulls", [](const LazyFrame& f) { return f.drop_nulls(); }},
@@ -1697,6 +1702,29 @@ TEST_SUITE("lazy frame ops") {
                  return f.select({"k", "n"})
                      .compare_agg(scan(make_variant()), 1);
              }},
+            {"add to a column",
+             [](const LazyFrame& f) {
+                 OpArgs args;
+                 args.str(1, "n")
+                     .str(2, "dftu.series.add")
+                     .str(3, "n")
+                     .str(6, "n");
+                 return f.frame_op("dftu.frame.column_op", args);
+             }},
+            {"join on the right",
+             [](const LazyFrame& f) {
+                 return scan(make_base()).join(f, {"k"}, JoinHow::Left);
+             }},
+            {"join on the right, with_row_index",
+             [](const LazyFrame& f) {
+                 return scan(make_base())
+                     .join(f, {"k"}, JoinHow::Left)
+                     .with_row_index("i");
+             }},
+            {"semi join on the right",
+             [](const LazyFrame& f) {
+                 return scan(make_base()).join(f, {"k"}, JoinHow::Semi);
+             }},
             {"compare_agg of the start",
              [](const LazyFrame& f) { return f.compare_agg(f, 1); }},
             {"asof of the start",
@@ -1714,9 +1742,11 @@ TEST_SUITE("lazy frame ops") {
              }},
         };
         const dstd::Pair<const char*, LazyFrame> heads[] = {
-            {"frame op", row_numbered(make_base())},
+            {"frame op", row_numbered(numbers(3))},
             {"group by of a prefix", prefixed()},
-            {"asof of a pivot", spread()},
+            {"asof of a pivot", spread(3)},
+            {"frame op of no rows", row_numbered(numbers(0))},
+            {"asof of a pivot of no rows", spread(0)},
         };
         for (const auto& [head_name, head] : heads) {
             CAPTURE(head_name);
@@ -1728,15 +1758,16 @@ TEST_SUITE("lazy frame ops") {
                     default_runtime()
                         .submit(s.step(lazy(whole.share())).collect())
                         .get();
-                REQUIRE(want.has_value());
                 for (const std::uint64_t budget : {0, 1 << 20}) {
                     CAPTURE(budget);
                     LazyFrame plan = s.step(head);
                     if (budget > 0) plan = plan.memory_budget(budget);
                     const auto got =
                         default_runtime().submit(plan.collect(2)).get();
-                    if (!got.has_value()) {
-                        CHECK_MESSAGE(false, got.error().message());
+                    if (!got.has_value() || !want.has_value()) {
+                        if (got.has_value() != want.has_value())
+                            CHECK_MESSAGE(false,
+                                          (got ? want : got).error().message());
                         continue;
                     }
                     CHECK(dstd::to_strings(got->names) ==
@@ -1745,6 +1776,28 @@ TEST_SUITE("lazy frame ops") {
                         check_cell_texts(*got, *want);
                 }
             }
+        }
+    }
+
+    TEST_CASE("concat takes the columns of a right side that lists none") {
+        for (const std::uint64_t budget : {0, 1 << 20}) {
+            CAPTURE(budget);
+            const auto both = [&](DataFrame left) {
+                LazyFrame plan =
+                    scan(std::move(left)).concat(row_numbered(make_base()));
+                if (budget > 0) plan = plan.memory_budget(budget);
+                return run(plan.collect(2));
+            };
+            const DataFrame same = both(test_types::frame(
+                {"k", "n", "rn"}, i64s({7}), i64s({8}), i64s({9})));
+            CHECK(i64_col(same, "k") == dstd::Vector<I>{7, 2, 1});
+            CHECK(i64_col(same, "rn") == dstd::Vector<I>{9, 1, 2});
+            const DataFrame others = both(test_types::frame(
+                {"a", "b", "k"}, i64s({7}), i64s({8}), i64s({9})));
+            CHECK(dstd::to_strings(others.names) ==
+                  dstd::Vector<dstd::String>{"a", "b", "k", "n", "rn"});
+            CHECK(i64_col(others, "a") == dstd::Vector<I>{7, NI, NI});
+            CHECK(i64_col(others, "k") == dstd::Vector<I>{9, 2, 1});
         }
     }
 }

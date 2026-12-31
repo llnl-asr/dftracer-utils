@@ -235,6 +235,10 @@ coro::CoroTask<dstd::Result<DataFrame>> drain_cursor(
         if (!m) break;
         DataFrame df;
         df.names = shared_sch;
+        // The join of the parts takes their columns by name.
+        if (sch.empty())
+            if (const auto produced = c.out_names())
+                df.names = dstd::make_shared_strings(*produced);
         df.columns = std::move(m->columns);
         auto added = holder.add(std::move(df));
         if (!added) co_return added.error();
@@ -1790,6 +1794,7 @@ class SampleCursor : public EndingCursor {
             idx = std::move(ni);
         }
         in_.reset();
+        if (off == 0) co_return dstd::nullopt;
         // DataFrame::sample returns survivors in original row order.
         dstd::Vector<std::int64_t> ord(
             static_cast<std::size_t>(best.num_rows()));
@@ -5598,6 +5603,12 @@ bool names_by_data(const LazyOp& op) {
            std::holds_alternative<DescribeOp>(op.node);
 }
 
+// Whether each row of the output of `op` depends on that row alone.
+bool is_elementwise(const FrameOp& op) {
+    return op.name == COLUMN_OP && op.args && !op.args->strings_at(2).empty() &&
+           column_op_elementwise(op.args->strings_at(2).front());
+}
+
 // Whether `op` is a frame op, a deferred op or a group by of a prefix that
 // cannot name its output yet.
 bool lists_no_name(const LazyOp& op) {
@@ -5710,47 +5721,58 @@ dstd::Vector<const LazyFrame*> operands_of(const LazyOp& op) {
     return out;
 }
 
-// Whether the plan of an operand has to be collected before the plan that
-// reads it runs.
-bool must_collect_first(const LazyFrame& other) {
+// Whether a plan of `flags` has columns and its last step lists none of them.
+bool lists_no_column(const detail::PlanFlags& flags) {
+    return flags.named && flags.schema == detail::SchemaState::Empty;
+}
+
+// Whether the plan `other` that `op` reads has to be collected before `op`
+// runs.
+bool must_collect_first(const LazyOp& op, const LazyFrame& other) {
     const detail::PlanFlags& flags = detail::PlanAccess::flags(other);
-    return flags.names_columns || flags.should_run_first;
+    return flags.names_columns || flags.should_run_first ||
+           (added_plan(op) && lists_no_column(flags));
 }
 
 // Whether `op` reads a plan that has to be collected first.
 bool collects_operand(const LazyOp& op) {
-    if (const auto* j = std::get_if<JoinOp>(&op.node))
-        return must_collect_first(j->other);
-    if (const auto* c = std::get_if<ConcatOp>(&op.node))
-        return must_collect_first(c->other);
-    const auto* f = std::get_if<FrameOp>(&op.node);
-    return f && f->args &&
-           std::any_of(f->args->frames().begin(), f->args->frames().end(),
-                       must_collect_first);
+    const dstd::Vector<const LazyFrame*> operands = operands_of(op);
+    return std::any_of(
+        operands.begin(), operands.end(),
+        [&](const LazyFrame* other) { return must_collect_first(op, *other); });
 }
 
 // Whether the columns of the output of `op` are named by the data its plan
 // reads, when `is_named` says so of its input.
 bool names_after(bool is_named, const LazyOp& op) {
+    if (is_named || names_by_data(op)) return true;
     const LazyFrame* added = added_plan(op);
-    return is_named || names_by_data(op) ||
-           (added && detail::PlanAccess::flags(*added).names_columns);
+    if (!added) return false;
+    const detail::PlanFlags& flags = detail::PlanAccess::flags(*added);
+    return flags.names_columns || lists_no_column(flags);
+}
+
+// Whether `op` gives the right columns after a step that lists none: it leaves
+// their names to its input, or reads them off it as it runs.
+bool reads_names_as_it_runs(const LazyOp& op) {
+    if (std::holds_alternative<FilterOp>(op.node) ||
+        std::holds_alternative<FilterMaskOp>(op.node) ||
+        std::holds_alternative<RenameColumnsOp>(op.node))
+        return true;
+    const auto* f = std::get_if<FrameOp>(&op.node);
+    return f && (f->name == COMPARE_AGG_OP || is_elementwise(*f));
 }
 
 // Whether `op` runs on a frame, not on a chain of cursors, after a plan of
 // `flags`: a deferred op, a concat of a plan that has to be collected first or
 // after a plan that names its columns by data, any op but a filter after one
-// that names its columns by data, or any but a filter and a frame op after one
-// that lists no column name.
+// that names its columns by data, or one that has to know the names after a
+// step that lists none.
 bool waits_after(const detail::PlanFlags& flags, const LazyOp& op) {
     if (std::holds_alternative<DeferredOp>(op.node)) return true;
     if (flags.has_data_names && !std::holds_alternative<FilterOp>(op.node))
         return true;
-    // A frame op reads the names off its input as it runs.
-    if (flags.named && flags.schema == detail::SchemaState::Empty &&
-        !std::holds_alternative<FilterOp>(op.node) &&
-        !std::holds_alternative<FrameOp>(op.node))
-        return true;
+    if (lists_no_column(flags) && !reads_names_as_it_runs(op)) return true;
     // The test of LazyFrame::concat: a plan that holds a pivot, to_dummies or
     // describe before this op, also in a plan a semi, anti or nest join reads,
     // is joined by name here.
@@ -6901,9 +6923,6 @@ CursorResult make_cursor(
                             make_series_column(in, sch, o.in_fields, *o.args);
                     if (!streamed || *streamed) return streamed;
                 }
-                const bool elementwise =
-                    o.name == COLUMN_OP &&
-                    column_op_elementwise(o.args->strings_at(2).front());
                 auto args = o.args;
                 if (args && !args->frames().empty()) {
                     dstd::Vector<LazyFrame> sides;
@@ -6913,7 +6932,7 @@ CursorResult make_cursor(
                 }
                 return dstd::make_unique<FrameOpCursor>(
                     std::move(in), own_sch(), o.in_fields, o.name, o.op,
-                    std::move(args), budget, elementwise);
+                    std::move(args), budget, is_elementwise(o));
             },
             [&](const UniqueOp& o) -> CursorResult {
                 dstd::Vector<std::int64_t> key_idx;
@@ -8545,9 +8564,7 @@ struct PlannedScan {
 // `need`.
 RowPick frame_op_pick(const FrameOp& f, RowPick need) {
     if (f.name == COMPARE_AGG_OP) return RowPick::Any;
-    if (f.name == COLUMN_OP && f.args &&
-        column_op_elementwise(f.args->strings_at(2).front()))
-        return need;
+    if (is_elementwise(f)) return need;
     // A window, an as-of join and an interval join sort their rows, with ties
     // in input order.
     return std::max(need, RowPick::ByPlace);
@@ -9197,10 +9214,11 @@ class ShapeCursor final : public OverCursor {
     }
 
     // `f` in the columns of the plan's schema, those beyond it in the rest
-    // column. None when `f` lacks a planned column.
+    // column. None when `f` lacks a planned column. A plan that lists no column
+    // takes the names of `f`.
     dstd::Optional<Morsel> typed_morsel(const DataFrame& f) {
         Morsel m;
-        if (is_named_by_frame_) {
+        if (is_named_by_frame_ || sch_.empty()) {
             names_ = dstd::to_strings(f.names);
             for (const Series& c : f.columns) m.columns.push_back(c.share());
             return m;
@@ -10391,7 +10409,7 @@ coro::CoroTask<dstd::Result<LazyFrame>> collect_others(
         dstd::Vector<LazyFrame> swapped;
         bool any = false;
         for (const LazyFrame* other : operands) {
-            if (!must_collect_first(*other)) {
+            if (!must_collect_first(*op, *other)) {
                 swapped.push_back(*other);
                 continue;
             }
@@ -10923,7 +10941,7 @@ coro::CoroTask<dstd::Result<LazyFrame>> run_first(
             // A concat after columns that the data names is the union of
             // frames, whatever its other side holds: its other side waits too.
             if (const auto* c = std::get_if<ConcatOp>(&ops[i]->node);
-                named && c && !must_collect_first(c->other)) {
+                named && c && !must_collect_first(*ops[i], c->other)) {
                 ConcatOp held = *c;
                 auto set = set_other(
                     held, defer(c->other, "concat",

@@ -254,8 +254,8 @@ bool metadata_rows(const ViewPlan& plan) {
 }
 
 bool reads_each_record(const ViewPlan& plan) {
-    if (plan.query || plan.time_range || plan.timed || plan.offset ||
-        plan.limit || plan.phase != Phase::Any)
+    if (plan.query || plan.time_range || plan.timed || plan.has_window() ||
+        plan.phase != Phase::Any)
         return false;
     const dstd::String& data = plan_record_schema(plan).data;
     return plan.all_records || data.empty() ||
@@ -445,6 +445,7 @@ ViewScannerInput make_scanner_input(const ScanUnit& u,
 coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
     const ViewPlan& plan, const ViewDefinition& vdef,
     std::uint64_t& skipped_out) {
+    if (plan.is_empty_window) co_return dstd::Vector<ScanUnit>{};
     dstd::Vector<dstd::Vector<ScanUnit>> per_file(plan.files.size());
     dstd::Vector<std::uint64_t> skip_v(plan.files.size(), 0);
     dstd::Vector<dstd::Optional<dstd::Error>> errors(plan.files.size());

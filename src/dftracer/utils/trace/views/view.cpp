@@ -70,8 +70,10 @@ void ViewSession::attach_fold_factory(
     dstd::Function<
         dstd::UniquePtr<detail::Fold>(dftracer::utils::dstd::StringIntern&)>
         make,
-    dstd::Function<dstd::Result<void>()> finalize) {
-    detail::add_fold_factory(*state_, std::move(make), std::move(finalize));
+    dstd::Function<dstd::Result<void>()> finalize,
+    dstd::SharedPtr<const Query> wants) {
+    detail::add_fold_factory(*state_, std::move(make), std::move(finalize),
+                             std::move(wants));
 }
 
 void ViewSession::attach_pre_scan(
@@ -87,10 +89,6 @@ dstd::Optional<Query> ViewSession::pushable(const FieldExpr& predicate) {
         return dstd::nullopt;
     }
     return std::move(*query);
-}
-
-void ViewSession::propose_base_prune(Query q) {
-    detail::propose_base_prune(*state_, std::move(q));
 }
 
 Deferred<dataframe::DataFrame> ViewSession::add_collect(
@@ -791,6 +789,7 @@ dstd::Result<detail::scan::ScanPlan> View::absorbed(dstd::StringView method,
         return fail("needs a group_by or agg");
     if (window) {
         const auto [offset, len] = *window;
+        if (len == 0) return detail::scan::empty_window(v);
         v = detail::scan::limit(
             detail::scan::offset(v, static_cast<std::uint64_t>(offset)),
             len == std::numeric_limits<std::int64_t>::max()

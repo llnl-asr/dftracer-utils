@@ -1795,6 +1795,12 @@ ScanPlan limit(const ScanPlan& plan, std::uint64_t n) {
     return next;
 }
 
+ScanPlan empty_window(const ScanPlan& plan) {
+    auto next = clone(plan);
+    next->is_empty_window = true;
+    return next;
+}
+
 ScanPlan offset(const ScanPlan& plan, std::uint64_t n) {
     auto next = clone(plan);
     next->offset = n;
@@ -1921,8 +1927,7 @@ dstd::Optional<ScanPlan> line_export_plan(const dataframe::LazyFrame& plan) {
         dataframe::detail::plan_source(planned).get());
     if (src == nullptr || src->output() != TraceOutput::Events) return {};
     const ScanPlan& v = src->scan_plan();
-    if (!detail::is_row_query(*v) || !v->select.empty() || v->offset != 0 ||
-        v->limit != 0)
+    if (!detail::is_row_query(*v) || !v->select.empty() || v->has_window())
         return {};
     return v;
 }

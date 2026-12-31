@@ -219,7 +219,7 @@ class Cut final : public Source {
             Morsel out = std::move(*cut);
             out.rows = rows;
             out.batch_index = -1;
-            out.numbered = false;
+            out.ids = RowIds::None;
             at_ += rows;
             co_return MorselResult(std::move(out));
         }

@@ -771,10 +771,7 @@ NO_FRAME_READ = {
         "makes a frame of other data",
     ),
     **dict.fromkeys(("__init__", "__new__"), "makes a frame of other data"),
-    **dict.fromkeys(
-        ("__annotations__", "__array_priority__", "__doc__", "__module__", "__slots__"),
-        "no method",
-    ),
+    **dict.fromkeys(("__array_priority__", "__slots__"), "no method"),
     **dict.fromkeys(("write", "write_trace"), "writes records, which have the fields of an event"),
     "to_markdown": "needs the package tabulate; it prints the to_pandas frame",
 }
@@ -1017,11 +1014,18 @@ def test_a_query_under_a_level_reads_and_makes_the_named_columns():
 TABLES = (BY_NUMBER, BY_NAME, ROWS_ONLY, MAKES_COLUMNS, TAKES_ALL, FIRST, REFUSED)
 
 
+class _Plain:
+    """What this Python adds to each class on its own."""
+
+    field: int
+
+
 def test_every_method_of_a_frame_is_in_a_table():
     """A new method of the class goes in a table, or in the list of the ones that
     read no frame."""
     public = {n for n in dir(DataFrame) if not n.startswith("_")}
     public |= {n for c in DataFrame.__mro__[:-1] for n in vars(c) if n.startswith("__")}
+    public -= {"__annotations__", "__annotations_cache__", *vars(_Plain)}
     tables = {name.split()[0] for table in TABLES for name in table}
     assert public - tables - set(NO_FRAME_READ) == set()
     assert (tables | set(NO_FRAME_READ)) - public == {"[name]"}

@@ -514,7 +514,9 @@ dftracer_view
 - ``--schema <id>``: Read records as this registered record schema instead of the one recorded for each file
 - ``--select <cols>``: Project the result to these columns, comma-separated
 - ``--limit <n>``: Cap the output to N rows/events (0 = unlimited)
-- ``--offset <n>``: Skip the first N rows/events before applying ``--limit``
+- ``--offset <n>``: Skip the first N rows/events before applying ``--limit``.
+  A written trace counts the events in input order.
+  Printed events are counted as the scan finishes them, so use ``-q '... | take n'`` there for the first ``n`` in input order
 - ``--time-scale <ratio>``: Scale timestamps/durations by this
   ns-per-unit ratio (0 = leave as stored)
 - ``--memory-budget <bytes>``: Spill aggregation to disk past N in-core

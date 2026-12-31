@@ -297,7 +297,8 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path = false);
 /// set (phase("metadata")), which emits the records as rows with their args
 /// flattened like any event's.
 ///
-/// build() materializes one frame over every accumulated event, so the column
+/// build() materializes one frame over every accumulated event, in the order
+/// of the scan's units whichever worker read them, so the column
 /// union is exact and no cross-slot schema reconciliation is needed. Types are
 /// inferred per arg column: int64 unless a real forces Float64, or a string
 /// value forces String (numbers stringified).
@@ -330,17 +331,18 @@ class NativeRowFold : public UnitlessFold {
     dstd::Result<void> step(const FoldBatch& batch) override {
         for (const FoldEvent& ev : batch.events) {
             if (leaves_out(ev.phase, keep_metadata_)) continue;
-            events_.push_back(ev);
+            if (units_.empty() || units_.back().seq != batch.unit.seq)
+                units_.push_back({batch.unit.seq, {}});
+            units_.back().events.push_back(ev);
         }
         return {};
     }
 
     dstd::Result<void> merge(Fold& other) override {
         auto& o = static_cast<NativeRowFold&>(other);
-        events_.insert(events_.end(),
-                       std::make_move_iterator(o.events_.begin()),
-                       std::make_move_iterator(o.events_.end()));
-        o.events_.clear();
+        units_.insert(units_.end(), std::make_move_iterator(o.units_.begin()),
+                      std::make_move_iterator(o.units_.end()));
+        o.units_.clear();
         return {};
     }
 
@@ -348,16 +350,22 @@ class NativeRowFold : public UnitlessFold {
         co_return true;
     }
 
-    /// Build the accumulated events into one native DataFrame. Drains events_.
+    /// Build the accumulated events into one native DataFrame. Drains the fold.
     dataframe::DataFrame build();
 
    private:
+    // The kept events of one scan unit, which one worker reads whole.
+    struct UnitEvents {
+        std::size_t seq;
+        dstd::Vector<FoldEvent> events;
+    };
+
     const dftracer::utils::dstd::StringIntern* intern_;
     dstd::Vector<dstd::String> select_;  // empty = every column
     double time_scale_;                  // ts/dur multiplier (1.0 = none)
     bool keep_metadata_;                 // phase("metadata"): keep ph=4 records
     bool by_path_;
-    dstd::Vector<FoldEvent> events_;
+    dstd::Vector<UnitEvents> units_;
 };
 
 }  // namespace dftracer::utils::trace::views::detail

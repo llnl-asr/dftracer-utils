@@ -50,7 +50,7 @@ class SinkRun {
    private:
     // False when the batch ends with this morsel.
     bool take(Morsel m) {
-        row_base_.push_back(m.numbered ? m.row_id() : rows_seen_);
+        row_base_.push_back(m.ids == RowIds::Rows ? m.row_id() : rows_seen_);
         rows_seen_ = std::max(rows_seen_, row_base_.back() + m.rows);
         batch_.push_back(std::move(m));
         if (op_.over_limit(batch_) || batch_.size() >= batch_morsels_)

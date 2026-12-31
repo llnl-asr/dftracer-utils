@@ -4,6 +4,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/platform_compat.h>
+#include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/named.h>
@@ -14,6 +15,7 @@
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
@@ -24,6 +26,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -642,8 +645,20 @@ struct UnitHold {
 
 struct LineBatch {
     dstd::String text;
+    std::uint64_t line_count = 0;
     dstd::SharedPtr<UnitHold> hold;
 };
+
+// Drops the other lines.
+void keep_lines(dstd::String& text, std::uint64_t first, std::uint64_t count) {
+    const auto after = [&](std::size_t from, std::uint64_t lines) {
+        for (; lines > 0; --lines) from = text.find('\n', from) + 1;
+        return from;
+    };
+    const std::size_t begin = after(0, first);
+    text.resize(after(begin, count));
+    text.erase(0, begin);
+}
 
 }  // namespace
 
@@ -665,8 +680,9 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     options.memory_budget = memory::resolve_spill_budget(
         options.memory_budget != 0 ? options.memory_budget
                                    : plan.memory_budget);
-    const std::uint64_t scan_budget =
-        writer::split_sink_budget(options.memory_budget).scan;
+    // Of nothing, every unit would start at once.
+    const std::uint64_t scan_budget = std::max<std::uint64_t>(
+        1, writer::split_sink_budget(options.memory_budget).scan);
     auto opening = writer::OutputWriter::open(std::move(options));
     if (!opening) co_return opening.error();
     writer::OutputWriter out = std::move(*opening);
@@ -677,10 +693,8 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     std::atomic<std::uint64_t> invalid{0}, unconverted{0};
     // Set when the writer or a scan fails, so the producers stop.
     std::atomic<bool> failed{false};
-    // offset and limit apply in arrival order, as in run_export: the events
-    // kept are not a stable page.
+    // Only the unit whose turn it is counts its lines for offset and limit.
     const bool windowed = plan.offset != 0 || plan.limit != 0;
-    std::mutex window_mu;
     std::uint64_t seen = 0, kept = 0;
     std::atomic<bool> filled{false};
     std::mutex scan_error_mu;
@@ -690,6 +704,13 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     // As fuse does: a unit reserves unit_reserve_bytes from the scan's share
     // of the sink budget.
     coro::AsyncSemaphore budget(scan_budget);
+    // A unit sends its lines and ends after the units before it. They are
+    // claimed in order, so the first one never waits for budget they hold, and
+    // the units at work are always `producer_count` in a row at most.
+    dstd::Deque<coro::AsyncEvent> turns(producer_count);
+    turns.front().set();
+    coro::AsyncSemaphore claim(1);
+    std::size_t next_unit = 0;
     auto ch = coro::make_channel<LineBatch>(2 * producer_count + 1);
     // One producer that every scan task shares. It is made before the
     // consumer waits and released when the last scan task ends, which closes
@@ -707,19 +728,81 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
         return is_cancelled(plan) || failed.load(std::memory_order_relaxed) ||
                filled.load(std::memory_order_relaxed);
     };
-    auto produce = [&](std::size_t w) -> coro::CoroTask<void> {
+    // The first line in the window and the count from there on, of the next
+    // `lines` lines. Only for the unit whose turn it is.
+    const auto take_window = [&](std::uint64_t lines) {
+        const std::uint64_t first =
+            std::min(lines, plan.offset - std::min(seen, plan.offset));
+        std::uint64_t count = lines - first;
+        seen += lines;
+        if (plan.limit != 0) {
+            count = std::min(count, plan.limit - kept);
+            kept += count;
+            if (kept == plan.limit)
+                filled.store(true, std::memory_order_relaxed);
+        }
+        return dstd::Pair<std::uint64_t, std::uint64_t>{first, count};
+    };
+    // No unit gives more lines than this to the window.
+    constexpr std::uint64_t NO_MOST = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t most_lines =
+        plan.limit == 0 || plan.limit > NO_MOST - plan.offset
+            ? NO_MOST
+            : plan.offset + plan.limit;
+    const auto send_all =
+        [&](dstd::Vector<LineBatch>& batches) -> coro::CoroTask<void> {
+        for (LineBatch& batch : batches) {
+            // A unit that stops early passes its turn on at once.
+            if (stopping()) break;
+            if (windowed) {
+                const auto [first, count] = take_window(batch.line_count);
+                if (count == 0) continue;
+                if (count != batch.line_count)
+                    keep_lines(batch.text, first, count);
+            }
+            auto sending = prod->send(std::move(batch));
+            co_await std::move(sending);
+        }
+        batches.clear();
+    };
+    auto produce = [&]() -> coro::CoroTask<void> {
         dftracer::utils::json::RecordParser proj_parser;
-        for (std::size_t i = w; i < units.size(); i += producer_count) {
-            if (stopping()) co_return;
-            const std::uint64_t reserve = unit_reserve_bytes(units[i]);
-            auto acquiring = budget.acquire(reserve);
-            co_await acquiring;
-            auto hold = dstd::make_shared<UnitHold>(&budget, reserve);
+        dstd::Vector<LineBatch> batches;
+        for (;;) {
+            std::size_t i = 0;
+            dstd::SharedPtr<UnitHold> hold;
+            {
+                auto claiming = claim.permit();
+                const auto claimed = co_await claiming;
+                if (stopping() || next_unit == units.size()) co_return;
+                const std::uint64_t reserve =
+                    unit_reserve_bytes(units[next_unit]);
+                auto acquiring = budget.acquire(reserve);
+                co_await acquiring;
+                hold = dstd::make_shared<UnitHold>(&budget, reserve);
+                if (stopping()) co_return;
+                i = next_unit++;
+            }
+            coro::AsyncEvent& turn = turns[i % producer_count];
+            const auto pass = dstd::defer([&] {
+                turn.reset();
+                turns[(i + 1) % producer_count].set();
+            });
             ViewScannerInput sin =
                 make_scanner_input(units[i], vdef, vdef.query);
             ViewScannerUtility scanner;
             auto gen = scanner(sin);
+            std::uint64_t unit_lines = 0;
             for (;;) {
+#if DFTRACER_UTILS_TEST_PROBES
+                if (auto* probe = g_scan_unit_probe.load())
+                    probe(units[i], false);
+#endif
+                if (turn.is_set()) {
+                    auto sending = send_all(batches);
+                    co_await std::move(sending);
+                }
+                if (stopping()) co_return;
                 auto next = co_await gen.next();
                 if (!next) break;
                 if (!*next) {
@@ -727,33 +810,34 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
                     co_return;
                 }
                 auto& b = *next;
-                if (stopping()) co_return;
                 matched.fetch_add(b->events_matched, std::memory_order_relaxed);
                 scanned.fetch_add(b->events_scanned, std::memory_order_relaxed);
                 invalid.fetch_add(b->lines_invalid, std::memory_order_relaxed);
                 unconverted.fetch_add(b->values_unconverted,
                                       std::memory_order_relaxed);
-                std::size_t begin = 0;
-                std::size_t end = b->events.size();
-                if (windowed && end != 0) {
-                    std::lock_guard<std::mutex> lk(window_mu);
-                    if (seen < plan.offset)
-                        begin = static_cast<std::size_t>(
-                            std::min<std::uint64_t>(end, plan.offset - seen));
-                    seen += end;
-                    if (plan.limit != 0) {
-                        end = begin +
-                              static_cast<std::size_t>(std::min<std::uint64_t>(
-                                  end - begin, plan.limit - kept));
-                        kept += end - begin;
-                        if (kept >= plan.limit)
-                            filled.store(true, std::memory_order_relaxed);
+                // Only lines that the window can keep are projected.
+                std::uint64_t first = 0;
+                std::uint64_t count = b->events.size();
+                const bool has_turn = turn.is_set();
+                if (has_turn) {
+                    auto sending = send_all(batches);
+                    co_await std::move(sending);
+                    if (stopping()) co_return;
+                    if (windowed) {
+                        const auto window = take_window(count);
+                        first = window.first;
+                        count = window.second;
                     }
+                } else {
+                    count = std::min(count, most_lines - unit_lines);
+                    unit_lines += count;
                 }
-                if (begin == end) continue;
-                LineBatch batch{dstd::String(), hold};
-                for (std::size_t e = begin; e < end; ++e) {
-                    const dstd::StringView line = b->events[e];
+                if (count == 0) continue;
+                LineBatch batch{dstd::String(), count, hold};
+                for (const dstd::StringView line :
+                     dstd::Span<const dstd::StringView>(b->events).subspan(
+                         static_cast<std::size_t>(first),
+                         static_cast<std::size_t>(count))) {
                     // The newline, and the line when it is not projected.
                     std::size_t more = 1;
                     dstd::Result<void> put;
@@ -772,9 +856,21 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
                     if (plan.select.empty()) batch.text.append(line);
                     batch.text.push_back('\n');
                 }
+                if (!has_turn) {
+                    batches.push_back(std::move(batch));
+                    continue;
+                }
                 auto sending = prod->send(std::move(batch));
                 co_await std::move(sending);
             }
+#if DFTRACER_UTILS_TEST_PROBES
+            if (auto* probe = g_scan_unit_probe.load()) probe(units[i], true);
+#endif
+            if (batches.empty()) hold.reset();
+            auto waiting = turn.wait();
+            co_await waiting;
+            auto sending = send_all(batches);
+            co_await std::move(sending);
             if (progress)
                 (*progress)(
                     units_done.fetch_add(1, std::memory_order_relaxed) + 1,
@@ -786,7 +882,7 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
         auto scanning =
             coro::with_scope([&](coro::Scope& workers) -> coro::CoroTask<void> {
                 for (std::size_t w = 0; w < producer_count; ++w)
-                    workers.spawn(produce(w));
+                    workers.spawn(produce());
                 co_return;
             });
         co_await std::move(scanning);
@@ -832,7 +928,8 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
 
     ExportStats st;
     st.chunks_skipped = skipped;
-    st.chunks_scanned = units.size();
+    st.chunks_scanned = next_unit;
+    st.truncated = filled.load(std::memory_order_relaxed);
     st.events_matched = matched.load(std::memory_order_relaxed);
     st.events_scanned = scanned.load(std::memory_order_relaxed);
     st.lines_invalid = invalid.load(std::memory_order_relaxed);
@@ -2173,12 +2270,27 @@ coro::CoroTask<dstd::Result<ExportStats>> run_scan_batches(
 
 // An externally-built Fold joined to the shared scan (the plugin/JIT seam).
 // `make` builds it with the scan's intern so ids agree and per-worker slices
-// merge; `finalize` runs after the merge.
+// merge; `finalize` runs after the merge; `wants` names the events it uses.
 struct FoldFactory {
     dstd::Function<dstd::UniquePtr<Fold>(dftracer::utils::dstd::StringIntern&)>
         make;
     dstd::Function<dstd::Result<void>()> finalize;
+    dstd::SharedPtr<const duql::Query> wants;
 };
+
+// The events that at least one of the folds wants, or none when one of them
+// wants every event.
+static dstd::Optional<duql::Query> wanted_events(
+    dstd::Span<const FoldFactory> folds) {
+    dstd::Optional<duql::Query> out;
+    for (std::size_t i = 0; i < folds.size(); ++i) {
+        const auto& wants = folds[i].wants;
+        if (!wants) return dstd::nullopt;
+        if (i != 0 && wants == folds[i - 1].wants) continue;
+        out = out ? duql::disjoin(*out, *wants) : *wants;
+    }
+    return out;
+}
 
 struct StreamBranch {
     dstd::SharedPtr<const ViewPlan> plan;
@@ -2195,11 +2307,6 @@ struct ViewSessionState {
     dstd::Vector<
         dstd::Function<coro::CoroTask<dstd::Result<void>>(const ScanPlan&)>>
         pre_scans;
-    /// A narrowing an attached fold offered for the shared scan, applied by
-    /// execute() only when no other branch exists. The scan feeds every
-    /// branch, so narrowing it for one would starve the rest; whether that
-    /// holds is knowable only here, after every branch has been added.
-    dstd::Optional<duql::Query> proposed_prune;
     /// The first error a registration kept; run_session ends with it.
     dstd::Optional<dstd::Error> error;
 };
@@ -2209,10 +2316,6 @@ dstd::SharedPtr<ViewSessionState> make_view_session_state(
     auto st = dstd::make_shared<ViewSessionState>();
     st->plan = std::move(plan);
     return st;
-}
-
-void propose_base_prune(ViewSessionState& state, duql::Query q) {
-    state.proposed_prune = std::move(q);
 }
 
 void add_branch(ViewSessionState& state, BranchHooks hooks) {
@@ -2232,8 +2335,10 @@ void add_fold_factory(
     ViewSessionState& state,
     dstd::Function<dstd::UniquePtr<Fold>(dftracer::utils::dstd::StringIntern&)>
         make,
-    dstd::Function<dstd::Result<void>()> finalize) {
-    state.fold_factories.push_back({std::move(make), std::move(finalize)});
+    dstd::Function<dstd::Result<void>()> finalize,
+    dstd::SharedPtr<const duql::Query> wants) {
+    state.fold_factories.push_back(
+        {std::move(make), std::move(finalize), std::move(wants)});
 }
 
 void add_pre_scan(
@@ -2594,16 +2699,13 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     // One fused scan drives every branch: an EngineAggFold per aggregation and
     // one BranchDriverFold parsing raw lines for the fold/export branches.
     ViewPlan scan_plan = plan;
-    // A fold-only session may narrow the shared scan: with no other branch
-    // there is nobody to starve, and the index can skip whole chunks.
-    if (state->branches.empty() && state->proposed_prune) {
-        if (scan_plan.query) {
-            scan_plan.query =
-                duql::conjoin(*scan_plan.query, *state->proposed_prune);
-        } else {
-            scan_plan.query = *state->proposed_prune;
-        }
-    }
+    // A scan that feeds folds alone reads the events that one of them wants, so
+    // the index can skip whole chunks.
+    if (state->branches.empty() && !has_streams)
+        if (const auto wanted = wanted_events(state->fold_factories))
+            scan_plan.query = scan_plan.query
+                                  ? duql::conjoin(*scan_plan.query, *wanted)
+                                  : *wanted;
     if (auto resolved = resolve_record_schema(plan); !resolved)
         co_return resolved.error();
     // The branches share one scan, so a view must hold the metadata records
@@ -2621,13 +2723,19 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     ViewPlan wanted = plan;
     wanted.all_records =
         plan.all_records || (branch_reads_metadata && !metadata_rows(plan));
+    // The rows of a trace come in its order, which a saved view need not have.
+    const bool gives_rows =
+        has_streams || std::any_of(raw_b.begin(), raw_b.end(),
+                                   [](const ScanBranch* sb) -> bool {
+                                       return bool{sb->br->make_unit_consumer};
+                                   });
     dstd::Optional<dstd::Vector<ViewFile>> mv;
-    if (wanted.all_records == plan.all_records || !plan.query)
+    if (!gives_rows && (wanted.all_records == plan.all_records || !plan.query))
         mv = index::cache::find_subsuming_view(wanted);
     // A plugin's store is that of the files its scan reads, so its folds keep
     // the view that they have with no other branch.
     dstd::Optional<dstd::Vector<ViewFile>> own;
-    if (has_factories && wanted.all_records != plan.all_records)
+    if (has_factories && (gives_rows || wanted.all_records != plan.all_records))
         own = index::cache::find_subsuming_view(plan);
     const auto is_same = [](const ViewFile& a, const ViewFile& b) {
         return a.file_path == b.file_path;

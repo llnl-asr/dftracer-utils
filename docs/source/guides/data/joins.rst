@@ -18,7 +18,8 @@ key that shares its left key's name (emitted once, in the type of the left key).
 Any other right column whose
 name collides with a left column gets a suffix (``_right`` by default). Matched
 rows keep the left frame's order; ``right`` / ``outer`` append the unmatched
-right rows at the end. ``semi`` / ``anti`` return the left frame's columns only,
+right rows at the end. A lazy join that goes to disk gives its rows in no set
+order, unless a later step reads rows by their place. ``semi`` / ``anti`` return the left frame's columns only,
 one row per left row with / without a match. ``cross`` pairs every left row with
 every right row and takes no keys.
 

@@ -709,6 +709,8 @@ integer literals.
 
 Without a ``sort``, rows come in input order: by file path, then by line.
 The order does not depend on the number of workers or the checkpoint size.
+Files that you name one by one keep the order you give them in.
+``dftracer_view`` without a stage after the scan writes plain event lines as the scan finishes them.
 
 Columns after the scan
 ~~~~~~~~~~~~~~~~~~~~~~

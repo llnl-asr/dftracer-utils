@@ -367,6 +367,7 @@ Write a new trace
 To export matching events back out as a re-indexable ``.pfw.gz`` trace rather than a table, use the trace query's own export path.
 Use ``sink_json`` in C++ for newline-delimited events.
 Use ``sink_trace`` in C++ or ``TraceViewer.sink_trace(path)`` in Python for the parallel multi-member writer.
+``sink_trace`` keeps the events in the order of the trace, and ``sink_json`` writes them as the scan finishes them.
 See :doc:`../../api/trace_viewer`.
 
 A worked round trip

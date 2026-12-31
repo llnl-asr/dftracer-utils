@@ -55,7 +55,8 @@ std::uint64_t morsel_bytes(const dataframe::Morsel& m);
 /// its producer registration. With a `branch` plan, the fold serves one branch
 /// of a shared session scan: it keeps only the events that plan's phase and
 /// query select, as its own scan would. Ordered folds send a unit number
-/// for late rows and an empty marker at the end of each unit.
+/// for late rows and an empty marker at the end of each unit that was read
+/// whole or left out.
 class StreamRowFold : public Fold {
    public:
     StreamRowFold(
@@ -122,7 +123,8 @@ class StreamRowFold : public Fold {
     dstd::Result<void> step(const FoldBatch& batch) override;
 
     void seal_unit(const ScanUnit& unit) override { end_unit(unit); }
-    void drop_unit(const ScanUnit& unit) override { end_unit(unit); }
+    // No marker: the reader may not go on to a later unit.
+    void drop_unit(const ScanUnit&) override {}
     void skip_unit(const ScanUnit& unit) override { end_unit(unit); }
     dstd::Result<void> merge(Fold&) override { return {}; }
 

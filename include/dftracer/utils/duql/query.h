@@ -98,6 +98,8 @@ inline const QueryNode& QueryAccess::root(const Query& q) { return *q.root_; }
 
 /// `a and b`, sharing the expression terms of both.
 Query conjoin(const Query& a, const Query& b);
+/// `a or b`, sharing the expression terms of both.
+Query disjoin(const Query& a, const Query& b);
 
 inline auto Expr::build() const { return Query::from_string(to_string()); }
 

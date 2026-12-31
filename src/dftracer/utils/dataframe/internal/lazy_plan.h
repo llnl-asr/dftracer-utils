@@ -59,10 +59,10 @@ LazyFrame optimize_plan(const LazyFrame& lf);
 std::uint64_t plan_fingerprint(const LazyFrame& lf);
 
 // The C++ callbacks of one run of a tap: `rows` on each morsel (its columns
-// under their names), `end` once when the input is drained. An error from
-// either fails the run.
+// under their names, and its Morsel::place()), `end` once when the input is
+// drained. An error from either fails the run.
 struct TapRun {
-    dstd::Function<dstd::Result<void>(const DataFrame&)> rows;
+    dstd::Function<dstd::Result<void>(const DataFrame&, std::int64_t)> rows;
     dstd::Function<dstd::Result<void>()> end;
 };
 

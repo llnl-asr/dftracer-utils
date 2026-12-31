@@ -300,6 +300,12 @@ inline bool is_text_by_ref(const Series& c) {
             c.encoding() == Encoding::View);
 }
 
+// The first place after every row of `m`.
+inline std::int64_t end_place(const Morsel& m) {
+    return m.place() +
+           (m.ids == RowIds::Rows ? std::max<std::int64_t>(m.rows, 1) : 1);
+}
+
 // The rows [off, off + len) of a morsel, also for list and struct columns.
 inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
                            std::int64_t len) {
@@ -309,7 +315,7 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     DataFrame s = tmp.slice(off, len);
     Morsel out;
     out.rows = len;
-    if (m.numbered) out.set_row_id(m.row_id() + off);
+    out.take_ids(m, off);
     out.columns.reserve(s.columns.size());
     const bool capped = memory::explicit_hard_cap() != 0;
     for (const Series& c : s.columns) {
@@ -905,6 +911,11 @@ bool has_limit(const LazyFrame& plan);
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
     const LazyFrame& plan, std::int64_t batch_size = 0, bool one_type = true);
 
+// The frames of `plan` as its sources finish them, for a reader of rows in any
+// order; LazyFrame::stream() without `typed`, else stream_typed().
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_unordered(
+    const LazyFrame& plan, std::int64_t batch_size, bool typed);
+
 // A cursor that lets its state go at its end, as a caller can keep it long
 // after its last row. `pull` gives the rows. Its end or its error runs `close`
 // once, and each later call gives that end or error again.
@@ -1123,7 +1134,6 @@ inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
     for (Morsel* part : {&head, &tail}) {
         if (batch[at].dyn)
             part->dyn = dstd::make_unique<MorselDyn>(*batch[at].dyn);
-        if (!part->numbered) part->batch_index = batch[at].batch_index;
         part->ordering = batch[at].ordering;
         part->ordered_column = batch[at].ordered_column;
         part->ordered_descending = batch[at].ordered_descending;
@@ -1207,7 +1217,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
         row_base.clear();
         std::int64_t batch_rows = 0;
         for (const Morsel& m : batch) {
-            row_base.push_back(m.numbered ? m.row_id() : rows_seen);
+            row_base.push_back(m.ids == RowIds::Rows ? m.row_id() : rows_seen);
             rows_seen = std::max(rows_seen, row_base.back() + m.rows);
             batch_rows += m.rows;
         }

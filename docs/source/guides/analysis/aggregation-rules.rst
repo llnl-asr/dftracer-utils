@@ -234,6 +234,7 @@ This works for an integer key and for a string key of any length.
 Each partition folds its own rows into its own state.
 So the memory above the input is one copy of the groups, not one copy per thread.
 The groups come back in the order that they first appear in the frame.
+A lazy group-by over a trace gives its groups in no set order.
 
 When the groups pass ``DFTRACER_UTILS_MEM_BUDGET``, a group-by with keys goes through files on disk and keeps that order.
 See :doc:`../runtime/memory-budget`.

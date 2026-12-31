@@ -2,7 +2,9 @@
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -12,7 +14,7 @@
 
 namespace dftracer::utils::dataframe::exec {
 
-dstd::Result<void> PartHolder::add(DataFrame&& df) {
+dstd::Result<void> PartHolder::add(DataFrame&& df, std::int64_t place) {
     if (budget_ != memory::NO_SPILL_BUDGET) {
         if (!file_)
             held_ = dstd::bits::add_sat<std::uint64_t>(
@@ -28,8 +30,30 @@ dstd::Result<void> PartHolder::add(DataFrame&& df) {
             df.columns = std::move(*spilled);
         }
     }
-    parts_.push_back(std::move(df));
+    // A part of no rows only says types, so it stays with the one before it.
+    if (df.num_rows() == 0 && !parts_.empty()) place = parts_.back().place;
+    parts_.push_back({std::move(df), place});
     return {};
+}
+
+dstd::Vector<DataFrame> PartHolder::take() {
+#ifdef DFTRACER_UTILS_EXPECTED_CHECKS
+    dstd::Optional<bool> is_placed;
+    for (const Part& part : parts_) {
+        if (part.df.num_rows() == 0) continue;
+        if (is_placed.value_or(part.place >= 0) != (part.place >= 0))
+            dstd::fatal("collect: only some of the rows have a place");
+        is_placed = part.place >= 0;
+    }
+#endif
+    dstd::stable_sort(
+        parts_.begin(), parts_.end(),
+        [](const Part& a, const Part& b) { return a.place < b.place; });
+    dstd::Vector<DataFrame> out;
+    out.reserve(parts_.size());
+    for (Part& part : parts_) out.push_back(std::move(part.df));
+    parts_.clear();
+    return out;
 }
 
 PartJoin::PartJoin(dstd::Vector<DataFrame> parts, ConcatPlan plan,

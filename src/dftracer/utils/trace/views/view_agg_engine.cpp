@@ -1085,8 +1085,7 @@ class TransformSource final : public dataframe::Source {
             dataframe::Morsel out;
             out.rows = m.rows;
             out.columns = std::move(f.columns);
-            out.batch_index = m.batch_index;
-            out.numbered = m.numbered;
+            out.take_ids(m);
             if (m.ordering == dataframe::Ordering::Sequence)
                 out.ordering = dataframe::Ordering::Sequence;
             dataframe::MorselDyn& d = out.dyn_state();

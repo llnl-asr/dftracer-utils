@@ -407,7 +407,7 @@ dftracer::utils::dataframe::Morsel slice_morsel(
     dftracer::utils::dataframe::Morsel out;
     out.rows = n;
     out.columns = std::move(s.columns);
-    if (m.numbered) out.set_row_id(m.row_id() + offset);
+    out.take_ids(m, offset);
     if (!m.dyn) return out;
     out.dyn_state().name_ids = m.dyn->name_ids;
     out.dyn->intern = m.dyn->intern;
@@ -457,21 +457,10 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
 
     ~StreamViewCursor() override { close(); }
 
+    // An ordered scan starts at its first pull: until then nothing takes the
+    // rows that it holds.
     void prefetch() override {
-        if (stop_->load()) return;
-        if (auto* task = dstd::get_if<Scan>(&producer_)) {
-            // A different reader pool can have just one worker, needed
-            // to cancel this scan. Never move its producer onto that pool.
-            if (opener_ && opener_->load()) {
-                close();
-                return;
-            }
-            auto* exec = coro::Executor::current();
-            if (exec && (!opener_ || exec->shutdown_token() != opener_))
-                exec = nullptr;
-            producer_ =
-                spawn_on_current_executor(std::move(*task), {channel_}, exec);
-        }
+        if (!gate_) start();
     }
 
     // The fold behind `channel_` fans out across scan workers (see
@@ -489,7 +478,7 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
         // rows.
         if (stop_->load()) co_await coro::stop_here();
         if (!pending_) {
-            prefetch();
+            start();
             if (stop_->load()) co_await coro::stop_here();
             auto cancelled = dstd::defer([this] { close(); });
             auto item = co_await receive(pending_bytes_);
@@ -506,7 +495,8 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
             }
             if (max_rows <= 0) {
                 hand_off();
-                if (!item->numbered) item->batch_index = next_index_;
+                if (item->ids == dataframe::RowIds::None)
+                    item->batch_index = next_index_;
                 ++next_index_;
                 item->ordering = ordering;
                 co_return item;
@@ -519,7 +509,7 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
         const std::int64_t n = std::min(max_rows, pending_->rows - offset_);
         dftracer::utils::dataframe::Morsel out =
             slice_morsel(*pending_, offset_, n);
-        if (!out.numbered) out.batch_index = next_index_;
+        if (out.ids == dataframe::RowIds::None) out.batch_index = next_index_;
         ++next_index_;
         out.ordering = ordering;
         offset_ += n;
@@ -604,6 +594,23 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
    private:
     using Morsel = dftracer::utils::dataframe::Morsel;
 
+    void start() {
+        if (stop_->load()) return;
+        if (auto* task = dstd::get_if<Scan>(&producer_)) {
+            // A different reader pool can have just one worker, needed
+            // to cancel this scan. Never move its producer onto that pool.
+            if (opener_ && opener_->load()) {
+                close();
+                return;
+            }
+            auto* exec = coro::Executor::current();
+            if (exec && (!opener_ || exec->shutdown_token() != opener_))
+                exec = nullptr;
+            producer_ =
+                spawn_on_current_executor(std::move(*task), {channel_}, exec);
+        }
+    }
+
     void close() {
         if (stop_->exchange(true)) return;
         channel_->close();
@@ -640,7 +647,7 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
                 owed = detail::morsel_bytes(m);
                 co_return m;
             }
-            if (ended_.erase(head_) > 0 || (drained_ && it != held_.end())) {
+            if (ended_.erase(head_) > 0) {
                 if (it != held_.end()) held_.erase(it);
                 gate_->turn(head_).reset();
                 ++head_;
@@ -648,10 +655,11 @@ class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
                 gate_->units.release(1);
                 continue;
             }
+            // Past the last unit, or at one that failed or was stopped. The
+            // rows of a later unit may not take its place.
             if (drained_) {
-                if (held_.empty()) co_return dstd::nullopt;
-                head_ = held_.begin()->first;
-                continue;
+                held_.clear();
+                co_return dstd::nullopt;
             }
             auto item = co_await channel_->receive();
             if (!item) {
@@ -910,7 +918,7 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::apply_distinct(
     if (distinct_ || emit_dyn_ || !absorb_aggregation_ ||
         output_ != TraceOutput::Events || !can_stream_rows() ||
         p.select.empty() || p.cancelled || p.materialize ||
-        !p.sort_col.empty() || !p.topk_col.empty() || p.limit || p.offset)
+        !p.sort_col.empty() || !p.topk_col.empty() || p.has_window())
         return dstd::nullopt;
     const dstd::Vector<dstd::String> current = names();
     dstd::Vector<std::int64_t> key_idx;
@@ -943,7 +951,7 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
     const detail::ViewPlan& p = *plan_;
     if (distinct_ || emit_dyn_ || !absorb_aggregation_ || p.cancelled ||
         p.materialize || p.auto_numeric_metrics || !p.sort_col.empty() ||
-        !p.topk_col.empty() || p.limit || p.offset)
+        !p.topk_col.empty() || p.has_window())
         return dstd::nullopt;
     // Files with no one record schema: scan() returns the error.
     if (!detail::resolve_record_schema(p)) return dstd::nullopt;
@@ -1381,8 +1389,7 @@ bool ViewSource::can_stream_rows() const {
     // detail::scan::collect() always strips sort/topk/offset/limit before
     // building a ViewSource; these checks stay as a defensive guard for any
     // other caller.
-    return p.sort_col.empty() && p.topk_col.empty() && p.offset == 0 &&
-           p.limit == 0;
+    return p.sort_col.empty() && p.topk_col.empty() && !p.has_window();
 }
 
 // Matches build_row_frame's own empty-select order (fixed top-level fields,
@@ -1978,11 +1985,13 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     // always emits each one, null-filled where absent), matching schema().
     // An ordered scan lets workers claim at most two units each past the
     // oldest unit the cursor has not finished.
-    auto gate =
-        v->ordered
-            ? dstd::make_shared<detail::ScanWindow>(
-                  2 * std::max<std::size_t>(1, common::available_parallelism()))
-            : nullptr;
+    const coro::Executor* exec = coro::Executor::current();
+    if (!exec || !exec->runs_remote_wakeups())
+        exec = dftracer::utils::default_runtime().executor();
+    auto gate = v->ordered
+                    ? dstd::make_shared<detail::ScanWindow>(
+                          2 * std::max<std::size_t>(1, exec->concurrency()))
+                    : nullptr;
     // The cursor's early-out: fuse polls the plan's cancel predicate per unit
     // and per batch, so the flag is composed into it rather than added beside
     // it. Composed, never overwritten, so a caller's own cancel_when survives.

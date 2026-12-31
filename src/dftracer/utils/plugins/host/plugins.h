@@ -158,10 +158,10 @@ class Plugins {
     /// scan as a Result.
     ///
     /// The index prune that run() applies would starve a co-scanning branch
-    /// (e.g. a collect()) of events it is entitled to, so attach() only
-    /// OFFERS it, via ViewSession::propose_base_prune; the session applies it
-    /// at execute() and only when the plugins are its sole branch. Nothing is
-    /// required of the caller either way.
+    /// (e.g. a collect() or another set of plugins) of events it is entitled
+    /// to, so attach() gives it to
+    /// @ref dftracer::utils::trace::views::ViewSession::attach_fold_factory,
+    /// and execute() applies it only when no branch wants other events.
     ///
     /// `stats` stays default: the shared scan's own counters are
     /// session.execute()'s return, not a plugin-only count.

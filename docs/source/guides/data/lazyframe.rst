@@ -206,6 +206,22 @@ The spill directory is ``DFTRACER_UTILS_SPILL_DIR`` or a node-local disk, see :d
 
 The window, join and op rules for a plan under a budget are in :doc:`../runtime/memory-budget`.
 
+Row order
+---------
+
+The rows of a trace come in input order: file by file, then line by line.
+The files of a folder are read by path, and files that you name one by one keep the order you give them in.
+``collect``, ``collect_all``, ``stream``, the Arrow stream and the sinks keep that order.
+A stream reads the files in order, so a slow first part holds back the ones after it.
+
+The following have no set order.
+
+- The groups of a lazy group-by over a trace.
+- Rows with equal keys in a lazy sort over a trace.
+  Sort by one more key, such as ``ts``, when it matters.
+- The rows of a join that passes the memory budget and goes to disk.
+- The rows of a plugin source, which come in the order the plugin gives them.
+
 Bring your own source
 ---------------------
 

@@ -51,12 +51,19 @@ struct MorselDyn {
     dstd::SharedPtr<const dftracer::utils::dstd::StringIntern> intern;
 };
 
+/// What Morsel::batch_index says of the rows of a morsel.
+enum class RowIds : std::uint8_t {
+    None,   ///< nothing: the rows come after those of the morsel before
+    Place,  ///< the place of all its rows among the other morsels
+    Rows    ///< the row id of row 0, the other rows count on from it
+};
+
 /// A chunk of columns flowing through the lazy pipeline. Carries no names - the
 /// schema lives in the plan. Columns are FLAT.
 struct Morsel {
     dstd::Vector<Series> columns;
     std::int64_t rows = 0;
-    /// -1 when the producer keeps none. With `numbered`, row_id() instead.
+    /// -1 when the producer keeps none. With `ids`, place() instead.
     std::int64_t batch_index = -1;
     /// Null for a positional morsel (the common case).
     dstd::UniquePtr<MorselDyn> dyn;
@@ -65,18 +72,35 @@ struct Morsel {
     Ordering ordering = Ordering::Unordered;
     /// Valid only when `ordering == ByColumn`: an index into `columns`.
     bool ordered_descending = false;
-    /// Whether batch_index holds row_id().
-    bool numbered = false;
+    /// Whether batch_index holds place() or row_id().
+    RowIds ids = RowIds::None;
     std::int32_t ordered_column = -1;
 
     /// The source's row id of row 0, rows numbered in input order with gaps
     /// allowed, so rows that arrive in any order still compare by place; -1
     /// when the producer keeps none. An op that drops rows keeps it, one that
     /// reorders or adds rows resets it.
-    std::int64_t row_id() const { return numbered ? batch_index : -1; }
+    std::int64_t row_id() const {
+        return ids == RowIds::Rows ? batch_index : -1;
+    }
     void set_row_id(std::int64_t id) {
         batch_index = id;
-        numbered = true;
+        ids = RowIds::Rows;
+    }
+    /// Where the rows stand in input order: the morsels of one place in the
+    /// order they arrive, after each one of a lower place. -1 when not known.
+    std::int64_t place() const {
+        return ids == RowIds::None ? -1 : batch_index;
+    }
+    void set_place(std::int64_t at) {
+        batch_index = at;
+        ids = RowIds::Place;
+    }
+    /// The ids of the rows of `from` from `first` on. A place has no rows to
+    /// count, so it stays.
+    void take_ids(const Morsel& from, std::int64_t first = 0) {
+        batch_index = from.batch_index + (from.ids == RowIds::Rows ? first : 0);
+        ids = from.ids;
     }
 
     /// The per-column names, empty for a positional morsel.
@@ -198,8 +222,9 @@ struct ScanRequest {
     /// What Source::plan gave for this request, or none for a source without a
     /// plan. A source that planned scans as planned: its votes are the scan's.
     dstd::Optional<ScanPlan> plan;
-    /// The plan reads a row of each group by its place, such as first(): a
-    /// source that reads in parallel hands the rows out in source order.
+    /// The plan reads rows by their place, such as head(), or gives them on as
+    /// they arrive, such as stream(): a source that reads in parallel hands the
+    /// rows out in source order.
     bool ordered = false;
 };
 
@@ -294,6 +319,11 @@ struct JoinSpec {
 /// the pushed projection/filters, so one Source can back many collect()s.
 /// Implement these two to plug any producer (a file, another engine, a trace
 /// scan) into @ref LazyFrame.
+///
+/// A source whose morsels can arrive out of order gives each one its row id
+/// (@ref Morsel::set_row_id), and honors @ref ScanRequest::ordered. collect()
+/// then returns the rows in source order. Morsels with no row id keep the order
+/// they arrive in, as those of a plugin provider do.
 ///
 /// The apply_* planning hooks let a source absorb the op directly above it at
 /// plan time, before scan(). Each returns dstd::nullopt for "unsupported or no

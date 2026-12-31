@@ -192,11 +192,13 @@ class NumberOut {
         rows_ = std::max<std::size_t>(
             1, static_cast<std::size_t>(block_ / (9 * cols_.size())));
     }
-    // The one column holds ticks of `unit`, none of them null.
+    // The one column holds ticks of `unit`.
     void as_duration(TimeUnit unit) {
         cols_.front().type = TypeId::Duration;
         unit_ = unit;
     }
+    // The rows come last first and are read back from the end.
+    void backward() { backward_ = true; }
     void put(std::size_t k, std::uint64_t bits, bool ok = true) {
         cols_[k].bits.push_back(bits);
         cols_[k].ok.push_back(ok ? 1 : 0);
@@ -215,11 +217,16 @@ class NumberOut {
         if (n == 0) return {};
         dstd::Vector<Series> out;
         for (Col& c : cols_) {
-            if (c.type == TypeId::Duration) {
-                out.push_back(Series::flat(c.type, c.bits.data(), n));
+            if (backward_) {
+                std::reverse(c.bits.begin(), c.bits.end());
+                std::reverse(c.ok.begin(), c.ok.end());
+            }
+            const bool ticks = c.type == TypeId::Duration;
+            out.push_back(make_numeric(c.bits, c.ok, c.cls,
+                                       ticks ? TypeId::Int64 : c.type));
+            if (ticks) {
+                out.back().handle()->type = c.type;
                 out.back().handle()->set_time_unit(unit_);
-            } else {
-                out.push_back(make_numeric(c.bits, c.ok, c.cls, c.type));
             }
             c.bits.clear();
             c.ok.clear();
@@ -238,6 +245,7 @@ class NumberOut {
     std::uint64_t block_;
     std::size_t rows_ = 1;
     TimeUnit unit_{};
+    bool backward_ = false;
     dstd::Vector<Col> cols_;
 };
 
@@ -604,26 +612,25 @@ struct FrameWalk {
     Lane* before_emit(std::int64_t, std::int64_t&) { return nullptr; }
 };
 
-// The steps a sum, mean or count over a frame takes, as the window kernel takes
-// them.
+// The steps a count, or a sum or mean of integers, takes over a frame, as the
+// window kernel takes them.
 struct SumWalk : FrameWalk {
     SumWalk(const WindowSpecInfo& w, ColumnReader::Kind kind, bool readable)
         : count_only(w.func == DFTU_WINDOW_FRAME_COUNT),
           mean(w.func == DFTU_WINDOW_FRAME_MEAN),
           is_unsigned(readable && kind == ColumnReader::Kind::Unsigned),
-          as_double(!count_only && (mean || kind == ColumnReader::Kind::Float)),
           min_count(w.min_count) {
         entering = {&in};
         leaving = {&out};
     }
 
     NumClass out_class() const {
-        return as_double                    ? NumClass::Float
+        return mean                         ? NumClass::Float
                : !count_only && is_unsigned ? NumClass::Unsigned
                                             : NumClass::Signed;
     }
     TypeId out_type() const {
-        return as_double                    ? TypeId::Float64
+        return mean                         ? TypeId::Float64
                : !count_only && is_unsigned ? TypeId::Uint64
                                             : TypeId::Int64;
     }
@@ -633,9 +640,7 @@ struct SumWalk : FrameWalk {
         if (in.column().is_null(i)) return {};
         ++count;
         if (count_only) return {};
-        if (as_double)
-            sum_d.enter(in.view().get_double(i));
-        else if (is_unsigned)
+        if (is_unsigned)
             sum_i.enter_u(in.view().get_uint(i));
         else
             sum_i.enter_i(in.view().get_int(i));
@@ -646,9 +651,7 @@ struct SumWalk : FrameWalk {
         if (out.column().is_null(i)) return {};
         --count;
         if (count_only) return {};
-        if (as_double)
-            sum_d.leave(out.view().get_double(i));
-        else if (is_unsigned)
+        if (is_unsigned)
             sum_i.leave_u(out.view().get_uint(i));
         else
             sum_i.leave_i(out.view().get_int(i));
@@ -657,81 +660,22 @@ struct SumWalk : FrameWalk {
     dstd::Result<void> emit(std::int64_t, std::int64_t, std::int64_t) {
         if (count_only) return to->row(static_cast<std::uint64_t>(count));
         if (count == 0 || count < min_count) return to->row(0, false);
-        if (as_double)
-            return to->row(
-                dstd::double_bits(mean ? sum_d.mean(count) : sum_d.sum));
+        if (mean)
+            return to->row(dstd::double_bits(
+                rounded_mean(sum_i.sum, static_cast<std::uint64_t>(count))));
         if (is_unsigned ? !sum_i.fits_u64() : !sum_i.fits_i64())
             overflow.set("FRAME_SUM", is_unsigned ? "uint64" : "int64");
         return to->row(is_unsigned ? sum_i.u64()
                                    : static_cast<std::uint64_t>(sum_i.i64()));
     }
 
-    const bool count_only, mean, is_unsigned, as_double;
+    const bool count_only, mean, is_unsigned;
     const std::int64_t min_count;
     Lane in, out;
     NumberOut* to = nullptr;
     std::int64_t count = 0;
     steps::FrameSumInt sum_i;
-    steps::FrameSumF64 sum_d;
     WindowOverflow overflow;
-};
-
-// A variance or deviation over a frame, in the kernel's Welford steps around
-// the mean of the partition.
-struct VarianceWalk : FrameWalk {
-    VarianceWalk(const WindowSpecInfo& w, double partition_mean)
-        : root(w.func == DFTU_WINDOW_FRAME_STD),
-          min_count(w.min_count),
-          shift(partition_mean) {
-        entering = {&in};
-        leaving = {&out};
-    }
-
-    dstd::Result<void> enter(std::int64_t pos) {
-        const std::int64_t i = in.at(pos);
-        if (in.view().is_null(i)) return {};
-        const double value = in.view().get_double(i);
-        run = run > 0 && value == last ? run + 1 : 1;
-        last = value;
-        const double x = value - shift;
-        ++n;
-        const double d = x - mean;
-        mean += d / static_cast<double>(n);
-        m2 += d * (x - mean);
-        return {};
-    }
-    dstd::Result<void> leave(std::int64_t pos) {
-        const std::int64_t i = out.at(pos);
-        if (out.view().is_null(i)) return {};
-        const double x = out.view().get_double(i) - shift;
-        if (--n == 0) {
-            mean = 0.0;
-            m2 = 0.0;
-            return {};
-        }
-        const double d = x - mean;
-        mean -= d / static_cast<double>(n);
-        m2 -= d * (x - mean);
-        return {};
-    }
-    dstd::Result<void> emit(std::int64_t, std::int64_t, std::int64_t) {
-        if (n < 2 || n < min_count) return to->row(0, false);
-        // `run` present rows up to the last one of the frame are equal.
-        const double var =
-            run >= n ? 0.0 : std::max(m2, 0.0) / static_cast<double>(n - 1);
-        return to->row(dstd::double_bits(root ? std::sqrt(var) : var));
-    }
-
-    const bool root;
-    const std::int64_t min_count;
-    const double shift;
-    Lane in, out;
-    NumberOut* to = nullptr;
-    std::int64_t n = 0;
-    std::int64_t run = 0;
-    double last = 0.0;
-    double mean = 0.0;
-    double m2 = 0.0;
 };
 
 // The distinct values of a frame, from the rows before and after each row that
@@ -764,9 +708,10 @@ struct DistinctWalk : FrameWalk {
     std::int64_t distinct = 0;
 };
 
-// Where the stretches of an extreme end: a new one starts with the first frame
-// that lies behind the last end, and ends where that frame does. So a frame is
-// the tail of one stretch and some of the rows after it.
+// Where the stretches of a function that takes no row out end, as those of
+// steps::FrameFold do: a new one starts with the first frame that lies behind
+// the last end, and ends where that frame does. So a frame is the tail of one
+// stretch and some of the rows after it.
 struct Stretch {
     std::int64_t end = -1;
     // Whether the frame [lo, hi] starts a new stretch.
@@ -793,6 +738,101 @@ struct StretchWalk : FrameWalk {
     dstd::Result<void> put;
 };
 
+// The states of a FoldWalk as columns of numbers.
+void add_state_columns(NumberOut& out, const steps::FrameSum&) {
+    out.add_column(NumClass::Float, TypeId::Float64);
+    out.add_column(NumClass::Float, TypeId::Float64);
+}
+void put_doubles(NumberOut& out, double a, double b, double c) {
+    out.put(0, dstd::double_bits(a));
+    out.put(1, dstd::double_bits(b));
+    out.put(2, dstd::double_bits(c));
+}
+void put_state(NumberOut& out, const steps::FrameSum& s) {
+    put_doubles(out, s.acc, s.hi, s.lost);
+}
+void read_state(const Lane& from, std::int64_t i, steps::FrameSum& s) {
+    s.acc = from.view(0).get_double(i);
+    s.hi = from.view(1).get_double(i);
+    s.lost = from.view(2).get_double(i);
+}
+void add_state_columns(NumberOut& out, const steps::Spread&) {
+    out.add_column(NumClass::Float, TypeId::Float64);
+    out.add_column(NumClass::Float, TypeId::Float64);
+    out.add_column(NumClass::Signed, TypeId::Int64);
+}
+void put_state(NumberOut& out, const steps::Spread& s) {
+    put_doubles(out, s.shift, s.cmean, s.m2);
+    out.put(3, static_cast<std::uint64_t>(s.n));
+}
+void read_state(const Lane& from, std::int64_t i, steps::Spread& s) {
+    s = {from.view(3).get_int(i), from.view(0).get_double(i),
+         from.view(1).get_double(i), from.view(2).get_double(i)};
+}
+
+// A sum, mean, variance or deviation of doubles, with the states and the order
+// of steps::FrameFold. `tails` holds for each row the state of the rows from it
+// to the end of its stretch (LargePartition::fold_tails).
+template <class State>
+struct FoldWalk : FrameWalk {
+    explicit FoldWalk(const WindowSpecInfo& w)
+        : func(w.func), min_count(w.min_count), from_start(w.from_start) {
+        entering = {&in};
+        leaving = {&out};
+    }
+
+    void bounds(std::int64_t lo, std::int64_t hi) {
+        if (from_start ? lo != frame_lo : stretch.moves(lo, hi)) head = State{};
+        frame_lo = lo;
+    }
+    dstd::Result<void> enter(std::int64_t pos) {
+        const std::int64_t i = in.at(pos);
+        if (in.view().is_null(i)) return {};
+        ++count;
+        const double v = in.view().get_double(i);
+        if (from_start)
+            static_cast<typename State::Running&>(head).add(v);
+        else if (pos > stretch.end)
+            head.add(v);
+        return {};
+    }
+    dstd::Result<void> leave(std::int64_t pos) {
+        if (!out.view().is_null(out.at(pos))) --count;
+        return {};
+    }
+    Lane* before_emit(std::int64_t, std::int64_t& row) {
+        row = frame_lo;
+        return from_start || tails.holds(row) ? nullptr : &tails;
+    }
+    dstd::Result<void> emit(std::int64_t, std::int64_t lo, std::int64_t) {
+        const std::int64_t least = std::is_same_v<State, steps::Spread> ? 2 : 1;
+        if (count < least || count < min_count) return to->row(0, false);
+        State s = head;
+        if (!from_start) {
+            read_state(tails, tails.at(lo), s);
+            s.merge(head);
+        }
+        return to->row(dstd::double_bits(answer(s)));
+    }
+    double answer(const steps::FrameSum& s) const {
+        return func == DFTU_WINDOW_FRAME_MEAN ? s.mean(count) : s.total();
+    }
+    double answer(const steps::Spread& s) const {
+        return func == DFTU_WINDOW_FRAME_STD ? std::sqrt(s.variance())
+                                             : s.variance();
+    }
+
+    const dftu_window_func func;
+    const std::int64_t min_count;
+    const bool from_start;
+    Lane in, out, tails;
+    NumberOut* to = nullptr;
+    Stretch stretch;
+    State head;  // of the rows after the stretch
+    std::int64_t frame_lo = 0;
+    std::int64_t count = 0;
+};
+
 // A min, max, arg_min or arg_max. `best` holds the rows that are the best of
 // the rest of their stretch: their number, the value compared and, for an arg
 // function, the value given (LargePartition::best_rows).
@@ -808,11 +848,14 @@ struct ExtremeWalk : FrameWalk {
         leaving = {&out};
     }
 
-    // Whether a row with order `c` to the best before it takes its place. The
-    // last of equal values is the min or max, the first the arg.
-    static bool later_wins(int c, bool smallest, bool arg) {
-        if (arg) return smallest ? c < 0 : c > 0;
-        return smallest ? c <= 0 : c >= 0;
+    // Whether row `i` of `later` takes the place of row `k` of `best`, a row
+    // before it. The last of equal values is the min or max, the first the arg.
+    static bool later_wins(const ColumnReader& later, std::int64_t i,
+                           const ColumnReader& best, std::int64_t k,
+                           bool smallest, bool arg) {
+        if (!arg) return !steps::beats(best, k, later, i, smallest);
+        const int c = later.compare(i, best, k);
+        return smallest ? c < 0 : c > 0;
     }
 
     void bounds(std::int64_t lo, std::int64_t hi) {
@@ -824,8 +867,7 @@ struct ExtremeWalk : FrameWalk {
         if (in.view().is_null(i)) return {};
         ++count;
         if (pos <= stretch.end) return {};
-        if (have &&
-            !later_wins(in.view().compare(i, by.view(), by.at), smallest, arg))
+        if (have && !later_wins(in.view(), i, by.view(), by.at, smallest, arg))
             return {};
         have = true;
         by.set(in, pos);
@@ -851,9 +893,8 @@ struct ExtremeWalk : FrameWalk {
             return to->row(arg ? in_value.block() : in.block(), 0, -1);
         const bool tail = next_best < best_rows && best_at <= stretch.end;
         const std::int64_t i = tail ? best.at(next_best) : 0;
-        if (have &&
-            (!tail || later_wins(by.view().compare(by.at, best.view(1), i),
-                                 smallest, arg)))
+        if (have && (!tail || later_wins(by.view(), by.at, best.view(1), i,
+                                         smallest, arg)))
             return arg ? to->row(value.block, 0, value.at)
                        : to->row(by.block, 0, by.at);
         return to->row(best.block(), arg ? 2 : 1, i);
@@ -1433,7 +1474,7 @@ class LargePartition : public SpilledPartition {
                 co_return co_await sum(w, to);
             case DFTU_WINDOW_FRAME_VAR:
             case DFTU_WINDOW_FRAME_STD:
-                co_return co_await variance(w, to);
+                co_return co_await fold<steps::Spread>(w, to);
             case DFTU_WINDOW_FRAME_COUNT_DISTINCT:
                 co_return co_await distinct(w, to);
             case DFTU_WINDOW_FRAME_QUANTILE:
@@ -1543,6 +1584,11 @@ class LargePartition : public SpilledPartition {
                                            spill::Spool& to) {
         const Series& like = head(w.value);
         const bool readable = ColumnReader::supports(like.type());
+        if (w.func != DFTU_WINDOW_FRAME_COUNT &&
+            ColumnReader(like).kind() == ColumnReader::Kind::Float) {
+            auto folding = fold<steps::FrameSum>(w, to);
+            co_return co_await std::move(folding);
+        }
         SumWalk op(
             w,
             readable ? ColumnReader(like).kind() : ColumnReader::Kind::Signed,
@@ -1559,24 +1605,77 @@ class LargePartition : public SpilledPartition {
         co_return out.flush();
     }
 
-    coro::CoroTask<dstd::Result<void>> variance(const WindowSpecInfo& w,
-                                                spill::Spool& to) {
-        double mean = 0.0;
-        std::int64_t present = 0;
-        Lane all;
-        auto all_opened = all.open(column(w.value));
-        if (!all_opened) co_return all_opened;
-        for (std::int64_t r = 0; r < rows_; ++r) {
-            if (!all.holds(r)) {
-                auto seeking = all.seek(r);
+    // Writes where the stretches of the frames of `w` end, and counts them.
+    coro::CoroTask<dstd::Result<std::int64_t>> stretch_ends(
+        const WindowSpecInfo& w, spill::Spool& to) {
+        StretchWalk cut;
+        NumberOut out(to, block_, NumClass::Signed, TypeId::Int64);
+        cut.to = &out;
+        auto cutting = walk(w, cut);
+        co_await std::move(cutting).or_fail();
+        auto flushed = out.flush();
+        if (!flushed) co_return flushed.error();
+        co_return cut.stretches;
+    }
+
+    // For each row up to the end of the last stretch, the state of the rows
+    // from it to the end of its own, last row first.
+    template <class State>
+    coro::CoroTask<dstd::Result<void>> fold_tails(const WindowSpecInfo& w,
+                                                  spill::Spool& to) {
+        const auto ends = spool();
+        auto cutting = stretch_ends(w, *ends);
+        std::int64_t left = co_await std::move(cutting).or_fail();
+        Lane in, end;
+        auto in_opened = in.open_backward(column(w.value), rows_);
+        if (!in_opened) co_return in_opened;
+        auto end_opened = end.open_backward(*ends, left);
+        if (!end_opened) co_return end_opened;
+        State s;
+        NumberOut out(to, block_, NumClass::Float, TypeId::Float64);
+        add_state_columns(out, s);
+        out.backward();
+        bool ended = false;
+        for (std::int64_t r = rows_ - 1; r >= 0; --r) {
+            if (left > 0) {
+                if (!end.holds(left - 1)) {
+                    auto seeking = end.seek(left - 1);
+                    co_await std::move(seeking).or_fail();
+                }
+                if (end.view().get_int(end.at(left - 1)) == r) {
+                    --left;
+                    s = State{};
+                    ended = true;
+                }
+            }
+            if (!in.holds(r)) {
+                auto seeking = in.seek(r);
                 co_await std::move(seeking).or_fail();
             }
-            const std::int64_t i = all.at(r);
-            if (all.view().is_null(i)) continue;
-            mean += (all.view().get_double(i) - mean) /
-                    static_cast<double>(++present);
+            // The rows after the last stretch are only ever read forward.
+            if (!ended) continue;
+            const std::int64_t i = in.at(r);
+            if (!in.view().is_null(i)) s.add(in.view().get_double(i));
+            put_state(out, s);
+            auto put = out.end_row();
+            if (!put) co_return put;
         }
-        VarianceWalk op(w, mean);
+        co_return out.flush();
+    }
+
+    template <class State>
+    coro::CoroTask<dstd::Result<void>> fold(const WindowSpecInfo& w,
+                                            spill::Spool& to) {
+        // Before the walk, whose reader reads it.
+        const auto tails = spool();
+        FoldWalk<State> op(w);
+        if (!w.from_start) {
+            auto folding = fold_tails<State>(w, *tails);
+            co_await std::move(folding).or_fail();
+            auto rising = tails->reverse_reader();
+            if (!rising) co_return rising.error();
+            op.tails.open(std::move(*rising));
+        }
         for (Lane* l : {&op.in, &op.out}) {
             auto opened = l->open(column(w.value));
             if (!opened) co_return opened;
@@ -1924,8 +2023,8 @@ class LargePartition : public SpilledPartition {
             const std::int64_t i = by.at(r);
             if (by.view().is_null(i)) continue;
             if (best.block &&
-                ExtremeWalk::later_wins(
-                    best.view().compare(best.at, by.view(), i), smallest, arg))
+                ExtremeWalk::later_wins(best.view(), best.at, by.view(), i,
+                                        smallest, arg))
                 continue;
             best.set(by, r);
             row_of.push_back(r);
@@ -1953,15 +2052,10 @@ class LargePartition : public SpilledPartition {
     coro::CoroTask<dstd::Result<void>> extreme(const WindowSpecInfo& w,
                                                spill::Spool& to) {
         const auto ends = spool();
-        StretchWalk cut;
-        NumberOut cut_out(*ends, block_, NumClass::Signed, TypeId::Int64);
-        cut.to = &cut_out;
-        auto cutting = walk(w, cut);
-        co_await std::move(cutting).or_fail();
-        auto cut_flushed = cut_out.flush();
-        if (!cut_flushed) co_return cut_flushed;
+        auto cutting = stretch_ends(w, *ends);
+        const std::int64_t stretches = co_await std::move(cutting).or_fail();
         const auto best = spool();
-        auto finding = best_rows(w, *ends, cut.stretches, *best);
+        auto finding = best_rows(w, *ends, stretches, *best);
         const std::int64_t found = co_await std::move(finding).or_fail();
 
         ExtremeWalk op(w, found);
@@ -2072,19 +2166,24 @@ class LargePartition : public SpilledPartition {
         auto opened = in.open(column(c));
         if (!opened) co_return opened.error();
         Step step;
+        bool any = false;  // no value so far is a null
         for (std::int64_t r = 0; r < rows_; ++r) {
             if (!in.holds(r)) {
                 auto seeking = in.seek(r);
                 co_await std::move(seeking).or_fail();
             }
             const std::int64_t i = in.at(r);
-            if (!in.view().is_null(i)) feed(step, in.view(), i);
+            if (!in.view().is_null(i)) {
+                feed(step, in.view(), i);
+                any = true;
+            }
+            const auto value = steps::value_of(step);
             std::uint64_t bits;
             if constexpr (std::is_floating_point_v<decltype(step.acc)>)
-                bits = dstd::double_bits(static_cast<double>(step.acc));
+                bits = dstd::double_bits(static_cast<double>(value));
             else
-                bits = static_cast<std::uint64_t>(step.acc);
-            auto put = out.row(bits);
+                bits = static_cast<std::uint64_t>(value);
+            auto put = out.row(bits, any);
             if (!put) co_return put.error();
         }
         auto flushed = out.flush();

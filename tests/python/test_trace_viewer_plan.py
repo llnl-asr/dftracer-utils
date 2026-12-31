@@ -361,3 +361,260 @@ class TestRuntimeAndStream:
     def test_directory_input(self, trace):
         viewer = TraceViewer(os.path.dirname(trace))
         assert viewer.collect().height == 32
+
+
+@pytest.fixture
+def sparse_trace(tmp_path):
+    """Events whose ``args.x`` is a number, null or missing."""
+    path = str(tmp_path / "sparse.pfw.gz")
+    cells = [{"x": 5}, {}, {"x": None}, {"x": 7}, {"x": 5}]
+    with gzip.open(path, "wt") as f:
+        for i, cell in enumerate(cells):
+            event = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "ts": i, "dur": 1}
+            f.write(json.dumps({"id": i, **event, "args": {"r": i, **cell}}) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("scanned", [False, True])
+def test_a_pushed_filter_keeps_the_rows_the_engine_keeps(sparse_trace, scanned):
+    if scanned:
+        TraceViewer(sparse_trace).collect()
+    x, r = col("args.x"), col("args.r")
+    inf = float("inf")
+    cases = {
+        "not in": (~x.is_in([5]), [1, 2, 3]),
+        "not in nothing": (~x.is_in([]), [0, 1, 2, 3, 4]),
+        "in nothing": (x.is_in([]), []),
+        "not in and": (~(x.is_in([5]) & (r >= 0)), [1, 2, 3]),
+        "not in or": (~(x.is_in([5]) | (r > 3)), [1, 2, 3]),
+        "not not in": (~~x.is_in([5]), [0, 4]),
+        "not equal": (~(x == 5), [3]),
+        "below inf": (x < inf, [0, 3, 4]),
+        "above -inf": (x > -inf, [0, 3, 4]),
+        "not inf": (x != inf, [0, 3, 4]),
+        "inf": (x == inf, []),
+    }
+    for name, (predicate, want) in cases.items():
+        plan = TraceViewer(sparse_trace).lazy().select("args.r", "args.x")
+        assert sorted(plan.filter(predicate).collect()["args.r"].to_list()) == want, name
+        held = plan.collect().lazy().filter(predicate).collect()
+        assert sorted(held["args.r"].to_list()) == want, name
+
+
+_INF, _NAN = float("inf"), float("nan")
+_X, _S, _T = col("args.x"), col("args.s"), col("args.t")
+_ORDER = ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__")
+
+
+def _number_shapes():
+    out = {f"{op} {v}": getattr(_X, op)(v) for v in (5, 7.5, _INF, -_INF, _NAN) for op in _ORDER}
+    for values in ([5], [5, 7.5], [-3, 0], [], [_NAN], [5, _INF], [_NAN, 5.0]):
+        out[f"in {values}"] = _X.is_in(values)
+        out[f"not in {values}"] = _X.not_in(values)
+    out["between"] = _X.is_between(0, 5)
+    out["known"] = _X.is_not_null()
+    return out
+
+
+def _text_shapes():
+    out = {f"{op} {v}": getattr(_S, op)(v) for v in ("ab", "a_b") for op in _ORDER}
+    for values in (["ab"], ["ab", "a_b"], []):
+        out[f"in {values}"] = _S.is_in(values)
+        out[f"not in {values}"] = _S.not_in(values)
+    for text in ("a_", "a\\", "%", "b", ""):
+        out[f"contains {text}"] = _S.contains(text)
+        out[f"icontains {text}"] = _S.contains(text, case=False)
+        out[f"starts {text}"] = _S.starts_with(text)
+        out[f"ends {text}"] = _S.ends_with(text)
+    for pattern in ("a_b", "a\\_b", "a\\\\b", "A%", "%"):
+        out[f"like {pattern}"] = _S.like(pattern)
+        out[f"ilike {pattern}"] = _S.ilike(pattern)
+    for pattern in ("a.b", "^a", "B$"):
+        out[f"regex {pattern}"] = _S.regex(pattern)
+    out["contains column"] = _S.contains(_T)
+    out["starts column"] = _S.starts_with(_T)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["int", "float", "text"])
+def test_a_viewer_filter_keeps_the_rows_the_plan_and_the_frame_keep(tmp_path, kind):
+    cells = {
+        "int": [{"x": 5}, {}, {"x": None}, {"x": 7}, {"x": 5}, {"x": -3}, {"x": 0}],
+        "float": [{"x": 5.0}, {}, {"x": None}, {"x": 7.5}, {"x": -0.0}, {"x": 1e300}],
+        "text": [
+            {"s": "ab", "t": "a"},
+            {},
+            {"s": None, "t": "a"},
+            {"s": "AB", "t": "B"},
+            {"s": "a_b", "t": "_"},
+            {"s": "a\\b", "t": "x"},
+            {"s": "a%b"},
+        ],
+    }[kind]
+    with gzip.open(tmp_path / "a.pfw.gz", "wt") as f:
+        for i, cell in enumerate(cells):
+            event = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "ts": i, "dur": 1}
+            # 1e400 is valid JSON, which reads as inf.
+            line = json.dumps({"id": i, **event, "args": {"r": i, **cell}})
+            f.write(line.replace("1e+300", "1e400") + "\n")
+    names = ["args.r", "args.s", "args.t"] if kind == "text" else ["args.r", "args.x"]
+    shapes = _text_shapes() if kind == "text" else _number_shapes()
+    other = _S == "AB" if kind == "text" else _X > 6
+    viewer = TraceViewer(str(tmp_path))
+    held = viewer.lazy().select(*names).collect()
+
+    def rows(frame):
+        return sorted(frame["args.r"].to_list())
+
+    for name, shape in shapes.items():
+        forms = (shape, ~shape, ~~shape, shape | other, ~(shape | other), other & ~shape)
+        for at, form in enumerate(forms):
+            want = rows(held.filter(form))
+            assert rows(viewer.filter(form).select(*names).collect()) == want, (name, at)
+            assert rows(viewer.lazy().select(*names).filter(form).collect()) == want, (name, at)
+
+
+def _lines(path, cells, **event):
+    base = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "dur": 5, **event}
+    with gzip.open(path, "wt") as f:
+        for i, cell in enumerate(cells):
+            f.write(json.dumps({"id": i, "ts": i, **base, "args": {"r": i, "x": cell}}) + "\n")
+
+
+@pytest.mark.parametrize("cells", [[1, 2, 3, 0, None, -1], [1.0, 2.5, 3.0, 0.0, None]])
+def test_a_bool_in_a_list_is_a_number_as_in_the_engine(tmp_path, cells):
+    _lines(tmp_path / "a.pfw.gz", cells)
+    viewer = TraceViewer(str(tmp_path))
+    held = viewer.lazy().select("args.r", "args.x").collect()
+    lists = (
+        [True, 2],
+        [2, True],
+        [False, 3],
+        [True, 2.5],
+        [2.5, False],
+        [True],
+        [False],
+        [True, False],
+        [True, False, 2, 2.5],
+    )
+    for values in lists:
+        for name, form in {
+            "in": _X.is_in(values),
+            "not": ~_X.is_in(values),
+            "not in": _X.not_in(values),
+            "not not in": ~_X.not_in(values),
+        }.items():
+            want = held.filter(form)["args.r"].to_list()
+            pushed = viewer.lazy().select("args.r", "args.x").filter(form).collect()
+            assert pushed["args.r"].to_list() == want, (values, name)
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == want, (values, name)
+
+
+def test_a_viewer_keeps_the_true_and_false_of_a_record_for_a_bool_in_a_list(tmp_path):
+    cells = [True, False, None, 1, 0, 2]
+    _lines(tmp_path / "a.pfw.gz", cells)
+    viewer = TraceViewer(str(tmp_path))
+
+    def rows(form):
+        return viewer.filter(form).select("args.r").collect()["args.r"].to_list()
+
+    for values in ([True], [False], [True, 2], [2, True], [True, False], [False, 2.5]):
+        want = [i for i, x in enumerate(cells) if x is not None and x in values]
+        rest = [i for i in range(len(cells)) if i not in want]
+        assert rows(_X.is_in(values)) == want, values
+        assert rows(~_X.is_in(values)) == rows(_X.not_in(values)) == rest, values
+
+
+def test_a_list_of_numbers_and_text_is_refused_on_both_ways():
+    for values in ([1, "a"], ["a", 1], [True, "a"], [2.5, "a"]):
+        with pytest.raises(TypeError, match="all numbers .* or all strings"):
+            _X.is_in(values)
+
+
+def test_a_list_above_int64_keeps_the_same_rows_on_both_ways(tmp_path):
+    big = 2**63 + 5
+    _lines(tmp_path / "a.pfw.gz", [1, 2, big, big + 1, 2**64 - 1, 0])
+    viewer = TraceViewer(str(tmp_path))
+    plan = viewer.lazy().select("args.r", "args.x")
+    # No duql text holds such a number, so the engine filters, which needs the
+    # types that the first scan finds.
+    assert plan.collect().height == 6
+    for values, want in (([big], [2]), ([1, big], [0, 2]), ([True, 2**64 - 1], [0, 4])):
+        rest = [i for i in range(6) if i not in want]
+        for form, rows in ((_X.is_in(values), want), (~_X.is_in(values), rest)):
+            assert plan.filter(form).collect()["args.r"].to_list() == rows, values
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == rows, values
+
+
+def test_a_list_of_a_float_and_the_largest_int64_filters_on_both_ways(tmp_path):
+    _lines(tmp_path / "a.pfw.gz", [0.5, 2.0])
+    viewer = TraceViewer(str(tmp_path))
+    form = _X.is_in([2**63 - 1, 0.5])
+    assert viewer.filter(form).select("args.r").collect()["args.r"].to_list() == [0]
+    plan = viewer.lazy().select("args.r", "args.x")
+    assert plan.filter(form).collect()["args.r"].to_list() == [0]
+
+
+@pytest.mark.parametrize("scanned", [False, True])
+def test_a_filter_finds_a_text_that_holds_a_nul(tmp_path, scanned):
+    cells = ["a\x00b", "a", "a_b", "\x00", "a\x00", None]
+    _lines(tmp_path / "a.pfw.gz", cells)
+    if scanned:
+        TraceViewer(str(tmp_path)).collect()
+    viewer = TraceViewer(str(tmp_path))
+    texts = [c for c in cells if c is not None]
+    for text in texts:
+        at = cells.index(text)
+        others = [i for i in range(len(cells)) if i != at]
+        for form, want in (
+            (_X == text, [at]),
+            (_X.is_in([text]), [at]),
+            (_X.is_in(["none", text]), [at]),
+            (~_X.is_in([text]), others),
+            (_X.not_in([text]), others),
+            (_X.starts_with(text), [i for i, c in enumerate(cells) if c and c.startswith(text)]),
+        ):
+            got = viewer.filter(form).select("args.r").collect()
+            assert got["args.r"].to_list() == want, (text, want)
+            lazy = viewer.lazy().select("args.r", "args.x").filter(form).collect()
+            assert lazy["args.r"].to_list() == want, (text, want)
+        got = viewer.duql("where args.x == $t", t=text).select("args.r").collect()
+        assert got["args.r"].to_list() == [at]
+        got = viewer.duql("where args.x in $t", t=[text]).select("args.r").collect()
+        assert got["args.r"].to_list() == [at]
+
+
+def test_a_viewer_filters_the_fields_as_the_record_holds_them(tmp_path):
+    _lines(tmp_path / "a.pfw.gz", [1, 2, 3])
+    viewer = TraceViewer(str(tmp_path))
+    scaled = viewer.time_scale(2)
+
+    def rows(v, form):
+        return v.filter(form).select("args.r").collect()["args.r"].to_list()
+
+    every = [0, 1, 2]
+    ph, dur, ts = col("ph"), col("dur"), col("ts")
+    for form, want in (
+        (ph == "X", every),
+        (ph.is_in(["X"]), every),
+        (ph == 1, []),
+        (ph.is_in([1]), []),
+        (~ph.is_in([1]), every),
+        (dur == 5, every),
+        (dur.is_in([5]), every),
+        (dur.is_in([5.0, 7.5]), every),
+        (dur == 10, []),
+        (dur.is_in([10]), []),
+        (dur < 7, every),
+        (ts == 2, [2]),
+        (ts.is_in([2]), [2]),
+        (ts < 2, [0, 1]),
+    ):
+        assert rows(scaled, form) == want
+    # The rows of the plan have the number of the phase and the scaled time.
+    plan = scaled.lazy().select("ph", "dur", "ts", "args.r")
+    assert plan.filter(ph == 1).collect().height == 3
+    assert plan.filter(dur.is_in([10])).collect().height == 3
+    assert plan.filter(dur < 7).collect().height == 0

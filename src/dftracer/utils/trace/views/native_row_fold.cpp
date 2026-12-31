@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/field_ref.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/fmt.h>
@@ -157,7 +159,7 @@ dstd::Vector<std::uint8_t> validity_of(dstd::Span<const std::uint8_t> present) {
 
 // One array element or struct field value.
 struct Scalar {
-    enum class K : std::uint8_t { Nul, Bool, Int, Dbl, Str, Json };
+    enum class K : std::uint8_t { Nul, Bool, Int, Uint, Dbl, Str, Json };
     K k = K::Nul;
     std::int64_t i = 0;
     double d = 0;
@@ -183,7 +185,8 @@ Scalar scalar_of(simdjson::dom::element e) {
                 out.k = Scalar::K::Int;
                 out.i = static_cast<std::int64_t>(u);
             } else {
-                out.k = Scalar::K::Dbl;
+                out.k = Scalar::K::Uint;
+                out.i = static_cast<std::int64_t>(u);
                 out.d = static_cast<double>(u);
             }
             break;
@@ -213,19 +216,23 @@ Scalar scalar_of(simdjson::dom::element e) {
 
 // The letter the values share: i, f, s, b, or j when they mix.
 char infer_kind(dstd::Span<const Scalar> vals) {
-    bool i = false, d = false, s = false, b = false, j = false;
+    bool i = false, u = false, d = false, s = false, b = false, j = false;
+    bool is_negative = false;
     for (const Scalar& v : vals) {
         i |= v.k == Scalar::K::Int;
+        u |= v.k == Scalar::K::Uint;
+        is_negative |= v.k == Scalar::K::Int && v.i < 0;
         d |= v.k == Scalar::K::Dbl;
         s |= v.k == Scalar::K::Str;
         b |= v.k == Scalar::K::Bool;
         j |= v.k == Scalar::K::Json;
     }
-    if (j ||
-        static_cast<int>(i || d) + static_cast<int>(s) + static_cast<int>(b) >
-            1)
+    if (j || static_cast<int>(i || u || d) + static_cast<int>(s) +
+                     static_cast<int>(b) >
+                 1)
         return 'j';
-    if (d) return 'f';
+    if (d || (u && is_negative)) return 'f';
+    if (u) return 'u';
     if (i) return 'i';
     if (b) return 'b';
     return 's';
@@ -234,7 +241,12 @@ char infer_kind(dstd::Span<const Scalar> vals) {
 dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
     const auto n = static_cast<std::int64_t>(vals.size());
     dstd::Vector<std::uint8_t> present(vals.size(), false);
-    if (kind == 'i' || kind == 'f') {
+    // The catalog tells no sign.
+    if (kind == 'u' && std::ranges::any_of(vals, [](const Scalar& v) {
+            return v.k == Scalar::K::Int && v.i < 0;
+        }))
+        kind = infer_kind(vals) == 'i' ? 'i' : 'f';
+    if (kind == 'i' || kind == 'u' || kind == 'f') {
         dstd::Vector<std::int64_t> is(vals.size(), 0);
         dstd::Vector<double> ds(vals.size(), 0);
         for (std::size_t r = 0; r < vals.size(); ++r) {
@@ -243,6 +255,10 @@ dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
                 is[r] = v.i;
                 ds[r] = static_cast<double>(v.i);
                 present[r] = true;
+            } else if (v.k == Scalar::K::Uint && kind != 'i') {
+                is[r] = v.i;
+                ds[r] = v.d;
+                present[r] = true;
             } else if (v.k == Scalar::K::Dbl && kind == 'f') {
                 ds[r] = v.d;
                 present[r] = true;
@@ -250,6 +266,9 @@ dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
         }
         auto vbits = validity_of(present);
         const std::uint8_t* valid = vbits.empty() ? nullptr : vbits.data();
+        if (kind == 'u')
+            return dataframe::Series::flat(dataframe::TypeId::Uint64, is.data(),
+                                           n, valid);
         return kind == 'i' ? dataframe::Series::flat_i64(is.data(), n, valid)
                            : dataframe::Series::flat_f64(ds.data(), n, valid);
     }
@@ -289,6 +308,9 @@ dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
             case Scalar::K::Int:
                 t = dstd::int_text(v.i);
                 break;
+            case Scalar::K::Uint:
+                t = dstd::to_string(static_cast<std::uint64_t>(v.i));
+                break;
             case Scalar::K::Dbl:
                 t = dstd::double_text(v.d);
                 break;
@@ -298,8 +320,10 @@ dataframe::Series column_of(dstd::Span<const Scalar> vals, char kind) {
         text[r] = t;
     }
     auto vbits = validity_of(present);
-    return dataframe::Series::strings(dstd::Span<const dstd::StringView>(text),
-                                      vbits.empty() ? nullptr : vbits.data());
+    dataframe::Series out =
+        dataframe::Series::strings(dstd::Span<const dstd::StringView>(text),
+                                   vbits.empty() ? nullptr : vbits.data());
+    return kind == 's' ? std::move(out) : out.as_json();
 }
 
 // `a[0].b` as the flattened key `a.0.b` events store it under, with the
@@ -391,7 +415,10 @@ dataframe::Series list_column(EventRows evs,
         }
         values = dataframe::Series::structs(std::move(names), std::move(cols));
     } else {
-        values = column_of(elems, spec == "a" ? infer_kind(elems) : spec[0]);
+        values =
+            elems.empty() && spec == "a"
+                ? dataframe::untyped_nulls(0, dataframe::TypeId::String)
+                : column_of(elems, spec == "a" ? infer_kind(elems) : spec[0]);
     }
     dataframe::Series list =
         dataframe::Series::list(offsets, std::move(values));
@@ -640,6 +667,52 @@ std::uint64_t arg_uint(const FoldEvent::ArgValue& v) {
     return static_cast<std::uint64_t>(std::get<std::int64_t>(v));
 }
 
+// Whether `v` is an integer that no double equals.
+bool is_inexact(const FoldEvent::ArgValue& v) {
+    return std::visit(
+        [](auto x) {
+            using T = decltype(x);
+            if constexpr (std::is_same_v<T, double> ||
+                          std::is_same_v<T, std::uint32_t>)
+                return false;
+            else
+                return duql::compare_numbers(x, static_cast<double>(x))
+                           .value_or(1) != 0;
+        },
+        v);
+}
+
+// Adds to `cuts` the rows where a double column of `vals` must be cut so that
+// the integers no double equals get a part of an integer type. Adds none, and
+// so rounds those integers, when that would make too many small parts.
+void add_cuts(dstd::Span<const FoldEvent::ArgValue* const> vals,
+              dstd::Vector<std::size_t>& cuts) {
+    if (std::ranges::none_of(vals,
+                             [](const auto* v) { return v && is_inexact(*v); }))
+        return;
+    // Each part costs about a kilobyte a column.
+    constexpr std::size_t FREE_CUTS = 16;
+    constexpr std::size_t ROWS_PER_CUT = 256;
+    dstd::Vector<std::size_t> own;
+    const std::size_t most = std::max(FREE_CUTS, vals.size() / ROWS_PER_CUT);
+    ArgKinds part;
+    bool has_inexact = false;
+    for (std::size_t r = 0; r < vals.size(); ++r) {
+        if (!vals[r]) continue;
+        const bool is_first = part.mask == 0;
+        part.add(*vals[r]);
+        has_inexact |= is_inexact(*vals[r]);
+        if (is_first || !has_inexact || part.kind() != ArgType::Kind::Dbl)
+            continue;
+        if (own.size() == most) return;
+        own.push_back(r);
+        part = {};
+        part.add(*vals[r]);
+        has_inexact = is_inexact(*vals[r]);
+    }
+    cuts.insert(cuts.end(), own.begin(), own.end());
+}
+
 // A number as JSON text: integers exactly, doubles as json::double_text.
 dstd::String number_text(const FoldEvent::ArgValue& v) {
     return std::visit(
@@ -684,11 +757,20 @@ dataframe::Series numeric_arg_column(
 
 // The column of `vals` (one per row, null when absent) as `type`.
 dataframe::Series typed_arg_column(
-    dstd::Span<const FoldEvent::ArgValue* const> vals, ArgType::Kind kind,
-    std::size_t present_count,
-    const dftracer::utils::dstd::StringIntern& intern) {
+    dstd::Span<const FoldEvent::ArgValue* const> vals, ArgKinds kinds,
+    CatalogForm form, std::size_t present_count,
+    const dftracer::utils::dstd::StringIntern& intern,
+    dstd::Vector<std::size_t>* cuts) {
     using Kind = ArgType::Kind;
+    if (form == CatalogForm::Int) kinds.mask |= ArgKinds::INT_BIT;
+    if (form == CatalogForm::Float) kinds.mask |= ArgKinds::DOUBLE_BIT;
+    if (form == CatalogForm::Text) kinds.mask |= ArgKinds::TEXT_BIT;
+    Kind kind = form == CatalogForm::Json ? Kind::Json : kinds.kind();
+    if (form == CatalogForm::Unsigned && kind == Kind::Int && !kinds.negative)
+        kind = Kind::Uint;
     const auto n = static_cast<std::int64_t>(vals.size());
+    if (present_count == 0 && kinds.mask == 0)
+        return dataframe::untyped_nulls(n);
     dstd::Vector<std::uint8_t> vbits;
     if (present_count != vals.size()) {
         vbits.assign((vals.size() + 7) / 8, 0);
@@ -730,6 +812,9 @@ dataframe::Series typed_arg_column(
             return interned_column(ids, intern);
         }
         case Kind::Dbl:
+            if (cuts != nullptr &&
+                (form == CatalogForm::None || form == CatalogForm::Number))
+                add_cuts(vals, *cuts);
             return numeric_arg_column<Kind::Dbl>(vals, n, valid);
         case Kind::Uint:
             return numeric_arg_column<Kind::Uint>(vals, n, valid);
@@ -750,26 +835,28 @@ const FoldEvent::ArgValue* find_member(const FoldEvent& ev,
     return find_field(ev, dftracer::utils::dstd::StringIntern::NO_ID, id);
 }
 
-// Build one field's column, typed as ArgType says; a row lacking the key is
+// Build one field's column, typed as ArgKinds says; a row lacking the key is
 // null. The keys are those of find_field: equal for a field that is no arg.
-// With `object`, the values are those of find_member.
+// With `object`, the values are those of find_member. `form` is what
+// the catalog tells of the column.
 dataframe::Series arg_column(
     EventRows evs, std::uint32_t full, std::uint32_t bare,
-    const dftracer::utils::dstd::StringIntern& intern,
+    const dftracer::utils::dstd::StringIntern& intern, CatalogForm form,
+    dstd::Vector<std::size_t>* cuts,
     std::uint32_t object = dftracer::utils::dstd::StringIntern::NO_ID) {
     const bool is_member = object != dftracer::utils::dstd::StringIntern::NO_ID;
     dstd::Vector<const FoldEvent::ArgValue*> vals;
     vals.reserve(evs.size());
-    ArgType type;
+    ArgKinds kinds;
     for (const auto& ev : evs) {
         const auto* v = is_member ? find_member(ev, object, bare)
                                   : find_field(ev, full, bare);
-        if (v) type.see(*v);
+        if (v) kinds.add(*v);
         vals.push_back(v);
     }
     std::size_t present = 0;
     for (const auto* p : vals) present += p != nullptr;
-    return typed_arg_column(vals, type.kind, present, intern);
+    return typed_arg_column(vals, kinds, form, present, intern, cuts);
 }
 
 // Every arg column of the empty select, named "args.<key>" in sorted key order,
@@ -777,8 +864,9 @@ dataframe::Series arg_column(
 // typed and filled as arg_column would for the arg.
 void append_all_arg_columns(EventRows evs,
                             const dftracer::utils::dstd::StringIntern& intern,
-                            dataframe::DataFrame& out,
-                            dstd::StringView prefix) {
+                            dataframe::DataFrame& out, dstd::StringView prefix,
+                            const CatalogForms* forms,
+                            dstd::Vector<std::size_t>* cuts) {
     struct Col {
         std::uint32_t key = 0;
         ArgKinds kinds;
@@ -827,7 +915,8 @@ void append_all_arg_columns(EventRows evs,
         common::append_column_key(column, name);
         out.names.emplace_back(dstd::StringView{column});
         out.columns.push_back(typed_arg_column(
-            cols[idx].vals, cols[idx].kinds.kind(), cols[idx].present, intern));
+            cols[idx].vals, cols[idx].kinds, form_of(forms, column),
+            cols[idx].present, intern, cuts));
     }
 }
 
@@ -1085,6 +1174,12 @@ dstd::String list_token(dstd::StringView spec, dstd::StringView path) {
     return out;
 }
 
+bool is_value_or_list(dstd::StringView sel) {
+    dstd::StringView spec;
+    dstd::StringView path;
+    return parse_list_sel(sel, spec, path) && spec == VALUE_OR_LIST;
+}
+
 dstd::StringView select_source_field(dstd::StringView sel) {
     sel = window_inner(sel);
     if (is_clip_token(sel)) return {};
@@ -1203,6 +1298,18 @@ dstd::String arg_column_name(dstd::StringView key) {
     return out;
 }
 
+dstd::StringView listed_arg_name(dstd::StringView path) {
+    const dstd::StringView key = common::strip_args_prefix(path);
+    return is_top_level(key) ? path : key;
+}
+
+dstd::String listed_column_name(dstd::StringView listed) {
+    return listed.starts_with(common::ARGS_PREFIX) &&
+                   is_top_level(common::strip_args_prefix(listed))
+               ? dstd::String(listed)
+               : arg_column_name(listed);
+}
+
 dstd::String column_name_of(dstd::StringView key) {
     dstd::String out;
     common::append_column_key(out, key);
@@ -1252,7 +1359,9 @@ dataframe::TypeId row_column_type(dstd::StringView sel, bool by_path) {
     if (parse_window_sel(sel, CLIP_PREFIX, w)) return dataframe::TypeId::Uint64;
     dstd::StringView spec;
     dstd::StringView path;
-    if (parse_list_sel(sel, spec, path)) return dataframe::TypeId::List;
+    if (parse_list_sel(sel, spec, path))
+        return spec == VALUE_OR_LIST ? dataframe::TypeId::Unknown
+                                     : dataframe::TypeId::List;
     if (by_path && !is_path_token(sel)) return dataframe::TypeId::Unknown;
     dstd::StringView f;
     bool arg_only = false;
@@ -1278,13 +1387,15 @@ namespace {
 
 dataframe::Series select_column(
     EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
-    dstd::StringView sel, double time_scale, bool by_path) {
+    dstd::StringView sel, double time_scale, bool by_path, CatalogForm form,
+    dstd::Vector<std::size_t>* cuts) {
     WindowSel win;
     if (parse_window_sel(sel, WINDOW_PREFIX, win)) {
         dataframe::Series mask = window_mask_column(evs, win);
         if (win.rest.empty()) return mask;
-        dataframe::Series col = select_column(
-            evs, intern, dstd::String(win.rest), time_scale, by_path);
+        dataframe::Series col =
+            select_column(evs, intern, dstd::String(win.rest), time_scale,
+                          by_path, form, cuts);
         return col.where(mask.valid_mask(),
                          dataframe::Series::nulls(col.type(), col.length()));
     }
@@ -1292,18 +1403,28 @@ dataframe::Series select_column(
     if (const dstd::StringView object = member_object(sel); !object.empty()) {
         auto& mut = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
         const std::uint32_t id = mut.get_or_insert(flat_key(window_inner(sel)));
-        return arg_column(evs, id, id, intern,
+        return arg_column(evs, id, id, intern, form, cuts,
                           mut.get_or_insert(flat_key(object)));
     }
     if (is_own_token(sel)) sel = window_inner(sel);
     dstd::StringView list_spec;
     dstd::StringView list_path;
-    if (parse_list_sel(sel, list_spec, list_path))
-        return list_column(evs, intern, list_spec, list_path);
+    if (parse_list_sel(sel, list_spec, list_path)) {
+        if (list_spec != VALUE_OR_LIST)
+            return list_column(evs, intern, list_spec, list_path);
+        dataframe::Series values = select_column(
+            evs, intern, list_path, time_scale, by_path, form, cuts);
+        if (form != CatalogForm::None || values.null_count() < values.length())
+            return values;
+        dataframe::Series lists = list_column(evs, intern, "a", list_path);
+        if (lists.null_count() == lists.length()) return values;
+        // Another block may hold values, beside which a list reads as null.
+        return dataframe::weak_lists(std::move(lists));
+    }
     if (by_path && !is_path_token(sel)) {
         auto& mut = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
         const std::uint32_t id = mut.get_or_insert(flat_key(sel));
-        return arg_column(evs, id, id, intern);
+        return arg_column(evs, id, id, intern, form, cuts);
     }
     dstd::StringView agg_key_f;
     bool agg_key_arg_only = false;
@@ -1338,7 +1459,7 @@ dataframe::Series select_column(
         const std::uint32_t id_full = mut.get_or_insert(full);
         const std::uint32_t id_bare =
             mut.get_or_insert(common::strip_args_prefix(full));
-        return arg_column(evs, id_full, id_bare, intern);
+        return arg_column(evs, id_full, id_bare, intern, form, cuts);
     }
 }
 
@@ -1387,15 +1508,25 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
     return out;
 }
 
+dstd::String value_or_list_token(dstd::StringView sel, bool by_path) {
+    const bool is_own = sel.starts_with(OWN_PREFIX);
+    const dstd::StringView field = is_own ? window_inner(sel) : sel;
+    if (row_key_source(field, by_path).kind != RowKeySource::Kind::Arg)
+        return dstd::String(sel);
+    dstd::String token = list_token(VALUE_OR_LIST, field);
+    return is_own ? own_token(token) : token;
+}
+
 dataframe::DataFrame build_row_frame(
     EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
-    dstd::Span<const dstd::String> select, double time_scale, bool by_path) {
+    dstd::Span<const dstd::String> select, double time_scale, bool by_path,
+    const CatalogForms* forms, dstd::Vector<std::size_t>* cuts) {
     dataframe::DataFrame out;
     const dftracer::utils::dstd::StringIntern* intern_ = &intern;
     const dstd::Span<const dstd::String> select_ = select;
 
     if (select_.empty() && by_path) {
-        append_all_arg_columns(evs, *intern_, out, {});
+        append_all_arg_columns(evs, *intern_, out, {}, forms, cuts);
     } else if (select_.empty()) {
         // Every column: fixed top-level order, then the sorted union of arg
         // keys, so the schema is deterministic across runs.
@@ -1415,17 +1546,28 @@ dataframe::DataFrame build_row_frame(
             out.columns.push_back(hash_column(evs, "hhash", *intern_));
         }
         append_all_arg_columns(evs, *intern_, out,
-                               dftracer::utils::common::ARGS_PREFIX);
+                               dftracer::utils::common::ARGS_PREFIX, forms,
+                               cuts);
     } else {
         for (const dstd::String& sel : select_) {
-            out.names.push_back(
-                dstd::SharedString{canonical_row_column_name(sel, by_path)});
-            out.columns.push_back(
-                select_column(evs, *intern_, sel, time_scale, by_path));
+            const dstd::String name = canonical_row_column_name(sel, by_path);
+            out.names.push_back(dstd::SharedString{name});
+            out.columns.push_back(select_column(evs, *intern_, sel, time_scale,
+                                                by_path, form_of(forms, name),
+                                                cuts));
         }
     }
 
     return out;
+}
+
+dstd::Vector<std::size_t> part_bounds(dstd::Vector<std::size_t> cuts,
+                                      std::size_t rows) {
+    cuts.push_back(0);
+    cuts.push_back(rows);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    return cuts;
 }
 
 dstd::Vector<dstd::Pair<dstd::String, dataframe::Series>>

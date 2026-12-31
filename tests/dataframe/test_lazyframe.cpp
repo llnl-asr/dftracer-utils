@@ -408,6 +408,31 @@ class TwoRows : public Cursor {
     int left_;
 };
 
+// Has the column "v" with no type before a run.
+class TwoRowsSource : public Source {
+   public:
+    TwoRowsSource(int morsels, dstd::SharedPtr<int> asked)
+        : morsels_(morsels), asked_(std::move(asked)) {}
+    dftracer::utils::dataframe::Schema schema() const override {
+        return {{Field{"v", scalar(TypeId::Unknown), true}}};
+    }
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<TwoRows>(morsels_);
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+    coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
+        const override {
+        ++*asked_;
+        co_return dstd::Optional<DataFrame>(test_types::frame({"v"}, i64s({})));
+    }
+
+   private:
+    int morsels_;
+    dstd::SharedPtr<int> asked_;
+};
+
 class RaggedSource : public Source {
    public:
     dftracer::utils::dataframe::Schema schema() const override {
@@ -890,31 +915,84 @@ TEST_SUITE("lazyframe") {
                 }
     }
 
+    TEST_CASE("group_by over no rows has the types of its input") {
+        const dstd::Vector<dstd::String> text{"a", "b", "c", "d", "e", "f"};
+        const DataFrame df = test_types::frame(
+            {"g", "v", "f", "s"}, i64s({0, 1, 0, 1, 0, 1}).cast(TypeId::Int32),
+            i64s({1, 2, 3, 4, 5, 6}).cast(TypeId::Uint64),
+            f64s({0.5, 1.5, 2.5, 3.5, 4.5, 5.5}), Series::strings(text));
+        const dstd::Vector<GroupAgg> aggs{{Agg::Sum, "v", "sum", 0.0},
+                                          {Agg::Mean, "f", "mean", 0.0},
+                                          {Agg::First, "s", "first", 0.0},
+                                          {Agg::Count, "", "n", 0.0}};
+        for (const dstd::Vector<dstd::String>& keys :
+             {dstd::Vector<dstd::String>{"g"}, dstd::Vector<dstd::String>{"s"},
+              dstd::Vector<dstd::String>{"g", "s"}}) {
+            const DataFrame want =
+                run(df.lazy().group_by(keys, aggs).collect());
+            for (const auto budget : {std::uint64_t{0}, std::uint64_t{1} << 20})
+                for (const std::int64_t batch : {0, 1, 64}) {
+                    CAPTURE(keys.size());
+                    CAPTURE(budget);
+                    CAPTURE(batch);
+                    LazyFrame none = df.lazy().filter(col(2) > 9.0);
+                    if (budget) none = none.memory_budget(budget);
+                    const DataFrame got =
+                        run(none.group_by(keys, aggs).collect(batch));
+                    CHECK(got.num_rows() == 0);
+                    REQUIRE(got.names == want.names);
+                    for (std::size_t c = 0; c < want.columns.size(); ++c)
+                        CHECK(got.columns[c].type() == want.columns[c].type());
+                }
+        }
+    }
+
     TEST_CASE(
-        "group_by with no key asks for the typed input only when no row came") {
+        "a source is asked for its frame of no rows only when none came") {
         const dstd::Vector<GroupAgg> aggs{{Agg::Sum, "v", "out", 0.0}};
-        const std::int64_t zero = 0;
-        const DataType i64 = Series::flat_i64(&zero, 1).data_type();
         for (const int morsels : {0, 1, 3}) {
             CAPTURE(morsels);
             auto asked = dstd::make_shared<int>(0);
-            lazy_internal::TypedInput typed = [asked, i64] {
-                ++*asked;
-                return dstd::Vector<Field>{Field{"v", i64, true}};
-            };
-            auto made = lazy_internal::make_group_by(
-                dstd::make_unique<TwoRows>(morsels), {"v"}, {}, aggs,
-                memory::NO_SPILL_BUDGET, {}, {}, std::move(typed));
-            REQUIRE(made);
             const DataFrame out =
-                dftu_utils_test::ok(dftracer::utils::default_runtime()
-                                        .submit(drain_cursor(std::move(*made)))
-                                        .get());
+                run(LazyFrame::scan(
+                        dstd::make_shared<TwoRowsSource>(morsels, asked))
+                        .group_by(dstd::Vector<dstd::String>{}, aggs)
+                        .collect());
             REQUIRE(out.columns.size() == 1);
             CHECK(out.columns[0].type() == TypeId::Int64);
             CHECK(out.columns[0].data<std::int64_t>()[0] == 3 * morsels);
             CHECK(*asked == (morsels == 0 ? 1 : 0));
         }
+    }
+
+    TEST_CASE("the right side of an asof that gave rows is not asked again") {
+        for (const int morsels : {0, 1}) {
+            CAPTURE(morsels);
+            auto asked = dstd::make_shared<int>(0);
+            const DataFrame out =
+                run(test_types::frame({"v"}, i64s({3}))
+                        .lazy()
+                        .asof(LazyFrame::scan(dstd::make_shared<TwoRowsSource>(
+                                  morsels, asked)),
+                              "v", {}, AsofDirection::Backward)
+                        .collect(1));
+            CHECK(out.num_rows() == 1);
+            CHECK(*asked == (morsels == 0 ? 1 : 0));
+        }
+    }
+
+    TEST_CASE("a sum over a mask that keeps no row has the type of its input") {
+        const dstd::Vector<GroupAgg> aggs{{Agg::Sum, "v", "out", 0.0}};
+        const std::uint8_t keep = 0;
+        const DataFrame out =
+            run(test_types::frame({"v"}, i64s({7}))
+                    .lazy()
+                    .filter_mask(Series::flat(TypeId::Bool, &keep, 1))
+                    .group_by(dstd::Vector<dstd::String>{}, aggs)
+                    .collect(1));
+        REQUIRE(out.columns.size() == 1);
+        CHECK(out.columns[0].type() == TypeId::Int64);
+        CHECK(out.columns[0].data<std::int64_t>()[0] == 0);
     }
 
     TEST_CASE(

@@ -432,8 +432,8 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         return _FrameWindow(self, lambda s: s.ewm(a))
 
     def ffill(self) -> DataFrame:
-        """Nulls in every column filled from the nearest present value before
-        them (``pad``); ``bfill`` / ``backfill`` from after."""
+        """Nulls and NaNs in every column filled from the nearest present value
+        before them (``pad``); ``bfill`` / ``backfill`` from after."""
         return self._map_columns(lambda s: s.ffill(), numeric_only=False)
 
     def bfill(self) -> DataFrame:

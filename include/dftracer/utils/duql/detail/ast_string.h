@@ -8,6 +8,7 @@
 #include <dftracer/utils/duql/detail/ast.h>
 #include <dftracer/utils/duql/detail/string_literal.h>
 
+#include <cmath>
 #include <cstddef>
 #include <type_traits>
 #include <variant>
@@ -53,8 +54,20 @@ inline void literal_to_string(dstd::String& os, const LiteralNode& lit) {
                                  std::is_same_v<T, std::uint64_t>) {
                 os += dstd::int_text(v);
             } else if constexpr (std::is_same_v<T, double>) {
-                // The shortest text that reads back as `v`.
-                os += dstd::double_text(v);
+                // The shortest text that reads back as `v`. The language has no
+                // literal for the others, whose text would read as a field.
+                if (!std::isfinite(v)) {
+                    os += "null";
+                    return;
+                }
+                const dstd::String text = dstd::double_text(v);
+                os += text;
+                // Digits alone would read as an integer above the int64 range,
+                // which is an error.
+                constexpr double INT64_END = 9223372036854775808.0;
+                if (std::abs(v) >= INT64_END &&
+                    text.find_first_of(".e") == dstd::String::npos)
+                    os += ".0";
             }
         },
         lit.value);

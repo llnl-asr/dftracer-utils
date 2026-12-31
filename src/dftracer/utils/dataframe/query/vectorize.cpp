@@ -1711,7 +1711,7 @@ dstd::Optional<dataframe::DataType> call_type_of(
             return dataframe::list_of(dataframe::scalar(TypeId::Int64));
         K k = K::Nul;
         for (const auto& a : args) {
-            if (a.id == TypeId::Unknown) continue;
+            if (a.id == TypeId::Unknown || a.is_untyped()) continue;
             const K x = kind_of(a.id);
             if (!scalar_kind(x) ||
                 (k != K::Nul && k != x && !(numeric(k) && numeric(x)))) {

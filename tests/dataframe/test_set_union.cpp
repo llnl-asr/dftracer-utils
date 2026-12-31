@@ -206,13 +206,12 @@ TEST_CASE("typed set_union of floats, unsigned integers and bools") {
         dftu_utils_test::ok(typed_of(fc, {"a", "a", "a", "a", "a", "a"}));
     CHECK(rf.column("u").child(0).type() == dataframe::TypeId::Float64);
     const dstd::Vector<double> got = list_cell<double>(rf, 0);
-    REQUIRE(got.size() == 5);
-    CHECK(std::signbit(got[0]));  // negative zero before zero
+    REQUIRE(got.size() == 4);
+    CHECK(!std::signbit(got[0]));  // a zero has no sign here
     CHECK(got[0] == 0.0);
-    CHECK(got[1] == 0.0);
-    CHECK(got[2] == 0.1);
-    CHECK(got[3] == 1e300);
-    CHECK(std::isnan(got[4]));  // NaN last
+    CHECK(got[1] == 0.1);
+    CHECK(got[2] == 1e300);
+    CHECK(std::isnan(got[3]));  // NaN last
 
     dstd::Vector<std::uint64_t> u{18446744073709551615ull, 3, 3};
     Series uc = Series::flat(dataframe::TypeId::Uint64, u.data(), 3);
@@ -280,6 +279,57 @@ TEST_CASE("typed set_union merges with a serialized partial") {
         auto d = list_cell<std::int64_t>(direct, r);
         CHECK(m == d);
         CHECK(std::is_sorted(m.begin(), m.end()));
+    }
+}
+
+TEST_CASE("the zeros of a JSON column are one value of a set") {
+    const std::int64_t k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const Series key = Series::flat_i64(k, 8);
+    const dstd::Vector<AggSpec> specs{{AggOp::SetUnion, 0, "u"},
+                                      {AggOp::Distinct, 0, "n"},
+                                      {AggOp::ApproxTopK, 0, "t", 8.0}};
+    const dstd::StringView cells[] = {"-0",   "0.0",  "-0e5",  "0",
+                                      "-0.5", "0.01", "-0.00", "0E0"};
+    const Series text = Series::strings(cells);
+    const Series json = text.as_json();
+    const dstd::Vector<const Series*> numbers{&json};
+    const dstd::Vector<const Series*> words{&text};
+    const DataFrame got = merged_across_blob(specs, key, numbers, 3, 8);
+    CHECK(got.column("u").string_at(0) ==
+          "-0.5\x1e"
+          "0\x1e"
+          "0.01");
+    CHECK(got.column("n").data<std::int64_t>()[0] == 3);
+    CHECK(got.column("t").child(0).child(1).data<std::uint64_t>()[0] == 6);
+    // A text is no number.
+    const DataFrame texts = merged_across_blob(specs, key, words, 3, 8);
+    CHECK(texts.column("n").data<std::int64_t>()[0] == 8);
+}
+
+TEST_CASE("a zero of the other sign in a serialized partial is no new value") {
+    const std::int64_t k[4] = {0, 0, 0, 0};
+    const Series key = Series::flat_i64(k, 4);
+    const dstd::Vector<AggSpec> specs{{AggOp::SetUnion, 0, "u", 1.0},
+                                      {AggOp::Distinct, 0, "n"},
+                                      {AggOp::Sample, 0, "m", 8.0},
+                                      {AggOp::ApproxTopK, 0, "t", 8.0}};
+    for (const double first : {0.0, -0.0}) {
+        const double v[4] = {first, 1.5, -first, 1.5};
+        const Series val = Series::flat_f64(v, 4);
+        const dstd::Vector<const Series*> vals{&val};
+        const DataFrame merged = merged_across_blob(specs, key, vals, 2, 4);
+        const dstd::Vector<double> set = list_cell<double>(merged, 0);
+        REQUIRE(set.size() == 2);
+        CHECK(set[0] == 0.0);
+        CHECK(!std::signbit(set[0]));
+        CHECK(merged.column("n").data<std::int64_t>()[0] == 2);
+        CHECK(merged.column("m").offsets()[1] == 2);
+        CHECK(merged.column("m").child(0).string_at(0).front() != '-');
+        CHECK(merged.column("m").child(0).string_at(1).front() != '-');
+        CHECK(merged.column("t").offsets()[1] == 2);
+        const Series count = merged.column("t").child(0).child(1);
+        CHECK(count.data<std::uint64_t>()[0] == 2);
+        CHECK(count.data<std::uint64_t>()[1] == 2);
     }
 }
 

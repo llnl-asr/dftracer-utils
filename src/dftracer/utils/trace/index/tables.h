@@ -57,16 +57,26 @@ enum class ColumnType : std::uint8_t {
     Json = 4,
     /// Integers, some of them past INT64_MAX.
     Uint64 = 5,
+    /// Only lists or objects that the catalog keeps as one value, or only
+    /// nulls.
+    List = 6,
+    /// Integers in some records and floats in others.
+    Number = 7,
+    /// Int64, and in some records null, an integer past 64 bits, an object or a
+    /// list.
+    Integer = 8,
+    /// Number or Float64, and in some records what Integer can have.
+    OpenNumber = 9,
 };
-
-/// Folds two observations of one column's type. Unknown yields to the other,
-/// Int64 and Uint64 widen to Uint64, either and Float64 to Float64, and any
-/// other mix is Json. Commutative and associative, so it merges across files.
-ColumnType merge_column_type(ColumnType a, ColumnType b);
 
 /// The type of a catalog path from the bitmask of PathType values seen for
 /// it. Unknown when only nulls, objects or arrays were seen.
 ColumnType seen_column_type(std::uint8_t seen);
+
+/// The same, but Integer and OpenNumber where a block of the records can have
+/// another type than Int64 and Float64. For the records of many files, merge
+/// their stats first.
+ColumnType column_type(const PathStat& stat);
 
 /// The lowercase name of a ColumnType, such as "int64". Empty for Unknown.
 const char* column_type_name(ColumnType t);

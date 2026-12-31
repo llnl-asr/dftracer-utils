@@ -119,8 +119,12 @@ These steps are filter, sort, take, derive, distinct, window, fill_null and the 
 A collect turns the fields back into named columns after the declared ones, null where a batch lacked one.
 Steps that build new columns (select, group-by, aggregation, pivot, a plugin node) keep only what they name.
 
-A field the query names becomes a declared column, and its type is read from each batch.
-So an expression on it gives the same result as with a catalog.
+A field the query names becomes a declared column.
+A step that keeps rows between batches, or that reads values by their type, needs one type for the whole column.
+So a plan with such a step on a file without a catalog scans the file once for the catalog, before its own scan starts.
+The plan then is the plan of a file with a catalog, and gives the same result.
+A plan with only selects, renames, a limit or a filter of the scan never does this.
+When a type stays unknown, as after a limit or with no place to keep the catalog, the step reads all of its input first, in the memory budget or on disk.
 In a join, the right side's undeclared columns take the join suffix when the left side has undeclared columns too.
 So one output column never mixes the two sides.
 A plugin node sees only the declared columns: the undeclared ones are dropped

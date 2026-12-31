@@ -32,6 +32,7 @@
 #include <dftracer/utils/python/core/str_helpers.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/agg_helpers.h>
+#include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/dataframe.h>
 #include <dftracer/utils/python/frame/lazyframe.h>
 #include <dftracer/utils/python/plugins/plugin_host.h>
@@ -39,6 +40,7 @@
 #include <dftracer/utils/python/trace/trace_viewer.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/internal/push_leaf.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/time_metric.h>
@@ -553,9 +555,10 @@ bool duql_param(PyObject* v, dftracer::utils::duql::LiteralValue& out) {
     } else if (PyFloat_Check(v)) {
         out = PyFloat_AsDouble(v);
     } else if (PyUnicode_Check(v)) {
-        const char* s = as_utf8(v);
+        Py_ssize_t n = 0;
+        const char* s = PyUnicode_AsUTF8AndSize(v, &n);
         if (!s) return false;
-        out = dftracer::utils::dstd::String(s);
+        out = dftracer::utils::dstd::String(s, static_cast<std::size_t>(n));
     } else {
         PyErr_Format(PyExc_TypeError,
                      "a duql parameter must be bool, int, float or str, not %s",
@@ -1348,6 +1351,41 @@ PyObject* duql_canonical_py(PyObject*, PyObject* arg) {
     });
 }
 
+PyObject* duql_in_list_py(PyObject*, PyObject* args) {
+    PyObject* field_arg = nullptr;
+    PyObject* list = nullptr;
+    int negated = 0;
+    if (!PyArg_ParseTuple(args, "UO!p", &field_arg, &PyList_Type, &list,
+                          &negated))
+        return nullptr;
+    const char* field = as_utf8(field_arg);
+    if (!field) return nullptr;
+    dataframe::Series column;
+    if (!python::frame::is_in_series(list, &column)) return nullptr;
+    auto values = trace::internal::literals_of(column);
+    if (!values) {
+        PyErr_SetString(PyExc_TypeError,
+                        "a NaN, an infinity or an integer above the int64 "
+                        "range has no duql literal");
+        return nullptr;
+    }
+    // A record can hold a bool as true or false, which equals no number.
+    for (PyObject* flag : {Py_False, Py_True})
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i)
+            if (PyList_GET_ITEM(list, i) == flag) {
+                values->push_back(
+                    dftracer::utils::duql::detail::literal(flag == Py_True));
+                break;
+            }
+    return guard([&]() -> PyObject* {
+        const dftracer::utils::dstd::String out =
+            trace::internal::in_list(field, std::move(*values), negated != 0)
+                .to_string();
+        return PyUnicode_FromStringAndSize(out.data(),
+                                           static_cast<Py_ssize_t>(out.size()));
+    });
+}
+
 PyMethodDef module_methods[] = {
     {"merge_flamegraph_partials", merge_flamegraph_partials_py, METH_O,
      "merge_flamegraph_partials(partials) -> node DataFrame (no scan)."},
@@ -1357,6 +1395,9 @@ PyMethodDef module_methods[] = {
      "duql_load_path(path): load the macros of a .duql file or directory."},
     {"duql_canonical", duql_canonical_py, METH_O,
      "duql_canonical(text) -> the canonical duql text of `text`."},
+    {"_duql_in_list", duql_in_list_py, METH_VARARGS,
+     "_duql_in_list(field, values, negated) -> the duql text of an is_in, "
+     "which stands under a not when `negated`."},
     {nullptr, nullptr, 0, nullptr}};
 
 // -- _LiveTraceViewer -------------------------------------------------------

@@ -573,6 +573,8 @@ The Polars names keep NaN as a value.
      - Only the nulls.
    * - ``is_nan``, ``is_not_nan``, ``fill_nan``, ``drop_nans``
      - Only the NaN.
+   * - ``forward_fill``, ``backward_fill``
+     - Fill only the nulls and carry a NaN on.
 
 - ``is_nan`` and ``is_not_nan`` give null for a null row.
 - ``fill_nan(None)`` turns each NaN into a null.
@@ -600,6 +602,9 @@ The pandas names treat NaN as missing, as pandas does.
      - Drops the rows with a null or a NaN.
        Runs ``drop_nulls()`` then ``drop_nans()``.
        On a frame it keeps its ``how``, ``thresh``, ``subset`` and ``axis`` keywords.
+   * - ``ffill``, ``pad``, ``bfill``, ``backfill``
+     - Fill the nulls and the NaN from the nearest number.
+       A NaN with no number on that side stays NaN.
 
 Inside the library, a method that must see only the nulls uses the Polars name.
 ``first_valid_index`` and ``last_valid_index`` skip nulls only.
@@ -619,9 +624,7 @@ In any other plan one group's values must fit in memory when the group is finali
 estimate.
 A reduction over no rows with no key is one row (``sum`` 0, the rest
 null), typed as the columns are, and a ``sum`` of a text column raises as it
-does over rows, in every way a plan runs. A trace scan whose pushed filter
-keeps no chunk gives the column names and no row for ``sum``, ``min``, ``max``
-and ``mean``.
+does over rows, in every way a plan runs, over a trace scan too.
 
 See also
 ---------

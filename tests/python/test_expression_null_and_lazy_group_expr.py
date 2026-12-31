@@ -239,3 +239,93 @@ def test_lazy_group_by_hidden_value_names_never_hide_a_missing_column():
         f.group_by("k").agg(*aggs)
     with pytest.raises((KeyError, ValueError)):
         f.lazy().group_by("k").agg(*aggs).collect()
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("budget", [None, 1])
+@pytest.mark.parametrize(
+    "step",
+    [
+        lambda g: g.nunique(),
+        lambda g: g.median(),
+        lambda g: g.quantile(0.5),
+        lambda g: g.describe(),
+        lambda g: g.std(),
+        lambda g: g.first(),
+        lambda g: g.sum(),
+        lambda g: g.value_counts(),
+    ],
+    ids=["nunique", "median", "quantile", "describe", "std", "first", "sum", "value_counts"],
+)
+def test_a_lazy_group_method_keeps_the_null_key_as_the_eager_one(step, budget, dropna):
+    keys = pa.array([1, None, 1, None, 2, 2], pa.int64())
+    f = DataFrame.from_arrow(pa.table({"k": keys, "v": [1.0, 2.0, 3.0, 5.0, None, None]}))
+    plan = f.lazy() if budget is None else f.lazy().memory_budget(budget)
+    want = step(f.group_by("k", dropna=dropna)).to_arrow().to_pydict()
+    got = step(plan.group_by("k", dropna=dropna)).collect().to_arrow().to_pydict()
+    assert sorted(got) == sorted(want)
+    assert (None in got["k"]) is not dropna
+    order = sorted(got)
+    assert sorted(zip(*[got[c] for c in order]), key=repr) == sorted(
+        zip(*[want[c] for c in order]), key=repr
+    )
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("budget", [None, 4096])
+def test_a_lazy_nunique_is_exact_past_the_size_of_a_sketch(budget, dropna):
+    pd = pytest.importorskip("pandas")
+    rows = 9_000
+    data = {
+        "k": [(1, 2, None)[i % 3] for i in range(rows)],
+        "g": [None if i % 2 else "a" for i in range(rows)],
+        "size": [i // 3 % 1_501 for i in range(rows)],
+        "t": [f"t{i % 7_001}" if i % 5 else None for i in range(rows)],
+        "none": pa.nulls(rows, pa.float64()),
+    }
+    table = pa.table(data)
+    f = DataFrame.from_arrow(table)
+    plan = f.lazy() if budget is None else f.lazy().memory_budget(budget)
+    for keys in (["k"], ["k", "g"], ["size"]):
+        got = plan.group_by(keys, dropna=dropna).nunique().collect()
+        want = f.group_by(keys, dropna=dropna).nunique()
+        assert sorted(got.columns) == sorted(want.columns)
+        rows_of = [
+            sorted(d.select(*want.columns).to_arrow().to_pylist(), key=repr) for d in (got, want)
+        ]
+        assert rows_of[0] == rows_of[1]
+        frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+        ref = frame.groupby(keys, dropna=dropna).nunique()
+        assert sorted(got["t"].to_list()) == sorted(ref["t"].tolist())
+
+
+def test_a_lazy_nunique_of_an_indexed_plan_has_the_index_of_a_sum():
+    f = DataFrame({"i": [1, 2, 3], "k": [1, None, 1], "v": [1.5, 2.5, 2.5]})
+    for index in ("i", "k"):
+        grouped = f.set_index(index).lazy().group_by("k", dropna=False)
+        assert grouped.nunique().index_names() == grouped.sum().index_names() == ["k"]
+        assert grouped.nunique().collect().to_dict() == {"i": [2, 1], "v": [2, 1]}
+
+
+@pytest.mark.parametrize("dropna", [True, False])
+@pytest.mark.parametrize("values", [["v"], ["v", "w"]])
+@pytest.mark.parametrize("index", ["k", "v", "j", ["k", "j"], ["j", "k"], ["k", "v"], ["v", "j"]])
+def test_a_lazy_nunique_of_an_indexed_frame_is_the_eager_one(index, values, dropna):
+    data = {
+        "k": [1, 1, 2, None],
+        "j": [1, 2, 2, 2],
+        "v": [10, 20, 10, None],
+        "w": [1.5, 1.5, None, 2.5],
+    }
+    levels = [index] if isinstance(index, str) else index
+    names = [n for n in data if n in ["k", *values] or n in levels]
+    f = DataFrame({n: data[n] for n in names}).set_index(index)
+    # A level that is no key is a value column on both ways.
+    for keys in (["k"], [n for n in levels if n != "v"] or ["k"]):
+        if not set(names) - set(keys):
+            continue
+        want = f.group_by(keys, dropna=dropna).nunique().set_index(keys)
+        plan = f.lazy().group_by(keys, dropna=dropna).nunique()
+        got = plan.collect()
+        assert plan.index_names() == got.index_names() == want.index_names() == keys
+        assert got.reset_index().to_dict() == want.reset_index().to_dict()

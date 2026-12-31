@@ -31,6 +31,8 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts);
 /// and, for a nested type, its child types. An invalid Series for a type with
 /// no null column.
 Series null_column_like(const Series& like, std::int64_t n);
+/// Field `f` of the struct column `c`, in the layout of `c` and on its buffers.
+Series field_rows(const dftu_series& c, std::size_t f);
 
 /// The FLAT column that holds the type of `c`: `c` itself, or what lies behind
 /// its chunks, selections and dictionaries.
@@ -174,8 +176,9 @@ class JoinedColumn {
     /// last part, only when some had values: a later one with values decides
     /// where nulls did not.
     dstd::Result<void> check(bool is_last = true) const;
-    /// Whether a part has another type than the joined column.
-    bool varies() const { return varies_; }
+    /// Whether a part has another type than the joined column, or none where
+    /// another part has one.
+    bool varies() const { return varies_ || (has_untyped_ && is_typed()); }
     /// Whether a part with values has another type than the joined column.
     bool meets() const;
     /// No rows of the joined column; invalid before a part.
@@ -185,6 +188,9 @@ class JoinedColumn {
     dstd::Result<Series> cells(const Series& part) const;
 
    private:
+    // Whether a part gives the joined column a type of its own.
+    bool is_typed() const;
+
     dstd::String name_;
     dstd::SharedPtr<ColumnJoin> join_;
     // The types of the first part and of the first one with values.
@@ -192,6 +198,10 @@ class JoinedColumn {
     TypeId clash_ = TypeId::Unknown;
     bool varies_ = false;
     bool valued_vary_ = false;
+    // A part has the untyped flag, values with no flag or nulls with none.
+    bool has_untyped_ = false;
+    bool has_typed_values_ = false;
+    bool has_typed_nulls_ = false;
     Series like_;
 };
 
@@ -239,12 +249,36 @@ enum class JoinLabels : std::uint8_t {
     OfManyRows,
 };
 
+/// `rows` nulls that take the type of what they meet (see
+/// DataType::is_untyped).
+Series untyped_nulls(std::int64_t rows, TypeId type = TypeId::Int64);
+
+/// `lists`, a List column whose rows become nulls where it meets a part with
+/// scalar values.
+Series weak_lists(Series lists);
+bool is_weak_list(const Series& c);
+
+/// The rows of `c` in a FLAT column. An index with no row in the child, which
+/// Series::materialize refuses, gives a null.
+Series flat_rows(const Series& c);
+
+/// The items that the rows of `lists`, a List, LargeList or Map column, hold.
+/// Those under a null row are left out unless they are nested.
+Series shown_items(const Series& lists);
+/// The flat rows that a Selection or Dictionary names, each of them once and in
+/// the order of the column below; the flat rows of any other column.
+Series used_rows(const Series& c);
+
 /// Vertically concatenate columns of the same type into one FLAT column. A
 /// JSON part makes the result JSON, other parts converted by to_json_series.
 /// An InvalidArgument error when the parts do not share a type or the type
 /// cannot be concatenated.
 dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts,
                                     JoinLabels labels = JoinLabels::Always);
+
+/// @ref concat_columns for parts of one column of a plan: parts of different
+/// types join as @ref JoinedColumn joins them.
+dstd::Result<Series> join_parts(dstd::Span<const Series* const> parts);
 
 /// @ref concat_columns for parts that are each FLAT: text is joined into one
 /// flat byte buffer, one task per part, in place of 16-byte views.
@@ -303,13 +337,44 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
 /// the whole frames. They hold no value of `b`: each column and each child has
 /// a zero or empty value when some of its rows has a value, else nulls, or no
 /// items when it has none. An Int64 column with a negative value has -1, and a
-/// UInt64 column with a value past INT64_MAX the greatest UInt64. No rows when
-/// `b` has none. Each series has the name of its column, so frames of equal
-/// types give equal bytes.
+/// UInt64 column with a value past INT64_MAX the greatest UInt64, and so have
+/// the integer items of a list. No rows when `b` has none. Each series has the
+/// name of its column, so frames of equal types give equal bytes.
 DataFrame type_rows(const DataFrame& b);
 
+/// `b` with none of its rows, which keeps no buffer of `b` alive.
+DataFrame no_rows_of(const DataFrame& b);
+
+/// The @ref type_rows of the batches of a stream, found a batch at a time. It
+/// holds no value of a batch, and reads a column only for what the batches
+/// before did not show.
+class StreamTypes {
+   public:
+    StreamTypes();
+    StreamTypes(const StreamTypes&) = delete;
+    StreamTypes& operator=(const StreamTypes&) = delete;
+    ~StreamTypes();
+
+    /// Starts over, for batches with the types of `columns`. A column marked
+    /// in `is_fixed` has its type in every batch: none is read and each counts
+    /// as full. The fields of the struct column `spread` stand as columns of
+    /// their own in the frame; a place past the columns means none does.
+    void reset(dstd::Span<const Series> columns,
+               dstd::Span<const std::uint8_t> is_fixed, std::size_t spread);
+    /// Whether the batch says something new about the types.
+    bool add(dstd::Span<const Series> columns);
+    /// The rows that stand for all batches since reset(). `like` has the types
+    /// of a batch.
+    dstd::Vector<Series> rows(dstd::Span<const Series> like) const;
+
+   private:
+    struct Column;
+    dstd::Vector<Column> columns_;
+};
+
 /// Rows of the types of `like` with a zero or empty value at each level, but -1
-/// in an Int64 column and the greatest UInt64 in a UInt64 column. In front of a
+/// in an Int64 column and the greatest UInt64 in a UInt64 column, and so in the
+/// integer items of a list. In front of a
 /// @ref concat they give the result these types and this order of struct fields
 /// when the other parts are cut from frames that met in them.
 DataFrame full_rows(const DataFrame& like);

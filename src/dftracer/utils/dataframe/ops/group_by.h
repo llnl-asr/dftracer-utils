@@ -50,8 +50,8 @@ struct GroupBySpec {
     /// starts with `dyn_prefix`.
     dstd::Vector<AggDynSpec> dyn;
     dstd::String dyn_prefix;
-    /// See @ref lazy_internal::make_group_by.
-    lazy_internal::TypedInput typed;
+    /// The types of `columns` for a group-by that reads no morsel, or none.
+    dstd::Vector<Field> typed;
     /// With a range the pieces of @ref GroupByOp::finish_next come in the order
     /// of the key: each key of a piece is above those of the piece before.
     KeyRange range{};

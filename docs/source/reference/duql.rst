@@ -697,7 +697,12 @@ The stages after the scan read columns. There a missing field and a JSON
 - ``x is null`` is true for both;
 - ``x is missing`` is the same test as ``x is null``, and ``exists(x)`` the
   same as ``x is not null``;
-- a field that no record holds is a column of nulls.
+- a field that no record holds is a column of nulls, which takes the type of
+  the value it meets.
+
+A field that holds only lists is a list column. A null list, an empty list and a
+list of nulls stay three values.
+``select`` on ``TraceViewer.lazy()`` reads such a field in the same way.
 
 Put a condition that must tell missing from ``null`` in a leading ``where``,
 where the scan reads the records.
@@ -1125,7 +1130,8 @@ entry.
      - The number of rows so far.
    * - ``running_min(e)``, ``running_max(e)``, ``running_mean(e)``
      - The minimum, maximum or mean of the non-null values so far; null
-       until the first one.
+       until the first one. ``running_min`` and ``running_max`` take a number
+       before a NaN.
    * - ``ntile(n)``
      - The 1-based bucket of the row when the partition is split into ``n``
        buckets of near-equal size.
@@ -1136,7 +1142,7 @@ entry.
      - The relative rank ``(rank - 1) / (rows - 1)``, and the share of rows
        at or before the row. Rows with equal ``sort`` keys get equal values.
    * - ``fill_forward(e)``
-     - The nearest non-null ``e`` at or before the row.
+     - The nearest non-null ``e`` at or before the row. A NaN is a value.
    * - ``count()``, ``count(e)``
      - Over the whole partition: its rows, or its rows where ``e`` is not
        null.
@@ -1336,8 +1342,8 @@ An array field that a later stage reads is a List column after the scan,
 and an object field is one column per leaf, such as ``args.o.a``. The
 element type comes from the index path catalog, which the Indexer builds.
 Object elements make a ``List<Struct>``. Without a path catalog the element
-types are inferred for each batch, and a field that no stage reads as an
-array reads by name.
+types come from the values, and a field that no stage reads as an array reads
+by name.
 
 If the elements of one array field mix types, such as numbers and strings,
 the elements are JSON text. An after-scan quantifier over that field then

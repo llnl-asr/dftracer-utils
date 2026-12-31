@@ -10,6 +10,7 @@
 #include <doctest/doctest.h>
 #include <memory/child.h>
 #include <memory/fresh_process.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -386,6 +387,34 @@ TEST_CASE("a huge block grows and keeps its contents") {
     CHECK(reserved() - base_reserved == huge_bytes(new_size));
 
     page_deallocate(p, new_size);
+    CHECK(live() == base_live);
+    CHECK(reserved() == base_reserved);
+}
+
+TEST_CASE("a huge block grows again after it had to move") {
+    const std::size_t base_live = live();
+    const std::size_t base_reserved = reserved();
+    std::size_t size = HUGE_RUN;
+    auto* p = static_cast<unsigned char*>(page_allocate(size, 64));
+    void* neighbours[3];
+    for (int step = 0; step < 3; ++step) {
+        CAPTURE(step);
+        p[size - 1] = static_cast<unsigned char>(step);
+        // A mapping right behind the block, so it cannot grow in place.
+        void* behind =
+            ::mmap(p + round_up(size, HEAP_PAGE_SIZE), HEAP_PAGE_SIZE,
+                   PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        REQUIRE(behind != MAP_FAILED);
+        neighbours[step] = behind;
+        const std::size_t larger = size + 16 * MIB;
+        void* grown = page_grow_huge(p, larger, 64);
+        REQUIRE(grown != nullptr);
+        p = static_cast<unsigned char*>(grown);
+        CHECK(p[size - 1] == step);
+        size = larger;
+    }
+    page_deallocate(p, size);
+    for (void* behind : neighbours) ::munmap(behind, HEAP_PAGE_SIZE);
     CHECK(live() == base_live);
     CHECK(reserved() == base_reserved);
 }

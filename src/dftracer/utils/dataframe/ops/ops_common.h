@@ -72,6 +72,23 @@ inline int compare_keys(dstd::Span<const ColumnReader> left, std::int64_t a,
     return 0;
 }
 
+/// Whether row `a` of `left` and row `b` of `right` join by their keys: a null
+/// key matches nothing, a null one included.
+inline bool keys_match(dstd::Span<const ColumnReader> left, std::int64_t a,
+                       dstd::Span<const ColumnReader> right, std::int64_t b) {
+    for (std::size_t k = 0; k < left.size(); ++k)
+        if (left[k].is_null(a) || right[k].is_null(b) ||
+            left[k].compare(a, right[k], b) != 0)
+            return false;
+    return true;
+}
+
+/// Whether key columns of types `a` and `b` join: a text is one type whatever
+/// the width of its offsets, as in the equi-join.
+inline bool key_types_match(TypeId a, TypeId b) {
+    return narrow_varwidth_type(a) == narrow_varwidth_type(b);
+}
+
 // |left - right| <= tol in the column's own units; a negative tol rejects.
 // Integer distances compare against floor(tol), exact for any tol.
 inline bool within(const ColumnReader& l, std::int64_t il,
@@ -139,7 +156,8 @@ inline dstd::Result<void> add_equi_columns(const DataFrame& left,
         if (!lc) return lc.error();
         const dstd::Result<std::size_t> rc = column_named(right, n, who);
         if (!rc) return rc.error();
-        if (left.columns[*lc].type() != right.columns[*rc].type())
+        if (!key_types_match(left.columns[*lc].type(),
+                             right.columns[*rc].type()))
             return invalid_argument<"{}: equi column types differ">(who);
         skip.push_back(*rc);
     }
@@ -202,7 +220,8 @@ inline dstd::Vector<RightPartition> right_partitions(
 }
 
 /// Moves `rp` to the first partition whose key is not before the left key of
-/// row `lrep`; true when that partition holds the key.
+/// row `lrep`; true when that partition holds the key and no part of it is
+/// null.
 inline bool seek_partition(dstd::Span<const ColumnReader> lequi,
                            std::int64_t lrep,
                            dstd::Span<const ColumnReader> requi,
@@ -211,8 +230,7 @@ inline bool seek_partition(dstd::Span<const ColumnReader> lequi,
     while (rp < parts.size() &&
            compare_keys(lequi, lrep, requi, parts[rp].rep) > 0)
         ++rp;
-    return rp < parts.size() &&
-           compare_keys(lequi, lrep, requi, parts[rp].rep) == 0;
+    return rp < parts.size() && keys_match(lequi, lrep, requi, parts[rp].rep);
 }
 
 /// The equi keys of both sides, the row order of each by them and the

@@ -140,8 +140,12 @@ ADAPTERS = {
         "between",
         "loc",
         "at",
+        "ffill",
+        "pad",
+        "bfill",
+        "backfill",
     ),
-    "Expr": ("between", "fillna"),
+    "Expr": ("between", "fillna", "ffill", "bfill"),
     "DataFrame": (
         "groupby",
         "sort_values",

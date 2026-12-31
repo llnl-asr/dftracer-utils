@@ -107,6 +107,10 @@ streams is written and ``finalize`` runs. A bind error, a scan error and a write
 error each call ``abort`` exactly once and return the error to the caller, and
 cancelling the task aborts too.
 
+Every frame must have the columns the sink was bound with. A trace can bring new
+fields in a later block, and the run then aborts with an error that names the
+first column that differs. Select the columns before the sink.
+
 Read the file back and compare it with the rows the same query prints. A name
 no plugin registered fails with ``no sink named '<name>'`` and lists the sinks
 it knows, so a typo is visible at once, and a sink that fails mid-way is aborted

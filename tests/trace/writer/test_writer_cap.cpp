@@ -27,6 +27,7 @@
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 
 #include <cstdint>
 
@@ -230,7 +231,9 @@ TEST_CASE("sinks under a hard cap" * doctest::skip()) {
 }
 
 TEST_CASE("a sink under a hard cap ends with an error") {
-    CHECK(fresh_process::run("sinks under a hard cap", 600000).ok());
+    CHECK(fresh_process::run("sinks under a hard cap",
+                             dftu_utils_test::SLOW_BUILD ? 1500000 : 600000)
+              .ok());
 }
 
 TEST_CASE("a group-by to a file under a hard cap" * doctest::skip()) {

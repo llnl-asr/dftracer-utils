@@ -221,6 +221,25 @@ dstd::String cell_repr(const Series& c, std::int64_t i) {
     }
 }
 
+// The text of a String cell. A JSON number that is a zero in any spelling, such
+// as -0.0 or 0e5, is "0"; a cell of text is itself.
+dstd::String string_text(const Series& c, std::int64_t i) {
+    const dstd::StringView v = c.string_at(i);
+    if (c.is_json() && !v.empty() && (v.front() == '0' || v.front() == '-') &&
+        v.substr(0, v.find_first_of("eE")).find_first_not_of("-0.") ==
+            dstd::StringView::npos)
+        return dstd::String("0");
+    return dstd::String(v);
+}
+
+// cell_repr for a sample of the distinct values and the counts of the most
+// frequent ones, which hold one zero: +0.0, as a key does.
+dstd::String distinct_repr(const Series& c, std::int64_t i) {
+    if (col_domain(c.type()) == FieldStatDomain::F64)
+        return dstd::exact_fixed_text(read_f64(c, i) + 0.0);
+    return c.is_json() ? string_text(c, i) : cell_repr(c, i);
+}
+
 // SetUnion takes a String, Bool, number, date, timestamp or Decimal128 column,
 // or a List of one of those, whose elements each join the group's set.
 bool set_scalar_type(TypeId t) {
@@ -252,13 +271,14 @@ bool leaves_flat(const dftu_series& c) {
 }
 
 // One non-null element as set text: a float as the shortest text that parses
-// back to the same value (never six fixed decimals), a string as itself. A
-// typed Decimal128 keeps its 16 raw bytes, which finalize reads back.
+// back to the same value (never six fixed decimals), with +0.0 for a zero, a
+// string as itself. A typed Decimal128 keeps its 16 raw bytes, which finalize
+// reads back.
 dstd::String set_text(const Series& c, std::int64_t i, bool typed) {
     switch (c.type()) {
         case TypeId::String:
         case TypeId::LargeString:
-            return dstd::String(c.string_at(i));
+            return string_text(c, i);
         case TypeId::Decimal128: {
             const dstd::StringView bytes = read_bytes(c, i);
             if (typed) return dstd::String(bytes);
@@ -268,12 +288,10 @@ dstd::String set_text(const Series& c, std::int64_t i, bool typed) {
             return text;
         }
         case TypeId::Float16:
-            return dftracer::utils::dstd::double_text(read_f64(c, i));
-        case TypeId::Float32:
-            return dftracer::utils::dstd::float_text(
-                static_cast<float>(read_f64(c, i)));
         case TypeId::Float64:
-            return dftracer::utils::dstd::double_text(read_f64(c, i));
+            return dstd::double_text(read_f64(c, i) + 0.0);
+        case TypeId::Float32:
+            return dstd::float_text(static_cast<float>(read_f64(c, i) + 0.0));
         default:
             return cell_repr(c, i);
     }
@@ -289,9 +307,7 @@ bool set_insert(AggState::StringSet& set, dstd::String v, bool typed) {
 
 // KMV element hash. XXH3 avalanches, which makes the bottom-k order (and the
 // [0,1) normalization the estimator divides by) uniform.
-std::uint64_t kmv_hash(dstd::StringView v) {
-    return dftracer::utils::dstd::hash::xxh3_64(v);
-}
+std::uint64_t kmv_hash(dstd::StringView v) { return dstd::hash::xxh3_64(v); }
 
 }  // namespace
 
@@ -2802,7 +2818,7 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
         for (dstd::String& v : retext(m, second, false)) {
             const std::uint64_t h = kmv_hash(v);
             lost = lost || (full && !m.contains(h));
-            next.insert_or_assign(h, std::move(v));
+            next.try_emplace(h, std::move(v));
         }
         kmv_trim(next, st.kmv_k[slot]);
         m = std::move(next);
@@ -4380,14 +4396,14 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 const Series* vc =
                     values[static_cast<std::size_t>(st.kmv_val_col[slot])];
                 if (vc->is_null(i)) continue;
-                dstd::String v = cell_repr(*vc, i);
+                dstd::String v = distinct_repr(*vc, i);
                 KmvMap& m = st.kmv[kbase + slot];
                 const std::uint64_t h = kmv_hash(v);
                 // Past the k-th smallest hash the element cannot enter, so the
                 // common case costs one compare and no allocation.
                 if (m.size() >= st.kmv_k[slot] && h >= m.rbegin()->first)
                     continue;
-                m.insert_or_assign(h, std::move(v));
+                m.try_emplace(h, std::move(v));
                 kmv_trim(m, st.kmv_k[slot]);
             }
         }
@@ -4424,7 +4440,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     values[static_cast<std::size_t>(st.ss_val_col[slot])];
                 if (vc->is_null(i)) continue;
                 space_saving_offer(st.ss_counters[sbase + slot], st.ss_k[slot],
-                                   cell_repr(*vc, i), 1);
+                                   distinct_repr(*vc, i), 1);
             }
         }
         if (st.has_co) {

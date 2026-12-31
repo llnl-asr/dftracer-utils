@@ -16,7 +16,9 @@
 #include <duql/json_doc.h>
 #include <simdjson.h>
 
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -100,6 +102,26 @@ TEST_CASE("C++ builder keeps every digit of a double literal") {
         const auto at = text.find("> ");
         REQUIRE(at != dstd::String::npos);
         CHECK(std::strtod(text.c_str() + at + 2, nullptr) == v);
+    }
+}
+
+TEST_CASE("C++ builder refuses a double that has no literal") {
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const double v : {inf, -inf, std::nan("")}) {
+        CAPTURE(v);
+        CHECK(!field_lt("x", v).build().has_value());
+    }
+}
+
+TEST_CASE("the text of a double past int64 parses again") {
+    const double end = std::ldexp(1.0, 63);
+    for (const double v : {end, -end, 2 * end, 0.5, 2.0}) {
+        CAPTURE(v);
+        const auto built = field_lt("x", v).build();
+        REQUIRE(built.has_value());
+        const auto parsed = Query::from_string(built->to_string());
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->to_string() == built->to_string());
     }
 }
 

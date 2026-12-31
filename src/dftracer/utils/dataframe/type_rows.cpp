@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -191,15 +192,7 @@ void scan_layer(const dftu_series& c, Extent rows, Shape& into,
     }
     Used& used = *at_layer;
 
-    const auto* wide = reinterpret_cast<const std::int64_t*>(c.data.data());
-    const auto* codes = reinterpret_cast<const std::int32_t*>(c.data.data());
-    const bool is_wide = c.encoding == Encoding::Selection;
-    // An index with no base row is a null.
-    const auto base_row = [&](std::int64_t i) -> std::int64_t {
-        if (!own_valid(c, i)) return -1;
-        const std::int64_t at = is_wide ? wide[i] : codes[i];
-        return at < base.length ? at : -1;
-    };
+    const BaseRows base_row(c);
     bool is_base_final = is_final(base, into);
     std::int64_t i = rows.begin;
     for (; i < rows.end && !is_base_final; ++i) {
@@ -288,15 +281,20 @@ void scan(const dftu_series& c, Extent rows, Shape& into, Layers& layers) {
     }
 }
 
-Shape shape_of(const dftu_series& c) {
-    Shape out;
+// Adds every row of `c` to `into`.
+void scan_all(const dftu_series& c, Shape& into) {
     Layers layers;
-    scan(c, {0, c.length}, out, layers);
+    scan(c, {0, c.length}, into, layers);
     while (!layers.empty()) {
         const Used used = std::move(layers.back());
         layers.pop_back();
         scan_used(used, layers);
     }
+}
+
+Shape shape_of(const dftu_series& c) {
+    Shape out;
+    scan_all(c, out);
     return out;
 }
 
@@ -415,25 +413,176 @@ Shape full_shape(const dftu_series& like) {
     return out;
 }
 
+// `rows` null rows of the type of `like`, over a column of no rows.
+Series null_rows(const dftu_series& like, std::int64_t rows) {
+    const dstd::Vector<std::int64_t> none(static_cast<std::size_t>(rows), -1);
+    return select_rows(null_column_like(Series{dftu_series_share(&like)}, 0),
+                       none);
+}
+
 // Sets the top bit of the 64-bit integers of the flat column `c`, which a
 // concat of Int64 and UInt64 reads: -1, or the greatest UInt64.
-void set_top_bits(Series& c) {
-    if (c.length() > 0)
-        std::memset(
-            writable(c.handle()->data), 0xFF,
-            static_cast<std::size_t>(c.length()) * sizeof(std::int64_t));
+void set_top_bits(dftu_series& c) {
+    if (c.length > 0)
+        std::memset(writable(c.data), 0xFF,
+                    static_cast<std::size_t>(c.length) * sizeof(std::int64_t));
+}
+
+// Types of which a concat reads the top bit of a value.
+bool is_int64(TypeId t) { return t == TypeId::Int64 || t == TypeId::Uint64; }
+
+bool is_list(TypeId t) {
+    return t == TypeId::List || t == TypeId::LargeList ||
+           t == TypeId::FixedSizeList;
+}
+
+// Whether a list at some level of `type` has 64-bit integers for items.
+bool has_int_items(const DataType& type) {
+    return std::ranges::any_of(type.fields, [&](const Field& f) {
+        return (is_list(type.id) && is_int64(f.type.id)) ||
+               has_int_items(f.type);
+    });
+}
+
+// Sets the top bits of the integer items of the lists in `to`, a stand-in for
+// `from`, where an item of `from` has it; all of them with no `from`.
+void set_item_bits(dftu_series& to, const Series* from) {
+    if (!has_int_items(Series{dftu_series_share(&to)}.data_type())) return;
+    if (from && from->handle()->is_chunked()) {
+        for (const dftu_nested& chunk : from->handle()->nested) {
+            const Series part{dftu_series_share(chunk.series.get())};
+            set_item_bits(to, &part);
+        }
+        return;
+    }
+    const TypeId type = to.type;
+    Series rows;
+    if (from) rows = used_rows(*from);
+    for (std::size_t k = 0; k < to.nested.size(); ++k) {
+        dftu_series& into = *to.nested[k].series;
+        Series items;
+        if (from) {
+            items = type == TypeId::Struct || type == TypeId::FixedSizeList
+                        ? rows.child(static_cast<std::int64_t>(k))
+                        : shown_items(rows);
+            if (type == TypeId::FixedSizeList)
+                items = items.head(rows.length() * rows.handle()->fixed_size());
+        }
+        if (!is_list(type) || !is_int64(into.type))
+            set_item_bits(into, from ? &items : nullptr);
+        else if (!from || int_top_bit(items))
+            set_top_bits(into);
+    }
+}
+
+// How many facts `shape` holds, which only grows as rows are added.
+std::size_t fact_count(const Shape& shape) {
+    std::size_t out = 0;
+    for (const Shape::Rows* side : {&shape.valid, &shape.null}) {
+        out += side->any ? 1 : 0;
+        for (const Shape& kid : side->kids) out += 1 + fact_count(kid);
+    }
+    return out;
 }
 
 }  // namespace
+
+struct StreamTypes::Column {
+    Shape shape;
+    std::size_t facts = 0;
+    // Of the column, or of each of its fields when they stand as columns.
+    dstd::Vector<bool> has_top_bit;
+    bool is_fixed = false;
+    bool is_spread = false;
+
+    // The column `k` that `has_top_bit[k]` is about.
+    TypeId type_at(const Series& c, std::size_t k) const {
+        return is_spread ? flat_base(*c.handle()).nested[k].series->type
+                         : c.type();
+    }
+    bool add(const Series& c);
+};
+
+bool StreamTypes::Column::add(const Series& c) {
+    if (is_fixed) {
+        if (c.length() == 0) return false;
+        return !std::exchange(shape.null.any, true);
+    }
+    scan_all(*c.handle(), shape);
+    const std::size_t now = fact_count(shape);
+    bool is_new = std::exchange(facts, now) != now;
+    for (std::size_t k = 0; k < has_top_bit.size(); ++k)
+        if (!has_top_bit[k] && is_int64(type_at(c, k)) &&
+            int_top_bit(is_spread ? field_rows(*c.handle(), k) : c.share()))
+            has_top_bit[k] = is_new = true;
+    return is_new;
+}
+
+StreamTypes::StreamTypes() = default;
+StreamTypes::~StreamTypes() = default;
+
+void StreamTypes::reset(dstd::Span<const Series> columns,
+                        dstd::Span<const std::uint8_t> is_fixed,
+                        std::size_t spread) {
+    columns_.clear();
+    columns_.resize(columns.size());
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        Column& column = columns_[i];
+        column.is_fixed = is_fixed[i] != 0;
+        column.is_spread = i == spread;
+        column.has_top_bit.resize(
+            column.is_spread
+                ? static_cast<std::size_t>(columns[i].num_children())
+                : 1);
+    }
+}
+
+bool StreamTypes::add(dstd::Span<const Series> columns) {
+    bool is_new = false;
+    for (std::size_t i = 0; i < columns.size(); ++i)
+        is_new = columns_[i].add(columns[i]) || is_new;
+    return is_new;
+}
+
+dstd::Vector<Series> StreamTypes::rows(dstd::Span<const Series> like) const {
+    std::int64_t rows = 0;
+    for (std::size_t i = 0; i < like.size(); ++i)
+        rows = std::max(rows,
+                        height_of(*like[i].handle(), columns_[i].shape).rows());
+    dstd::Vector<Series> out;
+    for (std::size_t i = 0; i < like.size(); ++i) {
+        const Column& column = columns_[i];
+        if (column.is_fixed) {
+            out.push_back(null_rows(*like[i].handle(), rows));
+            continue;
+        }
+        const Segment all{&column.shape, rows};
+        out.push_back(stand_in(*like[i].handle(), {&all, 1}));
+        for (std::size_t k = 0; k < column.has_top_bit.size(); ++k) {
+            if (!column.has_top_bit[k]) continue;
+            dftu_series& made = *out[i].handle();
+            set_top_bits(column.is_spread ? *made.nested[k].series : made);
+        }
+    }
+    return out;
+}
+
+DataFrame no_rows_of(const DataFrame& b) {
+    DataFrame out = b.head(0);
+    for (std::size_t i = 0; i < out.columns.size(); ++i)
+        out.columns[i] = null_column_like(b.columns[i], 0).rename(out.names[i]);
+    return out;
+}
 
 DataFrame full_rows(const DataFrame& like) {
     dstd::Vector<Shape> shapes;
     for (const Series& c : like.columns)
         shapes.push_back(full_shape(*c.handle()));
     DataFrame out = stand_ins(like, shapes);
-    for (Series& c : out.columns)
-        if (c.type() == TypeId::Int64 || c.type() == TypeId::Uint64)
-            set_top_bits(c);
+    for (Series& c : out.columns) {
+        if (is_int64(c.type())) set_top_bits(*c.handle());
+        set_item_bits(*c.handle(), nullptr);
+    }
     return out;
 }
 
@@ -449,15 +598,15 @@ DataFrame type_rows(const DataFrame& b) {
                           i < static_cast<std::size_t>(end); ++i) {
                          const Series& c = b.columns[i];
                          shapes[i] = shape_of(*c.handle());
-                         has_top_bit[i] = (c.type() == TypeId::Int64 ||
-                                           c.type() == TypeId::Uint64) &&
-                                          int_top_bit(c);
+                         has_top_bit[i] = is_int64(c.type()) && int_top_bit(c);
                      }
                  });
     DataFrame out = stand_ins(b, shapes);
     if (rows == 0) return out.head(0);
-    for (std::size_t i = 0; i < has_top_bit.size(); ++i)
-        if (has_top_bit[i]) set_top_bits(out.columns[i]);
+    for (std::size_t i = 0; i < has_top_bit.size(); ++i) {
+        if (has_top_bit[i]) set_top_bits(*out.columns[i].handle());
+        set_item_bits(*out.columns[i].handle(), &b.columns[i]);
+    }
     return out;
 }
 

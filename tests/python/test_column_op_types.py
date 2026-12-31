@@ -195,29 +195,7 @@ def test_every_column_op_runs_on_some_type():
     assert idle == []
 
 
-# The group-wise forms that still differ, as they did before (the Nov 28 build
-# gives the same): a rolling sum, min or max, a shift, of an integer column
-# collects as that integer type in a plan and as Float64 in the eager frame, and
-# a rolling window over a group is typed only when it runs. A strict xfail, so a
-# fix turns the test red until the mark goes.
-OVER_OPEN = (
-    "expr.rolling_max.over",
-    "expr.rolling_mean.over",
-    "expr.rolling_min.over",
-    "expr.rolling_sum.over",
-    "expr.shift.over",
-)
-OVER_EMPTY_OPEN = tuple(n for n in OVER_OPEN if n != "expr.rolling_mean.over")
-
-
-def _open(names, still_open):
-    note = pytest.mark.xfail(
-        strict=True, reason="over(): the plan and the eager frame type it apart"
-    )
-    return [pytest.param(n, marks=note) if n in still_open else n for n in sorted(names)]
-
-
-@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_OPEN))
+@pytest.mark.parametrize("name", sorted(COLUMN_OPS))
 def test_a_column_op_has_the_type_the_eager_frame_gives(name):
     make = COLUMN_OPS[name]
     for kind in VALUES:
@@ -233,7 +211,7 @@ def test_a_column_op_has_the_type_the_eager_frame_gives(name):
 AGGS = ("first", "last", "min", "max", "sum", "mean", "count_valid")
 
 
-@pytest.mark.parametrize("name", _open(COLUMN_OPS, OVER_EMPTY_OPEN))
+@pytest.mark.parametrize("name", sorted(COLUMN_OPS))
 def test_a_group_by_with_no_key_over_a_column_op_of_no_row_gives_what_the_eager_frame_gives(name):
     make = COLUMN_OPS[name]
     for kind in VALUES:

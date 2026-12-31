@@ -228,6 +228,26 @@ A ``select`` of names after ``group_by`` / ``agg`` projects the aggregated outpu
    * - ``memory_budget(nbytes)`` / ``auto_spill()``
      - Bound in-memory aggregation state, spilling to disk past the budget. ``nbytes`` takes bytes or a unit string.
 
+A filter of the viewer that is pushed to the index reads each record as it is written.
+A filter after ``.lazy()``, and one that filters the plan's rows, reads the columns.
+The two differ in these fields, for ``==``, ``<``, ``is_in`` and every other operator:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 40 40
+
+   * - Field
+     - ``view.filter(...)``
+     - ``view.lazy().filter(...)``
+   * - ``ph``
+     - The value in the record, such as the letter ``"X"``.
+     - The number of the phase, such as ``1``.
+   * - ``ts`` and ``dur``
+     - The number in the record, with no ``time_scale``.
+     - The number after ``time_scale``.
+
+A comparison with NaN or infinity always filters the plan's rows.
+
 Group keys accept the raw event dimensions:
 
 - ``name``, ``cat``, ``pid`` and ``tid``
@@ -391,11 +411,39 @@ A column whose values change type inside the trace has the type that ``collect()
 - A float makes it ``float64``, also for the integers beside it.
 - Text beside numbers makes it ``json``.
 
-``stream()`` does not join the blocks, so a block there can have a narrower type, such as ``int64`` in a ``uint64`` column.
-A group-by, a distinct, a pivot and ``over()`` find equal keys by value, so 1 and 1.0 in two blocks are one group.
-An integer that no ``float64`` holds is rounded beside floats.
-Where that joins two keys of a group-by, or could join two of a distinct on disk, the query ends in an error.
-Cast the column to one type then.
+A sort, a join, a group-by, a window function, a filter after the scan and any other step that keeps rows or reads values by their type reads the column in that one type, with or without a memory budget.
+When a file has no path catalog, a plan with such a step scans the file for one first, before its own scan.
+The index keeps the catalog, so this happens once for a file.
+A plan with only selects, renames and a limit, and a step that comes after a limit, scan nothing first.
+
+In some cases the types stay unknown:
+
+- a ``uint64`` column, because a negative integer in it makes it ``float64``
+- a column of integers and floats behind a filter, because the filter can leave only the integers
+- a column of integers and floats in a plan that selects no columns, when another field of the trace has a type of this list
+- a number column with a null, because the catalog also counts an integer past 64 bits as a null
+- a list column
+- a file with no place for its catalog
+- rows after a limit
+
+The step then reads every row of its input first, and keeps the rows in the memory budget or on disk.
+A computed column of a duql query, such as ``len(args.v)``, does not wait for them: it reads each block in the type that the values there have.
+The schema of a plan gives no type for a column of the first five kinds, and never one for a column of integers and floats.
+After a limit, the rows that it leaves decide the types, so a list beside a number can show there.
+A join finds equal numbers as pandas does: a ``float64`` key equals each integer that rounds to it, also past 2^53.
+
+A block that holds only nulls of a column does not decide its type.
+A list column follows the same rule for its items.
+``stream()`` does not join the blocks.
+The Arrow stream of a plan, such as ``pa.table(lf)``, joins them when the plan selects its columns.
+A plan that can return undeclared columns keeps the types of its first block instead, also with a limit, and :ref:`puts each value of another type in _extra <arrow-extra>`.
+Once the schema gives the type of the column, a block of a plan with no such step has that type, except where the type cannot hold a value of the block exactly.
+Without it, each block has the type of its own values, such as ``int64`` in a ``uint64`` column.
+Equal keys are found by value, so 1 and 1.0 are one group.
+An integer that no ``float64`` holds is rounded beside floats, and two such integers that round to one float are one group.
+In a ``json`` column it stays exact.
+The one exception is a ``collect()`` with no such step before the index knows the column: it rounds them where integers and floats change places many times in a block.
+An operation on text, such as ``==`` with a text, ``is_in`` with texts or ``str``, over a column of text and numbers reads the ``json`` text.
 
 ``schema_tree()`` returns the same paths as a nested dict with each node's observed ``type``, ``count`` and declared field.
 
@@ -454,6 +502,8 @@ The type folds every record of every file:
      - ``float64``
    * - A mix of text with numbers or booleans
      - ``json``
+
+A boolean reads as 1 or 0, also in ``collect()`` and ``stream()``.
 
 A ``json`` column, and a declared ``json`` field, holds each value's canonical
 JSON text, so the number ``3`` and the text ``"3"`` stay two values in rows and

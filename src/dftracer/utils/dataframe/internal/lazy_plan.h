@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 
 #include <array>
 #include <cstdint>
@@ -40,6 +41,10 @@ dstd::Result<void> load_names(const LazyFrame& plan);
 // As load_schema, for what tells whether only the data names the columns of
 // `plan` and, `with_rest`, for LazyFrame::has_undeclared_columns.
 dstd::Result<void> load_named(const LazyFrame& plan, bool with_rest);
+
+// The names LazyFrame::schema gives, or none when the data names some of the
+// columns: a schema of the others alone is not one to look a name up in.
+dstd::Vector<dstd::String> declared_names(const LazyFrame& plan);
 
 // `lf` with one rule applied to its source and op list. Child plans are
 // untouched.

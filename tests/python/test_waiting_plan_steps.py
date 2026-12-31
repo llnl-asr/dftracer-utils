@@ -440,3 +440,40 @@ def test_a_step_that_runs_a_plan_ends_on_a_pool_of_one_thread(mode, rows):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(rows)
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "semi", "anti"])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_numbered_pivot_joins_as_its_frame(side, how):
+    other = DataFrame({"a": [5, 7, 99], "z": [1, 2, 3]})
+
+    def joined(wide, small):
+        numbered = wide.with_row_index("n")
+        pair = (numbered, small) if side == "left" else (small, numbered)
+        return pair[0].join(pair[1], on=["a"], how=how)
+
+    want = joined(_eager(), other)
+    got = joined(_plan(), other.lazy()).collect()
+    assert list(got.columns) == list(want.columns)
+    assert sorted(map(repr, got.to_dicts())) == sorted(map(repr, want.to_dicts()))
+
+
+def test_a_numbered_pivot_keeps_its_unique_rows():
+    got = _plan().with_row_index("n").unique(["b"]).collect()
+    assert sorted(got["b"].to_list(), key=repr) == [6, None]
+
+
+def test_a_numbered_pivot_unnests_a_list_column():
+    raw = DataFrame({"k": [1, 2], "on": ["a", "a"], "w": [[1, 2], [3]]})
+    plan = raw.lazy().pivot("k", "on", "w", "first").with_row_index("n").unnest("a")
+    assert plan.collect().to_dict() == {"n": [0, 0, 1], "k": [1, 1, 2], "a": [1, 2, 3]}
+
+
+def test_an_over_after_a_select_of_a_pivot_runs():
+    total = col("a").sum().over(["k"]).alias("s")
+    want = _eager().select(["k", "a"]).with_columns(total)
+    assert _plan().select("k", "a").with_columns(total).collect().to_dict() == want.to_dict()
+    # A null key is a group of its own here, as in the eager form.
+    by_null = col("k").sum().over(["b"]).alias("s")
+    want = _eager().select(["k", "b"]).with_columns(by_null)
+    assert _plan().select("k", "b").with_columns(by_null).collect().to_dict() == want.to_dict()

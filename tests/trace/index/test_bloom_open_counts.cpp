@@ -52,7 +52,7 @@ struct Fixture {
                                                          std::size_t to) const {
         dstd::Vector<trace::views::detail::FoldEvent> out(to - from);
         for (std::size_t i = from; i < to; ++i) {
-            out[i - from].phase = trace::RecordPhase::Unknown;
+            out[i - from].phase = trace::RecordPhase::Complete;
             out[i - from].schema_leaves.assign(shapes[order[i]].begin(),
                                                shapes[order[i]].end());
         }

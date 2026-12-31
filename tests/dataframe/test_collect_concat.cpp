@@ -32,52 +32,9 @@ namespace {
 
 constexpr int PARTS = 60;
 
-dstd::Vector<DataFrame> shared(dstd::Span<const DataFrame> parts) {
-    dstd::Vector<DataFrame> out;
-    for (const DataFrame& p : parts) {
-        DataFrame df;
-        df.names = p.names;
-        for (const Series& c : p.columns) df.columns.push_back(c.share());
-        out.push_back(std::move(df));
-    }
-    return out;
-}
-
-class PartsSource : public Source {
-   public:
-    PartsSource(dstd::Span<const DataFrame> parts, std::size_t leading)
-        : parts_(
-              dstd::make_shared<const dstd::Vector<DataFrame>>(shared(parts))),
-          leading_(leading) {}
-
-    Schema schema() const override {
-        Schema s;
-        const DataFrame& first = parts_->front();
-        for (std::size_t c = 0; c < leading_; ++c)
-            s.fields.push_back(Field{
-                dstd::String{first.names[c].view()},
-                dftracer::utils::dataframe::scalar(first.columns[c].type()),
-                true});
-        return s;
-    }
-
-    dstd::Result<dftracer::utils::dataframe::ScanResult> scan(
-        const dftracer::utils::dataframe::ScanRequest& req) const override {
-        dftracer::utils::dataframe::ScanResult r;
-        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(parts_);
-        r.filters.assign(req.filters.size(),
-                         dftracer::utils::dataframe::Pushed::No);
-        return r;
-    }
-
-   private:
-    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
-    std::size_t leading_;
-};
-
 dstd::Result<DataFrame> collect_result(dstd::Span<const DataFrame> parts,
                                        std::size_t leading) {
-    auto source = dstd::make_shared<PartsSource>(parts, leading);
+    auto source = dstd::make_shared<test_types::PartsSource>(parts, leading);
     return dftracer::utils::default_runtime()
         .submit(LazyFrame::scan(source).collect())
         .get();
@@ -93,7 +50,8 @@ DataFrame serial(dstd::Span<const DataFrame> parts, ConcatHow how) {
     return dftu_utils_test::ok(dftracer::utils::dataframe::concat(ptrs, how));
 }
 
-void check_equal(const DataFrame& got, const DataFrame& want) {
+void check_equal(const DataFrame& got, const DataFrame& want,
+                 bool is_same_layout = true) {
     REQUIRE(got.names == want.names);
     REQUIRE(got.num_rows() == want.num_rows());
     for (std::size_t c = 0; c < want.columns.size(); ++c) {
@@ -103,7 +61,7 @@ void check_equal(const DataFrame& got, const DataFrame& want) {
             chunked ? got.columns[c].materialize() : got.columns[c].share();
         const Series& w = want.columns[c];
         REQUIRE(g.type() == w.type());
-        if (!chunked) CHECK(g.encoding() == w.encoding());
+        if (is_same_layout && !chunked) CHECK(g.encoding() == w.encoding());
         CHECK(g.is_json() == w.is_json());
         test_types::check_same_cells(g, w);
     }
@@ -129,17 +87,6 @@ Series words(std::int64_t base, std::int64_t n) {
         v.push_back(dstd::fmt<"w{}">(base + i));
     return Series::strings(v);
 }
-
-/// Parts whose columns get their type from the data.
-struct UntypedSource : PartsSource {
-    using PartsSource::PartsSource;
-    Schema schema() const override {
-        Schema untyped = PartsSource::schema();
-        for (Field& field : untyped.fields)
-            field.type = scalar(TypeId::Unknown);
-        return untyped;
-    }
-};
 
 dstd::Vector<DataFrame> equal_parts() {
     dstd::Vector<DataFrame> parts;
@@ -174,66 +121,102 @@ dstd::Vector<DataFrame> ragged_parts() {
     return parts;
 }
 
+// Each part is more than a sort always keeps in memory.
+constexpr std::int64_t COPIES = 8192;
+
+// The rows of `two` in turn, COPIES times.
+Series many(const Series& two) {
+    dstd::Vector<std::int64_t> at;
+    for (std::int64_t i = 0; i < 2 * COPIES; ++i) at.push_back(i % 2);
+    return two.take(at).materialize();
+}
+
+// The sorted rows. A sort `is_spilled` must write to disk, any other must not.
+DataFrame sorted_rows(dstd::Span<const DataFrame> parts, dstd::StringView key,
+                      bool is_descending, bool is_spilled) {
+    const std::uint64_t before = common::spill_bytes().written;
+    DataFrame out = dftu_utils_test::ok(
+        LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(parts, 2))
+            .sort_by(dstd::String(key), is_descending)
+            .memory_budget(is_spilled ? 1 : 64 << 20)
+            .collect()
+            .get());
+    CHECK((common::spill_bytes().written > before) == is_spilled);
+    return out;
+}
+
 }  // namespace
 
-TEST_CASE("a spilled sort joins the types of its key as one in memory does") {
-    // Each part is more than a sort always keeps in memory.
-    constexpr std::int64_t COPIES = 8192;
-    const auto many = [](const Series& two) {
-        dstd::Vector<std::int64_t> at;
-        for (std::int64_t i = 0; i < 2 * COPIES; ++i) at.push_back(i % 2);
-        return two.take(at).materialize();
+TEST_CASE("a spilled sort of a key of two types is the sort in memory") {
+    const auto sorted = [](const Series& first, const Series& second,
+                           bool is_descending, bool is_spilled) {
+        const DataFrame parts[] = {
+            test_types::frame({"price", "row"}, many(first),
+                              ints(0, 2 * COPIES)),
+            test_types::frame({"price", "row"}, many(second),
+                              ints(2 * COPIES, 2 * COPIES))};
+        return sorted_rows(parts, "price", is_descending, is_spilled);
     };
-    const auto sorted = [&](const Series& first, const Series& second,
-                            bool is_spilled) {
-        const DataFrame parts[] = {test_types::frame({"price"}, many(first)),
-                                   test_types::frame({"price"}, many(second))};
-        const std::uint64_t before = common::spill_bytes().written;
-        auto got = LazyFrame::scan(dstd::make_shared<UntypedSource>(parts, 1))
-                       .sort_by("price")
-                       .memory_budget(is_spilled ? 1 : 64 << 20)
-                       .collect()
-                       .get();
-        if (got) CHECK((common::spill_bytes().written > before) == is_spilled);
-        return got;
+    const auto check_same = [&](const Series& first, const Series& second,
+                                TypeId type, bool is_json) {
+        CAPTURE(type_name(second.type()));
+        for (const bool is_descending : {false, true}) {
+            const DataFrame held = sorted(first, second, is_descending, false);
+            CHECK(held.columns[0].type() == type);
+            CHECK(held.columns[0].is_json() == is_json);
+            check_equal(sorted(first, second, is_descending, true), held,
+                        false);
+        }
     };
-    const Series whole = test_types::i64s({4, -1});
-    const Series floats = test_types::f64s({1.5, -2.5});
-    for (const bool is_spilled : {false, true}) {
-        CAPTURE(is_spilled);
-        const auto refused = sorted(whole, words(0, 2), is_spilled);
-        REQUIRE_FALSE(refused);
-        CHECK(common::errorcode_of(refused.error()) ==
-              common::ErrorCode::InvalidArgument);
-        const dstd::String message = refused.error().c_str();
-        CAPTURE(message);
-        for (const dstd::StringView part :
-             {dstd::StringView("price"), dstd::StringView("'int64'"),
-              dstd::StringView("'string'")})
-            CHECK(message.find(part) != dstd::String::npos);
-    }
-    const Series counts = test_types::i64s({1, 2}).cast(TypeId::Uint64);
-    test_types::check_cell_texts(
-        dftu_utils_test::ok(sorted(whole, counts, true)),
-        dftu_utils_test::ok(sorted(whole, counts, false)));
-
+    const Series numbers = test_types::i64s({4, -1});
+    check_same(numbers, test_types::f64s({1.5, -2.5}), TypeId::Float64, false);
+    check_same(numbers, words(0, 2), TypeId::String, true);
+    const Series unsigned_ints = test_types::i64s({1, 2}).cast(TypeId::Uint64);
+    check_same(numbers, unsigned_ints, TypeId::Int64, false);
+    const std::uint64_t large[] = {1, std::uint64_t{1} << 63};
+    check_same(numbers, Series::flat(TypeId::Uint64, large, 2), TypeId::Float64,
+               false);
     // Nulls compare with values of any type.
-    for (const bool is_null : {false, true}) {
-        CAPTURE(is_null);
-        const Series first =
-            is_null ? Series::nulls(TypeId::Int64, 2) : whole.share();
-        const DataFrame held =
-            dftu_utils_test::ok(sorted(first, floats, false));
-        const DataFrame spilled =
-            dftu_utils_test::ok(sorted(first, floats, true));
-        CHECK(spilled.columns[0].type() == TypeId::Float64);
-        test_types::check_cell_texts(spilled, held);
-        const Series prices = held.columns[0].materialize();
-        REQUIRE(prices.length() == 4 * COPIES);
-        CHECK(prices.data<double>()[0] == -2.5);
-        CHECK(prices.data<double>()[COPIES] == (is_null ? 1.5 : -1.0));
-        CHECK(prices.is_null(4 * COPIES - 1) == is_null);
-    }
+    check_same(Series::nulls(TypeId::Int64, 2), test_types::f64s({1.5, -2.5}),
+               TypeId::Float64, false);
+    check_same(Series::nulls(TypeId::Int64, 2), words(0, 2), TypeId::String,
+               false);
+
+    const DataFrame prices =
+        sorted(numbers, test_types::f64s({1.5, -2.5}), false, true);
+    const Series rows = prices.columns[0].materialize();
+    REQUIRE(rows.length() == 4 * COPIES);
+    const double want[] = {-2.5, -1.0, 1.5, 4.0};
+    for (std::int64_t i = 0; i < 4 * COPIES; ++i)
+        REQUIRE(rows.data<double>()[i] ==
+                want[static_cast<std::size_t>(i / COPIES)]);
+}
+
+TEST_CASE("a spilled sort carries a column of two types as one in memory") {
+    const std::int64_t past = (std::int64_t{1} << 53) + 1;
+    const Series numbers = test_types::i64s({4, past});
+    const auto lists = [](Series items) {
+        const std::int32_t offsets[] = {0, 1, 2};
+        return Series::list(offsets, std::move(items));
+    };
+    const auto check_same = [&](const Series& first, const Series& second,
+                                TypeId type) {
+        CAPTURE(type_name(second.type()));
+        const DataFrame parts[] = {
+            test_types::frame({"key", "v"}, many(test_types::i64s({3, 1})),
+                              many(first)),
+            test_types::frame({"key", "v"}, many(test_types::i64s({2, 0})),
+                              many(second))};
+        const DataFrame held = sorted_rows(parts, "key", false, false);
+        CHECK(held.columns[1].type() == type);
+        check_equal(sorted_rows(parts, "key", false, true), held, false);
+    };
+    check_same(numbers, test_types::f64s({1.5, -2.5}), TypeId::Float64);
+    check_same(numbers, words(0, 2), TypeId::String);
+    check_same(numbers, untyped_nulls(2), TypeId::Int64);
+    check_same(untyped_nulls(2), words(0, 2), TypeId::String);
+    check_same(lists(numbers.share()), lists(words(0, 2)), TypeId::List);
+    check_same(lists(numbers.share()), untyped_nulls(2), TypeId::List);
 }
 
 TEST_CASE("a collect of many equal-schema parts equals the serial concat") {
@@ -311,7 +294,7 @@ TEST_CASE("a concat cast does not apply to a later untyped side") {
     };
     const DataFrame parts[] = {part(TimeUnit::Nano)};
     const auto last =
-        LazyFrame::scan(dstd::make_shared<UntypedSource>(parts, 1));
+        LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(parts, 1));
     auto plan = part(TimeUnit::Second)
                     .lazy()
                     .concat(part(TimeUnit::Milli).lazy())

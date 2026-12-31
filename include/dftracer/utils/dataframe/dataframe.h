@@ -494,7 +494,8 @@ class GroupBy {
     /// contract and refusals.
     dstd::Result<DataFrame> transform(GroupwiseOp kind, std::int64_t n = 0,
                                       RankMethod method = RankMethod::Average,
-                                      bool ascending = true) const;
+                                      bool ascending = true,
+                                      NanRule nan = NanRule::Missing) const;
     dstd::Result<DataFrame> cumsum() const {
         return transform(GroupwiseOp::CumSum);
     }

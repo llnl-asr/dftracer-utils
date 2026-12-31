@@ -99,6 +99,10 @@ The plan walks its steps from the source's schema.
 A column whose type a step cannot know statically is ``Unknown``, never a guess.
 A step whose columns are data-dependent (``pivot``, ``to_dummies``, ``describe``) leaves both empty until collect.
 
+An answer with no rows has the same columns and types as one with rows, in a plan and in a duql query.
+The first query of a trace with no stored list of its fields knows the fields of the first 128 events of each gzip member it reads, up to 16,384 fields for each worker thread.
+A field that you name and that none of them has is ``Int64``.
+
 .. code-block:: python
 
    print(plan.explain())

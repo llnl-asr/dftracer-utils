@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/intern_cache.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
@@ -18,7 +19,9 @@
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/view_definition.h>
+#include <dftracer/utils/trace/views/view_plan.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -28,6 +31,55 @@ namespace dftracer::utils::trace::views {
 /// @p args_fallback, a bare name that the record lacks is read under args.
 bool query_matches(json::Value& event, const duql::Query& query,
                    bool args_fallback);
+
+/// The paths, each with its type, of the first data events of the units that
+/// one worker reads, for an answer with no rows.
+class PathNotes {
+   public:
+    /// `row_seen`, one of all workers, ends the noting once an event is a row
+    /// of the answer. Null for a scan that several answers share, where no
+    /// event tells that each of them has a row.
+    PathNotes(const ViewDefinition& view, std::atomic<bool>* row_seen)
+        : view_(&view), row_seen_(row_seen) {}
+
+    /// Notes the next events under the file of a unit.
+    void start_unit(dstd::StringView file,
+                    const dftracer::utils::store::SourceStat& revision);
+    bool is_open() const {
+        return left_ > 0 &&
+               !(row_seen_ && row_seen_->load(std::memory_order_relaxed));
+    }
+    bool is_shared() const { return row_seen_ == nullptr; }
+
+    /// Takes a data event that the scan has parsed; metadata is passed over.
+    /// `plain` is whether its line holds no backslash.
+    void read(json::Value& event, bool plain);
+    /// Ends the noting of a scan for one answer: it gave a data event to its
+    /// folds.
+    void end_at_row() {
+        if (row_seen_ && !row_seen_->load(std::memory_order_relaxed))
+            row_seen_->store(true, std::memory_order_relaxed);
+    }
+    /// Adds the notes to `into`, by file.
+    void add_to(detail::ScannedCatalogs& into) const;
+
+   private:
+    // What a decode needs, cleared often since it holds values too.
+    struct Scratch {
+        dftracer::utils::dstd::StringIntern intern;
+        detail::FoldEventBuffer events;
+        detail::DecodeHints hints;
+    };
+
+    const ViewDefinition* view_;
+    std::atomic<bool>* row_seen_;
+    std::size_t left_ = 0;
+    std::size_t path_count_ = 0;
+    dstd::StringView file_;
+    dftracer::utils::store::SourceStat revision_;
+    detail::ScannedCatalogs files_;
+    dstd::UniquePtr<Scratch> scratch_;
+};
 
 struct ViewScannerInput {
     dstd::Path file_path;
@@ -74,6 +126,10 @@ struct ViewScannerInput {
     /// With fold_capture_schema, leave the values at `never_index` paths out
     /// of the decoded events; set only when no fold reads them.
     bool fold_skip_never_indexed = false;
+    /// When set, without fold_capture_schema, the scan notes its events here,
+    /// except a line of a shared scan that it gives raw: the fold that parses
+    /// it notes that one. The caller keeps it.
+    PathNotes* notes = nullptr;
 
     ViewScannerInput& with_file_path(dstd::Path path);
     ViewScannerInput& with_index_path(dstd::Path path);

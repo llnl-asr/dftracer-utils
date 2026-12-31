@@ -22,6 +22,21 @@
 
 namespace dftracer::utils::trace::views::detail {
 
+/// One morsel of no rows, for the columns and types of a frame of no rows.
+class NoRowsCursor final : public dataframe::Cursor {
+   public:
+    explicit NoRowsCursor(dstd::Vector<dataframe::Series> columns) {
+        none_.emplace().columns = std::move(columns);
+    }
+
+    coro::CoroTask<dataframe::MorselResult> next(std::int64_t) override {
+        co_return dataframe::MorselResult(std::exchange(none_, dstd::nullopt));
+    }
+
+   private:
+    dstd::Optional<dataframe::Morsel> none_;
+};
+
 /// A cursor over @p f, narrowed to @p projection when it names columns.
 inline dstd::Result<dstd::UniquePtr<dataframe::Cursor>> scan_projected(
     dataframe::DataFrame f, dstd::Span<const dstd::String> projection) {
@@ -30,6 +45,9 @@ inline dstd::Result<dstd::UniquePtr<dataframe::Cursor>> scan_projected(
         if (!selected) return selected.error();
         f = std::move(*selected);
     }
+    if (f.num_rows() == 0 && !f.columns.empty())
+        return dstd::UniquePtr<dataframe::Cursor>(
+            dstd::make_unique<NoRowsCursor>(std::move(f.columns)));
     auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
     if (!scanned) return scanned.error();
     return std::move(scanned->cursor);
@@ -48,8 +66,8 @@ dstd::Result<dataframe::ScanResult> scan_rows(
 /// A cursor that pulls each frame of `batches_`, turns it into rows with
 /// `Derived::transform(frame, cancel)`, narrows them to the projection and
 /// names their columns with `Derived::ids_of(frame, intern, ids)`, which
-/// refills `ids`. A cancelled
-/// transform stops the task.
+/// refills `ids`. A cancelled transform stops the task. A stream with no row
+/// ends with its first frame of no rows.
 template <class Derived>
 class StreamedRows : public dataframe::Cursor {
    public:
@@ -62,13 +80,19 @@ class StreamedRows : public dataframe::Cursor {
                 auto m = co_await std::move(next_task);
                 if (!m) co_return m.error();
                 if (*m) {
+                    any_ = true;
                     (*m)->dyn_state().name_ids = ids_;
                     (*m)->dyn->intern = intern_;
                     co_return m;
                 }
             }
             auto batch = co_await batches_.next();
-            if (!batch) co_return dataframe::MorselResult(dstd::nullopt);
+            if (!batch) {
+                if (any_ || !none_)
+                    co_return dataframe::MorselResult(dstd::nullopt);
+                rows_ = std::move(none_);
+                continue;
+            }
             if (!*batch) co_return batch->error();
             auto framed = self().transform(std::move(**batch), cancel);
             if (!framed) {
@@ -79,10 +103,12 @@ class StreamedRows : public dataframe::Cursor {
             dataframe::DataFrame f = std::move(*framed);
             auto narrowed = select_projection(f);
             if (!narrowed) co_return narrowed.error();
+            const bool is_empty = f.num_rows() == 0;
+            if (is_empty && (any_ || none_ || f.columns.empty())) continue;
             self().ids_of(f, *intern_, ids_);
             auto scanned = scan_projected(std::move(f), {});
             if (!scanned) co_return scanned.error();
-            rows_ = std::move(*scanned);
+            (is_empty ? none_ : rows_) = std::move(*scanned);
         }
     }
 
@@ -109,6 +135,8 @@ class StreamedRows : public dataframe::Cursor {
     coro::AsyncGenerator<dstd::Result<dataframe::DataFrame>> batches_;
     dstd::Vector<dstd::String> projection_;
     dstd::UniquePtr<dataframe::Cursor> rows_;
+    dstd::UniquePtr<dataframe::Cursor> none_;
+    bool any_ = false;
 };
 
 }  // namespace dftracer::utils::trace::views::detail

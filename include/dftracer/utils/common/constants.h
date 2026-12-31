@@ -362,6 +362,11 @@ static constexpr std::uint64_t UNIT_BYTES_PER_SPAN_BYTE = 1;
 static constexpr std::size_t SCHEMA_BATCH_BYTES = std::size_t{64} << 10;
 /// UNIT_FIXED_BYTES of such a scan: read buffers and small batches, no rows.
 static constexpr std::uint64_t SCHEMA_UNIT_FIXED_BYTES = std::uint64_t{4} << 20;
+/// The data events at the start of a scan unit whose fields a filtered scan
+/// notes when no index lists them, so an answer with no rows has its columns.
+static constexpr std::size_t NOTED_UNIT_EVENTS = 128;
+/// The most paths that one worker of such a scan notes.
+static constexpr std::size_t NOTED_PATHS = std::size_t{1} << 14;
 }  // namespace scan
 
 }  // namespace dftracer::utils::common::constants

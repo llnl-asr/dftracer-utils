@@ -91,6 +91,9 @@ bool unregister_udf(dstd::StringView name);
 Expr udf_call_expr(dstd::SharedPtr<const UdfRecord> udf,
                    dstd::Span<const Expr> args);
 
+/// Whether `e` calls a UDF anywhere in its tree.
+bool expr_calls_udf(const Expr& e);
+
 /// The cancel that @ref UdfCancelScope holds on this thread (empty without a
 /// scope).
 coro::CancelView udf_cancel() noexcept;

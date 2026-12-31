@@ -540,6 +540,9 @@ Status Applier::overlap_lookup(
     for (const auto& c : next)
         schema.fields.push_back(
             dataframe::Field{dstd::String(c.name), c.type, true});
+    dstd::Vector<dataframe::Field> made(
+        schema.fields.begin() + static_cast<std::ptrdiff_t>(cols_.size()),
+        schema.fields.end());
     const dstd::Vector<dstd::String> side_names = [&] {
         dstd::Vector<dstd::String> out;
         for (const auto& c : side_cols) out.push_back(c.name);
@@ -661,7 +664,7 @@ Status Applier::overlap_lookup(
         dstd::fmt<"lookup {} on {} overlap{} (sweep over {})">(
             l.name, keys_text,
             nest ? dstd::fmt<" into {}">(o.into) : dstd::String(), l.name),
-        std::move(schema));
+        std::move(schema), typed_columns(std::move(made)));
     cols_ = std::move(next);
     for (const auto& [name, tmp] : values.fills) {
         const dataframe::Expr parts[] = {col(name), col(tmp)};

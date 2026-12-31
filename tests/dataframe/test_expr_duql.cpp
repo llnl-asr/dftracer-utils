@@ -257,11 +257,13 @@ TEST_CASE("cmp_expr compares integers and doubles exactly") {
         return as_bools(run(dataframe::expr_cmp_expr(op, a, b), {&i, &d}));
     };
     CHECK(cmp(CmpOp::Gt, c0(), c1()) ==
-          Opt<bool>{true, false, true, dstd::nullopt, dstd::nullopt});
+          Opt<bool>{true, false, true, dstd::nullopt, false});
     CHECK(cmp(CmpOp::Eq, c0(), c1()) ==
-          Opt<bool>{false, true, false, dstd::nullopt, dstd::nullopt});
+          Opt<bool>{false, true, false, dstd::nullopt, false});
     CHECK(cmp(CmpOp::Lt, c1(), c0()) ==
-          Opt<bool>{true, false, true, dstd::nullopt, dstd::nullopt});
+          Opt<bool>{true, false, true, dstd::nullopt, false});
+    CHECK(cmp(CmpOp::Ne, c0(), c1()) ==
+          Opt<bool>{true, false, true, dstd::nullopt, true});
 
     const Series u = uints({U64_MAX, 0});
     const Series s = ints({-1, 0});

@@ -1352,12 +1352,10 @@ def test_a_group_keeps_the_keys_after_a_null_fixed_width_key(keys):
 
 
 @pytest.mark.parametrize("agg", ["first", "last"])
-def test_a_lazy_pivot_takes_a_null_cell_as_eager_does(agg):
+def test_a_lazy_pivot_skips_a_null_cell_as_eager_does(agg):
     df = DataFrame({"x": [1, 1, 1, 2], "on": ["a"] * 4, "v": [None, 7, None, 5]})
     lazy = df.lazy().pivot("x", "on", "v", agg).collect()
-    assert (
-        lazy.to_dict() == df.pivot("x", "on", "v", agg).to_dict() == {"x": [1, 2], "a": [None, 5]}
-    )
+    assert lazy.to_dict() == df.pivot("x", "on", "v", agg).to_dict() == {"x": [1, 2], "a": [7, 5]}
 
 
 def test_a_lazy_pivot_keeps_a_decimal_first_value():

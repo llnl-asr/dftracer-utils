@@ -258,6 +258,8 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
         lines.push_back(dstd::fmt<"scan select: {}">(joined(p.scan_select)));
         dstd::Vector<dstd::String> select;
         dstd::Optional<dstd::Vector<SchemaLeaf>> tree;
+        const bool by_path =
+            records.decoder == dftracer::utils::trace::index::Decoder::Path;
         for (const auto& f : p.scan_select) {
             const bool array =
                 std::find(fields.arrays.begin(), fields.arrays.end(),
@@ -273,7 +275,9 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
             }
             for (auto& r :
                  scan_reads(*tree, dstd::String(f), array, fields.arrays,
-                            ctx.schema(v).args_fallback))
+                            ctx.schema(v).args_fallback, false,
+                            detail::row_key_source(f, by_path).kind ==
+                                detail::RowKeySource::Kind::Arg))
                 select.push_back(std::move(r));
         }
         v = v.select(std::move(select));

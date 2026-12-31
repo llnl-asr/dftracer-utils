@@ -213,9 +213,10 @@ constexpr dstd::StringView BLOOM = "index_columns.bloom";
 
 // Events with the int `v` and the string `s` under args. The line extension
 // finds "v" by text and the column extension reads the column `args.v`, so
-// both see the same numbers. `s` changes every 300 events.
+// both see the same numbers. `s` is `prefix` and a digit that changes every 300
+// events.
 dstd::Path write_events(dftu_utils_test::TestEnvironment& env,
-                        dstd::CStringView name) {
+                        dstd::CStringView name, dstd::StringView prefix = "k") {
     const dstd::Path plain =
         env.dir() / (dstd::String(name.c_str()) + ".ndjson");
     {
@@ -224,7 +225,8 @@ dstd::Path write_events(dftu_utils_test::TestEnvironment& env,
             dstd::fmt_append<
                 "{\"id\":{},\"name\":\"read\",\"cat\":\"POSIX\","
                 "\"pid\":1,\"tid\":1,\"ts\":{},\"dur\":1,\"ph\":1,"
-                "\"args\":{\"v\":{},\"s\":\"k{}\"}}\n">(out, i, i, i, i / 300);
+                "\"args\":{\"v\":{},\"s\":\"{}{}\"}}\n">(out, i, i, i, prefix,
+                                                         i / 300);
         dstd::fs::write_file(plain, out).discard();
     }
     const dstd::Path gz = dftu_utils_test::with_suffix(plain, ".gz");
@@ -307,6 +309,32 @@ TEST_CASE("a bloom of host hashes prunes by value and keeps every match") {
     const auto none =
         dftu_utils_test::ok(ix.explain("args.s == \"absent\"")).at(0);
     CHECK(prune_of(none, BLOOM)->removed.size() == none.chunks);
+}
+
+TEST_CASE("an escaped pattern is not given to an index extension") {
+    dftu_utils_test::TestEnvironment env(10);
+    const auto gz = write_events(env, "escaped", "k!");
+    plugins::host::Plugins set = load_both();
+    auto ix = open(gz);
+    dftu_utils_test::ok(ix.build());
+    struct Case {
+        dstd::StringView query;
+        bool may_match;
+        std::int64_t rows;
+    };
+    // The plugin reads `!!` as two characters. A pattern that uses no escape
+    // still rules a file out, whatever character it names.
+    for (const auto& [query, may_match, rows] :
+         {Case{R"(args.s like "k!!9" escape "!")", true, 300},
+          Case{R"(args.s like "k!9")", true, 300},
+          Case{R"(args.s like "k!!9")", false, 0},
+          Case{R"(args.s like "k!!9" escape "$")", false, 0}}) {
+        CAPTURE(query);
+        CHECK(dftu_utils_test::ok(ix.explain(query)).at(0).may_match ==
+              may_match);
+        CHECK(dftu_utils_test::ok(view_of(gz).duql(query).collect().get())
+                  .num_rows() == rows);
+    }
 }
 
 TEST_CASE("an index extension with neither step nor step_column is refused") {

@@ -193,14 +193,17 @@ inline Expr field_not_in(dstd::StringView name,
 }
 
 /// field like/ilike/~/~*/icontains pattern. The compiled matcher is filled in
-/// by Expr::build() (or the C ABI wrap), not here.
+/// by Expr::build() (or the C ABI wrap), not here. `escape` is for a like or
+/// an ilike, which has no escape character without it.
 inline Expr field_match(dstd::StringView name, MatchOp op,
-                        dstd::StringView pattern, bool negated = false) {
+                        dstd::StringView pattern, bool negated = false,
+                        dstd::Optional<char> escape = dstd::nullopt) {
     detail::MatchNode node;
     node.field = detail::field_node(name);
     node.op = op;
     node.pattern = dstd::String(pattern);
     node.negated = negated;
+    node.escape = escape;
     return detail::QueryAccess::expr(detail::make_node(std::move(node)));
 }
 

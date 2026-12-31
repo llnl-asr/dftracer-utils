@@ -40,6 +40,10 @@ bool can_keep_mtime(std::int64_t mtime, std::int64_t now_s);
 dstd::Result<bool> is_append_of(dstd::PathView path, std::uint64_t size,
                                 const SourceStat& stored);
 
+/// The size and mtime the index records for the file at `path`; nullopt when
+/// it cannot be stat'ed.
+dstd::Optional<SourceStat> source_stat(dstd::PathView path);
+
 /// One recorded source equals another: mtime, size and hash.
 bool same_source(const SourceStat& a, const SourceStat& b);
 

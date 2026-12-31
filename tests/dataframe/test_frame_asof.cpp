@@ -208,7 +208,7 @@ TEST_CASE("asof - by-key partitioning") {
     CHECK(str_col(out, "val") == dstd::Vector<S>{"a2", "b1"});
 }
 
-TEST_CASE("asof - a null by key matches a null by key") {
+TEST_CASE("asof - a null by key matches nothing") {
     const DataFrame l = frame({"k", "ts"}, i64s({NI, 1}), i64s({10, 10}));
     const DataFrame r = frame({"k", "ts", "val"}, i64s({1, NI}), i64s({5, 7}),
                               strs({"a", "b"}));
@@ -216,7 +216,7 @@ TEST_CASE("asof - a null by key matches a null by key") {
         l, r, "ts", dftu_utils_test::span_of<dstd::String>({"k"}),
         AsofDirection::Backward, dstd::nullopt));
     CHECK(i64_col_checked(out, "k") == dstd::Vector<I>{1, NI});
-    CHECK(str_col(out, "val") == dstd::Vector<S>{"a", "b"});
+    CHECK(str_col(out, "val") == dstd::Vector<S>{"a", NS});
 }
 
 TEST_CASE("asof - tolerance") {
@@ -431,7 +431,7 @@ TEST_CASE("interval - by-key partitioning") {
     CHECK(str_col(out, "val") == dstd::Vector<S>{"p1", "p2"});
 }
 
-TEST_CASE("interval - a null by key matches a null by key") {
+TEST_CASE("interval - a null by key matches nothing") {
     const DataFrame l = frame({"k", "point"}, i64s({NI, 1}), i64s({5, 5}));
     const DataFrame r = frame({"k", "lo", "hi", "val"}, i64s({NI}), i64s({0}),
                               i64s({10}), strs({"n"}));
@@ -439,7 +439,7 @@ TEST_CASE("interval - a null by key matches a null by key") {
         l, r, "point", "lo", "hi",
         dftu_utils_test::span_of<dstd::String>({"k"}), true));
     CHECK(i64_col_checked(out, "k") == dstd::Vector<I>{1, NI});
-    CHECK(str_col(out, "val") == dstd::Vector<S>{NS, "n"});
+    CHECK(str_col(out, "val") == dstd::Vector<S>{NS, NS});
 }
 
 TEST_CASE("interval - determinism across input order") {
@@ -589,8 +589,8 @@ DataFrame keyed(const Rows& rows, dstd::StringView id, int by_mode) {
 
 bool same_keys(const Rows& l, std::size_t i, const Rows& r, std::size_t j,
                int by_mode) {
-    return ((by_mode & 1) == 0 || l.ki[i] == r.ki[j]) &&
-           ((by_mode & 2) == 0 || l.ks[i] == r.ks[j]);
+    return ((by_mode & 1) == 0 || (l.ki[i] && l.ki[i] == r.ki[j])) &&
+           ((by_mode & 2) == 0 || (l.ks[i] && l.ks[i] == r.ks[j]));
 }
 
 dstd::Vector<std::size_t> left_order(const Rows& l, int by_mode) {

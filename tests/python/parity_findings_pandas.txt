@@ -49,8 +49,8 @@ series.rank#3[I] | semantics | [dtype] float64 vs uint64
 series.rank#3[F] | semantics | [dtype] float64 vs uint64
 series.rank#4[I] | semantics | [error] ours raised TypeError: Series.rank() got an unexpected keyword argument 'na_option'
 series.rank#4[F] | semantics | [error] ours raised TypeError: Series.rank() got an unexpected keyword argument 'na_option'
-series.ffill#2[I] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
-series.ffill#2[F] | keyword | [error] ours raised TypeError: Series.forward_fill() takes no keyword arguments
+series.ffill#2[I] | keyword | [error] ours raised TypeError: Series.ffill() got an unexpected keyword argument 'limit'
+series.ffill#2[F] | keyword | [error] ours raised TypeError: Series.ffill() got an unexpected keyword argument 'limit'
 series.astype#1[I] | semantics | [values] [1.0, None, 3.0, 2.0, 2.0, None, -4.0] vs [1.0, nan, 3.0, 2.0, 2.0, nan, -4.0]
 series.astype#1[F] | semantics | [values] [1.5, None, 3.0, -2.5, 3.0, 0.0] vs [1.5, nan, 3.0, -2.5, 3.0, 0.0]
 series.astype#2[I] | semantics | [raises] pandas raised ValueError, ours returned
@@ -64,7 +64,6 @@ pandas3:series.value_counts#1[S] | semantics | pandas 3 only: [dtype] int64 vs i
 pandas3:series.value_counts#2[S] | semantics | pandas 3 only: [dtype] int64 vs int64[pyarrow]
 pandas3:series.value_counts#3[S] | semantics | pandas 3 only: [dtype] float64 vs double[pyarrow]
 pandas3:series.value_counts#4[S] | semantics | pandas 3 only: [dtype] int64 vs int64[pyarrow]
-series.mode#1[S] | semantics | [dtype] int64 vs str
 series.mode#2[I] | semantics | [error] ours raised TypeError: Series.mode() got an unexpected keyword argument 'dropna'
 series.head#3[I] | shape | [shape] length 0 vs 6
 series.head#3[F] | shape | [shape] length 0 vs 5

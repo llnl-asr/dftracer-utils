@@ -59,11 +59,6 @@ bool defers_left(JoinHow how) {
            how == JoinHow::Nest;
 }
 
-// The joins that give the right rows no key matches.
-bool keeps_right(JoinHow how) {
-    return how == JoinHow::Right || how == JoinHow::Outer;
-}
-
 dstd::Result<std::size_t> index_of(dstd::Span<const dstd::String> names,
                                    dstd::StringView name) {
     const auto it = std::find(names.begin(), names.end(), name);
@@ -440,7 +435,7 @@ dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
     static_assert(MAX_PARTS + UNMATCHABLE_PARTS <
                   std::numeric_limits<PartId>::max());
     constexpr PartId NO_PART = std::numeric_limits<PartId>::max();
-    const bool drops_unmatchable = right_side && !keeps_right(how_);
+    const bool drops_unmatchable = right_side && !keeps_unmatched_right(how_);
     // The last two first partitions hold the rows that no key matches, one
     // side in each, so that these rows never meet.
     const bool is_first = level == 0;

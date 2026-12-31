@@ -154,12 +154,14 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
 // What a narrowed scan reads for the field `f`: an array (`array`, or a
 // field the index saw only elements under) as one list column, added to
 // `arrays`; an object as its leaf columns, beside those of lists too when
-// `is_object`; anything else by name.
+// `is_object`; anything else by name, or as a VALUE_OR_LIST with `is_selected`
+// when the catalog tells no value of it.
 dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                                       dstd::StringView f, bool array,
                                       dstd::Vector<dstd::String>& arrays,
                                       bool args_fallback,
-                                      bool is_object = false);
+                                      bool is_object = false,
+                                      bool is_selected = false);
 
 // Whether the catalog says only that `leaf` holds an object or a list, one
 // that is empty or has too many members to list.
@@ -231,14 +233,22 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
                                    duql::InputKind input,
                                    dstd::StringView text);
 
-// Rows of `inner`, collected, then passed through `finish` before any op
-// above reads them.
-dataframe::LazyFrame finish_source(dataframe::LazyFrame inner,
-                                   dataframe::Schema schema, FrameFn finish);
+// A step that gives its input the columns `made`, with no row in them. It gives
+// no column at all when the plan does not know a type.
+FrameFn typed_columns(dstd::Vector<dataframe::Field> made);
 
-// Rows of `inner`, each batch passed through `map` as it streams.
+// Rows of `inner`, collected, then passed through `finish` before any op
+// above reads them. A `shape` stands in for `finish` over no rows, for one that
+// scans or runs the code of a plugin.
+dataframe::LazyFrame finish_source(dataframe::LazyFrame inner,
+                                   dataframe::Schema schema, FrameFn finish,
+                                   FrameFn shape = {});
+
+// Rows of `inner`, each batch passed through `map` as it streams. A `shape` is
+// as in finish_source().
 dataframe::LazyFrame map_source(dataframe::LazyFrame inner,
-                                dataframe::Schema schema, FrameFn map);
+                                dataframe::Schema schema, FrameFn map,
+                                FrameFn shape = {});
 
 // `f` with the columns `in` names, in order; one its rows lack is null.
 dataframe::DataFrame aligned(
@@ -529,9 +539,10 @@ class Applier {
 
     // `next` as the columns, each batch passed through `fn`.
     // Each batch reaches `fn` with the current columns in order: a scan of
-    // records gives a batch only the fields its records hold.
+    // records gives a batch only the fields its records hold. A `shape` is as
+    // in finish_source().
     void map_rows(FrameFn fn, dstd::Vector<dataframe::query::VectorColumn> next,
-                  dstd::String line);
+                  dstd::String line, FrameFn shape = {});
 
     // `next` as the columns, each batch given the column `name`: what `run`
     // makes of `node` over the batch's columns, which `in` describes.
@@ -625,8 +636,8 @@ class Applier {
 
     // Appends the vectorized `a` to `args`; a parse_json() value, which only a
     // scan filter evaluates, is refused. `text` names the call in the error.
-    Status push_arg(const duql::Term& a, dstd::StringView text,
-                    dstd::Vector<dataframe::Expr>& args);
+    Status push_arg(const duql::TermRef& root, const duql::Term& a,
+                    dstd::StringView text, dstd::Vector<dataframe::Expr>& args);
 
     // The key columns of `keys` as `source` names them, in order, and their
     // text joined by commas.
@@ -932,7 +943,8 @@ class Applier {
                     dstd::Vector<dataframe::query::FoldAgg> fold);
 
     void finish(FrameFn fn, dstd::StringView line,
-                dstd::Optional<dataframe::Schema> schema = dstd::nullopt);
+                dstd::Optional<dataframe::Schema> schema = dstd::nullopt,
+                FrameFn shape = {});
 
     // `agg` over no rows: one row, counts 0 and the rest null.
     void finish_empty(const duql::PipelineGroup& g);

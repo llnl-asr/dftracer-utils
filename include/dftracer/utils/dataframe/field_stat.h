@@ -60,6 +60,18 @@ inline double join_wide(double lo, double hi) noexcept {
     return (lo * SUM_SCALE_DOWN + hi) * SUM_SCALE_UP;
 }
 
+/// The mean `(lo + hi * 2^64) / n`. A mean of finite values lies between them,
+/// so it stays finite where the rounded sum is inf.
+inline double mean_wide(double lo, double hi, double n) noexcept {
+    // The scaled join would lose a small `lo`.
+    const double parts = lo / n + hi / n * SUM_SCALE_UP;
+    if (std::isfinite(parts) || !std::isfinite(lo) || !std::isfinite(hi))
+        return parts;
+    const double mean = (lo * SUM_SCALE_DOWN + hi) / n * SUM_SCALE_UP;
+    if (std::isfinite(mean)) return mean;
+    return std::copysign(std::numeric_limits<double>::max(), mean);
+}
+
 /// The mean `sum / n` rounded once to the nearest double, ties to even. A
 /// divide of the rounded sum rounds twice, and is an ulp off once the sum
 /// passes 2**53. `n` is not 0.
@@ -483,7 +495,7 @@ struct FieldStat {
         if (n == 0) return 0.0;
         if (domain == FieldStatDomain::F64) {
             const double dn = static_cast<double>(n);
-            return wide ? sum / dn + hi() / dn * SUM_SCALE_UP : sum / dn;
+            return wide ? mean_wide(sum, hi(), dn) : sum / dn;
         }
         return rounded_mean(exact_sum128(), n);
     }

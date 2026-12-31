@@ -77,9 +77,9 @@ Each row gives a canonical name and the other names that reach it.
    * - ``to_list``
      - ``tolist``
    * - ``forward_fill``
-     - ``ffill``, ``pad``
+     - ``ffill`` (own), ``pad`` (own)
    * - ``backward_fill``
-     - ``bfill``, ``backfill``
+     - ``bfill`` (own), ``backfill`` (own)
    * - ``kurtosis``
      - ``kurt`` (own)
    * - ``gather``
@@ -141,9 +141,9 @@ Each row gives a canonical name and the other names that reach it.
    * - ``cum_min``
      - ``cummin``
    * - ``forward_fill``
-     - ``ffill``
+     - ``ffill`` (own)
    * - ``backward_fill``
-     - ``bfill``
+     - ``bfill`` (own)
    * - ``is_between``
      - ``between`` (own)
    * - ``starts_with``
@@ -280,6 +280,12 @@ Nulls, NaN and sort order
    * - ``sort_values(by, ascending=True, na_position="last")``
      - Keeps the pandas defaults, with nulls last.
        pandas treats a NaN as missing, but ours stays a value.
+   * - ``top_k(k, by=...)``, ``bottom_k(k, by=...)`` of a frame
+     - A null never ranks, so fewer than ``k`` rows can come back.
+       Polars and ``nlargest`` fill up with the null rows.
+   * - ``mode()`` of a column
+     - One value for a number, text, bool or time column, the one whose count reaches the top first on a tie.
+       No row when every value is null or NaN.
    * - Every sort
      - Stable in every mode.
        Equal values and nulls keep their input order, also with ``descending=True`` and nulls first.

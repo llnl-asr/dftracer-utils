@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/trace/views/stream_rows.h>
@@ -47,36 +48,57 @@ template <class Rows>
 class InnerSource final : public dataframe::Source {
    public:
     InnerSource(dataframe::LazyFrame inner, dataframe::Schema schema,
-                FrameFn fn)
+                FrameFn fn, FrameFn shape)
         : inner_(std::move(inner)),
           schema_(std::move(schema)),
-          fn_(dstd::make_shared<FrameFn>(std::move(fn))) {}
+          fn_(dstd::make_shared<FrameFn>(std::move(fn))),
+          shape_(shape ? dstd::make_shared<FrameFn>(std::move(shape)) : fn_) {}
 
     dataframe::Schema schema() const override { return schema_; }
     // The rows carry the columns the inner scan returned beyond its schema.
     bool undeclared_columns() const override { return true; }
+    bool has_open_columns() const override {
+        return Rows::STREAMS &&
+               dataframe::lazy_internal::reads_open_source(inner_);
+    }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
         dataframe::ScanResult r;
         r.cursor = dstd::make_unique<Rows>(
-            inner_, fn_, req.projection,
+            inner_, fn_, shape_, req.projection,
             req.projection.empty() ? field_names(schema_) : req.projection);
         r.filters.assign(req.filters.size(), dataframe::Pushed::No);
         return r;
+    }
+
+    coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
+        const override {
+        auto reading = inner_.no_rows();
+        auto read = co_await std::move(reading);
+        if (!read || !*read) co_return read;
+        auto made = (*shape_)(std::move(**read));
+        if (!made) co_return made.error();
+        if (made->names.empty())
+            co_return dstd::Optional<dataframe::DataFrame>{};
+        co_return dstd::Optional<dataframe::DataFrame>(made->slice(0, 0));
     }
 
    private:
     dataframe::LazyFrame inner_;
     dataframe::Schema schema_;
     dstd::SharedPtr<FrameFn> fn_;
+    // What stands in for `fn_` over no rows, else `fn_`.
+    dstd::SharedPtr<FrameFn> shape_;
 };
 
 // Rows of `inner`, collected, then passed through `finish` before any op
 // above reads them.
 class FinishRows final : public dataframe::Cursor {
    public:
+    static constexpr bool STREAMS = false;
     FinishRows(dataframe::LazyFrame inner, dstd::SharedPtr<FrameFn> finish,
+               const dstd::SharedPtr<FrameFn>&,
                // types
                dstd::Vector<dstd::String> projection,
                // types
@@ -106,9 +128,9 @@ class FinishRows final : public dataframe::Cursor {
             }
             intern_ = dstd::make_shared<dftracer::utils::dstd::StringIntern>();
             frame_ids(f, declared_, *intern_, ids_);
-            auto scanned = dataframe::InMemorySource(std::move(f)).scan({});
+            auto scanned = detail::scan_projected(std::move(f), {});
             if (!scanned) co_return scanned.error();
-            rows_ = std::move(scanned->cursor);
+            rows_ = std::move(*scanned);
         }
         auto next_task = rows_->next(max_rows);
         auto m = co_await std::move(next_task);
@@ -142,16 +164,24 @@ dstd::Result<dataframe::DataFrame> map_batch(const FrameFn& map,
 // Rows of `inner`, each batch passed through `map` as it streams.
 class MapRows final : public detail::StreamedRows<MapRows> {
    public:
+    static constexpr bool STREAMS = true;
     MapRows(const dataframe::LazyFrame& inner, dstd::SharedPtr<FrameFn> map,
+            dstd::SharedPtr<FrameFn> shape,
             dstd::Vector<dstd::String> projection,
             dstd::Vector<dstd::String> declared)
-        : StreamedRows(inner.stream(), std::move(projection)),
+        // The types of the rows behind a limit are not learned before they run.
+        : StreamedRows(
+              dataframe::lazy_internal::stream_typed(
+                  inner, 0, dataframe::lazy_internal::has_limit(inner)),
+              std::move(projection)),
           map_(std::move(map)),
+          shape_(std::move(shape)),
           declared_(std::move(declared)) {}
 
     dstd::Result<dataframe::DataFrame> transform(dataframe::DataFrame f,
                                                  coro::CancelView cancel) {
-        return map_batch(*map_, std::move(f), cancel);
+        const FrameFn& step = f.num_rows() == 0 ? *shape_ : *map_;
+        return map_batch(step, std::move(f), cancel);
     }
 
     void ids_of(const dataframe::DataFrame& f,
@@ -162,6 +192,7 @@ class MapRows final : public detail::StreamedRows<MapRows> {
 
    private:
     dstd::SharedPtr<FrameFn> map_;
+    dstd::SharedPtr<FrameFn> shape_;
     dstd::Vector<dstd::String> declared_;
 };
 
@@ -191,8 +222,8 @@ dataframe::DataFrame aligned(
         const bool scalar = type != dataframe::TypeId::Unknown &&
                             type != dataframe::TypeId::List &&
                             type != dataframe::TypeId::Struct;
-        out.columns.push_back(dataframe::Series::nulls(
-            scalar ? type : dataframe::TypeId::String, n));
+        out.columns.push_back(scalar ? dataframe::Series::nulls(type, n)
+                                     : dataframe::untyped_nulls(n));
     }
     for (std::size_t i = 0; i < f.names.size(); ++i)
         if (std::none_of(in.begin(), in.end(), [&](const auto& c) {
@@ -221,17 +252,33 @@ class FoldSource final : public dataframe::Source {
           aggs_(std::move(aggs)) {}
 
     dataframe::Schema schema() const override { return schema_; }
+    bool has_open_columns() const override { return false; }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
         return detail::scan_rows<Rows>(*this, req);
     }
 
+    coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
+        const override {
+        auto reading = inner_.no_rows();
+        auto read = co_await std::move(reading);
+        if (!read || !*read) co_return read;
+        dataframe::query::GroupFold fold(key_types_, aggs_);
+        auto added = fold.add(aligned(std::move(**read), in_));
+        if (!added) co_return added.error();
+        dstd::Vector<dstd::String> names;
+        for (const auto& f : schema_.fields) names.push_back(f.name);
+        auto made = fold.finish(std::move(names));
+        if (!made) co_return made.error();
+        co_return dstd::Optional<dataframe::DataFrame>(made->slice(0, 0));
+    }
+
    private:
     class Rows final : public dataframe::Cursor {
        public:
         Rows(const FoldSource& src, dstd::Vector<dstd::String> projection)
-            : batches_(src.inner_.stream()),
+            : batches_(dataframe::lazy_internal::stream_typed(src.inner_)),
               fold_(src.key_types_, src.aggs_),
               in_(src.in_),
               projection_(std::move(projection)) {
@@ -281,16 +328,34 @@ class FoldSource final : public dataframe::Source {
 
 }  // namespace
 
+FrameFn typed_columns(dstd::Vector<dataframe::Field> made) {
+    return [made = std::move(made)](
+               dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+        for (const dataframe::Field& field : made) {
+            auto column = dataframe::lazy_internal::null_column_of(
+                field, 0, "duql", "the step has no rows");
+            if (!column) return dataframe::DataFrame{};
+            auto with = f.with_column(field.name, *column);
+            if (!with) return with.error();
+            f = std::move(*with);
+        }
+        return f;
+    };
+}
+
 dataframe::LazyFrame finish_source(dataframe::LazyFrame inner,
-                                   dataframe::Schema schema, FrameFn finish) {
-    return dataframe::LazyFrame::scan(dstd::make_shared<FinishSource>(
-        std::move(inner), std::move(schema), std::move(finish)));
+                                   dataframe::Schema schema, FrameFn finish,
+                                   FrameFn shape) {
+    return dataframe::LazyFrame::scan(
+        dstd::make_shared<FinishSource>(std::move(inner), std::move(schema),
+                                        std::move(finish), std::move(shape)));
 }
 
 dataframe::LazyFrame map_source(dataframe::LazyFrame inner,
-                                dataframe::Schema schema, FrameFn map) {
+                                dataframe::Schema schema, FrameFn map,
+                                FrameFn shape) {
     return dataframe::LazyFrame::scan(dstd::make_shared<MapSource>(
-        std::move(inner), std::move(schema), std::move(map)));
+        std::move(inner), std::move(schema), std::move(map), std::move(shape)));
 }
 
 dataframe::LazyFrame fold_source(

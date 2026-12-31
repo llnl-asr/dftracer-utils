@@ -2255,10 +2255,13 @@ void* page_grow_huge(void* p, std::size_t size, std::size_t align) {
             refund_backing(charge);
             return nullptr;
         }
-        moved = ::mremap(s, old_bytes, old_bytes, MREMAP_MAYMOVE | MREMAP_FIXED,
+        // Moved at its new size, the block is one mapping. As two it could not
+        // grow again: mremap takes no range that spans mappings.
+        moved = ::mremap(s, old_bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED,
                          target);
         if (moved == MAP_FAILED) {
-            os_munmap(target, bytes);
+            // The target stays: the call may have unmapped it before it
+            // failed, and another thread can hold those addresses now.
             restore();
             refund_backing(charge);
             note_refused(Refused::Map);

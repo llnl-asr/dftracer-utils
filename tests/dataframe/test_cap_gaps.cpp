@@ -371,8 +371,9 @@ TEST_CASE("a lazy group-by of many long dyn names admits its name tables") {
             .submit(frame.lazy().group_by(keys, aggs, dyn, "arg.").collect(64))
             .get();
     };
+    // The steps of the plan copy the 2 MiB of names before anything asks.
     const auto [refused, folded] =
-        sweep(collect, std::size_t{16} << 20, std::size_t{16} << 20,
+        sweep(collect, std::size_t{32} << 20, std::size_t{16} << 20,
               std::size_t{512} << 20);
     CHECK(refused > 0);
     CHECK(folded > 0);

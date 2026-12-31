@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/cap_guard.h>
+#include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/series_reprs.h>
@@ -519,6 +520,25 @@ TEST_CASE("asof with an empty side") {
             dftu_utils_test::ok(
                 dataframe::asof(none_l, none_r, "ts", {}, dir, dstd::nullopt)));
     }
+}
+
+TEST_CASE("a join gives nulls for a side of no row and no known type") {
+    const DataFrame parts[] = {
+        frame({"ts", "v"}, i64s({5}), strs({dstd::String("a")}))};
+    const LazyFrame none =
+        LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(parts, 2))
+            .filter(col(0) > std::int64_t{9});
+    const DataFrame some = frame({"ts", "x"}, i64s({1, 2}), i64s({3, 4}));
+    const auto check_nulls = [](const LazyFrame& plan, std::size_t c) {
+        const DataFrame got = dftu_utils_test::ok(plan.collect().get());
+        REQUIRE(got.num_rows() == 2);
+        CHECK(got.columns[c].null_count() == 2);
+    };
+    check_nulls(some.lazy().asof(none, "ts", {}, AsofDirection::Backward,
+                                 dstd::nullopt),
+                2);
+    check_nulls(some.lazy().join(none, {"ts"}, JoinHow::Left), 2);
+    check_nulls(none.join(some.lazy(), {"ts"}, JoinHow::Right), 1);
 }
 
 TEST_CASE("asof refuses what the eager op refuses") {

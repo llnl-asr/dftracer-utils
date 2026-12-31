@@ -165,22 +165,24 @@ struct Asked {
 };
 
 // Runs `plan` over a fresh source twice, once as is and once with a request
-// for half of what the budget holds posted at morsel ASK_AT. `before` and
+// for half of what the budget holds posted at morsel `ask_at`. `before` and
 // `after` are the reservation of the pool ending in `tail` then and its
 // smallest one later.
-Asked run_asked(const Plan& plan, dstd::StringView tail, bool typed = true) {
+Asked run_asked(const Plan& plan, dstd::StringView tail, bool typed = true,
+                std::uint64_t query_budget = LAZY_BUDGET,
+                std::int64_t ask_at = ASK_AT) {
     Asked r;
     r.plain =
         dftu_utils_test::ok(plan(LazyFrame::scan(dstd::make_shared<Hooked>(
                                      MORSELS, ROWS, nullptr, typed)))
-                                .memory_budget(LAZY_BUDGET)
+                                .memory_budget(query_budget)
                                 .collect()
                                 .get());
     std::uint16_t id = 0;
     auto source = dstd::make_shared<Hooked>(
         MORSELS, ROWS,
         [&](std::int64_t i) {
-            if (i == ASK_AT) {
+            if (i == ask_at) {
                 const dstd::Vector<memory::detail::PoolStats> pools =
                     pools_named(tail);
                 REQUIRE(pools.size() == 1);
@@ -191,12 +193,12 @@ Asked run_asked(const Plan& plan, dstd::StringView tail, bool typed = true) {
                 r.status =
                     hog(memory::detail::Manager::get().budget() - held / 2);
             }
-            if (i > ASK_AT && id != 0)
+            if (i > ask_at && id != 0)
                 r.after = std::min(r.after, reserved_of(id));
         },
         typed);
     r.asked = dftu_utils_test::ok(dftu_utils_test::run_here(
-        plan(LazyFrame::scan(source)).memory_budget(LAZY_BUDGET).collect()));
+        plan(LazyFrame::scan(source)).memory_budget(query_budget).collect()));
     return r;
 }
 
@@ -481,17 +483,56 @@ TEST_CASE(
                                           4, ROWS, nullptr, false)),
                                       1);
             },
-            "query/compare_agg", false);
+            "query/compare_agg");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
         CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+    }
+    SUBCASE("the join of the types of each column") {
+        const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
+                                  "root/query", false);
+        CHECK(r.status == memory::Status::Pending);
+        CHECK(r.after < r.before / 2);
+        CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
+    }
+    SUBCASE("the join of the types, after its later rows went to disk") {
+        const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
+                                  "root/query", false, BUDGET, MORSELS - 8);
+        CHECK(r.status == memory::Status::Pending);
+        CHECK(r.after < r.before / 2);
+        CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
     SUBCASE("window keeps its result; its chunk cannot leave memory") {
         const Asked r = run_asked(window_lag, "query/window");
         CHECK(r.status == memory::Status::Pending);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
+}
+
+TEST_CASE("the join of the types of each column keeps to the process budget") {
+    Budget budget(BUDGET);
+    // Four times the budget, with the numbers of the rows.
+    constexpr std::int64_t MANY = 8 * MORSELS;
+    static_assert(MANY * ROWS * 32 >= 4 * std::int64_t{BUDGET});
+    std::size_t most = 0;
+    auto source = dstd::make_shared<Hooked>(
+        MANY, ROWS,
+        [&](std::int64_t) {
+            const dstd::Vector<memory::detail::PoolStats> runs =
+                pools_named("root/query");
+            REQUIRE(runs.size() == 1);
+            most = std::max(most, runs.front().reserved);
+        },
+        false);
+    const DataFrame got = dftu_utils_test::ok(
+        dftu_utils_test::run_here(LazyFrame::scan(source)
+                                      .sort_by("v")
+                                      .memory_budget(LAZY_BUDGET)
+                                      .collect()));
+    CHECK(got.num_rows() == MANY * ROWS);
+    CHECK(most > 0);
+    CHECK(most <= BUDGET + BUDGET / 4);
 }
 
 TEST_CASE("a request posted to a join's build side turns it to grace") {

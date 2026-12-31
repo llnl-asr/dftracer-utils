@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/lazy/window_large.h>
+#include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -69,42 +70,25 @@ double cell_double(NumClass cls, std::uint64_t bits) {
 // the last row of a whole partition before they can answer for its first row.
 // They come from the table `add` fills while the window's sort reads its
 // input, or, for the figures that depend on the sorted order (the last row, a
-// variance shift) and for a window with more partitions than the table holds,
-// from one pass over the sorted stream (SortedFigures).
+// float sum or a variance) and for a window with more partitions than the table
+// holds, from one pass over the sorted stream (sort_pass).
 struct PartitionStats {
     struct Col {
         std::int64_t nonnull = 0;
         steps::Extreme min{}, max{};
         steps::FrameSumInt sum{};
-        steps::FrameSumF64 fsum{};  // in the window's order only
-        double shift = 0.0;
-        // A variance over the whole partition, from a second pass in the
-        // window's order once `shift` is known.
-        std::int64_t wn = 0;
-        std::int64_t wapart = 0;  // values unequal to the one before
-        double wprev = 0.0;
-        double wmean = 0.0;
-        double wm2 = 0.0;
+        steps::SumF64 fsum{};    // in the window's order only
+        steps::Spread spread{};  // the same, for whole_var
         // The same figures over the rows whose order value is present, for a
         // range frame to the partition end (by_order).
         std::int64_t nm_nonnull = 0;
         steps::FrameSumInt nm_sum{};
-        steps::FrameSumF64 nm_fsum{};  // in the window's order only
     };
     struct Part {
         std::int64_t rows = 0;
         std::int64_t nm_rows = 0;  // rows with a present order value (by_order)
         dstd::Vector<Col> cols;
-        // The float sum of the frame of a row whose order value is missing,
-        // one per tail spec.
-        dstd::Vector<double> tail_sum;
         dstd::Vector<Series> last;
-    };
-    // A float sum or mean over a range frame to the partition end: its value
-    // column and the preceding bound of its frame.
-    struct Tail {
-        std::size_t slot;
-        double pre;
     };
 
     dstd::Vector<std::size_t> part_cols;
@@ -114,10 +98,9 @@ struct PartitionStats {
     std::uint64_t bytes = 0;
     bool overflow = false;
     bool sorted = false;
-    bool whole_var = false;  // a variance over a whole partition: two passes
+    bool whole_var = false;  // a variance over a whole partition
     bool by_order = false;   // a range frame to the end: split by order value
     std::size_t order_col = 0;
-    dstd::Vector<Tail> tail_specs;
     dstd::HashMap<dstd::String, Part> parts;
 
     const Part* find(dstd::StringView key) const {
@@ -140,15 +123,13 @@ struct PartitionStats {
     Part fresh() const {
         Part p;
         p.cols.resize(value_cols.size());
-        p.tail_sum.assign(tail_specs.size(), 0.0);
         return p;
     }
 
     // A figure as it is stored in the spool: the rows, the rows with an order
-    // value, the columns' figures and the tail sums, as plain bytes.
+    // value and the columns' figures, as plain bytes.
     std::size_t figure_bytes() const {
-        return 2 * sizeof(std::int64_t) + value_cols.size() * sizeof(Col) +
-               tail_specs.size() * sizeof(double);
+        return 2 * sizeof(std::int64_t) + value_cols.size() * sizeof(Col);
     }
 
     dstd::String encode(const Part& p) const {
@@ -158,13 +139,8 @@ struct PartitionStats {
         at += sizeof p.rows;
         std::memcpy(at, &p.nm_rows, sizeof p.nm_rows);
         at += sizeof p.nm_rows;
-        if (!value_cols.empty()) {
+        if (!value_cols.empty())
             std::memcpy(at, p.cols.data(), value_cols.size() * sizeof(Col));
-            at += value_cols.size() * sizeof(Col);
-        }
-        if (!tail_specs.empty())
-            std::memcpy(at, p.tail_sum.data(),
-                        tail_specs.size() * sizeof(double));
         return blob;
     }
 
@@ -177,13 +153,8 @@ struct PartitionStats {
         at += sizeof p.rows;
         std::memcpy(&p.nm_rows, at, sizeof p.nm_rows);
         at += sizeof p.nm_rows;
-        if (!value_cols.empty()) {
+        if (!value_cols.empty())
             std::memcpy(p.cols.data(), at, value_cols.size() * sizeof(Col));
-            at += value_cols.size() * sizeof(Col);
-        }
-        if (!tail_specs.empty())
-            std::memcpy(p.tail_sum.data(), at,
-                        tail_specs.size() * sizeof(double));
         return p;
     }
 
@@ -215,7 +186,7 @@ struct PartitionStats {
     }
 
     // Adds row `r` of `m` to `p`. `in_order` says the rows arrive in the
-    // order the window reads them, which the shift of a variance depends on.
+    // order the window reads them, which the rounding of a double depends on.
     void tally(Part& p, const Cells& c, const Morsel& m, std::int64_t r,
                bool in_order) const {
         const std::size_t nv = value_cols.size();
@@ -250,15 +221,14 @@ struct PartitionStats {
                 x = dstd::bits_double(b);
             }
             if (in_order) {
-                col.shift += (x - col.shift) / static_cast<double>(col.nonnull);
-                col.fsum.enter(x);
-                if (by_nm) col.nm_fsum.enter(x);
+                if (c.cls[j] == NumClass::Float) col.fsum.add(x);
+                if (whole_var) col.spread.add(x);
             }
         }
     }
 
     dstd::Result<void> add(const Morsel& m) {
-        if (overflow) return {};
+        if (overflow || m.rows == 0) return {};
         const dstd::Vector<Series> pk = key_columns(m.columns, part_cols);
         const std::size_t nv = value_cols.size();
         const Cells cells = cells_of(m);
@@ -355,6 +325,11 @@ class StatsCursor : public Cursor {
     dstd::UniquePtr<Cursor> in_;
     dstd::SharedPtr<PartitionStats> stats_;
 };
+
+dstd::Unexpected<dstd::Error> missing_figures() {
+    return common::make_error<"window: the figures of a partition are missing">(
+        common::ErrorCode::Internal);
+}
 
 // Each suffix block comes from one body piece and can split further.
 class AppendCursor : public Cursor {
@@ -556,29 +531,23 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
                 if ((w.whole || w.to_end) && w.value >= 0) {
                     need = true;
                     add(st.value_cols, w.value);
-                    // A float sum and a mean add in the window's order, and a
-                    // min or max to the end reads the sorted spool backwards.
-                    const bool in_order = w.func == DFTU_WINDOW_FRAME_MEAN ||
-                                          (w.func == DFTU_WINDOW_FRAME_SUM &&
-                                           maybe_float(w.value));
+                    // A sum or mean of floats adds in the window's order, and
+                    // a min or max to the end reads the sorted spool backwards.
+                    const bool in_order = (w.func == DFTU_WINDOW_FRAME_MEAN ||
+                                           w.func == DFTU_WINDOW_FRAME_SUM) &&
+                                          maybe_float(w.value);
                     if (in_order ||
                         (w.to_end && (w.func == DFTU_WINDOW_FRAME_MIN ||
                                       w.func == DFTU_WINDOW_FRAME_MAX)))
                         st.sorted = true;
-                    if (in_order && w.to_end && w.range) {
-                        w.tail = static_cast<int>(st.tail_specs.size());
-                        st.tail_specs.push_back(
-                            {static_cast<std::size_t>(st.slot_of(w.value)),
-                             w.pre});
-                    }
                 }
                 break;
             case DFTU_WINDOW_FRAME_VAR:
             case DFTU_WINDOW_FRAME_STD:
-                if (!w.unbounded && w.value >= 0) {
+                if ((w.whole || w.to_end) && w.value >= 0) {
                     need = true;
                     st.sorted = true;
-                    st.whole_var = st.whole_var || w.whole || w.to_end;
+                    st.whole_var = st.whole_var || w.whole;
                     add(st.value_cols, w.value);
                 }
                 break;
@@ -602,32 +571,34 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // functions need from the rows before it, so memory is a chunk and its
 // result, whatever the size of a partition:
 //   running functions (sum, product, min, max, forward fill) get a seed row
-//   that holds their value so far (set_aside); counts and ranks are shifted by
+//   that holds their value so far (set_aside), or are summed on from their
+//   state (fold_on); counts and ranks are shifted by
 //   the rows already emitted; lag, lead, delta, rate and the frames that are a
 //   function of their rows alone (min, max, count, integer sums, quantiles,
-//   distinct counts, arg min and max), over a bounded number of rows or a
+//   integer means, distinct counts, arg min and max), over a bounded number of
+//   rows or a
 //   bounded range of the order value, get the rows around the cut as context,
 //   and a chunk holds back the rows that still lack their following context.
+//   A frame by order value does so only with no budget, or when the partition
+//   cannot go to disk: a range can hold any number of rows.
 // Some functions are answered here and not by the kernel: ntile, percent_rank,
-// cume_dist, the frames over a whole partition, last_value and the shift of a
-// variance from figures per partition; sessionize, first and nth value, the
+// cume_dist, the frames over a whole partition and last_value from figures per
+// partition; sessionize, first and nth value, the
 // frames from the partition start, the float sums and means of a frame, and
-// variance, from state carried across the cut (the kernel adds and subtracts as
-// the frame slides, so only the same sequence of operations gives the same
+// variance, from state carried across the cut (the rounding of a
+// steps::FrameFold depends on where its stretches end, so only the frames from
+// the partition's first row on give the same
 // bits). The figures come from the table the sort fills while it reads its
 // input, or, when they depend on the sorted order or the table overflowed, from
 // one pass over the sorted stream that spools it (sort_pass).
 // A frame that ends at the partition end starts from those figures and drops
-// the rows behind it. What the figures cannot say comes from more passes over
-// the spool: replay_pass (a variance state, and the sum of the frame of the
-// rows whose order value is missing, which must follow the kernel's float
-// steps), and suffix_pass, which reads the spool backwards and writes, in the
-// morsels of the rows, the extreme (min and max) or the count of unequal runs
-// (variance) of the rows from each row on; a chunk carries those columns.
+// the rows behind it. Its other answers are those of the rows from each row on:
+// suffix_pass reads the spool backwards and writes them in the morsels of the
+// rows, and a chunk carries those columns.
 // Any other function (a quantile, a distinct count, arg min or max or a collect
 // from the partition start or to the partition end, a min or max over a range
-// to the partition end, a variance over a range, a float sum over a range from
-// the partition start, running functions that share a column or that mix with
+// to the partition end, a variance over a range to the partition end, running
+// functions that share a column or that mix with
 // ranks or look-around) needs its whole partition, so a chunk then ends at a
 // partition boundary. A partition larger than a chunk is answered from disk
 // (SpilledPartition), or held whole when one of its functions cannot be.
@@ -885,7 +856,7 @@ class WindowStreamCursor : public EndingCursor {
 
    private:
     enum class Carry { Aligned, Seed, Halo };
-    enum class Acc { None, Seed, PostAdd };
+    enum class Acc { None, Seed, Fold };
     enum class Kind {
         Kernel,
         Count,
@@ -908,7 +879,6 @@ class WindowStreamCursor : public EndingCursor {
         Kind kind = Kind::Kernel;
         int slot = -1;  // the column's slot in PartitionStats
         std::int64_t last_i = 0;
-        std::uint64_t last_u = 0;
         // percent_rank
         std::int64_t rank_pos = 0;
         std::int64_t rank_last = 1;
@@ -921,21 +891,20 @@ class WindowStreamCursor : public EndingCursor {
             std::uint64_t bits = 0;
             bool present = false;
             bool miss = false;
-            bool next_diff = false;
         };
         dstd::Deque<Cell> win;
         std::int64_t win_lo = 0;
         std::int64_t win_hi = -1;
         std::int64_t win_count = 0;
         std::int64_t first_missing = -1;
-        steps::FrameSumF64 win_sum;
         steps::FrameSumInt win_isum;
-        double shift = 0.0;
-        double mean = 0.0;
-        double m2 = 0.0;
-        double prev_v = 0.0;
-        std::int64_t apart = 0;
-        std::int64_t last_pos = -1;
+        steps::FrameFold<steps::FrameSum> win_sum;
+        steps::FrameFold<steps::Spread> win_spread;
+        // A running sum (Acc::Fold): its step and whether it had a value.
+        steps::SumI64 run_i;
+        steps::SumU64 run_u;
+        steps::SumF64 run_f;
+        bool run_any = false;
         bool has_best = false;
         std::uint64_t best = 0;
         // first_value and nth_value: the row carried across the cut
@@ -954,14 +923,23 @@ class WindowStreamCursor : public EndingCursor {
     };
 
     // A column suffix_pass adds to the sorted rows, for a frame to the
-    // partition end: the number of runs of unequal values among the rows from
-    // each row on (a variance), or the extreme of the values from each row on.
+    // partition end: the answer of `func` over the values from each row on. In
+    // a range frame the rows with an order value and those without are apart.
     struct Suffix {
         int value;
-        bool apart;
-        bool smallest;
+        dftu_window_func func;
+        bool range;
+
+        bool folds() const {
+            return func != DFTU_WINDOW_FRAME_MIN &&
+                   func != DFTU_WINDOW_FRAME_MAX;
+        }
     };
 
+    static bool is_spread(const WindowSpecInfo& w) {
+        return w.func == DFTU_WINDOW_FRAME_VAR ||
+               w.func == DFTU_WINDOW_FRAME_STD;
+    }
     static bool narrow_int(TypeId t) {
         return t == TypeId::Int8 || t == TypeId::Int16 || t == TypeId::Int32 ||
                t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32;
@@ -977,7 +955,6 @@ class WindowStreamCursor : public EndingCursor {
         bool tie = false;
         bool order = false;  // reads the order value without a context range
         std::int64_t before = 0, after = 0;
-        std::int64_t cells = 0;  // rows behind a row that its state keeps
         double rpre = 0.0, rfol = 0.0;
         dstd::Vector<int> acc_cols;
     };
@@ -998,18 +975,14 @@ class WindowStreamCursor : public EndingCursor {
     // A frame this cursor answers from state carried across the cut. Only the
     // rows ahead of a row are read, so the chunk holds those back. A frame
     // from the partition start never drops the rows behind it, so it keeps
-    // none, and a range frame that starts there would have to drop them all at
-    // the first null order value, in float order: that stays whole.
-    static bool frame_native(const WindowSpecInfo& w, Needs& n, bool exact) {
-        if (w.start && w.range && !exact) return false;
+    // none.
+    static void frame_native(const WindowSpecInfo& w, Needs& n) {
         if (w.range) {
             n.range = true;
             n.rfol = std::max(n.rfol, w.fol);
         } else {
             n.after = std::max(n.after, w.after);
-            n.cells = std::max(n.cells, w.before);
         }
-        return true;
     }
 
     // Whether one function can stream across a cut, and what it needs. Sets
@@ -1067,11 +1040,10 @@ class WindowStreamCursor : public EndingCursor {
                 break;
             }
             case DFTU_WINDOW_RUNNING_SUM:
-                if (vt == TypeId::Int64 || vt == TypeId::Uint64 ||
-                    vt == TypeId::Float64)
+                if (vt == TypeId::Int64 || vt == TypeId::Uint64)
                     s.acc = Acc::Seed;
-                else if (narrow_int(vt))
-                    s.acc = Acc::PostAdd;
+                else if (narrow_int(vt) || vt == TypeId::Float64)
+                    s.acc = Acc::Fold;
                 else
                     return false;
                 n.acc = true;
@@ -1109,6 +1081,8 @@ class WindowStreamCursor : public EndingCursor {
                 const bool is_count = w.func == DFTU_WINDOW_FRAME_COUNT;
                 const bool is_sum = w.func == DFTU_WINDOW_FRAME_SUM;
                 const bool is_mean = w.func == DFTU_WINDOW_FRAME_MEAN;
+                const bool folds =
+                    (is_mean || is_sum) && numeric && cls == NumClass::Float;
                 if (w.to_end) {
                     if (!is_count && !is_sum && !is_mean) {
                         // The best of the rows still ahead of the frame's
@@ -1120,26 +1094,19 @@ class WindowStreamCursor : public EndingCursor {
                             return false;
                     } else if (!is_count && !numeric) {
                         return false;
-                    } else if (is_mean || (is_sum && cls == NumClass::Float)) {
+                    } else if (folds) {
                         if (!stats_ || !stats_->sorted) return false;
-                        // The float sum of the rows with a missing order
-                        // value comes from replay_pass.
-                        if (w.range && w.tail < 0) return false;
                         n.need_sorted = true;
                     }
                     if (!is_count && !is_sum && !is_mean) n.need_sorted = true;
                     if (w.range) n.order = true;
-                    n.cells = std::max(n.cells, w.before);
                     n.need_stats = true;
                     s.kind = Kind::Frame;
                     break;
                 }
                 if (w.whole) {
-                    const bool in_order = is_mean || (is_sum && numeric &&
-                                                      cls == NumClass::Float);
-                    if (in_order) {
-                        if (!numeric || !stats_ || !stats_->sorted)
-                            return false;
+                    if (folds) {
+                        if (!stats_ || !stats_->sorted) return false;
                         n.need_sorted = true;
                     } else if (!is_count &&
                                (!numeric || cls == NumClass::Float)) {
@@ -1149,15 +1116,13 @@ class WindowStreamCursor : public EndingCursor {
                     n.need_stats = true;
                     break;
                 }
-                const bool floating = numeric && cls == NumClass::Float;
-                const bool exact = !is_mean && !(is_sum && floating);
-                if (!exact) {
-                    if (!numeric) return false;
+                const bool is_total = is_sum || is_mean;
+                if (folds) {
                 } else if (w.start) {
-                    if (is_sum ? !any_int(vt) : (!is_count && !numeric)) {
+                    if (is_total ? !any_int(vt) : (!is_count && !numeric)) {
                         // A text min or max up to the row, or to a few rows
                         // after it, carries its best value across the cut.
-                        if (is_sum || w.range || w.value < 0 ||
+                        if (is_total || w.range || w.value < 0 ||
                             !ColumnReader::supports(vt))
                             return false;
                         n.after = std::max(n.after, w.after);
@@ -1165,36 +1130,25 @@ class WindowStreamCursor : public EndingCursor {
                         break;
                     }
                 } else {
-                    if (is_sum && !any_int(vt)) return false;
+                    if (is_total && !any_int(vt)) return false;
                     n.halo = true;
                     frame_reach(w, n);
                     break;
                 }
-                if (!frame_native(w, n, exact)) return false;
+                frame_native(w, n);
                 s.kind = Kind::Frame;
                 break;
             }
             case DFTU_WINDOW_FRAME_VAR:
             case DFTU_WINDOW_FRAME_STD:
-                if (w.whole) {
-                    if (!numeric || !stats_ || !stats_->whole_var) return false;
-                    s.kind = Kind::Whole;
-                    n.need_stats = true;
-                    n.need_sorted = true;
+                if (!numeric) return false;
+                s.kind = w.whole ? Kind::Whole : Kind::Frame;
+                if (!w.whole && !w.to_end) {
+                    frame_native(w, n);
                     break;
                 }
-                if (!numeric) return false;
-                if (w.to_end) {
-                    // Starts from the whole partition's Welford state and
-                    // leaves rows behind it; whether the rows left are all
-                    // equal comes from suffix_pass.
-                    if (!stats_ || !stats_->whole_var) return false;
-                    n.cells = std::max(n.cells, w.before);
-                    n.need_stats = true;
-                } else if (!frame_native(w, n, false)) {
-                    return false;
-                }
-                s.kind = Kind::Frame;
+                if (!stats_ || !stats_->sorted) return false;
+                n.need_stats = true;
                 n.need_sorted = true;
                 break;
             case DFTU_WINDOW_FRAME_QUANTILE:
@@ -1293,16 +1247,32 @@ class WindowStreamCursor : public EndingCursor {
         co_return dstd::Result<void>{};
     }
 
-    // Whether the rows a chunk keeps around a cut would fill a chunk.
+    // Whether the rows a chunk keeps around a cut, and what the frames keep of
+    // theirs, would fill a chunk.
     bool keeps_too_much(const Needs& n, dstd::Span<const Series> cols,
                         std::int64_t rows) const {
         const double row = static_cast<double>(spill::columns_bytes(cols)) /
                            static_cast<double>(std::max<std::int64_t>(rows, 1));
-        const double kept =
+        double kept =
             (static_cast<double>(n.before) + static_cast<double>(n.after)) *
-                row +
-            static_cast<double>(n.cells) *
-                static_cast<double>(sizeof(SpecState::Cell));
+            row;
+        for (const SpecState& s : specs_) {
+            const WindowSpecInfo& w = s.info;
+            if (s.kind != Kind::Frame || w.start) continue;
+            std::size_t cell = sizeof(SpecState::Cell);
+            if (!w.to_end)
+                cell += is_spread(w) ? sizeof(steps::Spread)
+                                     : sizeof(steps::FrameSum);
+            kept += (static_cast<double>(w.before) +
+                     static_cast<double>(w.after) + 1.0) *
+                    static_cast<double>(cell);
+            // An extreme to the partition end keeps the values themselves.
+            if (w.to_end && w.value >= 0)
+                kept += (static_cast<double>(w.before) + 1.0) *
+                        static_cast<double>(spill::columns_bytes(
+                            {&cols[static_cast<std::size_t>(w.value)], 1})) /
+                        static_cast<double>(std::max<std::int64_t>(rows, 1));
+        }
         return kept >
                static_cast<double>(std::max(chunk_bytes_, LARGE_PARTITION_MIN));
     }
@@ -1334,10 +1304,8 @@ class WindowStreamCursor : public EndingCursor {
         why_ = "a whole-partition function without figures";
         for (SpecState& s : specs_) {
             const auto value = static_cast<std::size_t>(s.info.value);
-            const bool var = s.info.func == DFTU_WINDOW_FRAME_VAR ||
-                             s.info.func == DFTU_WINDOW_FRAME_STD;
             if (s.kind == Kind::Whole ||
-                (s.kind == Kind::Frame && (var || s.info.to_end)))
+                (s.kind == Kind::Frame && s.info.to_end))
                 s.slot = stats_->slot_of(value);
             else if (s.kind == Kind::Last)
                 s.slot = stats_->last_slot_of(value);
@@ -1346,6 +1314,11 @@ class WindowStreamCursor : public EndingCursor {
             // A row count to the partition end reads the partition's rows.
             if (s.slot < 0 && !(s.info.to_end && s.info.value < 0)) return;
         }
+        // How many rows a range holds is known only once they are read, when
+        // the rows before them are gone. So a partition larger than a chunk
+        // goes to disk whole.
+        why_ = "a frame by order value within a budget";
+        if (can_spill_ && (n.range || n.order)) return;
         why_ = "a look-around as large as a chunk";
         if (can_spill_ && keeps_too_much(n, cols, rows)) return;
         seq_ = n.need_sorted ||
@@ -1353,14 +1326,16 @@ class WindowStreamCursor : public EndingCursor {
         for (SpecState& s : specs_) {
             const WindowSpecInfo& w = s.info;
             if (s.kind != Kind::Frame || !w.to_end) continue;
-            const bool apart = w.func == DFTU_WINDOW_FRAME_VAR ||
-                               w.func == DFTU_WINDOW_FRAME_STD;
-            if (!apart && w.func != DFTU_WINDOW_FRAME_MIN &&
-                w.func != DFTU_WINDOW_FRAME_MAX)
+            NumClass cls = NumClass::Signed;
+            if (w.func == DFTU_WINDOW_FRAME_COUNT ||
+                ((w.func == DFTU_WINDOW_FRAME_SUM ||
+                  w.func == DFTU_WINDOW_FRAME_MEAN) &&
+                 num_class(cols[static_cast<std::size_t>(w.value)].type(),
+                           cls) &&
+                 cls != NumClass::Float))
                 continue;
             s.ext_at = sch_.size() + suffix_.size();
-            suffix_.push_back(
-                {w.value, apart, w.func == DFTU_WINDOW_FRAME_MIN});
+            suffix_.push_back({w.value, w.func, w.range});
         }
         for (const int c : n.acc_cols) {
             const auto at = static_cast<std::size_t>(c);
@@ -1481,11 +1456,6 @@ class WindowStreamCursor : public EndingCursor {
         auto finished = figures.finish();
         if (!finished) co_return finished.error();
         figures_ = std::move(*finished);
-        if (st.whole_var || !st.tail_specs.empty()) {
-            auto replaying = replay_pass(max_rows);
-            auto replayed = co_await std::move(replaying);
-            if (!replayed) co_return replayed;
-        }
         if (suffix_.empty()) {
             auto reader = body_->reader();
             if (!reader) co_return reader.error();
@@ -1508,134 +1478,14 @@ class WindowStreamCursor : public EndingCursor {
         co_return dstd::Result<void>{};
     }
 
-    // The second pass over the sorted rows, with the figures of the first,
-    // which it writes again with what it adds:
-    //   a variance over a whole partition, or a row frame to its end, starts
-    //   its Welford steps from the shift the first pass ends with, so the
-    //   state of all the rows is only known after it;
-    //   a float sum or mean over a range frame to the partition end slides
-    //   as the kernel does over the rows with an order value, which leave in
-    //   the order they entered, and then adds the rows whose order value is
-    //   missing before the rest of the first ones leave: the sum of the frame
-    //   of those rows is a figure of the partition (tail_sum).
-    coro::CoroTask<dstd::Result<void>> replay_pass(std::int64_t max_rows) {
-        const PartitionStats& st = *stats_;
-        const std::size_t nv = st.value_cols.size();
-        const std::size_t nt = st.tail_specs.size();
-        auto body_opened = body_->reader();
-        if (!body_opened) co_return body_opened.error();
-        auto body = std::move(*body_opened);
-        auto old_opened = figures_->reader();
-        if (!old_opened) co_return old_opened.error();
-        auto old = std::move(*old_opened);
-        FigureWriter out(st, budget_ / share::SMALL);
-        dstd::Deque<PartitionStats::Part> pending;
-        struct Slide {
-            dstd::Deque<SpecState::Cell> win;
-            steps::FrameSumF64 sum;
-            bool tail = false;
-        };
-        dstd::Vector<Slide> slides(nt);
-        PartitionStats::Part cur;
-        bool open = false;
-        dstd::String cur_key;
-        dstd::Optional<dstd::Error> close_error;
-        const auto close = [&]() {
-            for (std::size_t t = 0; t < nt; ++t) {
-                Slide& sl = slides[t];
-                if (!sl.tail) continue;
-                while (!sl.win.empty()) {
-                    const SpecState::Cell c = sl.win.front();
-                    sl.win.pop_front();
-                    if (c.present) sl.sum.leave(c.v);
-                }
-                cur.tail_sum[t] = sl.sum.sum;
-            }
-            auto added = out.add(cur, cur.last);
-            if (!added && !close_error) close_error = added.error();
-        };
-        for (;;) {
-            auto task = body->next(max_rows);
-            auto m = co_await std::move(task).or_fail();
-            if (!m) break;
-            const dstd::Vector<Series> pk =
-                key_columns(m->columns, st.part_cols);
-            const PartitionStats::Cells cells = st.cells_of(*m);
-            dstd::Vector<double> ov;
-            dstd::Vector<char> miss;
-            if (nt > 0) order_values(m->columns[st.order_col], ov, miss);
-            KeyRefusal refusal;
-            for (std::int64_t r = 0; r < m->rows; ++r) {
-                dstd::String key = row_key(pk, r, refusal);
-                if (!open || key != cur_key) {
-                    if (open) close();
-                    while (pending.empty()) {
-                        auto old_task = old->next(1 << 20);
-                        auto f = co_await std::move(old_task).or_fail();
-                        if (!f)
-                            dstd::fatal(
-                                "window: the figures end before the rows do");
-                        decode_figures(*f, pending);
-                    }
-                    cur = std::move(pending.front());
-                    pending.pop_front();
-                    cur_key = std::move(key);
-                    open = true;
-                    for (std::size_t t = 0; t < nt; ++t) {
-                        slides[t] = Slide{};
-                        slides[t].sum = cur.cols[st.tail_specs[t].slot].nm_fsum;
-                    }
-                }
-                const auto z = static_cast<std::size_t>(r);
-                if (st.whole_var) {
-                    for (std::size_t j = 0; j < nv; ++j) {
-                        if (!cells.numeric[j] || !cells.cells[j].ok[z])
-                            continue;
-                        const double x =
-                            cell_double(cells.cls[j], cells.cells[j].bits[z]);
-                        PartitionStats::Col& c = cur.cols[j];
-                        if (c.wn > 0 && x != c.wprev) ++c.wapart;
-                        c.wprev = x;
-                        const double y = x - c.shift;
-                        const double d = y - c.wmean;
-                        c.wmean += d / static_cast<double>(c.wn + 1);
-                        c.wm2 += d * (y - c.wmean);
-                        ++c.wn;
-                    }
-                }
-                for (std::size_t t = 0; t < nt; ++t) {
-                    const PartitionStats::Tail& ts = st.tail_specs[t];
-                    Slide& sl = slides[t];
-                    SpecState::Cell c;
-                    c.present =
-                        cells.numeric[ts.slot] && cells.cells[ts.slot].ok[z];
-                    if (c.present)
-                        c.v = cell_double(cells.cls[ts.slot],
-                                          cells.cells[ts.slot].bits[z]);
-                    if (miss[z]) {
-                        sl.tail = true;
-                        if (c.present) sl.sum.enter(c.v);
-                        continue;
-                    }
-                    c.ov = ov[z];
-                    sl.win.push_back(c);
-                    const double lo_val = c.ov - ts.pre;
-                    while (!sl.win.empty() && sl.win.front().ov < lo_val) {
-                        const SpecState::Cell f = sl.win.front();
-                        sl.win.pop_front();
-                        if (f.present) sl.sum.leave(f.v);
-                    }
-                }
-            }
-            if (refusal.refused()) co_return refusal.error();
-            if (close_error) co_return *close_error;
-        }
-        if (open) close();
-        if (close_error) co_return *close_error;
-        auto finished = out.finish();
-        if (!finished) co_return finished.error();
-        figures_ = std::move(*finished);
-        co_return dstd::Result<void>{};
+    template <class Sum>
+    static double sum_answer(dftu_window_func func, const Sum& s,
+                             std::int64_t count) {
+        return func == DFTU_WINDOW_FRAME_MEAN ? s.mean(count) : s.total();
+    }
+    static double spread_answer(dftu_window_func func, const steps::Spread& s) {
+        return func == DFTU_WINDOW_FRAME_STD ? std::sqrt(s.variance())
+                                             : s.variance();
     }
 
     // The columns of `suffix_`, from the sorted rows read backwards: for each
@@ -1643,14 +1493,15 @@ class WindowStreamCursor : public EndingCursor {
     // written in the morsels of the rows, last first, and read back from the
     // end, so they arrive with the rows. For a min or max, the best value
     // among the present rows from the row on, an equal value that comes later
-    // winning as in the window kernel; for a variance, the number of places
-    // where one present value differs from the next present one.
+    // winning as in the window kernel; for a sum, a mean or a variance, the
+    // state that steps::FrameFold keeps of those rows, as the answer.
     coro::CoroTask<dstd::Result<void>> suffix_pass(std::int64_t max_rows) {
         struct Back {
-            Series best;        // one row: the best of the rows after
+            Series best;  // one row: the best of the rows after
             bool have = false;
-            double prev = 0.0;  // the nearest present value after
-            std::int64_t runs = 0;
+            steps::FrameSum sum;
+            steps::Spread spread;
+            std::int64_t count = 0;
         };
         struct Work {
             NumCells cells;
@@ -1659,6 +1510,7 @@ class WindowStreamCursor : public EndingCursor {
             dstd::Optional<ColumnReader> carried_view;
             Series carried;
             dstd::Vector<std::int64_t> out;
+            dstd::Vector<double> answer;
             std::int64_t best = -1;  // the row of the best, -1 the carried
         };
         suffix_spool_ = dstd::make_unique<spill::Spool>(budget_ / share::SPOOL);
@@ -1669,6 +1521,10 @@ class WindowStreamCursor : public EndingCursor {
         auto rev = std::move(*rev_opened);
         dstd::String cur_key;
         bool open = false;
+        bool after_missing = false;  // the row after has no order value
+        const bool by_order =
+            std::any_of(suffix_.begin(), suffix_.end(),
+                        [](const Suffix& x) { return x.range; });
         for (;;) {
             auto task = rev->next(max_rows);
             auto m = co_await std::move(task).or_fail();
@@ -1681,24 +1537,31 @@ class WindowStreamCursor : public EndingCursor {
                 const Series& col =
                     m->columns[static_cast<std::size_t>(suffix_[j].value)];
                 Work& wk = work[j];
-                wk.out.assign(rows, -1);
-                if (suffix_[j].apart) {
+                if (suffix_[j].folds()) {
+                    wk.answer.assign(rows, 0.0);
                     num_class(col.type(), wk.cls);
                     wk.cells = read_cells(col);
                 } else {
+                    wk.out.assign(rows, -1);
                     wk.view.emplace(col);
                     wk.carried = back[j].have ? back[j].best.share()
                                               : col.take(null_row);
                     wk.carried_view.emplace(wk.carried);
                 }
             }
+            dstd::Vector<double> ov;
+            dstd::Vector<char> miss;
+            if (by_order) order_values(m->columns[order_.front()], ov, miss);
             for (std::int64_t i = m->rows - 1; i >= 0; --i) {
                 dstd::String key = row_key(pk, i, refusal);
+                if (by_order) {
+                    const bool missing = miss[static_cast<std::size_t>(i)] != 0;
+                    if (std::exchange(after_missing, missing) && !missing)
+                        for (std::size_t j = 0; j < suffix_.size(); ++j)
+                            if (suffix_[j].range) back[j] = Back{};
+                }
                 if (!open || key != cur_key) {
-                    for (Back& b : back) {
-                        b.have = false;
-                        b.runs = 0;
-                    }
+                    for (Back& b : back) b = Back{};
                     for (Work& wk : work) wk.best = -1;
                     cur_key = std::move(key);
                     open = true;
@@ -1707,26 +1570,37 @@ class WindowStreamCursor : public EndingCursor {
                 for (std::size_t j = 0; j < suffix_.size(); ++j) {
                     Back& b = back[j];
                     Work& wk = work[j];
-                    if (suffix_[j].apart) {
-                        if (wk.cells.ok[z]) {
-                            const double x =
-                                cell_double(wk.cls, wk.cells.bits[z]);
-                            if (b.have && x != b.prev) ++b.runs;
-                            b.prev = x;
-                            b.have = true;
+                    if (suffix_[j].folds()) {
+                        const bool ok = wk.cells.ok[z] != 0;
+                        const double x =
+                            ok ? cell_double(wk.cls, wk.cells.bits[z]) : 0.0;
+                        b.count += ok;
+                        switch (suffix_[j].func) {
+                            case DFTU_WINDOW_FRAME_VAR:
+                            case DFTU_WINDOW_FRAME_STD:
+                                if (ok) b.spread.add(x);
+                                if (b.count > 1)
+                                    wk.answer[z] = spread_answer(
+                                        suffix_[j].func, b.spread);
+                                break;
+                            default:
+                                if (ok) b.sum.add(x);
+                                if (b.count > 0)
+                                    wk.answer[z] = sum_answer(suffix_[j].func,
+                                                              b.sum, b.count);
+                                break;
                         }
-                        wk.out[z] = b.runs;
                         continue;
                     }
                     const Series& col =
                         m->columns[static_cast<std::size_t>(suffix_[j].value)];
                     if (!col.is_null(i)) {
-                        const int c =
-                            !b.have ? 0
-                            : wk.best >= 0
-                                ? wk.view->compare(i, wk.best)
-                                : wk.view->compare(i, *wk.carried_view, 0);
-                        if (!b.have || (suffix_[j].smallest ? c < 0 : c > 0)) {
+                        const bool here = wk.best >= 0;
+                        if (!b.have ||
+                            steps::beats(
+                                *wk.view, i, here ? *wk.view : *wk.carried_view,
+                                here ? wk.best : 0,
+                                suffix_[j].func == DFTU_WINDOW_FRAME_MIN)) {
                             wk.best = i;
                             b.have = true;
                         }
@@ -1740,8 +1614,8 @@ class WindowStreamCursor : public EndingCursor {
                 const Series& col =
                     m->columns[static_cast<std::size_t>(suffix_[j].value)];
                 Work& wk = work[j];
-                if (suffix_[j].apart) {
-                    cols.push_back(Series::flat_i64(wk.out.data(), m->rows));
+                if (suffix_[j].folds()) {
+                    cols.push_back(Series::flat_f64(wk.answer.data(), m->rows));
                     continue;
                 }
                 const Series* const pair[] = {&wk.carried, &col};
@@ -1762,8 +1636,19 @@ class WindowStreamCursor : public EndingCursor {
     }
 
     std::uint64_t held_and_spooled_bytes() const noexcept {
-        return held_bytes_ + (body_ ? body_->memory_bytes() : 0) +
+        return held_bytes_ + carried_bytes() +
+               (body_ ? body_->memory_bytes() : 0) +
                (suffix_spool_ ? suffix_spool_->memory_bytes() : 0);
+    }
+    // What the frames keep of the rows that left, and the context rows.
+    std::uint64_t carried_bytes() const noexcept {
+        std::uint64_t bytes = spill::columns_bytes(ctx_);
+        for (const SpecState& s : specs_) {
+            bytes += s.win.size() * sizeof(SpecState::Cell) +
+                     s.win_sum.bytes() + s.win_spread.bytes();
+            if (s.have_hist) bytes += spill::columns_bytes({&s.hist, 1});
+        }
+        return bytes;
     }
     // Every row is read, so what gave them goes. The held rows leave with the
     // output, so none is on offer.
@@ -1772,7 +1657,7 @@ class WindowStreamCursor : public EndingCursor {
         in_.reset();
         body_.reset();
         suffix_spool_.reset();
-        gov_.spilled(held_bytes_, 0);
+        gov_.spilled(held_and_spooled_bytes(), 0);
     }
 
     // The held rows of a partition large enough for SpilledPartition.
@@ -1848,7 +1733,7 @@ class WindowStreamCursor : public EndingCursor {
         while (static_cast<std::int64_t>(figs_buf_.size()) < n) {
             auto task = figures_reader_->next(1 << 20);
             auto m = co_await std::move(task).or_fail();
-            if (!m) dstd::fatal("window: the figures end before the rows do");
+            if (!m) co_return missing_figures();
             decode_figures(*m);
         }
         co_return dstd::Result<void>{};
@@ -1991,22 +1876,17 @@ class WindowStreamCursor : public EndingCursor {
         TypeId out_type = TypeId::Int64;
         NumClass out_cls = NumClass::Signed;
         const bool is_mean = w.func == DFTU_WINDOW_FRAME_MEAN;
-        const bool var_fn =
-            w.func == DFTU_WINDOW_FRAME_VAR || w.func == DFTU_WINDOW_FRAME_STD;
-        if (var_fn) {
+        if (is_spread(w)) {
             for (std::size_t r = 0; r < ue; ++r) {
-                const PartitionStats::Col& c =
-                    row.part_of[r]->cols[static_cast<std::size_t>(s.slot)];
-                if (c.wn < 2 || c.wn < w.min_count) {
+                const steps::Spread& all =
+                    row.part_of[r]
+                        ->cols[static_cast<std::size_t>(s.slot)]
+                        .spread;
+                if (all.n < 2 || all.n < w.min_count) {
                     okv[r] = 0;
                     continue;
                 }
-                const double var =
-                    c.wapart == 0
-                        ? 0.0
-                        : std::max(c.wm2, 0.0) / static_cast<double>(c.wn - 1);
-                bits[r] = std::bit_cast<std::uint64_t>(
-                    w.func == DFTU_WINDOW_FRAME_STD ? std::sqrt(var) : var);
+                bits[r] = dstd::double_bits(spread_answer(w.func, all));
             }
             put(res, w,
                 make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
@@ -2026,8 +1906,11 @@ class WindowStreamCursor : public EndingCursor {
                 continue;
             }
             if (as_double) {
-                bits[r] = std::bit_cast<std::uint64_t>(
-                    is_mean ? c.fsum.mean(c.nonnull) : c.fsum.sum);
+                bits[r] = dstd::double_bits(
+                    cls == NumClass::Float
+                        ? sum_answer(w.func, c.fsum, c.nonnull)
+                        : rounded_mean(c.sum.sum,
+                                       static_cast<std::uint64_t>(c.nonnull)));
             } else if (w.func == DFTU_WINDOW_FRAME_SUM) {
                 if (cls == NumClass::Unsigned ? !c.sum.fits_u64()
                                               : !c.sum.fits_i64())
@@ -2124,6 +2007,7 @@ class WindowStreamCursor : public EndingCursor {
             if (continuing) seq_parts_.push_back(std::move(carry_part_));
             for (std::size_t z = 0; z < ue; ++z) {
                 if (new_part[z]) {
+                    if (figs_buf_.empty()) return missing_figures();
                     seq_parts_.push_back(std::move(figs_buf_.front()));
                     figs_buf_.pop_front();
                 }
@@ -2133,7 +2017,6 @@ class WindowStreamCursor : public EndingCursor {
             carry_part_.rows = tail.rows;
             carry_part_.nm_rows = tail.nm_rows;
             carry_part_.cols = tail.cols;
-            carry_part_.tail_sum = tail.tail_sum;
             carry_part_.last.clear();
             for (const Series& l : tail.last)
                 carry_part_.last.push_back(l.share());
@@ -2142,6 +2025,7 @@ class WindowStreamCursor : public EndingCursor {
             for (std::int64_t r = 0; r < n; ++r) {
                 const auto z = static_cast<std::size_t>(r);
                 if (r == 0 || new_part[z]) cur = stats_->find(key(r));
+                if (cur == nullptr) return missing_figures();
                 part_of[z] = cur;
             }
         }
@@ -2224,10 +2108,9 @@ class WindowStreamCursor : public EndingCursor {
     }
 
     // A frame answered by the kernel's own steps, from the state of the rows
-    // that entered it before the cut. Rows enter at the front of the frame and
-    // leave at the back in the order the kernel does it, so a float sum, a
-    // mean and a variance give the same bits. A frame from the partition start
-    // never drops a row, so it keeps none of them.
+    // that entered it before the cut, so a sum, a mean or a variance of doubles
+    // gives the same bits. A frame from the partition start never drops a row,
+    // so it keeps none of them.
     dstd::Result<void> native_frame(SpecState& s, dstd::Span<const Series> cols,
                                     DataFrame& res, std::size_t emit,
                                     const RowInfo& row,
@@ -2248,31 +2131,33 @@ class WindowStreamCursor : public EndingCursor {
                     vcol.is_null(static_cast<std::int64_t>(i)) ? 0 : 1;
         }
         const bool count_fn = w.func == DFTU_WINDOW_FRAME_COUNT;
-        const bool var_fn =
-            w.func == DFTU_WINDOW_FRAME_VAR || w.func == DFTU_WINDOW_FRAME_STD;
+        const bool var_fn = is_spread(w);
         const bool mean_fn = w.func == DFTU_WINDOW_FRAME_MEAN;
-        const bool sum_fn = w.func == DFTU_WINDOW_FRAME_SUM;
-        const bool float_acc = mean_fn || (sum_fn && cls == NumClass::Float);
+        const bool sum_fn = mean_fn || w.func == DFTU_WINDOW_FRAME_SUM;
+        const bool float_acc = sum_fn && cls == NumClass::Float;
         const bool smallest = w.func == DFTU_WINDOW_FRAME_MIN;
         const bool extreme_fn = smallest || w.func == DFTU_WINDOW_FRAME_MAX;
         const bool keep = !w.start;
-        const auto order_of = [&](std::uint64_t a, std::uint64_t b) {
+        const auto beats = [&](std::uint64_t a, std::uint64_t b) {
             switch (cls) {
                 case NumClass::Signed: {
                     const auto x = static_cast<std::int64_t>(a);
                     const auto y = static_cast<std::int64_t>(b);
-                    return x < y ? -1 : (x > y ? 1 : 0);
+                    return smallest ? x < y : x > y;
                 }
                 case NumClass::Unsigned:
-                    return a < b ? -1 : (a > b ? 1 : 0);
+                    return smallest ? a < b : a > b;
                 case NumClass::Float:
                     break;
             }
-            return compare_doubles(dstd::bits_double(a), dstd::bits_double(b));
+            return steps::beats(dstd::bits_double(a), dstd::bits_double(b),
+                                smallest);
         };
         const bool suffix = w.to_end && extreme_fn;
-        NumCells apart_cells;
-        if (var_fn && w.to_end) apart_cells = read_cells(cols[s.ext_at]);
+        // The answer of the rows from each row to the partition end.
+        const bool to_end_fold = w.to_end && (float_acc || var_fn);
+        NumCells rest;
+        if (to_end_fold) rest = read_cells(cols[s.ext_at]);
         Series hist;
         std::int64_t hist_size = 0;
         dstd::Vector<std::int64_t> src;
@@ -2288,41 +2173,25 @@ class WindowStreamCursor : public EndingCursor {
             SpecState::Cell c;
             c.present = cells.ok[i] != 0;
             c.bits = cells.bits[i];
-            if (c.present && (float_acc || var_fn))
+            if (to_end_fold)
+                c.v = dstd::bits_double(rest.bits[i]);
+            else if (c.present && (float_acc || var_fn))
                 c.v = cell_double(cls, c.bits);
-            if (var_fn && w.to_end) c.bits = apart_cells.bits[i];
             if (w.range) {
                 c.ov = row.ov[i];
                 c.miss = row.miss[i] != 0;
             }
             return c;
         };
-        const auto enter = [&](std::int64_t q, const SpecState::Cell& c) {
+        const auto enter = [&](const SpecState::Cell& c) {
             if (c.present) {
-                if (var_fn) {
-                    if (s.win_count > 0 && c.v != s.prev_v) {
-                        ++s.apart;
-                        if (keep)
-                            s.win[static_cast<std::size_t>(s.last_pos -
-                                                           s.win_lo)]
-                                .next_diff = true;
-                    }
-                    s.prev_v = c.v;
-                    s.last_pos = q;
-                    const double x = c.v - s.shift;
-                    const double d = x - s.mean;
-                    s.mean += d / static_cast<double>(s.win_count + 1);
-                    s.m2 += d * (x - s.mean);
-                } else if (float_acc) {
-                    s.win_sum.enter(c.v);
-                } else if (sum_fn) {
+                if (sum_fn && !float_acc) {
                     if (cls == NumClass::Unsigned)
                         s.win_isum.enter_u(c.bits);
                     else
                         s.win_isum.enter_i(static_cast<std::int64_t>(c.bits));
                 } else if (extreme_fn) {
-                    const int o = s.has_best ? order_of(c.bits, s.best) : 0;
-                    if (!s.has_best || (smallest ? o <= 0 : o >= 0)) {
+                    if (!s.has_best || !beats(s.best, c.bits)) {
                         s.best = c.bits;
                         s.has_best = true;
                     }
@@ -2336,25 +2205,11 @@ class WindowStreamCursor : public EndingCursor {
             s.win.pop_front();
             if (!c.present) return;
             --s.win_count;
-            if (var_fn) {
-                if (s.win_count == 0) {
-                    s.mean = 0.0;
-                    s.m2 = 0.0;
-                } else {
-                    const double x = c.v - s.shift;
-                    const double d = x - s.mean;
-                    s.mean -= d / static_cast<double>(s.win_count);
-                    s.m2 -= d * (x - s.mean);
-                }
-                if (c.next_diff) --s.apart;
-            } else if (float_acc) {
-                s.win_sum.leave(c.v);
-            } else if (sum_fn) {
-                if (cls == NumClass::Unsigned)
-                    s.win_isum.leave_u(c.bits);
-                else
-                    s.win_isum.leave_i(static_cast<std::int64_t>(c.bits));
-            }
+            if (!sum_fn || float_acc) return;
+            if (cls == NumClass::Unsigned)
+                s.win_isum.leave_u(c.bits);
+            else
+                s.win_isum.leave_i(static_cast<std::int64_t>(c.bits));
         };
 
         dstd::Vector<std::uint64_t> bits(emit, 0);
@@ -2367,21 +2222,13 @@ class WindowStreamCursor : public EndingCursor {
                 s.win_hi = -1;
                 s.win_count = 0;
                 s.first_missing = -1;
-                s.win_sum = steps::FrameSumF64{};
+                s.win_sum = steps::FrameFold<steps::FrameSum>(w.start);
+                s.win_spread = steps::FrameFold<steps::Spread>(w.start);
                 s.win_isum = steps::FrameSumInt{};
-                s.mean = 0.0;
-                s.m2 = 0.0;
-                s.apart = 0;
-                s.last_pos = -1;
                 s.has_best = false;
-                if (var_fn)
-                    s.shift = row.part_of[r]
-                                  ->cols[static_cast<std::size_t>(s.slot)]
-                                  .shift;
                 if (w.to_end) {
                     // Every row of the partition (of a range frame, every row
-                    // with an order value) is in the frame of its first row,
-                    // entered in the window's order.
+                    // with an order value) is in the frame of its first row.
                     const PartitionStats::Part& p = *row.part_of[r];
                     const std::int64_t in_frame = w.range ? p.nm_rows : p.rows;
                     if (s.slot >= 0) {
@@ -2389,11 +2236,6 @@ class WindowStreamCursor : public EndingCursor {
                             p.cols[static_cast<std::size_t>(s.slot)];
                         s.win_count = w.range ? c.nm_nonnull : c.nonnull;
                         s.win_isum = w.range ? c.nm_sum : c.sum;
-                        s.win_sum = w.range ? c.nm_fsum : c.fsum;
-                        if (var_fn) {
-                            s.mean = c.wmean;
-                            s.m2 = c.wm2;
-                        }
                     } else {
                         s.win_count = in_frame;
                     }
@@ -2410,21 +2252,17 @@ class WindowStreamCursor : public EndingCursor {
             std::int64_t hi = 0;
             if (w.to_end && w.range && row.miss[r]) {
                 // The rows whose order value is missing are peers of each
-                // other: the frame of each is those rows, all entered at the
-                // first of them, after which the rest of the rows with an
-                // order value leave.
+                // other: the frame of each is those rows.
                 if (s.first_missing < 0) {
                     const PartitionStats::Part& p = *row.part_of[r];
                     s.first_missing = p.nm_rows;
                     s.win.clear();
+                    s.win.push_back(cell_at(r));
                     if (s.slot >= 0) {
                         const PartitionStats::Col& c =
                             p.cols[static_cast<std::size_t>(s.slot)];
                         s.win_count = c.nonnull - c.nm_nonnull;
                         s.win_isum.sum = c.sum.sum - c.nm_sum.sum;
-                        if (w.tail >= 0)
-                            s.win_sum.sum =
-                                p.tail_sum[static_cast<std::size_t>(w.tail)];
                     } else {
                         s.win_count = p.rows - p.nm_rows;
                     }
@@ -2477,36 +2315,39 @@ class WindowStreamCursor : public EndingCursor {
                     ++hi;
             }
             for (std::int64_t q = s.win_hi + 1; q <= hi; ++q)
-                enter(q, cell_at(at(q)));
+                enter(cell_at(at(q)));
             if (keep)
                 for (std::int64_t q = s.win_lo; q < lo; ++q) leave();
             s.win_lo = lo;
             s.win_hi = hi;
 
             const std::int64_t cnt = s.win_count;
+            // A fold reads each row once, so it takes this step in each row.
+            const auto read = [&](auto& to, std::int64_t q) {
+                const SpecState::Cell c =
+                    keep ? s.win[static_cast<std::size_t>(q - lo)]
+                         : cell_at(at(q));
+                if (c.present) to.add(c.v);
+            };
+            double folded = 0.0;
+            if (to_end_fold)
+                folded = s.win.front().v;
+            else if (var_fn)
+                folded = spread_answer(w.func, s.win_spread.move(lo, hi, read));
+            else if (float_acc)
+                folded = sum_answer(w.func, s.win_sum.move(lo, hi, read), cnt);
+
             if (count_fn) {
                 bits[r] = static_cast<std::uint64_t>(cnt);
-            } else if (var_fn) {
-                if (cnt < 2 || cnt < w.min_count) {
-                    okv[r] = 0;
-                } else {
-                    const bool constant =
-                        w.to_end ? s.win.front().bits == 0 : s.apart == 0;
-                    const double var = constant
-                                           ? 0.0
-                                           : std::max(s.m2, 0.0) /
-                                                 static_cast<double>(cnt - 1);
-                    bits[r] = dstd::double_bits(
-                        w.func == DFTU_WINDOW_FRAME_STD ? std::sqrt(var) : var);
-                }
-            } else if (cnt == 0 || cnt < w.min_count) {
+            } else if (cnt < (var_fn ? 2 : 1) || cnt < w.min_count) {
                 okv[r] = 0;
             } else if (suffix) {
                 src[r] = hist_size + ri - std::min(w.before, local);
+            } else if (var_fn || float_acc) {
+                bits[r] = dstd::double_bits(folded);
             } else if (mean_fn) {
-                bits[r] = dstd::double_bits(s.win_sum.mean(cnt));
-            } else if (float_acc) {
-                bits[r] = dstd::double_bits(s.win_sum.sum);
+                bits[r] = dstd::double_bits(rounded_mean(
+                    s.win_isum.sum, static_cast<std::uint64_t>(cnt)));
             } else if (sum_fn) {
                 if (cls == NumClass::Unsigned ? !s.win_isum.fits_u64()
                                               : !s.win_isum.fits_i64())
@@ -2539,7 +2380,7 @@ class WindowStreamCursor : public EndingCursor {
         if (count_fn)
             put(res, w,
                 make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
-        else if (var_fn || float_acc)
+        else if (var_fn || float_acc || mean_fn)
             put(res, w,
                 make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
         else if (sum_fn)
@@ -2595,10 +2436,9 @@ class WindowStreamCursor : public EndingCursor {
                 const std::int64_t at = ri + (hi - local);
                 if (vcol.is_null(at)) continue;
                 ++count;
-                const int c = !have       ? 0
-                              : best >= 0 ? view.compare(at, best)
-                                          : view.compare(at, carried_view, 0);
-                if (!have || (smallest ? c <= 0 : c >= 0)) {
+                if (!have || !steps::beats(best >= 0 ? view : carried_view,
+                                           std::max<std::int64_t>(best, 0),
+                                           view, at, smallest)) {
                     best = at;
                     have = true;
                 }
@@ -2683,6 +2523,63 @@ class WindowStreamCursor : public EndingCursor {
         return {};
     }
 
+    // A running sum across the cut: the first `run` rows of `out` are summed on
+    // from the state of the rows before them, and the state is then that of the
+    // partition of the last row, which begins at `start`.
+    static void fold_on(SpecState& s, const Series& value, std::int64_t run,
+                        std::int64_t start, Series& out,
+                        WindowOverflow& overflow) {
+        const ColumnReader v(value);
+        switch (v.kind()) {
+            case ColumnReader::Kind::Float:
+                fold_on(s.run_f, s.run_any, v, run, start, out,
+                        [&](std::int64_t i) { return v.get_double(i); });
+                break;
+            case ColumnReader::Kind::Unsigned:
+                fold_on(s.run_u, s.run_any, v, run, start, out,
+                        [&](std::int64_t i) { return v.get_uint(i); });
+                if (s.run_u.overflowed) overflow.set("RUNNING_SUM", "uint64");
+                break;
+            default:
+                fold_on(s.run_i, s.run_any, v, run, start, out,
+                        [&](std::int64_t i) { return v.get_int(i); });
+                if (s.run_i.overflowed) overflow.set("RUNNING_SUM", "int64");
+                break;
+        }
+    }
+    template <class Step, class Get>
+    static void fold_on(Step& step, bool& any, const ColumnReader& v,
+                        std::int64_t run, std::int64_t start, Series& out,
+                        Get get) {
+        const std::int64_t n = out.length();
+        const auto feed = [&](std::int64_t i) {
+            if (v.is_null(i)) return;
+            step.add(get(i));
+            any = true;
+        };
+        if (run > 0) {
+            using T = decltype(steps::value_of(step));
+            dstd::Vector<T> rows(out.data<T>(), out.data<T>() + n);
+            dstd::Vector<std::uint8_t> valid =
+                ops::valid_bits(static_cast<std::size_t>(n));
+            for (std::int64_t i = run; i < n; ++i)
+                if (out.is_null(i))
+                    ops::set_null(valid, static_cast<std::size_t>(i));
+            for (std::int64_t i = 0; i < run; ++i) {
+                feed(i);
+                if (any)
+                    rows[static_cast<std::size_t>(i)] = steps::value_of(step);
+                else
+                    ops::set_null(valid, static_cast<std::size_t>(i));
+            }
+            out = Series::flat(out.type(), rows.data(), n, valid.data());
+        }
+        if (run == n) return;
+        step = Step{};
+        any = false;
+        for (std::int64_t i = start; i < n; ++i) feed(i);
+    }
+
     // The state after a chunk: the rows of the continuing partition are
     // corrected for the rows before the cut, then the context for the next
     // chunk is taken. `cols` are the chunk's rows, `fcols` the kernel input
@@ -2720,6 +2617,17 @@ class WindowStreamCursor : public EndingCursor {
             }
         }
         const std::int64_t shift = e_ - k_same;
+        // Where the partition of the last row starts.
+        const dstd::String new_last = key(emit - 1);
+        std::int64_t start = 0;
+        if (key(0) != new_last) {
+            std::int64_t lo = 0, hi = emit - 1;
+            while (hi - lo > 1) {
+                const std::int64_t mid = lo + (hi - lo) / 2;
+                (key(mid) == new_last ? hi : lo) = mid;
+            }
+            start = hi;
+        }
 
         for (SpecState& s : specs_) {
             Series& col = res.columns[result_index(s.info)];
@@ -2737,31 +2645,13 @@ class WindowStreamCursor : public EndingCursor {
                     col = patched(col, run, [&](std::int64_t v) {
                         return v - 1 + s.last_i;
                     });
-                } else if (s.acc == Acc::PostAdd) {
-                    if (col.type() == TypeId::Uint64)
-                        col = patched(col, run, [&](std::uint64_t v) {
-                            steps::SumU64 sum{s.last_u};
-                            sum.add(v);
-                            if (sum.overflowed)
-                                overflow.set("RUNNING_SUM", "uint64");
-                            return sum.acc;
-                        });
-                    else
-                        col = patched(col, run, [&](std::int64_t v) {
-                            steps::SumI64 sum{s.last_i};
-                            sum.add(v);
-                            if (sum.overflowed)
-                                overflow.set("RUNNING_SUM", "int64");
-                            return sum.acc;
-                        });
                 }
             }
-            if (is_rank || is_dense || s.acc == Acc::PostAdd) {
-                if (col.type() == TypeId::Uint64)
-                    s.last_u = col.data<std::uint64_t>()[emit - 1];
-                else
-                    s.last_i = col.data<std::int64_t>()[emit - 1];
-            }
+            if (is_rank || is_dense)
+                s.last_i = col.data<std::int64_t>()[emit - 1];
+            if (s.acc == Acc::Fold)
+                fold_on(s, cols[static_cast<std::size_t>(s.info.value)], run,
+                        start, col, overflow);
         }
 
         if (overflow.hit()) return overflow.error();
@@ -2786,7 +2676,7 @@ class WindowStreamCursor : public EndingCursor {
                         acc = &s;
                 if (!acc)
                     ctx_.push_back(cols[c].take(last_row).materialize());
-                else if (acc->acc == Acc::PostAdd)
+                else if (acc->acc == Acc::Fold)
                     ctx_.push_back(cols[c].take(null_row).materialize());
                 else
                     ctx_.push_back(res.columns[result_index(acc->info)]
@@ -2801,16 +2691,6 @@ class WindowStreamCursor : public EndingCursor {
             keep_tail(fcols, total, std::min(before_, total));
         }
 
-        const dstd::String new_last = key(emit - 1);
-        std::int64_t start = 0;
-        if (key(0) != new_last) {
-            std::int64_t lo = 0, hi = emit - 1;
-            while (hi - lo > 1) {
-                const std::int64_t mid = lo + (hi - lo) / 2;
-                (key(mid) == new_last ? hi : lo) = mid;
-            }
-            start = hi;
-        }
         e_ = (start == 0 && continuing) ? e_ + emit : emit - start;
         last_key_ = new_last;
         return {};

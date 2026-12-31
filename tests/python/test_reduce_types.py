@@ -126,3 +126,37 @@ def test_a_bitwise_reduction_of_a_temporal_selection_refuses_as_flat_does():
     for column in (ts, picked):
         with pytest.raises(TypeError, match="integer or a bool"):
             column.bitwise_or()
+
+
+def test_the_mode_of_a_text_or_bool_column_is_a_value_of_it():
+    pa = pytest.importorskip("pyarrow")
+    text = ["a", "b", None, "b"]
+    kinds = [
+        pa.array(text),
+        pa.array(text, pa.large_string()),
+        pa.array(text).dictionary_encode(),
+        pa.chunked_array([text[:2], text[2:]]),
+    ]
+    for column in kinds:
+        assert DataFrame.from_arrow(pa.table({"v": column}))["v"].mode().to_list() == ["b"]
+    flags = DataFrame({"v": [True, None, False, True]})["v"].mode()
+    assert flags.to_list() == [True]
+
+
+def test_the_mode_of_no_value_is_empty():
+    pa = pytest.importorskip("pyarrow")
+    for column in (
+        pa.array([None, None], pa.string()),
+        pa.array([None], pa.int64()),
+        pa.array([], pa.float64()),
+        pa.array([float("nan")]),
+        pa.array([None], pa.bool_()),
+    ):
+        mode = DataFrame.from_arrow(pa.table({"v": column}))["v"].mode()
+        assert mode.to_list() == []
+        assert mode.to_arrow().type == column.type
+
+
+def test_the_mode_of_a_list_column_is_refused():
+    with pytest.raises(TypeError, match="mode.*list"):
+        DataFrame({"v": [[1], [1]]})["v"].mode()

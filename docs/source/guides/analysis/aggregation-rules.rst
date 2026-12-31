@@ -82,6 +82,7 @@ The trace aggregate has only this text form.
 A ``DataFrame`` group-by can return a list column instead.
 In Python, use ``col("x").set_union(typed=True)``.
 In C++, use ``agg_set_union(value, out, true)``.
+A set, a distinct count, ``sample`` and ``approx_topk`` hold ``0.0`` and ``-0.0`` as one value, shown as ``0.0``, and every NaN as one value.
 The list holds the distinct non-null values in their own type, in ascending order.
 So ``10`` comes after ``9``.
 The types are:

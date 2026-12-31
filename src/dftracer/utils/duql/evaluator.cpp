@@ -1762,6 +1762,23 @@ OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v,
 struct OnDemandRecord {
     const OnDemandEvent& event;
     bool args_fallback;
+    // The field read last and its value, never a container: conditions on one
+    // field in a row, such as a range, look it up once.
+    mutable dstd::StringView last_path = {};
+    mutable OdLeaf last = {};
+
+    bool same_as_last(dstd::StringView path) const {
+        return !last_path.empty() && last_path == path && !event.broken;
+    }
+
+    // Reads the value `v` found for `path`.
+    const OdLeaf& read(dstd::StringView path, od::OnDemand& v,
+                       bool direct) const {
+        last = od::read_leaf(event, v, direct ? path : dstd::StringView());
+        last_path =
+            last.kind == OdLeaf::Kind::Container ? dstd::StringView() : path;
+        return last;
+    }
 
     // `direct` tells whether `out` is at `path` itself, not a value found
     // under "args." in its place.
@@ -1778,15 +1795,14 @@ struct OnDemandRecord {
 
     template <class Leaf>
     Truth field(const detail::FieldNode& f, Leaf&& leaf) const {
+        const auto known = [&](const OdLeaf& l) {
+            return l.kind == OdLeaf::Kind::Null ? Truth::Unknown : leaf(l);
+        };
+        if (!f.any && same_as_last(f.path)) return known(last);
         od::OnDemand v;
         bool direct = false;
         if (!lookup(f.path, f.join.get(), v, direct)) return Truth::Unknown;
-        if (!f.any) {
-            const OdLeaf l =
-                od::read_leaf(event, v, direct ? f.path : dstd::StringView());
-            if (l.kind == OdLeaf::Kind::Null) return Truth::Unknown;
-            return leaf(l);
-        }
+        if (!f.any) return known(read(f.path, v, direct));
         simdjson::ondemand::array arr;
         if (od::first_char(v) != '[') return Truth::Unknown;
         if (const auto code = v.get_array().get(arr)) {
@@ -1810,10 +1826,12 @@ struct OnDemandRecord {
 
     Value get(const TField& f) const {
         od::OnDemand v;
-        bool direct = false;
-        if (!lookup(f.base, f.join.get(), v, direct)) return VMissing{};
-        const OdLeaf l =
-            od::read_leaf(event, v, direct ? f.base : dstd::StringView());
+        if (!same_as_last(f.base)) {
+            bool direct = false;
+            if (!lookup(f.base, f.join.get(), v, direct)) return VMissing{};
+            read(f.base, v, direct);
+        }
+        const OdLeaf& l = last;
         switch (l.kind) {
             case OdLeaf::Kind::String:
                 return l.s;

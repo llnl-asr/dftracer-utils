@@ -7,9 +7,14 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/store/store.h>
+#include <dftracer/utils/trace/index/store/root_layout.h>
+#include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
+#include <index_test_helpers.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -30,6 +35,57 @@ inline dftracer::utils::dstd::Path write_multimember_gz(
     dftracer::utils::dstd::fs::remove(plain).discard();
     return gz;
 }
+
+// Drops the copy of `ext` that the index of `gz` holds.
+inline void drop_extension(
+    dftracer::utils::dstd::PathView gz,
+    dftracer::utils::trace::index::store::IndexExtension ext) {
+    const auto opened = dftu_utils_test::open_test_index(
+        dftracer::utils::trace::internal::determine_index_path(gz));
+    auto build = dftu_utils_test::rebuild_test_file(opened, gz);
+    build.keep_older_copies();
+    build.clear(ext);
+    dftu_utils_test::commit_test_build(build);
+}
+
+// Makes every directory of the index of `gz` read-only while it lives, so no
+// writer can start and no catalog write lands. The open stores close first:
+// an open writer keeps writing through its open files. `locked` is false
+// where permissions do not bind (root).
+struct ReadOnlyIndex {
+    dftracer::utils::dstd::Vector<dftracer::utils::dstd::Path> dirs;
+    bool locked = false;
+    explicit ReadOnlyIndex(dftracer::utils::dstd::PathView gz) {
+        REQUIRE(dftracer::utils::store::Store::close_all().has_value());
+        const dftracer::utils::dstd::Path root =
+            dftracer::utils::trace::index::store_of(
+                dftracer::utils::trace::internal::determine_index_path(gz));
+        REQUIRE(dftracer::utils::dstd::fs::is_directory(root).value_or(false));
+        REQUIRE(dftracer::utils::dstd::fs::walk(
+                    root,
+                    [&](dftracer::utils::dstd::PathView path,
+                        dftracer::utils::dstd::fs::FileKind kind) {
+                        if (kind ==
+                            dftracer::utils::dstd::fs::FileKind::Directory)
+                            dirs.emplace_back(path);
+                        return dftracer::utils::dstd::fs::WalkAction::Continue;
+                    })
+                    .has_value());
+        for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+            REQUIRE(dftracer::utils::dstd::fs::set_permissions(*it, 0550)
+                        .has_value());
+        const dftracer::utils::dstd::Path probe = root / "probe";
+        locked =
+            !dftracer::utils::dstd::fs::create_directory(probe).has_value();
+        if (!locked) dftracer::utils::dstd::fs::remove(probe).discard();
+    }
+    ~ReadOnlyIndex() {
+        for (const auto& d : dirs)
+            dftracer::utils::dstd::fs::set_permissions(d, 0750).discard();
+    }
+    ReadOnlyIndex(const ReadOnlyIndex&) = delete;
+    ReadOnlyIndex& operator=(const ReadOnlyIndex&) = delete;
+};
 
 // A 40 event trace named `t<n>.pfw.gz`.
 inline dftracer::utils::dstd::Path write_small_trace(

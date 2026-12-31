@@ -456,6 +456,30 @@ class Source {
     /// file descriptor or memory left, so schema() would list no column or too
     /// few; any other failure is left to scan(). The default reads nothing.
     virtual dstd::Result<void> load_schema() const { return {}; }
+    /// A frame of no rows with the columns and types that this source is known
+    /// to give, also by a scan that has ended. It starts no scan. A plan whose
+    /// run gave no row takes its columns from its ops run over this frame. The
+    /// default is @ref schema, and dstd::nullopt when that leaves a column out
+    /// or has no type for one.
+    virtual coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
+        const;
+    /// What schema() gives, or dstd::nullopt when only a scan that has not run
+    /// tells it. It starts no scan. The default is @ref schema, so a source
+    /// whose schema() can scan overrides this.
+    virtual dstd::Optional<Schema> known_schema() const { return schema(); }
+    /// Whether a scan can return a column in another type than schema() gives,
+    /// in one that schema() does not know, or one that it does not list. Such a
+    /// column can have a type in each morsel.
+    virtual bool has_open_columns() const;
+    /// This source with the types that a read of its data tells, asked once
+    /// before a plan with a step that needs them runs, and never for one with
+    /// a limit before that step. nullptr, the default, says that there is
+    /// nothing to learn. An error ends the query.
+    virtual coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>>
+    with_types() const;
+    /// Whether with_types() can have something to learn. A cursor over a plan
+    /// that asks no such source opens before its first pull.
+    virtual bool can_learn_types() const { return false; }
 
     /// Convenience: the schema's column names. Non-virtual; a caller that only
     /// needs names reads this instead of building a full scan.
@@ -477,6 +501,8 @@ class InMemorySource : public Source {
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override;
     const DataFrame* as_frame() const override { return frame_.get(); }
     dstd::Span<const dstd::SharedString> index_names() const override;
+    coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
+        const override;
 
    private:
     dstd::SharedPtr<const DataFrame> frame_;
@@ -535,6 +561,9 @@ struct PlanFlags {
     bool should_run_first = false;
     /// A mask step is in the plan or in a plan it concatenates.
     bool has_mask_step = false;
+    /// A join of the plan, or of a plan it reads, can give a key column in the
+    /// types of both sides.
+    bool mixes_types = false;
     SchemaState schema = SchemaState::Source;
 };
 }  // namespace detail
@@ -572,6 +601,7 @@ class LazyFrame {
     LazyFrame select(dstd::Vector<dstd::String> names) const;
     LazyFrame filter(Expr predicate) const;
     LazyFrame with_column(dstd::String name, Expr expr) const;
+    /// `names` has one new name for each column that @ref schema lists.
     LazyFrame rename(dstd::Vector<dstd::String> names) const;
     /// Removes the named columns, including those a streaming source adds per
     /// morsel. A name no column carries is ignored.
@@ -658,8 +688,9 @@ class LazyFrame {
     /// The specs that broadcast `agg` over this plan's schema as it stands
     /// (batch_ops reduce_specs over the typed schema; a column of unknown
     /// type is included and refused at collect if it turns out non-numeric).
-    /// An InvalidArgument error for an `agg` that does not broadcast, and a
-    /// NotFound one for a key the schema lacks.
+    /// An InvalidArgument error for an `agg` that does not broadcast or a plan
+    /// whose columns the data names, and a NotFound one for a key the schema
+    /// lacks.
     dstd::Result<dstd::Vector<GroupAgg>> reduce_specs(
         Agg agg, dstd::Span<const dstd::String> keys = {}) const;
     /// DataFrame::reduce as a plan step: the streaming one-group group_by
@@ -934,7 +965,9 @@ class LazyFrame {
 
     /// The plan's cursor chain, undrained, so a caller can read each morsel's
     /// ordering before stream() materializes it away. One-shot, as stream().
-    /// The error is the one stream() would end with first.
+    /// The error is the one stream() would end with first. A plan that has
+    /// to learn the types of its source first opens at the first pull, which
+    /// gives the error then.
     dstd::Result<dstd::UniquePtr<Cursor>> open_cursor() const;
 
     /// Run the pipeline and materialize the surviving rows. `batch_size` is
@@ -947,17 +980,26 @@ class LazyFrame {
     coro::CoroTask<dstd::Result<DataFrame>> collect(
         std::int64_t batch_size = 0) const;
 
+    /// A frame of no rows with the columns and types of this plan, as its ops
+    /// give them over @ref Source::no_rows of its source. It starts no scan and
+    /// calls no registered op or user function: those give the columns they
+    /// declare. dstd::nullopt when only the rows can say a column or its type.
+    /// The task owns the plan.
+    coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows() const;
+
     /// Write this plan's rows to the sink registered as `name` instead of
     /// returning them, and report what it wrote. Binds the sink with the
     /// columns of @ref output_schema (an Unknown type is passed through as
-    /// such), writes every frame @ref stream yields, then finalizes the output.
+    /// such), or with those of the first frame when the data names some of
+    /// them, writes every frame @ref stream yields, then finalizes the output.
     /// `options` are the sink's own name/value pairs, in the order given.
     /// `batch_size` is the scan chunk size, as for @ref collect.
     ///
-    /// Any error - an unknown sink name, a failed bind, a failed read, a
-    /// failed write - aborts the output exactly once and comes back as this
-    /// result; so does the end of a cancelled task, because the output is
-    /// released on every path that does not reach finalize.
+    /// Any error - an unknown sink name, a failed bind, a failed read, a frame
+    /// with other columns than the bound ones, a failed write - aborts the
+    /// output exactly once and comes back as this result; so does the end of a
+    /// cancelled task, because the output is released on every path that does
+    /// not reach finalize.
     coro::CoroTask<dstd::Result<SinkSummary>> sink(
         dstd::StringView name,
         dstd::Vector<dstd::Pair<dstd::String, dstd::String>> options = {},
@@ -1068,7 +1110,8 @@ class LazyGroupBy {
     /// and a NotFound error for an absent key.
     dstd::Result<LazyFrame> transform(GroupwiseOp kind, std::int64_t n = 0,
                                       RankMethod method = RankMethod::Average,
-                                      bool ascending = true) const;
+                                      bool ascending = true,
+                                      NanRule nan = NanRule::Missing) const;
     dstd::Result<LazyFrame> cumsum() const {
         return transform(GroupwiseOp::CumSum);
     }

@@ -1245,7 +1245,7 @@ def test_a_dropped_role_leaf_sets_no_role(tmp_path, indexed, winner, literal_fir
     viewer = _time_view(tmp_path, PyLostRoles, [line], indexed)
     assert viewer.time_range(400, 600).collect().height == 0
     frame = viewer.time_range(400, 600).group_by().agg("busy").collect()
-    assert frame.to_dict()["busy"] == []
+    assert frame.to_dict()["busy"] == [0.0]
 
 
 # A repeated member name: the first member of the name is its value, and a

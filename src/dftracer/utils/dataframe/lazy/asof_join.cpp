@@ -17,12 +17,6 @@ using namespace lazy_internal;
 
 namespace {
 
-bool is_bytes_type(TypeId t) {
-    const TypeId p = physical_type(t);
-    return p == TypeId::String || p == TypeId::Binary ||
-           p == TypeId::LargeString || p == TypeId::LargeBinary;
-}
-
 // The bytes one row of some columns takes once gathered. A text column whose
 // values are of about one length counts the longest for each row. Other text
 // and nested columns are read row by row.
@@ -173,7 +167,8 @@ dstd::Result<void> check_field_types(
     for (const dstd::String& n : by) {
         const Field* l = field_named(lf, n);
         const Field* r = field_named(rf, n);
-        if (known(l) && known(r) && l->type.id != r->type.id)
+        if (known(l) && known(r) &&
+            !ops::key_types_match(l->type.id, r->type.id))
             return invalid_argument<"{}: equi column types differ">(who);
         for (const Field* f : {l, r})
             if (known(f) && !ColumnReader::supports(f->type.id))
@@ -220,11 +215,11 @@ class RightFeed {
     coro::CoroTask<dstd::Result<bool>> fill(std::int64_t max_rows) {
         while (!seg_ || i_ >= seg_->rows) {
             if (done_) co_return false;
-            if (!gen_) gen_.emplace(plan_->stream(max_rows));
+            if (!gen_) gen_.emplace(stream_typed(*plan_, max_rows));
             auto next_df = co_await gen_->next();
             if (!next_df) {
                 close();
-                if (proto_.empty()) {
+                if (!has_proto_) {
                     auto proto = empty_proto();
                     if (!proto) co_return proto.error();
                 }
@@ -235,7 +230,8 @@ class RightFeed {
             auto ordered_cols = ordered(*df);
             if (!ordered_cols) co_return ordered_cols.error();
             dstd::Vector<Series> cols = std::move(*ordered_cols);
-            if (proto_.empty()) {
+            if (!has_proto_) {
+                has_proto_ = true;
                 for (std::size_t c : lay_.rout)
                     add_proto(cols[c].take(dstd::Vector<std::int64_t>{}));
             }
@@ -319,7 +315,9 @@ class RightFeed {
     dstd::Vector<std::size_t> map_;
     dstd::Optional<coro::AsyncGenerator<dstd::Result<DataFrame>>> gen_;
     SegPtr seg_;
+    // No column when the output takes none of the right side.
     dstd::Vector<Series> proto_;
+    bool has_proto_ = false;
     std::uint64_t null_row_ = 0;
     std::int64_t morsels_ = 0;
     std::int64_t i_ = 0;
@@ -417,7 +415,7 @@ class OrderedJoin : public EndingCursor {
 
     bool same_group(const LeftBlock& L, std::int64_t r, const Seg& s,
                     std::int64_t j) const {
-        return ops::compare_keys(L.by, r, s.keys, j) == 0;
+        return ops::keys_match(L.by, r, s.keys, j);
     }
 
     // Whether right row `j` of `s` is of left row `r`'s group, has a time, and
@@ -503,7 +501,7 @@ class OrderedJoin : public EndingCursor {
         if (s.hi && L.t->type() != s.hi->type())
             return invalid_argument<"{}: point/lo/hi types differ">(who_);
         for (std::size_t k = 0; k < L.by.size(); ++k)
-            if (L.by[k].type() != s.keys[k].type())
+            if (!ops::key_types_match(L.by[k].type(), s.keys[k].type()))
                 return invalid_argument<"{}: equi column types differ">(who_);
         if (L.t->is_bytes())
             return invalid_argument<"{}: time columns must be numeric">(who_);
@@ -1650,11 +1648,13 @@ namespace {
 using SideNames =
     dstd::Pair<dstd::Vector<dstd::String>, dstd::Vector<dstd::String>>;
 
+// The columns of both plans; none for one whose data names them.
 dstd::Result<SideNames> read_names(const LazyFrame& left,
                                    const LazyFrame& other) {
     if (auto loaded = load_both(detail::load_names, left, other); !loaded)
         return loaded.error();
-    return SideNames{left.schema(), other.schema()};
+    return SideNames{detail::declared_names(left),
+                     detail::declared_names(other)};
 }
 
 /// The columns of the join of two plans with the columns @p held, once both

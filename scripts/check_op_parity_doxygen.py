@@ -164,6 +164,7 @@ ALLOWLIST = {
         "scan",
         "scan_file",
         "schema",
+        "no_rows",
         "output_schema",
         "has_undeclared_columns",
         "holds_packed_columns",

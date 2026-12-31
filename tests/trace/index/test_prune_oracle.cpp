@@ -369,7 +369,8 @@ std::uint64_t count_view_unpruned(dstd::PathView trace,
         0,
         q,
         nullptr,
-        {}};
+        {},
+        dstd::nullopt};
     return dftu_utils_test::ok(scan_unit(u, vdef).get());
 }
 

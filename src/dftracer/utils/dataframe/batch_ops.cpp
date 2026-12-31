@@ -72,6 +72,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -155,12 +156,17 @@ dstd::Result<void> all_converted(dstd::Span<const Series> parts) {
     return {};
 }
 
+// Whether the column of `parts`, one of `type`, is untyped: a part is, and no
+// part has a type of its own. Nulls beside weak lists have none.
+bool are_untyped(dstd::Span<const Series* const> parts, TypeId type);
+
 }  // namespace
 
 // The parts of one column as a CHUNKED column, or joined when they do not
 // share one type and parameters. Nested parts stay chunks when their whole
 // types (children and field names included) are equal, and every chunk of a
-// nested column is FLAT; concat reconciles the rest.
+// nested column is FLAT; concat reconciles the rest. The chunks are untyped
+// only when the column is.
 dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
     if (auto ok = all_converted(parts); !ok) return ok.error();
     if (parts.size() == 1) return std::move(parts.front());
@@ -174,31 +180,38 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
                 "chunked_column: a nested part cannot be made flat">();
         p = std::move(flat);
     }
-    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
-    chunks.reserve(parts.size());
+    const dstd::Vector<const Series*> ptrs = lazy_internal::column_ptrs(parts);
     const dftu_series& first = *parts.front().handle();
     const bool nested = is_nested(first.type);
     const DataType whole = nested ? parts.front().data_type() : DataType{};
     for (Series& p : parts) {
         const dftu_series* h = p.handle();
         if (h->type != first.type || !h->params.same(h->type, first.params) ||
-            (nested && p.data_type() != whole)) {
-            dstd::Vector<const Series*> ptrs;
-            for (const Series& q : parts) ptrs.push_back(&q);
+            (nested && p.data_type() != whole))
             return concat_columns(ptrs);
-        }
     }
+    const bool is_untyped = are_untyped(ptrs, first.type);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+    chunks.reserve(parts.size());
+    const auto add = [&](dstd::SharedPtr<dftu_series> chunk) {
+        if (chunk->params.is_untyped(chunk->type) != is_untyped) {
+            // Another column can hold this chunk too.
+            chunk = adopt_series(new dftu_series(*chunk));
+            chunk->params.set_untyped(chunk->type, is_untyped);
+        }
+        chunks.push_back(std::move(chunk));
+    };
     for (Series& p : parts) {
         if (p.length() == 0) continue;
         dftu_series* h = p.release();
         if (h->is_chunked()) {
-            for (const dftu_nested& n : h->nested) chunks.push_back(n.series);
+            for (const dftu_nested& n : h->nested) add(n.series);
             dftu_series_free(h);
         } else {
-            chunks.push_back(adopt_series(h));
+            add(adopt_series(h));
         }
     }
-    if (chunks.empty()) return std::move(parts.front());
+    if (chunks.empty()) add(adopt_series(parts.front().release()));
     if (chunks.size() == 1) return Series{new dftu_series(*chunks.front())};
     return Series{make_chunked(std::move(chunks))};
 }
@@ -1029,6 +1042,9 @@ bool has_values(const Series& c) {
     return false;
 }
 
+// Whether `c` has no say in the type of a column with values beside it.
+bool is_as_nulls(const Series& c) { return is_weak_list(c) || !has_values(c); }
+
 // The number type that number columns of several types meet in.
 struct NumberMeet {
     bool has_ints = false;
@@ -1037,8 +1053,7 @@ struct NumberMeet {
     bool is_past_i64 = false;
 
     void add(const Series& c) {
-        // Rows of nulls only have no say.
-        if (has_others || (c.length() > 0 && !has_values(c))) return;
+        if (has_others || (c.length() > 0 && is_as_nulls(c))) return;
         if (c.type() != TypeId::Int64 && c.type() != TypeId::Uint64) {
             has_others = true;
             return;
@@ -1070,6 +1085,7 @@ TypeId meet_number_types(dstd::Span<const Series* const> parts) {
 
 dstd::Result<Series> concat_struct_by_name(
     dstd::Span<const Series> mats, JoinLabels labels = JoinLabels::Always);
+// `child` gives a flat column, for one inside a nested column.
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child,
                                   JoinLabels labels = JoinLabels::Always);
@@ -1366,6 +1382,29 @@ Series child_rows(const Series& child, std::int64_t first, std::int64_t count) {
     return child.take(rows);
 }
 
+bool has_item_join(TypeId t) {
+    return t == TypeId::List || t == TypeId::LargeList;
+}
+
+// Empties the null rows of `lists`, a flat List or LargeList column, that have
+// items, since an item no row shows has no say in the type. Whether one had.
+dstd::Result<bool> drop_hidden_items(Series& lists) {
+    const auto hides = [&](const auto* offsets) {
+        for (std::int64_t i = 0; i < lists.length(); ++i)
+            if (offsets[i + 1] > offsets[i] && lists.is_null(i)) return true;
+        return false;
+    };
+    // Structs under a null row still meet field by field.
+    if (lists.null_count() == 0 || is_nested(lists.child(0).type()))
+        return false;
+    const bool is_wide = lists.type() == TypeId::LargeList;
+    if (!(is_wide ? hides(lists.offsets64_span().data())
+                  : hides(lists.offsets_span().data())))
+        return false;
+    DFTRACER_UTILS_TRY_VOID(mask_concat_nulls(lists));
+    return true;
+}
+
 // A List, LargeList, Map or FixedSizeList concat: offsets rebased (none for
 // FixedSizeList, whose parts must share one size) and children concatenated;
 // `validity` (null: every row present) is the joined bitmap. The joined
@@ -1379,6 +1418,21 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
     const TypeId t = mats.front().type();
     const bool fixed = t == TypeId::FixedSizeList;
     const std::int32_t size = mats.front().handle()->fixed_size();
+    if (has_item_join(t) && std::ranges::any_of(mats, [&](const Series& m) {
+            return m.data_type() != mats.front().data_type();
+        })) {
+        dstd::Vector<Series> shown;
+        bool is_changed = false;
+        for (const Series& m : mats) {
+            shown.push_back(m.share());
+            auto dropped = drop_hidden_items(shown.back());
+            if (!dropped.has_value()) return dropped.error();
+            is_changed |= *dropped;
+        }
+        if (is_changed)
+            return concat_list_family<Off>(shown, total, validity, null_count,
+                                           labels);
+    }
     if (!fixed) {
         std::uint64_t run = 0;
         for (const Series& m : mats) {
@@ -1422,7 +1476,13 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
                        static_cast<std::int64_t>(o[m.length()] - o[0])));
     }
     dstd::Vector<const Series*> ptrs;
-    for (const Series& k : kids) ptrs.push_back(&k);
+    // The item type of null lists has no say beside that of an empty one.
+    for (std::size_t p = 0; p < mats.size(); ++p)
+        if (!has_item_join(t) || kids[p].length() > 0 ||
+            is_nested(kids[p].type()) || has_values(mats[p]))
+            ptrs.push_back(&kids[p]);
+    if (ptrs.empty())
+        for (const Series& k : kids) ptrs.push_back(&k);
     dstd::Result<Series> child = concat_parts(ptrs, true, labels);
     const bool has_hidden = can_hide_rows(child, mats);
     if (has_hidden) {
@@ -1756,9 +1816,68 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts,
 
 }  // namespace
 
+Series untyped_nulls(std::int64_t rows, TypeId type) {
+    Series out = Series::nulls(type, rows);
+    out.handle()->params.set_untyped(type, true);
+    return out;
+}
+
+bool is_weak_list(const Series& c) {
+    return c.type() == TypeId::List && c.handle()->params.is_untyped(c.type());
+}
+
+Series weak_lists(Series lists) {
+    lists.handle()->params.set_untyped(lists.type(), true);
+    return lists;
+}
+
+namespace {
+
+bool are_untyped(dstd::Span<const Series* const> parts, TypeId type) {
+    const auto is_untyped = [](const Series* p) {
+        return p->handle()->params.is_untyped(p->type());
+    };
+    return std::ranges::any_of(parts, is_untyped) &&
+           std::ranges::all_of(parts, [&](const Series* p) {
+               return p->length() == 0 || is_untyped(p) ||
+                      (type == TypeId::List && !has_values(*p));
+           });
+}
+
+// `out`, the concat of `parts`, with their mark.
+Series untyped_as(Series out, dstd::Span<const Series* const> parts) {
+    out.handle()->params.set_untyped(out.type(),
+                                     are_untyped(parts, out.type()));
+    return out;
+}
+
+}  // namespace
+
 dstd::Result<Series> concat_columns(dstd::Span<const Series* const> parts,
                                     JoinLabels labels) {
     return concat_parts(parts, false, labels);
+}
+
+dstd::Result<Series> join_parts(dstd::Span<const Series* const> parts) {
+    auto out = concat_columns(parts);
+    if (out || !out.error().is(dstd::Condition::InvalidArgument) ||
+        !std::ranges::all_of(parts, &Series::valid) ||
+        std::ranges::all_of(parts, [&](const Series* p) {
+            return p->data_type() == parts.front()->data_type();
+        }))
+        return out;
+    JoinedColumn joined;
+    for (const Series* p : parts) joined.add(*p);
+    dstd::Vector<Series> cells;
+    cells.reserve(parts.size());
+    for (const Series* p : parts) {
+        auto part = joined.cells(*p);
+        if (!part) return out;
+        cells.push_back(std::move(*part));
+    }
+    auto exact = concat_parts(lazy_internal::column_ptrs(cells), false);
+    if (!exact) return exact;
+    return untyped_as(std::move(*exact), parts);
 }
 
 dstd::Result<Series> concat_flat_columns(
@@ -1862,9 +1981,9 @@ dstd::Unexpected<dstd::Error> no_room_for_json(std::size_t bytes) {
 // `child`: the parts are the children of nested parts. Their text then stays
 // flat (a copy of the bytes), since the parent's Arrow type names its
 // children's. Children that are all views stay views, so their shared bytes
-// are not copied for each view.
-dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
-                                  bool child, JoinLabels labels) {
+// are not copied for each view. The untyped flag is that of the first part.
+static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
+                                         bool child, JoinLabels labels) {
     if (parts.empty()) return Series{};
     for (const Series* p : parts)
         if (!p->valid())
@@ -1918,9 +2037,20 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     }
     if (auto ok = all_converted(mats); !ok) return ok.error();
 
-    // A part with no values takes the type of the parts that have some.
+    // A part with no values takes the type of the parts that have some. When no
+    // part has one, a part of no type gives way first and text next, since a
+    // caller can name no type but text for a column of nulls.
     auto all_null = [](const Series& m) {
         return m.length() > 0 && m.null_count() == m.length();
+    };
+    const bool none_valued = std::all_of(mats.begin(), mats.end(), all_null);
+    const auto rank = [](const Series& m) {
+        if (m.data_type().is_untyped()) return 0;
+        return is_text(m.type()) ? 1 : 2;
+    };
+    const int best = std::ranges::max(mats | std::views::transform(rank));
+    const auto gives_way = [&](const Series& m) {
+        return all_null(m) && (!none_valued || rank(m) < best);
     };
     // Parts of different number types meet as in the diagonal concat; any
     // other mix of types stays an error.
@@ -1929,7 +2059,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         bool differ = false;
         const Series* first = nullptr;
         for (const Series& m : mats) {
-            if (all_null(m)) continue;
+            if (gives_way(m)) continue;
             numbers = numbers && !m.is_json() && widens_to_double(m.type());
             if (first && m.type() != first->type()) differ = true;
             if (!first) first = &m;
@@ -1937,9 +2067,7 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
         if (differ && numbers) {
             dstd::Vector<const Series*> cells;
             for (const Series& m : mats) cells.push_back(&m);
-            // type_rows() sees the values of a column, not of its children.
-            const TypeId wide =
-                child ? TypeId::Float64 : meet_number_types(cells);
+            const TypeId wide = meet_number_types(cells);
             dstd::Vector<Series> widened;
             for (const Series& m : mats)
                 widened.push_back(m.type() == wide ? m.share() : m.cast(wide));
@@ -1950,14 +2078,14 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
     }
     const auto typed =
         std::find_if(mats.begin(), mats.end(),
-                     [&](const Series& m) { return !all_null(m); });
-    // Nulls alone take the type of the first part.
-    const Series like = (typed == mats.end() ? mats.front() : *typed).share();
+                     [&](const Series& m) { return !gives_way(m); });
+    const Series& like = typed == mats.end() ? mats.front() : *typed;
     TypeId t = like.type();
     const bool nested = is_nested(t);
-    if (!nested && !like.is_json())
+    if (!like.is_json())
         for (Series& m : mats)
             if (m.type() != t && all_null(m) &&
+                (!nested || is_text(m.type())) &&
                 !wide_type_of({m.type(), m.is_json()}, {t, false})) {
                 m = null_column_like(like, m.length());
                 if (!m.valid())
@@ -2221,6 +2349,13 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
             }
         });
     return Series{out};
+}
+
+dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
+                                  bool child, JoinLabels labels) {
+    auto out = concat_cells(parts, child, labels);
+    if (!out || !out->valid()) return out;
+    return untyped_as(std::move(*out), parts);
 }
 
 static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
@@ -2636,7 +2771,15 @@ struct DiagonalSchema {
 };
 
 // How much a part says about the type of a column.
-enum class Say : std::uint8_t { NoRows, Nulls, Values };
+enum class Say : std::uint8_t { NoRows, Untyped, Nulls, WeakLists, Values };
+
+bool is_nulls(Say say) { return say == Say::Untyped || say == Say::Nulls; }
+
+Say say_of(const Series& c) {
+    if (!is_as_nulls(c)) return Say::Values;
+    if (has_values(c)) return Say::WeakLists;
+    return c.data_type().is_untyped() ? Say::Untyped : Say::Nulls;
+}
 
 // The kind that the parts of one column join to, found a part at a time. The
 // parts that say most decide it, but a wide one keeps text or binary wide.
@@ -2647,8 +2790,7 @@ class KindJoin {
             has_wide_[w] |= part.type == WIDE[w] && !part.json;
         has_json_ |= part.type == TypeId::String && part.json;
         if (say < loudest_) return;
-        if (say > loudest_ || say == Say::Nulls ||
-            kind_.type == TypeId::Unknown) {
+        if (say > loudest_ || is_nulls(say) || kind_.type == TypeId::Unknown) {
             loudest_ = say;
             kind_ = part;
             is_clash_ = false;
@@ -2691,9 +2833,9 @@ dstd::Result<DiagonalSchema> diagonal_schema(
     dstd::Vector<std::size_t> clashes;
     DiagonalSchema out;
     dstd::HashMap<dstd::SharedString, std::size_t> idx;
-    const auto say_of = [&](const Series& col) {
+    const auto say = [&](const Series& col) {
         if (col.length() == 0) return rows ? Say::NoRows : Say::Values;
-        return has_values(col) ? Say::Values : Say::Nulls;
+        return say_of(col);
     };
     for (const DataFrame* p : parts)
         for (std::size_t c = 0; c < p->names.size(); ++c) {
@@ -2705,7 +2847,7 @@ dstd::Result<DiagonalSchema> diagonal_schema(
                 joins.emplace_back();
             }
             KindJoin& join = joins[it->second];
-            join.add({col.type(), col.is_json()}, say_of(col));
+            join.add({col.type(), col.is_json()}, say(col));
             if (join.is_clash()) clashes.push_back(it->second);
         }
     for (const std::size_t at : clashes)
@@ -2741,8 +2883,8 @@ Series nulls_in(TypeId target, bool json, const Series* like, std::int64_t n) {
 // binary or time stays narrow. `is_field` as for `rows` in diagonal_schema.
 dstd::Result<Series> part_in(const Series& src, TypeId target, bool json,
                              const Series* like, bool is_field) {
-    if ((src.length() > 0 || is_field) && !has_values(src) &&
-        src.type() != target)
+    if ((src.length() > 0 || is_field) && src.type() != target &&
+        is_as_nulls(src))
         return nulls_in(target, json, like, src.length());
     if (json) return to_json_series(src);
     if (src.type() == target ||
@@ -2787,13 +2929,12 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
     return owned;
 }
 
-dstd::Result<Series> concat_owned(dstd::Span<const Series> owned,
-                                  bool child = false,
-                                  JoinLabels labels = JoinLabels::Always) {
+dstd::Result<Series> concat_fields(dstd::Span<const Series> owned,
+                                   JoinLabels labels) {
     dstd::Vector<const Series*> cols;
     cols.reserve(owned.size());
     for (const Series& s : owned) cols.push_back(&s);
-    return concat_parts(cols, child, labels);
+    return concat_parts(cols, true, labels);
 }
 
 }  // namespace
@@ -2837,7 +2978,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats,
         auto owned = diagonal_parts(parts, schema.names[c], schema.types[c],
                                     schema.json[c], &rows);
         if (!owned) return owned.error();
-        dstd::Result<Series> field = concat_owned(*owned, true, labels);
+        dstd::Result<Series> field = concat_fields(*owned, labels);
         if (can_hide_rows(field, mats)) {
             for (std::size_t i = 0; i < mats.size(); ++i) {
                 if (mats[i].null_count() == 0) continue;
@@ -2847,7 +2988,7 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats,
                     hidden.push_back(mats[i].is_null(r) ? 1 : 0);
                 (*owned)[i] = hide_rows((*owned)[i], hidden);
             }
-            field = concat_owned(*owned, true, labels);
+            field = concat_fields(*owned, labels);
         }
         if (!field) return field.error();
         fields.push_back(std::move(*field));
@@ -2897,7 +3038,8 @@ bool has_items(const Series& c) {
     return false;
 }
 
-// Field `f` of the struct column `c`, in the layout of `c` and on its buffers.
+}  // namespace
+
 Series field_rows(const dftu_series& c, std::size_t f) {
     if (c.encoding == Encoding::Flat)
         return Series{dftu_series_share(c.nested[f].series.get())};
@@ -2915,24 +3057,93 @@ Series field_rows(const dftu_series& c, std::size_t f) {
     return out;
 }
 
-// Lists, or maps, of one item type. Those of two do not join.
+namespace {
+
+// The lists of a flat column on `items` in place of its own.
+Series on_items(const Series& lists, Series items) {
+    Series out = lists.share();
+    out.handle()->set_child(adopt_series(items.release()));
+    return out;
+}
+
+// The items of `lists`, a flat column whose offsets then start at zero.
+Series trim_items(Series& lists) {
+    Series items = lists.child(0);
+    if (lists.type() == TypeId::LargeList)
+        trim_list_child(lists, items, lists.offsets64_span());
+    else
+        trim_list_child(lists, items, lists.offsets_span());
+    return items;
+}
+
+}  // namespace
+
+Series flat_rows(const Series& c) {
+    if (c.is_flat()) return c.share();
+    const dftu_series& h = *c.handle();
+    if (h.encoding != Encoding::Selection && h.encoding != Encoding::Dictionary)
+        return c.materialize();
+    const BaseRows base_row(h);
+    dstd::Vector<std::int64_t> at(static_cast<std::size_t>(h.length));
+    for (std::int64_t i = 0; i < h.length; ++i)
+        at[static_cast<std::size_t>(i)] = base_row(i);
+    return flat_rows(Series{dftu_series_share(h.child().get())}).take(at);
+}
+
+Series used_rows(const Series& c) {
+    Series base = c.share();
+    dstd::Vector<std::int64_t> rows;
+    bool is_whole = true;
+    for (;;) {
+        const dftu_series& h = *base.handle();
+        if (h.encoding != Encoding::Selection &&
+            h.encoding != Encoding::Dictionary)
+            break;
+        const BaseRows base_row(h);
+        Series below{dftu_series_share(h.child().get())};
+        dstd::Vector<bool> is_used(static_cast<std::size_t>(below.length()));
+        const std::int64_t n = is_whole ? h.length : std::ssize(rows);
+        for (std::int64_t i = 0; i < n; ++i) {
+            const std::int64_t at =
+                base_row(is_whole ? i : rows[static_cast<std::size_t>(i)]);
+            if (at >= 0) is_used[static_cast<std::size_t>(at)] = true;
+        }
+        rows.clear();
+        for (std::size_t i = 0; i < is_used.size(); ++i)
+            if (is_used[i]) rows.push_back(static_cast<std::int64_t>(i));
+        is_whole = rows.size() == is_used.size();
+        base = std::move(below);
+    }
+    base = flat_rows(base);
+    return is_whole ? std::move(base) : base.take(rows);
+}
+
+Series shown_items(const Series& lists) {
+    Series rows = used_rows(lists);
+    // Rows that cannot be gathered keep the items below their nulls.
+    (void)drop_hidden_items(rows);
+    return trim_items(rows);
+}
+
+namespace {
+
+// Lists of one type. The items of List and LargeList join as the parts of a
+// column do; maps and lists of fixed size of two item types do not join.
 struct ListJoin {
     Series like;
     Say loudest = Say::NoRows;
     bool is_clash = false;
+    dstd::UniquePtr<ColumnJoin> items;
 
-    void add(const Series& part, Say say) {
-        // Items under a null list have a say too.
-        if (say == Say::Nulls && has_items(part)) say = Say::Values;
-        if (say < loudest) return;
-        if (say == loudest) {
-            is_clash |= like.data_type() != part.data_type();
-            return;
-        }
-        loudest = say;
-        is_clash = false;
-        like = null_column_like(part, 0);
-    }
+    void add(const Series& part, Say say);
+
+   private:
+    // What decides the type of the items: empty lists only where no list has
+    // items, and those of no type last.
+    enum class Holds : std::uint8_t { Nothing, Untyped, Empty, Items };
+    Holds holds_ = Holds::Nothing;
+
+    void add_items(const Series& part);
 };
 
 // The place in `joins` for what `add` takes next.
@@ -2944,8 +3155,8 @@ T& place_in(dstd::Vector<T>& joins, const T* at) {
 
 }  // namespace
 
-// What the parts of a column, or of a field of a struct column, say about the
-// joined one.
+// What the parts of a column, of a field of a struct column or of the items of
+// a list column say about the joined one.
 struct ColumnJoin {
     // What one more part does to the joined type.
     struct Change {
@@ -2985,6 +3196,59 @@ struct ColumnJoin {
 
 namespace {
 
+void ListJoin::add(const Series& part, Say say) {
+    const bool has_join = has_item_join(part.type());
+    // Items under a null map or list of fixed size have a say too.
+    if (!has_join && is_nulls(say) && has_items(part)) say = Say::Values;
+    const bool is_louder = say > loudest;
+    loudest = std::max(loudest, say);
+    if (has_join) {
+        if (is_louder && !items) like = null_column_like(part, 0);
+        if (say >= Say::WeakLists || is_nested(like.child(0).type()))
+            add_items(part);
+        return;
+    }
+    if (is_louder) {
+        is_clash = false;
+        like = null_column_like(part, 0);
+    } else if (say == loudest) {
+        is_clash |= like.data_type() != part.data_type();
+    }
+}
+
+void ListJoin::add_items(const Series& part) {
+    if (part.handle()->is_chunked()) {
+        for (const dftu_nested& chunk : part.handle()->nested)
+            add_items(Series{dftu_series_share(chunk.series.get())});
+        return;
+    }
+    const Series own = shown_items(part);
+    const DataType type = own.data_type();
+    const Holds holds = own.length() > 0    ? Holds::Items
+                        : type.is_untyped() ? Holds::Untyped
+                                            : Holds::Empty;
+    const bool decides = holds > holds_ || holds == Holds::Items;
+    const bool is_met = items && items->like.data_type() == type;
+    if (!decides && (holds < holds_ || is_met)) return;
+    Series met;
+    if (!decides) {
+        // With no item in any list the known types meet as in a concat.
+        const Series* const both[] = {&items->like, &own};
+        auto joined = concat_parts(both, true);
+        if (!joined || joined->data_type() == items->like.data_type()) return;
+        met = std::move(*joined);
+        items = dstd::make_unique<ColumnJoin>();
+    }
+    if (holds > holds_ && !(holds_ == Holds::Empty && is_nested(type.id) &&
+                            items->like.type() == type.id))
+        items = dstd::make_unique<ColumnJoin>();
+    holds_ = std::max(holds_, holds);
+    items->add(met.valid() ? met : own, false);
+    is_clash = items->is_clash();
+    if (like.child(0).data_type() != items->like.data_type())
+        like = on_items(like, items->like.share());
+}
+
 // The type with parameters that `t` joins to; Unknown when it has none.
 TypeId param_family(TypeId t) {
     if (t == TypeId::Time32) return TypeId::Time64;
@@ -3005,6 +3269,10 @@ Series no_rows(TypeId type, const TypeParams& params) {
 
 dstd::Unexpected<dstd::Error> types_differ() {
     return invalid_argument<"concat: a part has another type">();
+}
+
+dstd::Unexpected<dstd::Error> code_out_of_range() {
+    return invalid_argument<"concat: a part has a code out of range">();
 }
 
 }  // namespace
@@ -3034,8 +3302,8 @@ bool ColumnJoin::is_clash() const {
 
 ColumnJoin::Change ColumnJoin::add(const Series& part, bool is_field) {
     const TypeId type = part.type();
-    const Say say = has_values(part) ? Say::Values : Say::Nulls;
-    const bool had_values = kinds.loudest() == Say::Values;
+    const Say say = say_of(part);
+    const bool had_values = kinds.loudest() >= Say::WeakLists;
     kinds.add({type, part.is_json()}, say);
     if (!is_field) numbers.add(part);
     if (param_family(type) != TypeId::Unknown)
@@ -3046,7 +3314,7 @@ ColumnJoin::Change ColumnJoin::add(const Series& part, bool is_field) {
     if (type == TypeId::Struct) {
         if (!first_struct.valid()) first_struct = null_column_like(part, 0);
         change = add_fields(part);
-    } else if (say == Say::Nulls && first_struct.valid()) {
+    } else if (is_nulls(say) && first_struct.valid()) {
         // A concat gives these nulls the fields of the first struct.
         change = add_fields(null_column_like(first_struct, 1));
     }
@@ -3110,7 +3378,8 @@ ColumnJoin::Change ColumnJoin::add_fields(const Series& part) {
 }
 
 dstd::Result<Series> ColumnJoin::struct_cells(const Series& part) const {
-    const Series rows = part.is_flat() ? part.share() : part.materialize();
+    const Series rows = flat_rows(part);
+    if (!rows.valid()) return code_out_of_range();
     dstd::Vector<Series> columns(fields.size());
     for (std::int64_t f = 0; f < rows.num_children(); ++f) {
         const auto at = places.find(rows.field_name(f));
@@ -3137,8 +3406,19 @@ dstd::Result<Series> ColumnJoin::cells(const Series& part) const {
     if (part.data_type() == like.data_type()) return part.share();
     const TypeId type = like.type();
     if (is_clash()) return types_differ();
-    if (!has_values(part)) return null_column_like(like, part.length());
+    if (!has_values(part) || (is_weak_list(part) && type != part.type()))
+        return null_column_like(like, part.length());
     if (type == TypeId::Struct) return struct_cells(part);
+    if (const ListJoin* join = lists_of(type);
+        join && join->items && part.type() == type) {
+        Series rows = flat_rows(part);
+        if (!rows.valid()) return code_out_of_range();
+        if (auto shown = drop_hidden_items(rows); !shown.has_value())
+            return shown.error();
+        auto items = join->items->cells(trim_items(rows));
+        if (!items) return items.error();
+        return on_items(rows, items->materialize());
+    }
     auto own = part_in(part, type, like.is_json(), &like, false);
     if (!own || own->data_type() == like.data_type()) return own;
     // The parameters and the width come from the concat of the cells.
@@ -3157,6 +3437,10 @@ bool JoinedColumn::add(const Series& part) {
     }
     const bool is_first_other = !varies_ && type != first_;
     varies_ |= is_first_other;
+    const bool is_untyped = part.handle()->params.is_untyped(type.id);
+    has_untyped_ |= is_untyped;
+    has_typed_values_ |= !is_untyped && has_values(part);
+    has_typed_nulls_ |= !is_untyped && !has_values(part);
     if (has_values(part)) {
         if (valued_.id == TypeId::Unknown)
             valued_ = std::move(type);
@@ -3164,9 +3448,12 @@ bool JoinedColumn::add(const Series& part) {
             valued_vary_ |= type != valued_;
     }
     const ColumnJoin::Change change = join_->add(part, false);
+    if (is_first_other || (varies_ && change.is_new_type))
+        like_ = join_->like.share();
+    if (has_untyped_ && is_typed())
+        like_.handle()->params.set_untyped(like_.type(), false);
     // Parts of one type need no join.
     if (!varies_) return false;
-    if (is_first_other || change.is_new_type) like_ = join_->like.share();
     const bool is_clash = join_->is_clash();
     if (!is_clash || clash_ == TypeId::Unknown)
         clash_ = is_clash ? part.type() : TypeId::Unknown;
@@ -3188,10 +3475,18 @@ bool JoinedColumn::meets() const {
                             valued_ != like_.data_type());
 }
 
+bool JoinedColumn::is_typed() const {
+    // Nulls beside weak lists have no type (see untyped_as).
+    return has_typed_values_ ||
+           (has_typed_nulls_ && like_.type() != TypeId::List);
+}
+
 dstd::Result<Series> JoinedColumn::cells(const Series& part) const {
-    if (!varies_) return part.share();
+    if (!varies()) return part.share();
     if (part.length() == 0) return like_.share();
-    auto out = join_->cells(part);
+    auto out = varies_ ? join_->cells(part) : part.share();
+    if (out && is_typed())
+        out->handle()->params.set_untyped(out->type(), false);
     if (out || !out.error().is(dstd::Condition::InvalidArgument)) return out;
     return invalid_argument<
         "column '{}' cannot join its parts, cast it to one type: {}">(
@@ -3228,11 +3523,14 @@ dstd::Result<Series> ConcatPlan::column(std::size_t c) const {
         dstd::Vector<const Series*> cols;
         cols.reserve(parts_.size());
         for (const DataFrame* p : parts_) cols.push_back(&p->columns[c]);
-        return concat_columns(cols);
+        return concat_parts(cols, false);
     }
     const auto owned = chunks(c);
     if (!owned) return owned.error();
-    return concat_owned(*owned);
+    dstd::Vector<const Series*> cols;
+    cols.reserve(owned->size());
+    for (const Series& s : *owned) cols.push_back(&s);
+    return join_parts(cols);
 }
 
 dstd::Result<dstd::Vector<Series>> ConcatPlan::chunks(std::size_t c) const {
@@ -3248,7 +3546,24 @@ static dstd::Result<DataFrame> concat_raw(
     dstd::Span<const DataFrame* const> parts, ConcatHow how) {
     DataFrame out;
     if (parts.empty()) return out;
-    const dstd::Result<ConcatPlan> plan = ConcatPlan::make(parts, how);
+    // Parts of one index may store its columns at other places.
+    const DataFrame& first = *parts.front();
+    dstd::Vector<const DataFrame*> aligned(parts.begin(), parts.end());
+    dstd::Vector<DataFrame> moved;
+    moved.reserve(parts.size());
+    if (how == ConcatHow::Vertical && first.row_index)
+        for (const DataFrame*& p : aligned) {
+            if (p->names == first.names ||
+                !index_same(p->index_names(), first.index_names()) ||
+                !same_beside_index<dstd::SharedString, dstd::SharedString>(
+                    p->names, first.names, first.index_names()))
+                continue;
+            const dstd::Vector<dstd::String> names(first.names.begin(),
+                                                   first.names.end());
+            DFTRACER_UTILS_TRY(DataFrame same, p->select(names));
+            p = &moved.emplace_back(std::move(same));
+        }
+    const dstd::Result<ConcatPlan> plan = ConcatPlan::make(aligned, how);
     if (!plan) return plan.error();
     out.names = plan->names();
     out.columns.reserve(out.names.size());
@@ -4287,20 +4602,29 @@ static dstd::Result<DataFrame> unpivot_raw(
         val_idx.push_back(*i);
     }
 
-    const TypeId first = b.columns[static_cast<std::size_t>(val_idx[0])].type();
+    dstd::Vector<Series> cells;
+    for (const std::int64_t at : val_idx)
+        cells.push_back(b.columns[static_cast<std::size_t>(at)].share());
+    // A column of nulls takes the type of the others.
+    const auto typed = std::ranges::find_if_not(cells, is_as_nulls);
+    const Series like = typed == cells.end() ? cells.front().share()
+                                             : null_column_like(*typed, 0);
     bool all_same = true, any_float = false, all_numeric = true;
-    for (std::int64_t vi : val_idx) {
-        TypeId t = b.columns[static_cast<std::size_t>(vi)].type();
-        if (t != first) all_same = false;
-        if (is_float_type(t)) any_float = true;
-        if (!is_numeric(t)) all_numeric = false;
+    for (Series& c : cells) {
+        if (is_as_nulls(c) && c.type() != like.type())
+            c = null_column_like(like, c.length());
+        all_same = all_same && c.type() == like.type();
+        any_float = any_float || is_float_type(c.type());
+        all_numeric = all_numeric && is_numeric(c.type());
     }
-    TypeId common;
-    if (all_same) {
-        common = first;
-    } else if (all_numeric) {
-        common = any_float ? TypeId::Float64 : TypeId::Int64;
-    } else {
+    TypeId common = like.type();
+    if (!all_same && all_numeric && any_float) {
+        common = TypeId::Float64;
+    } else if (!all_same && all_numeric) {
+        for (Series& c : cells)
+            if (c.type() != TypeId::Uint64) c = c.cast(TypeId::Int64);
+        common = meet_number_types(lazy_internal::column_ptrs(cells));
+    } else if (!all_same) {
         return invalid_argument<
             "unpivot: value_vars must share a type or all be numeric">();
     }
@@ -4320,8 +4644,7 @@ static dstd::Result<DataFrame> unpivot_raw(
         // The slice of a frame also cuts a nested or a constant column.
         DataFrame one;
         one.names.emplace_back("value");
-        one.columns.push_back(
-            b.columns[static_cast<std::size_t>(val_idx[j])].share());
+        one.columns.push_back(cells[j].share());
         Series values = flat_copy(one.slice(from, rows).columns.front());
         if (values.type() != common) values = values.cast(common);
         return with_column(*with_variable, "value", values);
@@ -4336,7 +4659,7 @@ static dstd::Result<DataFrame> unpivot_raw(
         const auto rows = static_cast<std::size_t>(n);
         const std::size_t ids = flat_total(id_df.columns);
         for (std::size_t j = 0; j < value_vars.size(); ++j) {
-            const Series& src = b.columns[static_cast<std::size_t>(val_idx[j])];
+            const Series& src = cells[j];
             const std::size_t made =
                 src.type() == common
                     ? spill::flat_bytes(src)
@@ -4360,7 +4683,7 @@ static dstd::Result<DataFrame> unpivot_raw(
                     uneven.push_back(c.share());
             };
             for (const Series& c : id_df.columns) add_uneven(c);
-            add_uneven(b.columns[static_cast<std::size_t>(val_idx[j])]);
+            add_uneven(cells[j]);
             const std::int64_t most = lazy_internal::rows_within(
                 share, sizes[j] / static_cast<std::size_t>(n), n);
             auto added = exec::add_slices(
@@ -4797,7 +5120,7 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     }
 
     // For each output cell (r, c), the source row into `source` (or -1 = absent
-    // -> null). first/last take a row of `val_col` directly; the numeric modes
+    // -> null). first/last take a present row of `val_col`; the numeric modes
     // aggregate via group_agg, then take a row of the aggregate result. Both
     // reduce to a type-generic gather.
     Series source;
@@ -4837,7 +5160,8 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     } else {
         source = val_col.share();
         for (std::int64_t i = 0; i < n; ++i) {
-            if (idx_col.is_null(i) || col_col.is_null(i)) continue;
+            if (idx_col.is_null(i) || col_col.is_null(i) || val_col.is_null(i))
+                continue;
             dstd::String rk, ck;
             if (!try_append_cell(rk, idx_col, i, refused) ||
                 !try_append_cell(ck, col_col, i, refused))

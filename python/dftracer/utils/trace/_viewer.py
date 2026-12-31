@@ -259,6 +259,13 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         it is a plain field predicate and nothing but filters came before it;
         otherwise it filters this plan's rows.
 
+        An event filter reads each record as it is written, with ``==``, ``<``
+        and ``is_in`` alike: ``ph`` is the letter or number of the record, and
+        ``ts`` and ``dur`` do not have :meth:`time_scale` applied. A filter
+        after :meth:`lazy`, or one that is not a plain field predicate, such as
+        a comparison with NaN or infinity, reads the columns: ``ph`` is a number
+        there and the times are scaled.
+
         Over table files it takes an expression and filters their rows; the
         index of a table prunes chunks for it when the index is fresh."""
         if self._is_table():

@@ -37,6 +37,13 @@ dstd::Optional<dftracer::utils::dataframe::Schema> aggregated_output_schema(
 dstd::Result<dftracer::utils::dataframe::DataFrame> finalize_engine_result(
     const dftracer::utils::dataframe::AggState& state, const ViewPlan& plan);
 
+/// finalize_engine_result for the state of a run of `plan`. A state that no
+/// event reached first takes the types of the columns from a run over no rows,
+/// so its answer has the types of one with events.
+coro::CoroTask<dstd::Result<dftracer::utils::dataframe::DataFrame>>
+finalize_scan_result(dftracer::utils::dataframe::AggState& state,
+                     const ViewPlan& plan);
+
 /// Whether an aggregation of `plan` reads every event overlapping its window
 /// (a windowed occupancy aggregate) rather than those starting in it.
 bool scans_by_overlap(const ViewPlan& plan);

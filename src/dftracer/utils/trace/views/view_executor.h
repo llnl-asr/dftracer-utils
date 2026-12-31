@@ -95,7 +95,7 @@ dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan);
 
 /// The no-scan fast paths, in order: the first-touch raw-gzip bootstrap, then
 /// the aggregation tier. On a hit fills `out` (a mergeable engine AggState,
-/// finalize with finalize_engine_result) and returns true; false means the
+/// finalize with finalize_scan_result) and returns true; false means the
 /// query must scan. The AggState rollup is served separately by
 /// try_serve_rollup (it returns a finalized DataFrame). A bootstrap that fails
 /// is an error result.

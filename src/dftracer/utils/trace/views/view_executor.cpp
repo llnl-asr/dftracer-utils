@@ -72,6 +72,7 @@
 #include <dftracer/utils/trace/views/view_counter_format.h>
 #include <dftracer/utils/trace/views/view_definition.h>
 #include <dftracer/utils/trace/views/view_executor.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 #include <dftracer/utils/trace/views/view_system_collect.h>
@@ -148,16 +149,8 @@ static bool all_files_fresh(const ViewPlan& plan) {
 }
 
 bool export_bootstrap_eligible(const ViewPlan& plan) {
-    if (plan.query || plan.time_range || plan.offset || plan.limit ||
-        plan.phase != Phase::Any || !plan.select.empty() ||
-        plan.files.empty() || plan.cancelled)
-        return false;
-    // The pass writes every line, or every line but the metadata records.
-    const dstd::String& data = plan_record_schema(plan).data;
-    if (!plan.all_records && !data.empty() &&
-        data != dftracer::utils::trace::index::NO_METADATA)
-        return false;
-    return all_files_fresh(plan);
+    return reads_each_record(plan) && plan.select.empty() &&
+           !plan.files.empty() && !plan.cancelled && all_files_fresh(plan);
 }
 
 // Appends the selected paths of one NDJSON event to `out` as a flat JSON object
@@ -1621,9 +1614,7 @@ class DistinctRowFold : public UnitlessFold {
         }
         for (const FoldEvent& ev : batch.events) {
             const Position pos{seq, row_in_unit_++};
-            if (ev.phase == RecordPhase::Unknown ||
-                (!keep_metadata_ && ev.phase == RecordPhase::Metadata))
-                continue;
+            if (leaves_out(ev.phase, keep_metadata_)) continue;
             scratch_.clear();
             append_key(ev);
             auto [it, inserted] = index_.try_emplace(scratch_, entries_.size());
@@ -2336,6 +2327,7 @@ class BranchDriverFold : public UnitlessFold {
                 else
                     consumers_[i](event, line);
             }
+            if (b.notes) b.notes->read(event, false);
         }
         return {};
     }
@@ -2430,7 +2422,8 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 if (!try_serve_aggregate_no_scan_ok.has_value())
                     co_return try_serve_aggregate_no_scan_ok.error();
                 if (*try_serve_aggregate_no_scan_ok) {
-                    auto finalized = finalize_engine_result(*served, *full);
+                    auto finalizing = finalize_scan_result(*served, *full);
+                    auto finalized = co_await std::move(finalizing);
                     if (!finalized) co_return finalized.error();
                     auto post =
                         apply_agg_post_ops(std::move(*finalized), *full);
@@ -2447,7 +2440,8 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 if (br.agg->partial_out) {
                     *br.agg->partial_out = encode_agg_partial(**st);
                 } else {
-                    auto finalized = finalize_engine_result(**st, *full);
+                    auto finalizing = finalize_scan_result(**st, *full);
+                    auto finalized = co_await std::move(finalizing);
                     if (!finalized) co_return finalized.error();
                     auto post =
                         apply_agg_post_ops(std::move(*finalized), *full);
@@ -2479,8 +2473,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         !agg_b[0]->br->agg->partial_out) {
         auto agg_state = co_await build_engine_agg_state(*agg_b[0]->agg_plan);
         if (!agg_state) co_return agg_state.error();
-        auto finalized =
-            finalize_engine_result(**agg_state, *agg_b[0]->agg_plan);
+        auto finalizing =
+            finalize_scan_result(**agg_state, *agg_b[0]->agg_plan);
+        auto finalized = co_await std::move(finalizing);
         if (!finalized) co_return finalized.error();
         auto post =
             apply_agg_post_ops(std::move(*finalized), *agg_b[0]->agg_plan);
@@ -2562,10 +2557,12 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         dstd::Vector<dstd::String> named;
         for (const dataframe::Field& f : sb.plan->named_columns)
             named.push_back(f.name);
+        auto forms = scan::catalog_forms(*sb.plan);
+        if (!forms) co_return forms.error();
         streams.push_back(dstd::make_unique<StreamRowFold>(
             sb.channel, sb.budget, intern_owner, sb.plan->select,
             sb.plan->time_scale, keep_metadata, false, sb.plan, sb.dropped,
-            plan_by_path(*sb.plan), false, nullptr, std::move(named),
+            plan_by_path(*sb.plan), false, std::move(*forms), std::move(named),
             sb.plan->scalar_columns));
     }
 
@@ -2660,8 +2657,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
             *agg_b[i]->br->agg->partial_out = encode_agg_partial(branch_state);
             continue;
         }
-        auto finalized =
-            finalize_engine_result(branch_state, *agg_b[i]->agg_plan);
+        auto finalizing =
+            finalize_scan_result(branch_state, *agg_b[i]->agg_plan);
+        auto finalized = co_await std::move(finalizing);
         if (!finalized) co_return finalized.error();
         auto post =
             apply_agg_post_ops(std::move(*finalized), *agg_b[i]->agg_plan);
@@ -2775,7 +2773,7 @@ dstd::Result<dataframe::DataFrame> merge_partials_to_table(
         if (!empty) return empty.error();
         state = std::move(*empty);
     }
-    return finalize_engine_result(*state, p);
+    return finalize_scan_result(*state, p).get();
 }
 
 }  // namespace dftracer::utils::trace::views::detail

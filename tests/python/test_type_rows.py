@@ -145,6 +145,34 @@ def test_the_type_rows_meet_as_the_whole_partitions_do(shape):
     assert outcomes == {True, False}
 
 
+INT_LISTS = {
+    "list": lambda v, t: pa.array([v], pa.list_(t)),
+    "large": lambda v, t: pa.array([v], pa.large_list(t)),
+    "fixed": lambda v, t: pa.array([v], pa.list_(t, 2)),
+    "list-list": lambda v, t: pa.array([[v]], pa.list_(pa.list_(t))),
+    "struct-list": lambda v, t: pa.array([{"a": v}], pa.struct([("a", pa.list_(t))])),
+    "dict-list": lambda v, t: pa.DictionaryArray.from_arrays(
+        pa.array([0]), pa.array([v], pa.list_(t))
+    ),
+}
+
+
+@pytest.mark.parametrize("signed", [[2, 2], [2, -2]])
+@pytest.mark.parametrize("unsigned", [[3, 3], [3, 2**63 + 1]])
+@pytest.mark.parametrize("shape", INT_LISTS)
+def test_the_type_rows_hold_the_sign_and_the_size_of_the_items_of_a_list(shape, signed, unsigned):
+    make = INT_LISTS[shape]
+    parts = [
+        DataFrame.from_arrow(pa.table({"v": make(signed, pa.int64())})),
+        DataFrame.from_arrow(pa.table({"v": make(unsigned, pa.uint64())})),
+    ]
+    rows = [_frame._ext._dataframe_from_bytes(_frame._types(p).rows) for p in parts]
+    assert met(rows) == met(parts) is not None
+    full = _frame._ext.DataFrame._full_rows(_frame._concat(parts))
+    cut = [p for p, v in zip(parts, (signed, unsigned)) if v[0] == v[1]]
+    assert met([full, *cut]) == met(parts)
+
+
 def shuffled_types(parts):
     """The types of the partitions of a shuffle, or ``None`` when they do not meet."""
     base = 0

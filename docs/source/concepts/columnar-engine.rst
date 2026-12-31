@@ -185,12 +185,17 @@ A lazy frame pulls one batch per scan from its stream and rejects repeated scans
 When a failure occurs, ``get_next`` returns ``EIO`` and records the message in ``get_last_error``.
 A non-``None`` ``requested_schema`` is rejected.
 
+.. _arrow-extra:
+
 The first batch of a ``LazyFrame`` stream fixes its schema.
 When every query source declares its columns, subsequent batches must share that exact schema.
+Such a plan with a column whose type only its rows tell reads all of them before the first batch, so each batch has the same type.
 A batch with mismatched columns terminates the stream with ``EIO``.
 Use ``collect()`` when columns vary across declared sources.
 When a source is schemaless, the stream adds an ``_extra`` string column.
 Columns absent from the first batch, or whose types change, are packed into ``_extra`` as a JSON object per row.
+There a date, a time, a timestamp or a duration is its stored integer count, and a decimal is its exact text.
+A binary value has no JSON form, so it terminates the stream with ``EIO``; cast the column first.
 ``Series.from_arrow`` also accepts a ``pyarrow.ChunkedArray`` and preserves one chunk per batch.
 
 The tables below list the complete operation catalog, linking to Python references.
@@ -312,7 +317,7 @@ Shortcut aggregations like ``group_by(keys).max()`` retain temporal columns in t
 Moment statistics ``variance``, ``stddev``, ``skewness``, and ``kurtosis`` reduce values with Highway SIMD passes.
 ``abs``, ``clip``, and ``round`` are Highway kernels.
 ``rank`` reuses the SIMD ``argsort`` kernel.
-``cumsum``, ``cummax``, ``cummin``, and ``rolling`` execute sequential scans using running accumulators or monotonic deques.
+``cumsum``, ``cummax``, ``cummin``, and ``rolling`` execute sequential scans using running accumulators.
 
 Relational and ordering operations share parity on the View interface.
 ``TraceViewer`` exposes ``group_by``, ``agg``, ``join``, ``limit``, ``sort_by``, and ``topk``.

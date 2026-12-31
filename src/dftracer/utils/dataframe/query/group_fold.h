@@ -79,6 +79,10 @@ class GroupFold {
     struct Arg;
     using Sketch = dataframe::MergeSketch;
 
+    /// Folds the rows of `columns`, one group id each, into the engine.
+    dstd::Result<void> accumulate(dstd::Span<const dataframe::Series> columns,
+                                  dstd::Span<const std::int64_t> gid);
+    dstd::Result<dstd::Vector<dataframe::Series>> columns_without_rows();
     void arg(std::size_t a, const dataframe::Series& in,
              const dataframe::Series& by, dstd::Span<const std::int64_t> gid);
     void sketches(std::size_t a, const dataframe::Series& in,
@@ -94,6 +98,9 @@ class GroupFold {
     std::int64_t null_group_ = -1;
     std::int64_t group_count_ = 0;
     std::int64_t rows_ = 0;
+    /// The columns of the first batch of no rows, for the types of an answer
+    /// with no group.
+    dstd::Vector<dataframe::Series> typed_;
     dstd::Vector<dstd::Vector<dataframe::Series>> key_parts_;
     dataframe::AggStatePtr engine_;
     struct Distinct {

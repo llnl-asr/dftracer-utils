@@ -277,6 +277,11 @@ bool expr_is_volatile(const Expr& e) {
     });
 }
 
+bool expr_calls_udf(const Expr& e) {
+    return any_node(e.node(),
+                    [](const ExprNode& n) { return n.kind == ExprKind::Udf; });
+}
+
 namespace {
 std::int32_t node_max_col(
     const dftracer::utils::dstd::SharedPtr<const ExprNode>& n) {
@@ -1213,6 +1218,7 @@ class Compiler {
         if (is_unknown(a0) || is_unknown(b0)) return false;
         a = (this->*as)(a0, who);
         b = (this->*as)(b0, who);
+        meet(a, b);
         return true;
     }
 
@@ -1310,8 +1316,8 @@ class Compiler {
             case ExprKind::Fillna: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "fillna");
                 const dftu_scalar fill = n->scalar;
+                Val a = as_scalar_type(as_col(a0, "fillna"), fill);
                 if (is_text_type(a.type) ? fill.kind != DFTU_SCALAR_TAG_STR &&
                                                fill.kind != DFTU_SCALAR_TAG_NULL
                                          : fill.kind == DFTU_SCALAR_TAG_STR)
@@ -1333,6 +1339,7 @@ class Compiler {
                     (is_int_type(a.type) || a.type == TypeId::Float16 ||
                      a.type == TypeId::Float32))
                     a = cast(a, TypeId::Float64);
+                a = as_scalar_type(a, n->scalar);
                 return {false,
                         emit(OpCmp, a.slot, -1, n->i, n->scalar),
                         TypeId::Bool,
@@ -1461,6 +1468,9 @@ class Compiler {
                 Val a = as_col(a0, "is_in");
                 if (!n->values.valid())
                     return fail("expr: is_in needs a values column");
+                a = untyped_as(a, is_text_type(n->values.type())
+                                      ? TypeId::String
+                                      : n->values.type());
                 // No value matches nothing, whatever type the empty list has.
                 if (n->values.length() > 0 &&
                     value_domain(a.type) != value_domain(n->values.type()))
@@ -1663,13 +1673,14 @@ class Compiler {
             case ExprKind::ListLen: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
+                if (is_untyped(a0)) return typed_null(TypeId::Int64);
                 as_list(a0, "list_len");
                 return col_val(emit(OpListLen, a0.slot, -1, 0, {}),
                                TypeId::Int64);
             }
             case ExprKind::ListGet: {
                 Val a0 = compile(n->a.get());
-                if (is_unknown(a0)) return unknown_val();
+                if (is_unknown(a0) || is_untyped(a0)) return a0;
                 const DataType elem = as_list(a0, "list_get");
                 return {false,
                         emit(OpListGet, a0.slot, -1, 0, n->scalar),
@@ -1680,6 +1691,7 @@ class Compiler {
             case ExprKind::ListSum: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
+                if (is_untyped(a0)) return typed_null(TypeId::Int64);
                 const TypeId e = as_list(a0, "list_sum").id;
                 const TypeId t = e == TypeId::Float32 || e == TypeId::Float64
                                      ? TypeId::Float64
@@ -1689,6 +1701,7 @@ class Compiler {
             case ExprKind::ListContains: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
+                if (is_untyped(a0)) return typed_null(TypeId::Bool);
                 as_list(a0, "list_contains");
                 return col_val(emit(OpListContains, a0.slot, -1, 0, n->scalar),
                                TypeId::Bool);
@@ -1720,9 +1733,40 @@ class Compiler {
     // kernel keeps the arm's parameters; clip, fillna, the unary kernels and
     // least/greatest do not.
     static DataType full_of(const Val& a, const Val& b, TypeId t) {
-        if (!a.is_scalar && a.type == t) return a.full;
-        if (!b.is_scalar && b.type == t) return b.full;
-        return scalar(t);
+        DataType full = !a.is_scalar && a.type == t   ? a.full
+                        : !b.is_scalar && b.type == t ? b.full
+                                                      : scalar(t);
+        full.set_untyped(is_untyped(a) && is_untyped(b));
+        return full;
+    }
+
+    static bool is_untyped(const Val& v) {
+        return !v.is_scalar && v.type != TypeId::List && v.full.is_untyped();
+    }
+
+    // `v`, or nulls of type `t` for a column of nulls that has no type yet.
+    Val untyped_as(const Val& v, TypeId t) {
+        return is_untyped(v) && v.type != t ? typed_null(t) : v;
+    }
+
+    Val as_scalar_type(const Val& v, const dftu_scalar& s) {
+        if (s.kind == DFTU_SCALAR_TAG_NULL) return v;
+        return untyped_as(v, type_of(s));
+    }
+    static TypeId type_of(const dftu_scalar& s) {
+        return s.kind == DFTU_SCALAR_TAG_STR   ? TypeId::String
+               : s.kind == DFTU_SCALAR_TAG_F64 ? TypeId::Float64
+               : s.kind == DFTU_SCALAR_TAG_U64 ? TypeId::Uint64
+                                               : TypeId::Int64;
+    }
+
+    // Of two operands, one of nulls with no type yet takes the other's type.
+    void meet(Val& a, Val& b) {
+        if (is_untyped(a) == is_untyped(b)) return;
+        Val& none = is_untyped(a) ? a : b;
+        const Val& typed = is_untyped(a) ? b : a;
+        none = typed.is_scalar ? as_scalar_type(none, typed.scalar)
+                               : null_like(typed);
     }
 
     // Two arms the select kernel can join: a temporal or decimal column only
@@ -1745,6 +1789,7 @@ class Compiler {
     // A numeric operand as Int64, Uint64 or Float64, the three types the
     // duql kernels read; a literal broadcasts.
     Val num(Val v, dstd::StringView who) {
+        v = untyped_as(v, TypeId::Int64);
         if (v.is_scalar)
             return broadcast(v.scalar, v.scalar.kind == DFTU_SCALAR_TAG_F64
                                            ? TypeId::Float64
@@ -1855,18 +1900,18 @@ class Compiler {
     Val compile_convert(const ExprNode* n) {
         Val a0 = compile(n->a.get());
         if (is_unknown(a0)) return unknown_val();
+        const auto op = static_cast<ConvertOp>(n->i);
+        const TypeId t = op == ConvertOp::Int     ? TypeId::Int64
+                         : op == ConvertOp::Float ? TypeId::Float64
+                                                  : TypeId::String;
         Val a = operand(a0, "convert");
         if (!is_num_type(a.type) && !is_text_type(a.type) &&
             a.type != TypeId::Bool)
             return fail(
                 dstd::fmt<"expr: convert needs a scalar operand, got {}">(
                     type_name(a.type)));
-        const auto op = static_cast<ConvertOp>(n->i);
         if (op == ConvertOp::Int && a.type == TypeId::Int64) return a;
         if (op == ConvertOp::String && a.type == TypeId::String) return a;
-        const TypeId t = op == ConvertOp::Int     ? TypeId::Int64
-                         : op == ConvertOp::Float ? TypeId::Float64
-                                                  : TypeId::String;
         return col_val(emit(OpConvert, a.slot, -1, n->i, {}), t);
     }
 
@@ -1900,6 +1945,7 @@ class Compiler {
         if (is_unknown(a0)) return unknown_val();
         const DataType list_str = list_of(scalar(TypeId::String));
         if (fn == StrFn::Join) {
+            if (is_untyped(a0)) return typed_null(TypeId::String);
             const DataType elem = as_list(a0, "join");
             if (elem.id != TypeId::String)
                 return fail(
@@ -1986,7 +2032,7 @@ class Compiler {
     // A string operand: String always; Binary too when `binary_ok` (the
     // predicate / length / find kernels read bytes, the maps produce text).
     Val as_str(Val v, dstd::StringView who, bool binary_ok) {
-        Val a = as_col(v, who);
+        Val a = untyped_as(as_col(v, who), TypeId::String);
         // The kernels read 32-bit offsets: a large column casts to its small
         // type first, which fails only past 2 GiB of text.
         if (a.type == TypeId::LargeString) a = cast(a, TypeId::String);
@@ -2135,6 +2181,7 @@ class Compiler {
         Val a = compile(n->a.get());
         Val b = compile(n->b.get());
         if (is_unknown(a) || is_unknown(b)) return unknown_val();
+        meet(a, b);
         if (a.is_scalar && b.is_scalar) return fold(op, a.scalar, b.scalar);
         const bool keep_half = keeps_half(a, b);
         if (keep_half && a.is_scalar) a.scalar = scalar_as_half(a.scalar);
@@ -2311,6 +2358,7 @@ class Compiler {
             a = typed_col(a);
             b = null_like(a);
         }
+        meet(a, b);
         if (keeps_half(a, b)) {
             // Both arms meet in Float32, where every peer is exact.
             for (Val* v : {&a, &b})
@@ -3287,7 +3335,8 @@ Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code) {
     BoolCells c(a->length);
     if (!order_rows(
             a, b, [&](std::int64_t i, dftracer::utils::dstd::Optional<int> o) {
-                if (o) c.set(i, apply_cmp(op, *o));
+                // A NaN has no order: only `!=` is true, as IEEE.
+                c.set(i, o ? apply_cmp(op, *o) : op == CmpOp::Ne);
             }))
         return {};
     return c.finish();
@@ -5002,7 +5051,10 @@ dstd::Result<void> require_evaluated(dstd::Span<const Series> outs,
 dstd::Vector<DataType> types_of(dstd::Span<const Series* const> inputs) {
     dstd::Vector<DataType> out;
     out.reserve(inputs.size());
-    for (const Series* s : inputs) out.push_back(s->data_type());
+    for (const Series* s : inputs) {
+        out.push_back(s->data_type());
+        if (is_weak_list(*s)) out.back().set_untyped(true);
+    }
     return out;
 }
 

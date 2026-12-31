@@ -125,6 +125,9 @@ struct ScannedCatalog {
     dftracer::utils::store::SourceStat revision;
     dstd::HashMap<dstd::String, dftracer::utils::trace::index::store::PathStat>
         paths;
+    /// Whether `paths` holds only what a filtered scan noted at the start of
+    /// its units. Only an answer with no rows reads those.
+    bool is_partial = false;
 };
 
 /// The scanned catalogs, by file path.
@@ -279,6 +282,10 @@ struct ViewPlan {
     /// Copies of the plan share it, so each file is scanned once.
     dstd::SharedPtr<LockedSharedPtr<const ScannedCatalogs>> scanned_catalogs =
         dstd::make_shared<LockedSharedPtr<const ScannedCatalogs>>();
+
+    /// The plans that a shared scan answers, which keep what it notes. Their
+    /// filters are not in the scan's own plan.
+    dstd::Vector<dstd::SharedPtr<const ViewPlan>> notes_readers;
 
     /// The files' record_schema, memoized by plan_record_schema.
     mutable LockedSharedPtr<const dftracer::utils::trace::index::RecordSchema>

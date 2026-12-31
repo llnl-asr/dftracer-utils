@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -394,5 +396,81 @@ TEST_SUITE("ViewScanner") {
             CHECK(output.fold_names[i] == names[i]);
             CHECK(output.fold_leaf_counts[i] == leaves[i]);
         }
+    }
+
+    TEST_CASE("ViewScanner - notes hold paths and types, and no value") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        constexpr std::size_t VALUE = std::size_t{1} << 20;
+        const dstd::Path pfw = env.dir() / "big.pfw";
+        dftu_utils_test::FileOut ofs(pfw);
+        for (char c = 'a'; c < 'i'; ++c)
+            ofs << R"({"ph":1,"name":"read","cat":"POSIX","pid":1,"tid":1,"ts":1,)"
+                << R"("dur":1,"args":{"r":1,"big":")" << dstd::String(VALUE, c)
+                << "\"}}\n";
+        ofs.close();
+        const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+        compress_file_to_gzip(pfw.str(), gz);
+
+        dftracer::utils::dstd::StringIntern intern;
+        detail::FoldEventBuffer buffer;
+        ViewScannerInput input = whole_file_input(gz, 1024);
+        input.view.with_query("args.r > 9");
+        input.fold_intern = &intern;
+        input.fold_buffer = &buffer;
+        std::atomic<bool> row_seen{false};
+        PathNotes notes(input.view, &row_seen);
+        notes.start_unit(gz.str(), {});
+        input.notes = &notes;
+        ViewScannerUtility reader;
+        CHECK(collect_view_output(reader, input).fold_names.empty());
+        CHECK_FALSE(row_seen.load());
+        CHECK(intern.allocated_bytes() < VALUE);
+
+        detail::ScannedCatalogs held;
+        notes.add_to(held);
+        REQUIRE(held.size() == 1);
+        const auto& paths = held.begin()->second.paths;
+        REQUIRE(paths.contains("args.big"));
+        CHECK(paths.find("args.big")->second.type ==
+              trace::index::store::PathType::String);
+        CHECK(paths.contains("args.r"));
+    }
+
+    TEST_CASE("ViewScanner - a row ends the noting at any place of a unit") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        constexpr int EVENTS =
+            static_cast<int>(common::constants::scan::NOTED_UNIT_EVENTS) + 50;
+        const dstd::Path gz = create_pfw_gz(env, EVENTS);
+        constexpr int LAST_TS = 1000 + (EVENTS - 1) * 100;
+        const auto sees_row = [&](bool is_decoded, bool has_query) {
+            dftracer::utils::dstd::StringIntern intern;
+            detail::FoldEventBuffer buffer;
+            ViewScannerInput input = whole_file_input(gz, 1024);
+            input.view.include_metadata = false;
+            if (has_query)
+                input.view.with_query(dstd::fmt<"ts >= {}">(LAST_TS));
+            else
+                input.view.window = {LAST_TS, LAST_TS + 1000};
+            if (is_decoded) {
+                input.fold_intern = &intern;
+                input.fold_buffer = &buffer;
+            }
+            std::atomic<bool> row_seen{false};
+            PathNotes notes(input.view, &row_seen);
+            notes.start_unit(gz.str(), {});
+            input.notes = &notes;
+            ViewScannerUtility reader;
+            collect_view_output(reader, input);
+            CHECK_FALSE(notes.is_open());
+            return row_seen.load();
+        };
+        for (const bool is_decoded : {false, true})
+            for (const bool has_query : {false, true}) {
+                CAPTURE(is_decoded);
+                CAPTURE(has_query);
+                CHECK(sees_row(is_decoded, has_query));
+            }
     }
 }

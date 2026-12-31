@@ -21,18 +21,13 @@ namespace dftracer::utils::dataframe {
 /// a column name is not covered, and the caller then composes the plan.
 dstd::Optional<LazyFrame> native_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-    GroupwiseOp kind, std::int64_t n, const Schema& typed);
-
-/// `plan` with its last step, a frame op that keeps its input columns and
-/// appends `appended`, declaring those column types, so the plan's schema
-/// knows them before it runs. `plan` itself when the last step is no such op.
-LazyFrame declare_appended_types(const LazyFrame& plan,
-                                 dstd::Span<const DataType> appended);
+    GroupwiseOp kind, std::int64_t n, NanRule nan, const Schema& typed);
 
 /// The window plan of the same transform: what the native step must equal.
 dstd::Result<LazyFrame> composed_group_transform(
     const LazyFrame& plan, dstd::Span<const dstd::String> keys,
-    GroupwiseOp kind, std::int64_t n, RankMethod method, bool ascending);
+    GroupwiseOp kind, std::int64_t n, RankMethod method, bool ascending,
+    NanRule nan = NanRule::Missing);
 
 /// The rows the native transform has grouped on one numeric key column with no
 /// key string, since the process started. For tests: a plan that should take

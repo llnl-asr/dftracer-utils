@@ -305,3 +305,100 @@ def test_a_spec_string_before_a_spec_tuple_stays_a_spec(spec):
     df = DataFrame({"k": [1, 1], "v": [2, 3]})
     got = df.group_by("k", spec, ("sum", "v", "z", "", 0.0, 0, 0)).to_dict()
     assert got["k"] == [1] and got["z"] == [5] and len(got) == 3
+
+
+@pytest.mark.parametrize("how", ["eager", "lazy", "spill"])
+def test_a_null_never_ranks_in_top_k(how):
+    f = DataFrame({"v": [None, 1, 5, None], "i": [0, 1, 2, 3]})
+    source = {"eager": f, "lazy": f.lazy(), "spill": f.lazy().memory_budget(1)}[how]
+
+    def rows(out):
+        return (out if how == "eager" else out.collect())["i"].to_list()
+
+    assert rows(source.top_k(3, by="v")) == [2, 1]
+    assert rows(source.bottom_k(3, by="v")) == [1, 2]
+    assert rows(source.top_k(1, by="v")) == [2]
+
+
+@pytest.mark.parametrize("how", ["eager", "lazy", "spill"])
+@pytest.mark.parametrize("values", [[None, 5, None, 7, None], [None, "a", None, "b", None]])
+def test_the_first_and_last_of_a_pivot_skip_a_null(values, how):
+    f = DataFrame({"i": [1, 1, 1, 1, 2], "on": ["x"] * 5, "v": values})
+    source = {"eager": f, "lazy": f.lazy(), "spill": f.lazy().memory_budget(1)}[how]
+    for agg, cell in (("first", values[1]), ("last", values[3])):
+        out = source.pivot("i", "on", "v", agg)
+        out = out if how == "eager" else out.collect()
+        assert out.to_dict() == {"i": [1, 2], "x": [cell, None]}
+
+
+def test_a_part_of_untyped_nulls_takes_the_type_of_the_others():
+    pa = pytest.importorskip("pyarrow")
+
+    def part(values):
+        return DataFrame.from_arrow(pa.table({"a": values}))
+
+    untyped = part(pa.nulls(2))
+    for typed in (
+        pa.array([None], pa.int64()),
+        pa.array([None], pa.float64()),
+        pa.array([None], pa.bool_()),
+        pa.array([None], pa.timestamp("us")),
+        pa.array([None], pa.list_(pa.int64())),
+        pa.array([[1, 2]]),
+        pa.array([3]),
+    ):
+        for out in (untyped.concat(part(typed)), part(typed).concat(untyped)):
+            column = out.to_arrow().column("a")
+            assert column.type == typed.type
+            assert column.null_count == 2 + typed.null_count
+
+
+@pytest.mark.parametrize("budget", [None, 1])
+def test_a_plan_of_untyped_nulls_takes_the_type_of_the_others(budget):
+    pa = pytest.importorskip("pyarrow")
+    from dftracer.utils import concat
+
+    def part(values):
+        return DataFrame.from_arrow(pa.table({"b": range(len(values)), "a": values}))
+
+    untyped = part(pa.nulls(2))
+    steps = {
+        "no step": lambda p: p,
+        "rename": lambda p: p.rename({"a": "c"}).rename({"c": "a"}),
+        "filter": lambda p: p.filter(col("b") >= 0).head(9),
+        "with_column": lambda p: p.with_column("c", col("b") + 1).select("b", "a"),
+    }
+    for typed in (
+        pa.array([None], pa.int64()),
+        pa.array([None], pa.bool_()),
+        pa.array([None], pa.timestamp("ms", "UTC")),
+        pa.array([None], pa.decimal128(9, 2)),
+        pa.array([None], pa.list_(pa.int64())),
+        pa.array([[1, 2]]),
+        pa.array([{"x": 1.5}]),
+        pa.array(["t"]),
+        pa.array([3]),
+    ):
+        other = part(typed)
+        for order in ([untyped, other], [other, untyped], [untyped, untyped, other]):
+            nulls = sum(f["a"].null_count for f in order)
+            column = concat(order).collect().to_arrow().column("a")
+            assert (column.type, column.null_count) == (typed.type, nulls)
+            for name, step in steps.items():
+                plan = concat([step(f.lazy()) for f in order])
+                plan = plan if budget is None else plan.memory_budget(budget)
+                got = plan.collect()
+                assert got.to_arrow().column("a").type == typed.type, name
+                assert got.to_arrow().column("a").null_count == nulls, name
+                assert plan.schema == got.schema, name
+
+
+def test_a_plan_whose_text_has_a_value_does_not_meet_a_number():
+    text = DataFrame({"a": ["x", None]})
+    numbers = DataFrame({"a": [1]})
+    for left, right in ((text, numbers), (numbers, text)):
+        with pytest.raises(ValueError, match="column 'a' type differs"):
+            left.lazy().concat(right.lazy()).collect()
+        filled = left.lazy().fill_null("z") if left is text else left.lazy()
+        with pytest.raises(ValueError, match="column 'a' type differs"):
+            filled.concat(right.lazy()).collect()

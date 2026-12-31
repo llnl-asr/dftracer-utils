@@ -489,3 +489,29 @@ def test_arg_true_and_arg_topk_name_the_rows_filter_and_topk_keep():
     assert ours["b"]._arg_topk(2, True).to_list() == [5, 3]
     assert ours["b"]._arg_topk(2, False).to_list() == [4, 0]
     assert ours[mask].index.to_list() == [0, 1, 3, 5]
+
+
+def test_a_labelled_frame_concats_with_one_that_has_no_labels():
+    ours, theirs = DataFrame({"a": [1, 2]}), pd.DataFrame({"a": [1, 2]})
+    other = DataFrame({"a": [3]})
+    for n in (0, 1):
+        want = pd.concat([theirs.tail(n), pd.DataFrame({"a": [3]})])
+        got = ours.tail(n).concat(other)
+        assert got["a"].to_list() == want["a"].tolist()
+        assert got.index.to_list() == want.index.tolist()
+        back = other.concat(ours.tail(n))
+        assert back["a"].to_list() == [3, *theirs.tail(n)["a"]]
+
+
+def test_a_concat_finds_the_labels_at_any_place():
+    late = DataFrame({"a": [1, 2]}).tail(1).with_column("b", Series([9]))
+    plain = DataFrame({"a": [3], "b": [4]})
+    assert late.concat(plain)["b"].to_list() == [9, 4]
+    assert plain.concat(late)["b"].to_list() == [4, 9]
+    first = DataFrame({"k": [7], "a": [1]}).set_index("k")
+    last = DataFrame({"a": [2], "k": [8]}).set_index("k")
+    for out in (first.concat(last), first.lazy().concat(last.lazy()).collect()):
+        assert out.reset_index().to_dict() == {"k": [7, 8], "a": [1, 2]}
+        assert out.index_names() == ["k"]
+    with pytest.raises(ValueError, match="schema"):
+        first.concat(DataFrame({"b": [2], "k": [8]}).set_index("k"))

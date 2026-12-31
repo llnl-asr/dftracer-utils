@@ -115,3 +115,30 @@ def test_an_eager_join_gives_its_key_in_the_left_type(left, right, how):
     assert out.schema.field("k").type == left
     want = frame(["a", "b"], left)
     assert sorted(out.column("k").to_pylist()) == want["k"].to_list()
+
+
+@pytest.mark.parametrize("run", ["eager", "lazy", "spill"])
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (pa.string(), pa.large_string()),
+        (pa.large_string(), pa.string()),
+        (pa.binary(), pa.large_binary()),
+    ],
+    ids=str,
+)
+def test_an_asof_join_takes_group_keys_of_two_text_widths(left, right, run):
+    def frame(kind, **columns):
+        keys = pa.array([_text(i, kind) for i in (1, 2)], kind)
+        return DataFrame.from_arrow(pa.table({"t": [3, 3], "k": keys, **columns}))
+
+    a, b = frame(left), frame(right, v=[7, 8])
+    if run == "eager":
+        out = a.asof(b, on="t", by=["k"])
+    else:
+        plan = a.lazy() if run == "lazy" else a.lazy().memory_budget(1)
+        out = plan.asof(b.lazy(), on="t", by=["k"]).collect()
+    assert dict(zip(out["k"].to_list(), out["v"].to_list())) == {
+        _text(1, left): 7,
+        _text(2, left): 8,
+    }

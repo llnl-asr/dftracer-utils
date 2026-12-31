@@ -367,7 +367,8 @@ PyObject* LazyFrame_group_transform(PyObject* self, PyObject* args,
     return run_lazy_op([&] {
         return b->lf.group_by(a.keys).transform(
             static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
-            static_cast<dataframe::RankMethod>(a.method), a.ascending != 0);
+            static_cast<dataframe::RankMethod>(a.method), a.ascending != 0,
+            a.nan());
     });
 }
 
@@ -1237,12 +1238,13 @@ PyMethodDef LazyFrame_methods[] = {
      "column, a streaming one-group group-by."},
     kw_method(
         "_group_transform", LazyFrame_group_transform,
-        "_group_transform(keys, kind, n=0, method='average', ascending=True) "
-        "-> "
+        "_group_transform(keys, kind, n=0, method='average', ascending=True, "
+        "nan_missing=True) -> "
         "LazyFrame: the group-wise transform `kind` (cumsum, cummax, cummin, "
         "cumcount, shift, diff, pct_change, rank, ngroup, head, tail, nth) "
         "over "
-        "the groups of `keys`, one value per input row in input order."),
+        "the groups of `keys`, one value per input row in input order. A NaN "
+        "is missing, as in pandas, or a value."),
     {"_reduce_specs", LazyFrame_reduce_specs, METH_VARARGS,
      "_reduce_specs(agg, keys=None) -> list[tuple]: the spec tuples "
      "that broadcast `agg` over every eligible non-key column, for group_by."},

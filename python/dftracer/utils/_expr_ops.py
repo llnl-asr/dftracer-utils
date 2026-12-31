@@ -33,6 +33,7 @@ from ._expr import (
     ColumnOpNode,
     Expr,
     Lit,
+    PandasFill,
     Scalar,
     has_column_op,
     split_column_ops,
@@ -41,7 +42,7 @@ from ._groupby import GroupBy
 from ._series import Series
 
 if TYPE_CHECKING:
-    from ._lazyframe import LazyFrame, LazyGroupBy
+    from ._lazyframe import LazyFrame
 
 
 def _tokens(op: str) -> tuple[list[str], str]:
@@ -237,12 +238,17 @@ def _eager_over(
     columns: dict[str, Series], value: Series, spec: ColumnOp, second: Series | None
 ) -> Series:
     keys = spec.over or []
-    if spec.kind is None:
-        raise TypeError(f"{spec.op}: over() has no group-wise form for this op")
     name = free_name("__dftu_v__", keys)
     frame = DataFrame.from_dict({**{k: columns[k] for k in keys}, name: value})
-    out = GroupBy(frame, keys)._transform(spec.kind, spec.n, _rank_name(spec), _ascending(spec))
+    out = _ext.DataFrame._group_transform(frame, keys, *_transform_args(spec))
     return out[name]
+
+
+def _transform_args(spec: ColumnOp) -> tuple[str, int, str, bool, bool]:
+    """What the engine's group transform takes after the keys."""
+    if spec.kind is None:
+        raise TypeError(f"{spec.op}: over() has no group-wise form for this op")
+    return spec.kind, spec.n, _rank_name(spec), _ascending(spec), spec.nan_missing
 
 
 def _within(expr: Expr, keys: list[str]) -> Expr:
@@ -255,6 +261,8 @@ def _within(expr: Expr, keys: list[str]) -> Expr:
         return node
     if isinstance(expr, (Col, Lit)):
         return expr
+    if isinstance(expr, PandasFill):
+        return PandasFill(_within(expr.value, keys), expr.op).over(keys)
     out = copy.copy(expr)
     for key, value in list(vars(out).items()):
         if isinstance(value, Expr):
@@ -363,22 +371,19 @@ def _lazy_agg_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
         indexed = indexed.with_column(value, _within(cast("Expr", agg.value), keys))
         agg = copy.copy(agg)
         agg.value = Col(value)
-    grouped = cast("LazyGroupBy", indexed.group_by(keys, dropna=False)).agg(agg.alias(name))
+    grouped = indexed._grouped_by(keys, dropna=False).agg(agg.alias(name))
     joined = indexed.join(grouped, on=keys, how="left", nulls_equal=True).sort_by(row)
     return joined.drop(row, *([value] if computed else []))
 
 
 def _lazy_over(plan: LazyFrame, name: str, spec: ColumnOp) -> LazyFrame:
-    if spec.kind is None:
-        raise TypeError(f"{spec.op}: over() has no group-wise form for this op")
     keys = spec.over or []
     row = free_name("__dftu_over_row__", plan.columns)
     indexed = plan.with_row_index(row)
     part = indexed.select(*(keys + [row, name]))
     # Null keys stay a group: the result lines up with the input by position.
-    valued = cast(
-        "LazyGroupBy", part.select(*(keys + [name])).group_by(keys, dropna=False)
-    )._transform(spec.kind, spec.n, _rank_name(spec), _ascending(spec))
+    values = part.select(*(keys + [name]))
+    valued = plan._new(_ext.LazyFrame._group_transform(values, keys, *_transform_args(spec)))
     # The transform keeps input order, so the row index lines up positionally.
     valued = valued.with_row_index(row)
     joined = indexed.drop(name).join(valued.select(row, name), on=row, how="left")

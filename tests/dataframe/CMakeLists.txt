@@ -18,7 +18,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_lazyframe_output_schema.cpp
                            test_node_registry.cpp
                            test_morsel_ordering.cpp
-                           test_order.cpp test_sort_nulls.cpp test_sort_memory.cpp test_value_ids_parallel.cpp test_frame_window.cpp test_output_morsels.cpp
+                           test_order.cpp test_sort_nulls.cpp test_sort_memory.cpp test_value_ids_parallel.cpp test_frame_window.cpp test_window_rules.cpp test_output_morsels.cpp
                            test_frame_gap_fill.cpp test_frame_asof.cpp test_lazy_asof_interval.cpp
                            test_frame_ops.cpp test_frame_index.cpp test_series_index.cpp test_label_lookup.cpp test_reindex.cpp test_reduce_types.cpp
                            test_count_nulls.cpp test_set_union.cpp test_cast_pairs.cpp
@@ -54,6 +54,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_eval_inputs_in_place.cpp
                            test_distinct_on_ids.cpp test_key_forms.cpp
                            test_joined_keys.cpp test_joined_column.cpp
+                           test_one_type.cpp
                            test_hash_arena.cpp
                            test_governor.cpp test_holder.cpp
                            test_ddsketch.cpp test_distinct_sketch.cpp
@@ -348,7 +349,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # A thread polls live bytes for the peak; under a parallel run it gets too
   # little CPU and misses the peak or reads it too high, so it runs serially.
   if(bin_exec STREQUAL "test_group_by_memory" OR bin_exec STREQUAL "test_dictionary_few_rows"
-     OR bin_exec STREQUAL "test_duplicated_memory" OR bin_exec STREQUAL "test_sort_room")
+     OR bin_exec STREQUAL "test_duplicated_memory" OR bin_exec STREQUAL "test_sort_room"
+     OR bin_exec STREQUAL "test_one_type")
     set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()

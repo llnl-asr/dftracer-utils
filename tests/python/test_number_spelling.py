@@ -303,7 +303,8 @@ def test_aggregates_keep_floats_that_six_decimals_round_to_one(tmp_path, source)
     (row,) = got.collect().to_dicts()
     assert row["n"] == len(NEAR)
     assert (float(row["high"]), float(row["low"])) == (1e300, -0.0)
-    want = sorted(map(repr, NEAR))
+    # A zero is shown without its sign.
+    want = sorted(repr(v + 0.0) for v in NEAR)
     assert sorted(repr(float(v)) for v in row["some"]) == want
     assert sorted(repr(float(v["value"])) for v in row["top"]) == want
     assert {v["count"] for v in row["top"]} == {400}

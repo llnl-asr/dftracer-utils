@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace dftracer::utils::dataframe::exec {
@@ -75,7 +76,11 @@ void PartJoin::join(std::size_t c) {
         failed_[c] = chunks.error();
         return;
     }
-    auto column = chunked_column(std::move(*chunks));
+    const bool is_one_type = std::ranges::all_of(*chunks, [&](const Series& s) {
+        return s.data_type() == chunks->front().data_type();
+    });
+    auto column = is_one_type ? chunked_column(std::move(*chunks))
+                              : join_parts(lazy_internal::column_ptrs(*chunks));
     if (column)
         out_.columns[c] = std::move(*column);
     else

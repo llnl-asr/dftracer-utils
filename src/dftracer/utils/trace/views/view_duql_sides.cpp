@@ -336,6 +336,22 @@ class SideSource final : public dataframe::Source {
         return r;
     }
 
+    coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
+        const override {
+        dstd::SharedPtr<Sides> sides = strong_;
+        if (!sides) {
+            auto owned = owner(weak_);
+            if (!owned) co_return owned.error();
+            sides = std::move(*owned);
+        }
+        if (!sides->views[side_]) {
+            auto declared = dataframe::Source::no_rows();
+            co_return co_await std::move(declared);
+        }
+        auto reading = sides->views[side_]->lazy().no_rows();
+        co_return co_await std::move(reading);
+    }
+
    private:
     class Rows final : public dataframe::Cursor {
        public:

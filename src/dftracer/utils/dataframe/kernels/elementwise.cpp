@@ -10,6 +10,7 @@
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/elementwise.h>
+#include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -1300,9 +1301,26 @@ dftu_series* bool_scan(const dftu_series* a,
         return out;                                                        \
     }
 
-DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cumsum, CumSumKernel, cumsum_one,
-                              cumsum_half_one, cumsum_temporal, false,
-                              widen_running)
+static DFTRACER_UTILS_CUM_SCAN_ENTRY(cumsum_scan, CumSumKernel, cumsum_one,
+                                     cumsum_half_one, cumsum_temporal, false,
+                                     widen_running)
+
+    dftu_series* dftu_series_cumsum(const dftu_series* a) {
+    DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cumsum(flat_a));
+    using namespace dftracer::utils::dataframe;
+    dftu_series* out = cumsum_scan(a);
+    if (!out || out->type != TypeId::Float64 || out->length == 0) return out;
+    // The scan stays infinite after a partial sum past the largest double.
+    auto* rows = reinterpret_cast<double*>(writable(out->data));
+    if (std::isfinite(rows[out->length - 1])) return out;
+    const double* in = reinterpret_cast<const double*>(a->data.data());
+    steps::SumF64 sum;
+    for (std::int64_t i = 0; i < a->length; ++i) {
+        if (is_valid(*a, i)) sum.add(in[i]);
+        rows[i] = sum.total();
+    }
+    return out;
+}
 
 DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cummax, CumMaxKernel, cummax_one,
                               cummax_half_one, extreme_temporal, true,

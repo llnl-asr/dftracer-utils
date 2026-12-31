@@ -64,6 +64,12 @@ constexpr RecordPhase phase_from_letter(dstd::StringView s) {
     }
 }
 
+/// Whether a scan for rows leaves out a record of phase `p`.
+constexpr bool leaves_out(RecordPhase p, bool keeps_metadata) {
+    return p == RecordPhase::Unknown ||
+           (p == RecordPhase::Metadata && !keeps_metadata);
+}
+
 constexpr int phase_to_int(RecordPhase p) { return static_cast<int>(p); }
 
 /// The Chrome-tracing letter a phase superseded, for human-readable output that

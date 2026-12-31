@@ -160,6 +160,13 @@ def test_a_column_op_over_a_repeated_name_types_the_last_column(name):
         _check_no_row(plan, (first, second))
 
 
+@pytest.mark.parametrize("batch", [0, 1])
+def test_a_drop_beside_a_repeated_name_keeps_each_column(batch):
+    frame = DataFrame({"x": [1, 2], "y": [1.5, 2.5], "g": [3, 4]}).rename({"y": "x"})
+    got = frame.lazy().drop("g").collect(batch).to_arrow()
+    assert [c.to_pylist() for c in got.columns] == [[1, 2], [1.5, 2.5]]
+
+
 @pytest.mark.parametrize("name", sorted(COLUMN_OPS))
 def test_a_computed_column_over_a_repeated_name_types_each_column(name):
     make = COLUMN_OPS[name]

@@ -160,12 +160,14 @@ Supported spec shapes:
 
   - ``running_prod`` over an integer column is Int64, or UInt64 over a UInt64 one.
     It wraps on overflow.
+  - Each but ``running_count`` is null until the first present value.
+  - ``running_min`` and ``running_max`` take a number before a NaN.
   - ``running_sum`` over an integer column is exact, Int64, or UInt64 over an unsigned one.
     A sum outside the type is an error, not a wrapped number.
 
 - ``("delta", value_col, out)``.
-  Over an integer column it is the exact Int64 difference.
-  One outside Int64 is an error.
+  Over an integer column it is a Float64, or a Float32 over an Int8 or Int16 one, as in pandas, so a difference past 2**53 is rounded.
+  Over a time column it is the exact Int64 number of ticks, and one outside Int64 is an error.
 - ``("rate", value_col, time_col, out[, counter])``
 - ``("sessionize", time_col, gap, out[, end_col[, span]])`` gives the 1-based session of each row.
   A row starts a new session when either of these is true:
@@ -179,6 +181,9 @@ Supported spec shapes:
   - A bound of ``None`` means that side of the ROWS frame runs to the partition edge.
   - The output is null while the frame holds fewer than ``min_periods`` present values.
   - ``frame_sum`` over an integer column is exact like ``running_sum``.
+  - A frame gives what the same aggregate gives for its rows alone.
+    A NaN, an infinity or a huge value outside the frame does not change it.
+  - ``frame_min`` and ``frame_max`` take a number before a NaN.
 
 - ``("frame_var"|"frame_std"|"frame_count_distinct"|"frame_collect", value_col, preceding, following, out[, min_periods[, mode]])``,
   ``("frame_quantile", value_col, preceding, following, out, min_periods, mode, q)`` and
@@ -198,7 +203,7 @@ Supported spec shapes:
 
 - ``("ntile", n, out)``
 - ``("first_value"|"last_value"|"fill_forward", value_col, out)``
-  (``fill_forward`` is the nearest present value at or before the row: a group-wise ``ffill``)
+  (``fill_forward`` is the nearest present value at or before the row: a group-wise ``forward_fill``, so a NaN is a value)
 - ``("nth_value", value_col, k, out)``
 
 A single-column running or ranked series that needs no partitioning is often

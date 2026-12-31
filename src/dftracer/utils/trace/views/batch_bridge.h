@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 
 #include <functional>
 #include <utility>
@@ -30,11 +31,6 @@ namespace dftracer::utils::trace::views::detail {
 using Batch =
     dstd::Variant<std::reference_wrapper<const FoldBatch>, dataframe::Morsel>;
 
-/// The columns a plan gives as JSON, by name: true when the column's text is
-/// already JSON (a declared json field), false when its values convert (a
-/// field of mixed types).
-using JsonColumns = dstd::HashMap<dstd::String, bool>;
-
 /// Which columns a scan batch materializes into. `select` holds build_row_frame
 /// select tokens (empty = every column); `emit_dyn` adds the auto-numeric
 /// per-arg columns.
@@ -45,12 +41,14 @@ struct ColumnSpec {
     /// Name columns by exact path (path-decoded records).
     bool by_path = false;
     /// Columns delivered as JSON, so every batch agrees with the schema.
-    dstd::SharedPtr<const JsonColumns> json;
+    dstd::SharedPtr<const CatalogForms> forms;
     /// With an empty `select`, select tokens of columns read whole by name
     /// after every column, so a named list or object comes as one column.
     dstd::Span<const dstd::String> named;
     /// Of `named`, the columns that read a list or object value as null.
     dstd::Span<const dstd::String> scalar;
+    /// Gets the cuts of build_row_frame.
+    dstd::Vector<std::size_t>* cuts = nullptr;
 };
 
 /// Materialize `events` into columns: build_row_frame's order for

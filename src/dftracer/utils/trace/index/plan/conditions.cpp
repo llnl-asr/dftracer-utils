@@ -206,6 +206,13 @@ struct LeafHolder {
     }
 };
 
+// Whether `leaf` is a pattern that uses its escape character.
+bool is_escaped(const duql::detail::QueryNode& leaf) {
+    const auto* mt = std::get_if<duql::detail::MatchNode>(&leaf.data);
+    return mt && mt->escape &&
+           mt->pattern.find(*mt->escape) != dstd::String::npos;
+}
+
 bool is_range_op(duql::CompareOp op) {
     return op == duql::CompareOp::Gt || op == duql::CompareOp::Ge ||
            op == duql::CompareOp::Lt || op == duql::CompareOp::Le;
@@ -990,9 +997,10 @@ class PluginCondition final : public Condition {
 
     dstd::UniquePtr<trace::index::extensions::ExtensionQuery> compile_leaf(
         const duql::detail::QueryNode& leaf) {
-        // The plugin ABI carries no uint64 above int64.
+        // The plugin ABI carries no uint64 above int64 and no escape character.
         LeafHolder h;
-        if (!h.assign(leaf) || h.has_uint64_above_int64()) return nullptr;
+        if (!h.assign(leaf) || h.has_uint64_above_int64() || is_escaped(leaf))
+            return nullptr;
         h.leaf.type = d_.path_type(h.leaf.path);
         if (from_columns(leaf)) {
             const auto column = column_of(h.leaf.path);

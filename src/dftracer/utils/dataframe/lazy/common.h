@@ -280,6 +280,15 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
     return s;
 }
 
+/// null_column_of, with nulls of no type for a column that the plan cannot
+/// type.
+inline dstd::Result<Series> open_null_column(const Field& f, std::int64_t rows,
+                                             dstd::StringView who,
+                                             dstd::StringView why) {
+    if (f.type.id == TypeId::Unknown) return untyped_nulls(rows);
+    return null_column_of(f, rows, who, why);
+}
+
 // A frame over the columns of a morsel, named `names` or, with none, unnamed.
 inline DataFrame frame_of(dstd::Vector<Series>&& columns,
                           dstd::Vector<dstd::SharedString> names = {}) {
@@ -564,8 +573,16 @@ class MorselFeed {
             pos_ = 0;
             if (!cur_) co_return false;
             if (should_stop_at_empty && cur_->rows == 0) break;
+            if (cur_->rows == 0 && !any_) typed_ = std::move(cur_);
         }
+        any_ = true;
         co_return true;
+    }
+    // A morsel of no rows with the types of the input, when it gave one and no
+    // row.
+    dstd::Optional<Morsel> take_typed() {
+        if (any_) return dstd::nullopt;
+        return std::exchange(typed_, dstd::nullopt);
     }
     const Morsel& current() const { return *cur_; }
     std::int64_t position() const { return pos_; }
@@ -602,7 +619,9 @@ class MorselFeed {
 
    private:
     dstd::Optional<Morsel> cur_;
+    dstd::Optional<Morsel> typed_;
     std::int64_t pos_ = 0;
+    bool any_ = false;
 };
 
 // Cuts one finished result into morsels of at most `max_rows` rows and
@@ -854,6 +873,22 @@ class RowFilterCursor : public Cursor {
         return dstd::nullopt;
     }
 };
+
+// A frame of no rows with the columns of `schema`, or none when one of them has
+// no type that can be rebuilt.
+dstd::Optional<DataFrame> frame_of_no_rows(const Schema& schema);
+
+// Whether a source that `plan` reads, at any level, has open columns.
+bool reads_open_source(const LazyFrame& plan);
+
+// Whether a step of `plan` ends its input after some rows.
+bool has_limit(const LazyFrame& plan);
+
+// The frames of `plan`, and one of no rows with its columns and types when it
+// gives none and they are known. A reader that keeps rows or keys of a frame
+// takes `one_type`: each column then has one type in all of them.
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
+    const LazyFrame& plan, std::int64_t batch_size = 0, bool one_type = true);
 
 // A cursor that lets its state go at its end, as a caller can keep it long
 // after its last row. `pull` gives the rows. Its end or its error runs `close`
@@ -1376,34 +1411,44 @@ inline dstd::Result<void> require_key(const JoinedColumn& c) {
     return cell_key_error(like.type());
 }
 
-/// Whether an op reads the cells of a joined column or their key texts only.
-enum class JoinedFor : std::uint8_t { Cells, Keys };
+/// What an op reads of a joined column: its cells, their key texts only, or, as
+/// a join finds equal numbers by value, each number in the type of its part.
+enum class JoinedFor : std::uint8_t { Cells, Keys, Join };
 
 // Gives the first columns of each morsel as the whole input has them:
 // `joined[c]` took each part of column c.
-class JoinedCursor : public Cursor {
+class JoinedCursor : public MapCursor<JoinedCursor> {
    public:
     JoinedCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<JoinedColumn> joined,
                  JoinedFor use)
-        : in_(std::move(in)), joined_(std::move(joined)), use_(use) {}
+        : MapCursor(std::move(in)), joined_(std::move(joined)), use_(use) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        for (std::size_t c = 0; m && c < joined_.size(); ++c) {
-            if (!joined_[c].varies()) continue;
-            auto cells = converted(joined_[c], m->columns[c]);
-            if (!cells) co_return cells.error();
-            m->columns[c] = std::move(*cells);
-        }
-        co_return m;
+    coro::CoroTask<bool> narrow(const Expr& predicate) override {
+        return in_->narrow(predicate);
     }
 
    private:
+    friend class MapCursor<JoinedCursor>;
+
+    MorselResult apply(Morsel m) const {
+        for (std::size_t c = 0; c < joined_.size(); ++c) {
+            if (!joined_[c].varies()) continue;
+            auto cells = converted(joined_[c], m.columns[c]);
+            if (!cells) return cells.error();
+            m.columns[c] = std::move(*cells);
+        }
+        return m;
+    }
+
     dstd::Result<Series> converted(const JoinedColumn& joined,
                                    const Series& part) const {
         const DataType type = joined.like().data_type();
-        if (part.data_type() == type) return part.share();
+        const DataType own = part.data_type();
+        if (own == type) return joined.cells(part);
+        if (use_ == JoinedFor::Join && type.id == TypeId::Float64 &&
+            (own.id == TypeId::Int64 || own.id == TypeId::Uint64) &&
+            !own.is_untyped())
+            return part.share();
         if (use_ == JoinedFor::Keys && has_cell_key(type.id) &&
             part.null_count() == part.length())
             return null_keys(part.length());
@@ -1420,7 +1465,6 @@ class JoinedCursor : public Cursor {
         return joined.cells(part);
     }
 
-    dstd::UniquePtr<Cursor> in_;
     dstd::Vector<JoinedColumn> joined_;
     JoinedFor use_;
 };

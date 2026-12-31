@@ -65,16 +65,17 @@ static_assert(sizeof(TransformCell::Step) <= 16,
 // The group-wise transforms over numeric columns, one morsel at a time: each
 // group keeps its state (an accumulator, the previous row, a ring of the last
 // `n` rows) across morsels. The results are those of the window plan the
-// transform otherwise composes, including its null handling (a null input
-// gives a null output for the running ops, which skip nulls and NaNs as pandas
-// does: a NaN input gives NaN and an infinite one keeps its running value).
+// transform otherwise composes, including its null handling: a null input gives
+// a null output for the running ops, which skip it, and so a NaN one under
+// NanRule::Missing.
 class GroupTransformCore {
    public:
-    GroupTransformCore(GroupwiseOp kind, std::int64_t shift,
+    GroupTransformCore(GroupwiseOp kind, std::int64_t shift, NanRule nan,
                        dstd::Vector<std::size_t> in,
                        dstd::Vector<TypeId> declared)
         : kind_(kind),
           shift_(shift),
+          skips_nan_(nan == NanRule::Missing),
           in_(std::move(in)),
           declared_(std::move(declared)) {}
 
@@ -337,7 +338,7 @@ class GroupTransformCore {
                     if (a.sum_u.overflowed)
                         overflow.set("RUNNING_SUM", "uint64");
                 } else {
-                    a.sum_f.add(b.sum_f.acc);
+                    a.sum_f.merge(b.sum_f);
                 }
                 break;
             case GroupwiseOp::CumProd:
@@ -434,11 +435,12 @@ class GroupTransformCore {
     // One row of one column; returns the class of the value it produced. The
     // kernels are the shared steps; what stays here is the window plan's
     // post-step: a null input gives a null output for the running ops and a
-    // NaN input a NaN one.
+    // NaN that they skip a NaN one.
     NumClass step(TransformCell& st, std::size_t g, std::size_t c, NumClass cls,
                   std::uint64_t b, bool ok, std::uint64_t& out,
                   std::uint8_t& out_ok, WindowOverflow& overflow) {
         const double x = cls == NumClass::Float ? dstd::bits_double(b) : 0.0;
+        const bool skips = std::isnan(x) && skips_nan_;
         TransformCell::Step& s = st.step;
         switch (kind_) {
             case GroupwiseOp::CumSum: {
@@ -456,14 +458,14 @@ class GroupTransformCore {
                     if (s.sum_u.overflowed)
                         overflow.set("RUNNING_SUM", "uint64");
                     out = s.sum_u.acc;
-                } else if (std::isnan(x)) {
+                } else if (skips) {
                     out = b;
                 } else if (is_f32_[c]) {
                     s.sum_f32.add(x);
                     out = dstd::double_bits(static_cast<double>(s.sum_f32.acc));
                 } else {
                     s.sum_f.add(x);
-                    out = dstd::double_bits(s.sum_f.acc);
+                    out = dstd::double_bits(s.sum_f.total());
                 }
                 return cls;
             }
@@ -478,7 +480,7 @@ class GroupTransformCore {
                 } else if (cls == NumClass::Unsigned) {
                     s.prod_u.mul(b);
                     out = s.prod_u.acc;
-                } else if (std::isnan(x)) {
+                } else if (skips) {
                     out = b;
                 } else if (is_f32_[c]) {
                     s.prod_f32.mul(x);
@@ -503,7 +505,7 @@ class GroupTransformCore {
                 } else if (cls == NumClass::Unsigned) {
                     s.ext.offer_u(b, smallest);
                     out = s.ext.value.u;
-                } else if (std::isnan(x)) {
+                } else if (skips) {
                     out = b;
                 } else {
                     s.ext.offer_f(x, smallest);
@@ -552,12 +554,10 @@ class GroupTransformCore {
                 return NumClass::Float;
             }
             case GroupwiseOp::FFill: {
-                // A float NaN is a present value that pandas fills over.
-                const bool na = ok && cls == NumClass::Float && std::isnan(x);
-                if (!s.fill.step(ok && !na, b, out)) {
+                if (!s.fill.step(ok && !skips, b, out)) {
                     // Nothing to fill with: a NaN keeps a NaN, a null a null.
                     out = b;
-                    out_ok = na ? 1 : 0;
+                    out_ok = ok ? 1 : 0;
                 }
                 return cls;
             }
@@ -568,6 +568,7 @@ class GroupTransformCore {
 
     GroupwiseOp kind_;
     std::int64_t shift_;
+    bool skips_nan_;
     dstd::Vector<std::size_t> in_;
     dstd::Vector<TypeId> declared_;
     dstd::Vector<std::int64_t> counts_;
@@ -1244,7 +1245,8 @@ class NativeTransformCursor : public EndingCursor {
     NativeTransformCursor(dstd::UniquePtr<Cursor> in,
                           dstd::Vector<dstd::String> sch,
                           dstd::Vector<std::size_t> keys, GroupwiseOp kind,
-                          std::int64_t shift, dstd::Vector<std::size_t> value,
+                          std::int64_t shift, NanRule nan,
+                          dstd::Vector<std::size_t> value,
                           dstd::Vector<TypeId> declared,
                           dstd::Vector<dstd::String> out_names,
                           std::uint64_t budget)
@@ -1253,6 +1255,7 @@ class NativeTransformCursor : public EndingCursor {
           keys_(std::move(keys)),
           kind_(kind),
           shift_(shift),
+          nan_(nan),
           value_(std::move(value)),
           declared_(std::move(declared)),
           out_names_(std::move(out_names)),
@@ -1279,7 +1282,7 @@ class NativeTransformCursor : public EndingCursor {
 
    private:
     GroupTransformCore core() const {
-        return GroupTransformCore(kind_, shift_, value_, declared_);
+        return GroupTransformCore(kind_, shift_, nan_, value_, declared_);
     }
 
     dstd::Vector<dstd::String> key_names() const {
@@ -1381,6 +1384,7 @@ class NativeTransformCursor : public EndingCursor {
     dstd::Vector<std::size_t> keys_;
     GroupwiseOp kind_;
     std::int64_t shift_;
+    NanRule nan_;
     dstd::Vector<std::size_t> value_;
     dstd::Vector<TypeId> declared_;
     dstd::Vector<dstd::String> out_names_;
@@ -1424,7 +1428,8 @@ CursorResult make_native_transform(dstd::UniquePtr<Cursor> in,
     }
     return dstd::make_unique<NativeTransformCursor>(
         std::move(in), dstd::Vector<dstd::String>(sch.begin(), sch.end()),
-        std::move(keys), kind, args.i64_at(3), std::move(value),
+        std::move(keys), kind, args.i64_at(3),
+        static_cast<NanRule>(args.i32_at(4)), std::move(value),
         std::move(declared),
         dstd::Vector<dstd::String>(out_names.begin(), out_names.end()), budget);
 }

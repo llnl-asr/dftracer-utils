@@ -1325,10 +1325,10 @@ class Series(Generic[T_co]):
         pandas ``s.rolling(n).mean()`` spelling; with ``op`` it is the reduced
         Series. ``window`` is checked here, not when a method is called."""
         ...
-    def rolling_sum(self, window: int) -> PublicSeries[float]: ...
+    def rolling_sum(self, window: int) -> PublicSeries[int] | PublicSeries[float]: ...
     def rolling_mean(self, window: int) -> PublicSeries[float]: ...
-    def rolling_min(self, window: int) -> PublicSeries[float]: ...
-    def rolling_max(self, window: int) -> PublicSeries[float]: ...
+    def rolling_min(self, window: int) -> PublicSeries[int] | PublicSeries[float]: ...
+    def rolling_max(self, window: int) -> PublicSeries[int] | PublicSeries[float]: ...
     def ewm(
         self,
         alpha: float | None = None,
@@ -1555,6 +1555,7 @@ class LazyFrame:
         n: int = 0,
         method: str = "average",
         ascending: bool = True,
+        nan_missing: bool = True,
     ) -> Self: ...
     def explode(self, column: str) -> Self: ...
     def unnest(self, column: str, keep_empty: bool = False) -> Self: ...
@@ -1814,6 +1815,7 @@ class DataFrame:
         n: int = 0,
         method: str = "average",
         ascending: bool = True,
+        nan_missing: bool = True,
     ) -> Self: ...
     def is_duplicated(self) -> PublicSeries: ...
     def is_unique(self) -> PublicSeries: ...
@@ -2107,6 +2109,11 @@ def merge_flamegraph_partials(partials: Sequence[bytes]) -> PublicDataFrame:
 
 
 def duql_canonical(text: str, /) -> str: ...
+
+
+def _duql_in_list(field: str, values: list[str | int | float | bool], negated: bool, /) -> str:
+    """The duql text of an ``is_in`` over bools, numbers or strings, which
+    stands under a ``not`` when ``negated``."""
 
 
 def duql_load_path(path: str, /) -> None:
@@ -2894,6 +2901,7 @@ _EXPORTS = (
     "collect_all",
     "merge_flamegraph_partials",
     "duql_canonical",
+    "_duql_in_list",
     "duql_load_path",
     "plugin_results",
     "tables_among_traces",

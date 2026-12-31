@@ -328,7 +328,8 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
 namespace {
 
 char type_letter(dstd::StringView type) {
-    if (type == "int" || type == "uint") return 'i';
+    if (type == "int") return 'i';
+    if (type == "uint") return 'u';
     if (type == "float") return 'f';
     if (type == "string") return 's';
     if (type == "bool") return 'b';
@@ -339,14 +340,19 @@ char type_letter(dstd::StringView type) {
 char join_letters(char a, char b) {
     if (!a) return b;
     if (!b || a == b) return a;
-    if ((a == 'i' && b == 'f') || (a == 'f' && b == 'i')) return 'f';
-    return 'j';
+    const auto is_number = [](char c) {
+        return c == 'i' || c == 'u' || c == 'f';
+    };
+    if (!is_number(a) || !is_number(b)) return 'j';
+    return a == 'f' || b == 'f' ? 'f' : 'u';
 }
 
 dataframe::DataType letter_type(char c) {
     switch (c) {
         case 'i':
             return dataframe::scalar(dataframe::TypeId::Int64);
+        case 'u':
+            return dataframe::scalar(dataframe::TypeId::Uint64);
         case 'f':
             return dataframe::scalar(dataframe::TypeId::Float64);
         case 'b':
@@ -432,19 +438,23 @@ dstd::Pair<dstd::String, dataframe::DataType> list_type(
 dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
                                       dstd::StringView f, bool array,
                                       dstd::Vector<dstd::String>& arrays,
-                                      bool args_fallback, bool is_object) {
+                                      bool args_fallback, bool is_object,
+                                      bool is_selected) {
     dstd::Vector<dstd::String> prefixes = {dotted(f) + "."};
     if (args_fallback) prefixes.push_back("args." + dotted(f) + ".");
     bool elements = false;
     bool exact = false;
+    bool has_value = false;
     dstd::Vector<dstd::String> leaves;
     for (const auto& leaf : tree) {
         if (is_container(leaf)) continue;
         for (const auto& p : prefixes) {
             // Records may hold a value at `f` and a dotted key below it.
             if (leaf.path.size() + 1 == p.size() &&
-                dstd::StringView(p).starts_with(leaf.path))
+                dstd::StringView(p).starts_with(leaf.path)) {
                 exact = true;
+                has_value |= leaf.type != "null";
+            }
             if (leaf.path.size() > p.size() && leaf.path.starts_with(p)) {
                 const dstd::StringView rest =
                     dstd::StringView(leaf.path).substr(p.size());
@@ -461,7 +471,7 @@ dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
     }
     // A path that also holds a value of its own reads as that value, as the
     // scan's own column does, unless the query reads it as a list.
-    if (array || (elements && leaves.empty() && !exact)) {
+    if (array || (elements && leaves.empty() && !has_value)) {
         if (std::find(arrays.begin(), arrays.end(), f) == arrays.end())
             arrays.emplace_back(f);
         return {list_type(tree, f, args_fallback).first};
@@ -470,11 +480,15 @@ dstd::Vector<dstd::String> scan_reads(dstd::Span<const SchemaLeaf> tree,
         if (exact || elements) leaves.emplace_back(f);
         return leaves;
     }
+    // The catalog tells no value of the path, which may hold lists.
+    if (is_selected && !has_value && leaves.empty())
+        return {detail::list_token(detail::VALUE_OR_LIST, f)};
     return {dstd::String(f)};
 }
 
 dataframe::TypeId observed_type(dstd::StringView type) {
-    if (type == "int" || type == "uint") return dataframe::TypeId::Int64;
+    if (type == "int") return dataframe::TypeId::Int64;
+    if (type == "uint") return dataframe::TypeId::Uint64;
     if (type == "float") return dataframe::TypeId::Float64;
     if (type == "string") return dataframe::TypeId::String;
     if (type == "bool") return dataframe::TypeId::Bool;

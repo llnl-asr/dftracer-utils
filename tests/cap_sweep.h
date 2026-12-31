@@ -21,6 +21,9 @@
 
 namespace cap_sweep {
 
+// A thread with no heap page yet needs one for the text.
+constexpr std::size_t LEAST_ROOM_FOR_TEXT = std::size_t{1} << 20;
+
 struct Outcome {
     int written = 0;
     int refused = 0;
@@ -77,7 +80,11 @@ Outcome run(dftracer::utils::dstd::Span<const std::size_t> rooms, Write write,
         CAPTURE(text);
         CHECK(
             written.error().is(dftracer::utils::dstd::Condition::OutOfMemory));
-        CHECK(text.find(" bytes") != std::string::npos);
+        // With next to no room an error can lack the memory for its own text.
+        // Its message is then the name of the condition.
+        const bool has_no_text =
+            room < LEAST_ROOM_FOR_TEXT && text == "OUT_OF_MEMORY";
+        CHECK((has_no_text || text.find(" bytes") != std::string::npos));
         CHECK(entry_count(temp.path()) == 0);
     }
     return outcome;

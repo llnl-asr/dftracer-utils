@@ -30,32 +30,22 @@ using store::layout::Ext;
 
 namespace store {
 
-ColumnType merge_column_type(ColumnType a, ColumnType b) {
-    if (a == b) return a;
-    if (a == ColumnType::Unknown) return b;
-    if (b == ColumnType::Unknown) return a;
-    const auto number = [](ColumnType t) {
-        return t == ColumnType::Int64 || t == ColumnType::Uint64 ||
-               t == ColumnType::Float64;
-    };
-    if (!number(a) || !number(b)) return ColumnType::Json;
-    if (a == ColumnType::Float64 || b == ColumnType::Float64)
-        return ColumnType::Float64;
-    return ColumnType::Uint64;
-}
-
 const char* column_type_name(ColumnType t) {
     switch (t) {
         case ColumnType::Int64:
+        case ColumnType::Integer:
             return "int64";
         case ColumnType::Uint64:
             return "uint64";
         case ColumnType::Float64:
+        case ColumnType::Number:
+        case ColumnType::OpenNumber:
             return "float64";
         case ColumnType::String:
             return "string";
         case ColumnType::Json:
             return "json";
+        case ColumnType::List:
         case ColumnType::Unknown:
             return "";
     }
@@ -75,6 +65,22 @@ ColumnType seen_column_type(std::uint8_t seen) {
     if (has(PathType::Uint)) return ColumnType::Uint64;
     if (has(PathType::Bool) || has(PathType::Int)) return ColumnType::Int64;
     return ColumnType::Unknown;
+}
+
+ColumnType column_type(const PathStat& stat) {
+    const auto has = [&](PathType t) {
+        return ((stat.seen >> static_cast<unsigned>(t)) & 1U) != 0;
+    };
+    // An integer past 64 bits is a null in the catalog, and an object or a list
+    // makes the type Mixed.
+    const bool is_open =
+        has(PathType::NullValue) || stat.type >= PathType::Mixed;
+    const ColumnType type = seen_column_type(stat.seen);
+    if (type == ColumnType::Int64 && is_open) return ColumnType::Integer;
+    if (type != ColumnType::Float64) return type;
+    if (is_open) return ColumnType::OpenNumber;
+    return has(PathType::Int) || has(PathType::Uint) ? ColumnType::Number
+                                                     : type;
 }
 
 }  // namespace store

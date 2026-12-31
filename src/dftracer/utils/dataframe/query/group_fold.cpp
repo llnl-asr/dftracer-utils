@@ -199,7 +199,12 @@ GroupFold::~GroupFold() = default;
 dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
     batch = flat_frame(std::move(batch));
     const std::int64_t n = batch.num_rows();
-    if (n == 0) return {};
+    if (n == 0) {
+        if (typed_.empty())
+            for (const auto& c : batch.columns)
+                typed_.push_back(c.take(dstd::Span<const std::int64_t>{}));
+        return {};
+    }
     const std::size_t n_keys = key_types_.size();
     dstd::Vector<std::int64_t> gid(static_cast<std::size_t>(n));
     dstd::Vector<std::int64_t> fresh;
@@ -280,19 +285,7 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
         key_parts_[k].push_back(
             as_type(batch.columns[k], key_types_[k]).take(fresh));
     const auto groups = static_cast<std::size_t>(group_count_);
-    if (engine_) {
-        const dataframe::Series g = dataframe::Series::flat_i64(gid.data(), n);
-        dstd::Vector<const dataframe::Series*> values;
-        for (const auto& c : batch.columns) values.push_back(&c);
-        dataframe::agg_set_row_base(*engine_, rows_);
-        const dataframe::Series* const g_ptr = &g;
-        const dstd::Span<const dataframe::Series* const> key_ptr(&g_ptr, 1);
-        if (auto ok = dataframe::agg_accumulate_exact(
-                *engine_, key_ptr, values,
-                dstd::Span<const dataframe::AggDynInput>{}, n);
-            !ok)
-            return ok.error();
-    }
+    if (auto ok = accumulate(batch.columns, gid); !ok) return ok.error();
     for (std::size_t a = 0; a < aggs_.size(); ++a) {
         const FoldAgg& f = aggs_[a];
         if (f.op == FoldOp::Engine) continue;
@@ -360,6 +353,22 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
     }
     rows_ += n;
     return {};
+}
+
+dstd::Result<void> GroupFold::accumulate(
+    dstd::Span<const dataframe::Series> columns,
+    dstd::Span<const std::int64_t> gid) {
+    if (!engine_) return {};
+    const auto n = static_cast<std::int64_t>(gid.size());
+    const dataframe::Series g = dataframe::Series::flat_i64(gid.data(), n);
+    dstd::Vector<const dataframe::Series*> values;
+    for (const auto& c : columns) values.push_back(&c);
+    dataframe::agg_set_row_base(*engine_, rows_);
+    const dataframe::Series* const g_ptr = &g;
+    const dstd::Span<const dataframe::Series* const> key_ptr(&g_ptr, 1);
+    return dataframe::agg_accumulate_exact(
+        *engine_, key_ptr, values, dstd::Span<const dataframe::AggDynInput>{},
+        n);
 }
 
 // Records, per group, the position in the collected column of each non-null
@@ -449,6 +458,57 @@ void GroupFold::sketches(std::size_t a, const dataframe::Series& in,
     }
 }
 
+// The keys and aggregates of no group, typed by the input when it gave a batch.
+dstd::Result<dstd::Vector<dataframe::Series>>
+GroupFold::columns_without_rows() {
+    dstd::Vector<dataframe::Series> out;
+    if (typed_.empty()) {
+        for (const auto& t : key_types_) out.push_back(empty(t));
+        for (const auto& a : aggs_) out.push_back(empty(a.type));
+        return out;
+    }
+    for (std::size_t k = 0; k < key_types_.size(); ++k)
+        out.push_back(as_type(typed_[k], key_types_[k]));
+    dataframe::DataFrame engine;
+    if (engine_) {
+        if (auto bound = accumulate(typed_, {}); !bound) return bound.error();
+        engine = dataframe::agg_finalize(
+            *engine_, dstd::Vector<dstd::String>{"__duql_gid"});
+        if (auto checked = dataframe::agg_check(*engine_); !checked)
+            return checked.error();
+    }
+    std::size_t next_engine = 1;
+    for (const FoldAgg& f : aggs_) {
+        const auto in = [&] {
+            return typed_[static_cast<std::size_t>(f.in)].share();
+        };
+        switch (f.op) {
+            case FoldOp::Engine:
+                out.push_back(engine.columns[next_engine++].share());
+                break;
+            case FoldOp::Collect: {
+                const std::int32_t zero = 0;
+                out.push_back(dataframe::Series::list(
+                    dstd::Span<const std::int32_t>(&zero, 1),
+                    as_type(in(), f.type.fields.front().type)));
+                break;
+            }
+            case FoldOp::Argmax:
+            case FoldOp::Argmin:
+                out.push_back(as_type(in(), f.type));
+                break;
+            case FoldOp::CountDistinct:
+            case FoldOp::Sketch:
+            case FoldOp::Merge:
+            case FoldOp::MergeQuantile:
+            case FoldOp::Plugin:
+                out.push_back(empty(f.type));
+                break;
+        }
+    }
+    return out;
+}
+
 dstd::Result<dataframe::DataFrame> GroupFold::finish(
     dstd::Vector<dstd::String> names) {
     const auto groups = group_count_;
@@ -456,8 +516,9 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
     dataframe::DataFrame out;
     out.names = dstd::make_shared_strings(names);
     if (groups == 0) {
-        for (const auto& t : key_types_) out.columns.push_back(empty(t));
-        for (const auto& a : aggs_) out.columns.push_back(empty(a.type));
+        auto columns = columns_without_rows();
+        if (!columns) return columns.error();
+        out.columns = std::move(*columns);
         return out;
     }
     for (std::size_t k = 0; k < key_types_.size(); ++k) {

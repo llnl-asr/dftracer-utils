@@ -227,6 +227,13 @@ class PivotCursor : public EndingCursor {
             const Series& ic = m->columns[static_cast<std::size_t>(ii)];
             const Series& oc = m->columns[static_cast<std::size_t>(ci)];
             const Series& vc = m->columns[static_cast<std::size_t>(vi)];
+            // An input with no rows ends with its types.
+            if (m->rows == 0) {
+                fields_ = {Field{dstd::String(index_), ic.data_type(), true},
+                           Field{dstd::String(on_), oc.data_type(), true},
+                           Field{dstd::String(values_), vc.data_type(), true}};
+                continue;
+            }
             index_parts.add(ic);
             value_parts.add(vc);
             // A new pivot value keeps its key and a copy of its cell.
@@ -309,9 +316,9 @@ class PivotCursor : public EndingCursor {
             value_proto_ = value_parts.like().take(null_row);
         } else if (fields_.size() == 3) {
             // No row came in: take the types from the plan when it has them.
-            auto index = null_column_of(fields_[0], 1, "pivot", "no row");
+            auto index = open_null_column(fields_[0], 1, "pivot", "no row");
             if (!index) co_return index.error();
-            auto on = null_column_of(fields_[1], 1, "pivot", "no row");
+            auto on = open_null_column(fields_[1], 1, "pivot", "no row");
             if (!on) co_return on.error();
             // With no row there is no value column, so a value type that
             // cannot be rebuilt does not reach the output.
@@ -403,9 +410,8 @@ class PivotCursor : public EndingCursor {
         const dstd::String v_name = "__dftu_pivot_value__";
         auto reader = spool_.reader();
         if (!reader) co_return reader.error();
-        // first and last take a cell's row as it is, null or not, as the
-        // eager op does: the stable sort keeps each index value's rows in
-        // input order and widen picks the row. A group-by first skips nulls.
+        // first and last take a cell's present row as it is: the stable sort
+        // keeps each index value's rows in input order and widen picks the row.
         first_only_ = agg_ == "first";
         // From here on each column has one type, the one of the eager op.
         dstd::Vector<JoinedColumn> columns;
@@ -495,7 +501,7 @@ class PivotCursor : public EndingCursor {
                     prev = std::move(key);
                 }
             }
-            if (oc.is_null(i)) continue;
+            if (oc.is_null(i) || vc.is_null(i)) continue;
             auto it = col_of_.find(row_key(cone, i, refusal));
             if (it == col_of_.end()) continue;
             std::int64_t& slot =

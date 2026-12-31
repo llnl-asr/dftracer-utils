@@ -537,7 +537,12 @@ class Series {
     dstd::Result<Scalar> min() const;
     dstd::Result<Scalar> max() const;
     Scalar product() const;
-    Scalar mode() const;           ///< most frequent non-null value (hash)
+    /// The most frequent value: a NULL scalar when there is none, an ERR one
+    /// for a type with no mode. That of a text column borrows its bytes, so
+    /// Scalar::str() of it is valid only while this column or another on the
+    /// same buffers lives. Copy the text to keep it past a temporary, as in
+    /// `df.column("a").mode()`.
+    Scalar mode() const;
     bool all() const;              ///< every non-null Bool bit set
     bool any() const;              ///< at least one non-null Bool bit set
     std::int64_t arg_min() const;  ///< index of min non-null value (-1 if none)
@@ -578,7 +583,9 @@ class Series {
     Series rank(RankMethod method, bool descending = false,
                 bool pct = false) const;
     /// Rolling-window reduction (`op` = Sum/Mean/Min/Max) over `window`
-    /// trailing rows (first window-1 null), as Float64.
+    /// trailing rows (first window-1 null). A sum of an integer column is Int64
+    /// or Uint64 and its min and max keep the column's type; the rest are
+    /// Float64. An integer sum past its type gives an invalid Series.
     Series rolling(RollingOp op, std::int64_t window) const;
     /// Rolling sample variance / std over `window` trailing rows (first
     /// window-1 null), as Float64.

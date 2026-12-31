@@ -40,7 +40,9 @@ def test_boolean_composition():
 
 def test_in_and_not_in():
     assert str(col("cat").is_in(["POSIX", "STDIO"])) == 'cat in ["POSIX", "STDIO"]'
-    assert str(col("cat").not_in(["MPI"])) == 'cat not in ["MPI"]'
+    # A row with no value is in neither filter, as when the frame runs them.
+    known = '(cat == "MPI") is not null'
+    assert str(col("cat").not_in(["MPI"])) == f'not ((cat in ["MPI"] and {known}))'
 
 
 def test_string_match_ops():

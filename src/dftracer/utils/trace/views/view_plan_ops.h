@@ -44,7 +44,19 @@ coro::CoroTask<ScanPlan> from_directory(dstd::Path dir,
                                         dstd::Path index_dir = {},
                                         dstd::String format = "");
 dstd::Result<dstd::Vector<TraceConfig>> config(const ScanPlan& plan);
-dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan);
+/// Where a schema call reads the columns of a file whose index lists none.
+enum class ColumnsFrom {
+    /// The catalog that a scan of the file writes now (@ref ensure_catalog).
+    Scan,
+    /// What the scans of the plan noted (detail::ScannedCatalog::is_partial).
+    /// It starts no scan.
+    Notes,
+    /// The catalogs that are there, but none that counts records past the pin
+    /// of its file. It starts no scan.
+    Pinned,
+};
+dstd::Result<dstd::Vector<dstd::String>> columns(
+    const ScanPlan& plan, ColumnsFrom from = ColumnsFrom::Scan);
 dstd::Result<dstd::Vector<ColumnInfo>> schema(const ScanPlan& plan);
 /// The files @ref ensure_catalog scans.
 enum class CatalogFiles {
@@ -61,10 +73,12 @@ enum class CatalogFiles {
 /// keeps nothing and gives a Cancelled error.
 dstd::Result<void> ensure_catalog(const ScanPlan& plan,
                                   CatalogFiles files = CatalogFiles::All);
-/// Puts the catalogs a schema scan read into the plan's cache. One replaces
-/// the cached entry of its file, unless that entry is for the members the
-/// index holds now and the new one is not.
-dstd::Result<void> keep_scanned_catalogs(const ScanPlan& plan,
+/// @ref ensure_catalog of every file, for a caller on a worker thread.
+coro::CoroTask<dstd::Result<void>> learn_catalog(ScanPlan plan);
+/// Puts the catalogs a scan read into the plan's cache. One replaces the
+/// cached entry of its file, unless that entry is for the members the index
+/// holds now and the new one is not, or is partial where that entry is whole.
+dstd::Result<void> keep_scanned_catalogs(const detail::ViewPlan& plan,
                                          detail::ScannedCatalogs kept);
 /// The leaves of the catalog, built first where missing.
 dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan);
@@ -76,12 +90,17 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(
 /// or one built without its statistics tier), or nullopt.
 dstd::Result<dstd::Optional<dstd::Path>> file_without_catalog(
     const ScanPlan& plan);
+struct ColumnTypes : dstd::HashMap<dstd::String, dataframe::DataType> {
+    /// Whether no row of the plan holds a value of a column that is not here.
+    bool is_whole = false;
+};
 /// Each column's type from the index; a column of mixed JSON types is a JSON
-/// String (DataType::json).
-dstd::Result<dstd::HashMap<dstd::String, dataframe::DataType>> column_types(
-    const ScanPlan& plan);
-/// The columns `plan` gives as JSON (see detail::JsonColumns); null when none.
-dstd::Result<dstd::SharedPtr<const detail::JsonColumns>> json_columns(
+/// String (DataType::json), and one of lists is Unknown.
+dstd::Result<ColumnTypes> column_types(const ScanPlan& plan,
+                                       ColumnsFrom from = ColumnsFrom::Scan);
+/// The columns of `plan` with a form (see detail::CatalogForms); null when
+/// none.
+dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
     const detail::ViewPlan& plan);
 dstd::Result<TimeMetric> time_metric(const ScanPlan& plan);
 ScanPlan filter(const ScanPlan& plan, Query q);

@@ -376,6 +376,21 @@ TEST_CASE("a quantile of large integers stays between the extremes") {
     }
 }
 
+TEST_CASE("the mode of a column with no number is a value of it") {
+    CHECK(strs({"a", "b", "b"}).mode().str() == "b");
+    const std::uint8_t bits = 0b011;
+    const dataframe::Scalar flag =
+        Series::flat(dataframe::TypeId::Bool, &bits, 3).mode();
+    CHECK(flag.tag() == DFTU_SCALAR_TAG_I64);
+    CHECK(flag.i64() == 1);
+    CHECK(Series::nulls(dataframe::TypeId::String, 2).mode().tag() ==
+          DFTU_SCALAR_TAG_NULL);
+    CHECK(Series::nulls(dataframe::TypeId::Int64, 2).mode().tag() ==
+          DFTU_SCALAR_TAG_NULL);
+    const std::int32_t ends[] = {0, 1};
+    CHECK(Series::list(ends, i64({7})).mode().tag() == DFTU_SCALAR_TAG_ERR);
+}
+
 TEST_CASE("a statistic of text is no number") {
     const Series text = strs({"a", "b", "c"});
     CHECK(std::isnan(text.variance()));

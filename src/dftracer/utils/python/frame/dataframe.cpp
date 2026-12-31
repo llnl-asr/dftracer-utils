@@ -985,7 +985,7 @@ PyObject* DataFrame_group_transform(PyObject* self, PyObject* args,
             return dataframe::GroupBy(frame, a.keys)
                 .transform(static_cast<dataframe::GroupwiseOp>(a.kind), a.n,
                            static_cast<dataframe::RankMethod>(a.method),
-                           a.ascending != 0);
+                           a.ascending != 0, a.nan());
         },
         dftracer::utils::python::core::GIL_RELEASE_ROWS);
 }
@@ -1939,10 +1939,12 @@ PyMethodDef DataFrame_methods[] = {
      "eligible column."},
     {"_group_transform", DFTRACER_UTILS_PYCFUNCTION(DataFrame_group_transform),
      METH_VARARGS | METH_KEYWORDS,
-     "_group_transform(keys, kind, n=0, method='average', ascending=True) -> "
+     "_group_transform(keys, kind, n=0, method='average', ascending=True, "
+     "nan_missing=True) -> "
      "DataFrame: the group-wise transform `kind` (cumsum, cummax, cummin, "
      "cumcount, shift, diff, pct_change, rank, ngroup, head, tail, nth) over "
-     "the groups of `keys`, one value per input row in input order."},
+     "the groups of `keys`, one value per input row in input order. A NaN is "
+     "missing, as in pandas, or a value."},
     {"_reduce_specs", DataFrame_reduce_specs, METH_VARARGS,
      "_reduce_specs(agg, keys=None) -> list[str]: the 'op:column:out' specs "
      "that broadcast `agg` over every eligible non-key column, for group_by."},

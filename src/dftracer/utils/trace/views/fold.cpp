@@ -35,6 +35,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_aggregate.h>
+#include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 
 #include <algorithm>
@@ -4903,6 +4904,8 @@ struct FuseWorkerCtx {
     bool any_wants_schema;
     bool all_want_schema;
     bool skip_never_indexed;
+    // Empty for a scan that leaves no event out.
+    dstd::Vector<PathNotes>& notes_v;
     DynamicPrune* dyn_prune;
     coro::AsyncSemaphore* gate;
 };
@@ -4915,6 +4918,19 @@ coro::CoroTask<void> for_slices(dstd::Vector<dstd::UniquePtr<Fold>>& slices,
         hook(*s);
         if (auto* t = s->take_pending()) co_await *t;
     }
+}
+
+// Keeps the notes of the workers for the answers of `plan` with no rows.
+dstd::Result<void> keep_notes(const ViewPlan& plan,
+                              dstd::Span<const PathNotes> notes) {
+    ScannedCatalogs noted;
+    for (const PathNotes& n : notes) n.add_to(noted);
+    if (plan.notes_readers.empty())
+        return scan::keep_scanned_catalogs(plan, std::move(noted));
+    for (const auto& reader : plan.notes_readers)
+        if (auto kept = scan::keep_scanned_catalogs(*reader, noted); !kept)
+            return kept;
+    return {};
 }
 
 // Tells the caller of `plan` that the scan read a producer aggregate.
@@ -4997,6 +5013,13 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
         sin.fold_skip_never_indexed = ctx.skip_never_indexed;
         if (!ctx.extra_fields.empty())
             sin.fold_extra_fields = &ctx.extra_fields;
+        if (!ctx.notes_v.empty() && unit.to_note) {
+            sin.notes = &ctx.notes_v[w];
+            sin.notes->start_unit(unit.file_path.str(), *unit.to_note);
+        }
+        PathNotes* const raw_notes =
+            sin.notes && sin.notes->is_shared() && !sin.fold_intern ? sin.notes
+                                                                    : nullptr;
         ViewScannerUtility scanner;
         auto gen = scanner(sin);
         bool complete = true;
@@ -5025,9 +5048,9 @@ coro::CoroTask<dstd::Result<void>> fuse_worker(FuseWorkerCtx ctx,
             if (b->fold_events.empty() && b->events.empty()) continue;
             ctx.produced.fetch_add(b->fold_events.size() + b->events.size(),
                                    std::memory_order_relaxed);
-            FoldBatch fb{dstd::Span<const FoldEvent>(b->fold_events),
-                         ctx.units[i],
-                         dstd::Span<const dstd::StringView>(b->events)};
+            FoldBatch fb{
+                dstd::Span<const FoldEvent>(b->fold_events), ctx.units[i],
+                dstd::Span<const dstd::StringView>(b->events), raw_notes};
             note_call_totals(ctx.plan, fb.events);
             bus.clear();
             for (auto& s : slices) {
@@ -5177,6 +5200,14 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
     std::atomic<std::size_t> next_unit{0};
     dstd::Vector<ScanCounts> counts_v(nworkers);
     dstd::Vector<CoverageSet> covered_v(nworkers);
+    std::atomic<bool> row_seen{false};
+    dstd::Vector<PathNotes> notes_v;
+    if (leaves_events_out(plan, vdef) && !any_wants_schema) {
+        notes_v.reserve(nworkers);
+        for (std::size_t w = 0; w < nworkers; ++w)
+            notes_v.emplace_back(
+                vdef, plan.notes_readers.empty() ? &row_seen : nullptr);
+    }
     // Per-worker slice of every fold, owned here so a slice outlives the
     // coroutine that filled it; merged into the shared folds after the join.
     dstd::Vector<dstd::Vector<dstd::UniquePtr<Fold>>> fslice(nworkers);
@@ -5202,6 +5233,7 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
                       any_wants_schema,
                       all_want_schema,
                       skip_never_indexed,
+                      notes_v,
                       dyn_prune,
                       gate};
     std::atomic<bool> failed{false};
@@ -5227,6 +5259,9 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
             co_return dstd::Result<void>{};
         });
     if (!fused) co_return fused.error();
+    if (!row_seen.load(std::memory_order_relaxed))
+        if (auto kept = keep_notes(plan, notes_v); !kept)
+            co_return kept.error();
 
     for (std::size_t w = 0; w < nworkers; ++w)
         for (std::size_t k = 0; k < folds.size(); ++k)

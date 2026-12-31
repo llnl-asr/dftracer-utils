@@ -129,6 +129,7 @@ enum class Rule : std::uint8_t {
     BoolOut,     // Bool
     Uint32Out,   // Uint32
     Float64Out,  // Float64
+    Rolling,     // an integer column's own answer, else Float64
     Cast,        // the type that `a` names, for the pairs the cast runs
     Running,     // a running sum or product: the 64-bit type of the sign
     Diff,        // the difference type; a Duration for a temporal column
@@ -225,7 +226,7 @@ constexpr RuleTable make_rules() {
     table.add({Rule::Float64Out, MEASURED}, "dftu.series.interpolate");
     table.add({Rule::Float64Out, COMPARABLE, DFTU_TOK_RANK, DFTU_TOK_I64},
               "dftu.series.rank");
-    table.add({Rule::Float64Out, MEASURED, DFTU_TOK_I64, DFTU_TOK_ROLLING},
+    table.add({Rule::Rolling, MEASURED, DFTU_TOK_I64, DFTU_TOK_ROLLING},
               "dftu.series.rolling");
     table.add({Rule::Float64Out, MEASURED, DFTU_TOK_I64},
               "dftu.series.rolling_median", "dftu.series.rolling_std",
@@ -485,6 +486,13 @@ dstd::Optional<DataType> column_op_type(
             return scalar(TypeId::Bool);
         case Rule::Float64Out:
             return scalar(TypeId::Float64);
+        case Rule::Rolling:
+            if (!is_integer(t) ||
+                option_in(b, DFTU_ROLLING_MEAN, DFTU_ROLLING_MEAN))
+                return scalar(TypeId::Float64);
+            return option_in(b, DFTU_ROLLING_MIN, DFTU_ROLLING_MAX)
+                       ? x
+                       : scalar(running_type(t));
         case Rule::Uint32Out:
             return scalar(TypeId::Uint32);
         case Rule::Hash:

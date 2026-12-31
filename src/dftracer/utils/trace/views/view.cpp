@@ -336,8 +336,7 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
                     fe, jv, *slot->intern,
                     /*needs_args=*/true, slot->cache.get(), captures.get(),
                     false, &slot->hints);
-            if (fe.phase == RecordPhase::Unknown ||
-                (!keep_metadata && fe.phase == RecordPhase::Metadata))
+            if (leaves_out(fe.phase, keep_metadata))
                 slot->events->discard_last();
         };
     };
@@ -356,19 +355,38 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
         for (const auto& s : *slots) {
             if (!s->events->empty()) {
                 const std::size_t total = s->events->size();
-                frames.push_back(detail::build_row_frame(s->events->events(),
-                                                         *s->intern, *select,
-                                                         time_scale, by_path));
-                for (std::size_t r = 0; r < s->runs.size(); ++r) {
-                    const std::size_t end =
-                        r + 1 < s->runs.size() ? s->runs[r + 1].begin : total;
-                    if (end == s->runs[r].begin) continue;
-                    pieces.push_back(
-                        {s->runs[r].unit, frames.size() - 1, s->runs[r].begin,
-                         frames.back().slice(
-                             static_cast<std::int64_t>(s->runs[r].begin),
-                             static_cast<std::int64_t>(end -
-                                                       s->runs[r].begin))});
+                const detail::EventRows events(s->events->events());
+                const auto frame_of = [&](detail::EventRows rows, auto* cuts) {
+                    return detail::build_row_frame(rows, *s->intern, *select,
+                                                   time_scale, by_path, nullptr,
+                                                   cuts);
+                };
+                dstd::Vector<std::size_t> cuts;
+                dataframe::DataFrame whole = frame_of(events, &cuts);
+                const dstd::Vector<std::size_t> at =
+                    detail::part_bounds(std::move(cuts), total);
+                std::size_t r = 0;
+                for (std::size_t p = 0; p + 1 < at.size(); ++p) {
+                    frames.push_back(
+                        at.size() == 2
+                            ? std::move(whole)
+                            : frame_of(events.range(at[p], at[p + 1]),
+                                       static_cast<decltype(&cuts)>(nullptr)));
+                    for (std::size_t from = at[p]; from < at[p + 1];) {
+                        while (r + 1 < s->runs.size() &&
+                               s->runs[r + 1].begin <= from)
+                            ++r;
+                        const std::size_t end =
+                            r + 1 < s->runs.size()
+                                ? std::min(s->runs[r + 1].begin, at[p + 1])
+                                : at[p + 1];
+                        pieces.push_back(
+                            {s->runs[r].unit, frames.size() - 1, from,
+                             frames.back().slice(
+                                 static_cast<std::int64_t>(from - at[p]),
+                                 static_cast<std::int64_t>(end - from))});
+                        from = end;
+                    }
                 }
             }
             s->cache.reset();

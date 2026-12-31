@@ -252,6 +252,10 @@ DFTU_OP_FN(DFTU_OP_SIG8(LAZY, LAZY, LAZY, STR, STR, STR, STRLIST, I32),
 
 #undef DFTU_OP_FN
 
+/// Whether `op` is not one of the library's own, whatever its name is. It may
+/// be unregistered already while a plan still holds it.
+bool is_user_op(const dftu_op_desc* op);
+
 }  // namespace dftracer::utils::dataframe::internal
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_OP_DISPATCH_H

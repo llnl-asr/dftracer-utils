@@ -378,7 +378,19 @@ class ColumnOp:
     operand (an expression), ``a`` / ``b`` the scalar operands, ``text`` a
     string or char operand, in the op's signature order."""
 
-    __slots__ = ("op", "column2", "a", "b", "text", "over", "kind", "n", "agg", "unit")
+    __slots__ = (
+        "op",
+        "column2",
+        "a",
+        "b",
+        "text",
+        "over",
+        "kind",
+        "n",
+        "agg",
+        "unit",
+        "nan_missing",
+    )
 
     def __init__(
         self,
@@ -392,6 +404,7 @@ class ColumnOp:
         n: int = 0,
         agg: Agg | None = None,
         unit: str | None = None,
+        nan_missing: bool = False,
     ) -> None:
         self.op = op
         self.column2 = column2
@@ -407,6 +420,8 @@ class ColumnOp:
         # column's own unit once the column is known; `unit` is the unit the
         # caller named, None to read the column's.
         self.unit = unit
+        # Whether the group-wise form takes a NaN as missing, as pandas does.
+        self.nan_missing = nan_missing
 
 
 if TYPE_CHECKING:
@@ -650,6 +665,10 @@ class Expr(_Namespaces):
     def _dsl(self) -> str:
         raise TypeError(_NOT_PUSHABLE)
 
+    def _dsl_under(self, negated: bool) -> str:
+        """The duql text where an odd number of NOTs is above (``negated``)."""
+        return self._dsl()
+
     def __str__(self) -> str:
         return self._dsl()
 
@@ -770,6 +789,15 @@ class Expr(_Namespaces):
 
     def backward_fill(self) -> Expr:
         return self._op("dftu.series.bfill")
+
+    def ffill(self) -> Expr:
+        """The pandas ``ffill``: :meth:`forward_fill` that fills a NaN too. A
+        NaN with no number before it stays. ``bfill`` fills from the rows
+        after."""
+        return PandasFill(self, "dftu.series.ffill")
+
+    def bfill(self) -> Expr:
+        return PandasFill(self, "dftu.series.bfill")
 
     def rolling_sum(self, window_size: int) -> Expr:
         """The trailing window of ``window_size`` rows (``rolling_mean`` /
@@ -943,8 +971,8 @@ class Expr(_Namespaces):
         return self.fullmatch("[\\x00-\\x7f]*")
 
     def is_in(self, values: Sequence[Value]) -> Expr:
-        """Membership predicate: the value is one of ``values`` (all ints or all
-        strings)."""
+        """Membership predicate: the value is one of ``values`` (all numbers or
+        all strings). A bool among them is the number 0 or 1."""
         return _IsIn(self, values, negate=False)
 
     def not_in(self, values: Sequence[Value]) -> Expr:
@@ -1506,8 +1534,6 @@ class Expr(_Namespaces):
         cumprod = cum_prod
         cummax = cum_max
         cummin = cum_min
-        ffill = forward_fill
-        bfill = backward_fill
         startswith = starts_with
         endswith = ends_with
         pass
@@ -1676,9 +1702,13 @@ class Logical(Expr):
         self.right = right
 
     def _dsl(self) -> str:
+        return self._dsl_under(False)
+
+    def _dsl_under(self, negated: bool) -> str:
         if self.op == "not" or self.right is None:
-            return f"not ({self.left._dsl()})"
-        return f"({self.left._dsl()} {self.op} {self.right._dsl()})"
+            return f"not ({self.left._dsl_under(not negated)})"
+        left, right = self.left._dsl_under(negated), self.right._dsl_under(negated)
+        return f"({left} {self.op} {right})"
 
 
 def _field_name(arg: Expr) -> str:
@@ -1693,6 +1723,13 @@ def _operand(arg: Expr) -> str:
     if isinstance(arg, Lit):
         return _format_value(arg.value)
     raise TypeError(_NOT_PUSHABLE)
+
+
+def _like(field: str, op: str, pattern: str) -> str:
+    # The engine escapes with a backslash; a duql pattern has no escape
+    # character unless it names one.
+    escape = " escape " + _format_value("\\") if "\\" in pattern else ""
+    return f"{field} {op} {_format_value(pattern)}{escape}"
 
 
 def _escape_like(s: str) -> str:
@@ -1722,11 +1759,9 @@ class _StrPred(Expr):
             body = _escape_like(p)
             head = "" if self.op == "starts_with" else "%"
             tail = "" if self.op == "ends_with" else "%"
-            text = f"{field} like {_format_value(head + body + tail)}"
-            # A duql like pattern has no escape character unless it names one.
-            return text if body == p else text + " escape " + _format_value("\\")
+            return _like(field, "like", head + body + tail)
         if self.op == "like":
-            return f"{field} like {_format_value(p)}"
+            return _like(field, "like", p)
         if self.op == "regex":
             return f"{field} ~ {_format_value(p)}"
         raise TypeError(_NOT_PUSHABLE)
@@ -1776,7 +1811,7 @@ class _ILike(Expr):
         self.pattern = pattern
 
     def _dsl(self) -> str:
-        return f"{_field_name(self.arg)} ilike {_format_value(self.pattern)}"
+        return _like(_field_name(self.arg), "ilike", self.pattern)
 
     def _lowered(self) -> Expr:
         return _StrPred("like", _StrMap("lower", self.arg), self.pattern.lower())
@@ -1808,9 +1843,14 @@ class _IsIn(Expr):
         self.negated = negate
 
     def _dsl(self) -> str:
-        items = ", ".join(_format_value(v) for v in self.values)
-        kw = "not in" if self.negated else "in"
-        return f"{_field_name(self.arg)} {kw} [{items}]"
+        return self._dsl_under(False)
+
+    def _dsl_under(self, negated: bool) -> str:
+        for v in self.values:
+            _check_literal(v)
+        # False for a null, as the engine's is_in; the duql one is unknown.
+        text = _ext._duql_in_list(_field_name(self.arg), self.values, negated != self.negated)
+        return f"not ({text})" if self.negated else text
 
 
 class _StrMap(Expr):
@@ -1901,11 +1941,18 @@ def duql_string(v: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+def _check_literal(v: object) -> None:
+    """Refuses a NaN and an infinity, which have no duql text."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise TypeError(_NOT_PUSHABLE)
+
+
 def _format_value(v: object) -> str:
     if isinstance(v, str):
         return duql_string(v)
     if isinstance(v, bool):
         return "true" if v else "false"
+    _check_literal(v)
     return str(v)
 
 
@@ -2531,6 +2578,19 @@ class Select(Expr):
         self.cond = cond
         self.a = a
         self.b = b
+
+
+class PandasFill(Select):
+    """The column op ``op``, a fill, with each NaN of ``value`` missing."""
+
+    def __init__(self, value: Expr, op: str) -> None:
+        filled = ColumnOpNode(value.fill_nan(None), ColumnOp(op))
+        super().__init__(filled.is_null(), value, filled)
+        self.value = value
+        self.op = op
+
+    def over(self, keys: str | Sequence[str]) -> Expr:
+        return ColumnOpNode(self.value, ColumnOp(self.op, nan_missing=True)).over(keys)
 
 
 class _Udf(Expr):
@@ -3347,8 +3407,12 @@ setattr(Expr, "kurt", _expr_kurt)
 
 def collect_columns(expr: Expr) -> list[str]:
     seen: list[str] = []
+    walked: set[int] = set()
 
     def walk(e: Expr) -> None:
+        if id(e) in walked:
+            return
+        walked.add(id(e))
         if isinstance(e, AggLeaf):
             return
         if isinstance(e, _AnyCol):
@@ -3430,14 +3494,21 @@ def split_column_ops(
     ``__dftu_cop_<i>__`` that is not in ``taken``, and the ops so named in
     evaluation order (an op's argument has its own ops replaced first, so
     each entry's argument is a plain expression over columns, the earlier
-    temporaries included)."""
+    temporaries included). A node that is read in several places is split
+    once."""
     ops: list[tuple[str, Expr, ColumnOp]] = []
+    done: dict[int, Expr] = {}
     n = 0
 
     def rewrite(e: Expr) -> Expr:
-        nonlocal n
         if isinstance(e, (Col, Lit)):
             return e
+        if id(e) not in done:
+            done[id(e)] = split(e)
+        return done[id(e)]
+
+    def split(e: Expr) -> Expr:
+        nonlocal n
         if isinstance(e, ColumnOpNode):
             arg = rewrite(e.arg)
             spec = e.spec

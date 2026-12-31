@@ -270,13 +270,13 @@ dstd::Result<dstd::Vector<char>> json_keys(const ViewPlan& plan) {
     };
     if (std::none_of(plan.group_by.begin(), plan.group_by.end(), plain_field))
         return out;
-    const auto columns = scan::json_columns(plan);
-    if (!columns) return columns.error();
-    const auto& json = *columns;
-    if (!json) return out;
-    for (std::size_t j = 0; j < plan.group_by.size(); ++j)
+    const auto forms = scan::catalog_forms(plan);
+    if (!forms) return forms.error();
+    for (std::size_t j = 0; j < plan.group_by.size(); ++j) {
+        const CatalogForm form = form_of(forms->get(), plan.group_by[j].arg);
         out[j] = plain_field(plan.group_by[j]) &&
-                 json->count(plan.group_by[j].arg) != 0;
+                 (form == CatalogForm::Json || form == CatalogForm::JsonText);
+    }
     return out;
 }
 
@@ -932,17 +932,38 @@ class TransformSource final : public dataframe::Source {
           resolver_(std::move(resolver)) {}
 
     dataframe::Schema schema() const override {
-        dataframe::Schema out = inner_->schema();
-        for (const AggInputSpec::Transform& t : tfs_)
-            out.fields.push_back(dataframe::Field{
-                dstd::String(t.out_col),
-                dataframe::scalar(dataframe::TypeId::String), true});
-        return out;
+        return transformed(inner_->schema());
+    }
+    dstd::Optional<dataframe::Schema> known_schema() const override {
+        auto known = inner_->known_schema();
+        if (known) known = transformed(std::move(*known));
+        return known;
     }
     dstd::Result<void> load_schema() const override {
         return inner_->load_schema();
     }
     bool undeclared_columns() const override { return true; }
+    bool has_open_columns() const override {
+        return inner_->has_open_columns();
+    }
+    bool can_learn_types() const override { return inner_->can_learn_types(); }
+    coro::CoroTask<dstd::Result<dstd::SharedPtr<const dataframe::Source>>>
+    with_types() const override {
+        auto learning = inner_->with_types();
+        auto inner = co_await std::move(learning);
+        if (inner && *inner)
+            inner = dstd::make_shared<const TransformSource>(std::move(*inner),
+                                                             tfs_, resolver_);
+        co_return std::move(inner);
+    }
+    coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
+        const override {
+        auto reading = inner_->no_rows();
+        auto read = co_await std::move(reading);
+        if (read && *read)
+            append_transform_columns(**read, tfs_, resolver_.get());
+        co_return std::move(read);
+    }
 
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
@@ -961,6 +982,14 @@ class TransformSource final : public dataframe::Source {
     }
 
    private:
+    dataframe::Schema transformed(dataframe::Schema in) const {
+        for (const AggInputSpec::Transform& t : tfs_)
+            in.fields.push_back(dataframe::Field{
+                dstd::String(t.out_col),
+                dataframe::scalar(dataframe::TypeId::String), true});
+        return in;
+    }
+
     class Rows final : public dataframe::Cursor {
        public:
         Rows(const TransformSource& src, dstd::UniquePtr<dataframe::Cursor> in,
@@ -1276,6 +1305,25 @@ coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(
                          std::move(spec.dyn_prefix)};
 }
 
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> finalize_scan_result(
+    dataframe::AggState& state, const ViewPlan& plan) {
+    if (dataframe::agg_group_count(state) > 0)
+        co_return finalize_engine_result(state, plan);
+    auto prepared = co_await prepare_engine_group(plan);
+    if (!prepared) co_return prepared.error();
+    auto reading = prepared->lf->no_rows();
+    const auto none = co_await std::move(reading);
+    if (!none) co_return none.error();
+    if (*none) {
+        const auto lowered = dataframe::lower_group_aggs(prepared->gaggs);
+        auto bound = dataframe::agg_accumulate_chunk(
+            state, **none, prepared->group_key_names, lowered.value_names,
+            prepared->dyn_prefix);
+        if (!bound) co_return bound.error();
+    }
+    co_return finalize_engine_result(state, plan);
+}
+
 namespace {
 
 // A paginated result is never cached.
@@ -1329,7 +1377,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
         if (!state) co_return state.error();
         if (saw_call_totals(plan)) co_return dataframe::DataFrame();
         persist_rollup(plan, **state);
-        co_return finalize_engine_result(**state, plan);
+        auto finalizing = finalize_scan_result(**state, plan);
+        co_return co_await std::move(finalizing);
     }
 
     // A global aggregation (no group_by, no time_bucket) is one group, which
@@ -1341,7 +1390,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
             ep.group_key_names, ep.gaggs, ep.dyn_specs, ep.dyn_prefix);
         if (!state) co_return state.error();
         if (saw_call_totals(plan)) co_return dataframe::DataFrame();
-        co_return finalize_engine_result(**state, plan);
+        auto finalizing = finalize_scan_result(**state, plan);
+        co_return co_await std::move(finalizing);
     }
 
     auto grouped = co_await ep.lf
@@ -1373,7 +1423,10 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
         dataframe::AggStatePtr served;
         const auto no_scan = co_await try_serve_aggregate_no_scan(plan, served);
         if (!no_scan.has_value()) co_return no_scan.error();
-        if (*no_scan) co_return finalize_engine_result(*served, plan);
+        if (*no_scan) {
+            auto finalizing = finalize_scan_result(*served, plan);
+            co_return co_await std::move(finalizing);
+        }
     }
 
     dataframe::AggStatePtr scanned;
@@ -1393,7 +1446,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     }
     if (plan.materialize && !plan.limit && !plan.offset)
         persist_rollup(plan, *scanned);
-    co_return finalize_engine_result(*scanned, plan);
+    auto finalizing = finalize_scan_result(*scanned, plan);
+    co_return co_await std::move(finalizing);
 }
 
 coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(

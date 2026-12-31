@@ -242,3 +242,21 @@ def test_constant_lazy_equals_eager_with_a_null_first_column():
 def test_constant_expression_mixed_with_a_null_column_is_unchanged():
     d = DataFrame.from_dict({"x": [1.0, None, 3.0]})
     assert d.with_columns(w=col("x") + 1)["w"].to_list() == [2.0, None, 4.0]
+
+
+def test_two_columns_with_a_nan_compare_as_ieee():
+    nan = float("nan")
+    d = DataFrame({"x": [nan, 1.0, nan, 2.0], "y": [1.0, 1.0, nan, None], "i": [1, 1, 1, 1]})
+    pairs = {
+        "eq": (col("x") == col("y"), [False, True, False, None]),
+        "ne": (col("x") != col("y"), [True, False, True, None]),
+        "lt": (col("x") < col("y"), [False, False, False, None]),
+        "ge": (col("x") >= col("y"), [False, True, False, None]),
+        "not_lt": (~(col("x") < col("y")), [True, True, True, None]),
+        "int": (col("i") != col("x"), [True, False, True, True]),
+    }
+    exprs = [e.alias(n) for n, (e, _) in pairs.items()]
+    want = {n: w for n, (_, w) in pairs.items()}
+    assert d.select(*exprs).to_dict() == want
+    assert d.lazy().select(*exprs).collect().to_dict() == want
+    assert d.lazy().filter(col("x") != col("y")).collect()["i"].to_list() == [1, 1]

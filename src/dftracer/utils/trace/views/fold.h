@@ -22,6 +22,10 @@
 #include <mutex>
 
 // The fold-fusion scan core; see the project_fold_fuse_architecture memory.
+namespace dftracer::utils::trace::views {
+class PathNotes;
+}
+
 namespace dftracer::utils::trace::views::detail {
 
 struct FoldBatch {
@@ -31,6 +35,8 @@ struct FoldBatch {
     // scan order. A raw fold parses these itself (arbitrary-JSON access); a
     // FoldEvent fold ignores them. Valid for the `step` call only.
     dstd::Span<const dstd::StringView> raw = {};
+    // Set when the fold that parses `raw` is to note its events.
+    PathNotes* notes = nullptr;
 };
 
 /// Per-worker keyed byte scratchpad so a producer fold can hand a derived value

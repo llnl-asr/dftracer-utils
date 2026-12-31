@@ -315,25 +315,18 @@ dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
 }
 
 // The row each position takes its value from under a forward (or backward)
-// fill: itself when present, else the nearest present row before (after) it,
-// itself again when there is none (a null or a NaN stays one).
+// fill: itself when it is not null, else the nearest such row before (after)
+// it, itself again when there is none. A NaN is a value.
 dftu_series* fill_along(const dftu_series* in, bool forward) {
     if (!in) return nullptr;
     const std::int64_t n = in->length;
     using namespace dftracer::utils::dataframe;
-    bool missing = cell_null_count(*in) != 0;
-    if (!missing &&
-        (in->type == TypeId::Float32 || in->type == TypeId::Float64))
-        missing = may_have_present_nan(in);
-    else if (!missing && is_float_id(in->type))
-        for (std::int64_t i = 0; i < n && !missing; ++i)
-            missing = cell_is_na(in, i);
-    if (!missing) return dftu_series_share(in);
+    if (cell_null_count(*in) == 0) return dftu_series_share(in);
     dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n), -1);
     std::int64_t last = -1;
     for (std::int64_t k = 0; k < n; ++k) {
         const std::int64_t i = forward ? k : n - 1 - k;
-        if (!dftracer::utils::dataframe::cell_is_na(in, i)) last = i;
+        if (!cell_is_null(in, i)) last = i;
         idx[static_cast<std::size_t>(i)] = last < 0 ? i : last;
     }
     return dftu_series_take(in, idx.data(), n);

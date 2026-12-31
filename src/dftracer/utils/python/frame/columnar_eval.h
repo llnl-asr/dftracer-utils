@@ -6,7 +6,8 @@
 
 namespace dftracer::utils::dataframe {
 class Expr;
-}
+class Series;
+}  // namespace dftracer::utils::dataframe
 
 namespace dftracer::utils::python::frame {
 
@@ -19,6 +20,12 @@ int init_columnar_eval(PyObject* m);
 // serialization). Returns false with a Python error set on a malformed AST.
 // Only defined in the arrow-enabled build (returns false otherwise).
 bool build_expr_from_ast(PyObject* ast, dftracer::utils::dataframe::Expr* out);
+
+// The value list of an is_in as a Series: all strs (String); otherwise numbers,
+// where a bool is 0 or 1. Ints alone are Int64, or Uint64 when one is above
+// the int64 range; a float among them makes Float64. An empty list is an
+// empty Int64, which matches nothing. Returns false with a Python error set.
+bool is_in_series(PyObject* list, dftracer::utils::dataframe::Series* out);
 
 }  // namespace dftracer::utils::python::frame
 

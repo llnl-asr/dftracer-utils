@@ -353,6 +353,20 @@ Scans and windows
 In Python and C++, ``rolling`` leaves the first ``window - 1`` rows null.
 This includes ``rolling_var``, ``rolling_std``, ``rolling_median`` and ``rolling_quantile``.
 
+A moving window gives what the same function gives for its rows alone.
+
+- ``rolling_sum``, ``rolling_min`` and ``rolling_max`` of an integer column are exact integers.
+  A sum that leaves the 64-bit type is an error.
+  Every other column gives Float64.
+  The ``rolling(n)`` object, of a column or of a group-by, gives Float64 for integers too, as pandas does.
+- ``rolling_min`` and ``rolling_max`` take a number before a ``NaN``, as ``min`` and ``max`` do.
+  A window of only ``NaN`` gives ``NaN``.
+- A ``NaN`` makes ``rolling_sum`` and ``rolling_mean`` ``NaN`` only while it is in the window.
+
+``cum_sum`` and ``cum_prod`` are ``NaN`` from the first ``NaN`` on, and ``cum_min`` and ``cum_max`` take a number before a ``NaN``.
+``forward_fill`` and ``backward_fill`` keep a ``NaN`` as a value, and ``ffill`` and ``bfill`` fill it like a null.
+All of these, the ``rolling_*`` functions and ``rank`` give the same answer and type with ``over()``.
+
 ``rank`` takes a ``RankMethod`` tie-break in C++ and ``pct=True`` in Python.
 ``pct=True`` returns a percentile rank in ``(0, 1]``.
 It divides by the non-null count (or distinct non-null count for ``method="dense"``).

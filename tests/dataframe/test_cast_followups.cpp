@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/series_bit.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 
@@ -91,4 +92,21 @@ TEST_CASE("NaN and infinity cast to fixed text") {
     REQUIRE(tf.valid());
     CHECK(tf.string_at(0) == "nan");
     CHECK(tf.string_at(1) == "inf");
+}
+
+TEST_CASE("text casts to an unsigned integer past the signed range") {
+    const dstd::Vector<dstd::StringView> text{"18446744073709551615",
+                                              " 9223372036854775808",
+                                              "7",
+                                              "-5",
+                                              "18446744073709551616",
+                                              "1.5"};
+    const Series r = Series::strings(dstd::Span<const dstd::StringView>(text))
+                         .cast(TypeId::Uint64);
+    REQUIRE(r.type() == TypeId::Uint64);
+    const std::uint64_t* cells = r.data<std::uint64_t>();
+    CHECK(cells[0] == std::numeric_limits<std::uint64_t>::max());
+    CHECK(cells[1] == std::uint64_t{1} << 63);
+    CHECK(cells[2] == 7);
+    for (const std::int64_t i : {3, 4, 5}) CHECK(r.is_null(i));
 }

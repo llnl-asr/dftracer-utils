@@ -342,6 +342,8 @@ columns by name:
 ``direction`` is ``backward``, ``forward`` or ``nearest``.
 ``tolerance``, an int or float in the units of ``on``, bounds the allowed distance.
 Unmatched left rows get null right values.
+A null ``by`` key matches nothing in both joins, where pandas ``merge_asof`` matches two null keys.
+Text keys match whatever the width of their offsets, as in the equi-join.
 
 ``interval`` matches each left row's ``point`` to every right row whose closed
 span ``[lo, hi]`` contains it, one output row per match.

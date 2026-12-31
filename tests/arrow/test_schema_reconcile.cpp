@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/builders_types.h>
 #include <dftracer/utils/arrow/arrow.h>
 #include <dftracer/utils/arrow/schema_reconcile.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <nanoarrow/nanoarrow.h>
+#include <span_list.h>
 #include <task_result.h>
 
 #include <limits>
@@ -233,4 +237,180 @@ TEST_CASE("a missing struct or fixed size list of dictionaries fills valid") {
     CHECK(a->dictionary->length >= 1);
     CHECK(item->length == 2);
     CHECK(item->dictionary->length >= 1);
+}
+
+namespace {
+
+/// `rows` as a column "v" that comes after the schema is locked: the text that
+/// _extra has for each row, or the error of the first value with none.
+dstd::Result<dstd::Vector<dstd::String>> late_texts(const Series& rows) {
+    const auto first = one_row("int64", 7, 0.0);
+    SchemaReconciler reconciler;
+    reconciler.merge(first.schema());
+    REQUIRE(reconciler.finalize() == 0);
+    DataFrame frame;
+    frame.names.push_back(dstd::SharedString{"v"});
+    frame.columns.push_back(rows.share());
+    const auto late = dftu_utils_test::ok(arrow::to_arrow(frame));
+    ArrowArray out{};
+    if (reconciler.reconcile(
+            late.schema(), const_cast<ArrowArray*>(late.array()), &out) != 0) {
+        if (out.release != nullptr) out.release(&out);
+        return dstd::Unexpected(
+            dstd::Error(dstd::Condition::InvalidArgument,
+                        dstd::String(reconciler.last_error())));
+    }
+    dstd::Vector<dstd::String> texts;
+    {
+        View extra(NANOARROW_TYPE_STRING, out.children[1]);
+        for (std::int64_t i = 0; i < out.length; ++i) {
+            const auto text = ArrowArrayViewGetStringUnsafe(&extra.view, i);
+            texts.emplace_back(dstd::StringView(
+                text.data, static_cast<std::size_t>(text.size_bytes)));
+        }
+    }
+    out.release(&out);
+    return texts;
+}
+
+/// A late column of `type` and the text of its last value.
+struct LateCase {
+    dstd::StringView name;
+    Series rows;
+    dstd::StringView last;
+};
+
+dstd::Vector<LateCase> late_cases() {
+    using namespace test_types;
+    using dftu_utils_test::span_of;
+    dstd::Vector<LateCase> out;
+    const auto add = [&](dstd::StringView name, Series rows,
+                         dstd::StringView last) {
+        out.push_back(LateCase{name, std::move(rows), last});
+    };
+    const auto ints = [](dstd::Span<const std::int64_t> values) {
+        return make_fixed<std::int64_t>(TypeId::Int64, values);
+    };
+    const Series numbers = ints(span_of<std::int64_t>({1, 7}));
+    for (const TypeId t :
+         {TypeId::Int8, TypeId::Int16, TypeId::Int32, TypeId::Int64,
+          TypeId::Uint8, TypeId::Uint16, TypeId::Uint32, TypeId::Uint64,
+          TypeId::Float16, TypeId::Float32, TypeId::Float64})
+        add(type_name(t), numbers.cast(t), "7");
+    add("bool", numbers.cast(TypeId::Bool), "true");
+    add("half", make_float16(span_of<float>({1.0F, 0.5F})), "0.5");
+
+    const Cells words{dstd::String("a"),
+                      dstd::String("a \"text\" longer than a view")};
+    const dstd::StringView quoted = "\"a \\\"text\\\" longer than a view\"";
+    add("string", make_string(words), quoted);
+    add("large string", make_large_utf8(words), quoted);
+    add("string view", make_joined_views<TypeId::String>(words), quoted);
+    add("dictionary", make_string(words).dictionary_encode(), quoted);
+    add("dictionary of int64 codes", make_few_used_by_int64(words), quoted);
+    add("json",
+        make_string({dstd::String("5"), dstd::String("[\"x\"]")}).as_json(),
+        "[\"x\"]");
+
+    add("date32",
+        make_fixed<std::int32_t>(TypeId::Date32,
+                                 span_of<std::int32_t>({1, 19000})),
+        "19000");
+    add("date64",
+        make_fixed<std::int64_t>(TypeId::Date64,
+                                 span_of<std::int64_t>({1, 86400000})),
+        "86400000");
+    add("time32",
+        make_temporal<std::int32_t>(
+            TypeId::Time32, span_of<std::int32_t>({1, 9}), TimeUnit::Milli),
+        "9");
+    add("time64",
+        make_temporal<std::int64_t>(
+            TypeId::Time64, span_of<std::int64_t>({1, 9}), TimeUnit::Nano),
+        "9");
+    add("duration",
+        make_temporal<std::int64_t>(
+            TypeId::Duration, span_of<std::int64_t>({1, -9}), TimeUnit::Micro),
+        "-9");
+    add("timestamp",
+        make_timestamp(span_of<std::int64_t>({1, 1700000000000000})),
+        "1700000000000000");
+
+    add("decimal128", make_decimal128(span_of<std::int64_t>({1, -1234}), 38, 2),
+        "\"-12.34\"");
+    add("decimal256", make_decimal256(span_of<std::int64_t>({1, 5}), 40, 3),
+        "\"0.005\"");
+    add("decimal of a negative scale",
+        make_decimal128(span_of<std::int64_t>({1, 12}), 38, -2), "\"1200\"");
+
+    const dstd::Vector<std::int32_t> offsets{0, 1, 3};
+    add("list", Series::list(offsets, ints(span_of<std::int64_t>({1, 2, 3}))),
+        "[2,3]");
+    add("list of dictionaries",
+        Series::list(offsets, make_string({dstd::String("p"), dstd::nullopt,
+                                           dstd::String("q")})
+                                  .dictionary_encode()),
+        "[null,\"q\"]");
+    add("large list",
+        make_large_list_i64(span_of<dstd::Vector<std::int64_t>>({{1}, {2, 3}})),
+        "[2,3]");
+    add("fixed size list",
+        make_fixed_size_list_i64(
+            span_of<dstd::Vector<std::int64_t>>({{1, 2}, {3, 4}})),
+        "[3,4]");
+    dstd::Vector<Series> fields;
+    fields.push_back(numbers.share());
+    fields.push_back(make_string(words));
+    add("struct", Series::structs({"n", "a \"b\""}, std::move(fields)),
+        "{\"n\":7,\"a \\\"b\\\"\":\"a \\\"text\\\" longer than a view\"}");
+    add("map",
+        make_map_string_i64(
+            span_of<dstd::Vector<dstd::Pair<dstd::String, std::int64_t>>>(
+                {{{"a", 1}}, {{"b", 2}, {"c", 3}}})),
+        "[{\"key\":\"b\",\"value\":2},{\"key\":\"c\",\"value\":3}]");
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("a late column of each type keeps its values in _extra") {
+    for (const LateCase& late : late_cases()) {
+        CAPTURE(late.name);
+        const auto want = dstd::fmt<"{}{}{}">("{\"v\":", late.last, "}");
+        const auto whole = late_texts(late.rows);
+        REQUIRE(whole.has_value());
+        REQUIRE(whole->size() == 2);
+        CHECK((*whole)[1] == want);
+        // A batch that starts at a later row of the same buffers.
+        Series rest = late.rows.slice(1, 1);
+        // Nested columns have no slice.
+        const std::int64_t second[] = {1};
+        if (!rest.valid()) rest = late.rows.take(second);
+        const auto part = late_texts(rest);
+        REQUIRE(part.has_value());
+        REQUIRE(part->size() == 1);
+        CHECK((*part)[0] == want);
+    }
+}
+
+TEST_CASE("a late value with no JSON form is an error, and a null is null") {
+    using namespace test_types;
+    const Cells bytes{dstd::nullopt, dstd::String("\xff")};
+    const dstd::String fixed[] = {dstd::String("\xff\xfe")};
+    for (const auto& rows :
+         {make_binary(bytes), make_large_binary(bytes),
+          make_joined_views<TypeId::Binary>(bytes),
+          make_fixed_size_binary(fixed, 2),
+          Series::list(dstd::Vector<std::int32_t>{0, 2}, make_binary(bytes))}) {
+        CAPTURE(type_name(rows.type()));
+        const auto texts = late_texts(rows);
+        REQUIRE_FALSE(texts.has_value());
+        CHECK(texts.error().message().find("column 'v'") !=
+              dstd::StringView::npos);
+        CHECK(texts.error().message().find("no JSON form") !=
+              dstd::StringView::npos);
+    }
+    const auto nulls = late_texts(Series::nulls(TypeId::Binary, 1));
+    REQUIRE(nulls.has_value());
+    CHECK((*nulls)[0] == "{\"v\":null}");
 }

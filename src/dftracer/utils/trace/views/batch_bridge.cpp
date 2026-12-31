@@ -79,25 +79,17 @@ void add_named_columns(dataframe::DataFrame& f, EventRows events,
     dstd::Vector<dstd::String> reads(spec.named.begin(), spec.named.end());
     std::erase_if(reads,
                   [](dstd::StringView n) { return !member_object(n).empty(); });
+    for (dstd::String& read : reads)
+        if (std::find(spec.scalar.begin(), spec.scalar.end(),
+                      select_source_field(read)) == spec.scalar.end())
+            read = value_or_list_token(read, spec.by_path);
     // No name would read every column.
     dataframe::DataFrame named;
     if (!reads.empty())
         named = build_row_frame(events, intern, reads, spec.time_scale,
-                                spec.by_path);
+                                spec.by_path, spec.forms.get(), spec.cuts);
     for (std::size_t i = 0; i < named.names.size(); ++i) {
         dataframe::Series& c = named.columns[i];
-        const dstd::StringView field = select_source_field(reads[i]);
-        if (c.null_count() == c.length()) {
-            if (std::find(spec.scalar.begin(), spec.scalar.end(), field) ==
-                spec.scalar.end()) {
-                const dstd::String token = list_token("a", field);
-                dataframe::DataFrame lists = build_row_frame(
-                    events, intern, dstd::Span<const dstd::String>(&token, 1),
-                    spec.time_scale, spec.by_path);
-                if (lists.columns[0].null_count() < c.length())
-                    c = std::move(lists.columns[0]);
-            }
-        }
         const std::int64_t at = f.column_index(named.names[i].view());
         if (at >= 0) {
             f.columns[static_cast<std::size_t>(at)] = std::move(c);
@@ -114,16 +106,21 @@ void add_named_columns(dataframe::DataFrame& f, EventRows events,
 dstd::Result<dataframe::DataFrame> base_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     const ColumnSpec& spec) {
-    dataframe::DataFrame f = build_row_frame(events, intern, spec.select,
-                                             spec.time_scale, spec.by_path);
+    dataframe::DataFrame f =
+        build_row_frame(events, intern, spec.select, spec.time_scale,
+                        spec.by_path, spec.forms.get(), spec.cuts);
     if (spec.select.empty() && !spec.named.empty())
         add_named_columns(f, events, intern, spec);
-    if (spec.json)
+    if (spec.forms)
         for (std::size_t i = 0; i < f.names.size(); ++i) {
-            const auto it = spec.json->find(f.names[i]);
+            const auto it = spec.forms->find(f.names[i]);
             dataframe::Series& c = f.columns[i];
-            if (it == spec.json->end() || c.is_json()) continue;
-            if (it->second && c.type() == dataframe::TypeId::String) {
+            const bool is_text =
+                it != spec.forms->end() && it->second == CatalogForm::JsonText;
+            if (it == spec.forms->end() || c.is_json() ||
+                (!is_text && it->second != CatalogForm::Json))
+                continue;
+            if (is_text && c.type() == dataframe::TypeId::String) {
                 c = c.as_json();
                 continue;
             }

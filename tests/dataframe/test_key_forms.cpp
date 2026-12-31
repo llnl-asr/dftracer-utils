@@ -444,16 +444,13 @@ TEST_CASE("an aggregate on disk past one state keeps the order of two forms") {
     check_refused(drain(bools, with_null));
 }
 
-TEST_CASE("a distinct keeps one row a key or names the column") {
-    // NaN is null beside JSON, but a distinct keys its rows before it knows.
-    Pairs apart = ROUNDED;
-    apart.insert({"nan json", "nan bool", "nan text"});
+TEST_CASE("a distinct keeps one row a key of the joined column") {
     for (const bool by_head : {false, true})
         for (const std::uint64_t budget :
              {std::uint64_t{0}, std::uint64_t{1}}) {
             CAPTURE(by_head);
             CAPTURE(budget);
-            check_forms(apart, true, [&](dstd::Span<const Series> k) {
+            check_forms({}, true, [&](dstd::Span<const Series> k) {
                 return firsts(k, by_head, budget);
             });
         }

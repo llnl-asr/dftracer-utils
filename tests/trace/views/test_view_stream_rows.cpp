@@ -844,6 +844,31 @@ TEST_SUITE("trace scan - streaming row query") {
         }
     }
 
+    TEST_CASE("ViewSource pushdown: an escaped wildcard is its own character") {
+        TestEnvironment env(200);
+        const dstd::Path gz =
+            create_args_trace(env, "wildcards", {R"(s":"re_d%","a)"});
+        const dstd::Path idx_dir = env.dir() / "wildcards.dftindex";
+        REQUIRE(dftu_utils_test::build_index(gz, idx_dir, 256));
+        auto src = dstd::make_shared<ViewSource>(views::detail::scan::from_file(
+            gz, determine_index_path(gz, idx_dir.str())));
+        const int ci = column_index(*src, "args.s");
+        using Op = dataframe::StrPredOp;
+        const dstd::Pair<Op, dstd::StringView> matching[] = {
+            {Op::StartsWith, "re_"},
+            {Op::EndsWith, "_d%"},
+            {Op::Like, R"(re\_d\%)"},
+            {Op::Like, "re_d%"}};
+        for (const auto& [op, text] : matching) {
+            CAPTURE(text);
+            const auto pred =
+                dataframe::expr_str_pred(op, dataframe::col(ci), text);
+            const auto kept =
+                run(dataframe::LazyFrame::scan(src).filter(pred).collect());
+            CHECK(kept.num_rows() == 40);
+        }
+    }
+
     TEST_CASE("ViewSource pushdown: AND/OR/NOT of col filters") {
         const views::detail::scan::ScanPlan v = shared_plan();
         auto src = dstd::make_shared<ViewSource>(v);

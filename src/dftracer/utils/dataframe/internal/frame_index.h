@@ -60,6 +60,28 @@ bool index_same(dstd::Span<const A> a, dstd::Span<const B> b) {
     return true;
 }
 
+/// Whether the columns `a` and `b` of two frames with the index `index` are the
+/// same: the index columns are found by name, the others by name and order.
+template <class N, class I>
+bool same_beside_index(dstd::Span<const N> a, dstd::Span<const N> b,
+                       dstd::Span<const I> index) {
+    if (a.size() != b.size()) return false;
+    const auto is_label = [&](const N& n) {
+        return std::any_of(index.begin(), index.end(), [&](const I& i) {
+            return dstd::StringView(i) == dstd::StringView(n);
+        });
+    };
+    std::size_t j = 0;
+    for (const N& n : a) {
+        if (is_label(n)) continue;
+        while (j < b.size() && is_label(b[j])) ++j;
+        if (j == b.size() || b[j] != n) return false;
+        ++j;
+    }
+    return std::all_of(b.begin() + static_cast<std::ptrdiff_t>(j), b.end(),
+                       is_label);
+}
+
 /// The join rule: a join keeps an index only when both sides are indexed on
 /// exactly their join keys, in order.
 template <class L, class R>
@@ -89,6 +111,10 @@ void apply_index_drop(const DataFrame& in, DataFrame& out);
 /// index: the operand of an op that drops the index.
 DataFrame without_index_columns(const DataFrame& in,
                                 dstd::Span<const dstd::String> keep);
+/// `in` without each column that `names` has, by position, so columns of one
+/// name stay apart. The index stays while its columns do.
+DataFrame without_columns(const DataFrame& in,
+                          dstd::Span<const dstd::String> names);
 /// Whether `name` is a hidden default label, `__index_level_<digits>__`.
 bool is_hidden_index_name(dstd::StringView name);
 /// `in` without the hidden default label columns (`__index_level_<i>__`) of

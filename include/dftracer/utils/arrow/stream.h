@@ -66,7 +66,8 @@ dstd::Result<void> to_arrow_stream(const dataframe::DataFrame& frame,
  * @ref dataframe::LazyFrame::output_schema. Otherwise every batch is reshaped
  * into the first one's columns plus an `_extra` column: a column a later batch
  * adds, and a column whose type changes, is JSON-encoded there, and a column a
- * batch lacks is null, so the stream schema never changes; a plan with no batch
+ * batch lacks is null, so the stream schema never changes; a value with no JSON
+ * form, such as a binary one, fails the stream with `EIO`; a plan with no batch
  * then reports a single `_extra` column.
  *
  * The errors, the end of stream and the failure behavior are those of

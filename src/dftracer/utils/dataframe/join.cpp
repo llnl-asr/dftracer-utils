@@ -58,10 +58,6 @@ bool keeps_unmatched_left(JoinHow how) {
     return how == JoinHow::Left || how == JoinHow::Outer;
 }
 
-bool keeps_unmatched_right(JoinHow how) {
-    return how == JoinHow::Right || how == JoinHow::Outer;
-}
-
 bool left_only(JoinHow how) {
     return how == JoinHow::Semi || how == JoinHow::Anti;
 }
@@ -2071,17 +2067,39 @@ void HashJoin::swap_form() {
     std::swap(next_, spare_.next);
 }
 
+namespace {
+
+// A key with no value on one side still needs the type of the other side.
+dstd::Result<Series> null_key_of(const Series& like, std::int64_t rows) {
+    return lazy_internal::null_column_of(Field{"key", like.data_type(), true},
+                                         rows, "join", "a side has only nulls");
+}
+
+}  // namespace
+
 dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
     const auto is_int = [](TypeId t) {
         return t == TypeId::Int64 || t == TypeId::Uint64;
     };
     dstd::Vector<std::uint8_t> as_double(left_keys.size());
+    bool is_retyped = false;
     for (std::size_t p = 0; p < left_keys.size(); ++p) {
         Series& lc = left_keys[p];
-        const Series& rc = right_.columns[static_cast<std::size_t>(
-            index_of<dstd::SharedString>(right_.names, right_on_[p]))];
+        const auto at = static_cast<std::size_t>(
+            index_of<dstd::SharedString>(right_.names, right_on_[p]));
+        const Series& rc = right_.columns[at];
         if (lc.type() == rc.type()) continue;
-        if (is_int(lc.type()) && is_int(rc.type())) {
+        // Nulls with no type of their own match no value of any type.
+        if (lc.data_type().is_untyped()) {
+            auto nulls = null_key_of(rc, lc.length());
+            if (!nulls) return nulls.error();
+            lc = std::move(*nulls);
+        } else if (rc.data_type().is_untyped()) {
+            auto nulls = null_key_of(lc, rc.length());
+            if (!nulls) return nulls.error();
+            right_.columns[at] = std::move(*nulls);
+            is_retyped = true;
+        } else if (is_int(lc.type()) && is_int(rc.type())) {
             if (absent_.empty()) absent_.resize(left_keys.size());
             if (!absent_[p]) absent_[p] = absent_word(flat(rc));
             lc = as_other_int(lc, rc.type(), *absent_[p]);
@@ -2091,13 +2109,18 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
             as_double[p] = 1;
         }
     }
-    if (as_double == as_double_) return {};
-    if (as_double == spare_.as_double) {
-        swap_form();
-        return {};
+    if (is_retyped) {
+        spare_ = {};
+    } else {
+        if (as_double == as_double_) return {};
+        if (as_double == spare_.as_double) {
+            swap_form();
+            return {};
+        }
+        // The keys in their own types stay, so no left chunk indexes them
+        // again.
+        if (has_own_keys()) swap_form();
     }
-    // The keys in their own types stay, so no left chunk indexes them again.
-    if (has_own_keys()) swap_form();
     as_double_ = std::move(as_double);
     right_keys_.clear();
     first_.clear();
@@ -2558,13 +2581,18 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
         by_value(how) ? memory::NO_SPILL_BUDGET : *found_budget;
     const std::uint64_t share = lazy_internal::output_share(budget);
     exec::PartHolder parts(budget);
+    // The first piece has the types of a result with no row.
+    dstd::Optional<DataFrame> no_rows;
     ProbePlace at;
     do {
-        // The first piece has the types of a result with no row.
         const bool is_first = at.left == 0 && at.right < 0;
         auto piece = hj->probe_some(left, at, share);
         if (!piece) return piece.error();
-        if (!is_first && piece->num_rows() == 0) continue;
+        if (piece->num_rows() == 0) {
+            if (is_first) no_rows = std::move(*piece);
+            continue;
+        }
+        no_rows.reset();
         auto added = parts.add(std::move(*piece));
         if (!added) return added.error();
     } while (at.left < left.num_rows());
@@ -2575,7 +2603,12 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
         if (rest->num_rows() == 0) break;
         const auto fits = match_offsets(*rest, *fields);
         if (!fits) return fits.error();
+        no_rows.reset();
         auto added = parts.add(std::move(*rest));
+        if (!added) return added.error();
+    }
+    if (no_rows) {
+        auto added = parts.add(std::move(*no_rows));
         if (!added) return added.error();
     }
     // The hash table goes before the pieces are joined.

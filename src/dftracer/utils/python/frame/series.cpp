@@ -670,7 +670,8 @@ PyMethodDef Series_methods[] = {
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_sum", "window", Series_rolling_sum>)),
      METH_VARARGS | METH_KEYWORDS,
-     "rolling_sum(window) -> Float64 Series of per-window sums."},
+     "rolling_sum(window) -> Series of per-window sums: Int64 or UInt64 over "
+     "an integer column, else Float64."},
     {"rolling_mean",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_mean", "window", Series_rolling_mean>)),
@@ -680,12 +681,14 @@ PyMethodDef Series_methods[] = {
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_min", "window", Series_rolling_min>)),
      METH_VARARGS | METH_KEYWORDS,
-     "rolling_min(window) -> Float64 Series of per-window minima."},
+     "rolling_min(window) -> Series of per-window minima, of the type of an "
+     "integer column, else Float64."},
     {"rolling_max",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"rolling_max", "window", Series_rolling_max>)),
      METH_VARARGS | METH_KEYWORDS,
-     "rolling_max(window) -> Float64 Series of per-window maxima."},
+     "rolling_max(window) -> Series of per-window maxima, of the type of an "
+     "integer column, else Float64."},
     {"ewm", DFTRACER_UTILS_PYCFUNCTION(Series_ewm),
      METH_VARARGS | METH_KEYWORDS,
      "ewm(alpha=None, *, span=None, com=None, halflife=None) -> the Ewm "

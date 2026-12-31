@@ -61,7 +61,8 @@ class InnerSource final : public dataframe::Source {
     bool undeclared_columns() const override { return true; }
     bool has_open_columns() const override {
         return Rows::STREAMS &&
-               dataframe::lazy_internal::reads_open_source(inner_);
+               (dataframe::lazy_internal::is_untyped(schema_.fields) ||
+                dataframe::lazy_internal::can_vary(inner_));
     }
 
     // `lf`, a plan over this source, with `asked` named at the scan inside it.

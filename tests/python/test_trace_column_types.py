@@ -67,6 +67,24 @@ def cells(frame, name):
     return frame[name].to_list(), frame[name].dtype
 
 
+def outputs(make, tmp_path):
+    """The sorted values and the type of the one column of ``make()``, as a
+    collect, an Arrow stream and a table sink give them."""
+    pa = pytest.importorskip("pyarrow")
+    frame = make().collect()
+    (name,) = frame.columns
+    batches = list(pa.RecordBatchReader.from_stream(make()))
+    assert len({batch.schema.field(name).type for batch in batches}) == 1
+    table = str(tmp_path / "sink.pfw.gz")
+    make().sink_table(table, mode="overwrite")
+    sunk = dftu.scan_file(table).collect()
+    return (
+        cells(frame.sort(name), name),
+        sorted(v for batch in batches for v in batch.column(name).to_pylist() if v is not None),
+        cells(sunk.sort(name), name),
+    )
+
+
 FIELDS = {
     "numbers": ([[1], [0.5]], [1.0, 0.5], FLOAT),
     "nulls first": ([[None, None], [0.5]], [None, None, 0.5], FLOAT),
@@ -1046,6 +1064,105 @@ def test_the_rows_of_a_nest_join_have_one_type(tmp_path, budget, scanned):
 
 
 @each_state
+@pytest.mark.parametrize("null_first", [False, True])
+def test_a_column_of_nulls_beside_lists_with_an_open_member_is_a_list(
+    tmp_path, null_first, scanned
+):
+    left, right = join_sides(tmp_path, [[[5]], [1]], scanned, None)
+    nested = left.join(
+        right.select("args.r", "args.v"), left_on="p", right_on="args.r", how="nest"
+    ).head(2)
+    nulls = dftu.DataFrame({"p": [0], "x": [0], "_right": [None]}).lazy()
+    both = nulls.concat(nested) if null_first else nested.concat(nulls)
+    assert both.schema["_right"] == DType.LIST
+    assert both.collect().num_rows == 3
+    assert both.unnest("_right").select("p").collect()["p"].to_list() == [0, 1]
+    lists = nested.concat(nested.select("p", "x", "_right"))
+    assert lists.collect().num_rows == 4
+
+
+@each_state
+def test_a_concat_of_lists_with_an_open_member_keeps_each_field_in_its_place(tmp_path, scanned):
+    left, right = join_sides(tmp_path, [[[5]], [1]], scanned, None)
+
+    def nest(fields):
+        return left.join(fields, left_on="p", right_on="args.r", how="nest").head(1)
+
+    known = nest(dftu.DataFrame({"args.r": [0], "args.v": [99]}).lazy())
+    same = known.concat(nest(right.select("args.r", "args.v").head(2)))
+    assert same.unnest("_right").select("args.r").collect()["args.r"].to_list() == [0, 0]
+    turned = nest(right.select("args.v", "args.r").head(2))
+    with pytest.raises(ValueError, match="column '_right' type differs"):
+        known.concat(turned).collect()
+
+
+@each_state
+def test_a_concat_of_lists_with_an_open_member_declares_only_types_it_gives(tmp_path, scanned):
+    pa = pytest.importorskip("pyarrow")
+    left, right = join_sides(tmp_path, [[1], [[5]]], scanned, None)
+
+    def clocks(dtype):
+        table = pa.table({"args.r": [0], "t": pa.array([1], type=dtype)})
+        return dftu.DataFrame.from_arrow(table).lazy()
+
+    def nest(fields):
+        return left.join(fields, left_on="p", right_on="args.r", how="nest").head(1)
+
+    traced = nest(
+        clocks(pa.time32("s")).join(right.select("args.r", "args.v").head(2), on="args.r")
+    )
+    known = nest(clocks(pa.time64("us")).with_column("args.v", dftu.lit(99)))
+    for first, second in [(traced, known), (known, traced)]:
+        for count in [1, 2]:
+            rows = first.concat(second).head(count).unnest("_right")
+            assert rows.schema["t"] == DType.UNKNOWN
+            assert rows.collect().num_rows == count
+            assert rows.sort("t").filter(col("t").is_not_null()).collect().num_rows == count
+        late = first.concat(second).head(1).unnest("_right").select("t")
+        both = clocks(pa.time32("s")).select("t").concat(late)
+        assert both.schema["t"] == DType.UNKNOWN
+        assert both.collect().num_rows == 2
+
+
+@pytest.mark.parametrize("open_first", [True, False])
+def test_a_concat_with_an_undeclared_column_declares_no_type(tmp_path, open_first):
+    _, right = join_sides(tmp_path, [[1.5], ["x"]], False, None)
+    parts = [right.select("args.v").head(1), dftu.DataFrame({"args.v": [1]}).lazy()]
+    both = parts[0].concat(parts[1]) if open_first else parts[1].concat(parts[0])
+    assert both.schema["args.v"] == DType.UNKNOWN
+    assert cells(both.sort("args.v").collect(), "args.v") == ([1.0, 1.5], FLOAT)
+
+
+@pytest.mark.parametrize("parts", ["open, none", "none, open", "open, known"])
+@pytest.mark.parametrize("shape", ["list", "empty_struct"])
+def test_a_concat_of_an_undeclared_and_a_nested_column_declares_no_type(tmp_path, parts, shape):
+    pa = pytest.importorskip("pyarrow")
+    _, right = join_sides(tmp_path, [[1.5], ["x"]], False, None)
+    nested = pa.array([[{"a": 3}]]) if shape == "list" else pa.array([{}], type=pa.struct([]))
+    known = dftu.DataFrame.from_arrow(pa.table({"args.v": nested})).lazy()
+    sides = {"open": right.select("args.v").head(1), "none": known.head(0), "known": known}
+    first, second = (sides[name] for name in parts.split(", "))
+    both = first.concat(second)
+    assert both.schema["args.v"] == DType.UNKNOWN
+    assert cells(both.head(1).collect(), "args.v") == ([1.5], FLOAT)
+
+
+def test_a_plan_after_an_unnest_of_an_undeclared_column_reads_by_name(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    _, right = join_sides(tmp_path, [[1.5], ["x"]], False, None)
+    values = [[{"a": 3, "b": 4}], [{"a": 5, "b": 7}]]
+    known = dftu.DataFrame.from_arrow(pa.table({"args.v": values, "args.r": [7, 0]})).lazy()
+    flat = known.concat(right.select("args.v", "args.r").head(0)).unnest("args.v")
+    want = {"a": [3], "b": [4], "args.r": [7]}
+    assert flat.filter(col("args.r") == 7).collect().to_dict() == want
+    assert flat.select("b").collect().to_dict() == {"b": [4, 7]}
+    assert flat.sort("args.r").collect().to_dict() == {"a": [5, 3], "b": [7, 4], "args.r": [0, 7]}
+    first = dftu.DataFrame({"b": [10], "a": [20], "args.r": [30]}).lazy()
+    both = {"b": [10, 4, 7], "a": [20, 3, 5], "args.r": [30, 7, 0]}
+    assert first.concat(flat).collect(batch_size=1).to_dict() == both
+
+
+@each_state
 def test_each_value_of_a_json_column_of_the_arrow_stream_is_json(tmp_path, scanned):
     pa = pytest.importorskip("pyarrow")
     path = write(tmp_path / "t.pfw.gz", [[2, "x"], ["abc"]])
@@ -1112,3 +1229,231 @@ def test_a_mixed_key_of_two_traces_has_one_type(tmp_path, budget, scanned):
     assert sorted(pa.table(joined)["args.v"].to_pylist()) == [2.5, 2.0**53]
     assert cells(joined.sort("args.v").collect(), "args.v") == ([2.5, 2.0**53], FLOAT)
     assert len(joined.filter(col("args.v") - 2**53 > 0).collect()) == 0
+
+
+def duql(path, scanned, budget, query):
+    if scanned:
+        TraceViewer(path).collect()
+        assert TraceViewer(path).schema
+    view = TraceViewer(path)
+    return (view if budget is None else view.memory_budget(budget)).duql(query).collect()
+
+
+# The values of `w` and `v`, and what `w | union v` gives in ascending order.
+UNIONS = {
+    "a negative number under an unsigned one": ([SIGN + 1, 5], [-3, -4], None),
+    "small unsigned": ([1, 2], [-3, 4], INT),
+    "past int64": ([SIGN + 5, 1], [0, 7], UINT),
+    "a double": ([1, 2], [2.5, 3], FLOAT),
+    "text": (["a", "b"], ["c", "d"], TEXT),
+}
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("case", UNIONS)
+def test_a_union_keeps_each_number(tmp_path, case, flip, budget, scanned):
+    w, v, dtype = UNIONS[case]
+    path = write(tmp_path / "t.pfw.gz", [v], w=w)
+    first, second = ("v", "w") if flip else ("w", "v")
+    query = f"select u = args.{first} | union (from data | select u = args.{second}) | sort u"
+    # No integer type holds both, so they are doubles.
+    want = sorted([*w, *v]) if dtype else sorted(map(float, [*w, *v]))
+    assert cells(duql(path, scanned, budget, query), "u") == (want, dtype or FLOAT)
+
+
+@each_state
+@each_budget
+def test_a_union_gives_a_missing_column_its_type(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[-3, 4]], w=[[5], [6, 7]])
+    for query in (
+        "select v = args.v | union (from data | select w = args.w)",
+        "select w = args.w | union (from data | select v = args.v)",
+    ):
+        got = duql(path, scanned, budget, query)
+        assert cells(got.filter(col("v").is_not_null()), "v") == ([-3, 4], INT)
+        assert got["v"].null_count == 2
+        lists = [value for value in got["w"].to_list() if value is not None]
+        assert sorted(lists) == [[5], [6, 7]]
+
+
+@each_state
+@each_budget
+def test_a_union_in_a_lookup_keeps_each_number(tmp_path, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[-3, -3]], w=[1, SIGN + 1])
+    query = (
+        "lookup (from data | select k = args.w, n = 1 | union (from data | select k = args.v, n = 2)"
+        " | distinct) on args.v == k | select n"
+    )
+    assert cells(duql(path, scanned, budget, query), "n") == ([2, 2], INT)
+
+
+@each_state
+@each_budget
+def test_an_unpivot_of_integers_wraps_none(tmp_path, budget, scanned):
+    path = tmp_path / "t.pfw.gz"
+    write_events([path], [[[({"pid": SIGN + 1}, {"w": 0}), ({"pid": 5}, {"w": 1})]]])
+    got = duql(str(path), scanned, budget, "unpivot pid, args.w as k, u | sort u | select u")
+    assert [int(value) for value in got["u"].to_list()] == [0, 1, 5, SIGN + 1]
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize(
+    "values, want, dtype",
+    [([1, 2], 3, INT), ([SIGN, 5], SIGN + 5, UINT), ([1, 0.5], 1.5, FLOAT)],
+)
+@pytest.mark.parametrize(
+    "step, name",
+    [
+        ("group name { g = max(w) }", "g"),
+        ('select name, w | pivot name in ["n"] { g = max(w) }', "g.n"),
+    ],
+)
+def test_a_window_sum_keeps_its_type(tmp_path, step, name, values, want, dtype, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [values])
+    query = f"window name sort args.r {{ w = sum(args.v) }} | {step}"
+    assert cells(duql(path, scanned, budget, query), name) == ([want], dtype)
+
+
+@each_state
+@pytest.mark.parametrize(
+    "query, want",
+    [
+        ("unpivot name as k, v | where ts >= 1us | select ts", [1]),
+        ("select ts | union (from data | select ts) | where ts >= 1us | select ts", [1, 1]),
+        ("select ts | union (from data | select name) | where ts >= 1us | select ts", [1]),
+        ("select t = ts | union (from data | select name) | where t >= 1us | select t", [1]),
+        ("select name, ts | drop ts | union (from data | select ts) | where ts >= 1us"
+         " | select ts", [1]),
+        ("select name, ts | unpivot ts as k, v | union (from data | select ts)"
+         " | where ts >= 1us | select ts", [1]),
+        ("where args.r > 0 | call_tree | where dur >= 1us | select ts", [1]),
+        ("select r = args.r | lookup (from data | select k = args.r, t = ts) on r == k"
+         " | where t >= 1us | select t", [1]),
+        ('group name { t = max(ts) } | pivot name in ["n" as x] { g = max(t) }'
+         " | where x >= 1us | select x", [1]),
+        ('group name { t = max(ts) } | pivot name in ["n"] { g = max(t) }'
+         " | where g.n >= 1us | select x = g.n", [1]),
+    ],
+)  # fmt: skip
+def test_a_time_stays_one_after_a_reshape(tmp_path, query, want, scanned):
+    got = duql(write(tmp_path / "t.pfw.gz", [[0, 0]]), scanned, None, query)
+    assert got[got.columns[0]].to_list() == want
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "unpivot ts as k, v | where v >= 1us",
+        "select ts | union (from data | select ts = args.r) | where ts >= 1us",
+        'group name { t = max(ts) } | pivot name in ["n"] { g = count() } | where g.n >= 1us',
+        'pivot name in ["n"] { args = max(ts) } | where args.r >= 1us',
+        'pivot name in ["n"] { g = max(ts) } | lookup (from data | select k = args.r,'
+        " ts = args.r) on g.n == k | where ts >= 1us",
+        "select n = name | union (from data | select name) | lookup (from data |"
+        " select k = name, ts = args.r | distinct) on name == k | where ts >= 1us",
+    ],
+)
+def test_a_reshape_makes_no_time_of_a_number(tmp_path, query):
+    with pytest.raises(ValueError, match="duration"):
+        duql(write(tmp_path / "t.pfw.gz", [[0, 0]]), False, None, query)
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_lookup_matches_a_json_key_with_the_text_in_it(tmp_path, nested, budget, scanned):
+    path = write(tmp_path / "t.pfw.gz", [["x", "y"], [5]], w=["x", "y", "5"])
+    text = "(from data | select w = args.w, n = args.r)"
+    json_key = "(from data | select v = args.v, n = args.r)"
+    for query in (
+        f"select r = args.r, v = args.v | lookup {text} on v == w",
+        f"select r = args.r, w = args.w | lookup {json_key} on w == v",
+    ):
+        got = duql(path, scanned, budget, f"{query} into m" if nested else query).sort("r")
+        found = [[m["n"] for m in cell] for cell in got["m"].to_list()] if nested else got["n"]
+        assert list(found) == ([[0], [1], [2]] if nested else [0, 1, 2])
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer", "semi"])
+def test_a_json_key_matches_the_text_in_it(tmp_path, how, budget, scanned):
+    lazy = plan(write(tmp_path / "t.pfw.gz", [["x", 'a "b"'], [5]]), scanned, budget)
+    texts = dftu.DataFrame({"v": ["x", 'a "b"', "5"], "n": [0, 1, 2]})
+    for got in (
+        lazy.join(texts.lazy(), on="v", how=how).collect(),
+        lazy.collect().join(texts, on="v", how=how),
+    ):
+        assert sorted(got["r"].to_list()) == [0, 1, 2]
+        if how != "semi":
+            assert got["n"].to_list() == got["r"].to_list()
+    flipped = texts.lazy().join(lazy, on="v", how=how).collect()
+    assert sorted(flipped["n"].to_list()) == [0, 1, 2]
+
+
+@each_state
+def test_a_join_narrows_a_scan_to_no_json_text(tmp_path, scanned):
+    blocks = [[f"k{b}" if b % 2 else b] for b in range(200)]
+    lazy = plan(write(tmp_path / "t.pfw.gz", blocks), scanned)
+    texts = plan(write(tmp_path / "u.pfw.gz", [[f"k{b}"] for b in range(200)]), scanned)
+    keys = lazy.collect().filter(col("r") >= 100).rename({"r": "n"})
+    got = texts.join(keys.lazy(), on="v", how="inner").collect()
+    assert sorted(got["r"].to_list()) == list(range(101, 200, 2))
+
+
+@each_state
+def test_a_plan_of_no_type_gives_one_type_to_each_output(tmp_path, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[-1], [0]], u=[5, SIGN + 1])
+    if scanned:
+        TraceViewer(path).collect()
+    for query, want in (
+        ("unpivot args.u, args.v as k, x | select x", [-1, 0, 5, SIGN + 1]),
+        ("select x = args.u | union (from data | select x = args.v)", [-1, 0, 5, SIGN + 1]),
+        (
+            "unpivot args.u, args.v as k, x | select x"
+            " | union (from data | unpivot args.v, args.u as k, x | select x)",
+            [-1, -1, 0, 0, 5, 5, SIGN + 1, SIGN + 1],
+        ),
+    ):
+        got, arrow, sunk = outputs(lambda q=query: TraceViewer(path).duql(q).lazy(), tmp_path)
+        assert got == sunk
+        # Without a scan first, an unpivot of fields with no type gives text.
+        want = sorted(map(str, want)) if got[1] == TEXT else [float(v) for v in want]
+        assert got[0] == arrow == want
+
+
+@each_state
+@pytest.mark.parametrize("eager", [False, True])
+def test_a_trace_sink_keeps_each_json_value(tmp_path, eager, scanned):
+    values = [5, "x", "5", True, 1.5, 'a "b"\n', [1, "z\n"], None]
+    path = tmp_path / "t.pfw.gz"
+    lines = [
+        {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "ts": r, "dur": 1}
+        | {"args": {"v": value}}
+        for r, value in enumerate(values)
+    ]
+    path.write_bytes(b"".join(gzip.compress(json.dumps(x).encode() + b"\n") for x in lines))
+    if scanned:
+        TraceViewer(str(path)).collect()
+
+    def plan():
+        return TraceViewer(str(path)).lazy().select(*ENVELOPE, "args.v")
+
+    out = str(tmp_path / "out.pfw.gz")
+    if eager:
+        plan().collect().write_trace(out)
+    else:
+        plan().sink_trace(out)
+    written = [json.loads(line) for line in gzip.open(out, "rt")]
+    got = {event["ts"]: event.get("args", {}).get("v") for event in written}
+    assert [got[r] for r in range(5)] == [5, "x", "5", 1, 1.5]
+    assert got[5] == 'a "b"\n'
+    assert cells(TraceViewer(out).lazy().collect().sort("ts"), "args.v") == cells(
+        plan().collect().sort("ts"), "args.v"
+    )
+
+
+ENVELOPE = ("name", "cat", "pid", "tid", "ts", "ph", "dur")

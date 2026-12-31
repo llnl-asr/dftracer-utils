@@ -79,6 +79,10 @@ LazyFrame tap(const LazyFrame& lf, dstd::SharedPtr<const Tap> tap);
 // column but `skip`; the columns a scan returns beyond its schema count too.
 LazyFrame unique_except(const LazyFrame& lf, dstd::Vector<dstd::String> skip);
 
+// Says that no two columns of `plan` have one name, so that
+// LazyFrame::names_repeat does not look.
+void settle_unique_names(const LazyFrame& plan);
+
 // The plan's leaf source.
 const dstd::SharedPtr<const Source>& plan_source(const LazyFrame& lf);
 
@@ -89,6 +93,10 @@ LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget);
 /// can scan it whole. It sets no budget of its own, so a later budget of the
 /// outer plan reaches it too. A plan that has a budget comes back as it is.
 LazyFrame reads_within(LazyFrame inner, std::uint64_t budget);
+
+// `lf`.concat(`other`), but a column whose type differs between the sides takes
+// the one that its values meet in, as in an eager diagonal concat.
+LazyFrame concat_by_values(const LazyFrame& lf, LazyFrame other);
 
 // `lf` with `error` kept as its first error, unless it holds one: what a
 // builder of a type that wraps a LazyFrame returns when it refuses.

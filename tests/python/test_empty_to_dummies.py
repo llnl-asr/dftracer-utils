@@ -107,17 +107,11 @@ def _repeated(rows):
 
 
 @pytest.mark.parametrize("rows", [0, 2])
-def test_a_to_dummies_of_repeated_names_replaces_only_the_first_as_the_eager_frame_does(rows):
+def test_a_to_dummies_of_repeated_names_is_refused(rows):
     frame = _repeated(rows)
-    want = _snap_frame(lambda: frame.to_dummies("a"))
-    assert want[0] == "ok", want
-    assert want[1] == (["a_x", "a_y", "a", "v"] if rows else ["a", "v"]), want
-    for how, got in _runs(frame.lazy().to_dummies("a")):
-        assert got == want or (got[0] == "ok" == want[0] and _same_ok(got, want)), (
-            how,
-            got,
-            want,
-        )
+    for run in (lambda: frame.to_dummies("a"), lambda: frame.lazy().to_dummies("a").collect()):
+        with pytest.raises(ValueError, match="to_dummies: more than one column has the name 'a'"):
+            run()
 
 
 def _listed(rows):

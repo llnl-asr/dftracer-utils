@@ -9,6 +9,9 @@ from ._enums import DIFF_TAKES, DURATION_ONLY, DType, refuse_scan
 
 R = TypeVar("R")
 
+#: The kinds that read the keys alone; the rows they pick keep every column.
+READS_KEYS = frozenset(("cumcount", "ngroup", "head", "tail", "nth"))
+
 
 class GroupTransforms(Generic[R]):
     """Each method is one ``_transform`` kind; ``R`` is the result type

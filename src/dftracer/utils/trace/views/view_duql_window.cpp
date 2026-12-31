@@ -59,7 +59,8 @@ Status Applier::stage(const duql::PipelineSample& s) {
             dataframe::CmpOp::Lt, hash,
             dataframe::expr_lit(-9223372036854775808.0 +
                                 s.amount / 100.0 * 18446744073709551616.0)));
-    lines.push_back(dstd::fmt<"sample {}%{}">(number_text(s.amount), seed));
+    lines.push_back(
+        dstd::fmt<"sample {}%{}">(duql::number_text(s.amount), seed));
     return keep(before);
 }
 
@@ -73,7 +74,7 @@ Status Applier::stage(const duql::PipelineTimeRange& t) {
         v_ = v_.time_range(t.low * us_per_time_unit(),
                            t.high * us_per_time_unit());
         lines.push_back(dstd::fmt<"scan time_range {} .. {} (pushed)">(
-            number_text(t.low), number_text(t.high)));
+            duql::number_text(t.low), duql::number_text(t.high)));
         return {};
     }
     if (scan_) {
@@ -246,7 +247,8 @@ dstd::Result<dataframe::DataType> Applier::sum_type(dstd::StringView in,
     const dataframe::TypeId t = type_of(in).id;
     if (t != dataframe::TypeId::Unknown && !is_number(t))
         return refuse<"'{}' in a window needs numbers">(text);
-    if (t == dataframe::TypeId::Unknown) return dataframe::scalar(t);
+    if (t == dataframe::TypeId::Unknown || t == dataframe::TypeId::Uint64)
+        return dataframe::scalar(t);
     return dataframe::scalar(is_integer(t) ? dataframe::TypeId::Int64
                                            : dataframe::TypeId::Float64);
 }

@@ -67,7 +67,7 @@ def test_a_null_row_holds_any_code(index_type):
 def test_a_bad_code_in_a_later_batch_or_slice_is_refused():
     good, bad = _coded([0, 1, 0], pa.int32()), _coded([0, 1, 7], pa.int32())
     table = pa.table({"k": pa.chunked_array([good, bad])})
-    with pytest.raises((TypeError, ValueError), match="'k': the code of row 2 is outside"):
+    with pytest.raises((TypeError, ValueError), match="'k': the code of row 5 is outside"):
         DataFrame.from_arrow(table)
     assert DataFrame.from_arrow(table.slice(0, 5))["k"].to_list() == ["a", "b", "a", "a", "b"]
 

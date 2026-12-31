@@ -1133,6 +1133,44 @@ TEST_SUITE("trace.writer.output_writer") {
         CHECK(lines_of(path.str()) == want);
     }
 
+    TEST_CASE("an error of an event names its row of the whole output") {
+        TestEnvironment env(0);
+        const auto events = [](std::int64_t bad) {
+            constexpr std::int64_t ROWS = 10;
+            dstd::Vector<dstd::StringView> name(ROWS, "n");
+            dstd::Vector<std::int64_t> one(ROWS, 1);
+            dstd::Vector<std::int64_t> ts = one;
+            if (bad >= 0) ts[static_cast<std::size_t>(bad)] = -1;
+            DataFrame frame;
+            const auto add = [&](dstd::StringView column, Series values) {
+                frame.names.push_back(dstd::SharedString(column));
+                frame.columns.push_back(std::move(values));
+            };
+            const auto text = [&] {
+                return Series::strings(
+                    dstd::Span<const dstd::StringView>(name));
+            };
+            const auto ints = [](dstd::Span<const std::int64_t> v) {
+                return Series::flat(TypeId::Int64, v.data(), ROWS);
+            };
+            add("name", text());
+            add("cat", text());
+            for (const dstd::StringView c : {"pid", "tid", "ph"})
+                add(c, ints(one));
+            add("ts", ints(ts));
+            return frame;
+        };
+        dstd::Vector<DataFrame> frames;
+        frames.push_back(events(-1));
+        frames.push_back(events(3));
+        const auto done =
+            run(events_to((env.dir() / "ev.pfw.gz").str()), std::move(frames));
+        REQUIRE_FALSE(done.has_value());
+        CAPTURE(done.error().message());
+        CHECK(done.error().message().find("row 13: the event field ts") !=
+              dstd::StringView::npos);
+    }
+
     TEST_CASE("events with the aggregation tier are left to index_output") {
         TestEnvironment env(0);
         OutputOptions o = events_to((env.dir() / "ev.pfw.gz").str());

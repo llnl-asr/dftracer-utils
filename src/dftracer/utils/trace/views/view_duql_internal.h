@@ -26,6 +26,7 @@
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_plan.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -80,6 +81,28 @@ inline bool is_number(dataframe::TypeId t) {
            t == dataframe::TypeId::Float64;
 }
 
+// The type of a column that holds numbers of all of `types`, which differ.
+// Unknown for Uint64 beside another integer type: only the values tell.
+inline dataframe::TypeId shared_number(
+    dstd::Span<const dataframe::TypeId> types) {
+    using dataframe::TypeId;
+    if (!std::ranges::all_of(types, is_integer)) return TypeId::Float64;
+    return std::ranges::find(types, TypeId::Uint64) != types.end()
+               ? TypeId::Unknown
+               : TypeId::Int64;
+}
+
+// The type that a column of type `from` is cast to before its values meet
+// those of others in a column of type `to`.
+inline dataframe::TypeId meeting_type(dataframe::TypeId from,
+                                      dataframe::TypeId to) {
+    if (to != dataframe::TypeId::Unknown) return to;
+    // Only the two widest integer types meet by their values.
+    return is_integer(from) && from != dataframe::TypeId::Uint64
+               ? dataframe::TypeId::Int64
+               : from;
+}
+
 std::uint64_t pivot_max_columns();
 std::uint64_t fill_max_rows();
 
@@ -112,15 +135,6 @@ const duql::TField* array_field(const duql::Term& t);
 inline dstd::String dotted(dstd::StringView path) {
     return common::decode_column_key(path, true);
 }
-
-dstd::String number_text(double v);
-
-// A pivot value as its column name suffix: as a duql literal, with a
-// string as it is and null as `null`.
-dstd::String pivot_name(const duql::TConst& c);
-
-// The columns that the listed values of `p` give, in aggregate-major order.
-dstd::Vector<dstd::String> pivot_columns(const duql::PipelinePivot& p);
 
 // The fields a pipeline reads from records, and those it reads as arrays.
 // `closed`: a later stage sets the output columns (group, agg, select, pivot,

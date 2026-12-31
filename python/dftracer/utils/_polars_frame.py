@@ -14,7 +14,7 @@ from . import dftracer_utils_ext as _ext
 from ._convert import _require_pyarrow
 from ._pandas_frame import is_numeric_series
 from ._series import Series
-from ._series_index import column_series
+from ._series_index import column_series, public_name
 
 if TYPE_CHECKING:
     from ._dataframe import DataFrame
@@ -44,33 +44,38 @@ class FramePolarsMixin:
         assert isinstance(self, DataFrame)
         return self
 
-    def _numeric_columns(self) -> list[str]:
+    def _numeric_columns(self, method: str) -> list[Series]:
+        found = [s for _, s in self._frame().items() if is_numeric_series(s)]
+        if not found:
+            raise ValueError(f"{method}: no numeric column")
+        return found
+
+    def _polars_columns(self) -> list[tuple[str, Series]]:
+        """The name and the values of each column that the Polars names list, in
+        order."""
         f = self._frame()
-        return [c for c in f.columns if is_numeric_series(column_series(f, c))]
+        index, levels, data, places = f._apart()
+        cells = [*zip(index, levels), *data.items()]
+        placed = sorted(range(len(cells)), key=places.__getitem__)
+        return [cells[i] for i in placed if public_name(cells[i][0]) is not None]
 
     # -- horizontal reductions --------------------------------------------------
     def sum_horizontal(self) -> Series:
         """The row-wise sum of the numeric columns (a null counts as 0 when
         another value is present; polars ``sum_horizontal``)."""
-        cols = self._numeric_columns()
-        if not cols:
-            raise ValueError("sum_horizontal: no numeric column")
-        f = self._frame()
-        out = column_series(f, cols[0]).astype("float64").fill_null(0.0)
-        present = column_series(f, cols[0]).is_not_null()
-        for c in cols[1:]:
-            out = out + column_series(f, c).astype("float64").fill_null(0.0)
-            present = present.logical(1, column_series(f, c).is_not_null())
+        cols = self._numeric_columns("sum_horizontal")
+        out = cols[0].astype("float64").fill_null(0.0)
+        present = cols[0].is_not_null()
+        for s in cols[1:]:
+            out = out + s.astype("float64").fill_null(0.0)
+            present = present.logical(1, s.is_not_null())
         return out.where(present, out.shift(len(out)))
 
     def mean_horizontal(self) -> Series:
-        cols = self._numeric_columns()
-        if not cols:
-            raise ValueError("mean_horizontal: no numeric column")
-        f = self._frame()
-        count = column_series(f, cols[0]).is_not_null().astype("int64")
-        for c in cols[1:]:
-            count = count + column_series(f, c).is_not_null().astype("int64")
+        cols = self._numeric_columns("mean_horizontal")
+        count = cols[0].is_not_null().astype("int64")
+        for s in cols[1:]:
+            count = count + s.is_not_null().astype("int64")
         total = self.sum_horizontal()
         return total / count.where(count.ge(1), count.shift(len(count)))
 
@@ -81,13 +86,10 @@ class FramePolarsMixin:
         return self._extreme_horizontal(min=False)
 
     def _extreme_horizontal(self, min: bool) -> Series:
-        cols = self._numeric_columns()
-        if not cols:
-            raise ValueError("min_horizontal: no numeric column")
-        f = self._frame()
-        out = column_series(f, cols[0]).astype("float64")
-        for c in cols[1:]:
-            other = column_series(f, c).astype("float64")
+        cols = self._numeric_columns("min_horizontal" if min else "max_horizontal")
+        out = cols[0].astype("float64")
+        for s in cols[1:]:
+            other = s.astype("float64")
             # Fill each side from the other so a lone value wins, then pick.
             other = other.where(other.is_not_null(), out)
             out = out.where(out.is_not_null(), other)
@@ -104,6 +106,7 @@ class FramePolarsMixin:
 
         out = self._frame()
         if isinstance(columns, DataFrame):
+            columns._refuse_repeats("hstack", held=columns._names())
             items: list[tuple[str, Series]] = [
                 (c, column_series(columns, c)) for c in columns._names()
             ]
@@ -168,7 +171,11 @@ class FramePolarsMixin:
 
         f = self._frame()
         keys = [by] if isinstance(by, str) else list(by)
-        groups = GroupBy(f, keys).groups
+        held = f
+        if _ext.DataFrame._names_repeat(f):
+            f._refuse_repeats("partition_by", keys)
+            held = f._keyed(keys)
+        groups = GroupBy(held, keys).groups
         parts = {label: f.gather(rows) for label, rows in groups.items()}
         return parts if as_dict else list(parts.values())
 
@@ -188,8 +195,11 @@ class FramePolarsMixin:
         """The rows as tuples, or dicts with ``named`` (polars ``iter_rows``; a Python object
         per cell, so not a fast path)."""
         frame = self._frame()
-        names = list(frame._polars_names())
-        columns = [frame[c].to_list() for c in names]
+        cells = self._polars_columns()
+        names = [name for name, _ in cells]
+        if named:
+            frame._refuse_repeats("iter_rows")
+        columns = [s.to_list() for _, s in cells]
         for i in range(len(frame)):
             row = tuple(col[i] for col in columns)
             yield dict(zip(names, row)) if named else row
@@ -206,8 +216,12 @@ class FramePolarsMixin:
             index += len(f)
         if not 0 <= index < len(f):
             raise IndexError(f"row: {index} out of range")
-        values = tuple(column_series(f, c).iloc[index] for c in f._polars_names())
-        return dict(zip(f._polars_names(), values)) if named else values
+        cells = self._polars_columns()
+        names = [name for name, _ in cells]
+        if named:
+            f._refuse_repeats("row")
+        values = tuple(s.iloc[index] for _, s in cells)
+        return dict(zip(names, values)) if named else values
 
     def item(self, row: int | None = None, column: int | str | None = None) -> object:
         """The one cell of a 1x1 frame, or the cell at ``row`` / ``column``."""
@@ -218,22 +232,20 @@ class FramePolarsMixin:
             row, column = 0, 0
         if row is None or column is None:
             raise ValueError("item: pass both row and column")
-        name = f._polars_names()[column] if isinstance(column, int) else column
-        return column_series(f, name).iloc[row]
+        s = self.to_series(column) if isinstance(column, int) else column_series(f, column)
+        return s.iloc[row]
 
     def get_column(self, name: str) -> Series:
         return column_series(self._frame(), name)
 
     def get_columns(self) -> list[Series]:
-        f = self._frame()
-        return [column_series(f, c) for c in f._polars_names()]
+        return [s for _, s in self._polars_columns()]
 
     def get_column_index(self, name: str) -> int:
         return self._frame().column_index(name)
 
     def to_series(self, index: int = 0) -> Series:
-        f = self._frame()
-        return column_series(f, f._polars_names()[index])
+        return self._polars_columns()[index][1]
 
     def is_empty(self) -> bool:
         return len(self._frame()) == 0
@@ -250,21 +262,20 @@ class FramePolarsMixin:
     def drop_nans(self, subset: str | Sequence[str] | None = None) -> DataFrame:
         """The rows with no NaN in the float columns (or in ``subset``); a null
         is not a NaN, so a null row stays."""
-        from ._dataframe import _bound
+        from ._dataframe import _bound, _carry_marks
 
         f = self._frame()
         if subset is None:
-            return _bound(_ext.DataFrame.drop_nans(f))
+            return _carry_marks(f, _bound(_ext.DataFrame.drop_nans(f)))
         names = [subset] if isinstance(subset, str) else list(subset)
         keep: Series | None = None
-        for c in names:
-            s = column_series(f, c)
+        for s in [s for name in names for s in f._columns_named(name)]:
             if not s.dtype.is_float:
                 continue
             ok = s.is_nan().fill_null(False).logical_not()
             keep = ok if keep is None else keep.logical(0, ok)
         if keep is None or bool(keep.all()):
-            return _bound(_ext.DataFrame.share(f))
+            return f.share()
         return _bound(f.filter(keep))
 
     # -- writers, through pyarrow -------------------------------------------------

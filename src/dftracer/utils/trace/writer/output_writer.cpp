@@ -424,25 +424,39 @@ dstd::Result<OutColumn> prepare_column(const dataframe::DataFrame& frame,
     return c;
 }
 
-// An integer cell as the unsigned value an event field holds.
+// A raw cell goes into its line as it is, so it must be one value on one line.
+dstd::Result<void> check_raw(const OutColumn& c, const ArgValue& cell,
+                             std::uint64_t row, dstd::StringView name) {
+    if (!c.raw || cell.kind != ArgValue::Kind::Raw) return {};
+    if (cell.s.empty() || cell.s.find('\n') != dstd::StringView::npos)
+        return common::make_error<
+            "row {}, column {}: a raw cell is empty or holds a newline">(
+            ErrorCode::InvalidArgument, row, name);
+    return {};
+}
+
+// An integer cell as the unsigned value an event field holds. An error names
+// the row `shown` of the output.
 dstd::Result<std::uint64_t> event_uint(const OutColumn& c, std::size_t row,
+                                       std::uint64_t shown,
                                        dstd::StringView field) {
     if (c.has_nulls && c.series.is_null(static_cast<std::int64_t>(row)))
         return common::make_error<"row {}: the event field {} is null">(
-            ErrorCode::InvalidArgument, row, field);
+            ErrorCode::InvalidArgument, shown, field);
     const ArgValue v = value_at(c, row);
     if (v.kind == ArgValue::Kind::UInt) return v.u;
     if (v.kind == ArgValue::Kind::Int && v.i >= 0)
         return static_cast<std::uint64_t>(v.i);
     return common::make_error<"row {}: the event field {} is negative">(
-        ErrorCode::InvalidArgument, row, field);
+        ErrorCode::InvalidArgument, shown, field);
 }
 
 dstd::Result<dstd::StringView> event_text(const OutColumn& c, std::size_t row,
+                                          std::uint64_t shown,
                                           dstd::StringView field) {
     if (c.has_nulls && c.series.is_null(static_cast<std::int64_t>(row)))
         return common::make_error<"row {}: the event field {} is null">(
-            ErrorCode::InvalidArgument, row, field);
+            ErrorCode::InvalidArgument, shown, field);
     return c.series.string_at(static_cast<std::int64_t>(row));
 }
 
@@ -818,7 +832,7 @@ struct OutputWriter::Impl {
                                       std::uint64_t row_base,
                                       dstd::Vector<Arg>& args) const;
     dstd::Result<void> format_events(std::size_t begin, std::size_t end,
-                                     dstd::String& out,
+                                     dstd::String& out, std::uint64_t row_base,
                                      dstd::Vector<Arg>& args) const;
     dstd::Result<void> format_rows(const dataframe::DataFrame& batch,
                                    std::size_t begin, std::size_t end,
@@ -1136,15 +1150,10 @@ dstd::Result<void> OutputWriter::Impl::format_records(
     for (std::size_t row = begin; row < end; ++row) {
         for (std::size_t i = 0; i < ncols; ++i) {
             args[i].value = value_at(columns[i], row);
-            if (columns[i].raw && args[i].value.kind == ArgValue::Kind::Raw) {
-                const dstd::StringView text = args[i].value.s;
-                if (text.empty() || text.find('\n') != dstd::StringView::npos)
-                    return common::make_error<
-                        "row {}, column {}: a raw cell "
-                        "is empty or holds a newline">(
-                        ErrorCode::InvalidArgument, row_base + (row - begin),
-                        dstd::StringView(batch.names[i]));
-            }
+            if (auto ok = check_raw(columns[i], args[i].value,
+                                    row_base + (row - begin), batch.names[i]);
+                !ok)
+                return ok;
         }
         format_aggregated(out, table, "dftu", first_row + (row - begin), 0, 0,
                           args);
@@ -1154,20 +1163,21 @@ dstd::Result<void> OutputWriter::Impl::format_records(
 
 dstd::Result<void> OutputWriter::Impl::format_events(
     std::size_t begin, std::size_t end, dstd::String& out,
-    dstd::Vector<Arg>& args) const {
+    std::uint64_t row_base, dstd::Vector<Arg>& args) const {
     const EventColumns& ec = event_columns;
     for (std::size_t row = begin; row < end; ++row) {
-        auto name = event_text(columns[ec.name], row, "name");
+        const std::uint64_t shown = row_base + (row - begin);
+        auto name = event_text(columns[ec.name], row, shown, "name");
         if (!name) return name.error();
-        auto cat = event_text(columns[ec.cat], row, "cat");
+        auto cat = event_text(columns[ec.cat], row, shown, "cat");
         if (!cat) return cat.error();
-        auto pid = event_uint(columns[ec.pid], row, "pid");
+        auto pid = event_uint(columns[ec.pid], row, shown, "pid");
         if (!pid) return pid.error();
-        auto tid = event_uint(columns[ec.tid], row, "tid");
+        auto tid = event_uint(columns[ec.tid], row, shown, "tid");
         if (!tid) return tid.error();
-        auto ts = event_uint(columns[ec.ts], row, "ts");
+        auto ts = event_uint(columns[ec.ts], row, shown, "ts");
         if (!ts) return ts.error();
-        auto ph = event_uint(columns[ec.ph], row, "ph");
+        auto ph = event_uint(columns[ec.ph], row, shown, "ph");
         if (!ph) return ph.error();
         std::uint64_t dur = 0;
         if (ec.dur) {
@@ -1175,7 +1185,7 @@ dstd::Result<void> OutputWriter::Impl::format_events(
             const bool null = dc.has_nulls &&
                               dc.series.is_null(static_cast<std::int64_t>(row));
             if (!null) {
-                auto d = event_uint(dc, row, "dur");
+                auto d = event_uint(dc, row, shown, "dur");
                 if (!d) return d.error();
                 dur = *d;
             }
@@ -1184,6 +1194,10 @@ dstd::Result<void> OutputWriter::Impl::format_events(
         for (std::size_t k = 0; k < ec.args.size(); ++k) {
             const ArgValue v = value_at(columns[ec.args[k]], row);
             if (v.kind == ArgValue::Kind::Null) continue;
+            if (auto ok =
+                    check_raw(columns[ec.args[k]], v, shown, ec.arg_keys[k]);
+                !ok)
+                return ok;
             args.push_back({ec.arg_keys[k], v});
         }
         switch (*ph) {
@@ -1202,7 +1216,7 @@ dstd::Result<void> OutputWriter::Impl::format_events(
             default:
                 return common::make_error<
                     "row {}: the phase {} is not one of 1, 2, 3 and 4">(
-                    ErrorCode::InvalidArgument, row, *ph);
+                    ErrorCode::InvalidArgument, shown, *ph);
         }
     }
     return {};
@@ -1236,7 +1250,8 @@ dstd::Result<void> OutputWriter::Impl::format_rows(
         return records() ? format_records(batch, from, to, out,
                                           first_row + (from - begin),
                                           row_base + (from - begin), args)
-                         : format_events(from, to, out, args);
+                         : format_events(from, to, out,
+                                         row_base + (from - begin), args);
     };
     if (!dstd::has_hard_limit()) return format(begin, end);
     // Blocks of rows whose text has room before it is made. A refused block is

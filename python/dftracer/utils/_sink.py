@@ -499,6 +499,8 @@ def run_sink(
     if mode == "error" and os.path.lexists(target):
         raise FileExistsError(f"{target} already exists; pass mode='overwrite' to replace it")
 
+    # The data can hold columns that such a plan does not list.
+    is_open = schema is None and plan.has_undeclared_columns()
     schema = dict(schema) if schema is not None else plan.schema
     missing_keys = [k for k in keys if schema and k not in schema]
     if missing_keys:
@@ -513,7 +515,7 @@ def run_sink(
     if kind == "records":
         table = name if name is not None else output_stem(target)
         used: Mapping[str, Any]
-        if not schema or DType.UNKNOWN in schema.values():
+        if not schema or is_open or DType.UNKNOWN in schema.values():
             # The native writer reads the fields off the first rows.
             used = {k: v for k, v in _schema_header({}, table, meta or {}).items() if k != "fields"}
         else:

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -61,26 +62,40 @@ bool index_same(dstd::Span<const A> a, dstd::Span<const B> b) {
     return true;
 }
 
-/// Whether the columns `a` and `b` of two frames with the index `index` are the
-/// same: the index columns are found by name, the others by name and order.
+/// The places in `a` of the columns `b` of another frame with the index
+/// `index`, or none when the two hold different columns. An index column is the
+/// first of its name; the others go by name and order.
 template <class N, class I>
-bool same_beside_index(dstd::Span<const N> a, dstd::Span<const N> b,
-                       dstd::Span<const I> index) {
-    if (a.size() != b.size()) return false;
-    const auto is_label = [&](const N& n) {
-        return std::any_of(index.begin(), index.end(), [&](const I& i) {
-            return dstd::StringView(i) == dstd::StringView(n);
-        });
+dstd::Optional<dstd::Vector<std::int64_t>> places_beside_index(
+    dstd::Span<const N> a, dstd::Span<const N> b, dstd::Span<const I> index) {
+    if (a.size() != b.size()) return dstd::nullopt;
+    constexpr std::int64_t FREE = -1;
+    dstd::Vector<std::int64_t> places(b.size(), FREE);
+    dstd::Vector<bool> is_taken(a.size(), false);
+    const auto first_of = [](dstd::Span<const N> names, const I& name) {
+        return static_cast<std::size_t>(
+            std::find_if(names.begin(), names.end(),
+                         [&](const N& n) {
+                             return dstd::StringView(n) ==
+                                    dstd::StringView(name);
+                         }) -
+            names.begin());
     };
-    std::size_t j = 0;
-    for (const N& n : a) {
-        if (is_label(n)) continue;
-        while (j < b.size() && is_label(b[j])) ++j;
-        if (j == b.size() || b[j] != n) return false;
-        ++j;
+    for (const I& level : index) {
+        const std::size_t from = first_of(a, level);
+        const std::size_t to = first_of(b, level);
+        if (from == a.size() || to == b.size()) return dstd::nullopt;
+        places[to] = static_cast<std::int64_t>(from);
+        is_taken[from] = true;
     }
-    return std::all_of(b.begin() + static_cast<std::ptrdiff_t>(j), b.end(),
-                       is_label);
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        if (places[i] != FREE) continue;
+        while (next < a.size() && is_taken[next]) ++next;
+        if (next == a.size() || a[next] != b[i]) return dstd::nullopt;
+        places[i] = static_cast<std::int64_t>(next++);
+    }
+    return places;
 }
 
 /// The join rule: a join keeps an index only when both sides are indexed on

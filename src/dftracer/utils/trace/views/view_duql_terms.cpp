@@ -508,15 +508,8 @@ dstd::Result<dataframe::Expr> Applier::compile(const duql::TermRef& t,
 
 namespace {
 
-// Whether only a batch tells the type `t`, or the type of its items.
-bool is_open(const dataframe::DataType& t) {
-    if (t.id == dataframe::TypeId::Unknown) return true;
-    return std::any_of(t.fields.begin(), t.fields.end(),
-                       [](const auto& f) { return is_open(f.type); });
-}
-
 bool is_open(const dataframe::query::VectorColumn& c) {
-    return !c.json && !c.no_value && is_open(c.type);
+    return !c.json && !c.no_value && dataframe::is_open_type(c.type);
 }
 
 // Whether nothing tells the type of `c`: a step that has no value to go by
@@ -1073,7 +1066,8 @@ Status Applier::udf_call(const duql::TermRef& t, const duql::Term* term) {
         auto inferred = dataframe::infer_type(args.back(), types());
         if (!inferred) return inferred.error();
         arg_types.push_back(std::move(*inferred));
-        per_batch.push_back(is_open(arg_types.back()) && untyped(*a));
+        per_batch.push_back(dataframe::is_open_type(arg_types.back()) &&
+                            untyped(*a));
     }
     const dstd::String name = dstd::fmt<"[duql]c_{}">(calls_++);
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
@@ -1166,7 +1160,9 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                 return done;
             else if (c->fn == duql::Fn::Values &&
                      std::any_of(arg_types.begin(), arg_types.end(),
-                                 [](const auto& a) { return is_open(a); }))
+                                 [](const auto& a) {
+                                     return dataframe::is_open_type(a);
+                                 }))
                 object = f;
         }
     } else {
@@ -1210,7 +1206,8 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     // own operand columns, as a plan that declared them so would.
     dstd::Vector<bool> per_batch(operands.size(), false);
     for (std::size_t i = 0; i < operands.size() && i < arg_types.size(); ++i)
-        per_batch[i] = is_open(arg_types[i]) && untyped(*operands[i]);
+        per_batch[i] =
+            dataframe::is_open_type(arg_types[i]) && untyped(*operands[i]);
     if (std::find(per_batch.begin(), per_batch.end(), true) !=
         per_batch.end()) {
         dstd::Vector<dataframe::query::VectorColumn> next = cols_;

@@ -163,6 +163,11 @@ inline dstd::StringView trim_token(dstd::StringView token) {
 dstd::Optional<dstd::StringView> read_string(dstd::StringView token,
                                              dstd::StringArena& arena);
 
+/// Writes the decoded text of `token`, a JSON string with its quotes, to `dst`,
+/// which has room for `token`. Gives its length, or nothing when `token` is not
+/// one valid JSON string.
+dstd::Optional<std::size_t> write_string(dstd::StringView token, char* dst);
+
 /// The decoded name of `key`, the raw key of an object member, never past
 /// the end of `line`. It touches no simdjson string buffer, so it is safe to
 /// call any number of times and after a rewind.

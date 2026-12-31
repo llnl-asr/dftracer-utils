@@ -3518,6 +3518,10 @@ def collect_columns(expr: Expr) -> list[str]:
             walk(e.arg)
             if e.spec.column2 is not None:
                 walk(e.spec.column2)
+            if e.spec.agg is not None:
+                for read in (e.spec.agg.value, e.spec.agg.by):
+                    if read is not None:
+                        walk(read)
             for k in e.spec.over or []:
                 if k not in seen:
                     seen.append(k)

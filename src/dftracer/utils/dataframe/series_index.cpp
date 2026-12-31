@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <utility>
@@ -874,7 +875,8 @@ dstd::Vector<Level> frame_levels(const DataFrame& f) {
 }
 
 // The frame `f` on the rows `pos` (-1 a null row), its index columns replaced
-// by `levels` named `names`.
+// by `levels` named `names`. A level is the first column of its name, so the
+// levels go in front when a column of `f` shares the name of one.
 dstd::Result<DataFrame> gathered_frame(const DataFrame& f,
                                        dstd::Span<const std::int64_t> pos,
                                        dstd::Span<const dstd::String> names,
@@ -883,34 +885,45 @@ dstd::Result<DataFrame> gathered_frame(const DataFrame& f,
     const dstd::Span<const dstd::SharedString> own = f.index_names();
     dstd::Vector<Series> data;
     dstd::Vector<dstd::StringView> data_names;
+    dstd::Vector<bool> has_level(own.size(), false);
     for (std::size_t i = 0; i < f.columns.size(); ++i) {
-        bool is_index = false;
-        for (const dstd::SharedString& n : own)
-            if (n == f.names[i]) is_index = true;
-        if (is_index) continue;
+        const auto level = static_cast<std::size_t>(
+            std::ranges::find(own, f.names[i]) - own.begin());
+        if (level < own.size() && !has_level[level]) {
+            has_level[level] = true;
+            continue;
+        }
         data.push_back(f.columns[i].share());
         data_names.emplace_back(f.names[i]);
     }
-    for (const dstd::String& n : names)
-        for (const dstd::StringView d : data_names)
-            if (d == dstd::StringView(n))
-                return invalid_argument<
-                    "the index column {} is also a column of the frame">(n);
+    bool is_shared = false;
+    for (const dstd::String& n : names) {
+        const dstd::StringView name(n);
+        if (std::ranges::find(data_names, name) == data_names.end()) continue;
+        if (std::ranges::find(own, name) == own.end())
+            return invalid_argument<
+                "the index column {} is also a column of the frame">(n);
+        is_shared = true;
+    }
     const dstd::Vector<Series> taken =
         take_all(data, pos.data(), static_cast<std::int64_t>(pos.size()));
     DataFrame out;
+    dstd::Vector<dstd::StringView> views;
+    const auto add_levels = [&] {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            out.names.emplace_back(dstd::StringView(names[i]));
+            out.columns.push_back(levels[i].share());
+            views.emplace_back(names[i]);
+        }
+    };
+    if (is_shared) add_levels();
     for (std::size_t i = 0; i < data.size(); ++i) {
         auto filled = fill_rows(taken[i].share(), pos, fill, data_names[i]);
         if (!filled) return dstd::Unexpected<dstd::Error>(filled.error());
         out.names.emplace_back(data_names[i]);
         out.columns.push_back(std::move(*filled));
     }
-    dstd::Vector<dstd::StringView> views;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        out.names.emplace_back(dstd::StringView(names[i]));
-        out.columns.push_back(levels[i].share());
-        views.emplace_back(names[i]);
-    }
+    if (!is_shared) add_levels();
     return out.with_index(views);
 }
 

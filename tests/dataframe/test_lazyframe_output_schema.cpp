@@ -548,3 +548,36 @@ TEST_SUITE("LazyFrame output_schema") {
                 Agg::Max, dftu_utils_test::span_of<dstd::String>({"cat"})))));
     }
 }
+
+TEST_CASE("names_repeat: whether the output of a plan has a name twice") {
+    using Names = dstd::Vector<dstd::String>;
+    const LazyFrame lf = LazyFrame::scan(src(basic_frame()));
+    CHECK_FALSE(lf.names_repeat());
+    CHECK_FALSE(lf.head(2).drop({"b"}).names_repeat());
+    const LazyFrame twice = lf.rename(Names{"a", "a", "cat"});
+    CHECK(twice.names_repeat());
+    CHECK(twice.head(2).with_row_index("m").names_repeat());
+    CHECK(twice.reverse().slice(0, 1).names_repeat());
+    CHECK_FALSE(twice.drop({"a"}).names_repeat());
+    CHECK_FALSE(twice.select(Names{"cat", "a"}).names_repeat());
+    CHECK(twice.select(Names{"cat", "cat"}).names_repeat());
+    CHECK_FALSE(twice.rename(Names{"a", "b", "cat"}).names_repeat());
+    const LazyFrame joined = lf.join(lf, {"a"}, {"a"});
+    CHECK_FALSE(joined.names_repeat());
+    CHECK(joined.join(lf, {"a"}, {"a"}).tail(1).names_repeat());
+
+    // The first look settles a plan, and the steps after it start from there.
+    const LazyFrame settled = joined.head(2);
+    CHECK_FALSE(settled.names_repeat());
+    CHECK_FALSE(settled.names_repeat());
+    CHECK_FALSE(settled.tail(1).names_repeat());
+    CHECK(settled.rename(Names{"a", "a", "b", "c", "d"}).names_repeat());
+    CHECK(settled.join(lf, {"a"}, {"a"}).names_repeat());
+    CHECK(settled.with_row_index("a").names_repeat());
+
+    const LazyFrame source = LazyFrame::scan(
+        src(test_types::frame({"a", "a"}, i64({1, 2}), i64({3, 4}))));
+    CHECK(source.names_repeat());
+    CHECK(source.tail(1).names_repeat());
+    CHECK_FALSE(source.drop({"a"}).names_repeat());
+}

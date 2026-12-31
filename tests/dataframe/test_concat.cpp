@@ -415,4 +415,47 @@ TEST_SUITE("dataframe concat") {
         dftu_dataframe_free(bh);
         dftu_dataframe_free(ah);
     }
+
+    TEST_CASE("a diagonal concat refuses a part with one name twice") {
+        const DataFrame twice =
+            frame({"a", "b", "b"}, i64s({1}), i64s({2}), i64s({3}));
+        const DataFrame one = frame({"a"}, i64s({4}));
+        for (const auto& parts :
+             {dstd::Vector<const DataFrame*>{&twice, &one},
+              dstd::Vector<const DataFrame*>{&one, &twice}}) {
+            const auto got = dataframe::concat(parts, ConcatHow::Diagonal);
+            REQUIRE_FALSE(got.has_value());
+            CHECK(got.error().message().find("more than one column 'b'") !=
+                  dstd::StringView::npos);
+        }
+        const DataFrame* same_part[] = {&one, &one, &one};
+        CHECK(cells<std::int64_t>(
+                  dftu_utils_test::ok(
+                      dataframe::concat(same_part, ConcatHow::Diagonal))
+                      .columns[0]
+                      .materialize()) == dstd::Vector<I>{4, 4, 4});
+        const DataFrame* two[] = {&twice, &twice};
+        const DataFrame same = dftu_utils_test::ok(dataframe::concat(two));
+        CHECK(cells<std::int64_t>(same.columns[2].materialize()) ==
+              dstd::Vector<I>{3, 3});
+    }
+
+    TEST_CASE("parts of one index join a column beside a level of its name") {
+        const auto indexed = [](DataFrame df) {
+            const dstd::StringView index[] = {"i"};
+            return dftu_utils_test::ok(df.with_index(index));
+        };
+        const DataFrame one =
+            indexed(frame({"i", "v", "i"}, i64s({1}), i64s({2}), i64s({3})));
+        const DataFrame two =
+            indexed(frame({"v", "i", "i"}, i64s({20}), i64s({10}), i64s({30})));
+        const DataFrame* parts[] = {&one, &two};
+        const DataFrame got = dftu_utils_test::ok(dataframe::concat(parts));
+        CHECK(cells<std::int64_t>(got.columns[0].materialize()) ==
+              dstd::Vector<I>{1, 10});
+        CHECK(cells<std::int64_t>(got.columns[1].materialize()) ==
+              dstd::Vector<I>{2, 20});
+        CHECK(cells<std::int64_t>(got.columns[2].materialize()) ==
+              dstd::Vector<I>{3, 30});
+    }
 }

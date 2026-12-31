@@ -562,8 +562,8 @@ Status Applier::hop_rows(const duql::PipelineBucket& b) {
         },
         std::move(next),
         dstd::fmt<"hop buckets {} every {}{}">(
-            number_text(width), number_text(step),
-            origin != 0 ? dstd::fmt<" at {}">(number_text(origin))
+            duql::number_text(width), duql::number_text(step),
+            origin != 0 ? dstd::fmt<" at {}">(duql::number_text(origin))
                         : dstd::String()));
     return {};
 }
@@ -1091,14 +1091,14 @@ void Applier::finish_fill(const duql::PipelineGroup& g,
             return out.select(dstd::to_strings(f.names));
         },
         dstd::fmt<"fill buckets {}{}{}{}">(
-            number_text(width),
-            origin != 0 ? dstd::fmt<" at {}">(number_text(origin))
+            duql::number_text(width),
+            origin != 0 ? dstd::fmt<" at {}">(duql::number_text(origin))
                         : dstd::String(),
             mode == duql::syntax::FillMode::Forward  ? " forward"
             : mode == duql::syntax::FillMode::Linear ? " linear"
                                                      : "",
-            b.low ? dstd::fmt<" from {} to {}">(number_text(*b.low),
-                                                number_text(*b.high))
+            b.low ? dstd::fmt<" from {} to {}">(duql::number_text(*b.low),
+                                                duql::number_text(*b.high))
                   : dstd::String()),
         std::move(schema));
 }

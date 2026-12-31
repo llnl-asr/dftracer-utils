@@ -93,21 +93,20 @@ def _table(
 def _frame_parts(
     frame: "DataFrame",
 ) -> "Tuple[bool, List[str], List[List[str]], List[str], List[List[str]]]":
-    columns = list(frame._names())
     cut, _ = _shown(len(frame))
     index = frame.index_names()
-    if index:
+    names = frame.columns
+    if index and names:
         index_names = list(index)
-        index_cols = [_column(frame[c], cut) for c in index_names]
+        index_cols = [_column(level, cut) for level in frame.index_levels()]
     else:
         index_names = [""]
         index_cols = [_row_labels(len(frame), cut)]
-    names = [c for c in columns if c not in index_names]
-    if not names:
-        names = columns
-        index_names = [""]
-        index_cols = [_row_labels(len(frame), cut)]
-    cols = [_column(frame[c], cut) for c in names]
+    if names:
+        cols = [_column(series, cut) for _, series in frame.items()]
+    else:
+        names = list(index)
+        cols = [_column(level, cut) for level in frame.index_levels()]
     return cut, index_names, index_cols, names, cols
 
 

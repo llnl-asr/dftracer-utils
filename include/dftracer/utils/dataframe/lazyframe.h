@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -536,6 +537,37 @@ enum class SchemaState : std::uint8_t {
     Unknown
 };
 
+/// Whether two columns of a plan's output can have one name.
+enum class NamesState : std::uint8_t {
+    /// No op settled it: they can when two columns of the source do.
+    Source,
+    /// They cannot.
+    Unique,
+    /// Only the schema can say.
+    Unknown
+};
+
+/// The @ref NamesState of a plan. The first look at the schema settles it, also
+/// in a plan that other threads read, and each later step starts from there.
+class NamesCell {
+   public:
+    NamesCell() = default;
+    NamesCell(const NamesCell& other) noexcept : state_(other.load()) {}
+    NamesCell& operator=(const NamesCell& other) noexcept {
+        store(other.load());
+        return *this;
+    }
+    NamesState load() const noexcept {
+        return state_.load(std::memory_order_relaxed);
+    }
+    void store(NamesState state) const noexcept {
+        state_.store(state, std::memory_order_relaxed);
+    }
+
+   private:
+    mutable std::atomic<NamesState> state_{NamesState::Source};
+};
+
 /// What the ops of a plan say about its column names. Each op sets its part
 /// when it is added, so that a builder reads it in constant time and does not
 /// walk the plan.
@@ -561,10 +593,11 @@ struct PlanFlags {
     bool should_run_first = false;
     /// A mask step is in the plan or in a plan it concatenates.
     bool has_mask_step = false;
-    /// A join of the plan, or of a plan it reads, can give a key column in the
-    /// types of both sides.
+    /// A join or concat of the plan, or of a plan it reads, can give a column
+    /// in the types of both sides.
     bool mixes_types = false;
     SchemaState schema = SchemaState::Source;
+    NamesCell names;
 };
 }  // namespace detail
 
@@ -939,6 +972,10 @@ class LazyFrame {
     /// every value column) cannot choose them from such a plan.
     bool holds_untyped_columns() const;
 
+    /// Whether two columns of the output, those of the index included, have one
+    /// name. Runs no scan: false when the plan does not know its columns yet.
+    bool names_repeat() const;
+
     /// The optimized plan as text (source then one op per line), for
     /// introspection and tests.
     dstd::String explain() const;
@@ -1039,6 +1076,9 @@ class LazyFrame {
           index_(std::move(index)),
           flags_(flags) {}
     LazyFrame with_op(LazyOp op) const;
+    // concat(). With `can_mix`, the values decide the type of a column that
+    // has another one on each side.
+    LazyFrame concat_with(LazyFrame other, bool can_mix) const;
     // The ops over a resident frame, whole-column: an op with an eager form
     // runs it, any other runs its own cursor over the frame as one morsel. With
     // `streams_next`, the caller streams the ops when a group by at their end

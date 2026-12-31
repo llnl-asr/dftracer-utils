@@ -210,10 +210,14 @@ def test_the_keys_are_left_out_of_the_group_frames():
     assert "g" in out.columns
 
 
-def test_a_result_column_named_like_a_key_is_refused():
+def test_a_result_column_can_have_the_name_of_a_key():
     ours = DataFrame.from_pandas(BASE)
-    with pytest.raises(ValueError):
-        ours.groupby("g").apply(lambda x: x.head(1).with_column("g", x["v"].head(1)))
+    got = ours.groupby("g").apply(lambda x: x.head(1).with_column("g", x["v"].head(1)))
+    want = BASE.groupby("g")[list(BASE.columns)].apply(lambda x: x.head(1).assign(g=x["v"].head(1)))
+    assert got.index_levels()[0].to_list() == list(want.index.get_level_values(0))
+    assert sorted(got.columns) == sorted(want.columns)
+    for name in want.columns:
+        assert got[name].to_list() == want[name].to_list()
 
 
 SCALARS = {

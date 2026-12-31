@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -9,6 +10,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -35,6 +37,23 @@ Series Series::paired(const Series& other, Op op) const {
     if (!aligned) return Series{};
     return aligned->left.derived(
         op(aligned->left.handle_, aligned->right.handle_), aligned->right);
+}
+
+Series Series::nulls(TypeId type, std::int64_t n) {
+    const TypeId narrow = narrow_varwidth_type(type);
+    const bool is_text = narrow == TypeId::String || narrow == TypeId::Binary;
+    if (!is_text && !byte_width(type)) return Series{};
+    n = std::max<std::int64_t>(n, 0);
+    auto* out = new dftu_series();
+    out->type = type;
+    out->encoding = Encoding::Flat;
+    out->length = n;
+    out->null_count = n;
+    if (is_text) out->offsets = zero_buffer(offsets_bytes(type, n));
+    out->data = zero_buffer(is_text ? 0 : buffer_bytes(type, n));
+    if (n > 0)
+        out->validity = zero_buffer(static_cast<std::size_t>((n + 7) / 8));
+    return Series{out};
 }
 
 Series Series::structs_from(dstd::Span<const char* const> names,

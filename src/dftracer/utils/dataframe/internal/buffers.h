@@ -46,6 +46,13 @@ inline std::uint8_t* writable(BufferView& view) noexcept {
     return const_cast<std::uint8_t*>(view.data());
 }
 
+/// @ref new_buffer with each byte zero.
+inline BufferView zero_buffer(std::size_t bytes) {
+    BufferView out = new_buffer(bytes);
+    if (bytes != 0) std::memset(writable(out), 0, bytes);
+    return out;
+}
+
 /// A new owned block holding a copy of the `bytes` bytes at `data`.
 inline BufferView copy_buffer(const void* data, std::size_t bytes) {
     BufferView out = new_buffer(bytes);

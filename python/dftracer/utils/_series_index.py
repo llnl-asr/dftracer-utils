@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import re
 import sys
-from typing import TYPE_CHECKING, Sequence, TypeVar, cast
+from collections import Counter
+from typing import TYPE_CHECKING, Iterable, Sequence, TypeVar, cast
 
 from . import dftracer_utils_ext as _ext
 from ._enums import DType
@@ -84,10 +85,63 @@ def drop_levels(s: _S) -> _S:
     return with_levels(s, [], []) if names_of(s) else s
 
 
+def repeat_error(method: str, name: str) -> ValueError:
+    return ValueError(f"{method}: more than one column has the name {name!r}, rename one first")
+
+
+def refuse_repeats(method: str, held: Iterable[str], read: Iterable[str] | None = None) -> None:
+    """``ValueError`` when more than one of the column names ``held`` is a name in
+    ``read``, the ones that ``method`` finds columns by, or any name for None."""
+    count = Counter(held)
+    for name in count if read is None else read:
+        if count[name] > 1:
+            raise repeat_error(method, name)
+
+
+def all_names(frame: _ext.DataFrame | _ext.LazyFrame) -> list[str]:
+    """The columns of a frame or a plan, its index levels too."""
+    if isinstance(frame, _ext.LazyFrame):
+        return _ext.LazyFrame.schema(frame)
+    return list(frame.column_names)
+
+
+def frame_under(
+    data: DataFrame,
+    names: Sequence[str],
+    levels: Sequence[Series],
+    places: Sequence[int] | None = None,
+) -> DataFrame:
+    """The columns ``data``, a frame with no index, under the index ``levels``:
+    the one place where a frame gets its order. The levels go behind the columns,
+    or each level, then each column, goes in the order of its number in ``places``.
+    A level that shares its name with a column makes the levels go in front,
+    because a level is the first column of its name. The kinds that ``data`` and
+    ``levels`` have from pandas go with them."""
+    if not names:
+        return data
+    from ._dataframe import _framed_marks
+
+    columns = data._names()
+    out = _ext._dataframe_from_columns(
+        [*names, *columns],
+        [*levels, *(_ext.DataFrame._data_column(data, i) for i in range(len(columns)))],
+    )
+    if set(names).isdisjoint(columns):
+        width = len(names)
+        every = range(width + len(columns))
+        order = (
+            [*every[width:], *every[:width]]
+            if places is None
+            else sorted(every, key=places.__getitem__)
+        )
+        out = _ext.DataFrame._select_at(out, order)
+    return _framed_marks(_ext.DataFrame.with_index(out, list(names)), data, names, levels)
+
+
 def frame_columns(s: Series, value_name: str) -> tuple[list[str], list[Series]]:
-    """The columns of ``s.to_frame``: the levels first, then the values. A
-    pandas frame can hold a value column that shares its name with a level; a
-    frame here cannot, so ``ValueError``."""
+    """The columns of ``s.to_frame``: the levels first, then the values.
+    ``ValueError`` when a level has the name of the value column, which pandas
+    allows."""
     names = names_of(s)
     if value_name in names:
         raise ValueError(f"the column name {value_name!r} is already an index level name")

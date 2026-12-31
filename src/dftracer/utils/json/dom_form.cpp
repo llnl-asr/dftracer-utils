@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/json/dom_form.h>
@@ -8,6 +9,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -201,6 +203,79 @@ try_parse_refused(simdjson::dom::parser& parser, dstd::StringView line,
                 simdjson::TAPE_ERROR);
     }
     return try_parse(parser, form, step);
+}
+
+namespace {
+
+// Writes `text` to `out` without what the DOM parser refuses for its value: a
+// long run of digits is cut, an exponent is 0 and an escape by number is a
+// letter. The result is a JSON value when `text` is one.
+void write_plain_form(dstd::StringView text, dstd::String& out) {
+    constexpr std::size_t MOST_DIGITS = 18;
+    constexpr std::size_t HEX_DIGITS = 4;
+    std::size_t digits = 0;
+    bool in_string = false;
+    bool is_exponent = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (in_string) {
+            out += c;
+            if (c == '"') in_string = false;
+            if (c != '\\' || i + 1 == text.size()) continue;
+            out += text[++i];
+            const dstd::StringView code = text.substr(i + 1, HEX_DIGITS);
+            if (text[i] != 'u' || code.size() < HEX_DIGITS ||
+                !std::ranges::all_of(code, dstd::is_ascii_xdigit))
+                continue;
+            out += "0041";
+            i += HEX_DIGITS;
+            continue;
+        }
+        if (dstd::is_ascii_digit(c)) {
+            if (++digits <= MOST_DIGITS) out += is_exponent ? '0' : c;
+            continue;
+        }
+        digits = 0;
+        is_exponent =
+            c == 'e' || c == 'E' || (is_exponent && (c == '+' || c == '-'));
+        in_string = c == '"';
+        out += c;
+    }
+}
+
+}  // namespace
+
+dstd::Result<bool> is_json_value(simdjson::dom::parser& parser,
+                                 dstd::StringView text, dstd::StringView step) {
+    const auto parsed = try_parse(parser, text, step);
+    if (!parsed) return parsed.error();
+    switch (parsed->error()) {
+        case simdjson::SUCCESS:
+            return true;
+        case simdjson::NUMBER_ERROR:
+        case simdjson::BIGINT_ERROR:
+        case simdjson::STRING_ERROR:
+        case simdjson::DEPTH_ERROR:
+            break;
+        default:
+            return false;
+    }
+    dstd::String form;
+    if (auto grown = dstd::grow(form, text.size(), step); !grown)
+        return grown.error();
+    write_plain_form(text, form);
+    // Each level takes a byte of the text.
+    constexpr std::size_t LEVEL_BYTES = 9;
+    const std::size_t bytes = dom_parser_bytes(form.size()) +
+                              form.size() * LEVEL_BYTES +
+                              padded_copy_bytes(form.size());
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(room, bytes, step); !admitted)
+        return admitted.error();
+    simdjson::dom::parser deep;
+    if (deep.allocate(form.size(), form.size() + 1) != simdjson::SUCCESS)
+        return dstd::no_memory(step, bytes);
+    return deep.parse(form.data(), form.size()).error() == simdjson::SUCCESS;
 }
 
 }  // namespace dftracer::utils::json

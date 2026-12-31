@@ -309,8 +309,12 @@ def _prepare_native(df: DataFrame, name: str, meta: Meta | None) -> Header:
     strings a ``category``, and the frame's row index names become the
     header's index."""
     names = df._names()
-    if len(set(names)) != len(names):
-        raise ValueError(f"table {name!r}: duplicate field names {names}")
+    twice = [n for n in names if names.count(n) > 1] if len(set(names)) < len(names) else []
+    if twice:
+        raise ValueError(
+            f"table {name!r}: duplicate field name {twice[0]!r}: an index level or a column "
+            "collides with another"
+        )
     fields: list[dict[str, object]] = []
     marks = _category_marks(df)
     for col in names:

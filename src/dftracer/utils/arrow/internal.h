@@ -77,11 +77,20 @@ dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(
 
 /// Wraps `array`, which it takes ownership of, as a Series; `keep` is co-owned
 /// by every wrapped buffer and outlives the last of them. An invalid Series for
-/// an Arrow type the engine cannot hold. An error that names the column when a
-/// non-null row has a dictionary code outside its dictionary.
+/// an Arrow type the engine cannot hold. An error that names the column and the
+/// row when a non-null row has a dictionary code outside its dictionary, or a
+/// JSON cell that is no JSON. A JSON value with white space around it or a line
+/// break is brought on one line. `first_row` is the row of the whole input that
+/// is row 0 of `array`.
 dstd::Result<dataframe::Series> import_series(const ArrowSchema* schema,
                                               ArrowArray* array,
-                                              dstd::SharedPtr<void> keep);
+                                              dstd::SharedPtr<void> keep,
+                                              std::int64_t first_row = 0);
+
+/// The String column `text` as the JSON column `name`, checked as
+/// @ref import_series checks one.
+dstd::Result<dataframe::Series> import_json(const dataframe::Series& text,
+                                            dstd::StringView name);
 
 /// The schema metadata key that carries DataFrame::index_names, a JSON array
 /// of column names.
@@ -106,7 +115,8 @@ dstd::Result<void> frame_schema(const dataframe::DataFrame& frame,
 /// The same for a struct `array`: one column per child.
 dstd::Result<dataframe::DataFrame> import_frame(const ArrowSchema* schema,
                                                 ArrowArray* array,
-                                                dstd::SharedPtr<void> keep);
+                                                dstd::SharedPtr<void> keep,
+                                                std::int64_t first_row = 0);
 
 /// True when `schema` describes a struct array, the only shape a
 /// `dataframe::DataFrame` has.

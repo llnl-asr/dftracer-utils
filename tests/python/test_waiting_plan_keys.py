@@ -73,12 +73,13 @@ def _snap(thunk):
 def _stream_snap(plan, batch):
     """The rows a stream yields. Its frames carry no index (an open item): the
     columns and index names are left out (None) and :func:`_agree` skips them,
-    and a hidden default index, which a frame shows as a column, is dropped."""
+    and a hidden default index, which a frame shows as a column, is dropped. A
+    level whose name a column has comes before that column, whose cells stay."""
     try:
         rows = [
-            {k: v for k, v in row.items() if k != "__index_level_0__"}
+            {k: v for k, v in zip(frame.columns, row) if k != "__index_level_0__"}
             for frame in plan.stream(batch)
-            for row in frame.to_dicts()
+            for row in frame.rows()
         ]
     except Exception as ex:  # noqa: BLE001
         return ("err", type(ex).__name__, ex.args)

@@ -188,6 +188,7 @@ _NUL_FRAME = DataFrame({"a": [1], "k": [1]})
         lambda: _NUL_FRAME.join(_NUL_FRAME, on="k\0"),
         lambda: _NUL_FRAME.with_columns(col("a").alias("z\0")),
         lambda: _NUL_FRAME.drop("a\0"),
+        lambda: _NUL_FRAME.filter(items=["a\0"]),
         lambda: DataFrame({"i": [1, 1], "c": [b"p\0q", b"p"], "v": [1, 2]}).pivot(
             index="i", on="c", values="v"
         ),
@@ -202,6 +203,7 @@ _NUL_FRAME = DataFrame({"a": [1], "k": [1]})
         "join_on",
         "alias",
         "drop",
+        "filter_items",
         "pivot_bytes",
     ],
 )

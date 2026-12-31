@@ -3889,7 +3889,13 @@ struct StageStats {
     }
 };
 
+// The type of an output column by its place, where the sides have two. An open
+// one where the values of both decide it.
 using ConcatCasts = dstd::Vector<dstd::Pair<std::size_t, DataType>>;
+
+bool is_by_values(const ConcatCasts::value_type& cast) {
+    return is_open_type(cast.second);
+}
 
 // Concats with no casts share a cursor so nested plans use bounded stack.
 class ConcatCursor : public EndingCursor {
@@ -4471,6 +4477,8 @@ dstd::Result<void> set_right(JoinOp& join, LazyFrame other) {
 struct ConcatOp {
     LazyFrame other;
     ConcatCasts casts{};
+    // As in LazyFrame::concat_with.
+    bool can_mix = false;
     // What `other` is, read once when it is set, as in JoinOp: whether it
     // names columns by its data, and whether it can return columns beyond its
     // schema. A plan that concatenates itself level on level reads each level
@@ -4479,6 +4487,10 @@ struct ConcatOp {
     bool other_rest = false;
     IndexList other_index{};
 };
+
+bool mixes_types(const ConcatOp& concat) {
+    return std::ranges::any_of(concat.casts, is_by_values);
+}
 
 void read_other(ConcatOp& concat) {
     concat.other_named = data_named(concat.other);
@@ -4494,8 +4506,9 @@ dstd::Result<void> set_other(ConcatOp& concat, LazyFrame other) {
     return {};
 }
 
-ConcatOp make_concat(LazyFrame other) {
+ConcatOp make_concat(LazyFrame other, bool can_mix) {
     ConcatOp concat{std::move(other)};
+    concat.can_mix = can_mix;
     read_other(concat);
     return concat;
 }
@@ -4587,6 +4600,10 @@ struct PlanAccess {
     }
     static LazyFrame with_op(const LazyFrame& lf, LazyOp op) {
         return lf.with_op(std::move(op));
+    }
+    static LazyFrame concat(const LazyFrame& lf, LazyFrame other,
+                            bool can_mix) {
+        return lf.concat_with(std::move(other), can_mix);
     }
     static LazyFrame with_run(LazyFrame lf,
                               dstd::SharedPtr<RunCounters> counters) {
@@ -5370,6 +5387,7 @@ Schema out_types(const LazyOp& op, Schema in, dstd::Vector<DataType>& types) {
             [&](const TapOp&) { return std::move(in); },
             [&](const UnnestOp& o) {
                 Schema out;
+                if (o.out_names.empty()) return out;
                 for (const Field& f : in.fields) {
                     if (f.name != o.column) {
                         out.fields.push_back(f);
@@ -5624,6 +5642,8 @@ bool added_data_named(const LazyOp& op, const LazyFrame& added) {
 
 // Whether `op` names its output columns by the data it reads.
 bool names_by_data(const LazyOp& op) {
+    if (const auto* u = std::get_if<UnnestOp>(&op.node))
+        return u->out_names.empty();
     return std::holds_alternative<PivotOp>(op.node) ||
            std::holds_alternative<ToDummiesOp>(op.node) ||
            std::holds_alternative<DescribeOp>(op.node);
@@ -5728,11 +5748,37 @@ detail::SchemaState schema_after(const LazyOp& op, detail::SchemaState in,
                 return o.keys.empty() ? SchemaState::Unknown
                                       : SchemaState::Filled;
             },
-            [&](const UnnestOp&) {
-                return in == SchemaState::Empty ? in : SchemaState::Unknown;
-            },
+            [&](const UnnestOp& o) { return counted(!o.out_names.empty()); },
             [&](const FrameOp& o) { return counted(!o.out_names.empty()); },
             [&](const DeferredOp& o) { return counted(!o.names.empty()); }},
+        op.node);
+}
+
+// Whether two columns can have one name after `op`, when `in` says it of its
+// input.
+detail::NamesState names_state_after(const LazyOp& op, detail::NamesState in) {
+    using detail::NamesState;
+    const auto listed = [](dstd::Span<const dstd::String> names) {
+        dstd::HashSet<dstd::StringView> seen;
+        return std::all_of(names.begin(), names.end(),
+                           [&](dstd::StringView n) {
+                               return n != REST_COLUMN && seen.insert(n).second;
+                           })
+                   ? NamesState::Unique
+                   : NamesState::Unknown;
+    };
+    return std::visit(
+        Overloaded{[&](const FormPassthrough auto&) { return in; },
+                   [&](const RowsOnly auto&) { return in; },
+                   [&](const OneOf<WithColumnOp, DropOp, FrontOp, NullCountOp,
+                                   ConcatOp> auto&) { return in; },
+                   [&](const SelectOp& o) { return listed(o.names); },
+                   [&](const RenameOp& o) { return listed(o.names); },
+                   [&](const GroupByOp& o) {
+                       return o.dyn.empty() ? listed(out_schema(op, {}))
+                                            : NamesState::Unknown;
+                   },
+                   [](const auto&) { return NamesState::Unknown; }},
         op.node);
 }
 
@@ -5857,13 +5903,17 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     };
     flags.mixes_types = flags.mixes_types || (join && mixes_types(*join));
     if (join) reads(join->other);
-    if (const auto* c = std::get_if<ConcatOp>(&op.node)) reads(c->other);
+    if (const auto* c = std::get_if<ConcatOp>(&op.node)) {
+        reads(c->other);
+        flags.mixes_types = flags.mixes_types || mixes_types(*c);
+    }
     if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
         for (const LazyFrame& frame : f->args->frames()) reads(frame);
     flags.has_mask_step = flags.has_mask_step || holds_mask_step(op);
     const std::uint64_t listed = listed_after(op, flags);
     flags.schema = schema_after(op, flags.schema, listed != 0);
     flags.listed = listed;
+    flags.names.store(names_state_after(op, flags.names.load()));
     return flags;
 }
 
@@ -6898,9 +6948,11 @@ CursorResult make_cursor(
                     left_held, pick);
             },
             [&](const ConcatOp& o) -> CursorResult {
-                if (!o.casts.empty() || !ConcatCursor::mergeable(in.get()))
+                ConcatCasts casts = o.casts;
+                std::erase_if(casts, is_by_values);
+                if (!casts.empty() || !ConcatCursor::mergeable(in.get()))
                     in = dstd::make_unique<ConcatCursor>(
-                        std::move(in), has_rest(sch), pick, o.casts);
+                        std::move(in), has_rest(sch), pick, std::move(casts));
                 static_cast<ConcatCursor*>(in.get())->add(
                     detail::PlanAccess::with_run(within_budget(o.other, budget),
                                                  counters),
@@ -6971,7 +7023,10 @@ CursorResult make_cursor(
                 for (const dstd::String& name : o.subset) {
                     auto at = require_col(sch, name, "unique");
                     if (!at) return at.error();
-                    key_idx.push_back(*at);
+                    for (std::size_t i = static_cast<std::size_t>(*at);
+                         i < sch.size(); ++i)
+                        if (sch[i] == name)
+                            key_idx.push_back(static_cast<std::int64_t>(i));
                 }
                 if (o.subset.empty() && !o.skip.empty()) {
                     for (std::size_t i = 0; i < sch.size(); ++i)
@@ -7072,11 +7127,7 @@ dstd::Optional<DataFrame> lazy_internal::frame_of_no_rows(
 }
 
 bool Source::has_open_columns() const {
-    if (undeclared_columns()) return true;
-    const Schema known = schema();
-    return std::ranges::any_of(known.fields, [](const Field& f) {
-        return f.type.id == TypeId::Unknown;
-    });
+    return undeclared_columns() || lazy_internal::is_untyped(schema().fields);
 }
 
 coro::CoroTask<dstd::Result<dstd::SharedPtr<const Source>>> Source::with_types()
@@ -8379,6 +8430,21 @@ bool only_nulls(const LazyFrame& plan, dstd::StringView name) {
 }  // namespace
 
 LazyFrame LazyFrame::concat(LazyFrame other) const {
+    return concat_with(std::move(other), false);
+}
+
+namespace {
+
+bool has_repeat(dstd::Span<const dstd::String> names) {
+    dstd::HashSet<dstd::StringView> seen;
+    return !std::all_of(names.begin(), names.end(), [&](const auto& name) {
+        return seen.insert(name).second;
+    });
+}
+
+}  // namespace
+
+LazyFrame LazyFrame::concat_with(LazyFrame other, bool can_mix) const {
     if (auto other_status = other.status(); !other_status)
         return failed(other_status.error());
     other = detail::reads_within(std::move(other), memory_budget_);
@@ -8396,7 +8462,7 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         const LazyFrame bare_right = without_index_columns(other, left_names);
         if (bare_left.schema().size() != left_names.size() ||
             bare_right.schema().size() != right_names.size())
-            return bare_left.concat(bare_right);
+            return bare_left.concat_with(bare_right, can_mix);
     } else if (const IndexList index = plan_index(*this); !index.empty()) {
         // Plans of one index may hold its columns at other places.
         if (auto loaded = load_both(detail::load_names, *this, other); !loaded)
@@ -8404,8 +8470,9 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         dstd::Vector<dstd::String> names = schema();
         const dstd::Vector<dstd::String> other_names = other.schema();
         if (names != other_names && !data_named(*this) && !data_named(other) &&
-            same_beside_index<dstd::String, dstd::String>(other_names, names,
-                                                          index))
+            !has_repeat(names) &&
+            places_beside_index<dstd::String, dstd::String>(other_names, names,
+                                                            index))
             other = other.select(std::move(names));
     }
     // A plan named by its data is joined by name when it runs, also one that
@@ -8417,7 +8484,7 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         return failed(loaded.error());
     if (data_named(*this) || data_named(other) || flags_.names_columns ||
         other.flags_.names_columns)
-        return with_op(LazyOp{make_concat(std::move(other))});
+        return with_op(LazyOp{make_concat(std::move(other), can_mix)});
     if (auto loaded = load_both(load_schema, *this, other); !loaded)
         return failed(loaded.error());
     const dstd::Vector<Field> lhs = output_schema().fields;
@@ -8439,9 +8506,11 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
                               .error());
         const TypeId l = lhs[i].type.id;
         const TypeId r = rhs[i].type.id;
-        if (l == TypeId::Unknown || r == TypeId::Unknown ||
-            lhs[i].type == rhs[i].type)
+        if (lhs[i].type == rhs[i].type) continue;
+        if (can_mix) {
+            casts.emplace_back(i, scalar(TypeId::Unknown));
             continue;
+        }
         if (auto target = concat_type(lhs[i].type, rhs[i].type)) {
             casts.emplace_back(i, std::move(*target));
             continue;
@@ -8469,7 +8538,8 @@ LazyFrame LazyFrame::concat(LazyFrame other) const {
         (l == kind ? to_left : to_right)[i] = expr_cast(
             l == kind ? r : l, expr_col(static_cast<std::int32_t>(i)));
     }
-    auto op = make_concat(replace_columns(std::move(other), rhs, to_right));
+    auto op =
+        make_concat(replace_columns(std::move(other), rhs, to_right), can_mix);
     op.casts = std::move(casts);
     return replace_columns(*this, lhs, to_left).with_op(LazyOp{std::move(op)});
 }
@@ -8553,6 +8623,34 @@ bool LazyFrame::holds_untyped_columns() const {
     return std::any_of(s.fields.begin(), s.fields.end(), [](const Field& f) {
         return f.type.id == TypeId::Unknown;
     });
+}
+
+bool LazyFrame::names_repeat() const {
+    const auto repeat = [](const auto& fields) {
+        dstd::HashSet<dstd::StringView> seen;
+        return !std::all_of(fields.begin(), fields.end(), [&](const Field& f) {
+            return seen.insert(f.name).second;
+        });
+    };
+    const detail::NamesState state = flags_.names.load();
+    if (state == detail::NamesState::Unique) return false;
+    if (const auto joined = joined_schema(*this)) {
+        if (repeat(joined->materialize())) return true;
+    } else {
+        auto known = source_->known_schema();
+        if (!known) return false;
+        // An op that adds no repeat can drop one, so only a source with a
+        // repeat needs the walk.
+        if ((state != detail::NamesState::Source || repeat(known->fields)) &&
+            repeat(typed_input(std::move(*known), ops_, ops_.size())))
+            return true;
+    }
+    detail::settle_unique_names(*this);
+    return false;
+}
+
+void detail::settle_unique_names(const LazyFrame& plan) {
+    PlanAccess::flags(plan).names.store(NamesState::Unique);
 }
 
 dstd::Vector<dstd::String> LazyFrame::schema() const {
@@ -9506,8 +9604,25 @@ bool lazy_internal::reads_open_source(const LazyFrame& lf) {
     return false;
 }
 
+bool lazy_internal::is_untyped(dstd::Span<const Field> fields) {
+    return std::ranges::any_of(
+        fields, [](const Field& f) { return is_open_type(f.type); });
+}
+
+bool lazy_internal::can_vary(const LazyFrame& lf) {
+    return can_vary(lf, lf.output_schema().fields);
+}
+
+bool lazy_internal::can_vary(const LazyFrame& lf,
+                             dstd::Span<const Field> fields) {
+    return detail::PlanAccess::flags(lf).mixes_types || is_untyped(fields) ||
+           reads_open_source(lf);
+}
+
 namespace {
 
+using lazy_internal::can_vary;
+using lazy_internal::is_untyped;
 using lazy_internal::reads_open_source;
 
 // Whether `op` keeps no column and reads no value of one.
@@ -9546,7 +9661,7 @@ class BlockTypes {
                dstd::Span<const dstd::SharedPtr<const LazyOp>> ops,
                bool is_kept)
         // The scan can name a column that its source does not list.
-        : is_open_(source.has_open_columns() || has_unknown(fields)),
+        : is_open_(source.has_open_columns() || is_untyped(fields.fields)),
           has_rest_(has_rest) {
         can_open_ = (is_kept || !std::ranges::all_of(ops, passes)) &&
                     (is_open_ || has_rest_ ||
@@ -9569,18 +9684,19 @@ class BlockTypes {
         if (!is_open_) return false;
         const auto reads = [&](const Expr& e) {
             for (std::size_t c = 0; c < known_.fields.size(); ++c)
-                if (is_unknown(known_.fields[c].type) &&
+                if (is_open_type(known_.fields[c].type) &&
                     expr_references(e, static_cast<std::int32_t>(c)))
                     return true;
             return false;
         };
         if (passes_blocks(op)) return false;
         return std::visit(
-            Overloaded{
-                [&](const FilterOp& o) { return reads(o.pred); },
-                [&](const WithColumnOp& o) { return reads(o.expr); },
-                [&](const ReadsDeclared auto&) { return has_unknown(known_); },
-                [&](const auto&) { return any_varies(); }},
+            Overloaded{[&](const FilterOp& o) { return reads(o.pred); },
+                       [&](const WithColumnOp& o) { return reads(o.expr); },
+                       [&](const ReadsDeclared auto&) {
+                           return is_untyped(known_.fields);
+                       },
+                       [&](const auto&) { return any_varies(); }},
             op.node);
     }
 
@@ -9590,7 +9706,7 @@ class BlockTypes {
         for (const Field& f : known_.fields) {
             if (f.type.is_number())
                 has_numbers = true;
-            else if (is_unknown(f.type))
+            else if (is_open_type(f.type))
                 return false;
         }
         return has_numbers;
@@ -9648,36 +9764,21 @@ class BlockTypes {
     static bool passes(const dstd::SharedPtr<const LazyOp>& op) {
         return passes_blocks(*op);
     }
-    // Whether a column of `side` can have no type, as the scan can name one
-    // that its source does not list, or two of them.
-    static bool can_vary(const LazyFrame& side) {
-        return detail::PlanAccess::flags(side).mixes_types ||
-               reads_open_source(side) ||
-               (detail::PlanAccess::source(side).undeclared_columns() &&
-                has_unknown(side.output_schema()));
-    }
     // Whether `op` adds rows or columns of a side that can vary. A join that
     // spills gives those of each partition in a type of their own.
     static bool adds_varying(const LazyOp& op) {
         const auto* c = std::get_if<ConcatOp>(&op.node);
         const auto* j = std::get_if<JoinOp>(&op.node);
-        return (c && can_vary(c->other)) ||
-               (j && (mixes_types(*j) || can_vary(j->other)));
+        return (c && (mixes_types(*c) || can_vary(c->other))) ||
+               (j && (mixes_types(*j) || j->right_named ||
+                      can_vary(j->other, j->right_fields)));
     }
     bool has_all(dstd::Span<const dstd::String> names) const {
         return std::ranges::all_of(names, [&](dstd::StringView n) {
             return find_field(known_, n) != nullptr;
         });
     }
-    bool any_varies() const { return has_rest_ || has_unknown(known_); }
-    static bool is_unknown(const DataType& type) {
-        return type.id == TypeId::Unknown || has_unknown(type.fields);
-    }
-    static bool has_unknown(dstd::Span<const Field> fields) {
-        return std::ranges::any_of(
-            fields, [](const Field& f) { return is_unknown(f.type); });
-    }
-    static bool has_unknown(const Schema& s) { return has_unknown(s.fields); }
+    bool any_varies() const { return has_rest_ || is_untyped(known_.fields); }
 
     Schema known_;   // Unknown for a column that can vary
     bool is_open_;
@@ -9897,7 +9998,8 @@ dstd::Result<CursorChain> lower_cursor_chain(
     bool adds_rest = false;
     const bool is_aligned =
         !chain.schema.empty() &&
-        ((one_type && source.has_open_columns()) ||
+        ((one_type &&
+          (source.has_open_columns() || source.undeclared_columns())) ||
          std::find(drop.begin(), drop.end(), false) != drop.end());
     if (is_aligned) {
         const Schema all = source.schema();
@@ -10798,7 +10900,8 @@ dstd::Result<LazyFrame> replayed(const LazyFrame& lf,
         was = out_types(*op, std::move(was));
         if (const auto* c = std::get_if<ConcatOp>(&(*next)->node)) {
             // A concat checks and casts by the types of both sides.
-            const LazyFrame both = over(std::move(made)).concat(c->other);
+            const LazyFrame both =
+                PlanAccess::concat(over(std::move(made)), c->other, c->can_mix);
             if (auto built = both.status(); !built) return built.error();
             made = PlanAccess::ops(both);
             now = both.output_schema();
@@ -11301,7 +11404,7 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_frames(
     if (typed) empty = lf;
     PlanParts parts =
         optimize_parts(PlanAccess::source_ptr(lf), PlanAccess::ops(lf));
-    parts.one_type = one_type && PlanAccess::flags(lf).mixes_types;
+    parts.one_type = one_type;
     return stream_plan(std::move(parts), PlanAccess::memory_budget(lf),
                        batch_size, PlanAccess::run_counters(lf),
                        std::move(empty));
@@ -12935,6 +13038,10 @@ LazyFrame within_budget(const LazyFrame& inner, std::uint64_t budget) {
     return inner.memory_budget(budget);
 }
 
+LazyFrame concat_by_values(const LazyFrame& lf, LazyFrame other) {
+    return PlanAccess::concat(lf, std::move(other), true);
+}
+
 LazyFrame reads_within(LazyFrame inner, std::uint64_t budget) {
     if (PlanAccess::memory_budget(inner) != 0) return inner;
     return PlanAccess::with_source_budget(std::move(inner), budget);
@@ -13076,9 +13183,13 @@ dstd::Optional<LazyFrame> rebase_wider(
             dstd::Optional<LazyFrame> other = widen_other(
                 reads_within(c->other, PlanAccess::memory_budget(lf)));
             if (!other || other->schema() != now) return dstd::nullopt;
-            if (!c->casts.empty()) return dstd::nullopt;
-            out.push_back(dstd::make_shared<LazyOp>(
-                LazyOp{make_concat(std::move(*other))}));
+            ConcatOp next = make_concat(std::move(*other), c->can_mix);
+            for (const auto& [i, type] : c->casts) {
+                const int at = i < was.size() ? col_index(now, was[i]) : -1;
+                if (at < 0) return dstd::nullopt;
+                next.casts.emplace_back(static_cast<std::size_t>(at), type);
+            }
+            out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
         } else if (const auto* o = std::get_if<FrameOp>(&node)) {
             // A window gives its input back and appends columns, so the new
             // ones are in its output too. The names tell that of no other op.

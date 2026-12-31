@@ -53,7 +53,9 @@ def generate() -> str:
             continue
         # The delegated call on the viewer's plan carries the step's own wrapper.
         decos = [
-            d for d in map(ast.unparse, node.decorator_list) if not d.startswith("_after_input(")
+            d
+            for d in map(ast.unparse, node.decorator_list)
+            if not d.startswith(("_after_input(", "_apart("))
         ]
         a = node.args
         parts = []

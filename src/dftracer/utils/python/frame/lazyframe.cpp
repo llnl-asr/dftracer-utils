@@ -1412,6 +1412,9 @@ PyMethodDef LazyFrame_methods[] = {
      METH_NOARGS,
      "holds_untyped_columns() -> bool: whether the plan lists a column whose "
      "type only the data it reads settles."},
+    {"_names_repeat", lazy_flag<&LazyFrame::names_repeat>, METH_NOARGS,
+     "_names_repeat() -> bool: whether two columns of the plan, its index "
+     "columns included, have one name, as far as it knows with no scan."},
     kw_method(
         "explain", LazyFrame_explain,
         "explain(analyze=False, batch_size=0, runtime=None) -> str of the "

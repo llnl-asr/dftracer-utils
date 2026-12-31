@@ -45,6 +45,13 @@ dstd::Result<simdjson::simdjson_result<simdjson::dom::element>> try_parse(
     simdjson::dom::parser& parser, dstd::StringView line,
     dstd::StringView step);
 
+/// Whether `text` is one JSON value. A number of any size, any depth and the
+/// escape of half a character are fine, which the DOM parser refuses. `parser`
+/// is for a caller that asks for many texts. OutOfMemory when `step` gets no
+/// room.
+dstd::Result<bool> is_json_value(simdjson::dom::parser& parser,
+                                 dstd::StringView text, dstd::StringView step);
+
 }  // namespace dftracer::utils::json
 
 #endif  // DFTRACER_UTILS_JSON_DOM_FORM_H

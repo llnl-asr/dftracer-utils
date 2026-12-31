@@ -15,6 +15,7 @@ import sys
 from typing import TYPE_CHECKING, Sequence, Union, cast
 
 from . import dftracer_utils_ext as _ext
+from ._agg import free_names
 from ._convert import _nanos, missing, timedelta_nanos, values_like
 from ._enums import UNIT_NS, DType
 from ._series import Series
@@ -115,8 +116,8 @@ def _source(obj: Frameish) -> tuple[list[str], list[Series]]:
     """The label names and columns of a Series or frame; empty for none."""
     if isinstance(obj, Series):
         return names_of(obj), levels_of(obj)
-    names = list(obj.index_names())
-    return names, [_ext.DataFrame.__getitem__(obj, n) for n in names]
+    names = obj.index_names()
+    return names, obj.index_levels() if names else []
 
 
 def _target(
@@ -167,7 +168,7 @@ def _renamed(out: Frameish, names: list[str]) -> Frameish:
         return out
     if isinstance(out, Series):
         return _ext.Series._with_index(out, names, levels_of(out))
-    return out.rename(dict(zip(have, names)))
+    return out._renamed(dict(zip(have, names)), out.columns)
 
 
 def _checks(
@@ -206,6 +207,8 @@ def reindex_rows(
     tolerance: object,
 ) -> Frameish:
     """``obj`` on the row labels ``labels``, by the native label lookup."""
+    from ._dataframe import _filled_marks
+
     source, levels = _source(obj)
     names, keys = _target(labels, source, levels)
     code = _checks(method, limit, tolerance, len(keys), levels)
@@ -221,7 +224,8 @@ def reindex_rows(
         )
     except ValueError as error:
         raise _convert(error) from None
-    return _renamed(out, names)
+    out = _renamed(out, names)
+    return out if isinstance(obj, Series) else _filled_marks(obj, out)
 
 
 def reindex_series(
@@ -257,10 +261,12 @@ def _names(labels: object) -> list[str]:
 def with_columns(df: DataFrame, names: list[str], fill_value: object) -> DataFrame:
     """``df`` with the data columns ``names`` in that order: the columns it has,
     and for each other name a column of nulls (Float64) or of ``fill_value``."""
-    index = list(df.index_names())
     have = list(df.columns)
     if have == names:
         return df
+    for name in names:
+        if have.count(name) > 1 or names.count(name) > 1:
+            raise ValueError(f"cannot reindex: more than one column has the name {name!r}")
     out = df
     rows = len(df)
     fill = _fill_series(fill_value)
@@ -271,11 +277,8 @@ def with_columns(df: DataFrame, names: list[str], fill_value: object) -> DataFra
             column = _ext._series_nulls(int(DType.FLOAT64), rows)
         else:
             column = fill.take([0] * rows)
-        out = out.with_column(name, column)
-    out = out.select(*names, *index)
-    if index and not out.index_names():
-        out = out.set_index(index)
-    return out
+        out = out._appended(name, column)
+    return out[names]
 
 
 def reindex_frame(
@@ -402,6 +405,27 @@ def align_series(
     return cast(Series, one), frame
 
 
+def align_rows(
+    left: DataFrame, right: DataFrame, code: int, fill: Series | None
+) -> tuple[DataFrame, DataFrame]:
+    """The native ``_align_rows``. It gives the levels of one frame to the other and
+    finds them by name, so a level has a free name there while a column of either
+    frame has its name."""
+    from ._dataframe import _filled_marks
+
+    levels = list(dict.fromkeys([*left.index_names(), *right.index_names()]))
+    free = free_names(levels, [*left.columns, *right.columns])
+    if free != levels:
+        own = dict(zip(levels, free))
+        left, right = (f._renamed(own, f.columns) for f in (left, right))
+    a, b = _ext.DataFrame._align_rows(left, right, code, fill)
+    left, right = _filled_marks(left, a), _filled_marks(right, b)
+    if free != levels:
+        shown = dict(zip(free, levels))
+        left, right = (f._renamed(shown, f.columns) for f in (left, right))
+    return left, right
+
+
 def align_frame(
     df: DataFrame, other: Frameish, join: str, axis: object, level: object, fill_value: object
 ) -> tuple[DataFrame, Frameish]:
@@ -416,7 +440,7 @@ def align_frame(
         if which == 0:
             from ._series_index import to_frame
 
-            left, right = _ext.DataFrame._align_rows(df, to_frame(other, _ONE), code, fill)
+            left, right = align_rows(df, to_frame(other, _ONE), code, fill)
             return left, right[_ONE].rename(other.name)
         labels = other.index
         if not isinstance(labels, Series):
@@ -435,5 +459,5 @@ def align_frame(
         left = with_columns(left, columns, fill_value)
         right = with_columns(right, columns, fill_value)
     if which != 1:
-        left, right = _ext.DataFrame._align_rows(left, right, code, fill)
+        left, right = align_rows(left, right, code, fill)
     return left, right

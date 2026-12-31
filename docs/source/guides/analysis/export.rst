@@ -219,6 +219,9 @@ A dictionary-encoded column keeps its nulls.
 ``to_list``, ``to_numpy`` and pandas string columns decode each dictionary value once, not once per row.
 
 ``from_arrow`` holds ``string`` and ``binary`` text as 16-byte views into the Arrow buffers, as polars does, and ``to_arrow`` copies it back into that type.
+A column with the ``arrow.json`` extension is checked once when it comes in.
+A cell that is not JSON is an error with the column and the row.
+A value with a line break or white space around it is stored on one line.
 A column that came in as ``string_view`` or ``binary_view`` exports as a view array with zero copy on pyarrow 16 or later.
 ``large_string`` and ``large_binary`` stay as they came in.
 ``to_polars`` reads the native Arrow stream through polars' own Arrow import on polars 1.3 or later without pyarrow.

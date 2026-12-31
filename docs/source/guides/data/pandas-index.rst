@@ -392,13 +392,34 @@ No row moves except in ``sort_index``.
   Pandas raises ``AssertionError`` or a bare ``Exception`` there for some inputs.
   This raises ``TypeError`` or ``ValueError``.
   ``axis=1`` is the column labels, which have one level.
+- ``df.rename(columns={"i": "x"})`` renames the columns only, as pandas does.
+  The polars form ``df.rename({"i": "x"})`` renames a level of that name too.
+- A level and a column can have one name, for example after ``rename(columns={"v": "i"})`` under a level ``i``.
+  A call with that name then reads the column, and the level still labels the rows.
+  ``df["i"] = values``, ``df.loc[:, "i"] = values`` and ``df.reindex(columns=[..., "i"])`` make such a column when only a level has the name.
+  An operation of two frames pairs data columns only, so a level of one frame is never the partner of a column of the other.
+- Two data columns can have one name, for example after ``rename(columns={"b": "a"})`` or from pandas.
+
+  - A method that finds columns by place (``df + 1``, ``shift``, ``rolling``, ``describe``, ``sum``, ``loc``, ``iloc``, ``to_pandas``) keeps both.
+  - A method that takes a list or a mapping of names (``df[["a"]]``, ``select("a")``, ``drop(columns=["a"])``, ``astype({"a": ...})``, ``drop_duplicates(["a"])``) means each column of the name.
+  - A method that picks or orders rows (``sort_values``, ``nlargest``, ``filter``, ``query``) keeps both.
+    A sort key or a name in an expression that repeats is a ``ValueError``.
+  - A method that finds columns by name to make others (``groupby``, ``merge``, ``join``, ``pivot``, ``melt``, ``explode`` and so on) checks the names that it reads: a key, a value column, a name in an aggregate.
+    Such a name that repeats is a ``ValueError`` that names the column, so rename one of them first.
+    Other repeated columns do not matter: ``a.join(b, on="k").join(c, on="k").groupby("k").agg({"v": "sum"})`` works with two columns ``v_right``.
+  - A group-by method that takes every column (``groupby("k").sum()``, ``shift``, ``apply``), ``compare_agg`` and a join on row labels are a ``ValueError`` for any repeated name.
+  - ``set_index("a")`` and a function of ``apply(axis=1)`` that reads ``row["a"]`` are a ``ValueError`` too.
+  - A name that a method makes is none that it reads: ``select((col("v") + 1).alias("a"))`` gives one column ``a``, and ``with_columns(a=...)`` writes each column of the name.
+    ``merge`` refuses suffixes that make a repeated name, as pandas does.
+  - ``df["a"]``, ``df.get("a")`` and ``df.at[0, "a"]`` read the first column of the name.
+  - A result with one entry for each name, such as ``to_dict``, ``schema``, ``value_counts``, ``to_polars`` or ``to_parquet``, is a ``ValueError`` too.
+
 - ``rename_axis(["a", "b"])`` names every level.
   ``rename_axis(index={"a": "x"})`` and ``rename_axis(index=func)`` map the names.
 
   - A dict or a function as the first argument is a ``ValueError`` as in pandas.
   - A frame with no index gains its positions as the index under the name.
-  - A frame cannot hold two columns of one name.
-    So a level name that is already a column, or a repeated level name, is a ``ValueError`` (pandas allows both).
+  - A repeated level name is a ``ValueError`` (pandas allows it).
   - The name of the column axis (``columns=``) is not kept.
     It raises ``NotImplementedError`` unless it is ``None``.
 

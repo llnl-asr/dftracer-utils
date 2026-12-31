@@ -95,6 +95,11 @@ DataFrame head(const DataFrame& b, std::int64_t n);
 dstd::Result<DataFrame> select(const DataFrame& b,
                                dstd::Span<const dstd::String> names);
 
+/// As @ref select, by the places of the columns, for a frame that has one name
+/// more than once. An InvalidArgument error for a place with no column.
+dstd::Result<DataFrame> select_at(const DataFrame& b,
+                                  dstd::Span<const std::int64_t> places);
+
 /// Rename columns positionally (`new_names` aligns to the existing columns),
 /// sharing buffers zero-copy. An InvalidArgument error on a count mismatch.
 dstd::Result<DataFrame> rename(const DataFrame& b,
@@ -105,6 +110,12 @@ dstd::Result<DataFrame> rename(const DataFrame& b,
 /// batch has no other column; an InvalidArgument error otherwise.
 dstd::Result<DataFrame> with_column(const DataFrame& b, dstd::StringView name,
                                     const Series& col);
+
+/// As @ref with_column, by the places of the columns to replace: `columns[i]`
+/// goes to `places[i]`. An InvalidArgument error for a place with no column.
+dstd::Result<DataFrame> with_columns_at(const DataFrame& b,
+                                        dstd::Span<const std::int64_t> places,
+                                        dstd::Span<const Series> columns);
 
 /// Order every column by the values of column `name` (stable; nulls last, or
 /// first when `nulls_last` is false), ascending or `descending`. A NotFound
@@ -181,9 +192,12 @@ class JoinedColumn {
     /// last part, only when some had values: a later one with values decides
     /// where nulls did not.
     dstd::Result<void> check(bool is_last = true) const;
-    /// Whether a part has another type than the joined column, or none where
-    /// another part has one.
-    bool varies() const { return varies_ || (has_untyped_ && is_typed()); }
+    /// Whether a part has another type than the joined column, none where
+    /// another part has one, or its text flat where another part has views.
+    bool varies() const {
+        return varies_ || (has_untyped_ && is_typed()) ||
+               (has_views_ && has_flat_);
+    }
     /// Whether a part with values has another type than the joined column.
     bool meets() const;
     /// No rows of the joined column; invalid before a part.
@@ -207,6 +221,10 @@ class JoinedColumn {
     bool has_untyped_ = false;
     bool has_typed_values_ = false;
     bool has_typed_nulls_ = false;
+    // A part has its text in views, so a flat part leaves in views too.
+    bool has_views_ = false;
+    // A part has flat text.
+    bool has_flat_ = false;
     Series like_;
 };
 
@@ -242,7 +260,12 @@ class ConcatPlan {
     dstd::Vector<bool> json_;
 };
 
+/// The type that columns of `a` and `b` meet in, or none. A type that is not
+/// known makes the meeting type Unknown at that place.
 dstd::Optional<DataType> concat_type(DataType a, const DataType& b);
+
+/// Whether only a batch tells the type `t`, or the type of its items.
+bool is_open_type(const DataType& t);
 dstd::Result<void> cast_concat(Series& column, const DataType& target);
 
 /// When the dictionaries of the parts of a text column become one.
@@ -298,6 +321,11 @@ bool has_json_text(TypeId t);
 /// of any type is nulls. An InvalidArgument error for values with no JSON form
 /// (times, decimals, binary, nested) and for more text than one column holds.
 dstd::Result<Series> to_json_series(const Series& s);
+
+/// `s`, a JSON column that is FLAT or holds views, as a FLAT column of plain
+/// text: a JSON string as the text in it, any other value as its JSON text. The
+/// result takes no more than the FLAT `s`, and nothing is made beside it.
+Series to_plain_text(const Series& s);
 
 /// A flat LargeString column of `values`: the bytes are copied once, and the
 /// 64-bit offsets do not overflow.

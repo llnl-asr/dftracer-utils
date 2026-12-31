@@ -1285,3 +1285,29 @@ def test_a_table_of_a_field_of_two_number_types_is_written(tmp_path):
     TraceViewer(src).lazy().select("args.a").sink_table(out)
     assert TraceViewer(out).collect().num_rows == 2
     assert header_of(out)["fields"] == [{"name": "args.a", "dtype": "Float64"}]
+
+
+@pytest.mark.parametrize("scanned", [False, True], ids=["fresh", "scanned"])
+@pytest.mark.parametrize("budget", [None, 1])
+def test_sink_table_of_blocks_with_other_fields(tmp_path, scanned, budget):
+    blocks = [[{"a": 0}, {"a": 1}], [{"a": 2, "b": 3}], [{"c": "x"}], [{"a": 2.5}]]
+    rows, members = [], []
+    for block in blocks:
+        text = ""
+        for args in block:
+            event = {"name": "n", "cat": "c", "pid": 1, "tid": 1, "ph": "X", "dur": 1}
+            text += json.dumps({**event, "ts": len(rows), "args": args}) + "\n"
+            rows.append(args)
+        members.append(gzip.compress(text.encode()))
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.pfw.gz").write_bytes(b"".join(members))
+    if scanned:
+        TraceViewer(str(src)).collect()
+    plan = TraceViewer(str(src)).lazy()
+    plan = plan if budget is None else plan.memory_budget(budget)
+    out = str(tmp_path / "out.pfw.gz")
+    assert plan.sink_table(out).rows == len(rows)
+    got = TraceViewer(out).collect().sort_by("ts")
+    for name in "abc":
+        assert got[f"args.{name}"].to_list() == [row.get(name) for row in rows]

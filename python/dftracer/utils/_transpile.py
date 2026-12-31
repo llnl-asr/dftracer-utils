@@ -300,11 +300,10 @@ class _Lowering:
     # -- entry -----------------------------------------------------------------
     def lower(self) -> Expr:
         if isinstance(self.node, ast.Lambda):
-            first = self.columns[0] if self.whole_line and self.columns else None
-            flag = self.bool_value(self.node.body) if first is not None else None
-            if first is not None and flag is not None:
+            flag = self.bool_value(self.node.body) if self.whole_line and self.columns else None
+            if flag is not None:
                 # pandas gives one bool; a frame takes it as a column.
-                return _constant_mask(self.column(first), flag)
+                return _constant_mask(_NO_COLUMN, flag)
             return self.expr(self.node.body)
         if not isinstance(self.node, ast.FunctionDef):
             raise DFTUtilsTranspileError("not a function")
@@ -1517,7 +1516,7 @@ class _Lowering:
             return None
         flag = self.constant_compare(left, op, right)
         if flag is not None and self.columns:
-            return _constant_mask(self.column(self.columns[0]), flag)
+            return _constant_mask(_NO_COLUMN, flag)
         if not (self.is_constant(left) and self.is_constant(right)):
             return None
         gone = _Missing.NA in (self.missing(left), self.missing(right))
@@ -2150,7 +2149,7 @@ class _Lowering:
         if isinstance(value, bool):
             if not self.columns:
                 raise DFTUtilsTranspileError(f"constant {value!r} is not a number")
-            return _constant_mask(self.column(self.columns[0]), value)
+            return _constant_mask(_NO_COLUMN, value)
         if isinstance(value, _Missing):
             kind = self.kind(n)
             if kind == "bool":
@@ -2943,6 +2942,10 @@ def _argument(n: ast.Call, name: str, position: int) -> ast.expr | None:
         if k.arg == name:
             return k.value
     return n.args[position] if len(n.args) > position else None
+
+
+#: What a constant mask reads: a null for each row, so no column by its name.
+_NO_COLUMN = lit(None).cast("int64")
 
 
 def _constant_mask(like: Expr, flag: bool) -> Expr:

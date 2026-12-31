@@ -23,8 +23,8 @@ constexpr bool needs_wide_offsets(std::size_t bytes) noexcept {
            static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
 }
 
-/// A flat text column written row by row into its own buffers. `rows` and
-/// `total`, the bytes of all rows, are exact.
+/// A flat text column written row by row into its own buffers. `rows` is exact,
+/// and all rows have `total` bytes or fewer.
 class TextWriter {
    public:
     /// `type` is String, Binary or a Large form of them. The column has the
@@ -52,6 +52,10 @@ class TextWriter {
         if (!text.empty()) std::memcpy(at_ + end_, text.data(), text.size());
         end_ += text.size();
     }
+    /// Where the next bytes go, for a caller that writes them itself and then
+    /// adds their count with @ref wrote.
+    char* next() { return reinterpret_cast<char*>(at_ + end_); }
+    void wrote(std::size_t bytes) { end_ += bytes; }
     void end_row() {
         if (wide_)
             reinterpret_cast<std::int64_t*>(off_)[row_++] =

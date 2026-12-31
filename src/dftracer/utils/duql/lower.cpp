@@ -163,7 +163,47 @@ bool builtin_name(dstd::StringView name) {
            name == "to_seconds" || name == "now";
 }
 
+// Nanoseconds per unit of a time or a duration, none for another value.
+using Unit = dstd::Optional<std::int64_t>;
+
+// The columns of the rows after a stage.
+struct Columns {
+    dstd::Map<dstd::String, Unit, std::less<>> made;
+    // Whether the rows can still have the fields of the record, but for `gone`.
+    bool is_open = true;
+    dstd::Set<dstd::String, std::less<>> gone;
+    // The column that a `bucket` gives to the next `group` or `agg`.
+    dstd::String bucket;
+
+    void add(dstd::StringView name, Unit unit) {
+        if (name.empty()) return;
+        gone.erase(dstd::String(name));
+        made.insert_or_assign(dstd::String(name), unit);
+    }
+
+    void remove(dstd::StringView name) {
+        made.erase(dstd::String(name));
+        if (is_open) gone.emplace(name);
+    }
+
+    // The unit of a column that a stage made, or of a member of one.
+    dstd::Optional<Unit> find(dstd::StringView name) const {
+        if (const auto c = made.find(name); c != made.end()) return c->second;
+        if (gone.contains(name)) return dstd::nullopt;
+        for (auto dot = name.find('.'); dot != dstd::StringView::npos;
+             dot = name.find('.', dot + 1))
+            if (made.contains(name.substr(0, dot))) return Unit{};
+        return dstd::nullopt;
+    }
+};
+
 class Lowering {
+    // A pipeline and the columns at its end.
+    struct Lowered {
+        duql::Pipeline pipeline;
+        Columns columns;
+    };
+
     template <class T>
     using Result = dstd::Expected<T, duql::DuqlError>;
     using Fail = dstd::Unexpected<duql::DuqlError>;
@@ -275,7 +315,7 @@ class Lowering {
         if (!flat) return dstd::Unexpected(flat.error());
         auto main = lower_steps(std::move(in), steps);
         if (!main) return dstd::Unexpected(main.error());
-        prog_.main = std::move(*main);
+        prog_.main = std::move(main->pipeline);
         return std::move(prog_);
     }
 
@@ -309,16 +349,12 @@ class Lowering {
 
     // One pipeline over `in`: `steps` in order, each a stage or a union
     // with a source.
-    Result<duql::Pipeline> lower_steps(duql::Input in,
-                                       dstd::Span<const Step> steps) const {
-        auto units = std::move(col_units_);
-        const bool record = record_units_;
-        col_units_.clear();
-        record_units_ = true;
-        auto unit_scope = dstd::defer([&] {
-            col_units_ = std::move(units);
-            record_units_ = record;
-        });
+    Result<Lowered> lower_steps(duql::Input in,
+                                dstd::Span<const Step> steps) const {
+        Columns around = std::exchange(
+            columns_, in.kind == duql::InputKind::Side ? side_columns_[in.side]
+                                                       : Columns{});
+        auto column_scope = dstd::defer([&] { columns_ = std::move(around); });
         duql::Pipeline out;
         out.input = std::move(in);
         // Rows of a row set are no scan: every stage runs on them.
@@ -382,6 +418,8 @@ class Lowering {
                     if (!text) return dstd::Unexpected(text.error());
                     out.scan_select.push_back(std::move(*text));
                 }
+                const auto selected = select_columns(sel->items);
+                if (!selected) return dstd::Unexpected(selected.error());
                 ++i;
             }
         const bool leading =
@@ -400,21 +438,20 @@ class Lowering {
                 return fail(steps[i].stage ? steps[i].stage->span : *sank,
                             "a stage after 'sink' is not allowed: 'sink' ends "
                             "the pipeline");
+            const bool is_union =
+                !steps[i].stage ||
+                std::holds_alternative<Union>(steps[i].stage->node);
+            if (open_pivot || (is_union && has_open_pivot(out)))
+                return fail(steps[i].stage ? steps[i].stage->span : Span{},
+                            "a stage after 'pivot' needs its columns: list the "
+                            "values with 'pivot k in [...]'");
             if (!steps[i].stage) {
-                if (open_pivot)
-                    return fail(Span{},
-                                "a stage after 'pivot' needs its columns: list "
-                                "the values with 'pivot k in [...]'");
                 auto other = union_of(*steps[i].source);
                 if (!other) return dstd::Unexpected(other.error());
                 out.stages.push_back(std::move(*other));
                 continue;
             }
             const Stage& s = *steps[i].stage;
-            if (open_pivot)
-                return fail(s.span,
-                            "a stage after 'pivot' needs its columns: list the "
-                            "values with 'pivot k in [...]'");
             if (const auto* pv = std::get_if<Pivot>(&s.node))
                 open_pivot = pv->values.empty();
             if (std::holds_alternative<CallTree>(s.node) &&
@@ -447,15 +484,15 @@ class Lowering {
             if (!lowered) return dstd::Unexpected(lowered.error());
             for (auto& b : before_) out.stages.push_back(std::move(b));
             before_.clear();
+            const auto next = next_columns(s, *lowered);
+            if (!next) return dstd::Unexpected(next.error());
             out.stages.push_back(std::move(*lowered));
             for (auto& a : after_) out.stages.push_back(std::move(a));
             after_.clear();
-            const auto tracked = track_units(s);
-            if (!tracked) return dstd::Unexpected(tracked.error());
         }
         if (bucket)
             return fail(*bucket, "'bucket' needs a 'group' or 'agg' after it");
-        return out;
+        return Lowered{std::move(out), std::move(columns_)};
     }
 
     Result<dstd::Optional<LiteralNode>> value_of(const Expr& e) const {
@@ -467,10 +504,10 @@ class Lowering {
    private:
     const duql::Params& params_;
     mutable dstd::StringView src_;
-    // Units of the columns the stages lowered so far made; see column_unit.
-    mutable dstd::Map<dstd::String, dstd::Optional<std::int64_t>, std::less<>>
-        col_units_;
-    mutable bool record_units_ = true;
+    // The columns after the stages lowered so far.
+    mutable Columns columns_;
+    // Those of each of `prog_.sides`.
+    mutable dstd::Vector<Columns> side_columns_;
     const duql::Roles* roles_;
     mutable dstd::Optional<std::int64_t> now_;
     const duql::PluginCatalog* plugins_;
@@ -615,12 +652,45 @@ class Lowering {
             dstd::fmt<"'{}' is not a let or a row set of the source">(name));
     }
 
+    // Whether the rows of `p` have the columns of a 'pivot' that lists no
+    // values. A stage that picks or orders rows keeps their columns.
+    bool has_open_pivot(const duql::Pipeline& p) const {
+        const auto keeps_columns = [](const duql::PipelineStage& s) {
+            // A 'distinct' of named columns picks them.
+            if (const auto* d = std::get_if<duql::PipelineDistinct>(&s))
+                return d->items.empty();
+            return std::holds_alternative<duql::PipelineWhere>(s) ||
+                   std::holds_alternative<duql::PipelineSort>(s) ||
+                   std::holds_alternative<duql::PipelineTake>(s) ||
+                   std::holds_alternative<duql::PipelineSkip>(s) ||
+                   std::holds_alternative<duql::PipelineTakeBy>(s) ||
+                   std::holds_alternative<duql::PipelineTimeRange>(s) ||
+                   std::holds_alternative<duql::PipelineSample>(s);
+        };
+        const duql::Pipeline* rows = &p;
+        while (true) {
+            const auto last = std::find_if_not(
+                rows->stages.rbegin(), rows->stages.rend(), keeps_columns);
+            if (last != rows->stages.rend()) {
+                const auto* pivot = std::get_if<duql::PipelinePivot>(&*last);
+                return pivot && !pivot->fixed;
+            }
+            if (rows->input.kind != duql::InputKind::Side) return false;
+            rows = &prog_.sides[rows->input.side].pipeline;
+        }
+    }
+
     Result<duql::PipelineUnion> union_lowered(
         duql::Input in, dstd::Span<const Step> steps) const {
         auto lowered = lower_steps(std::move(in), steps);
         if (!lowered) return dstd::Unexpected(lowered.error());
-        return duql::PipelineUnion{
-            dstd::make_shared<const duql::Pipeline>(std::move(*lowered))};
+        if (has_open_pivot(lowered->pipeline))
+            return fail(Span{},
+                        "a union with the rows of a 'pivot' needs its columns: "
+                        "list the values with 'pivot k in [...]'");
+        columns_ = joined_columns(columns_, lowered->columns, false);
+        return duql::PipelineUnion{dstd::make_shared<const duql::Pipeline>(
+            std::move(lowered->pipeline))};
     }
 
     Result<duql::PipelineUnion> union_of(const From& f) const {
@@ -680,7 +750,8 @@ class Lowering {
                            (sub ? "sub " : dstd::fmt<"let {} ">(name)) +
                            syntax::to_text(p);
         prog_.sides.push_back(
-            {std::move(name), std::move(*lowered), std::move(key)});
+            {std::move(name), std::move(lowered->pipeline), std::move(key)});
+        side_columns_.push_back(std::move(lowered->columns));
         return prog_.sides.size() - 1;
     }
 
@@ -2458,7 +2529,6 @@ class Lowering {
     // `strict` fails on a scaled timed field; otherwise it has no unit.
     Result<dstd::Optional<std::int64_t>> unit_of(const Expr& e,
                                                  bool strict = true) const {
-        using Unit = dstd::Optional<std::int64_t>;
         if (!roles_) return Unit{};
         if (const auto* p = std::get_if<Path>(&e.node)) {
             if (p->root != PathRoot::Record) return Unit{};
@@ -2544,17 +2614,91 @@ class Lowering {
         return unit;
     }
 
-    // The unit of column `name`: its entry in `col_units_`, else, while the
-    // rows still hold the records, the role of the record field.
-    dstd::Optional<std::int64_t> column_unit(dstd::StringView name) const {
-        if (const auto c = col_units_.find(name); c != col_units_.end())
-            return c->second;
-        if (!record_units_) return dstd::nullopt;
+    // The unit of the record's field `name`; null when it has no time and no
+    // duration role.
+    const std::int64_t* field_unit(const Columns& cols,
+                                   dstd::StringView name) const {
+        if (!roles_ || !cols.is_open || cols.gone.contains(name))
+            return nullptr;
         auto it = roles_->fields.find(name);
-        if (it == roles_->fields.end() && name.starts_with("args."))
+        if (it == roles_->fields.end() && name.starts_with("args.") &&
+            !cols.gone.contains(name.substr(5)))
             it = roles_->fields.find(name.substr(5));
-        if (it == roles_->fields.end()) return dstd::nullopt;
-        return it->second;
+        return it == roles_->fields.end() ? nullptr : &it->second;
+    }
+
+    // The unit of the column `name`; none without the column. Any other field
+    // of the record counts as a column with no unit.
+    dstd::Optional<Unit> find_unit(const Columns& cols,
+                                   dstd::StringView name) const {
+        if (const auto made = cols.find(name)) return made;
+        if (const auto* field = field_unit(cols, name)) return Unit(*field);
+        if (!cols.is_open || cols.gone.contains(name)) return dstd::nullopt;
+        return Unit{};
+    }
+
+    Unit column_unit(dstd::StringView name) const {
+        if (!columns_.is_open && !columns_.find(name))
+            return columns_.find(dstd::fmt<"args.{}">(name)).value_or(Unit{});
+        return find_unit(columns_, name).value_or(Unit{});
+    }
+
+    // The columns of rows that take those of `b` beside or below those of `a`.
+    // A column of both keeps a unit that they share. `fills`: a field of the
+    // record in `a` that nothing names is null, and `b` gives its values.
+    Columns joined_columns(const Columns& a, const Columns& b,
+                           bool fills) const {
+        dstd::Set<dstd::String> names = a.gone;
+        names.insert(b.gone.begin(), b.gone.end());
+        for (const auto* side : {&a, &b})
+            for (const auto& [name, unit] : side->made) names.insert(name);
+        Columns out;
+        out.is_open = a.is_open || b.is_open;
+        out.bucket = a.bucket;
+        for (const auto& name : names) {
+            auto mine = find_unit(a, name);
+            const auto theirs = find_unit(b, name);
+            if (fills && theirs && !a.find(name) && !field_unit(a, name))
+                mine = dstd::nullopt;
+            if (!mine && !theirs)
+                out.remove(name);
+            else
+                out.add(name, !theirs || (mine && *mine == *theirs) ? *mine
+                              : mine                                ? Unit{}
+                                                                    : *theirs);
+        }
+        return out;
+    }
+
+    // Rows of which only the run knows the columns, so no name is a time.
+    Columns unknown_columns() const {
+        Columns out;
+        if (roles_)
+            for (const auto& [name, unit] : roles_->fields)
+                out.add(name, dstd::nullopt);
+        return out;
+    }
+
+    Result<void> add_columns(Columns& into,
+                             dstd::Span<const Item> items) const {
+        for (const auto& it : items) {
+            const auto name = column_name(it);
+            if (!name) return dstd::Unexpected(name.error());
+            const auto unit = unit_of(*it.value, false);
+            if (!unit) return dstd::Unexpected(unit.error());
+            into.add(*name, *unit);
+        }
+        return {};
+    }
+
+    // Leaves the rows with the columns `items` alone.
+    Result<void> select_columns(dstd::Span<const Item> items) const {
+        Columns next;
+        next.is_open = false;
+        const auto added = add_columns(next, items);
+        if (!added) return dstd::Unexpected(added.error());
+        columns_ = std::move(next);
+        return {};
     }
 
     // The unit an aggregate keeps: that of its argument for the ones whose
@@ -2576,111 +2720,141 @@ class Lowering {
         return dstd::String{};
     }
 
-    // Updates the column units for the stage `s`, lowered just now; the
-    // units it reads are those before it.
-    Result<void> track_units(const Stage& s) const {
-        using Units = decltype(col_units_);
-        auto set = [&](Units& into, dstd::StringView name,
-                       dstd::Optional<std::int64_t> u) {
-            if (!name.empty()) into[dstd::String(name)] = u;
+    Result<void> add_aggregates(Columns& into,
+                                dstd::Span<const Assign> aggregates) const {
+        for (const auto& a : aggregates) {
+            const auto unit = aggregate_unit(*a.value);
+            if (!unit) return dstd::Unexpected(unit.error());
+            into.add(a.name, *unit);
+        }
+        return {};
+    }
+
+    Result<void> take_pivot(const Pivot& n,
+                            const duql::PipelinePivot& p) const {
+        Columns values;
+        const auto added = add_aggregates(values, n.aggregates);
+        if (!added) return added;
+        const auto take = [&](const duql::TermRef& t) {
+            if (!t) return;
+            duql::for_each_term_field(
+                *t, [&](const duql::TField& f) { columns_.remove(f.base); });
         };
-        auto add_items = [&](Units& into,
-                             dstd::Span<const Item> items) -> Result<void> {
-            for (const auto& it : items) {
-                const auto name = column_name(it);
-                if (!name) return dstd::Unexpected(name.error());
-                const auto u = unit_of(*it.value, false);
-                if (!u) return dstd::Unexpected(u.error());
-                set(into, *name, *u);
-            }
-            return {};
-        };
+        take(p.key.term);
+        for (const auto& a : p.aggs) {
+            take(a.arg);
+            take(a.by);
+        }
+        columns_.remove(p.key.name);
+        const dstd::Vector<dstd::String> names = duql::pivot_columns(p);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            columns_.add(names[i],
+                         *values.find(p.aggs[i / p.values.size()].name));
+        return {};
+    }
+
+    void lookup_columns(const duql::PipelineLookup& l) const {
+        const auto* overlap = std::get_if<duql::PipelineOverlap>(&l.mode);
+        const auto* nest = std::get_if<duql::PipelineNest>(&l.mode);
+        if (nest || (overlap && !overlap->into.empty())) {
+            columns_.add(nest ? nest->name : overlap->into, dstd::nullopt);
+            return;
+        }
+        if (l.kind == syntax::LookupKind::Anti) return;
+        Columns side = side_columns_[l.side];
+        for (const auto& [term, column] : l.keys) side.remove(column);
+        if (const auto* asof = std::get_if<duql::PipelineAsof>(&l.mode))
+            side.remove(asof->column);
+        if (overlap) {
+            side.remove(overlap->time_column);
+            side.remove(overlap->duration_column);
+        }
+        columns_ = joined_columns(columns_, side, true);
+    }
+
+    // Moves `columns_` past the stage `s`, lowered just now as `lowered`.
+    Result<void> next_columns(const Stage& s,
+                              const duql::PipelineStage& lowered) const {
         return std::visit(
             [&](const auto& n) -> Result<void> {
                 using T = std::decay_t<decltype(n)>;
                 if constexpr (std::is_same_v<T, Derive> ||
                               std::is_same_v<T, Window>) {
                     for (const auto& a : n.fields) {
-                        const auto u = unit_of(*a.value, false);
-                        if (!u) return dstd::Unexpected(u.error());
-                        set(col_units_, a.name, *u);
+                        const auto unit = unit_of(*a.value, false);
+                        if (!unit) return dstd::Unexpected(unit.error());
+                        columns_.add(a.name, *unit);
                     }
                 } else if constexpr (std::is_same_v<T, Parse>) {
                     const auto derived = parse_derive(n);
                     if (!derived) return dstd::Unexpected(derived.error());
                     for (const auto& a : derived->fields)
-                        set(col_units_, a.name, dstd::nullopt);
+                        columns_.add(a.name, dstd::nullopt);
                 } else if constexpr (std::is_same_v<T, Select>) {
-                    Units next;
-                    const auto added = add_items(next, n.items);
-                    if (!added) return dstd::Unexpected(added.error());
-                    col_units_ = std::move(next);
-                    record_units_ = false;
+                    return select_columns(n.items);
                 } else if constexpr (std::is_same_v<T, Distinct>) {
-                    if (n.keys.empty()) return {};
-                    Units next;
-                    const auto added = add_items(next, n.keys);
-                    if (!added) return dstd::Unexpected(added.error());
-                    col_units_ = std::move(next);
-                    record_units_ = false;
+                    if (!n.keys.empty()) return select_columns(n.keys);
                 } else if constexpr (std::is_same_v<T, Group> ||
                                      std::is_same_v<T, Agg>) {
-                    Units next;
+                    Columns next;
+                    next.is_open = false;
+                    next.add(columns_.bucket, dstd::nullopt);
                     if constexpr (std::is_same_v<T, Group>) {
-                        const auto added = add_items(next, n.keys);
-                        if (!added) return dstd::Unexpected(added.error());
+                        const auto added = add_columns(next, n.keys);
+                        if (!added) return added;
                     }
-                    for (const auto& a : n.aggregates) {
-                        const auto u = aggregate_unit(*a.value);
-                        if (!u) return dstd::Unexpected(u.error());
-                        set(next, a.name, *u);
-                    }
-                    col_units_ = std::move(next);
-                    record_units_ = false;
-                } else if constexpr (std::is_same_v<T, Drop>) {
-                    for (const auto& p : n.paths) {
-                        auto name = path_text(p, s.span);
-                        if (!name) return dstd::Unexpected(name.error());
-                        col_units_[std::move(*name)] = dstd::nullopt;
-                    }
-                } else if constexpr (std::is_same_v<T, Rename>) {
-                    Units moved;
-                    for (const auto& [name, path] : n.pairs) {
-                        const auto from = path_text(path, s.span);
-                        if (!from) return dstd::Unexpected(from.error());
-                        moved[name] = column_unit(*from);
-                    }
-                    for (const auto& [name, path] : n.pairs) {
-                        auto from = path_text(path, s.span);
-                        if (!from) return dstd::Unexpected(from.error());
-                        col_units_[std::move(*from)] = dstd::nullopt;
-                    }
-                    for (auto& [name, u] : moved) col_units_[name] = u;
-                } else if constexpr (std::is_same_v<T, Expand>) {
-                    const auto path = path_text(n.path, s.span);
-                    if (!path) return dstd::Unexpected(path.error());
-                    set(col_units_, *path, dstd::nullopt);
-                    set(col_units_, n.as, dstd::nullopt);
-                    if (!n.path.steps.empty())
-                        set(col_units_, n.path.steps.back().key, dstd::nullopt);
-                    set(col_units_, n.with_index, dstd::nullopt);
-                } else if constexpr (std::is_same_v<T, Session>) {
-                    set(col_units_, n.as.empty() ? "session" : n.as,
-                        dstd::nullopt);
+                    const auto added = add_aggregates(next, n.aggregates);
+                    if (!added) return added;
+                    columns_ = std::move(next);
                 } else if constexpr (std::is_same_v<T, Bucket>) {
-                    set(col_units_, n.as.empty() ? "bucket" : n.as,
-                        dstd::nullopt);
+                    columns_.bucket =
+                        std::get<duql::PipelineBucket>(lowered).name;
+                } else if constexpr (std::is_same_v<T, Drop>) {
+                    for (const auto& name :
+                         std::get<duql::PipelineDrop>(lowered).names)
+                        columns_.remove(name);
+                } else if constexpr (std::is_same_v<T, Rename>) {
+                    const auto& pairs =
+                        std::get<duql::PipelineRename>(lowered).pairs;
+                    dstd::Vector<Unit> units;
+                    for (const auto& [to, from] : pairs)
+                        units.push_back(column_unit(from));
+                    for (const auto& [to, from] : pairs) columns_.remove(from);
+                    for (std::size_t i = 0; i < pairs.size(); ++i)
+                        columns_.add(pairs[i].first, units[i]);
+                } else if constexpr (std::is_same_v<T, Expand>) {
+                    const auto& e = std::get<duql::PipelineExpand>(lowered);
+                    columns_.remove(e.path);
+                    columns_.add(e.name, dstd::nullopt);
+                    columns_.add(e.index, dstd::nullopt);
+                } else if constexpr (std::is_same_v<T, Session>) {
+                    columns_.add(std::get<duql::PipelineSession>(lowered).name,
+                                 dstd::nullopt);
+                } else if constexpr (std::is_same_v<T, Unpivot>) {
+                    const auto& u = std::get<duql::PipelineUnpivot>(lowered);
+                    for (const auto& field : u.fields) columns_.remove(field);
+                    columns_.add(u.key, dstd::nullopt);
+                    columns_.add(u.value, dstd::nullopt);
+                } else if constexpr (std::is_same_v<T, Pivot>) {
+                    return take_pivot(n,
+                                      std::get<duql::PipelinePivot>(lowered));
                 } else if constexpr (std::is_same_v<T, Lookup> ||
+                                     std::is_same_v<T, AsofLookup> ||
                                      std::is_same_v<T, OverlapLookup>) {
-                    set(col_units_, n.into, dstd::nullopt);
-                } else if constexpr (std::is_same_v<T, Pivot> ||
-                                     std::is_same_v<T, Unpivot> ||
-                                     std::is_same_v<T, Union> ||
-                                     std::is_same_v<T, CallStage> ||
-                                     std::is_same_v<T, Sink> ||
-                                     std::is_same_v<T, CallTree>) {
-                    col_units_.clear();
-                    record_units_ = false;
+                    lookup_columns(std::get<duql::PipelineLookup>(lowered));
+                } else if constexpr (std::is_same_v<T, CallTree>) {
+                    Columns next;
+                    next.is_open = false;
+                    for (const dstd::StringView name :
+                         {"pid", "tid", "name", "depth", "parent"})
+                        next.add(name, dstd::nullopt);
+                    for (const dstd::StringView role :
+                         {roles_->time, roles_->duration})
+                        next.add(role, column_unit(role));
+                    columns_ = std::move(next);
+                } else if constexpr (std::is_same_v<T, CallStage> ||
+                                     std::is_same_v<T, Sink>) {
+                    columns_ = unknown_columns();
                 }
                 return {};
             },
@@ -3794,6 +3968,22 @@ class Lowering {
 }  // namespace
 
 bool is_builtin_function(dstd::StringView name) { return builtin_name(name); }
+
+dstd::Vector<dstd::String> pivot_columns(const PipelinePivot& p) {
+    dstd::Vector<dstd::String> out;
+    for (const auto& a : p.aggs)
+        for (std::size_t i = 0; i < p.values.size(); ++i) {
+            if (i >= p.labels.size() || p.labels[i].empty()) {
+                out.push_back(dstd::fmt<"{}.">(a.name));
+                common::append_column_key(out.back(), pivot_name(p.values[i]));
+            } else if (p.aggs.size() == 1) {
+                out.push_back(p.labels[i]);
+            } else {
+                out.push_back(dstd::fmt<"{}_{}">(a.name, p.labels[i]));
+            }
+        }
+    return out;
+}
 
 dstd::StringView agg_fn_name(AggFn fn) {
     const auto row = static_cast<std::size_t>(fn);

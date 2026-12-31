@@ -189,11 +189,14 @@ def test_a_new_column_takes_no_order_from_an_old_one_of_its_name(op, lazy):
     labels = pd.CategoricalDtype(list(dict.fromkeys([*old, *made])), ordered=True)
     d = DataFrame.from_pandas(theirs.assign(**{name: pd.Categorical(old, dtype=labels)}))
     assert d.to_pandas()[name].dtype == labels
-    assert not getattr(run(d).to_pandas()[name].dtype, "ordered", False)
+    # Two columns of one name both come back, and neither has an order.
+    assert not _ordered(run(d), name)
 
 
 def _ordered(frame, name):
-    return getattr(frame.to_pandas()[name].dtype, "ordered", False)
+    """Whether a column ``name`` of ``frame`` has an order in pandas."""
+    held = frame.to_pandas().loc[:, [name]]
+    return any(getattr(dtype, "ordered", False) for dtype in held.dtypes)
 
 
 def test_a_rename_gives_no_order_to_two_columns_of_one_name():
@@ -331,3 +334,150 @@ def test_row_numbers_take_no_order_from_a_column_of_their_name(op):
     out = op(d)
     assert out.index_names()[0] == ROW_NUMBERS
     assert out.to_pandas().index.get_level_values(0).dtype == "int64"
+
+
+#: The kinds of a key, by the place of each label.
+ORDERS = {"ordered": [0, 1, 2], "other order": [2, 1, 0], "plain": None}
+
+
+def _order(kind, labels):
+    return ORDERS[kind] and [labels[place] for place in ORDERS[kind]]
+
+
+def _side(kind, labels, places, index, **columns):
+    """A frame with the key ``k`` of a ``kind``, under a level that no join reads."""
+    order, key = _order(kind, labels), [labels[place] for place in places]
+    key = pd.Categorical(key, order, ordered=True) if order else key
+    return pd.DataFrame({index: [7, 8], **columns, "k": key})
+
+
+def _shape(got):
+    """The name of each column, then of each level, and its labels when they have an
+    order. Text with no order is a plain column or a category as the engine holds it."""
+    frame = got if isinstance(got, pd.DataFrame) else got.to_pandas()
+    levels = [frame.index.get_level_values(i) for i in range(frame.index.nlevels)]
+    held = [*frame.dtypes.items(), *((level.name, level.dtype) for level in levels)]
+    return [(n, [*d.categories] if getattr(d, "ordered", False) else None) for n, d in held]
+
+
+#: How each side is set up, the call, and the pandas call where it is another one.
+#: Ours has suffixes for ``join`` that pandas has for ``merge``.
+JOINS = {
+    "merge": (("i",), ("j",), lambda f, g, how: f.merge(g, on="k", how=how), None),
+    "join": (
+        ("i",),
+        ("j",),
+        lambda f, g, how: f.join(g, on="k", how=how),
+        lambda f, g, how: f.merge(g, on="k", how=how, suffixes=("", "_right")),
+    ),
+    "labels": (
+        ("k",),
+        ("k",),
+        lambda f, g, how: f.join(g, how=how, suffixes=("", "_right")),
+        lambda f, g, how: f.merge(
+            g, left_index=True, right_index=True, how=how, suffixes=("", "_right")
+        ),
+    ),
+    "merge labels": (
+        ("k",),
+        ("k",),
+        lambda f, g, how: f.merge(g, left_index=True, right_index=True, how=how),
+        None,
+    ),
+    "right labels": (
+        ("i",),
+        ("k",),
+        lambda f, g, how: f.merge(g, left_on="k", right_index=True, how=how),
+        None,
+    ),
+    "left labels": (
+        ("k",),
+        ("j",),
+        lambda f, g, how: f.merge(g, left_index=True, right_on="k", how=how),
+        None,
+    ),
+    **{
+        f"labels, no {side} index": (
+            mine,
+            theirs,
+            lambda f, g, how: f.join(g, how=how, suffixes=("", "_right")),
+            lambda f, g, how: f.merge(
+                g, left_index=True, right_index=True, how=how, suffixes=("", "_right")
+            ),
+        )
+        for side, mine, theirs in (("left", (), ("k",)), ("right", ("k",), ()))
+    },
+    "two levels": (
+        ("k", "i"),
+        ("k",),
+        lambda f, g, how: f.join(g, how=how, suffixes=("", "_right")),
+        lambda f, g, how: f.merge(
+            g, left_index=True, right_index=True, how=how, suffixes=("", "_right")
+        ),
+    ),
+}
+
+
+#: Against several levels, pandas has the order here or not by the values of the rows.
+#: Ours has the rule of the other label joins: the right side's, or one that both have.
+PANDAS_BY_VALUES = {("outer", "ordered"), ("right", "plain")}
+
+
+@pytest.mark.parametrize("right", ORDERS)
+@pytest.mark.parametrize("left", ORDERS)
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("places", [(1, 2), (0, 1)], ids=["other rows", "same rows"])
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "no index"])
+@pytest.mark.parametrize("call", JOINS)
+def test_a_join_gives_the_names_and_orders_of_pandas(call, indexed, places, how, left, right):
+    """An index that the join does not read is dropped, and moves no order to another
+    column. A column named "" is a column, not the sign for none."""
+    mine, theirs, ours, pandas = JOINS[call]
+    labels = "abc" if mine and theirs else range(3)
+    sort = pd.CategoricalDtype(["lo", "hi"], ordered=True)
+    f = _side(left, labels, (0, 1), "i", c=pd.Series(["hi", "lo"], dtype=sort), s=[1, 2])
+    other = pd.CategoricalDtype(["hi", "lo"], ordered=True)
+    g = _side(right, labels, places, "j", **{"s": [3, 4], "": pd.Series(["lo", "hi"], dtype=other)})
+    if indexed or mine != ("i",):
+        f = f.set_index([*mine]) if mine else f.drop(columns="k")
+    if indexed or theirs != ("j",):
+        g = g.set_index([*theirs]) if theirs else g.drop(columns="k")
+    a, b = DataFrame.from_pandas(f), DataFrame.from_pandas(g)
+    got = ours(a, b, how)
+    want = _shape((pandas or ours)(f, g, how))
+    if call == "two levels" and left != right and (how, left) in PANDAS_BY_VALUES:
+        want[-2] = ("k", None if how == "outer" else _order(right, labels))
+    assert _shape(got) == want
+    assert not [name for name in got._names() if name.startswith("__dftu_")]
+    if call == "join":
+        plan = ours(a.lazy(), b.lazy(), how)
+        for lazy in (plan.collect(), plan.collect_async().get(), *plan.stream()):
+            assert _shape(lazy) == want
+            assert lazy._names() == got._names()
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_row_numbers_take_no_order_from_a_column_with_an_empty_name(swap, how):
+    order = pd.CategoricalDtype([1, 0], ordered=True)
+    f = DataFrame.from_pandas(pd.DataFrame({"": pd.Series([0, 1], dtype=order)}))
+    g = DataFrame.from_pandas(pd.DataFrame({"w": [1, 2]}, index=pd.Index([0, 1], name="k")))
+    out = (g.join(f, how=how) if swap else f.join(g, how=how)).to_pandas()
+    assert out.index.dtype == "int64"
+    assert out[""].dtype == order
+
+
+def test_a_started_run_keeps_the_order_that_its_plan_had():
+    q = _ours().lazy()
+    assert _ordered(q.collect(), "m")
+    task, chunks = q.collect_async(), q.stream()
+    q.loc[:, "m"] = 1
+    assert _ordered(task.get(), "m")
+    assert all(_ordered(chunk, "m") for chunk in chunks)
+
+
+def test_an_assignment_beside_two_columns_of_one_name_ends_an_order():
+    for frame in (_ours(), _ours().rename({"t": "x"})):
+        q = frame.lazy()
+        q.loc[:, "m"] = 1
+        assert _ordered(frame, "m") and not _ordered(q.collect(), "m")

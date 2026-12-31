@@ -169,6 +169,7 @@ ALLOWLIST = {
         "has_undeclared_columns",
         "holds_packed_columns",
         "holds_untyped_columns",
+        "names_repeat",
         "status",
         "reduce_specs",
         "sink",

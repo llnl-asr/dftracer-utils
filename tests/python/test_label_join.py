@@ -311,18 +311,17 @@ def test_join_column_named_like_an_index_level():
     ref = left.join(right)
     assert list(ref.columns) == ["a", "i"]
     a, b = DataFrame.from_pandas(left), DataFrame.from_pandas(right)
-    with pytest.raises(ValueError, match="index level"):
-        a.join(b)
+    pd.testing.assert_frame_equal(a.join(b).to_pandas(), ref)
 
 
 def test_merge_index_level_named_like_a_column():
     skip_below_pandas3()
     left = pd.DataFrame({"a": [1, 2], "k": [1, 2]}, index=_idx([1, 2], "i"))
     right = pd.DataFrame({"i": [5, 6]}, index=_idx([1, 2], "j"))
-    left.merge(right, left_on="k", right_index=True)
+    ref = left.merge(right, left_on="k", right_index=True)
     a, b = DataFrame.from_pandas(left), DataFrame.from_pandas(right)
-    with pytest.raises(ValueError, match="index level"):
-        a.merge(b, left_on="k", right_index=True)
+    out = a.merge(b, left_on="k", right_index=True)
+    pd.testing.assert_frame_equal(out.to_pandas(), ref)
 
 
 def test_merge_mixed_suffixes():

@@ -683,6 +683,7 @@ On a View, a query is a pipeline of stages joined by ``|``:
    * - ``union (from ...)``, ``union name``, ``union "file"``
      - The rows so far, then the rows of another pipeline, row set, ``let``
        or file (see `Row sets and lookups`_).
+       A side that ends in a ``pivot`` needs its values listed with ``in``.
 
 ``| call ns.f(args)`` runs a function a loaded plugin registers (see
 `Plugin functions`_). It must be the last stage.
@@ -795,6 +796,10 @@ The unit follows the expression the duration meets:
 
   - ``derive``, ``window`` and ``select`` columns take the unit of their expression.
   - ``rename`` moves it.
+  - ``unpivot`` keeps it for the columns it does not list, and ``pivot`` for the columns of a timed value.
+  - ``lookup`` gives a column of the row set the unit it has there.
+  - ``union`` keeps it where both sides have the same unit.
+  - ``call_tree`` keeps it for the time and the duration.
   - ``group`` and ``agg`` keep it for ``sum``, ``min``, ``max``, ``mean``, ``std``, ``first``, ``last`` and ``quantile`` of a timed value.
   - Any other column has none, even when it reuses a timed field's name.
     ``group pid { dur = count() } | where dur > 1ms`` is an error.
@@ -1348,7 +1353,8 @@ columns are kept.
 The listed fields must fit one value type:
 
 - The same type stays.
-- Integers of different widths give Int64.
+- Integers of different widths give Int64, or the type that the values need
+  when one field is unsigned with 64 bits, as in ``union``.
 - Integers and doubles give doubles.
 - If neither the column nor the index path catalog tells the type of a listed field, the values tell it: numbers stay numbers, and numbers beside text become one column of mixed values.
 - Any other mix is an error that names the fields and their types.
@@ -1808,8 +1814,9 @@ the query, before the main scan, unless the index stores its rows (see
 ``union (from ...)``
    The rows so far, then the rows of the other pipeline. Columns match by
    name; a column on one side only is null on the other. Integers and
-   doubles unify to doubles; other type mixes are an error that names the
-   column.
+   doubles unify to doubles, and signed and unsigned integers to the integer
+   type that holds the values of both, else to doubles. Other type mixes are an
+   error that names the column.
    Where the index does not tell the type of a column, its values tell it.
    After it, a bare name reads the ``args`` column of the rows it adds, not a
    root field of the same name.

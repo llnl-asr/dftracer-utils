@@ -95,25 +95,26 @@ def series_value_counts(
 
 
 def frame_value_counts(
-    frame: DataFrame,
-    keys: list[str],
+    cells: Sequence[tuple[str, Series]],
     normalize: bool,
     sort: bool,
     ascending: bool,
     dropna: bool,
 ) -> Series:
-    cleaned = frame
-    for k in keys:
-        cleaned = cleaned.with_column(k, _no_nan(drop_levels(cleaned[k])))
-    if dropna:
-        present: Series | None = None
-        for k in keys:
-            m = cleaned[k].is_not_null()
-            present = m if present is None else present & m
-        if present is not None:
-            cleaned = cleaned.filter(present)
-    counts, labels = _counted(cleaned.select(*keys), keys, sort, ascending)
-    return _labelled(counts, keys, labels, normalize, len(cleaned))
+    """The count of each distinct row of the columns ``cells``, a name and the
+    values of each."""
+    from ._dataframe import DataFrame
+
+    keys = [str(i) for i in range(len(cells))]
+    values = [_no_nan(drop_levels(s)) for _, s in cells]
+    cleaned = DataFrame.from_dict(dict(zip(keys, values)))
+    if dropna and values:
+        present = values[0].is_not_null()
+        for s in values[1:]:
+            present = present & s.is_not_null()
+        cleaned = cleaned.filter(present)
+    counts, labels = _counted(cleaned, keys, sort, ascending)
+    return _labelled(counts, [name for name, _ in cells], labels, normalize, len(cleaned))
 
 
 def _around(x: float, digits: int) -> float:

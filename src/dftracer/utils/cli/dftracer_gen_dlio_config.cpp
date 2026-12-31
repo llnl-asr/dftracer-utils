@@ -11,6 +11,7 @@
 #include <dftracer/utils/domains/workload/dlio/trace_loader.h>
 #include <dftracer/utils/domains/workload/dlio/yaml_emit.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_file.h>
 #include <dftracer/utils/dstd/span.h>
@@ -325,7 +326,8 @@ int main(int argc, char** argv) {
             }
 
             const dstd::Path out_path(cli.output);
-            dstd::ScopedFile out(std::fopen(out_path.c_str(), "w"));
+            dstd::ScopedFile out(
+                dstd::internal::open_stream(out_path.c_str(), false));
             if (!out) {
                 DFTRACER_UTILS_LOG_ERROR("Cannot open {} for writing",
                                          out_path);

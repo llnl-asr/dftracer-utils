@@ -63,7 +63,7 @@ class StreamingFileWriterUtility {
         }
 
         writer.file_.reset(
-            std::fopen(writer.path_.c_str(), append ? "ab" : "wb"));
+            dstd::internal::open_stream(writer.path_.c_str(), append));
         if (!writer.file_) {
             return writer.file_error(errno, "Cannot open file for writing");
         }

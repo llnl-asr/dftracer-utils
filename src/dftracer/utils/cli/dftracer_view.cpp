@@ -1637,7 +1637,8 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
     // the FileSink path (stdout / plain non-merge export) opens a FILE here.
     // Only rank 0 writes it, and the open of a late rank would empty it.
     if (!run.final_output.empty() && !run.write_trace && is_root) {
-        run.out_file.reset(std::fopen(run.final_output.c_str(), "w"));
+        run.out_file.reset(
+            dstd::internal::open_stream(run.final_output.c_str(), false));
         if (!run.out_file) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open output file: {}",
                                      run.final_output);

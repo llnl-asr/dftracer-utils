@@ -60,6 +60,22 @@ TEST_SUITE("DFTracerInfo") {
         CHECK(output.find("Total Files") != dstd::String::npos);
     }
 
+    TEST_CASE("a file name takes every letter") {
+        dftu_utils_test::OneTrace one(50);
+        // An a with two dots and the two characters of "Japan": no code page
+        // of Windows has all three.
+        const auto dir =
+            one.env.dir() / "tr\xC3\xA4ger-\xE6\x97\xA5\xE6\x9C\xAC";
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        const auto file = dir / "t.pfw.gz";
+        REQUIRE(dstd::fs::rename(dstd::PathView(one.trace), file).has_value());
+        const auto result = dftu_utils_test::run_tool_result(
+            find_info_binary(), {dftu_utils_test::cli_arg(file)});
+        CAPTURE(result.text);
+        CHECK(result.exit_code == 0);
+        dftu_utils_test::check_all(result.text, {"Total Files:"});
+    }
+
     TEST_CASE("info uses the line count when the index has no statistics") {
         dftu_utils_test::TestEnvironment env(10);
         dstd::String lines;

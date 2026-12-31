@@ -88,6 +88,10 @@ bool has_offsets(NativeHandle file) noexcept {
 
 bool keeps_position(NativeHandle /*file*/) noexcept { return true; }
 
+std::FILE* open_stream(CStringView path, bool appends) noexcept {
+    return std::fopen(path.c_str(), appends ? "ab" : "wb");
+}
+
 bool is_terminal(std::FILE* file) noexcept {
     return ::isatty(::fileno(file)) != 0;
 }
@@ -113,6 +117,11 @@ std::tm local_time(std::time_t time) noexcept {
     std::tm out{};
     ::localtime_r(&time, &out);
     return out;
+}
+
+StringView environment_value(CStringView name) {
+    const char* value = std::getenv(name.c_str());
+    return value == nullptr ? StringView() : StringView(value);
 }
 
 void set_environment(CStringView name, CStringView value) noexcept {

@@ -3188,6 +3188,12 @@ if(DFTRACER_UTILS_BUILD_BINARIES)
                    bin_exec ${bin_exec})
 
     add_executable(${bin_exec} ${bin})
+    if(WIN32)
+      target_sources(
+        ${bin_exec}
+        PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/arguments_windows.cpp)
+    endif()
     set_target_properties(
       ${bin_exec} PROPERTIES OUTPUT_NAME "${bin_exec}" RUNTIME_OUTPUT_DIRECTORY
                                                        ${CMAKE_BINARY_DIR}/bin)

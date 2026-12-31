@@ -28,6 +28,10 @@ inline NativeHandle from_system(HANDLE handle) noexcept {
     return reinterpret_cast<NativeHandle>(handle);
 }
 
+/// The handle behind a descriptor of the C runtime, or INVALID_HANDLE_VALUE for
+/// one that is not open, for which the runtime ends the process.
+HANDLE descriptor_handle(int fd) noexcept;
+
 /// The errno value closest to the GetLastError code @p error.
 int errno_from_windows(DWORD error) noexcept;
 

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/os_windows.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <io.h>
 #include <sys/stat.h>
 #include <windows.h>
@@ -14,7 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::dstd::internal {
@@ -22,18 +27,6 @@ namespace dftracer::utils::dstd::internal {
 namespace {
 
 constexpr std::size_t PREFIX_FROM = 240;  // a new folder needs room for a file
-
-/// The handle behind a descriptor of the C runtime, or INVALID_HANDLE_VALUE for
-/// one that is not open, for which the runtime ends the process.
-HANDLE handle_of(int fd) noexcept {
-    if (fd < 0) return INVALID_HANDLE_VALUE;
-    const auto before = ::_set_thread_local_invalid_parameter_handler(
-        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned,
-           std::uintptr_t) {});
-    const std::intptr_t handle = ::_get_osfhandle(fd);
-    (void)::_set_thread_local_invalid_parameter_handler(before);
-    return reinterpret_cast<HANDLE>(handle);
-}
 
 bool is_separator(wchar_t c) noexcept { return c == L'\\' || c == L'/'; }
 
@@ -141,6 +134,18 @@ fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept {
     return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
                ? fs::FileKind::Directory
                : fs::FileKind::File;
+}
+
+HANDLE descriptor_handle(int fd) noexcept {
+    if (fd < 0) return INVALID_HANDLE_VALUE;
+    const auto before = ::_set_thread_local_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned,
+           std::uintptr_t) {});
+    const std::intptr_t handle = ::_get_osfhandle(fd);
+    (void)::_set_thread_local_invalid_parameter_handler(before);
+    constexpr std::intptr_t NO_STREAM = -2;
+    return handle == NO_STREAM ? INVALID_HANDLE_VALUE
+                               : reinterpret_cast<HANDLE>(handle);
 }
 
 DWORD widen(StringView text, Vector<wchar_t>& out) {
@@ -631,7 +636,7 @@ DWORD link_open(HANDLE entry, HANDLE root, StringView name) {
 
 int write_all(int fd, StringView text) noexcept {
     // _write locks the descriptor and turns each '\n' into two bytes.
-    HANDLE file = handle_of(fd);
+    HANDLE file = descriptor_handle(fd);
     // A console refuses a bigger write.
     constexpr std::size_t MAX_WRITE_BYTES = 32 * 1024;
     while (!text.empty()) {
@@ -709,8 +714,17 @@ bool has_offsets(NativeHandle file) noexcept {
 
 bool keeps_position(NativeHandle file) noexcept { return !has_offsets(file); }
 
+std::FILE* open_stream(CStringView path, bool appends) noexcept {
+    const WidePath wide(path);
+    if (wide.error() != 0) {
+        errno = errno_from_windows(wide.error());
+        return nullptr;
+    }
+    return ::_wfopen(wide.c_str(), appends ? L"ab" : L"wb");
+}
+
 bool is_terminal(std::FILE* file) noexcept {
-    HANDLE console = handle_of(::_fileno(file));
+    HANDLE console = descriptor_handle(::_fileno(file));
     DWORD mode = 0;
     // An old console shows color codes as text until it is told not to.
     return ::GetConsoleMode(console, &mode) &&
@@ -718,7 +732,7 @@ bool is_terminal(std::FILE* file) noexcept {
 }
 
 bool has_lost_reader(std::FILE* file) noexcept {
-    HANDLE handle = handle_of(::_fileno(file));
+    HANDLE handle = descriptor_handle(::_fileno(file));
     DWORD written = 0;
     // An empty write puts nothing in a pipe, but fails when nobody can read it.
     return ::GetFileType(handle) == FILE_TYPE_PIPE &&
@@ -732,8 +746,41 @@ std::tm local_time(std::time_t time) noexcept {
     return out;
 }
 
+StringView environment_value(CStringView name) {
+    // getenv gives the text in the code page of the user, with '?' for what
+    // that one does not have.
+    Vector<wchar_t> key;
+    if (widen(name, key) != 0) return {};
+    Vector<wchar_t> value(256);
+    DWORD size = 0;
+    while ((size = ::GetEnvironmentVariableW(
+                key.data(), value.data(), static_cast<DWORD>(value.size()))) >=
+           value.size())
+        value.resize(size);
+    if (size == 0) return {};
+
+    struct Values {
+        std::mutex mutex;
+        Set<String, std::less<>> seen;
+    };
+    static NoDestructor<Values> values;
+    const String text = narrow(value.data(), size);
+    const std::lock_guard<std::mutex> lock(values->mutex);
+    auto known = values->seen.find(text);
+    if (known == values->seen.end()) {
+        auto keep = [&] { known = values->seen.emplace(text).first; };
+        // The callers have views of it, so it stays and is no leak.
+        memory::detail::run_for_process(
+            [](void* raw) { (*static_cast<decltype(keep)*>(raw))(); }, &keep);
+    }
+    return *known;
+}
+
 void set_environment(CStringView name, CStringView value) noexcept {
-    (void)::_putenv_s(name.c_str(), value.c_str());
+    Vector<wchar_t> wide_name;
+    Vector<wchar_t> wide_value;
+    if (widen(name, wide_name) == 0 && widen(value, wide_value) == 0)
+        (void)::_wputenv_s(wide_name.data(), wide_value.data());
 }
 
 String errno_text(int error) {

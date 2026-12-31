@@ -114,7 +114,7 @@ void init(Config cfg) {
     if (const auto path = Env::get<dstd::StringView>("DFTRACER_UTILS_LOG_FILE");
         path && !path->empty()) {
         const dstd::String p(*path);
-        if (std::FILE* fp = std::fopen(p.c_str(), "a")) sink = fp;
+        if (std::FILE* fp = dstd::internal::open_stream(p, true)) sink = fp;
     }
 
     g_sink = sink;

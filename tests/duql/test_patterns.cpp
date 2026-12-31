@@ -708,9 +708,13 @@ TEST_SUITE("duql patterns") {
         // Past the work limit of PCRE2, so Vectorscan gives the answer.
         const dstd::String row =
             "\xC3\xA9" + dstd::String(3000, 'a') + dstd::String(3000, 'b');
-        auto gaps = compile_regex("a.*A.*b.*B.*c", true);
+        auto gaps = compile_regex("a.*A.*b.*B.*[cd]", true);
         REQUIRE(gaps);
+#ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
         CHECK(match(**gaps, row) == MatchResult::No);
+#else
+        CHECK(match(**gaps, row) == MatchResult::Limit);
+#endif
         dstd::String event = "{\"name\":\"a";
         event += pad;
         event += "\xE2\x84\xAA\"}";
@@ -970,9 +974,9 @@ TEST_CASE("a match can follow an empty one, as in Python's re") {
     CHECK(count("|a", "baac") == 7);
     CHECK(count("(a)?", "baac") == 5);
     CHECK(count("\\b", "a") == 2);
-    // Without its JIT, as under Valgrind, PCRE2 finds no empty match before a
-    // byte that is no UTF-8.
-#ifndef DFTRACER_UTILS_VALGRIND_MODE
+    // Without its JIT, as under Valgrind and in WebAssembly, PCRE2 finds no
+    // empty match before a byte that is no UTF-8.
+#if !defined(DFTRACER_UTILS_VALGRIND_MODE) && !defined(__EMSCRIPTEN__)
     CHECK(count("x*", "\xFF") == 2);
 #endif
 }

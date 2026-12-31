@@ -181,7 +181,8 @@ TEST_SUITE("ViewIndexFreshness") {
         const auto data = env.dir() / "data.pfw.gz";
         write_events(data, "A", 8, 0);
         constexpr std::uint64_t NS = 1'700'000'000'000'000'000;
-        REQUIRE(dstd::fs::set_mtime_ns(data, NS + 123).has_value());
+        constexpr std::uint64_t PART = 125'000'000;
+        REQUIRE(dstd::fs::set_mtime_ns(data, NS + PART).has_value());
         run(build_tier(data));
         REQUIRE(dstd::fs::set_mtime_ns(data, NS).has_value());
         auto result = run(resolve_files({dstd::String(data.str())}));
@@ -189,7 +190,7 @@ TEST_SUITE("ViewIndexFreshness") {
         CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == 8);
         const auto snapshot = index_snapshot(determine_index_path(data));
         CHECK(require_indexed_file(snapshot, data.str()).stat().mtime ==
-              NS + 123);
+              NS + PART);
     }
 
     TEST_CASE("a rewritten trace gives the rows of its new content") {

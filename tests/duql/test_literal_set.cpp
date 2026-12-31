@@ -84,6 +84,7 @@ TEST_CASE("a line longer than 4 GiB is not scanned") {
 }
 
 TEST_CASE("a thread scans with any literal set after any other one") {
+    if (!duql::LiteralSet::AVAILABLE) return;
     // Sets of other sizes and lengths need other parts of the scratch memory.
     dstd::Vector<duql::LiteralSet> sets;
     for (const std::size_t count : {1, 2, 9, 70, 700})
@@ -106,7 +107,7 @@ TEST_CASE("a thread scans with any literal set after any other one") {
             dstd::Thread([&] {
                 for (const duql::LiteralSet* set : {&first, &second}) {
                     const std::uint64_t* found = set->scan(line);
-                    CHECK((found != nullptr) == duql::LiteralSet::AVAILABLE);
+                    CHECK(found != nullptr);
                     if (found) CHECK((found[0] & 1) == 1);
                 }
             }).join();

@@ -33,7 +33,7 @@ def _expr(rows, make):
 
 
 def _missing(values):
-    return [None if v is None or v != v else v for v in values]
+    return [None if pd.isna(v) else v for v in values]
 
 
 @pytest.mark.parametrize("method", ["zfill", "pad_start", "pad_end", "ljust", "rjust", "center"])
@@ -182,6 +182,7 @@ _CASE_PAIRS = [
 ]
 
 
+@pytest.mark.skipif(int(pd.__version__.split(".")[0]) < 3, reason="pandas 3 changed the rules")
 @pytest.mark.parametrize("pat,row", _CASE_PAIRS)
 def test_contains_that_ignores_case_agrees_with_pandas(pat, row):
     rows = [row, "zz", None]

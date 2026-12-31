@@ -6,7 +6,6 @@
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -107,7 +106,8 @@ Expected<void, Error> sync_directory(PathView path);
 /// appended and normalized lexically. A relative path with no existing prefix
 /// resolves against the current directory. An empty path gives an empty path.
 Expected<Path, Error> weakly_canonical(PathView path);
-/// TMPDIR when it is set and not empty, else /tmp. Names an existing directory.
+/// TMPDIR when it is set and not empty, else /tmp, or the folder that Windows
+/// gives. Names an existing directory.
 Path temp_directory();
 /// getcwd, so the result names an existing directory. A path longer than
 /// PATH_MAX is an error.

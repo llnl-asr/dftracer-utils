@@ -3851,8 +3851,9 @@ TEST_CASE("window - a sum past its type is a null in a large partition") {
 }
 
 TEST_CASE("window - a running sum past its type comes back in any chunk") {
-    constexpr std::int64_t BIG = std::int64_t{1} << 62;
-    const dstd::Vector<std::int64_t> v{BIG, BIG, -BIG, BIG, BIG, BIG, -BIG};
+    constexpr std::int64_t HALF_MAX = std::int64_t{1} << 62;
+    const dstd::Vector<std::int64_t> v{HALF_MAX, HALF_MAX, -HALF_MAX, HALF_MAX,
+                                       HALF_MAX, HALF_MAX, -HALF_MAX};
     const dstd::Vector<std::int64_t> p{1, 1, 1, 2, 2, 2, 2};
     const dstd::Vector<std::int64_t> o{0, 1, 2, 3, 4, 5, 6};
     const DataFrame df =
@@ -3868,8 +3869,8 @@ TEST_CASE("window - a running sum past its type comes back in any chunk") {
                                      .memory_budget(1)
                                      .collect(rows)),
                  "s");
-        CHECK(sums ==
-              Col{Opt{BIG}, Opt{}, Opt{BIG}, Opt{BIG}, Opt{}, Opt{}, Opt{}});
+        CHECK(sums == Col{Opt{HALF_MAX}, Opt{}, Opt{HALF_MAX}, Opt{HALF_MAX},
+                          Opt{}, Opt{}, Opt{}});
     }
 }
 

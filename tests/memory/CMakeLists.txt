@@ -51,7 +51,9 @@ foreach(test_file ${MEMORY_TEST_SOURCES})
                                                Threads::Threads)
   target_set_warnings(${target_name})
   target_add_rpath(${target_name})
-  set_target_properties(${target_name} PROPERTIES OUTPUT_NAME ${bin_exec})
+  set_target_properties(
+    ${target_name} PROPERTIES OUTPUT_NAME ${bin_exec}
+                              DFTRACER_UTILS_NO_HOST_OPS ON)
 
   if(DFTRACER_UTILS_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(${target_name} PRIVATE --coverage -fprofile-arcs

@@ -11,8 +11,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/InstallHelpers.cmake)
 # lists its object files.
 function(_export_all_names TARGET)
   if(NOT TARGET dftracer_utils_list_exports)
-    add_executable(dftracer_utils_list_exports
-                   ${PROJECT_SOURCE_DIR}/cmake/tools/list_exports.cpp)
+    add_executable(
+      dftracer_utils_list_exports
+      ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/list_exports.cpp)
     target_compile_features(dftracer_utils_list_exports PRIVATE cxx_std_20)
   endif()
   set(_base ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}-$<CONFIG>)

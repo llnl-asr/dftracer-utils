@@ -111,6 +111,28 @@ Prerequisites
       bundles zlib-ng as a static archive with hidden symbols. On Linux the I/O backend uses io_uring, on
       macOS it uses kqueue, selected automatically at configure time.
 
+   .. tab-item:: Windows
+
+      Install Visual Studio 2026, or its Build Tools, with
+      "Desktop development with C++". It brings CMake and Ninja.
+      Then open its "x64 Native Tools Command Prompt" and build:
+
+      .. code-block:: bat
+
+         cmake --preset tests-windows
+         cmake --build --preset tests-windows
+         ctest --preset tests-windows
+
+      CMake takes ``cl``. To build with ``clang-cl``, as the published wheels
+      do, add "C++ Clang tools for Windows" in the installer and pass
+      ``-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl``.
+
+      The preset makes debug information only for the test that reads it,
+      because that of all tests takes about 190 GB. To debug another test,
+      configure with ``-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="/O2 /Ob2 /Z7 /DNDEBUG"`` and
+      ``-DCMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO="/DEBUG /INCREMENTAL:NO"``, and
+      build only its target.
+
 Presets
 ^^^^^^^
 
@@ -128,6 +150,8 @@ Presets
      - Full Debug with verbose logging.
    * - ``tests``
      - Tests + debug logging + Python, for the C++ suite.
+   * - ``tests-windows``
+     - ``tests`` with the compiler flags of ``cl`` and ``clang-cl``.
    * - ``asan`` / ``tsan`` / ``ubsan`` / ``asan-ubsan``
      - Sanitizer builds (each has matching build/test presets).
    * - ``wasm`` / ``wasm-tests``

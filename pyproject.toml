@@ -130,6 +130,12 @@ cmake.args = [
   "-DDFTRACER_UTILS_BUILD_BINARIES=ON",
 ]
 
+# Vectorscan does not build with the Visual Studio generator, the default there.
+[[tool.scikit-build.overrides]]
+if.platform-system = "^win32"
+inherit.cmake.args = "append"
+cmake.args = ["-GNinja"]
+
 [tool.pytest.ini_options]
 # Print every thread's stack when one test hangs.
 faulthandler_timeout = 600

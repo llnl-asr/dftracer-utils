@@ -98,6 +98,19 @@
       }
     },
     {
+      "name": "tests-windows",
+      "displayName": "Tests on Windows (RelWithDebInfo)",
+      "description": "Tests with cl or clang-cl, with debug information only for the test that reads it: the .pdb files of all tests would take 190 GB",
+      "inherits": "tests",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "/O2 /Ob2 /DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "/O2 /Ob2 /DNDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO": "/INCREMENTAL:NO",
+        "CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO": "/INCREMENTAL:NO",
+        "CMAKE_MODULE_LINKER_FLAGS_RELWITHDEBINFO": "/INCREMENTAL:NO"
+      }
+    },
+    {
       "name": "tests-single",
       "displayName": "Tests, single library (RelWithDebInfo)",
       "description": "Tests with one library dftracer_utils instead of one per area",
@@ -269,6 +282,12 @@
       "jobs": 0
     },
     {
+      "name": "tests-windows",
+      "displayName": "Tests Build on Windows",
+      "configurePreset": "tests-windows",
+      "jobs": 0
+    },
+    {
       "name": "tests-single",
       "displayName": "Tests Build (single library)",
       "configurePreset": "tests-single",
@@ -332,6 +351,12 @@
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "tests-windows",
+      "displayName": "Run Tests on Windows",
+      "inherits": "tests",
+      "configurePreset": "tests-windows"
     },
     {
       "name": "wasm-browser-tests",

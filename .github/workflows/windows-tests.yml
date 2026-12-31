@@ -1,0 +1,99 @@
+name: Windows tests
+
+# The C++ tests with each compiler, and the Python tests with that of the release.
+on:
+  workflow_call:
+    inputs:
+      web-dist:
+        description: The caller has uploaded the web UI. A run by hand gets a placeholder page.
+        type: boolean
+        default: true
+  workflow_dispatch:
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    name: ${{ matrix.suite }} (Windows, ${{ matrix.compiler }})
+    runs-on: windows-2025
+    # The run of a fork has no compiler cache.
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: cpp, compiler: clang-cl }
+          - { suite: cpp, compiler: cl }
+          - { suite: python, compiler: clang-cl }
+    env:
+      UV_HTTP_RETRIES: 6
+      DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      DEPS_KIND: ci-RelWithDebInfo-${{ matrix.compiler }}
+      CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_IDLE_TIMEOUT: "0"
+      SCCACHE_S3_USE_SSL: "true"
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Fetch the web UI that the CI web job built
+        if: inputs.web-dist
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Set up Visual Studio
+        shell: pwsh
+        run: scripts/ci/visual_studio.ps1 ${{ matrix.compiler }}
+
+      - name: Restore dependency installs
+        run: scripts/ci/deps_cache.sh restore "$DEPS_KIND" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: Cache CPM dependency sources
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cpmsource
+          key: cpmsource-windows-v1-${{ hashFiles('cmake/modules/Dependencies.cmake') }}
+          restore-keys: |
+            cpmsource-windows-v1-
+
+      - name: Build
+        run: scripts/ci/jobs/windows.sh build ${{ matrix.suite }} ${{ matrix.compiler }}
+
+      - name: Run the tests
+        run: scripts/ci/jobs/windows.sh run ${{ matrix.suite }} ${{ matrix.compiler }}
+
+      - name: List the tests near the time limit
+        if: ${{ !cancelled() && matrix.suite == 'cpp' }}
+        continue-on-error: true
+        run: python scripts/ci/slow_tests.py build/build-tests-windows 900
+
+      - name: Save dependency installs
+        if: success()
+        run: scripts/ci/deps_cache.sh save "$DEPS_KIND" "$DFTRACER_UTILS_DEPS_PREFIX"
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true

@@ -113,7 +113,15 @@ jobs:
     with:
       os: macos-latest
 
-  # Only a warning: neither lane needs it until it was green for 10 nights in a row.
+  # Only a warning: neither lane needs one of these two until it was green for 10 nights in a row.
+  test-windows:
+    needs: [check, web]
+    if: needs.check.outputs.tests == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-tests.yml
+    secrets: inherit
+
   wasm:
     needs: check
     if: needs.check.outputs.tests == 'true'
@@ -504,7 +512,7 @@ jobs:
     secrets: inherit
 
   report:
-    needs: [check, web, linux-tests, test-macos, wasm, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, package-wasm, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
+    needs: [check, web, linux-tests, test-macos, test-windows, wasm, wheel-linux, wheel-linux-arm, wheel-macos, package-linux, package-linux-arm, package-macos, package-wasm, sdist, linux-lane, mac-lane, native-linux, main-linux, native-mac, main-mac, github-linux, github-mac, pypi-cleanup]
     if: always() && github.ref == 'refs/heads/develop' && (needs.check.result != 'success' || needs.check.outputs.run == 'true')
     name: Report on the develop issue
     runs-on: ubuntu-latest

@@ -7,10 +7,13 @@
 #include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -18,7 +21,7 @@
 namespace dftracer::utils::dstd {
 
 /**
- * @brief A thread on pthread_create whose start block comes from
+ * @brief A thread of the system whose start block comes from
  * memory::detail::allocate, so it counts in the memory budget.
  *
  * The destructor joins a thread that is still joinable, so a Thread never
@@ -27,6 +30,15 @@ namespace dftracer::utils::dstd {
  * without the thread uses @ref try_start.
  */
 class Thread {
+#ifdef _WIN32
+    // A HANDLE and a thread id.
+    using Handle = std::uintptr_t;
+    using NativeId = std::uint32_t;
+#else
+    using Handle = pthread_t;
+    using NativeId = pthread_t;
+#endif
+
    public:
     /// Names a thread for comparison, as std::thread::id does.
     class Id {
@@ -41,8 +53,8 @@ class Thread {
 
        private:
         friend class Thread;
-        explicit Id(pthread_t handle) noexcept : handle_(handle), set_(true) {}
-        pthread_t handle_{};
+        explicit Id(NativeId id) noexcept : id_(id), set_(true) {}
+        NativeId id_{};
         bool set_{false};
     };
 
@@ -51,7 +63,8 @@ class Thread {
     /// Runs `fn()` on a new thread. A non-empty `name` is the name a debugger
     /// and `top -H` show, cut to 15 bytes on Linux. A non-zero `stack_size` in
     /// bytes is rounded up to the page size and the system minimum, and zero
-    /// keeps the system default (512 KiB on macOS, often 8 MiB on Linux).
+    /// keeps the default (512 KiB on macOS, often 8 MiB on Linux, 8 MiB on
+    /// Windows).
     template <class Fn>
         requires std::is_invocable_v<std::decay_t<Fn>&>
     explicit Thread(Fn&& fn, StringView name = {}, std::size_t stack_size = 0) {
@@ -98,8 +111,8 @@ class Thread {
     /// before the process does.
     void detach() noexcept;
 
-    Id id() const noexcept { return joinable_ ? Id(handle_) : Id(); }
-    static Id current_id() noexcept { return Id(pthread_self()); }
+    Id id() const noexcept;
+    static Id current_id() noexcept;
     /// Hardware threads the machine reports, 0 when it cannot tell.
     static unsigned hardware_concurrency() noexcept;
 
@@ -129,12 +142,22 @@ class Thread {
         }
     };
 
+    // Runs a Trampoline and frees it.
+    static void run_start(void* raw) noexcept;
+#ifdef _WIN32
+    static unsigned __stdcall entry(void* raw);
+#else
+    static void* entry(void* raw);
+#endif
+
     static void set_current_name(StringView name) noexcept;
     static Error make_error(int rc);
     void launch(void (*run)(void*), void* arg, std::size_t stack_size);
     int create(void (*run)(void*), void* arg, std::size_t stack_size) noexcept;
+    // Starts entry(raw) and stores the handle, or gives an errno value.
+    int create_native(void* raw, std::size_t stack_size) noexcept;
 
-    pthread_t handle_{};
+    Handle handle_{};
     bool joinable_{false};
 };
 

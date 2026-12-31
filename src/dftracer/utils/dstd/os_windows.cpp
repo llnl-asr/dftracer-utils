@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
+#include <dftracer/utils/dstd/os_windows.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#include <winternl.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <utility>
+
+namespace dftracer::utils::dstd::internal {
+
+namespace {
+
+constexpr std::size_t PREFIX_FROM = 240;  // a new folder needs room for a file
+
+/// The handle behind a descriptor of the C runtime, or INVALID_HANDLE_VALUE for
+/// one that is not open, for which the runtime ends the process.
+HANDLE handle_of(int fd) noexcept {
+    if (fd < 0) return INVALID_HANDLE_VALUE;
+    const auto before = ::_set_thread_local_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned,
+           std::uintptr_t) {});
+    const std::intptr_t handle = ::_get_osfhandle(fd);
+    (void)::_set_thread_local_invalid_parameter_handler(before);
+    return reinterpret_cast<HANDLE>(handle);
+}
+
+bool is_separator(wchar_t c) noexcept { return c == L'\\' || c == L'/'; }
+
+/// A name that NtCreateFile takes: only it knows no '/' and no ".", and an
+/// empty name is the directory itself.
+DWORD widen_relative(StringView name, Vector<wchar_t>& out) {
+    if (name.empty()) return ERROR_FILE_NOT_FOUND;
+    if (name == ".") name = {};
+    const DWORD error = widen(name, out);
+    if (error == 0) std::replace(out.begin(), out.end(), L'/', L'\\');
+    return error;
+}
+
+/// The file system does not know the flags of a newer call.
+bool is_unknown_call(DWORD error) noexcept {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_FUNCTION;
+}
+
+using SetInformation = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                        ULONG);
+
+// No header of the SDK declares it.
+SetInformation set_information() noexcept {
+    static const auto call = reinterpret_cast<SetInformation>(
+        reinterpret_cast<void*>(::GetProcAddress(
+            ::GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile")));
+    return call;
+}
+
+fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept {
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        (reparse_tag == IO_REPARSE_TAG_SYMLINK ||
+         reparse_tag == IO_REPARSE_TAG_MOUNT_POINT))
+        return fs::FileKind::Symlink;
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+               ? fs::FileKind::Directory
+               : fs::FileKind::File;
+}
+
+/// The mode bits a Unix program expects: Windows keeps only "read only".
+std::uint32_t mode_of(fs::FileKind kind, DWORD attributes) noexcept {
+    constexpr std::uint32_t LINK_TYPE = 0120000;
+    if (kind == fs::FileKind::Directory) return _S_IFDIR | 0755;
+    if (kind == fs::FileKind::Symlink) return LINK_TYPE | 0777;
+    return _S_IFREG |
+           ((attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444 : 0644);
+}
+
+std::uint64_t join(DWORD high, DWORD low) noexcept {
+    return static_cast<std::uint64_t>(high) << 32 | low;
+}
+
+/// 1970 in steps of 100 ns since 1601.
+constexpr std::uint64_t UNIX_EPOCH = 116444736000000000ULL;
+
+std::uint64_t unix_ns(const FILETIME& time) noexcept {
+    const std::uint64_t steps = join(time.dwHighDateTime, time.dwLowDateTime);
+    return steps > UNIX_EPOCH ? (steps - UNIX_EPOCH) * 100 : 0;
+}
+
+}  // namespace
+
+DWORD widen(StringView text, Vector<wchar_t>& out) {
+    if (text.find('\0') != StringView::npos) return ERROR_INVALID_PARAMETER;
+    if (text.size() > INT_MAX) return ERROR_FILENAME_EXCED_RANGE;
+    // UTF-16 never has more units than UTF-8 has bytes.
+    out.resize(text.size() + 1);
+    if (text.empty()) {
+        out[0] = L'\0';
+        return 0;
+    }
+    const int size =
+        ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                              static_cast<int>(text.size()), out.data(),
+                              static_cast<int>(out.size()));
+    if (size == 0) return ::GetLastError();
+    out[static_cast<std::size_t>(size)] = L'\0';
+    out.resize(static_cast<std::size_t>(size) + 1);
+    return 0;
+}
+
+int errno_from_windows(DWORD error) noexcept {
+    switch (error) {
+        case 0:
+            return 0;
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_INVALID_DRIVE:
+        case ERROR_INVALID_NAME:
+        case ERROR_BAD_PATHNAME:
+        case ERROR_BAD_NETPATH:
+        case ERROR_BAD_NET_NAME:
+        case ERROR_DELETE_PENDING:
+            return ENOENT;
+        case ERROR_ACCESS_DENIED:
+            return EACCES;
+        case ERROR_PRIVILEGE_NOT_HELD:
+            return EPERM;
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_LOCK_VIOLATION:
+        case ERROR_USER_MAPPED_FILE:
+        case ERROR_BUSY:
+            return EBUSY;
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS:
+            return EEXIST;
+        case ERROR_DIR_NOT_EMPTY:
+            return ENOTEMPTY;
+        case ERROR_DIRECTORY:
+            return ENOTDIR;
+        case ERROR_DIRECTORY_NOT_SUPPORTED:
+            return EISDIR;
+        case ERROR_CANT_RESOLVE_FILENAME:
+            return ELOOP;
+        case ERROR_FILENAME_EXCED_RANGE:
+            return ENAMETOOLONG;
+        case ERROR_NOT_SAME_DEVICE:
+            return EXDEV;
+        case ERROR_WRITE_PROTECT:
+            return EROFS;
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL:
+        case ERROR_DISK_QUOTA_EXCEEDED:
+            return ENOSPC;
+        case ERROR_FILE_TOO_LARGE:
+            return EFBIG;
+        case ERROR_TOO_MANY_OPEN_FILES:
+            return EMFILE;
+        case ERROR_NOT_ENOUGH_MEMORY:
+        case ERROR_OUTOFMEMORY:
+        case ERROR_NO_SYSTEM_RESOURCES:
+        case ERROR_COMMITMENT_LIMIT:
+        case ERROR_NOT_ENOUGH_QUOTA:
+            return ENOMEM;
+        case ERROR_INVALID_PARAMETER:
+        case ERROR_NEGATIVE_SEEK:
+        case ERROR_NO_UNICODE_TRANSLATION:
+            return EINVAL;
+        case ERROR_NOT_SUPPORTED:
+        case ERROR_INVALID_FUNCTION:
+        case ERROR_CALL_NOT_IMPLEMENTED:
+            return ENOTSUP;
+        case ERROR_INVALID_HANDLE:
+            return EBADF;
+        case ERROR_BROKEN_PIPE:
+        case ERROR_NO_DATA:
+            return EPIPE;
+        case ERROR_OPERATION_ABORTED:
+            return ECANCELED;
+        case ERROR_SEM_TIMEOUT:
+        case WAIT_TIMEOUT:
+            return ETIMEDOUT;
+        default:
+            return EIO;
+    }
+}
+
+Error windows_error(DWORD error, StringView first, StringView second) {
+    const int number = errno_from_windows(error);
+    const String text = make_message(
+        first, second, fmt<"{} (Windows error {})">(errno_text(number), error));
+    // The C runtime has no errno for these, or shares one with other errors.
+    switch (error) {
+        case ERROR_DISK_QUOTA_EXCEEDED:
+            return Error(OsError::QuotaReached, text);
+        case ERROR_OPERATION_ABORTED:
+            return Error(Condition::Cancelled, text);
+        case ERROR_SEM_TIMEOUT:
+        case WAIT_TIMEOUT:
+            return Error(Condition::Timeout, text);
+        default:
+            return error_with_text(number, text);
+    }
+}
+
+Expected<fs::FileStat, Error> stat_handle(HANDLE handle, StringView name) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!::GetFileInformationByHandle(handle, &info))
+        return Unexpected(windows_error(::GetLastError(), name));
+    DWORD tag = 0;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        FILE_ATTRIBUTE_TAG_INFO found;
+        if (!::GetFileInformationByHandleEx(handle, FileAttributeTagInfo,
+                                            &found, sizeof(found)))
+            return Unexpected(windows_error(::GetLastError(), name));
+        tag = found.ReparseTag;
+    }
+    fs::FileStat out;
+    out.size = join(info.nFileSizeHigh, info.nFileSizeLow);
+    out.mtime_ns = unix_ns(info.ftLastWriteTime);
+    out.dev = info.dwVolumeSerialNumber;
+    out.ino = join(info.nFileIndexHigh, info.nFileIndexLow);
+    out.kind = kind_of(info.dwFileAttributes, tag);
+    out.mode = mode_of(out.kind, info.dwFileAttributes);
+    return out;
+}
+
+DWORD set_mtime(HANDLE handle, std::uint64_t ns) noexcept {
+    const std::uint64_t steps = ns / 100 + UNIX_EPOCH;
+    const FILETIME time{static_cast<DWORD>(steps),
+                        static_cast<DWORD>(steps >> 32)};
+    return ::SetFileTime(handle, nullptr, nullptr, &time) ? 0
+                                                          : ::GetLastError();
+}
+
+String narrow(const wchar_t* text, std::size_t size) {
+    String out;
+    // UTF-8 has at most three bytes for each unit of UTF-16.
+    out.resize(size * 3);
+    const int bytes =
+        size == 0 ? 0
+                  : ::WideCharToMultiByte(
+                        CP_UTF8, 0, text, static_cast<int>(size), out.data(),
+                        static_cast<int>(out.size()), nullptr, nullptr);
+    out.resize(static_cast<std::size_t>(bytes));
+    return out;
+}
+
+WidePath::WidePath(StringView path) {
+    if (path.find('\0') != StringView::npos) {
+        error_ = ERROR_INVALID_PARAMETER;
+    } else if (path.size() < std::size(stack_)) {
+        const int size = path.empty()
+                             ? 0
+                             : ::MultiByteToWideChar(
+                                   CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                   static_cast<int>(path.size()), stack_,
+                                   static_cast<int>(std::size(stack_)));
+        if (size == 0 && !path.empty()) error_ = ::GetLastError();
+        size_ = static_cast<std::size_t>(size);
+    } else {
+        error_ = widen(path, heap_);
+        size_ = heap_.size() - 1;
+    }
+    if (error_ != 0) {
+        heap_.clear();
+        size_ = 0;
+    }
+    if (heap_.empty()) stack_[size_] = L'\0';
+    if (size_ >= PREFIX_FROM) add_long_prefix();
+}
+
+void WidePath::add_long_prefix() {
+    const StringView prefix("\\\\?\\");
+    const wchar_t* path = c_str();
+    const auto starts_with = [&](StringView text) {
+        return std::equal(text.begin(), text.end(), path);
+    };
+    if (starts_with(prefix) || starts_with("\\\\.\\")) return;
+    // The prefix turns off what makes a path absolute and drops "..", so that
+    // comes first.
+    const StringView network("\\\\?\\UNC");
+    Vector<wchar_t> full;
+    DWORD room = 0;
+    DWORD size = ::GetFullPathNameW(path, 0, nullptr, nullptr);
+    // The current directory can become longer between two calls.
+    while (size >= room && size != 0) {
+        room = size;
+        full.resize(network.size() + room);
+        size = ::GetFullPathNameW(path, room, full.data() + network.size(),
+                                  nullptr);
+    }
+    if (size == 0) {
+        error_ = ::GetLastError();
+        return;
+    }
+    // A network path keeps one of its two leading separators.
+    const auto first = full.begin() + network.size();
+    const bool is_network = is_separator(first[0]) && is_separator(first[1]);
+    const StringView added = is_network ? network : prefix;
+    const auto begin = first + (is_network ? 1 : 0) - added.size();
+    std::copy(added.begin(), added.end(), begin);
+    full.erase(full.begin(), begin);
+    size_ = added.size() + size - (is_network ? 1 : 0);
+    heap_ = std::move(full);
+}
+
+DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
+                    HANDLE& out, bool* is_new) {
+    Vector<wchar_t> wide;
+    const DWORD error = widen_relative(name, wide);
+    if (error != 0) return error;
+    const std::size_t bytes = (wide.size() - 1) * sizeof(wchar_t);
+    if (bytes > USHRT_MAX) return ERROR_FILENAME_EXCED_RANGE;
+    UNICODE_STRING text{static_cast<USHORT>(bytes), static_cast<USHORT>(bytes),
+                        wide.data()};
+    OBJECT_ATTRIBUTES entry;
+    InitializeObjectAttributes(&entry, &text, OBJ_CASE_INSENSITIVE, root,
+                               nullptr);
+    IO_STATUS_BLOCK status;
+    const NTSTATUS result = ::NtCreateFile(
+        &out, how.access, &entry, &status, nullptr, how.attributes, SHARE_ALL,
+        how.disposition, how.options, nullptr, 0);
+    if (result < 0) return ::RtlNtStatusToDosError(result);
+    if (is_new != nullptr) *is_new = status.Information == FILE_CREATED;
+    return 0;
+}
+
+DWORD remove_open(HANDLE entry) noexcept {
+    FILE_DISPOSITION_INFO_EX at_once{
+        FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+    if (::SetFileInformationByHandle(entry, FileDispositionInfoEx, &at_once,
+                                     sizeof(at_once)))
+        return 0;
+    const DWORD error = ::GetLastError();
+    if (!is_unknown_call(error)) return error;
+    FILE_DISPOSITION_INFO when_closed{TRUE};
+    return ::SetFileInformationByHandle(entry, FileDispositionInfo,
+                                        &when_closed, sizeof(when_closed))
+               ? 0
+               : ::GetLastError();
+}
+
+DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace) {
+    Vector<wchar_t> relative;
+    const wchar_t* target = nullptr;
+    std::size_t size = 0;
+    const WidePath path(root == nullptr ? name : StringView());
+    if (root == nullptr) {
+        if (path.error() != 0) return path.error();
+        target = path.c_str();
+        size = path.size();
+    } else {
+        const DWORD error = widen_relative(name, relative);
+        if (error != 0) return error;
+        target = relative.data();
+        size = relative.size() - 1;
+    }
+    const std::size_t bytes = size * sizeof(wchar_t);
+    const std::size_t room = sizeof(FILE_RENAME_INFO) + bytes;
+    Vector<std::uint64_t> storage(room / sizeof(std::uint64_t) + 1);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    info->RootDirectory = root;
+    info->FileNameLength = static_cast<DWORD>(bytes);
+    std::memcpy(info->FileName, target, bytes);
+
+    // SetFileInformationByHandle refuses a name relative to a directory.
+    const auto set = [&](FILE_INFO_BY_HANDLE_CLASS by_path,
+                         ULONG by_root) -> DWORD {
+        if (root == nullptr)
+            return ::SetFileInformationByHandle(entry, by_path, info,
+                                                static_cast<DWORD>(room))
+                       ? 0
+                       : ::GetLastError();
+        if (set_information() == nullptr) return ERROR_CALL_NOT_IMPLEMENTED;
+        IO_STATUS_BLOCK status;
+        const NTSTATUS result = set_information()(
+            entry, &status, info, static_cast<ULONG>(room), by_root);
+        return result < 0 ? ::RtlNtStatusToDosError(result) : 0;
+    };
+    // The numbers of the driver headers.
+    constexpr DWORD IGNORE_READONLY = 0x40;
+    constexpr ULONG RENAME_INFORMATION = 10;
+    constexpr ULONG RENAME_INFORMATION_EX = 65;
+    info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | IGNORE_READONLY |
+                  (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    const DWORD error = set(FileRenameInfoEx, RENAME_INFORMATION_EX);
+    if (!is_unknown_call(error)) return error;
+    info->Flags = 0;
+    info->ReplaceIfExists = replace ? TRUE : FALSE;
+    return set(FileRenameInfo, RENAME_INFORMATION);
+}
+
+int write_all(int fd, StringView text) noexcept {
+    // _write locks the descriptor and turns each '\n' into two bytes.
+    HANDLE file = handle_of(fd);
+    // A console refuses a bigger write.
+    constexpr std::size_t MAX_WRITE_BYTES = 32 * 1024;
+    while (!text.empty()) {
+        DWORD wrote = 0;
+        const auto size =
+            static_cast<DWORD>(std::min(text.size(), MAX_WRITE_BYTES));
+        if (!::WriteFile(file, text.data(), size, &wrote, nullptr))
+            return errno_from_windows(::GetLastError());
+        if (wrote == 0) return EIO;
+        text.remove_prefix(wrote);
+    }
+    return 0;
+}
+
+// The file and the offset in it, which a debugger turns into a line. The
+// library that names functions is not safe to call from a broken process.
+void write_backtrace(int fd) noexcept {
+    constexpr DWORD FRAME_LIMIT = 62;
+    void* frames[FRAME_LIMIT];
+    const USHORT count =
+        ::RtlCaptureStackBackTrace(0, FRAME_LIMIT, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        const auto address = reinterpret_cast<std::uintptr_t>(frames[i]);
+        HMODULE module = nullptr;
+        char file[1024];
+        DWORD size = 0;
+        if (::GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<const wchar_t*>(frames[i]), &module) != 0)
+            size = ::GetModuleFileNameA(module, file, sizeof(file));
+        // The whole address says more than an offset in a file with no name.
+        if (size == 0 || size == sizeof(file)) {
+            size = 0;
+            module = nullptr;
+        }
+        char line[sizeof(file) + 32];
+        const FmtResult text = fmt_to<"{}+0x{:x}\n">(
+            line, sizeof(line), StringView(file, size),
+            address - reinterpret_cast<std::uintptr_t>(module));
+        (void)write_all(fd, StringView(line, text.size));
+    }
+}
+
+bool is_terminal(std::FILE* file) noexcept {
+    HANDLE console = handle_of(::_fileno(file));
+    DWORD mode = 0;
+    // An old console shows color codes as text until it is told not to.
+    return ::GetConsoleMode(console, &mode) &&
+           ::SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+std::tm local_time(std::time_t time) noexcept {
+    std::tm out{};
+    (void)::localtime_s(&out, &time);
+    return out;
+}
+
+void on_fork(StringView, void (*)(), void (*)(), void (*)()) noexcept {}
+
+String errno_text(int error) {
+    char buffer[256] = {};
+    if (::strerror_s(buffer, sizeof(buffer), error) != 0)
+        return String("unknown error");
+    return String(buffer);
+}
+
+}  // namespace dftracer::utils::dstd::internal

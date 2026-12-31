@@ -2,12 +2,11 @@
 #ifndef DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 #define DFTRACER_UTILS_DSTD_SHUTDOWN_SINGLETON_H
 
-#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/memory/detail/manager.h>
-#include <pthread.h>
 
 #include <mutex>
 
@@ -76,9 +75,8 @@ bool renew_registry_in_child() {
     install_shutdown_fork_hooks();
     registry_write<T>();
     const auto unlock = [] { registry_write<T>().unlock(); };
-    if (::pthread_atfork([] { registry_write<T>().lock(); }, unlock, unlock) !=
-        0)
-        fatal("registry: cannot register the fork handler");
+    internal::on_fork(
+        "registry", [] { registry_write<T>().lock(); }, unlock, unlock);
     return renew_singleton_in_child<T>();
 }
 #if defined(__clang__)

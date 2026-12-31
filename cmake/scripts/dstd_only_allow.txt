@@ -38,9 +38,9 @@ include/dftracer/utils/dstd/to_chars.h | from_chars, to_chars | implements dstd:
 include/dftracer/utils/dstd/tuple.h | tuple | defines dstd::Tuple
 include/dftracer/utils/dstd/variant.h | monostate, variant | defines dstd::Variant
 include/dftracer/utils/dstd/vector.h | vector | defines dstd::Vector
-src/dftracer/utils/dstd/thread.cpp | thread | implements dstd::Thread
 src/dftracer/utils/dstd/browser_storage.cpp | make_shared, make_unique, shared_ptr, string, unique_ptr, vector | overrides the classes of WasmFS, which take the std types
 src/dftracer/utils/dstd/rename_wasm.cpp | shared_ptr, string_view | locks the folders of WasmFS, which has the std types
+src/dftracer/utils/dstd/thread_posix.cpp | thread | implements dstd::Thread
 
 # Tests that compare dstd with its std twin or with an independent oracle.
 tests/dstd/test_containers.cpp | deque, map, set, string, string_view, vector | test name and size check against the std twin

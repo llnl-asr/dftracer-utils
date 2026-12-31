@@ -1,36 +1,36 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
-#include <cstdio>
 #include <cstdlib>
-
-#if __has_include(<execinfo.h>)
-#include <execinfo.h>
-#include <unistd.h>
-#define DFTRACER_UTILS_DSTD_HAS_BACKTRACE 1
-#endif
+#include <cstring>
 
 namespace dftracer::utils::dstd {
 
-namespace {
-constexpr int FRAME_LIMIT = 64;
-}  // namespace
-
 void fatal(StringView what, StringView detail) noexcept {
     const int fd = memory::detail::fatal_fd();
-    const int what_size = static_cast<int>(what.size());
-    if (!detail.empty()) {
-        ::dprintf(fd, "dftracer-utils fatal: %.*s: %.*s\n", what_size,
-                  what.data(), static_cast<int>(detail.size()), detail.data());
-    } else {
-        ::dprintf(fd, "dftracer-utils fatal: %.*s\n", what_size, what.data());
+    // One write, so two threads do not mix their lines. A text that does not
+    // fit goes out in parts.
+    char line[4096];
+    std::size_t size = 0;
+    for (const StringView part :
+         {StringView("dftracer-utils fatal: "), what,
+          StringView(detail.empty() ? "" : ": "), detail, StringView("\n")}) {
+        if (part.empty()) continue;
+        if (part.size() > sizeof(line) - size) {
+            (void)internal::write_all(fd, StringView(line, size));
+            size = 0;
+        }
+        if (part.size() > sizeof(line)) {
+            (void)internal::write_all(fd, part);
+            continue;
+        }
+        std::memcpy(line + size, part.data(), part.size());
+        size += part.size();
     }
-#ifdef DFTRACER_UTILS_DSTD_HAS_BACKTRACE
-    void* frames[FRAME_LIMIT];
-    const int count = ::backtrace(frames, FRAME_LIMIT);
-    ::backtrace_symbols_fd(frames, count, fd);
-#endif
+    (void)internal::write_all(fd, StringView(line, size));
+    internal::write_backtrace(fd);
     std::abort();
 }
 

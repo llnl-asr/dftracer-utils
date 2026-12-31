@@ -2,40 +2,8 @@
 #ifndef DFTRACER_UTILS_COMMON_PLATFORM_COMPAT_H
 #define DFTRACER_UTILS_COMMON_PLATFORM_COMPAT_H
 
-// Cross-platform compatibility definitions
-
-#ifdef _WIN32
-// Windows specific includes and definitions
-#include <fcntl.h>
-#include <io.h>
-
-// Map POSIX functions to Windows equivalents
-#define fseeko _fseeki64
-#define ftello _ftelli64
-#define popen _popen
-#define pclose _pclose
-#define fileno _fileno
-#define stat _stat64
-
-// For large file support on Windows
-#ifndef _FILE_OFFSET_BITS
-#define _FILE_OFFSET_BITS 64
-#endif
-
-#else
-// POSIX systems (Linux, macOS, etc.)
-#include <unistd.h>
-
-// Enable large file support on 32-bit systems
-#ifndef _FILE_OFFSET_BITS
-#define _FILE_OFFSET_BITS 64
-#endif
-
-// Ensure we have the large file variants
-#ifndef _LARGEFILE64_SOURCE
-#define _LARGEFILE64_SOURCE
-#endif
-
+#ifdef _MSC_VER
+#include <intrin.h>
 #endif
 
 // Memory alignment constants for optimal performance.
@@ -117,7 +85,11 @@ std::size_t available_parallelism() noexcept;
 }  // namespace dftracer::utils::common
 
 // Marks a point the program never reaches, so the optimizer may drop the path.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define DFTRACER_UTILS_UNREACHABLE() __assume(0)
+#else
 #define DFTRACER_UTILS_UNREACHABLE() __builtin_unreachable()
+#endif
 
 // ThreadSanitizer annotations for custom synchronization primitives.
 #if defined(__SANITIZE_THREAD__)
@@ -153,7 +125,9 @@ extern "C" void __tsan_release(void *);
 #endif
 
 /// Tells the CPU that this thread spins, so a contended cache line settles.
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_M_X64)
+#define DFTRACER_UTILS_CPU_PAUSE() _mm_pause()
+#elif defined(__x86_64__) || defined(__i386__)
 #define DFTRACER_UTILS_CPU_PAUSE() __builtin_ia32_pause()
 #elif defined(__aarch64__)
 #define DFTRACER_UTILS_CPU_PAUSE() __asm__ __volatile__("yield")
@@ -167,7 +141,8 @@ extern "C" void __tsan_release(void *);
 #define DFTRACER_UTILS_CALLER_FILE() __builtin_FILE()
 #define DFTRACER_UTILS_CALLER_LINE() __builtin_LINE()
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(_M_X64) || \
+    (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
 #define DFTRACER_UTILS_HAS_CPUID 1
 #else
 #define DFTRACER_UTILS_HAS_CPUID 0
@@ -179,7 +154,14 @@ namespace dftracer::utils::common {
 /// `regs` untouched, on a CPU that is not x86-64 or when `leaf` is above the
 /// highest leaf the CPU supports.
 inline bool cpuid_leaf(std::uint32_t leaf, std::uint32_t (&regs)[4]) {
-#if DFTRACER_UTILS_HAS_CPUID
+#if defined(_M_X64)
+    int found[4];
+    __cpuid(found, 0);
+    if (leaf > static_cast<std::uint32_t>(found[0])) return false;
+    __cpuidex(found, static_cast<int>(leaf), 0);
+    for (int i = 0; i < 4; ++i) regs[i] = static_cast<std::uint32_t>(found[i]);
+    return true;
+#elif DFTRACER_UTILS_HAS_CPUID
     std::uint32_t eax, ebx, ecx, edx;
     __asm__ volatile("cpuid"
                      : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)

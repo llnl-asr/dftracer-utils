@@ -17,6 +17,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -27,7 +28,6 @@
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/internal/utils.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -157,7 +157,7 @@ void render_comparison_output(const ComparisonOutput& output,
         TreeTableFormatter formatter;
         std::printf("%s\n", formatter.render_json(output).c_str());
     } else {
-        bool is_tty = isatty(fileno(stdout));
+        bool is_tty = dstd::internal::is_terminal(stdout);
         FormatterOptions fmt_opts;
         fmt_opts.use_color = is_tty && !config.no_color;
         fmt_opts.use_unicode = is_tty;

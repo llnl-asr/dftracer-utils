@@ -2,10 +2,8 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
@@ -19,9 +17,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
-#include <cstdio>
 #include <limits>
 
 namespace dftracer::utils::trace {
@@ -30,24 +26,13 @@ namespace {
 
 constexpr std::size_t INITIAL_TAIL = 1u << 20;  // 1 MiB
 
-std::int64_t file_size(std::FILE* f) {
-    if (fseeko(f, 0, SEEK_END) != 0) return -1;
-    return static_cast<std::int64_t>(ftello(f));
-}
-
-std::size_t read_at(std::FILE* f, std::int64_t offset, void* dst,
-                    std::size_t n) {
-    if (fseeko(f, static_cast<off_t>(offset), SEEK_SET) != 0) return 0;
-    return std::fread(dst, 1, n, f);
-}
-
 // The last 4 bytes are the final member's uncompressed size; a backward scan
 // for the gzip magic finds its start, validated by decompressing to exactly
 // that size. Window grows until the member fits or the whole file is scanned.
-bool decompress_last_member(std::FILE* in, std::int64_t fsize,
+bool decompress_last_member(const dstd::File& in, std::uint64_t fsize,
                             dstd::Vector<std::uint8_t>& out) {
-    unsigned char isz[4];
-    if (read_at(in, fsize - 4, isz, 4) != 4) return false;
+    std::uint8_t isz[4];
+    if (!in.read_exact_at(fsize - 4, isz)) return false;
     const std::uint32_t isize = static_cast<std::uint32_t>(isz[0]) |
                                 (static_cast<std::uint32_t>(isz[1]) << 8) |
                                 (static_cast<std::uint32_t>(isz[2]) << 16) |
@@ -56,11 +41,9 @@ bool decompress_last_member(std::FILE* in, std::int64_t fsize,
     fileio::compress::GzipMemberDecompressor dec;
     for (std::size_t window = INITIAL_TAIL;; window *= 4) {
         const std::size_t winlen =
-            std::min<std::size_t>(window, static_cast<std::size_t>(fsize));
-        dstd::Vector<unsigned char> buf(winlen);
-        if (read_at(in, fsize - static_cast<std::int64_t>(winlen), buf.data(),
-                    winlen) != winlen)
-            return false;
+            static_cast<std::size_t>(std::min<std::uint64_t>(window, fsize));
+        dstd::Vector<std::uint8_t> buf(winlen);
+        if (!in.read_exact_at(fsize - winlen, buf)) return false;
 
         for (std::size_t i = winlen >= 3 ? winlen - 3 : 0;; --i) {
             if (buf[i] == 0x1f && buf[i + 1] == 0x8b && buf[i + 2] == 0x08) {
@@ -73,18 +56,8 @@ bool decompress_last_member(std::FILE* in, std::int64_t fsize,
             }
             if (i == 0) break;
         }
-        if (winlen >= static_cast<std::size_t>(fsize)) return false;
+        if (winlen >= fsize) return false;
     }
-}
-
-// Null for a file that does not open; no descriptor or memory left is an error.
-dstd::Result<dstd::ScopedFile> open_trace(dstd::CStringView path) {
-    dstd::ScopedFile in(std::fopen(path.c_str(), "rb"));
-    if (!in) {
-        const auto error = dstd::internal::errno_error(errno, path);
-        if (dstd::is_out_of_resources(error)) return error;
-    }
-    return in;
 }
 
 // The views of `ev` hold until the next call on this thread.
@@ -135,15 +108,17 @@ dstd::Optional<TraceConfig> parse_end_event(dstd::StringView line) {
 dstd::Result<dstd::Vector<TraceConfig>> read_trace_config(
     dstd::CStringView trace_path) {
     dstd::Vector<TraceConfig> out;
-    const auto opened = open_trace(trace_path);
-    if (!opened) return opened.error();
-    const dstd::ScopedFile& in = *opened;
-    if (!in) return out;
-    const std::int64_t fsize = file_size(in.get());
-    if (fsize < 18) return out;  // smaller than an empty gzip member
+    const auto in = dstd::File::open(trace_path, {});
+    if (!in) {
+        if (dstd::is_out_of_resources(in.error())) return in.error();
+        return out;
+    }
+    const auto fsize = in->size();
+    // Smaller than an empty gzip member.
+    if (!fsize || *fsize < 18) return out;
 
     dstd::Vector<std::uint8_t> uc;
-    if (!decompress_last_member(in.get(), fsize, uc)) return out;
+    if (!decompress_last_member(*in, *fsize, uc)) return out;
 
     std::size_t pos = 0;
     while (pos < uc.size()) {

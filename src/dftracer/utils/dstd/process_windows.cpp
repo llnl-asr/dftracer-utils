@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/os_windows.h>
+#include <dftracer/utils/dstd/process.h>
+#include <dftracer/utils/dstd/process_internal.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cwchar>
+#include <utility>
+
+namespace dftracer::utils::dstd {
+
+bool process_is_alive(std::uint64_t pid) noexcept {
+    if (pid == 0 || pid > UINT32_MAX) return false;
+    HANDLE process = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) return ::GetLastError() == ERROR_ACCESS_DENIED;
+    // The id stays taken while anyone holds the process open.
+    const bool ended = ::WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+    (void)::CloseHandle(process);
+    return !ended;
+}
+
+namespace internal {
+
+namespace {
+
+/// Closes a handle that is no file.
+class ScopedHandle {
+   public:
+    ScopedHandle() = default;
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+    ~ScopedHandle() { reset(); }
+
+    void reset() noexcept {
+        if (handle_ != nullptr) (void)::CloseHandle(handle_);
+        handle_ = nullptr;
+    }
+    HANDLE* out() noexcept { return &handle_; }
+    HANDLE get() const noexcept { return handle_; }
+
+   private:
+    HANDLE handle_ = nullptr;
+};
+
+/// Appends @p arg so that the C runtime of the program reads it back as it is:
+/// a backslash is itself, except before a quote.
+void append_quoted(String& line, StringView arg) {
+    if (!line.empty()) line.push_back(' ');
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == StringView::npos) {
+        line.append(arg);
+        return;
+    }
+    line.push_back('"');
+    std::size_t backslashes = 0;
+    for (const char c : arg) {
+        if (c == '"') line.append(backslashes + 1, '\\');
+        backslashes = c == '\\' ? backslashes + 1 : 0;
+        line.push_back(c);
+    }
+    line.append(backslashes, '\\');
+    line.push_back('"');
+}
+
+/// The name in "NAME=value". The name of a drive's folder starts with a '='.
+Span<const wchar_t> name_of(Span<const wchar_t> entry) noexcept {
+    const auto equals = std::find(entry.begin() + 1, entry.end(), L'=');
+    return entry.subspan(0, static_cast<std::size_t>(equals - entry.begin()));
+}
+
+/// Compares two names without regard to case, as the system does. Gives one of
+/// the CSTR_ results.
+int compare_names(Span<const wchar_t> a, Span<const wchar_t> b) noexcept {
+    const auto first = name_of(a);
+    const auto second = name_of(b);
+    return ::CompareStringOrdinal(first.data(), static_cast<int>(first.size()),
+                                  second.data(),
+                                  static_cast<int>(second.size()), TRUE);
+}
+
+/// The variables of this process with @p changes, as one block for
+/// CreateProcessW, which wants it sorted. Returns 0 or a GetLastError code.
+DWORD environment_with(Span<const EnvVar> changes, Vector<wchar_t>& out) {
+    Vector<Vector<wchar_t>> changed(changes.size());
+    Vector<Span<const wchar_t>> entries;
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const DWORD error =
+            widen(fmt<"{}={}">(changes[i].name, changes[i].value), changed[i]);
+        if (error != 0) return error;
+        entries.push_back(changed[i]);
+    }
+    wchar_t* const block = ::GetEnvironmentStringsW();
+    if (block == nullptr) return ::GetLastError();
+    for (const wchar_t* entry = block; *entry != L'\0';) {
+        const std::size_t size = std::wcslen(entry) + 1;
+        const Span<const wchar_t> own(entry, size);
+        if (std::none_of(changed.begin(), changed.end(),
+                         [&](const auto& change) {
+                             return compare_names(own, change) == CSTR_EQUAL;
+                         }))
+            entries.push_back(own);
+        entry += size;
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return compare_names(a, b) == CSTR_LESS_THAN;
+    });
+    for (const auto& entry : entries)
+        out.insert(out.end(), entry.begin(), entry.end());
+    (void)::FreeEnvironmentStringsW(block);
+    out.push_back(L'\0');
+    return 0;
+}
+
+/// Starts the program with @p output as its standard output and error, and
+/// with no other handle of this process. Returns 0 or a GetLastError code.
+DWORD start(const WidePath& path, wchar_t* line, wchar_t* environment,
+            HANDLE output, PROCESS_INFORMATION& started) {
+    SIZE_T room = 0;
+    (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &room);
+    Vector<std::uint64_t> storage(room / sizeof(std::uint64_t) + 1);
+    STARTUPINFOEXW setup{};
+    setup.StartupInfo.cb = sizeof(setup);
+    setup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    setup.StartupInfo.hStdOutput = output;
+    setup.StartupInfo.hStdError = output;
+    setup.lpAttributeList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!::InitializeProcThreadAttributeList(setup.lpAttributeList, 1, 0,
+                                             &room))
+        return ::GetLastError();
+    DWORD error = 0;
+    if (!::UpdateProcThreadAttribute(setup.lpAttributeList, 0,
+                                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &output,
+                                     sizeof(output), nullptr, nullptr) ||
+        !::CreateProcessW(
+            path.c_str(), line, nullptr, nullptr, TRUE,
+            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment, nullptr, &setup.StartupInfo, &started))
+        error = ::GetLastError();
+    ::DeleteProcThreadAttributeList(setup.lpAttributeList);
+    return error;
+}
+
+/// Appends all that comes out of @p pipe. Returns 0 or a GetLastError code.
+DWORD read_pipe(HANDLE pipe, String& out) {
+    char chunk[64 * 1024];
+    for (;;) {
+        DWORD got = 0;
+        if (!::ReadFile(pipe, chunk, sizeof(chunk), &got, nullptr)) {
+            const DWORD error = ::GetLastError();
+            return error == ERROR_BROKEN_PIPE ? 0 : error;
+        }
+        out.append(chunk, got);
+    }
+}
+
+}  // namespace
+
+std::uint64_t process_id() noexcept { return ::GetCurrentProcessId(); }
+
+Result<ProgramResult> run_program(CStringView path,
+                                  Span<const CStringView> args,
+                                  Span<const EnvVar> env) {
+    String text;
+    append_quoted(text, path);
+    for (const CStringView arg : args) append_quoted(text, arg);
+    const WidePath program(path);
+    Vector<wchar_t> line;
+    Vector<wchar_t> environment;
+    DWORD error = program.error();
+    if (error == 0) error = widen(text, line);
+    if (error == 0 && !env.empty()) error = environment_with(env, environment);
+    if (error != 0) return windows_error(error, path);
+
+    ScopedHandle read;
+    ScopedHandle write;
+    SECURITY_ATTRIBUTES inherited{sizeof(inherited), nullptr, TRUE};
+    if (!::CreatePipe(read.out(), write.out(), &inherited, 0) ||
+        !::SetHandleInformation(read.get(), HANDLE_FLAG_INHERIT, 0))
+        return windows_error(::GetLastError(), "cannot make a pipe");
+    PROCESS_INFORMATION started{};
+    error = start(program, line.data(),
+                  environment.empty() ? nullptr : environment.data(),
+                  write.get(), started);
+    if (error != 0) return windows_error(error, path);
+    (void)::CloseHandle(started.hThread);
+    ScopedHandle process;
+    *process.out() = started.hProcess;
+    write.reset();
+
+    ProgramResult result{};
+    error = read_pipe(read.get(), result.output);
+    // A program that still writes after a failed read must not wait for ever.
+    read.reset();
+    (void)::WaitForSingleObject(process.get(), INFINITE);
+    DWORD code = 0;
+    if (!::GetExitCodeProcess(process.get(), &code) && error == 0)
+        error = ::GetLastError();
+    if (error != 0) return windows_error(error, path);
+    // A process that dies of a fault ends with the status of the fault, whose
+    // two high bits are set.
+    constexpr DWORD FAULT_BITS = 0xC0000000;
+    result.end = (code & FAULT_BITS) == FAULT_BITS ? ProgramEnd::Killed
+                                                   : ProgramEnd::Exited;
+    result.code = static_cast<int>(code);
+    return result;
+}
+
+}  // namespace internal
+
+}  // namespace dftracer::utils::dstd

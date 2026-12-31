@@ -6,8 +6,8 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
@@ -74,7 +74,7 @@ bool resolve_color(ColorMode mode, std::FILE* sink) {
     if (Env::get<dstd::StringView>("FORCE_COLOR") ||
         Env::get<dstd::StringView>("CLICOLOR_FORCE"))
         return true;
-    if (!isatty(fileno(sink))) return false;
+    if (!dstd::internal::is_terminal(sink)) return false;
     const auto term = Env::get<dstd::StringView>("TERM");
     if (term && *term == "dumb") return false;
     return true;
@@ -88,9 +88,8 @@ dstd::StringView base_name(dstd::StringView path) {
 dstd::StringView make_timestamp(char* out, std::size_t n) {
     const std::uint64_t now_ns = dstd::system_now_ns();
     const auto ms = (now_ns / 1000000ULL) % 1000ULL;
-    const std::time_t t = static_cast<std::time_t>(now_ns / 1000000000ULL);
-    std::tm tm;
-    localtime_r(&t, &tm);
+    const std::tm tm = dstd::internal::local_time(
+        static_cast<std::time_t>(now_ns / 1000000000ULL));
     const dstd::FmtResult r =
         dstd::fmt_to<"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}">(
             out, n, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,

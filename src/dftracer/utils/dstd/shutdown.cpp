@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
-#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -51,10 +51,8 @@ void unlock_after_fork() noexcept { table().mutex.unlock(); }
 void install_shutdown_fork_hooks() noexcept {
     [[maybe_unused]] static const bool installed = [] {
         memory::detail::install_fork_hooks();
-        if (::pthread_atfork(lock_for_fork, unlock_after_fork,
-                             unlock_after_fork) != 0) {
-            fatal("shutdown: cannot register at fork");
-        }
+        internal::on_fork("shutdown", lock_for_fork, unlock_after_fork,
+                          unlock_after_fork);
         return true;
     }();
 }

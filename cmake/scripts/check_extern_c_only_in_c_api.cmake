@@ -9,6 +9,8 @@
 #   - include/dftracer/utils/dstd/vendor/: vendored upstream headers.
 #   - include/dftracer/utils/common/platform_compat.h: the TSan runtime hooks,
 #     which are C symbols of the sanitizer.
+#   - include/dftracer/utils/dstd/clock.h: one Windows clock, so that the header
+#     does not bring in windows.h.
 # Comments are not checked.
 #
 # Usage: cmake -DSOURCE_DIR=<repo root> -P check_extern_c_only_in_c_api.cmake
@@ -24,7 +26,8 @@ set(_allowed_prefixes
     include/dftracer/utils/plugins/ src/dftracer/utils/plugins/
     src/dftracer/utils/cli/plugin_templates/
     include/dftracer/utils/dstd/vendor/
-    include/dftracer/utils/common/platform_compat.h)
+    include/dftracer/utils/common/platform_compat.h
+    include/dftracer/utils/dstd/clock.h)
 
 function(_check_tree root out_hits)
   set(hits "")

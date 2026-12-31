@@ -41,6 +41,7 @@ dataframe/test_op_peak_memory: each op stays within its bound at a small budget
 dataframe/test_query_run: a fork at the first use of the queries leaves a child that works
 dataframe/test_query_run: a forked child has queries of its own beside a wait of its parent
 dataframe/test_spill_full_disk: a forked child leaves the run files of its parent
+dstd/test_fatal: *
 dstd/test_fs: weakly_canonical ends when the current directory is gone
 dstd/test_process: process_is_alive tells a running process from a gone one
 dstd/test_run_program: *

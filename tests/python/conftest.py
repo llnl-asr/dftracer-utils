@@ -127,3 +127,8 @@ def pytest_collection_finish():
     # A test that collects garbage would walk every collected test, too.
     gc.collect()
     gc.freeze()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish():
+    gc.unfreeze()

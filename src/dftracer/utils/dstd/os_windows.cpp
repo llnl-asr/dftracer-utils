@@ -681,6 +681,10 @@ std::tm local_time(std::time_t time) noexcept {
     return out;
 }
 
+void set_environment(CStringView name, CStringView value) noexcept {
+    (void)::_putenv_s(name.c_str(), value.c_str());
+}
+
 String errno_text(int error) {
     char buffer[256] = {};
     if (::strerror_s(buffer, sizeof(buffer), error) != 0)

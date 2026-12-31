@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -133,6 +134,10 @@ std::tm local_time(std::time_t time) noexcept {
     std::tm out{};
     ::localtime_r(&time, &out);
     return out;
+}
+
+void set_environment(CStringView name, CStringView value) noexcept {
+    (void)::setenv(name.c_str(), value.c_str(), 1);
 }
 
 String errno_text(int error) {

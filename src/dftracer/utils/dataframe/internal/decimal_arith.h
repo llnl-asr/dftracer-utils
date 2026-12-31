@@ -121,7 +121,7 @@ inline dstd::Optional<I128> mul_checked_i128(
     // Signed int128 magnitude ceiling is 2^127; the unsigned product can sit
     // right at that boundary only for the (impossible for a decimal-128
     // input) most-negative value, so a plain top-bit check is exact here.
-    if (prod.lo >> 127 != 0) return dstd::nullopt;
+    if ((prod.lo >> 127) != 0) return dstd::nullopt;
     I128 result = static_cast<I128>(prod.lo);
     if (neg) result = -result;
     if (!i128_fits_precision(result, result_precision)) return dstd::nullopt;
@@ -144,7 +144,7 @@ inline dstd::Optional<I128> muldiv_checked_i128(
     const U256 prod = umul128_256(ua, pow10_u128(shift));
     if (prod.hi != 0 || (prod.lo >> 127) != 0) return dstd::nullopt;
     const U128 quotient = prod.lo / ub;
-    if (quotient >> 127 != 0) return dstd::nullopt;
+    if ((quotient >> 127) != 0) return dstd::nullopt;
     I128 result = static_cast<I128>(quotient);
     if (neg) result = -result;
     if (!i128_fits_precision(result, result_precision)) return dstd::nullopt;

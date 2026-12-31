@@ -104,6 +104,22 @@ def test_the_environment_sets_the_most_workers(tmp_path, monkeypatch):
     assert code == 0, out
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="a file stays on one worker")
+def test_the_tests_of_one_file_run_on_every_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "3")
+    monkeypatch.delenv("DFTRACER_UTILS_TEST_WORKERS", raising=False)
+    (tmp_path / "test_one_file.py").write_text(
+        "import os, pathlib, pytest\n"
+        "@pytest.mark.parametrize('i', range(40))\n"
+        "def test_worker(i):\n"
+        "    name = os.environ['PYTEST_XDIST_WORKER']\n"
+        "    (pathlib.Path(__file__).parent / f'ran-{name}').touch()\n"
+    )
+    code, _, out = run(tmp_path, "--mixed")
+    assert code == 0, out
+    assert len([*tmp_path.glob("ran-*")]) == 3
+
+
 @pytest.mark.parametrize("bad", ["0", "-1", "many"])
 def test_a_worker_limit_that_is_no_count_is_refused(tmp_path, monkeypatch, bad):
     monkeypatch.setenv("DFTRACER_UTILS_TEST_WORKERS", bad)

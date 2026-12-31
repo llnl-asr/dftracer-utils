@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -52,7 +53,7 @@ inline bool skip_padding(GzipStreamInflater& gz, const unsigned char* in_end) {
 /// through the next members until it has read that many compressed bytes.
 /// `exceeds_cap` covers the first member only.
 inline coro::CoroTask<FirstMember> gzip_first_member(
-    int fd, std::uint64_t file_size, std::size_t cap,
+    dstd::NativeHandle fd, std::uint64_t file_size, std::size_t cap,
     std::uint64_t sample_bytes = 0) {
     FirstMember member;
     if (file_size == 0) co_return member;
@@ -79,7 +80,7 @@ inline coro::CoroTask<FirstMember> gzip_first_member(
             if (off >= file_size) break;
             const std::size_t want = static_cast<std::size_t>(
                 std::min<std::uint64_t>(in_bytes, file_size - off));
-            const ssize_t n =
+            const std::int64_t n =
                 co_await runtime::io::pread(fd, in.get(), want, off);
             if (n <= 0) break;
             off += static_cast<std::uint64_t>(n);
@@ -146,7 +147,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
             .error();
     }
     const dstd::File in_file = std::move(*opened);
-    const int in_fd = in_file.native_handle();
+    const dstd::NativeHandle in_fd = in_file.native_handle();
 
     dstd::fs::FileStat st;
     const std::int64_t stat_result = co_await runtime::io::fstat(in_fd, &st);
@@ -162,7 +163,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
                                                           in_path.str())
             .error();
     };
-    const ssize_t head = co_await runtime::io::pread(in_fd, magic, 2, 0);
+    const std::int64_t head = co_await runtime::io::pread(in_fd, magic, 2, 0);
     if (head < 0) co_return read_error();
     const bool plain = head != 2 || magic[0] != 0x1f || magic[1] != 0x8b;
 
@@ -210,7 +211,7 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
             if (off >= file_size) break;
             const std::size_t want = static_cast<std::size_t>(
                 std::min<std::uint64_t>(in.size(), file_size - off));
-            const ssize_t n =
+            const std::int64_t n =
                 co_await runtime::io::pread(in_fd, in.data(), want, off);
             if (n < 0) {
                 auto aborting = writer.abort(read_error());

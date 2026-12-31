@@ -8,18 +8,17 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/queue.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -640,10 +639,12 @@ class JoinedKeys : public Cursor {
 std::atomic<std::size_t> g_files_to_open{0};
 
 // The merges of the parent do not go on in a forked child.
-[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
-    ::pthread_atfork(nullptr, nullptr, [] {
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    dstd::internal::on_fork("sort", nullptr, nullptr, [] {
         g_files_to_open.store(0, std::memory_order_relaxed);
-    }) == 0;
+    });
+    return true;
+}();
 
 // The part of `want` files that a merge can open now. It says how many it wants
 // before it counts the free ones, so a merge that starts later sees them here
@@ -662,7 +663,8 @@ class FileClaim {
         const std::size_t others =
             g_files_to_open.fetch_add(want, std::memory_order_acq_rel);
         const std::size_t kept = others + SPARE_FILES;
-        const std::size_t free = free_files(want + kept);
+        const std::size_t free = static_cast<std::size_t>(
+            dstd::internal::free_open_files(want + kept));
         if (can_use_spare && free >= want + others + LEAST_SPARE_FILES) return;
         count_ =
             std::min(want, std::max(MIN_FILES, free > kept ? free - kept : 0));
@@ -677,16 +679,6 @@ class FileClaim {
     std::size_t count() const { return count_; }
 
    private:
-    // The files this process can still open, counted up to `enough`.
-    static std::size_t free_files(std::size_t enough) {
-        rlimit limit{};
-        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return enough;
-        std::size_t free = 0;
-        for (rlim_t fd = 0; fd < limit.rlim_cur && free < enough; ++fd)
-            if (::fcntl(static_cast<int>(fd), F_GETFD) == -1) ++free;
-        return free;
-    }
-
     std::size_t count_;
 };
 

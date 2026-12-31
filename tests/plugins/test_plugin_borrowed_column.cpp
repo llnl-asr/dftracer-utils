@@ -11,7 +11,6 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/plugins/host/plugins.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/plugin_marker.h>
 #include <unistd.h>

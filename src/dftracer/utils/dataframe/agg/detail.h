@@ -2,7 +2,6 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_AGG_DETAIL_H
 #define DFTRACER_UTILS_DATAFRAME_AGG_DETAIL_H
 
-#include <dftracer/utils/common/export.h>  // DFTRACER_UTILS_ALWAYS_INLINE
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/field_stat.h>
@@ -13,6 +12,7 @@
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udaf_states.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash/hash_combine.h>
@@ -657,7 +657,7 @@ struct AggPages {
         stride = s;
         per_page = PAGE_WORDS / s;
     }
-    __attribute__((noinline)) void grow() {
+    DFTRACER_UTILS_NOINLINE void grow() {
         pages.emplace_back(
             dstd::make_unique_for_overwrite<std::uint64_t[]>(PAGE_WORDS));
         cursor = pages.back().get();

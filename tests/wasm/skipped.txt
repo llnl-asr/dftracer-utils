@@ -44,6 +44,12 @@ dataframe/test_spill_full_disk: a forked child leaves the run files of its paren
 dstd/test_fatal: *
 dstd/test_fs: weakly_canonical ends when the current directory is gone
 dstd/test_process: process_is_alive tells a running process from a gone one
+dstd/test_file_mapping: a mapping shows the file after the file is closed
+dstd/test_file_mapping: a part of a file shows what is written to it later
+dstd/test_process_info: program_path names the file of this test
+dstd/test_process_info: the last start of the machine has one name
+dstd/test_process_info: the machine and the user have names
+dstd/test_process_info: the peak of the memory grows with what the process touches
 dstd/test_run_program: *
 dstd/test_shutdown: a child of a fork can add a hook while threads of its parent did
 memory/test_allocator: reallocate with the wrong old size aborts in a checked build

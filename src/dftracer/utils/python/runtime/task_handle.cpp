@@ -2,12 +2,12 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
-#include <pthread.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -80,7 +80,9 @@ void renew_gate_in_child() {
 // The gate is made first: a child cannot wait for a thread that makes it.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
     (void)callback_gate();
-    return ::pthread_atfork(nullptr, nullptr, renew_gate_in_child) == 0;
+    dstd::internal::on_fork("python callbacks", nullptr, nullptr,
+                            renew_gate_in_child);
+    return true;
 }();
 
 }  // namespace

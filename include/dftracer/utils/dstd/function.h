@@ -109,6 +109,12 @@ class Function<R(Args...)> {
         }
     }
 
+    template <class T>
+    static R invoke_target(void* storage, Args&&... args) {
+        return call(detail::erased_target<T>(storage),
+                    std::forward<Args>(args)...);
+    }
+
     [[noreturn]] static R invoke_empty(void*, Args&&...) {
         fatal("Function: called while empty");
     }
@@ -117,11 +123,7 @@ class Function<R(Args...)> {
                                    [](void*) noexcept {}, true};
 
     template <class T>
-    static constexpr Ops OPS{[](void* s, Args&&... args) -> R {
-                                 return call(detail::erased_target<T>(s),
-                                             std::forward<Args>(args)...);
-                             },
-                             &detail::erased_relocate<T>,
+    static constexpr Ops OPS{&invoke_target<T>, &detail::erased_relocate<T>,
                              &detail::erased_destroy<T>, false};
 
     void take(Function& other) noexcept {

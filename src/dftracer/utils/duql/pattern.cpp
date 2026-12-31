@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/big_endian.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -753,8 +754,8 @@ bool hs_allowed(const RegexCode& code, dstd::StringView s) {
 
 // A PCRE2 match that reached its work limit, again on Vectorscan for the
 // exact result when the value allows it.
-[[gnu::noinline]] MatchResult exact_after_limit(const RegexCode& rc,
-                                                dstd::StringView s) {
+DFTRACER_UTILS_NOINLINE MatchResult exact_after_limit(const RegexCode& rc,
+                                                      dstd::StringView s) {
     MatchResult r;
     if (rc.hs && hs_allowed(rc, s) && hs_match(rc, s, r)) return r;
     return MatchResult::Limit;

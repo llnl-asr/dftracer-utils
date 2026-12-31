@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -34,7 +35,7 @@ constexpr std::size_t READ_BYTES = 1u << 20;
 dstd::String read_all(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     dstd::String out;
     bool ok = false;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -52,7 +53,7 @@ dstd::String read_all(dstd::PathView path) {
 dstd::String read_members(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     const auto size = static_cast<std::uint64_t>(::lseek(fd, 0, SEEK_END));
     dstd::String out;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -173,9 +174,9 @@ TEST_SUITE("ReaderInflater") {
         TempFile f(gzip_member(text));
         auto file = dstd::File::open(f.path, {});
         REQUIRE(file);
-        const int fd = file->native_handle();
+        const dstd::NativeHandle fd = file->native_handle();
         trace::reader::internal::ReaderInflater inf;
-        off_t offset = 0;
+        std::uint64_t offset = 0;
         dftu_utils_test::ok(inf.initialize(fd, offset).get());
         dftu_utils_test::ok(inf.skip_bytes(fd, offset, text.size() + 1).get());
         unsigned char byte = 0;
@@ -193,9 +194,9 @@ TEST_SUITE("ReaderInflater") {
         TempFile f(comp);
         auto file = dstd::File::open(f.path, {});
         REQUIRE(file);
-        const int fd = file->native_handle();
+        const dstd::NativeHandle fd = file->native_handle();
         trace::reader::internal::ReaderInflater inf;
-        off_t offset = 0;
+        std::uint64_t offset = 0;
         dftu_utils_test::ok(inf.initialize(fd, offset).get());
         const auto read = [&](std::size_t n) {
             dstd::String out(n, '\0');

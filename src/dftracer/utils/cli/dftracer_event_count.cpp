@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -29,9 +30,7 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/parse_inflated.h>
 #include <dftracer/utils/trace/views/fold_event.h>
-#include <fcntl.h>
 #include <simdjson.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -200,7 +199,8 @@ class StreamCounter {
     bool path_decoder_;
 };
 
-coro::CoroTask<dstd::Result<void>> count_members(int fd, std::uint64_t size,
+coro::CoroTask<dstd::Result<void>> count_members(dstd::NativeHandle fd,
+                                                 std::uint64_t size,
                                                  StreamCounter* counter) {
     auto members =
         fileio::compress::decode_gzip_members(fd, size, INFLATE_STEP_BYTES);
@@ -215,7 +215,8 @@ coro::CoroTask<dstd::Result<void>> count_members(int fd, std::uint64_t size,
 // Whether the index build reads the open file, which gave no record as plain
 // text, as gzip. The error of the build when it refuses the file. False when a
 // format of a plugin claims it.
-coro::CoroTask<dstd::Result<bool>> check_indexable(int fd, dstd::Path path) {
+coro::CoroTask<dstd::Result<bool>> check_indexable(dstd::NativeHandle fd,
+                                                   dstd::Path path) {
     const auto loaded = plugins::host::ensure_global_plugins();
     if (!loaded) co_return loaded.error();
     const auto reader = dataframe::claim_trace_reader(path, {});
@@ -237,7 +238,7 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
     if (!file)
         co_return common::make_error<"cannot open {}">(common::ErrorCode::Io,
                                                        path.str());
-    const int fd = file->native_handle();
+    const dstd::NativeHandle fd = file->native_handle();
     dstd::fs::FileStat st;
     const std::int64_t stat_result = co_await runtime::io::fstat(fd, &st);
     if (stat_result != 0)

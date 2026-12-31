@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -153,7 +154,7 @@ coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
 /// The same over an open file. `fd` stays open and owned by the caller.
 /// `gz_path` only names the file in messages.
 coro::CoroTask<dstd::Result<GzipBuildArtifacts>> build_gzip_index_artifacts(
-    int fd, dstd::PathView gz_path, std::uint64_t ckpt_size,
+    dstd::NativeHandle fd, dstd::PathView gz_path, std::uint64_t ckpt_size,
     const CheckpointIndexer::VisitorList &visitors,
     coro::Scope *scope = nullptr, const GzipMemberSlice *slice = nullptr,
     std::size_t ways = 0, MemberSink sink = {});

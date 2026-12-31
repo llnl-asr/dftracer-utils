@@ -332,10 +332,7 @@ TEST_SUITE("spill") {
             const Series part = Series::flat_i64(values.data(), 16);
             auto mapped = dftu_utils_test::ok(parts.append({&part, 1}));
             kept.push_back(std::move(mapped[0]));
-            struct stat info{};
-            REQUIRE(::fstat(file.place(0).part->file.native_handle(), &info) ==
-                    0);
-            REQUIRE(static_cast<std::uint64_t>(info.st_size) <=
+            REQUIRE(dftu_utils_test::ok(file.place(0).part->file.size()) <=
                     std::max<std::uint64_t>(64 << 10, 2 * file.size()));
         }
         CHECK(file.size() > (64 << 10));

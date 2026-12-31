@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -44,8 +45,6 @@
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <fcntl.h>
-#include <pthread.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -1433,10 +1432,8 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void renew_tables_in_child() {
 // registered first. At load, so no fork meets a half-made registration.
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
     dstd::install_shutdown_fork_hooks();
-    if (::pthread_atfork(lock_tables_for_fork, unlock_tables_in_parent,
-                         renew_tables_in_child) != 0) {
-        dstd::fatal("store: cannot register the fork handler");
-    }
+    dstd::internal::on_fork("store", lock_tables_for_fork,
+                            unlock_tables_in_parent, renew_tables_in_child);
     return true;
 }();
 

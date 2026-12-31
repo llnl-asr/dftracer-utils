@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -460,7 +461,7 @@ coro::CoroTask<void> task_execute(RunCtx* ctx, coro::Scope* scope) {
 
 int run(int argc, char** argv) {
     common::logger::init();
-    cli::raise_open_file_limit();
+    dstd::internal::raise_open_file_limit();
     if (auto configured = common::configure_memory_from_env(); !configured) {
         DFTRACER_UTILS_LOG_ERROR("Error: {}", configured.error().format());
         return 1;

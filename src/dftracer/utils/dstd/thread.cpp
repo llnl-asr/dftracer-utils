@@ -15,18 +15,24 @@ namespace dftracer::utils::dstd {
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 namespace {
+std::atomic<int> g_skipped_creates{0};
 std::atomic<int> g_failing_creates{0};
 
-bool take_create_failure() noexcept {
-    int n = g_failing_creates.load(std::memory_order_relaxed);
-    while (n > 0 && !g_failing_creates.compare_exchange_weak(
-                        n, n - 1, std::memory_order_relaxed)) {
+bool take_one(std::atomic<int>& left) noexcept {
+    int n = left.load(std::memory_order_relaxed);
+    while (n > 0 &&
+           !left.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
     }
     return n > 0;
 }
+
+bool take_create_failure() noexcept {
+    return !take_one(g_skipped_creates) && take_one(g_failing_creates);
+}
 }  // namespace
 
-void detail::fail_thread_creates(int count) noexcept {
+void detail::fail_thread_creates(int count, int skip) noexcept {
+    g_skipped_creates.store(skip, std::memory_order_relaxed);
     g_failing_creates.store(count, std::memory_order_relaxed);
 }
 #endif

@@ -3,7 +3,7 @@
 #define DFTRACER_UTILS_COMMON_LOGGING_H
 
 #include <dftracer/utils/common/config.h>
-#include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>

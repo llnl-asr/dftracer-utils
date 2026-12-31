@@ -8,7 +8,6 @@
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/index/event_cost.h>
 #include <dftracer/utils/trace/index/file_charge.h>
-#include <unistd.h>
 
 #include <algorithm>
 
@@ -60,13 +59,7 @@ void report_charges() noexcept {
             line + n, sizeof(line) - n, dstd::StringView{name.data()}, held);
         n = std::min(n + more.size, sizeof(line) - 1);
     }
-    const char* p = line;
-    while (n > 0) {
-        const ssize_t w = ::write(STDERR_FILENO, p, n);
-        if (w <= 0) break;
-        p += w;
-        n -= static_cast<std::size_t>(w);
-    }
+    memory::detail::report_line({line, n});
 }
 
 void register_report() noexcept {

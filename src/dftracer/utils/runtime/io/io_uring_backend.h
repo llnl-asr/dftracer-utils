@@ -136,7 +136,6 @@ class IoUringBackend : public ThreadPoolFileOps {
     dstd::Thread thread_;
     dstd::ScopedFd wake_fd_;
     IncomingOps incoming_;
-    std::atomic<std::size_t> in_flight_{0};
     std::atomic<bool> parked_{false};
     std::atomic<bool> cancelling_{false};
     std::atomic<bool> cancel_requested_{false};

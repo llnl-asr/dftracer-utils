@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
@@ -19,7 +20,6 @@
 #include <dftracer/utils/store/engine_util.h>
 #include <dftracer/utils/store/extent_size.h>
 #include <dftracer/utils/store/writer.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -483,9 +483,9 @@ dstd::Expected<dstd::UniquePtr<Writer>, dstd::Error> Writer::create(
                   return compare_scopes(a.scope, b.scope) < 0;
               });
 
-    dstd::String name =
-        data_file_name(options.host, static_cast<std::uint32_t>(::getpid()),
-                       dstd::unique_bits(), options.label);
+    dstd::String name = data_file_name(
+        options.host, static_cast<std::uint32_t>(dstd::internal::process_id()),
+        dstd::unique_bits(), options.label);
     dstd::Path path = dir / name;
     auto file = DataFileWriter::create(path, extent_size, options.host,
                                        options.label, held);

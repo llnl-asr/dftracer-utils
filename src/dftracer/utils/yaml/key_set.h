@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_YAML_KEY_SET_H
 #define DFTRACER_UTILS_YAML_KEY_SET_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>

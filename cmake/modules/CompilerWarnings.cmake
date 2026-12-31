@@ -149,14 +149,18 @@ function(target_set_warnings TARGET_NAME)
       )
     endif()
 
-    # No fused multiply-add: the light group-by cells and FieldStat compute
-    # the same moments in the same order, and GCC on aarch64 would fuse one
-    # path and not the other, so their bits would differ.
-    target_compile_options(${TARGET_NAME} PRIVATE -ffp-contract=off)
-
     if(DFTRACER_UTILS_WARNINGS_AS_ERRORS)
       target_compile_options(${TARGET_NAME} PRIVATE -Werror)
     endif()
+  endif()
+
+  # No fused multiply-add: the light group-by cells and FieldStat compute the
+  # same moments in the same order, and GCC on aarch64 would fuse one path and
+  # not the other, so their bits would differ. MSVC never fuses by default.
+  if(NOT MSVC)
+    target_compile_options(${TARGET_NAME} PRIVATE -ffp-contract=off)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(${TARGET_NAME} PRIVATE /clang:-ffp-contract=off)
   endif()
 
   # Print message about warnings being enabled

@@ -3,9 +3,9 @@
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_FOLD_H
 
 #include <dftracer/utils/common/constants.h>
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>

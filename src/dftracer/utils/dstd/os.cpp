@@ -36,6 +36,7 @@ Condition condition_from_errno(int error) noexcept {
 }
 
 String make_message(StringView first, StringView second, StringView text) {
+    if (first.empty()) return String(text);
     if (second.empty()) return fmt<"{}: {}">(first, text);
     return fmt<"{} -> {}: {}">(first, second, text);
 }

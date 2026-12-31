@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -29,8 +30,8 @@ struct StackSpan {
 // An address on the current thread's stack. GCC keeps every local of a
 // coroutine in its heap frame, so a local of the waiter itself would measure
 // how far apart the frames are, not the stack depth.
-[[gnu::noinline]] std::uintptr_t stack_address() {
-    return reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+DFTRACER_UTILS_NOINLINE std::uintptr_t stack_address() {
+    return reinterpret_cast<std::uintptr_t>(DFTRACER_UTILS_FRAME_ADDRESS());
 }
 
 coro::CoroTask<void> waiter(coro::AsyncMutex& mutex, StackSpan& span,

@@ -92,6 +92,14 @@ DWORD run_blocking(HANDLE file, std::uint64_t offset, DWORD& moved,
     if (!start(&request)) {
         const DWORD error = ::GetLastError();
         if (error != ERROR_IO_PENDING) return error;
+        // Asked only here, as it would slow each read of cached data. A pipe
+        // has no offsets, and its peer may never act.
+        if (!internal::has_offsets(internal::from_system(file))) {
+            (void)::CancelIoEx(file, &request);
+            return ::GetOverlappedResult(file, &request, &moved, TRUE)
+                       ? 0
+                       : ERROR_SEEK_ON_DEVICE;
+        }
     }
     if (!::GetOverlappedResult(file, &request, &moved, TRUE))
         return ::GetLastError();

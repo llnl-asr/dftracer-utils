@@ -23,7 +23,6 @@ stream, over no row; a refused op also over its rows.
 """
 
 import datetime
-import os
 import shutil
 from pathlib import Path
 
@@ -218,8 +217,9 @@ def test_a_zone_name_longer_than_any_path_is_refused_with_a_short_error(op, size
         assert got == want, how
 
 
-PATH_MAX = os.pathconf("/", "PC_PATH_MAX")
-SIZES = [10, 300, PATH_MAX - 1, PATH_MAX, PATH_MAX + 1, 100_000]
+# From this size on, a name is refused before a look in any directory.
+NAME_LIMIT = 4096
+SIZES = [10, 300, NAME_LIMIT - 1, NAME_LIMIT, NAME_LIMIT + 1, 100_000]
 STAMP = datetime.datetime(2024, 1, 2)
 # A name that no directory holds, and a name with a fault in it.
 FILLS = {"unknown": "Q", "invalid": "!"}
@@ -249,7 +249,7 @@ def _raised(thunk):
 @pytest.mark.parametrize("fill", sorted(FILLS))
 @pytest.mark.parametrize("size", SIZES)
 def test_a_zone_name_of_any_size_gives_the_error_class_of_a_short_name(size, fill, path):
-    """A name of a path's length is refused at a cost that does not grow with
+    """A name of the limit is refused at a cost that does not grow with
     it, and as the same kind of name of a few bytes: KeyError where no
     directory holds it, ValueError where it is malformed."""
     run = NAME_PATHS[path]
@@ -257,12 +257,14 @@ def test_a_zone_name_of_any_size_gives_the_error_class_of_a_short_name(size, fil
     assert want[0] is not None, want
     got = _raised(lambda: run(FILLS[fill] * size))
     assert got[0] is want[0], (got, want)
-    if size >= PATH_MAX:
+    if size >= NAME_LIMIT:
         assert got[1] < 400, got
 
 
 @pytest.mark.parametrize("path", sorted(NAME_PATHS))
-@pytest.mark.parametrize("size", [10, PATH_MAX - 2, PATH_MAX - 1, PATH_MAX, 1100, 100_000])
+@pytest.mark.parametrize(
+    "size", [10, NAME_LIMIT - 2, NAME_LIMIT - 1, NAME_LIMIT, NAME_LIMIT + 76, 100_000]
+)
 def test_a_zone_name_that_ends_in_a_slash_is_malformed_at_any_size(size, path):
     """A trailing slash is a fault of the whole name, found without a read of
     its bytes: the error class of a malformed short name at any size."""
@@ -275,7 +277,7 @@ def test_a_zone_name_that_ends_in_a_slash_is_malformed_at_any_size(size, path):
         run("a" * size + "/")
     except Exception as exc:  # noqa: BLE001
         assert "invalid time zone name" in str(exc), str(exc)[:200]
-    if size + 1 >= PATH_MAX:
+    if size + 1 >= NAME_LIMIT:
         assert got[1] < 400, got
 
 

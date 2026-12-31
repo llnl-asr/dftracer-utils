@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -280,7 +281,7 @@ TEST_SUITE("IndexBuilder") {
         bool ok = false;
         auto fd_file = dstd::File::open(gz_file, {});
         REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        const dstd::NativeHandle fd = fd_file->native_handle();
         run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
             ok = co_await dftracer::utils::trace::index::gzip::
                 enumerate_gzip_member_candidates(fd, file_size, found);
@@ -304,7 +305,7 @@ TEST_SUITE("IndexBuilder") {
         auto fd_file = dstd::File::open(
             gz_file, dstd::OpenOptions{.access = dstd::Access::ReadWrite});
         REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        const dstd::NativeHandle fd = fd_file->native_handle();
         const unsigned char macos = 19;
         for (const std::uint64_t at : c_offsets)
             REQUIRE(::pwrite(fd, &macos, 1, static_cast<off_t>(at + 9)) == 1);

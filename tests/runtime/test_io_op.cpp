@@ -625,19 +625,29 @@ struct Chain {
     int left = 0;
     std::atomic<int> started{0};
     std::atomic<int> ended{0};
-    // A write at the file position and a stat run on different pools.
-    bool alternates = false;
+    // With another kind than the first one, each step takes the other kind.
+    IoOpKind first;
+    IoOpKind second;
     dstd::fs::FileStat stat;
     dstd::Thread::Id thief;
     int stolen = 0;
 
-    Chain(IoOpKind kind, int fd, int steps) : length(steps) {
-        op.kind = kind;
+    Chain(IoOpKind kind, IoOpKind other, int fd, int steps)
+        : length(steps), first(kind), second(other) {
         op.handle = fd;
-        op.buffer = &stat;
-        op.length = 1;
+        prepare(kind);
         op.context = this;
         op.complete = &Chain::again;
+    }
+
+    void prepare(IoOpKind kind) {
+        op.kind = kind;
+        if (kind == IoOpKind::Fstat) {
+            op.stat = &stat;
+        } else {
+            op.buffer = &stat;
+            op.length = 1;
+        }
     }
 
     void start_round() {
@@ -659,13 +669,7 @@ struct Chain {
             return;
         }
         if (own.thief == dstd::Thread::current_id()) ++own.stolen;
-        if (own.alternates && op.kind == IoOpKind::Write) {
-            op.kind = IoOpKind::Fstat;
-            op.stat = &own.stat;
-        } else if (own.alternates) {
-            op.kind = IoOpKind::Write;
-            op.buffer = &own.stat;
-        }
+        own.prepare(op.kind == own.first ? own.second : own.first);
         own.submit();
     }
 
@@ -682,14 +686,19 @@ struct Chain {
 };
 
 TEST_CASE("io op: work that a completion starts on a thread pool is counted") {
-    TempFile file;
-    // Outlives the runtime, whose threads may still return from a completion.
-    Chain chain(IoOpKind::Write, file.fd(), 20000);
-    chain.alternates = true;
-    Runtime rt(ExecutorConfig{.thread_count = 1});
-    chain.backend = &rt.executor()->io_backend();
-    chain.start_round();
-    CHECK(chain.count_misses(1) == 0);
+    // A write at the file position, a stat and an fsync run on different
+    // threads.
+    for (const IoOpKind other : {IoOpKind::Write, IoOpKind::Fsync}) {
+        CAPTURE(static_cast<int>(other));
+        TempFile file;
+        // Outlives the runtime, whose threads may still return from a
+        // completion.
+        Chain chain(other, IoOpKind::Fstat, file.fd(), 60000);
+        Runtime rt(ExecutorConfig{.thread_count = 1});
+        chain.backend = &rt.executor()->io_backend();
+        chain.start_round();
+        CHECK(chain.count_misses(1) == 0);
+    }
 }
 
 TEST_CASE("io op: a retired worker's writes all end") {
@@ -780,7 +789,7 @@ TEST_CASE("io op: work that a completion starts on a ring is counted") {
     }
     constexpr int ROUNDS = 3000;
     TempFile file;
-    Chain chain(IoOpKind::Fsync, file.fd(), 4);
+    Chain chain(IoOpKind::Fsync, IoOpKind::Fsync, file.fd(), 4);
     Runtime rt(
         ExecutorConfig{.thread_count = 1, .io_backend_factory = &make_ring});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();

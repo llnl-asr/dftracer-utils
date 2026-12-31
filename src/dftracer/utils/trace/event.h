@@ -3,8 +3,8 @@
 #define DFTRACER_UTILS_TRACE_EVENT_H
 
 #include <dftracer/utils/common/constants.h>
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/field_ref.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>

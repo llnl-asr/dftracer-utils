@@ -120,6 +120,14 @@ class LogText {
     std::FILE* sink_;
 };
 
+// Takes `folder` away under an open spill file. A network disk keeps the open
+// file in it, so only a rename works there. Windows refuses that rename.
+void take_away(const dstd::Path& folder) {
+    const dstd::Path aside(dstd::fmt<"{}.gone">(folder.str()));
+    REQUIRE((dstd::fs::rename(folder, aside).has_value() ||
+             ::rmdir(folder.c_str()) == 0));
+}
+
 // Whether `charge` takes `bytes` for a file of that size.
 bool admit(common::SpillCharge& charge, std::uint64_t bytes) {
     if (charge.take(bytes, bytes)) return false;
@@ -198,7 +206,7 @@ TEST_CASE("a spill directory given by a relative path stays where it is") {
     CHECK(common::spill_dir().value().str() == (here / "spill").str());
     // It has a parent to ask when it is gone.
     auto file = common::SpillFile::create().value();
-    REQUIRE(::rmdir("spill") == 0);
+    take_away(dstd::Path("spill"));
     const dstd::Vector<char> bytes(std::size_t{1} << 20, 'x');
     CHECK_FALSE(file->append(bytes.data(), bytes.size()).has_value());
 }
@@ -644,7 +652,7 @@ TEST_CASE("a spill folder that is gone is asked for its space by its parent") {
     const dftu_utils_test::ScopedEnv limit(common::constants::SPILL_LIMIT_ENV,
                                            "0.00000000001%");
     auto file = common::SpillFile::create().value();
-    REQUIRE(::rmdir(spill.c_str()) == 0);
+    take_away(spill);
     const dstd::Vector<char> bytes(std::size_t{1} << 20, 'x');
     const auto past = file->append(bytes.data(), bytes.size());
     REQUIRE_FALSE(past.has_value());
@@ -1098,6 +1106,7 @@ TEST_CASE("the sweep removes dead directories of this host only") {
     const auto mine = root.path() / (dstd::fmt<"{}{}_0">(host, dead_pid));
     // Cut to the 32 bits of a pid this is the dead one.
     const auto no_pid = root.path() / (dstd::fmt<"{}6442450942_0">(host));
+    const auto too_big = root.path() / (dstd::fmt<"{}2147483648_0">(host));
     // The same host name with the pids of another container.
     char name[256] = {};
     ::gethostname(name, sizeof(name) - 1);
@@ -1106,13 +1115,13 @@ TEST_CASE("the sweep removes dead directories of this host only") {
     const auto other =
         root.path() / (dstd::fmt<"sweeptest_otherhost_{}_0">(dead_pid));
     REQUIRE(dstd::fs::create_directories(mine).has_value());
-    for (const auto& kept : {no_pid, container, other})
+    for (const auto& kept : {no_pid, too_big, container, other})
         REQUIRE(dstd::fs::create_directories(kept).has_value());
     const auto sub =
         common::ScopedSpillSubdir::create_in(root.path(), "sweeptest");
     REQUIRE(sub);
     CHECK_FALSE(dstd::fs::exists(mine).value());
-    for (const auto& kept : {no_pid, container, other}) {
+    for (const auto& kept : {no_pid, too_big, container, other}) {
         CAPTURE(kept.str());
         CHECK(dstd::fs::exists(kept).value());
     }

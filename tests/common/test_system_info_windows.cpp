@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/filesystem_info.h>
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/common/symbolize.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>

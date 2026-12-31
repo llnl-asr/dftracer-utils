@@ -106,6 +106,7 @@ dftracer/utils/dstd/browser_storage.h
 dftracer/utils/dstd/byte_view.h
 dftracer/utils/dstd/cache/eviction_policy.h
 dftracer/utils/dstd/clock.h
+dftracer/utils/dstd/compiler.h
 dftracer/utils/dstd/concurrent_queue.h
 dftracer/utils/dstd/const_string.h
 dftracer/utils/dstd/coroutine_traits.h

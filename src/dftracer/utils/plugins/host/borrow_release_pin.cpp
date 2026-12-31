@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/host/borrow_release_pin.h>
-#include <dlfcn.h>
 
 #include <memory>
 #include <mutex>
@@ -13,7 +13,7 @@ namespace {
 using dataframe::BorrowRelease;
 
 struct Entry {
-    void* base;
+    const void* base;
     dstd::WeakPtr<PluginLibrary> library;
 };
 
@@ -22,7 +22,7 @@ struct Registry {
     dstd::Vector<Entry> entries;
     /// The base and library of the last hit, so a frame of many columns from
     /// one plugin pays the scan once rather than once per column.
-    void* last_base = nullptr;
+    const void* last_base = nullptr;
     dstd::WeakPtr<PluginLibrary> last_library;
 };
 
@@ -35,25 +35,24 @@ Registry& registry() {
 
 void* pin_library_release(BorrowRelease release) noexcept {
     if (release == nullptr) return nullptr;
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(release), &info) == 0 ||
-        info.dli_fbase == nullptr)
-        return nullptr;
+    const void* const base =
+        dstd::module_base(reinterpret_cast<const void*>(release));
+    if (base == nullptr) return nullptr;
     Registry& reg = registry();
     dstd::SharedPtr<PluginLibrary> library;
     {
         std::lock_guard<std::mutex> lock(reg.mutex);
-        if (reg.last_base == info.dli_fbase) library = reg.last_library.lock();
+        if (reg.last_base == base) library = reg.last_library.lock();
         if (!library) {
             // Several sets can load one file at one base; any live one holds
             // the mapping, so pin the first that is still alive.
             for (const Entry& entry : reg.entries) {
-                if (entry.base != info.dli_fbase) continue;
+                if (entry.base != base) continue;
                 library = entry.library.lock();
                 if (library) break;
             }
             if (!library) return nullptr;
-            reg.last_base = info.dli_fbase;
+            reg.last_base = base;
             reg.last_library = library;
         }
     }
@@ -79,7 +78,7 @@ void install_pinner() {
 
 }  // namespace
 
-void track_plugin_library(void* image_base,
+void track_plugin_library(const void* image_base,
                           const dstd::SharedPtr<PluginLibrary>& library) {
     if (image_base == nullptr || library == nullptr) return;
     install_pinner();

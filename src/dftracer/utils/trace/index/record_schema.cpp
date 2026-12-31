@@ -39,10 +39,7 @@
 #include <dftracer/utils/trace/index/record_schema_yaml.h>
 #include <dftracer/utils/trace/index/source.h>
 #include <dftracer/utils/trace/internal/head_lines.h>
-#include <fcntl.h>
 #include <simdjson.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>

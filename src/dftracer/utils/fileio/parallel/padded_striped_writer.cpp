@@ -219,8 +219,7 @@ struct PaddedStripedImpl {
                         co_return first_failure();
                     pad_to_stripe(p, stripes * stripe_size);
                     const auto offset = (emit_idx + 1) * stripe_size;
-                    co_return co_await pwrite_bytes(p.data(), p.size(),
-                                                    static_cast<off_t>(offset));
+                    co_return co_await pwrite_bytes(p.data(), p.size(), offset);
                 }));
             co_return;
         };
@@ -301,14 +300,12 @@ struct PaddedStripedImpl {
     }
 
     coro::CoroTask<int> pwrite_bytes(const std::uint8_t* bytes,
-                                     std::size_t size, off_t offset) {
+                                     std::size_t size, std::uint64_t offset) {
         const dstd::ByteView data(bytes, size);
-        const int rc = co_await write_fully(file.native_handle(), data,
-                                            static_cast<std::uint64_t>(offset));
+        const int rc = co_await write_fully(file.native_handle(), data, offset);
         if (rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
-                                     output->path.str(),
-                                     static_cast<long long>(offset));
+                                     output->path.str(), offset);
             std::lock_guard<std::mutex> lk(failure_mu);
             if (first_rc == 0) first_rc = rc;
         }
@@ -434,7 +431,7 @@ class PaddedStripedWriter : public ParallelWriter {
         const auto offset = (stripes + 1) * s.stripe_size;  // +1 for header
         co_return co_await s.pwrite_bytes(
             reinterpret_cast<const std::uint8_t*>(data.data()), data.size(),
-            static_cast<off_t>(offset));
+            offset);
     }
 
     coro::CoroTask<int> close() override {

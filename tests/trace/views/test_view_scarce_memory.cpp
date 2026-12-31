@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -126,7 +127,7 @@ TEST_SUITE("scarce memory") {
         const dstd::Path trace = trace_path();
         const dstd::File file =
             dftu_utils_test::ok(dstd::File::open(trace, {}));
-        const int fd = file.native_handle();
+        const dstd::NativeHandle fd = file.native_handle();
         const std::uint64_t size = dftu_utils_test::ok(file.stat()).size;
         const Scarce scarce;
         int parsed = 0;

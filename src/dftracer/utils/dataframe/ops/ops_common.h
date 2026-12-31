@@ -129,7 +129,8 @@ inline bool within(const ColumnReader& l, std::int64_t il,
         const dstd::int128_t d = int_at(l, il) - int_at(r, ir);
         // No distance of two 64-bit integers reaches 2^66.
         return tol >= 0x1p66 ||
-               (d < 0 ? -d : d) <= static_cast<dstd::int128_t>(std::floor(tol));
+               (d < 0 ? -d : d) <=
+                   dstd::int128_cast<dstd::int128_t>(std::floor(tol));
     }
     const bool unbounded = tol >= 18446744073709551616.0;
     const std::uint64_t itol =

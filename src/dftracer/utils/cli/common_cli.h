@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/span.h>
@@ -42,7 +43,6 @@
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
-#include <sys/resource.h>
 
 #include <algorithm>
 #include <chrono>
@@ -184,27 +184,13 @@ dstd::Optional<int> setup_and_parse(Cli& cli, int argc, char** argv) {
     return cli.parse(argc, argv);
 }
 
-// Raises the soft open-file limit to the hard limit and gives the limit that
-// holds then, 0 when it is unknown. A trace folder with many indexes needs more
-// than the 256 files of a macOS shell. Only a tool may do this: a library would
-// change the limit of its host.
-inline rlim_t raise_open_file_limit() {
-    struct rlimit lim{};
-    if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) return 0;
-    if (lim.rlim_cur < lim.rlim_max) {
-        lim.rlim_cur = lim.rlim_max;
-        if (::setrlimit(RLIMIT_NOFILE, &lim) != 0)
-            ::getrlimit(RLIMIT_NOFILE, &lim);
-    }
-    return lim.rlim_cur;
-}
-
 // How many input files a tool may hold open at once: half of the limit, the
 // rest is for its other files.
 inline std::size_t open_file_budget() {
-    const rlim_t limit = raise_open_file_limit();
-    constexpr rlim_t RESERVED = 256;
-    if (limit == RLIM_INFINITY) return static_cast<std::size_t>(1) << 20;
+    const std::uint64_t limit = dstd::internal::raise_open_file_limit();
+    constexpr std::uint64_t RESERVED = 256;
+    if (limit == dstd::internal::NO_OPEN_FILE_LIMIT)
+        return static_cast<std::size_t>(1) << 20;
     return limit > RESERVED ? static_cast<std::size_t>((limit - RESERVED) / 2)
                             : 0;
 }
@@ -222,7 +208,9 @@ int cli_main(int argc, char** argv, dstd::String name, dstd::String description,
     auto shutdown_guard =
         dftracer::utils::dstd::defer([] { dftracer::utils::dstd::shutdown(); });
     dftracer::utils::common::logger::init();
-    raise_open_file_limit();
+    // A trace folder with many indexes needs more than the 256 files of a macOS
+    // shell.
+    dftracer::utils::dstd::internal::raise_open_file_limit();
     if (auto configured = dftracer::utils::common::configure_memory_from_env();
         !configured) {
         DFTRACER_UTILS_LOG_ERROR("Error: {}", configured.error().format());

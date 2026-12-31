@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/hooks.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
 #include <atomic>
@@ -52,7 +53,7 @@ class AsyncMutex {
 
     AsyncMutexLockOperation lock() noexcept;
 
-    [[gnu::always_inline]] void unlock();
+    DFTRACER_UTILS_ALWAYS_INLINE void unlock();
 
    private:
     friend class AsyncMutexLockOperation;
@@ -65,7 +66,7 @@ class AsyncMutex {
     static constexpr std::uint32_t LOCKED_WAITERS = 2;
 
     /// Out of line to keep the uncontended unlock() a few inline instructions.
-    [[gnu::noinline]] inline void unlock_contended();
+    DFTRACER_UTILS_NOINLINE inline void unlock_contended();
 
     /// Waiters with no executor that a same-thread unlock handed the lock to
     /// while an outer unlock on this thread was still resuming one. The outer
@@ -132,7 +133,8 @@ class AsyncMutexLockOperation {
     }
 
     /// Out of line to keep the uncontended lock a few inline instructions.
-    [[gnu::noinline]] bool queue(std::coroutine_handle<> awaiter) noexcept {
+    DFTRACER_UTILS_NOINLINE bool queue(
+        std::coroutine_handle<> awaiter) noexcept {
         std::uint32_t s;
         awaiter_ = awaiter;
         Executor* executor = detail::resume_executor_for(nullptr);
@@ -230,7 +232,7 @@ inline void AsyncMutex::remove_locked(AsyncMutexLockOperation* op) noexcept {
     }
 }
 
-[[gnu::always_inline]] inline void AsyncMutex::unlock() {
+DFTRACER_UTILS_ALWAYS_INLINE inline void AsyncMutex::unlock() {
     assert(state_.load(std::memory_order_relaxed) != FREE);
 
     std::uint32_t s = LOCKED;

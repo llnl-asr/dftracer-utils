@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/os.h>
-#include <pthread.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -64,6 +62,18 @@ void write_backtrace([[maybe_unused]] int fd) noexcept {
 #endif
 }
 
+Path large_temp_directory() { return Path("/var/tmp"); }
+
+Expected<void, Error> check_can_add_files(CStringView dir) {
+    if (::access(dir.c_str(), W_OK | X_OK) == 0) return {};
+    const int error = errno;
+    return Unexpected(error_with_text(error, errno_text(error)));
+}
+
+int remove_empty_directory(CStringView path) noexcept {
+    return ::rmdir(path.c_str()) == 0 ? 0 : errno;
+}
+
 bool has_offsets(NativeHandle file) noexcept {
     return ::lseek(file, 0, SEEK_CUR) >= 0;
 }
@@ -89,12 +99,6 @@ std::tm local_time(std::time_t time) noexcept {
     std::tm out{};
     ::localtime_r(&time, &out);
     return out;
-}
-
-void on_fork(StringView owner, void (*before)(), void (*in_parent)(),
-             void (*in_child)()) noexcept {
-    if (::pthread_atfork(before, in_parent, in_child) != 0)
-        fatal(owner, "cannot register the fork handler");
 }
 
 String errno_text(int error) {

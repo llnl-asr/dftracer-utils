@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/sketch.h>  // DDSketch, sketch_bucket_keys
 #include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function_ref.h>
@@ -845,9 +846,11 @@ bool fast_open(AggState& st, dstd::Span<const PlainKey> k,
 // when the aggregates do not keep one (then a state whose moment words are all
 // zero was built from zeros, so it is centred on 0, as FieldStat centres it on
 // sum / n).
-__attribute__((always_inline)) inline void light_moments(
-    std::uint64_t* mom, const std::uint64_t* sum, std::uint64_t n_prev,
-    FieldStatDomain domain, std::uint64_t bits) {
+DFTRACER_UTILS_ALWAYS_INLINE inline void light_moments(std::uint64_t* mom,
+                                                       const std::uint64_t* sum,
+                                                       std::uint64_t n_prev,
+                                                       FieldStatDomain domain,
+                                                       std::uint64_t bits) {
     double x;
     switch (domain) {
         case FieldStatDomain::F64:
@@ -899,7 +902,7 @@ __attribute__((always_inline)) inline void light_moments(
 // One cell into field `f` of a light group row (the presence word, then the
 // cells each field's `mask` names), in the cell's domain. Returns the wrap of
 // an integer sum (+1 up, -1 down, 0 none) for AggState::light_carry.
-__attribute__((always_inline)) inline int light_add(
+DFTRACER_UTILS_ALWAYS_INLINE inline int light_add(
     std::uint64_t* row, std::uint32_t off, std::uint8_t mask, std::size_t f,
     FieldStatDomain domain, std::uint64_t bits) {
     constexpr std::uint8_t SUM = AggState::LIGHT_SUM;
@@ -984,8 +987,7 @@ __attribute__((always_inline)) inline int light_add(
 }
 
 // Out of line so the per-row loops that call it stay small enough to inline.
-__attribute__((noinline, cold)) void add_carry(AggState& st, std::size_t slot,
-                                               int wrap) {
+DFTRACER_UTILS_COLD void add_carry(AggState& st, std::size_t slot, int wrap) {
     st.light_carry[slot] += wrap;
 }
 
@@ -2275,7 +2277,7 @@ void field_to_f64(AggState& st, std::size_t fj) {
     for (std::size_t i = fj; i < st.fstats.size(); i += st.nf) {
         FieldStat& f = st.fstats[i];
         if (f.n != 0 && f.domain != FieldStatDomain::F64)
-            f.sum = static_cast<double>(f.exact_sum128());
+            f.sum = dstd::int128_cast<double>(f.exact_sum128());
         f.domain = FieldStatDomain::F64;
         f.ecarry = 0;
     }
@@ -5915,7 +5917,7 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
         if (edge <= 0) return std::uint64_t{0};
         if (bucket_scale == 1.0) return static_cast<std::uint64_t>(edge);
         const double estimate =
-            std::ceil(static_cast<double>(edge) / bucket_scale);
+            std::ceil(dstd::int128_cast<double>(edge) / bucket_scale);
         std::uint64_t low = 0, high = std::numeric_limits<std::uint64_t>::max();
         const auto t =
             estimate < 0x1p64 ? static_cast<std::uint64_t>(estimate) : high;

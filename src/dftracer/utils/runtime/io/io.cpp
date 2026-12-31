@@ -4,7 +4,6 @@
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/make_op.h>
 #include <dftracer/utils/runtime/io/ops.h>
-#include <dftracer/utils/runtime/io/system_types.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -24,6 +23,12 @@ struct BackendSlot {
 };
 
 thread_local BackendSlot t_backend;
+
+// The system refuses a count this high, so a cut one gives its error too.
+int piece_count(dstd::Span<const Buffer> buffers) noexcept {
+    constexpr std::size_t MOST = std::numeric_limits<int>::max();
+    return static_cast<int>(std::min(buffers.size(), MOST));
+}
 
 }  // namespace
 
@@ -53,12 +58,6 @@ IoAwaitable make_buffer_op(IoOpKind kind, dstd::NativeHandle fd, void* buf,
     op.length = len;
     op.offset = static_cast<std::int64_t>(offset);
     return op;
-}
-
-// The system refuses a count this high, so a cut one gives its error too.
-int piece_count(dstd::Span<const Buffer> buffers) noexcept {
-    constexpr std::size_t MOST = std::numeric_limits<int>::max();
-    return static_cast<int>(std::min(buffers.size(), MOST));
 }
 
 IoAwaitable make_vector_op(IoOpKind kind, dstd::NativeHandle fd,
@@ -131,7 +130,9 @@ FileAwaitable open(dstd::CStringView path, dstd::OpenOptions options) noexcept {
     op.kind = IoOpKind::Open;
     op.path = path.c_str();
     std::construct_at(&op.open, options);
-    if (system_open_flags(options) < 0) op.result = -EINVAL;
+    if (options.caching == dstd::Caching::Bypass ||
+        !dstd::File::native_open_flags(options))
+        op.result = -EINVAL;
     use_current_backend(op);
     return op;
 }

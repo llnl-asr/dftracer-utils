@@ -4,19 +4,23 @@
 #include <dftracer/utils/dstd/process.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <lmcons.h>
+#include <psapi.h>
 #include <windows.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cwchar>
+#include <iterator>
 #include <utility>
 
 namespace dftracer::utils::dstd {
 
 bool process_is_alive(std::uint64_t pid) noexcept {
-    if (pid == 0 || pid > UINT32_MAX) return false;
+    if (!internal::is_process_id(pid)) return false;
     HANDLE process = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (process == nullptr) return ::GetLastError() == ERROR_ACCESS_DENIED;
+    // Any other error leaves it open, so the process counts as alive.
+    if (process == nullptr) return ::GetLastError() != ERROR_INVALID_PARAMETER;
     // The id stays taken while anyone holds the process open.
     const bool ended = ::WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
     (void)::CloseHandle(process);
@@ -157,9 +161,103 @@ DWORD read_pipe(HANDLE pipe, String& out) {
     }
 }
 
+StringView fault_name(DWORD status) noexcept {
+    // Not in the headers that windows.h includes.
+    constexpr DWORD HEAP_CORRUPTION = 0xC0000374;
+    constexpr DWORD FAIL_FAST = 0xC0000409;
+    constexpr DWORD DLL_NOT_FOUND = 0xC0000135;
+    switch (status) {
+        case EXCEPTION_ACCESS_VIOLATION:
+            return "access violation";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+            return "illegal instruction";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+            return "integer division by zero";
+        case EXCEPTION_STACK_OVERFLOW:
+            return "stack overflow";
+        case CONTROL_C_EXIT:
+            return "Ctrl-C";
+        case HEAP_CORRUPTION:
+            return "heap corruption";
+        case FAIL_FAST:
+            return "fail fast";
+        case DLL_NOT_FOUND:
+            return "a library is missing";
+        default:
+            return "unknown status";
+    }
+}
+
 }  // namespace
 
+bool is_process_id(std::uint64_t pid) noexcept {
+    return pid != 0 && pid <= UINT32_MAX;
+}
+
 std::uint64_t process_id() noexcept { return ::GetCurrentProcessId(); }
+
+String program_path() { return module_file(nullptr); }
+
+std::uint64_t peak_memory_bytes() noexcept {
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!::GetProcessMemoryInfo(::GetCurrentProcess(), &counters,
+                                sizeof(counters)))
+        return 0;
+    return counters.PeakWorkingSetSize;
+}
+
+// The files here are handles, which have no limit but memory.
+std::uint64_t raise_open_file_limit() noexcept { return NO_OPEN_FILE_LIMIT; }
+
+std::uint64_t free_open_files(std::uint64_t enough) noexcept { return enough; }
+
+std::uint64_t file_size_limit() noexcept { return UINT64_MAX; }
+
+String host_name() {
+    wchar_t name[256];
+    DWORD size = static_cast<DWORD>(std::size(name));
+    // Two machines can share a shorter name, and all nodes of a cluster one
+    // that is not physical.
+    if (!::GetComputerNameExW(ComputerNamePhysicalDnsFullyQualified, name,
+                              &size))
+        return {};
+    return narrow(name, size);
+}
+
+String boot_id() {
+    wchar_t machine[64];
+    DWORD machine_size = sizeof(machine);
+    DWORD count = 0;
+    DWORD count_size = sizeof(count);
+    // The kernel adds one to the count at each start, so two machines can have
+    // the same count.
+    if (::RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography",
+                       L"MachineGuid", RRF_RT_REG_SZ, nullptr, machine,
+                       &machine_size) != ERROR_SUCCESS ||
+        ::RegGetValueW(HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\"
+                       L"Memory Management\\PrefetchParameters",
+                       L"BootId", RRF_RT_REG_DWORD, nullptr, &count,
+                       &count_size) != ERROR_SUCCESS ||
+        machine[0] == L'\0')
+        return {};
+    return fmt<"{}-{}">(narrow(machine, std::wcslen(machine)),
+                        static_cast<std::uint32_t>(count));
+}
+
+String user_name() {
+    wchar_t name[UNLEN + 1];
+    DWORD size = static_cast<DWORD>(std::size(name));
+    // The size it gives counts the final '\0'.
+    if (!::GetUserNameW(name, &size) || size == 0) return {};
+    return narrow(name, size - 1);
+}
+
+String kill_reason(int code) {
+    const auto status = static_cast<DWORD>(code);
+    return fmt<"status 0x{:08X} ({})">(static_cast<std::uint32_t>(status),
+                                       fault_name(status));
+}
 
 Result<ProgramResult> run_program(CStringView path,
                                   Span<const CStringView> args,

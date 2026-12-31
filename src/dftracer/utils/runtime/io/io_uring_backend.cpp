@@ -1095,13 +1095,12 @@ void IoUringBackend::stop() {
 
 std::size_t IoUringBackend::in_flight() const {
     std::size_t total = 0;
-    // In this order: a completion on a worker's ring starts work on that ring,
-    // on the owner's or on a pool, before its own count falls. One on the
-    // owner's ring starts none on a worker's ring.
+    // In this order: a completion on a worker's ring can start work anywhere,
+    // before its own count falls. One on the owner's ring or a pool starts none
+    // on a worker's ring, and those share one count.
     worker_rings_.for_each([&total](const WorkerRing& worker) {
         total += worker.in_flight.load(std::memory_order_acquire);
     });
-    total += in_flight_.load(std::memory_order_acquire);
     return total + ThreadPoolFileOps::in_flight();
 }
 
@@ -1359,8 +1358,6 @@ void IoUringBackend::submit(IoOp& op) {
     if (moves_file_position(op)) {
         // A process at its thread limit still has the shared pool.
         IoThreadPool& pool = position_ops_.start() ? position_ops_ : pool_;
-        // One count for both pools, as a completion on one can start work on
-        // the other.
         pool_.begin_tracked();
         pool.submit([this, &op] {
             op.result = run_blocking(op);
@@ -1374,7 +1371,7 @@ void IoUringBackend::submit(IoOp& op) {
         worker->backlog.push(op);
         return;
     }
-    in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    pool_.begin_tracked();
     incoming_.push(op);
 }
 
@@ -1437,7 +1434,7 @@ void IoUringBackend::wake() noexcept {
 void IoUringBackend::fail(IoOp& op, std::int64_t result) noexcept {
     op.result = result;
     op.complete(op);
-    in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    pool_.end_tracked();
 }
 
 void IoUringBackend::fill_ring() noexcept {
@@ -1503,7 +1500,7 @@ std::size_t IoUringBackend::reap() noexcept {
         }
         op.result = result;
         op.complete(op);
-        in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        pool_.end_tracked();
     }
     return reaped;
 }

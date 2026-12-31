@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
@@ -8,6 +7,7 @@
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -350,7 +350,7 @@ class GroupTransformCore {
     // The slow path of ensure, kept out of line so the per-row check stays
     // small: a new group gets every cell's step member constructed once, so a
     // row never checks.
-    [[gnu::noinline]] void grow(std::size_t g) {
+    DFTRACER_UTILS_NOINLINE void grow(std::size_t g) {
         const std::size_t before = cells_.size();
         counts_.resize(g + 1, 0);
         cells_.resize((g + 1) * in_.size());
@@ -518,7 +518,7 @@ class GroupTransformCore {
                         ? steps::delta_exact(static_cast<std::int64_t>(b),
                                              static_cast<std::int64_t>(prev))
                         : steps::delta_exact(b, prev);
-                out = dstd::double_bits(static_cast<double>(d));
+                out = dstd::double_bits(dstd::int128_cast<double>(d));
                 return NumClass::Float;
             }
             case GroupwiseOp::FFill: {

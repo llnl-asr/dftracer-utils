@@ -4,8 +4,8 @@
 
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/constants.h>
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/common/field_ref.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>

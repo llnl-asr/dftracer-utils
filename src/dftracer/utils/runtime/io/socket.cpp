@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MIT
-#include <arpa/inet.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/ops.h>
 #include <dftracer/utils/runtime/io/socket.h>
-#include <dftracer/utils/runtime/io/system_types.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <dftracer/utils/runtime/io/socket_system.h>
+#include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 #include <cstddef>
 #include <utility>
 
@@ -22,34 +18,8 @@ namespace dftracer::utils::runtime::io {
 
 namespace {
 
-// Max pieces sendmsg(2) accepts. glibc only exposes IOV_MAX under XOPEN
-// feature macros and spells it UIO_MAXIOV; sysconf is the portable query.
-std::size_t max_pieces() noexcept {
-    static const std::size_t value = [] {
-        long n = ::sysconf(_SC_IOV_MAX);
-        if (n > 0) return static_cast<std::size_t>(n);
-#if defined(IOV_MAX)
-        return static_cast<std::size_t>(IOV_MAX);
-#elif defined(UIO_MAXIOV)
-        return static_cast<std::size_t>(UIO_MAXIOV);
-#else
-        return 1024;
-#endif
-    }();
-    return value;
-}
-
 dstd::Unexpected<dstd::Error> socket_error(int error, dstd::StringView what) {
     return dstd::Unexpected(dstd::internal::errno_error(error, what));
-}
-
-bool parse_ipv4(dstd::StringView text, struct in_addr& out) noexcept {
-    char name[INET_ADDRSTRLEN] = {};
-    if (text.size() >= sizeof(name) ||
-        text.find('\0') != dstd::StringView::npos)
-        return false;
-    text.copy(name, text.size());
-    return ::inet_pton(AF_INET, name, &out) == 1;
 }
 
 }  // namespace
@@ -57,27 +27,31 @@ bool parse_ipv4(dstd::StringView text, struct in_addr& out) noexcept {
 dstd::Result<dstd::ScopedSocket> listen_tcp(dstd::StringView address,
                                             std::uint16_t port, int backlog) {
     if (address.empty()) address = "0.0.0.0";
-    struct sockaddr_in name{};
-    name.sin_family = AF_INET;
-    name.sin_port = htons(port);
-    if (!parse_ipv4(address, name.sin_addr))
+    SocketAddress name;
+    if (!make_ipv4_address(address, port, name))
         return dstd::Unexpected(
             dstd::Error::from_format<"{} is not an IPv4 address">(
                 dstd::Condition::InvalidArgument, address));
 
-    dstd::ScopedSocket listener(
-        make_socket(SocketFamily::Ipv4, SocketKind::Stream));
-    if (!listener.valid()) return socket_error(errno, "socket");
+    IoOp op;
+    op.kind = IoOpKind::Socket;
+    op.family = SocketFamily::Ipv4;
+    op.socket_kind = SocketKind::Stream;
+    if (const std::int64_t made = run_blocking(op); made < 0)
+        return socket_error(static_cast<int>(-made), "socket");
+    dstd::ScopedSocket listener(op.socket);
+    keep_port(listener.get());
 
-    // A restart takes the port again while old connections still wait.
-    const int on = 1;
-    ::setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-
-    if (::bind(listener.get(), reinterpret_cast<struct sockaddr*>(&name),
-               sizeof(name)) != 0)
-        return socket_error(errno, dstd::fmt<"bind {}:{}">(address, port));
-    if (::listen(listener.get(), backlog) != 0)
-        return socket_error(errno, dstd::fmt<"listen {}:{}">(address, port));
+    op.kind = IoOpKind::Bind;
+    op.address = &name;
+    if (const std::int64_t bound = run_blocking(op); bound < 0)
+        return socket_error(static_cast<int>(-bound),
+                            dstd::fmt<"bind {}:{}">(address, port));
+    op.kind = IoOpKind::Listen;
+    op.flags = backlog;
+    if (const std::int64_t listening = run_blocking(op); listening < 0)
+        return socket_error(static_cast<int>(-listening),
+                            dstd::fmt<"listen {}:{}">(address, port));
     return listener;
 }
 
@@ -111,21 +85,19 @@ coro::CoroTask<dstd::Result<void>> send_all(
     dstd::NativeSocket socket, dstd::Span<const dstd::StringView> pieces) {
     if (std::ranges::all_of(pieces, &dstd::StringView::empty))
         co_return dstd::Result<void>{};
-#ifdef SO_NOSIGPIPE
     // It fails for a connection that is already broken.
-    const int on = 1;
-    if (::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0)
-        co_return socket_error(errno, "send");
-#endif
+    if (const int error = stop_send_signal(socket); error != 0)
+        co_return socket_error(error, "send");
     dstd::Vector<Buffer> parts;
-    parts.reserve(std::min(pieces.size(), max_pieces()));
+    parts.reserve(std::min(pieces.size(), max_send_pieces()));
     std::size_t next = 0;   // the first piece that is not in `parts` yet
     std::size_t first = 0;  // the first part with bytes left
     for (;;) {
         if (first == parts.size()) {
             parts.clear();
             first = 0;
-            for (; next < pieces.size() && parts.size() < max_pieces(); ++next)
+            for (; next < pieces.size() && parts.size() < max_send_pieces();
+                 ++next)
                 if (!pieces[next].empty())
                     parts.push_back({const_cast<char*>(pieces[next].data()),
                                      pieces[next].size()});
@@ -149,37 +121,21 @@ coro::CoroTask<dstd::Result<void>> send_all(
     }
 }
 
-void interrupt(dstd::NativeSocket socket) noexcept {
-    ::shutdown(socket, SHUT_RDWR);
-}
-
-bool peer_has_closed(dstd::NativeSocket socket) noexcept {
-    char byte;
-    const ssize_t got = ::recv(socket, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-    return got == 0 || (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
-}
-
 dstd::Vector<dstd::String> machine_names(bool full) {
     dstd::Vector<dstd::String> names;
-    char name[256] = {};
-    if (::gethostname(name, sizeof(name) - 1) != 0) return names;
-    const dstd::StringView own = name;
+    const dstd::String own = dstd::internal::host_name();
     if (own.empty()) return names;
-    names.emplace_back(own);
-    names.emplace_back(own.substr(0, own.find('.')));
+    names.push_back(own);
+    names.emplace_back(dstd::StringView(own).substr(0, own.find('.')));
     if (!full) return names;
-    struct addrinfo hints{};
-    hints.ai_flags = AI_CANONNAME;
-    struct addrinfo* found = nullptr;
-    if (::getaddrinfo(name, nullptr, &hints, &found) != 0) return names;
-    if (found->ai_canonname != nullptr) names.emplace_back(found->ai_canonname);
-    ::freeaddrinfo(found);
+    dstd::String known = resolved_name(own);
+    if (!known.empty()) names.push_back(std::move(known));
     return names;
 }
 
 bool is_ipv4_address(dstd::StringView text) noexcept {
-    struct in_addr address;
-    return parse_ipv4(text, address);
+    SocketAddress address;
+    return make_ipv4_address(text, 0, address);
 }
 
 }  // namespace dftracer::utils::runtime::io

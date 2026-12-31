@@ -52,9 +52,9 @@ inline constexpr std::int64_t WAIT_TOTAL_MS = 20000;
 
 namespace plugins {
 /// The plugins every tool, the Python extension and the server load once, at
-/// the first call that reads a trace: shared-library paths separated by ':'.
-/// An empty item is skipped, a path that does not load is an error that names
-/// it, and a path named twice loads once.
+/// the first call that reads a trace: shared-library paths separated as in
+/// PATH. An empty item is skipped, a path that does not load is an error that
+/// names it, and a path named twice loads once.
 inline constexpr const char* PLUGINS_ENV = "DFTRACER_UTILS_PLUGINS";
 /// "0", "false", "off" or "no" checks nothing; any other value makes the host
 /// validate every frame and column a plugin hands back, and fail the run
@@ -103,7 +103,7 @@ inline constexpr const char* DEFAULT_KERNELS = "auto";
 }  // namespace jcc_kernel_settings
 
 namespace io_settings {
-/// auto, io_uring, epoll, kqueue or threadpool.
+/// auto, io_uring, epoll, kqueue, threadpool, io_ring or iocp.
 inline constexpr const char* BACKEND_ENV = "DFTRACER_UTILS_IO_BACKEND";
 /// Above 0, io_uring asks for SQPOLL with this idle time in milliseconds.
 inline constexpr const char* SQPOLL_IDLE_ENV =

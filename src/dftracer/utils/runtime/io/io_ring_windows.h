@@ -56,6 +56,10 @@ class WorkerRings {
     /// Operations that @ref submit took and that did not end.
     std::size_t in_flight() const noexcept;
 
+    /// Ends each read or write that is not on a file, such as one of a pipe,
+    /// now and later. Holds until @ref clear.
+    void cancel_pending() noexcept;
+
     /// Frees the rings. Every worker must have detached.
     void clear() noexcept;
 
@@ -65,6 +69,7 @@ class WorkerRings {
     WorkerRing* calling_ring() noexcept;
 
     WorkerSlots<WorkerRing> rings_;
+    std::atomic<bool> cancelling_{false};
 };
 
 #if DFTRACER_UTILS_TEST_PROBES

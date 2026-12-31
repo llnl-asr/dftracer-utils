@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
@@ -163,7 +164,7 @@ class FileDecompressorUtility {
     }
 
     static coro::CoroTask<dstd::Result<void>> write_plain(
-        const FileDecompressionUtilityInput& input, int fd,
+        const FileDecompressionUtilityInput& input, dstd::NativeHandle fd,
         std::uint64_t size) {
         auto opened =
             fileio::StreamingFileWriterUtility::open(input.output_path);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -104,11 +105,12 @@ TEST_CASE("a name of dots only has no extension") {
 }
 
 TEST_CASE("Path joins with the host separator") {
+    const dstd::String both = dstd::String("/a") + dstd::PATH_SEPARATOR + "b";
     dstd::Path joined("/a");
     joined /= "b";
-    CHECK(joined.str() == "/a/b");
+    CHECK(joined.str() == both);
     joined /= "";
-    CHECK(joined.str() == "/a/b");
+    CHECK(joined.str() == both);
     joined /= "/c";
     CHECK(joined.str() == "/c");
     CHECK(joined.view().filename() == "c");
@@ -121,7 +123,7 @@ TEST_CASE("Path joins with the host separator") {
     dstd::Path trailing("a/");
     trailing /= "b";
     CHECK(trailing.str() == "a/b");
-    CHECK((dstd::PathView("/a") / "b").str() == "/a/b");
+    CHECK((dstd::PathView("/a") / "b").str() == both);
     CHECK((dstd::PathView("/a") / "/b").str() == "/b");
     CHECK((dstd::PathView("") / "b").str() == "b");
 }
@@ -227,7 +229,8 @@ TEST_CASE("normalize resolves dots and keeps what has nothing to cancel") {
                           {"a//b//c", "a/b/c"}};
     for (const Case& one : cases) {
         CAPTURE(one.path);
-        CHECK(dstd::normalize(dstd::PathView(one.path)).str() == one.want);
+        CHECK(dstd::normalize(dstd::PathView(one.path), dstd::PathStyle::Posix)
+                  .str() == one.want);
     }
 }
 
@@ -243,7 +246,8 @@ TEST_CASE("relative is lexical") {
     for (const Case& one : cases) {
         CAPTURE(one.path);
         CAPTURE(one.base);
-        CHECK(dstd::relative(dstd::PathView(one.path), dstd::PathView(one.base))
+        CHECK(dstd::relative(dstd::PathView(one.path), dstd::PathView(one.base),
+                             dstd::PathStyle::Posix)
                   .str() == one.want);
     }
 }
@@ -326,4 +330,19 @@ TEST_CASE("the host style is the one the platform uses") {
     CHECK(dstd::HOST_PATH_STYLE == dstd::PathStyle::Posix);
     CHECK(dstd::PATH_SEPARATOR == '/');
 #endif
+}
+
+TEST_CASE("a list of paths splits as PATH does") {
+#if defined(_WIN32)
+    const auto paths = dstd::split_path_list(";C:\\a;;D:/b c;");
+    REQUIRE(paths.size() == 2);
+    CHECK(paths[0] == "C:\\a");
+    CHECK(paths[1] == "D:/b c");
+#else
+    const auto paths = dstd::split_path_list(":/a;b::c d:");
+    REQUIRE(paths.size() == 2);
+    CHECK(paths[0] == "/a;b");
+    CHECK(paths[1] == "c d");
+#endif
+    CHECK(dstd::split_path_list("").empty());
 }

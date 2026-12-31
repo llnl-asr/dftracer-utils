@@ -698,6 +698,62 @@ TEST_CASE("an unpark ends a park, also one that comes first") {
     CHECK(rounds.load() > 1000);
 }
 
+TEST_CASE("a cancel wakes a parked worker and ends the reads of a pipe") {
+    if (!has_rings()) return;
+    // More than a ring holds.
+    constexpr std::size_t COUNT = 300;
+    WorkerRings rings;
+    const Pipe pipe;
+    std::atomic<std::size_t> done{0};
+    std::atomic<bool> parks{false};
+    char byte = 0;
+    dstd::Vector<IoOp> ops;
+    for (std::size_t i = 0; i < COUNT; ++i)
+        ops.push_back(pipe.read(byte, done));
+    dstd::Thread worker([&] {
+        rings.attach_thread();
+        for (IoOp& op : ops) CHECK(rings.submit(op));
+        rings.flush();
+        void* const token = rings.prepare_park();
+        REQUIRE(token != nullptr);
+        parks.store(true);
+        const std::uint64_t before = dstd::steady_now_ns();
+        rings.park(token, LONG_PARK_MS);
+        CHECK(dstd::steady_now_ns() - before < LOST_WAKE_NS);
+        rings.finish_park(token);
+        CHECK(work_until(rings, [&] { return done.load() == COUNT; }) == 0);
+        rings.detach_thread();
+    });
+    while (!parks.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(done.load() == 0);
+    rings.cancel_pending();
+    worker.join();
+    for (const IoOp& op : ops) CHECK(op.result == -ECANCELED);
+}
+
+TEST_CASE("a read that starts after a cancel leaves the bytes in the pipe") {
+    if (!has_rings()) return;
+    constexpr std::size_t COUNT = 100;
+    WorkerRings rings;
+    rings.attach_thread();
+    const Pipe pipe;
+    pipe.write(COUNT);
+    std::atomic<std::size_t> done{0};
+    char byte = 0;
+    dstd::Vector<IoOp> ops;
+    for (std::size_t i = 0; i < COUNT; ++i)
+        ops.push_back(pipe.read(byte, done));
+    rings.cancel_pending();
+    for (IoOp& op : ops) CHECK(rings.submit(op));
+    CHECK(work_until(rings, [&] { return done.load() == COUNT; }) == 0);
+    for (const IoOp& op : ops) CHECK(op.result == -ECANCELED);
+    DWORD left = 0;
+    CHECK(::PeekNamedPipe(pipe.reader, nullptr, 0, nullptr, &left, nullptr));
+    CHECK(left == COUNT);
+    rings.detach_thread();
+}
+
 TEST_CASE("what a thief's completion starts goes to the pool") {
     if (!has_rings()) return;
     const CountedFile file;

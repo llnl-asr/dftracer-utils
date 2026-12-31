@@ -1012,9 +1012,16 @@ T* rows_of(const Series& out) {
     return reinterpret_cast<T*>(writable(out.handle()->data));
 }
 
+// The dispatch also builds the float types, which never run here.
+template <class T>
+    requires std::is_floating_point_v<T>
+void rolling_whole(const Series&, std::int64_t, RollingOp,
+                   dstd::Span<const std::uint8_t>, Series&) {}
+
 // A rolling reduction of an integer column. A sum is an Int64 or a Uint64, and
 // one that leaves it is null, as in FRAME_SUM.
 template <class T>
+    requires std::is_integral_v<T>
 void rolling_whole(const Series& v, std::int64_t window, RollingOp op,
                    dstd::Span<const std::uint8_t> valid, Series& out) {
     const std::int64_t n = v.length();

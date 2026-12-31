@@ -172,7 +172,15 @@ set(CXX_HEADERS
     ctime)
 
 # POSIX and compiler headers a public header may need on one platform.
-set(PLATFORM_HEADERS fcntl.h intrin.h io.h mpi.h pthread.h sched.h unistd.h)
+set(PLATFORM_HEADERS
+    __msvc_int128.hpp
+    fcntl.h
+    intrin.h
+    io.h
+    mpi.h
+    pthread.h
+    sched.h
+    unistd.h)
 
 # Families of system headers, by directory.
 set(SYSTEM_PREFIXES arpa/ netinet/ sanitizer/ sys/)

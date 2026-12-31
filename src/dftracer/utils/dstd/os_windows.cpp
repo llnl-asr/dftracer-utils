@@ -339,6 +339,61 @@ Error windows_error(DWORD error, StringView first, StringView second) {
     }
 }
 
+namespace {
+
+/// What GetFileInformationByName gives, which Windows 11 24H2 and later have.
+/// The headers show it only to a program for those.
+struct NamedStat {
+    LARGE_INTEGER file_id;
+    LARGE_INTEGER creation_time;
+    LARGE_INTEGER access_time;
+    FILETIME write_time;
+    LARGE_INTEGER change_time;
+    LARGE_INTEGER allocation_size;
+    LARGE_INTEGER end_of_file;
+    ULONG attributes;
+    ULONG reparse_tag;
+    ULONG links;
+    ULONG device_type;
+    ULONG device_characteristics;
+    ULONG reserved;
+    ULONGLONG volume;
+    std::uint64_t id[2];
+};
+static_assert(sizeof(NamedStat) == 104);
+
+using StatByName = BOOL(WINAPI*)(PCWSTR, int, PVOID, ULONG);
+
+StatByName stat_by_name_call() noexcept {
+    static const auto call =
+        reinterpret_cast<StatByName>(reinterpret_cast<void*>(
+            ::GetProcAddress(::GetModuleHandleW(L"kernelbase.dll"),
+                             "GetFileInformationByName")));
+    return call;
+}
+
+}  // namespace
+
+DWORD stat_name(const wchar_t* name, fs::FileStat& out) {
+    constexpr int BASIC_STAT = 3;
+    constexpr ULONG DISK = 7;
+    const StatByName call = stat_by_name_call();
+    if (call == nullptr) return ERROR_CALL_NOT_IMPLEMENTED;
+    NamedStat found{};
+    if (!call(name, BASIC_STAT, &found, sizeof(found))) return ::GetLastError();
+    const bool has_id =
+        found.volume != 0 && (found.id[0] != 0 || found.id[1] != 0);
+    if ((found.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        found.device_type != DISK || !has_id)
+        return ERROR_NOT_SUPPORTED;
+    out.size = static_cast<std::uint64_t>(found.end_of_file.QuadPart);
+    out.mtime_ns = unix_ns(found.write_time);
+    out.id = {found.volume, found.id[0], found.id[1]};
+    out.kind = kind_of(found.attributes, 0);
+    out.mode = mode_of(out.kind, found.attributes);
+    return 0;
+}
+
 Expected<fs::FileStat, Error> stat_handle(HANDLE handle, StringView name) {
     BY_HANDLE_FILE_INFORMATION info;
     if (!::GetFileInformationByHandle(handle, &info))

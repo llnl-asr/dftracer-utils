@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/store/store_id.h>
@@ -69,13 +70,13 @@ bool name_new_store_id(const dstd::Dir& dir, dstd::StringView name) {
 enum class OldId { Keep, Replace };
 
 /// Writes a new id to a file of its own name and then gives that file the name
-/// store.id, so no reader sees a short one. False when store.id is not the file
-/// made here.
-bool make_store_id(const dstd::File& dir, OldId old) {
+/// store.id, so no reader sees a short one. Returns the id, or none when
+/// store.id is not the file made here.
+dstd::Optional<std::uint64_t> make_store_id(const dstd::File& dir, OldId old) {
     const auto id = dstd::random_bits();
-    if (!id) return false;
+    if (!id) return dstd::nullopt;
     const auto temp_id = dstd::random_bits();
-    if (!temp_id) return false;
+    if (!temp_id) return dstd::nullopt;
     const dstd::String name =
         dstd::fmt<"{}.{:016x}.tmp">(STORE_ID_FILE, *temp_id);
     const dstd::String text = dstd::fmt<"{:016x}">(*id);
@@ -84,13 +85,13 @@ bool make_store_id(const dstd::File& dir, OldId old) {
             dstd::File::open_at(dir, name,
                                 {.access = dstd::Access::Write,
                                  .creation = dstd::Creation::OnlyIfNew});
-        if (!temp) return false;
+        if (!temp) return dstd::nullopt;
         const bool written =
             temp->write_all_at(0, {text.data(), text.size()}).has_value();
         const bool closed = temp->close().has_value();
         if (!written || !closed) {
             dir.remove_at(name).discard();
-            return false;
+            return dstd::nullopt;
         }
     }
     bool is_named = false;
@@ -102,7 +103,8 @@ bool make_store_id(const dstd::File& dir, OldId old) {
     }
     // A hard link leaves the first name too.
     if (!is_named || old == OldId::Keep) dir.remove_at(name).discard();
-    return is_named;
+    if (!is_named) return dstd::nullopt;
+    return *id;
 }
 
 }  // namespace
@@ -160,14 +162,16 @@ std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
     if (found.state == IdFile::Missing) {
         // It fails too when another process made the file first, whose id the
         // read gives.
-        static_cast<void>(make_store_id(dir, OldId::Keep));
-        found = read_store_id(dir);
+        if (const auto id = make_store_id(dir, OldId::Keep))
+            found = {IdFile::Found, *id};
+        else
+            found = read_store_id(dir);
         if (seen) *seen = found.state;
     }
     if (found.state == IdFile::Invalid) {
         // The creator died before it wrote the id. Racing repairs each rename
         // a whole file, and every one of them reads the winner's.
-        if (!make_store_id(dir, OldId::Replace)) return 0;
+        if (!make_store_id(dir, OldId::Replace).has_value()) return 0;
         found = read_store_id(dir);
         if (seen) *seen = found.state;
     }

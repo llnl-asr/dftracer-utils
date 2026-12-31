@@ -25,14 +25,21 @@ constexpr std::uint32_t OWNER_WRITE_BIT = 0200;
 
 enum class Links : std::uint8_t { Follow, Keep };
 
-/// Opens the entry at @p path, which can be a directory.
-Expected<File, Error> open_entry(PathView path, DWORD access, Links links) {
-    StringView text = path.str();
+bool is_absent(DWORD error) noexcept {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+/// The name of the entry at @p path for a call that keeps or follows links.
+WidePath entry_name(PathView path, Links links) {
     // The system follows a link whose name has a separator at its end.
-    if (links == Links::Keep) {
-        text = internal::strip_trailing_separators(text);
-    }
-    const WidePath name(text);
+    return WidePath(links == Links::Keep
+                        ? internal::strip_trailing_separators(path.str())
+                        : path.str());
+}
+
+/// Opens the entry at @p path, which can be a directory and has the @p name.
+Expected<File, Error> open_entry(PathView path, const WidePath& name,
+                                 DWORD access, Links links) {
     if (name.error() != 0)
         return Unexpected(windows_error(name.error(), path.str()));
     HANDLE handle = ::CreateFileW(
@@ -45,8 +52,20 @@ Expected<File, Error> open_entry(PathView path, DWORD access, Links links) {
     return File::from_native_handle(internal::from_system(handle));
 }
 
+Expected<File, Error> open_entry(PathView path, DWORD access, Links links) {
+    return open_entry(path, entry_name(path, links), access, links);
+}
+
 Expected<FileStat, Error> stat_path(PathView path, Links links) {
-    auto entry = open_entry(path, FILE_READ_ATTRIBUTES, links);
+    const WidePath name = entry_name(path, links);
+    if (name.error() == 0) {
+        FileStat out;
+        const DWORD error = internal::stat_name(name.c_str(), out);
+        if (error == 0) return out;
+        if (is_absent(error))
+            return Unexpected(windows_error(error, path.str()));
+    }
+    auto entry = open_entry(path, name, FILE_READ_ATTRIBUTES, links);
     if (!entry) return Unexpected(entry.error());
     return internal::stat_handle(to_system(entry->native_handle()), path.str());
 }
@@ -115,19 +134,24 @@ Expected<FileStat, Error> lstat(PathView path) {
     return stat_path(path, Links::Keep);
 }
 
-// Asks for the attributes by name first, which opens no handle.
+// Asks by name first, which opens no handle. The attributes are the slower of
+// the two calls, but each Windows has them.
 Expected<bool, Error> exists(PathView path) {
     const WidePath name(path.str());
     if (name.error() != 0)
         return Unexpected(windows_error(name.error(), path.str()));
-    const DWORD attributes = ::GetFileAttributesW(name.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = ::GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-            return false;
-    } else if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        return true;
+    FileStat ignored;
+    DWORD error = internal::stat_name(name.c_str(), ignored);
+    if (error == 0) return true;
+    if (!is_absent(error)) {
+        const DWORD attributes = ::GetFileAttributesW(name.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            error = ::GetLastError();
+        } else if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            return true;
+        }
     }
+    if (is_absent(error)) return false;
     const auto found = stat(path);
     if (found) return true;
     if (found.error().is(Condition::NotFound)) return false;

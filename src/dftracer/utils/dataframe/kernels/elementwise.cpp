@@ -1417,7 +1417,9 @@ bool dense_cumsum(const T* in, T* out, std::int64_t n) {
         [&](std::int64_t b, std::int64_t e, T before) {
             const std::uint64_t seen =
                 sizes[static_cast<std::size_t>(b / GRAIN)];
-            if (has_room(before) && seen >> CHUNK_CELL_BITS == 0) {
+            // A backend may give more than one chunk in a call.
+            if (e - b <= GRAIN && has_room(before) &&
+                seen >> CHUNK_CELL_BITS == 0) {
                 for (std::int64_t i = b; i < e; ++i)
                     out[i] = wrap_add(before, out[i]);
                 return;
@@ -1521,6 +1523,13 @@ static DFTRACER_UTILS_CUM_SCAN_ENTRY(cumsum_scan, CumSumKernel, cumsum_one,
             return integer_cumsum<std::uint64_t>(*a, sum.u);
         if (a->type == TypeId::Int64 || a->type == TypeId::Duration)
             return integer_cumsum<std::int64_t>(*a, sum.i);
+        // Fewer cells than this of 32 bits or less cannot leave 64 bits.
+        if (running_type(a->type) != a->type && a->length >= std::int64_t{1}
+                                                                 << 31) {
+            Series wide{dftu_series_cast(
+                a, static_cast<std::int32_t>(running_type(a->type)))};
+            return dftu_series_cumsum(wide.handle());
+        }
     }
     dftu_series* out = cumsum_scan(a);
     if (!out || out->type != TypeId::Float64 || out->length == 0) return out;

@@ -291,6 +291,11 @@ dataframe::LazyFrame map_source(dataframe::LazyFrame inner,
                                 dataframe::Schema schema, FrameFn map,
                                 FrameFn shape = {});
 
+// detail::name_scan_columns() for a plan over a finish_source() or a
+// map_source(): the scan inside it names the columns.
+dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_past_steps(
+    const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked);
+
 // `f` with the columns `in` names, in order; one its rows lack is null.
 dataframe::DataFrame aligned(
     dataframe::DataFrame f,
@@ -740,6 +745,12 @@ class Applier {
     // The lost_token column of the column `name`, if there is one. A stage that
     // gives `name` other values takes it away.
     dstd::Optional<dstd::String> lost_column(dstd::StringView name) const;
+
+    // The hidden column of `field`, if the catalog does not list the field: a
+    // stage that takes the field away takes this one too.
+    dstd::Optional<dstd::String> open_read(dstd::StringView field);
+
+    void drop_columns(dstd::Span<const dstd::String> names);
 
     // The column `it` names when it is its own column, else a hidden column
     // `tmp` computed from it.

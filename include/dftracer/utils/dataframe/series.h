@@ -585,7 +585,7 @@ class Series {
     /// Rolling-window reduction (`op` = Sum/Mean/Min/Max) over `window`
     /// trailing rows (first window-1 null). A sum of an integer column is Int64
     /// or Uint64 and its min and max keep the column's type; the rest are
-    /// Float64. An integer sum past its type gives an invalid Series.
+    /// Float64. A window whose integer sum does not fit its type is null.
     Series rolling(RollingOp op, std::int64_t window) const;
     /// Rolling sample variance / std over `window` trailing rows (first
     /// window-1 null), as Float64.

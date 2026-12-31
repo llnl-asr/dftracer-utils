@@ -809,11 +809,12 @@ class LazyFrame {
     /// order. Both sides are sorted by (by, time) with the spilling sort and
     /// merged under the plan's budget (the automatic one when none is set),
     /// holding only the right rows of the current by-group window; over a plan
-    /// whose columns are only known once it runs, both are collected. An
-    /// InvalidArgument error (kept as @ref status()) for a negative or NaN
-    /// `tolerance`, unequal or non-numeric key types or a second name clash,
-    /// and a NotFound one for a missing column, when the schemas are known
-    /// here.
+    /// whose columns are only known once it runs, both are collected. Two
+    /// number types compare as in DataFrame::asof: integers by value, others as
+    /// doubles. An InvalidArgument error (kept as @ref status()) for a negative
+    /// or NaN `tolerance`, a non-numeric time, other unequal types or a second
+    /// name clash, and a NotFound one for a missing column, when the schemas
+    /// are known here.
     LazyFrame asof(LazyFrame other, dstd::String on,
                    dstd::Vector<dstd::String> by, AsofDirection direction,
                    dstd::Optional<double> tolerance = dstd::nullopt) const;

@@ -422,6 +422,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
     };
     const auto* src = dynamic_cast<const ViewSource*>(
         dataframe::detail::plan_source(lf).get());
+    if (!src && !held_only) return name_past_steps(lf, asked);
     if (!src || !src->undeclared_columns()) return dstd::nullopt;
     const detail::ScanPlan& plan = src->scan_plan();
     if (plan->table || !plan->select.empty()) return dstd::nullopt;

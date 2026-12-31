@@ -2370,7 +2370,11 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         ``direction`` is ``"backward"`` (largest ts <= self.ts), ``"forward"``
         (smallest ts >= self.ts), or ``"nearest"``. ``tolerance`` (if given)
         bounds the allowed time distance. Output is all left columns then the
-        right value columns; unmatched left rows get null right values."""
+        right value columns; unmatched left rows get null right values.
+
+        Times and keys can have two number types. Two integer types compare by
+        value. An integer beside a double compares as a double, so an integer
+        past 2^53 counts as the double nearest to it."""
         return _bound(_ext.DataFrame.asof(self, other, on, as_names(by), direction, tolerance))
 
     def interval(

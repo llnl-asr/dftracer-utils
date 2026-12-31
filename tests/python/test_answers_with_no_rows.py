@@ -631,6 +631,176 @@ def test_a_list_field_stays_a_list(steps: str, scanned: bool, tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("steps", ["select c = {0}", "sort args.r | derive c = {0} | select c"])
+@pytest.mark.parametrize(
+    "read",
+    ["args.z", "args.n", "args.z[-1]", "args.z[0]", "first(args.z)", "len(args.z)", "max(args.z)"],
+)
+def test_a_list_with_no_item_in_any_record_keeps_its_type(
+    read: str, steps: str, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", {"r": 1, "z": [], "n": None}, {"r": 2, "z": [], "n": []})
+    if scanned:
+        TraceViewer(path).collect()
+    none, some = (
+        _types(TraceViewer(path).duql(f"where args.r > {low} | {steps.format(read)}").collect())
+        for low in (9, 0)
+    )
+    kind = {"args.z": "list", "args.n": "list", "max(args.z)": "bool"}.get(read, "int64")
+    assert none == some
+    assert none["c"].startswith(kind)
+
+
+READS_OF_A_LIST = [
+    "derive c = args.l[-1]",
+    "derive c = args.l[0]",
+    "derive c = args.l[args.r]",
+    "derive c = first(args.l), d = last(args.w)",
+    "derive c = args.l",
+    "derive c = any(args.l, . > 1)",
+    "derive c = keys(args)",
+    "derive c = args.r + 1",
+    "derive c = args.r + 1, d = args.l[-1] | drop d",
+    "derive c = 1 | where args.l[-1] == 3",
+    "where args.l[-1] >= 0 | derive c = 1",
+    "sort args.l[0]",
+    "sort args.r | where args.l[-1] >= 0",
+    "window sort ts { w = sum(args.l[-1]) }",
+    "derive c = args.l[-1] | distinct",
+    "derive c = args.l[-1] | union (from data | derive c = args.l[0])",
+    "group args.l[-1] { n = count() }",
+    "group name { n = max(args.l[-1]) }",
+    "group k = last(args.l) { n = count() }",
+]
+
+
+@pytest.mark.parametrize("rows", ["none", "all"])
+@pytest.mark.parametrize("query", READS_OF_A_LIST)
+def test_a_read_of_a_list_adds_no_column(query: str, rows: str, tmp_path: Path) -> None:
+    if rows == "none":
+        query = f"where args.r > 9 | {query}"
+    fresh = TraceViewer(_write(tmp_path / "a.pfw.gz", *LISTS)).duql(query).collect()
+    path = _write(tmp_path / "b.pfw.gz", *LISTS)
+    TraceViewer(path).collect()
+    scanned = TraceViewer(path).duql(query).collect()
+    assert "args.l" not in fresh.columns
+    assert _types(fresh) == _types(scanned)
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    ("steps", "name"),
+    [
+        ("derive c = args.l[-1] | select c, args.l", "args.l"),
+        ("derive c = args.l[-1] | select args.l, c | sort c", "args.l"),
+        ("derive c = args.l[-1] | rename kept = args.l", "kept"),
+        ("derive c = args.l[-1], kept = args.l", "kept"),
+    ],
+)
+def test_a_list_that_a_query_names_stays(
+    steps: str, name: str, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    frame = TraceViewer(path).duql(steps).collect()
+    assert frame[name].to_list() == [[1, 2], [3]]
+    assert frame["c"].to_list() == [2, 3]
+
+
+def test_plans_that_share_a_scan_or_a_join_add_no_list(tmp_path: Path) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    plans = [
+        TraceViewer(path).duql(query).lazy()
+        for query in ("derive c = args.l[-1]", "derive c = args.r, d = last(args.w)")
+    ]
+    keys = DataFrame({"c": [2, 3], "z": [7, 8]}).lazy()
+    frames = [*collect_all(plans), keys.join(plans[0], on=["c"]).collect()]
+    for frame in frames:
+        assert not {"args.l", "args.w"} & set(frame.columns)
+        assert {"args.r", "args.l.0", "c"} <= set(frame.columns)
+        assert frame.num_rows == 2
+
+
+def test_a_later_step_reads_a_field_that_a_query_reads(tmp_path: Path) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    plan = TraceViewer(path).duql("derive c = args.r + 1, d = args.l[-1]").lazy()
+    lists = [[1, 2], [3]]
+    assert plan.select("args.l", "d").collect()["args.l"].to_list() == lists
+    assert plan.filter(col("args.r") > 1).collect()["c"].to_list() == [3]
+    assert plan.sort("args.r", descending=True).collect()["c"].to_list() == [3, 2]
+    assert plan.with_column("args.l", col("args.l")).collect()["args.l"].to_list() == lists
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+def test_a_later_step_reads_a_field_that_a_query_does_not_read(
+    scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    plan = TraceViewer(path).duql("derive c = args.l[-1] + 1").lazy()
+    got = plan.select("args.none", "c", "args.w").collect()
+    assert got["args.none"].to_list() == [None, None]
+    assert got["c"].to_list() == [3, 4]
+    whole = TraceViewer(path).lazy().select("args.w").collect()
+    assert got["args.w"].to_list() == whole["args.w"].to_list()
+    dropped = TraceViewer(path).duql("derive c = args.l[-1] | drop args.r").lazy()
+    with pytest.raises(LookupError, match="args.r"):
+        dropped.select("args.r").collect()
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("rows", ["none", "all"])
+@pytest.mark.parametrize("read", ["args.r", "args.l[-1]"])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "window { d = running_sum(args.r) }",
+        "window name sort ts { d = row_number() } | where d > 0",
+        "window sort ts { d = lag(args.r) } | window { e = running_sum(args.r) }",
+        "distinct | window { d = running_sum(args.r) }",
+        "sort args.r",
+        "session name gap 10 as burst",
+        "expand args.w as i | sort args.r",
+    ],
+)
+def test_a_later_step_reads_a_field_past_a_stage_that_ends_the_batches(
+    stage: str, read: str, rows: str, scanned: bool, tmp_path: Path
+) -> None:
+    path = _write(tmp_path / "t.pfw.gz", *LISTS)
+    if scanned:
+        TraceViewer(path).collect()
+    low = 9 if rows == "none" else 0
+    plan = TraceViewer(path).duql(f"where args.r > {low} | derive c = {read} | {stage}").lazy()
+    rs = plan.select("args.r", "c").collect()["args.r"].to_list()
+    assert sorted(set(rs)) == ([] if rows == "none" else [1, 2])
+    assert plan.filter(col("args.r") > 1).collect().num_rows == rs.count(2)
+    if not stage.startswith("distinct"):
+        got = plan.select("args.r", "args.l").collect()
+        lists = {1: [1, 2], 2: [3]}
+        assert got["args.l"].to_list() == [lists[r] for r in got["args.r"].to_list()]
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("read", ["args.r", "args.l[-1]", "r"])
+def test_a_field_that_a_query_takes_away_is_gone(read: str, scanned: bool, tmp_path: Path) -> None:
+    def run(at: int, steps: str) -> DataFrame:
+        (tmp_path / str(at)).mkdir()
+        path = _write(tmp_path / str(at) / "t.pfw.gz", *LISTS)
+        if scanned:
+            TraceViewer(path).collect()
+        return TraceViewer(path).duql(f"derive c = {read} | {steps}").collect()
+
+    renamed = run(0, "rename z = args.r")
+    assert renamed["z"].to_list() == [1, 2]
+    assert "args.r" not in renamed.columns
+    for at, stage in enumerate(("drop args.r", "rename z = args.r"), 1):
+        with pytest.raises(DFTUtilsValueError, match="has no column 'args.r'"):
+            run(at, f"{stage} | derive d = args.r")
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
 @pytest.mark.parametrize("name", ["float", "int"])
 def test_a_cast_of_a_field_no_record_holds_has_its_type(
     name: str, scanned: bool, tmp_path: Path

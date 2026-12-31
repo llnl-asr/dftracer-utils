@@ -114,28 +114,16 @@ dstd::Result<DataFrame> asof(const DataFrame& left, const DataFrame& right,
                              dstd::Span<const dstd::String> by,
                              AsofDirection direction,
                              dstd::Optional<double> tolerance) {
-    dstd::Result<DataFrame> out =
-        asof_raw(left, right, left, right, on, by, direction, tolerance);
-    if (out) index_keep<"asof">(left, *out);
-    return out;
-}
-
-dstd::Result<DataFrame> ops::asof_of_rows(const DataFrame& left,
-                                          const DataFrame& right,
-                                          dstd::StringView on,
-                                          dstd::Span<const dstd::String> by,
-                                          AsofDirection direction,
-                                          dstd::Optional<double> tolerance) {
     DataFrame l = left.share();
     DataFrame r = right.share();
     const auto meet = [&](dstd::StringView name) -> dstd::Result<void> {
-        const auto lc = column_named(left, name, "asof");
+        const auto lc = ops::column_named(left, name, "asof");
         if (!lc) return lc.error();
-        const auto rc = column_named(right, name, "asof");
+        const auto rc = ops::column_named(right, name, "asof");
         if (!rc) return rc.error();
         Series& a = l.columns[*lc];
         Series& b = r.columns[*rc];
-        if (!asof_as_doubles(a.data_type(), b.data_type())) return {};
+        if (!ops::asof_as_doubles(a.data_type(), b.data_type())) return {};
         a = a.cast(TypeId::Float64);
         b = b.cast(TypeId::Float64);
         return {};
@@ -148,4 +136,5 @@ dstd::Result<DataFrame> ops::asof_of_rows(const DataFrame& left,
     if (out) index_keep<"asof">(left, *out);
     return out;
 }
+
 }  // namespace dftracer::utils::dataframe

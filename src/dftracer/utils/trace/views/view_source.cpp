@@ -1636,13 +1636,24 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
                            : dataframe::scalar(dataframe::TypeId::Unknown);
         return item;
     };
+    // Whether the notes have `field` only as lists, and no item of them.
+    const auto is_bare_list = [&](dstd::StringView field) {
+        const auto it = harvested.find(harvested_key(
+            by_path ? field
+                    : dftracer::utils::common::strip_args_prefix(field)));
+        return it != harvested.end() &&
+               it->second.id == dataframe::TypeId::List;
+    };
     auto resolve = [&](dstd::StringView name) {
         const dataframe::TypeId id = detail::row_column_type(name, by_path);
         if (id != dataframe::TypeId::Unknown) return dataframe::scalar(id);
         const dstd::String key = harvested_key(detail::window_inner(name));
         const auto it = harvested.find(key);
         if (after_scan)
-            return it == harvested.end() ? dataframe::scalar(id) : it->second;
+            return it == harvested.end() ||
+                           it->second.id == dataframe::TypeId::List
+                       ? dataframe::scalar(id)
+                       : it->second;
         // A row can hold another type than the catalogs that are there say, but
         // not one of a declared field.
         if (!is_whole &&
@@ -1678,12 +1689,18 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         }
         // The type that the reader gives the list.
         const dstd::String reads[] = {dstd::String(sel)};
-        return detail::build_row_frame(dstd::Span<const detail::FoldEvent>{},
-                                       dftracer::utils::dstd::StringIntern(),
-                                       reads, 1.0, by_path)
-            .columns[0]
-            .data_type()
-            .set_untyped(!is_known);
+        dataframe::DataType type =
+            detail::build_row_frame(dstd::Span<const detail::FoldEvent>{},
+                                    dftracer::utils::dstd::StringIntern(),
+                                    reads, 1.0, by_path)
+                .columns[0]
+                .data_type();
+        // Only the items of lists with no item are a guess.
+        if (!is_known && is_bare_list(field))
+            type.fields.front().type.set_untyped(true);
+        else
+            type.set_untyped(!is_known);
+        return type;
     };
     // The rows give a list for a field that has only the paths of its items,
     // unless the plan asks for a scalar.
@@ -1694,7 +1711,7 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         const auto& scalars = plan_->scalar_columns;
         if (type.id != dataframe::TypeId::Unknown ||
             std::find(scalars.begin(), scalars.end(), field) != scalars.end() ||
-            !noted_item(field))
+            (!noted_item(field) && !is_bare_list(field)))
             return type;
         return noted(detail::list_token("a", field));
     };

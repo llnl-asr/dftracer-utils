@@ -716,6 +716,11 @@ struct ColTypeMap : dftracer::utils::dstd::StringViewMap<
     bool is_whole = true;
 };
 
+bool is_list(trace::index::store::ColumnType type) {
+    return type == trace::index::store::ColumnType::List ||
+           type == trace::index::store::ColumnType::BareList;
+}
+
 // The catalog stats of many files by path or column name.
 struct PathStats
     : dftracer::utils::dstd::StringViewMap<trace::index::store::PathStat> {
@@ -750,7 +755,9 @@ ColTypeMap typed(PathStats& stats, ColumnsFrom from) {
         // A path of only nulls can be an item of a list too.
         if (type == ColumnType::Unknown &&
             (stat.type >= PathType::Mixed || from == ColumnsFrom::Scan))
-            type = ColumnType::List;
+            type = from == ColumnsFrom::Notes && stat.type == PathType::Array
+                       ? ColumnType::BareList
+                       : ColumnType::List;
         if (type != ColumnType::Unknown) out.emplace(path, type);
     }
     return out;
@@ -1025,7 +1032,7 @@ dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan,
     dstd::Vector<dstd::String> out;
     out.reserve(m->size());
     for (auto& [name, t] : *m)
-        if (t != trace::index::store::ColumnType::List) out.emplace_back(name);
+        if (!is_list(t)) out.emplace_back(name);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -1368,7 +1375,7 @@ dstd::Result<dstd::Vector<ColumnInfo>> schema(const ScanPlan& plan) {
     dstd::Vector<ColumnInfo> out;
     out.reserve(harvested->size());
     for (auto& [name, t] : *harvested)
-        if (t != trace::index::store::ColumnType::List)
+        if (!is_list(t))
             out.push_back(ColumnInfo{
                 dstd::String(name),
                 dstd::String(trace::index::store::column_type_name(t))});
@@ -1404,11 +1411,11 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
                                     : Form::Json;
         // A row that no catalog tells of can still widen these.
         if ((m.is_whole || (by_path && field)) && form == Form::None)
-            form = t == CT::Int64                      ? Form::Int
-                   : t == CT::Float64                  ? Form::Float
-                   : t == CT::String                   ? Form::Text
-                   : t == CT::List || t == CT::Unknown ? Form::None
-                                                       : Form::Number;
+            form = t == CT::Int64                   ? Form::Int
+                   : t == CT::Float64               ? Form::Float
+                   : t == CT::String                ? Form::Text
+                   : is_list(t) || t == CT::Unknown ? Form::None
+                                                    : Form::Number;
         if (form == Form::None) continue;
         out->emplace(by_path ? detail::column_name_of(name)
                              : detail::listed_column_name(name),
@@ -1460,6 +1467,9 @@ dstd::Result<ColumnTypes> column_types(const ScanPlan& plan, ColumnsFrom from) {
             case CT::Json:
                 type.id = dataframe::TypeId::String;
                 type.set_json(true);
+                break;
+            case CT::BareList:
+                type = dataframe::list_of(type);
                 break;
             case CT::List:
             case CT::Unknown:

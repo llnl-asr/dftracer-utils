@@ -1586,26 +1586,6 @@ class UnpivotCursor : public ReshapeCursor<UnpivotCursor> {
     dstd::Vector<dstd::String> id_, val_;
 };
 
-// One held morsel, then the rest of `in`.
-class ReplayCursor : public Cursor {
-   public:
-    ReplayCursor(Morsel first, dstd::UniquePtr<Cursor> in)
-        : first_(std::move(first)), in_(std::move(in)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (first_) {
-            dstd::Optional<Morsel> m = std::move(first_);
-            first_.reset();
-            co_return std::move(m);
-        }
-        co_return co_await in_->next(max_rows);
-    }
-
-   private:
-    dstd::Optional<Morsel> first_;
-    dstd::UniquePtr<Cursor> in_;
-};
-
 // The k rows with the largest/smallest `name`: keep a running best of <= k
 // rows, re-topk after each morsel (bounded state), emit once. When k rows of
 // the first morsel's width do not fit the budget, the input goes to a spilling
@@ -9357,14 +9337,19 @@ bool has_user_types(const LazyOp& op) {
     return runs_user_code(op);
 }
 
-// Whether each morsel of `lf` has the types that its schema gives.
-bool has_sure_types(const LazyFrame& lf) {
+}  // namespace
+
+bool lazy_internal::has_sure_types(const LazyFrame& lf) {
     const auto& ops = detail::PlanAccess::ops(lf);
     return !detail::PlanAccess::source(lf).undeclared_columns() &&
            std::none_of(ops.begin(), ops.end(), [](const auto& op) {
                return has_user_types(*op) || !operands_of(*op).empty();
            });
 }
+
+namespace {
+
+using lazy_internal::has_sure_types;
 
 // The types that every morsel after `op` has, when `in` has those before it.
 Schema sure_after(const LazyOp& op, Schema in) {
@@ -12292,6 +12277,12 @@ LazyFrame lazy_internal::sort_keeping_ties(const LazyFrame& plan,
                                    dstd::Vector<bool>{true}, true}});
 }
 
+LazyFrame lazy_internal::with_row_numbers(const LazyFrame& plan,
+                                          dstd::StringView name) {
+    return detail::PlanAccess::with_op(
+        plan, LazyOp{WithRowIndexOp{dstd::String(name)}});
+}
+
 coro::CoroTask<dstd::Result<DataFrame>> join_chunks(DataFrame f) {
     dstd::Vector<dstd::Optional<dstd::Error>> failed(f.columns.size());
     co_await each_column(f.columns.size(), [&f, &failed](std::size_t c) {
@@ -12921,6 +12912,35 @@ dstd::Optional<LazyFrame> rebase_wider(
             if (!c->casts.empty()) return dstd::nullopt;
             out.push_back(dstd::make_shared<LazyOp>(
                 LazyOp{make_concat(std::move(*other))}));
+        } else if (const auto* o = std::get_if<FrameOp>(&node)) {
+            // Only an op that gives its one input back and appends columns,
+            // such as a window, has the new columns in its output too.
+            if (!o->args || !o->args->frames().empty() ||
+                !o->out_types.empty() || o->out_names.size() < was.size() ||
+                !std::equal(was.begin(), was.end(), o->out_names.begin()))
+                return dstd::nullopt;
+            FrameOp next = *o;
+            next.out_names = now;
+            for (std::size_t i = was.size(); i < o->out_names.size(); ++i) {
+                if (col_index(now, o->out_names[i]) >= 0) return dstd::nullopt;
+                next.out_names.push_back(o->out_names[i]);
+            }
+            next.in_fields =
+                PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
+                                 PlanAccess::index_decl(lf))
+                    .output_schema()
+                    .fields;
+            out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
+        } else if (const auto* s = std::get_if<SelectOp>(&node);
+                   s && col_index(s->names, REST_COLUMN) >= 0) {
+            // A new column was one of the rest.
+            SelectOp next = *s;
+            for (const dstd::String& name : now)
+                if (col_index(was, name) < 0 && col_index(next.names, name) < 0)
+                    next.names.insert(
+                        next.names.begin() + col_index(next.names, REST_COLUMN),
+                        name);
+            out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
         } else if (holds_any<SelectOp, DropOp, RenameColumnsOp, SortByOp,
                              SortByMultiOp, TopkOp, SliceOp, TailOp, SampleOp,
                              ReverseOp, TakeOp, FilterMaskOp, HeadByOp,

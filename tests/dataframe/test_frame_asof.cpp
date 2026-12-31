@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/algorithm.h>
@@ -355,6 +357,38 @@ TEST_CASE("asof - an exact ts match is taken") {
     CHECK(str_col(out, "val") == dstd::Vector<S>{"exact"});
 }
 
+TEST_CASE("asof - an integer time beside a double time") {
+    const DataFrame ints = frame({"ts"}, i64s({3, 1, 12}));
+    const DataFrame floats =
+        frame({"ts", "val"}, f64s({10.0, 2.5, 3.0}), strs({"a", "b", "c"}));
+    const auto check = [](const DataFrame& l, const DataFrame& r,
+                          AsofDirection dir, dstd::Vector<S> want) {
+        CHECK(str_col(asof_g(l, r, dir), "val") == want);
+        // The C function gives the same rows.
+        dftu_dataframe* left = dataframe_handle_wrap(l.share());
+        dftu_dataframe* right = dataframe_handle_wrap(r.share());
+        dftu_dataframe* out =
+            dftu_dataframe_asof(left, right, "ts", nullptr, 0,
+                                static_cast<dftu_asof_direction>(dir), -1);
+        REQUIRE(out);
+        CHECK(str_col(dataframe_handle_view(out), "val") == want);
+        for (dftu_dataframe* h : {left, right, out}) dftu_dataframe_free(h);
+    };
+    check(ints, floats, AsofDirection::Backward, {{}, "c", "a"});
+    check(ints, floats, AsofDirection::Forward, {"b", "c", {}});
+    check(ints, floats, AsofDirection::Nearest, {"b", "c", "a"});
+    check(frame({"ts"}, f64s({9.5, 2.0})),
+          frame({"ts", "val"}, i64s({10, 2}), strs({"a", "b"})),
+          AsofDirection::Backward, {"b", "b"});
+    constexpr std::int64_t PAST = std::int64_t{1} << 53;
+    check(frame({"ts"}, i64s({PAST})),
+          frame({"ts", "val"}, i64s({PAST + 1}), strs({"a"})),
+          AsofDirection::Backward, {{}});
+    check(frame({"ts"}, i64s({PAST + 1})),
+          frame({"ts", "val"}, f64s({9007199254740992.0}), strs({"a"})),
+          AsofDirection::Forward, {"a"});
+}
+
 TEST_CASE("asof - errors") {
     const DataFrame l = ts_frame({1});
     const DataFrame r = ts_vals({1}, {"a"});
@@ -368,7 +402,7 @@ TEST_CASE("asof - errors") {
                         AsofDirection::Backward, dstd::nullopt),
         dftracer::utils::common::ErrorCode::NotFound);
     dftu_utils_test::expect_error(
-        dataframe::asof(frame({"ts"}, f64s({1.0})), r, "ts", {},
+        dataframe::asof(frame({"ts"}, strs({"1"})), r, "ts", {},
                         AsofDirection::Backward, dstd::nullopt),
         dftracer::utils::common::ErrorCode::InvalidArgument);
     dftu_utils_test::expect_error(

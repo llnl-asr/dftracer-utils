@@ -219,7 +219,8 @@ class LazyOps(_ext.TraceViewer):
         ``(by, on)`` with the spilling sort and merged under the plan's budget
         (:meth:`memory_budget`, else the automatic one), holding only the right
         rows of the current ``by`` group window, so neither plan is collected.
-        Rows come out ordered by ``(by, on)``, as the eager join returns them."""
+        Rows come out ordered by ``(by, on)``, as the eager join returns them.
+        Two number types compare as in :meth:`DataFrame.asof`."""
         return self.lazy().asof(other, on, by, direction, tolerance)
 
     def interval(

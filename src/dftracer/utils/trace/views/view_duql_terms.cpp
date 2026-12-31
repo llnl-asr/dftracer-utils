@@ -211,6 +211,9 @@ void Applier::leave_scan(dstd::StringView stage) {
             else if (is_bare && can_root_hold(f))
                 r = is_object ? detail::member_token(f, path)
                               : detail::own_token(path);
+            // The rows have it only where it is no list and no object.
+            else if (!is_listed && !closed_ && !detail::is_own_token(r))
+                r = detail::own_token(r);
             if (!is_listed && !is_object && !is_array(f)) unlisted.push_back(r);
             only.add(r);
             if (has(ordered_, f) && !is_object && !is_array(f)) add_lost(r);
@@ -275,8 +278,6 @@ bool Applier::name_paths(dstd::Span<const dstd::String> read,
     dstd::Vector<dataframe::Field> named;
     dstd::Vector<dstd::String> scalar_reads;
     for (std::size_t i = cols_.size(); i < read.size(); ++i) {
-        // The scan names a column by its flat key, so `a[0]` comes as `a.0`.
-        const bool is_own = detail::is_own_token(read[i]);
         const dstd::StringView field = detail::window_inner(read[i]);
         if (detail::is_mark(read[i])) {
             named.push_back(dataframe::Field{
@@ -284,11 +285,16 @@ bool Applier::name_paths(dstd::Span<const dstd::String> read,
                 true});
             continue;
         }
-        if (field != detail::select_source_field(field) ||
-            detail::column_name_of(detail::arg_key_of(field)) != field)
-            return false;
+        // The scan names a column by its flat key, so `a[0]` comes as `a.0`,
+        // and the read of `a[0]` or of the items of a list is a hidden column.
+        const bool is_own =
+            detail::is_own_token(read[i]) ||
+            field != detail::select_source_field(field) ||
+            detail::column_name_of(detail::arg_key_of(field)) != field;
         named.push_back(
-            dataframe::Field{dstd::String(read[i]),
+            dataframe::Field{is_own && !detail::is_own_token(read[i])
+                                 ? detail::own_token(read[i])
+                                 : dstd::String(read[i]),
                              dataframe::scalar(is_own ? root_first_type(field)
                                                       : observed(field)),
                              true});
@@ -525,9 +531,11 @@ bool is_guess(const dataframe::Series& c) {
 // Whether the lists of `c` hold no item, so its item type is a guess. A column
 // of no rows has the type that the plan knows, if it knows one.
 bool has_no_items(const dataframe::Series& c) {
-    if (c.length() == 0)
-        return c.type() == dataframe::TypeId::List &&
-               c.data_type().is_untyped();
+    if (c.length() == 0) {
+        const dataframe::DataType type = c.data_type();
+        return type.id == dataframe::TypeId::List &&
+               (type.is_untyped() || type.fields.front().type.is_untyped());
+    }
     const dataframe::Series rows = c.is_flat() ? c.share() : c.materialize();
     const auto n = static_cast<std::size_t>(rows.length());
     if (rows.type() == dataframe::TypeId::List)
@@ -1235,9 +1243,12 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                         common::ErrorCode::InvalidArgument, text,
                         called.error().message());
                 dstd::Optional<dataframe::DataType> type = *called;
-                if (std::holds_alternative<duql::TIndex>(term->node) &&
-                    has_no_items(values[0]))
-                    type.reset();
+                const auto* call = std::get_if<duql::TCall>(&term->node);
+                const bool is_item =
+                    std::holds_alternative<duql::TIndex>(term->node) ||
+                    (call && values.size() == 1 &&
+                     (call->fn == duql::Fn::Min || call->fn == duql::Fn::Max));
+                if (is_item && has_no_items(values[0])) type.reset();
                 f.names.emplace_back(name);
                 f.columns.push_back(
                     batch_call(*term, values, keys, type, rows));
@@ -1596,6 +1607,22 @@ dstd::Optional<dstd::String> Applier::lost_column(dstd::StringView name) const {
     return lost;
 }
 
+dstd::Optional<dstd::String> Applier::open_read(dstd::StringView field) {
+    // The hidden column of a bare name holds the value at the root.
+    if (schema_.args_fallback && !common::has_args_prefix(field))
+        return dstd::nullopt;
+    dstd::String own = detail::own_token(field);
+    if (!index(own) || indexed(field)) return dstd::nullopt;
+    return own;
+}
+
+void Applier::drop_columns(dstd::Span<const dstd::String> names) {
+    std::erase_if(cols_, [&](const dataframe::query::VectorColumn& c) {
+        return std::find(names.begin(), names.end(), c.name) != names.end();
+    });
+    v_ = v_.with_lazy(v_.lazy().drop(std_strs(names)));
+}
+
 void Applier::rename(dstd::Vector<dstd::String> to) {
     for (std::size_t i = 0; i < to.size(); ++i) cols_[i].name = to[i];
     lines.push_back("rename " + joined(to));
@@ -1719,27 +1746,23 @@ Status Applier::stage(const duql::PipelineDerive& d) {
 Status Applier::stage(const duql::PipelineDrop& d) {
     leave_scan("drop");
     dstd::Vector<dstd::String> names = strings_of(d.names);
-    for (const dstd::StringView n : d.names)
+    for (const dstd::StringView n : d.names) {
         if (auto lost = lost_column(n)) names.push_back(std::move(*lost));
-    cols_.erase(
-        std::remove_if(cols_.begin(), cols_.end(),
-                       [&](const dataframe::query::VectorColumn& c) {
-                           return std::any_of(
-                               names.begin(), names.end(),
-                               [&](dstd::StringView n) { return n == c.name; });
-                       }),
-        cols_.end());
+        if (auto own = open_read(n)) names.push_back(std::move(*own));
+    }
     for (const dstd::StringView n : d.names)
         if (common::has_args_prefix(n))
             std::erase(only_hidden_, common::strip_args_prefix(n));
     lines.push_back(dstd::fmt<"drop {}">(joined(d.names)));
-    v_ = v_.with_lazy(v_.lazy().drop(std_strs(names)));
+    drop_columns(names);
     return {};
 }
 
 Status Applier::stage(const duql::PipelineRename& r) {
     leave_scan("rename");
     dstd::Vector<dstd::String> from, to;
+    // A field read as a hidden column can still come among the undeclared ones.
+    dstd::Vector<dstd::String> hidden;
     for (const auto& [next, old] : r.pairs) {
         // A field that is no column of the rows, such as a list, was read for
         // this stage. A bare name of an arg names no column.
@@ -1747,6 +1770,10 @@ Status Applier::stage(const duql::PipelineRename& r) {
                                              common::has_args_prefix(old));
         if (common::has_args_prefix(old))
             std::erase(only_hidden_, common::strip_args_prefix(old));
+        if (is_read)
+            hidden.emplace_back(old);
+        else if (auto own = open_read(old))
+            hidden.push_back(std::move(*own));
         from.push_back(is_read ? detail::own_token(old) : dstd::String(old));
         to.push_back(dstd::String(next));
         if (auto lost = lost_column(from.back())) {
@@ -1754,6 +1781,7 @@ Status Applier::stage(const duql::PipelineRename& r) {
             to.push_back(detail::lost_token(next));
         }
     }
+    if (!hidden.empty()) drop_columns(hidden);
     dstd::Vector<dstd::String> after = names();
     for (std::size_t k = 0; k < from.size(); ++k)
         if (const auto i = index(from[k])) after[*i] = to[k];

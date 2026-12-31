@@ -3182,6 +3182,33 @@ TEST_CASE("a group sum over a selection wraps as the flat sum does") {
     CHECK(got == want);
 }
 
+TEST_CASE("a running sum past its type is null when a call has many chunks") {
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 20;
+    constexpr std::int64_t CELL = (std::int64_t{1} << 39) - 1;
+    constexpr std::int64_t FIRST = std::int64_t{1} << 62;
+    constexpr std::int64_t N = 12 * GRAIN;
+    Idx values(static_cast<std::size_t>(N), CELL);
+    std::fill_n(values.begin(), GRAIN, 0);
+    values[0] = FIRST;
+    set_parallel_backend(
+        [](void*, std::int64_t n, std::int64_t grain,
+           void (*body)(void*, std::int64_t, std::int64_t), void* ctx) {
+            body(ctx, 0, std::min(n, grain));
+            if (grain < n) body(ctx, grain, n);
+        },
+        nullptr);
+    const Series sum = Series::flat_i64(values.data(), N).cumsum();
+    set_parallel_backend(nullptr, nullptr);
+    const std::int64_t fit =
+        (std::numeric_limits<std::int64_t>::max() - FIRST) / CELL;
+    const std::int64_t last = GRAIN + fit - 1;
+    CHECK(sum.null_count() == N - 1 - last);
+    CHECK(sum.data<std::int64_t>()[last] == FIRST + fit * CELL);
+    CHECK_FALSE(sum.is_null(last));
+    CHECK(sum.is_null(last + 1));
+    CHECK(sum.is_null(N - 1));
+}
+
 TEST_CASE("a chunked float reduce keeps the order of the flat kernel") {
     const double a[] = {1e16};
     const double b[] = {-1e16, 1};

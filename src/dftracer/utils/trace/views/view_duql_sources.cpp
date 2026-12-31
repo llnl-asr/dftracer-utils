@@ -64,6 +64,46 @@ class InnerSource final : public dataframe::Source {
                dataframe::lazy_internal::reads_open_source(inner_);
     }
 
+    // `lf`, a plan over this source, with `asked` named at the scan inside it.
+    dstd::Result<dstd::Optional<dataframe::LazyFrame>> named(
+        const dataframe::LazyFrame& lf,
+        dstd::Span<const dstd::String> asked) const {
+        auto inner = detail::name_scan_columns(inner_, asked, false);
+        if (!inner || !*inner) return inner;
+        if (auto loaded = dataframe::load_schema(**inner); !loaded)
+            return loaded.error();
+        const dstd::Vector<dstd::String> has = field_names(schema_);
+        dataframe::Schema schema = schema_;
+        for (const dataframe::Field& f : (*inner)->output_schema().fields) {
+            if (std::find(asked.begin(), asked.end(), f.name) == asked.end())
+                continue;
+            if (std::find(has.begin(), has.end(), f.name) != has.end())
+                return dstd::nullopt;
+            schema.fields.push_back(f);
+        }
+        dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> all;
+        for (const auto& f : schema.fields) all.emplace_back(f.name, f.type.id);
+        // The rows can lack a field that no record holds, and frame_ids()
+        // reads rows that lack a column by position.
+        const auto whole = [&all](const dstd::SharedPtr<FrameFn>& fn) {
+            return [fn, all](dataframe::DataFrame f)
+                       -> dstd::Result<dataframe::DataFrame> {
+                auto made = (*fn)(std::move(f));
+                if (!made || made->names.empty()) return made;
+                return aligned(std::move(*made), all);
+            };
+        };
+        const auto keep = [](const dataframe::LazyFrame&) {
+            return dstd::Optional<dataframe::LazyFrame>{};
+        };
+        return dataframe::detail::rebase_wider(
+            lf,
+            dstd::make_shared<InnerSource>(
+                std::move(**inner), std::move(schema), whole(fn_),
+                shape_ == fn_ ? FrameFn{} : FrameFn(whole(shape_))),
+            keep, keep);
+    }
+
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
         dataframe::ScanResult r;
@@ -202,6 +242,16 @@ class MapRows final : public detail::StreamedRows<MapRows> {
 using MapSource = InnerSource<MapRows>;
 
 }  // namespace
+
+dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_past_steps(
+    const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked) {
+    const dataframe::Source* source = dataframe::detail::plan_source(lf).get();
+    if (const auto* map = dynamic_cast<const MapSource*>(source))
+        return map->named(lf, asked);
+    if (const auto* finish = dynamic_cast<const FinishSource*>(source))
+        return finish->named(lf, asked);
+    return dstd::nullopt;
+}
 
 // `f` with the columns `in` names, in order; one its rows lack is null.
 dataframe::DataFrame aligned(

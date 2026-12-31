@@ -725,6 +725,10 @@ The stages after the scan read columns. There a missing field and a JSON
 
 A field that holds only lists is a list column. A null list, an empty list and a
 list of nulls stay three values.
+An answer with no rows gives it as a list too, also when no list has an item.
+A query with no ``select`` returns the items of a list as columns, such as
+``args.l.0``. It returns the list itself only as a column that the query names:
+``derive c = args.l[-1]`` adds ``c`` and no ``args.l``.
 ``select`` on ``TraceViewer.lazy()`` reads such a field in the same way.
 
 Put a condition that must tell missing from ``null`` in a leading ``where``,
@@ -1761,6 +1765,8 @@ the query, before the main scan, unless the index stores its rows (see
 
    - It equals pandas ``merge_asof`` with the same direction, tolerance and keys.
    - Times and keys of different number types compare as integers when both are integers, else as doubles.
+     As a double, an integer past 2^53 counts as the double nearest to it.
+   - A field that holds numbers and text compares by its numbers when the other side is a number, and its text matches nothing.
    - It runs on the engine's ``asof`` op, which collects the rows and ``s``.
      ``s`` is read in file order, before the scan.
      So it does not combine with ``into``.

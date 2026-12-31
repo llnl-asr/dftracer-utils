@@ -120,15 +120,6 @@ inline bool asof_as_is(TypeId a, TypeId b) {
 /// compare as doubles in an asof join.
 bool asof_as_doubles(const DataType& a, const DataType& b);
 
-/// asof() for a plan, whose columns can get their types from the rows: an
-/// integer beside a float compares as doubles.
-dstd::Result<DataFrame> asof_of_rows(const DataFrame& left,
-                                     const DataFrame& right,
-                                     dstd::StringView on,
-                                     dstd::Span<const dstd::String> by,
-                                     AsofDirection direction,
-                                     dstd::Optional<double> tolerance);
-
 // |left - right| <= tol in the column's own units; a negative tol rejects.
 // Integer distances compare against floor(tol), exact for any tol.
 inline bool within(const ColumnReader& l, std::int64_t il,

@@ -3775,8 +3775,8 @@ void after_forks(int forks, void (*body)()) {
         if (pid == 0) continue;
         if (pid < 0) ::_exit(13);
         int status = 0;
-        ::waitpid(pid, &status, 0);
-        ::_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 14);
+        const bool ended = ::waitpid(pid, &status, 0) == pid;
+        ::_exit(ended && WIFEXITED(status) ? WEXITSTATUS(status) : 14);
     }
     body();
 }

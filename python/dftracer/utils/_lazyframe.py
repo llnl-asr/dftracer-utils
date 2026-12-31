@@ -912,7 +912,8 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         ``(by, on)`` with the spilling sort and merged under the plan's budget
         (:meth:`memory_budget`, else the automatic one), holding only the right
         rows of the current ``by`` group window, so neither plan is collected.
-        Rows come out ordered by ``(by, on)``, as the eager join returns them."""
+        Rows come out ordered by ``(by, on)``, as the eager join returns them.
+        Two number types compare as in :meth:`DataFrame.asof`."""
         return self._new(
             _ext.LazyFrame.asof(self, _as_plan(other), on, as_names(by), direction, tolerance)
         )

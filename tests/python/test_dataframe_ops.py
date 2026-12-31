@@ -696,6 +696,32 @@ def test_asof_by_and_tolerance():
     assert _col(tol, "val") == [None, None, None]
 
 
+@pytest.mark.parametrize("budget", [None, 1, 1 << 30])
+@pytest.mark.parametrize("run", ["eager", "lazy"])
+@pytest.mark.parametrize("turned", [False, True], ids=["int left", "double left"])
+@pytest.mark.parametrize("by", [None, "k"])
+def test_asof_takes_an_integer_beside_a_double(run, turned, by, budget):
+    left = {"k": [2, 2, 2], "ts": [3, 1, 12], "id": [0, 1, 2]}
+    right = {"k": [2.0, 2.0, 2.5], "ts": [10.0, 2.5, 3.0], "val": ["a", "b", "c"]}
+    if turned:
+        left = {**left, "k": [2.0, 2.0, 2.0], "ts": [3.0, 1.0, 12.0]}
+        right = {**right, "k": [2, 2, 3], "ts": [10, 2, 3]}
+    a, b = _df(left), _df(right)
+    if run == "lazy":
+        plan = a.lazy() if budget is None else a.lazy().memory_budget(budget)
+        out = plan.asof(b.lazy(), "ts", by).collect()
+    else:
+        out = a.asof(b, "ts", by)
+    got = _dict(out)
+    assert dict(zip(got["id"], got["val"], strict=True)) == {
+        0: "b" if by else "c",
+        1: None,
+        2: "a",
+    }
+    assert got["ts"] == sorted(left["ts"])
+    assert out["ts"].dtype == a["ts"].dtype
+
+
 def test_interval_points_in_spans():
     pts = _df({"p": [5, 15, 25], "name": ["x", "y", "z"]})
     spans = _df({"lo": [0, 10], "hi": [9, 30], "span": ["A", "B"]})

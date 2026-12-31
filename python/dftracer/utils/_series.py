@@ -1877,7 +1877,8 @@ class _Expanding:
     """``s.expanding()``: the pandas expanding window object, from the
     cumulative kernels (``var`` / ``std`` from the running sum and sum of
     squares, sample ``ddof=1``). A null row repeats the previous value, as
-    pandas: the window still holds the earlier rows. A NaN is missing too."""
+    pandas: the window still holds the earlier rows. A NaN is missing too. An
+    integer sum that does not fit the 64-bit type is null."""
 
     __slots__ = ("_series",)
 
@@ -1885,7 +1886,15 @@ class _Expanding:
         self._series = series.fill_nan(None)
 
     def sum(self) -> Series:
-        return self._series.cumsum().forward_fill()
+        total = self._series.cumsum()
+        missing = self._series.null_count
+        if total.null_count == missing:
+            return total.forward_fill() if missing else total
+        # A sum past the type stays null up to the next present row.
+        fits = total.is_not_null().astype(DType.INT64)
+        held = fits.where(self._series.is_not_null(), fits.shift(len(fits))).forward_fill()
+        seen = total.forward_fill()
+        return seen.where(held.eq(1), seen.shift(len(seen)))
 
     def min(self) -> Series:
         return self._series.cummin().forward_fill()
@@ -1897,7 +1906,13 @@ class _Expanding:
         return self._series.is_not_null().astype(DType.INT64).cumsum()
 
     def mean(self) -> Series[float]:
-        return self.sum().astype("float64") / self.count()
+        total = self.sum()
+        n = self.count()
+        mean = total.astype("float64") / n
+        if total.null_count == n.eq(0).sum():
+            return mean
+        doubles = _Expanding(self._series.astype("float64")).mean()
+        return cast("Series[float]", mean.where(total.is_not_null(), doubles))
 
     def var(self) -> Series[float]:
         s = self._series.astype("float64")

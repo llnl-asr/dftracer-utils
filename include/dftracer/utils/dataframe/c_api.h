@@ -2817,8 +2817,9 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_gap_fill(
 /** As-of join of `left` to `right` on the time column `on` within the `by`
  * partition (n_by names); `tolerance` is in the units of `on`, and a
  * negative or NaN one means unbounded. Times or keys of two number types
- * compare as integers when both are, else as doubles. NULL on a NULL handle, an
- * unknown column, a bad `direction` or a type mismatch. */
+ * compare as integers when both are, else as doubles, where an integer past
+ * 2^53 is the double nearest to it. NULL on a NULL handle, an unknown column, a
+ * bad `direction` or a type mismatch. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_asof(
     const dftu_dataframe* left, const dftu_dataframe* right, const char* on,
     const char* const* by, int32_t n_by, dftu_asof_direction direction,

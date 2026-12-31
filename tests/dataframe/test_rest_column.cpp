@@ -12,6 +12,7 @@
 #include <dftracer/utils/dataframe/internal/node_registry.h>
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -431,6 +432,41 @@ TEST_SUITE("rest column") {
                         dstd::make_shared<PartsSource>(parts(), true, false),
                         refuse_other, keep_other)
                         .has_value());
+    }
+
+    TEST_CASE("a window and a select of the rest move onto a wider source") {
+        const auto windowed = [](const LazyFrame& plan, dstd::CStringView out) {
+            const char* by[] = {"a"};
+            dftu_window_spec spec{};
+            spec.func = DFTU_WINDOW_ROW_NUMBER;
+            spec.out = out.c_str();
+            OpArgs args;
+            args.strlist(1, dstd::Span<const char* const>{})
+                .strlist(2, by)
+                .winlist(3, dstd::Span<const dftu_window_spec>(&spec, 1));
+            Names names = plan.schema();
+            names.emplace_back(out.c_str());
+            return plan.frame_op("dftu.frame.window", args, {}, names);
+        };
+        const auto move = [](const LazyFrame& plan) {
+            return dataframe::detail::rebase_wider(
+                plan, dstd::make_shared<PartsSource>(parts(), true, false),
+                refuse_other, keep_other);
+        };
+        const LazyFrame numbered =
+            windowed(rest_scan().filter(col(0) > std::int64_t{3}), "n");
+        const auto wider = move(numbered);
+        REQUIRE(wider.has_value());
+        CHECK(wider->schema() == Names{"a", "b", "x", "y", "n"});
+        check_same(run(*wider), run(numbered));
+        const LazyFrame picked =
+            numbered.select({"n", "a", dstd::String(REST_COLUMN)});
+        const auto wider_pick = move(picked);
+        REQUIRE(wider_pick.has_value());
+        CHECK(wider_pick->schema() == Names{"n", "a", "x", "y"});
+        check_same(run(*wider_pick), run(picked));
+        // The window would make a second column of the name.
+        CHECK_FALSE(move(windowed(rest_scan(), "x")).has_value());
     }
 
     TEST_CASE(

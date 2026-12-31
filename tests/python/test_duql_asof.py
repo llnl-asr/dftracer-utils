@@ -180,3 +180,98 @@ def test_asof_takes_the_row_of_equal_times_by_the_side_it_comes_from(tmp_path):
     rows += [{"ph": 1, "name": "ev", "pid": 1, "tid": t, "ts": t} for t in (12, 16, 20)]
     got = _trace(tmp_path, rows).duql(QUERY.format(clause="nearest")).collect().to_dict()
     assert got["v"] == [1, 2, 2]
+
+
+# The field is a number in most events and text in one, so it is a JSON column.
+MIXED = [(1, {"t": 10, "r": 100}), (2, {"t": 2, "r": 200}), (3, {"t": "x", "r": 300})]
+WANT = {
+    "backward": [None, 200, 100],
+    "forward": [200, 100, None],
+    "nearest": [200, 200, 100],
+}
+each_state = pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+each_budget = pytest.mark.parametrize("budget", [None, 1, 1 << 30])
+each_direction = pytest.mark.parametrize("direction", list(WANT))
+
+
+def _mixed(tmp_path, scanned, rows=MIXED):
+    tv = _numbers(tmp_path, *rows)
+    if scanned:
+        tv.collect()
+    return tv
+
+
+def _budgeted(plan, budget):
+    return plan if budget is None else plan.memory_budget(budget)
+
+
+@each_state
+@each_budget
+@each_direction
+@pytest.mark.parametrize("dtype", [dftu.DType.INT64, dftu.DType.FLOAT64])
+def test_a_plan_orders_the_times_of_a_mixed_field_by_number(
+    tmp_path, direction, dtype, budget, scanned
+):
+    col = dftu.col
+    side = _mixed(tmp_path, scanned).lazy()
+    side = side.select(col("args.t").alias("t"), col("args.r").alias("r"))
+    left = dftu.DataFrame({"t": dftu.Series.from_list([1, 3, 12], dtype=dtype), "id": [1, 2, 3]})
+    for right in (side, side.filter(col("r") < 400)):
+        got = _budgeted(left.lazy(), budget).asof(right, on="t", direction=direction).collect()
+        assert got["id"].to_list() == [1, 2, 3]
+        assert got["r"].to_list() == WANT[direction]
+        assert got["t"].dtype == dtype
+        assert left.asof(right.collect(), on="t", direction=direction).to_dict() == got.to_dict()
+    got = _budgeted(left.lazy(), budget).asof(side.filter(col("r") < 300), on="t").collect()
+    assert got["r"].to_list() == [None, 200, 100]
+
+
+@each_state
+@each_budget
+def test_a_mixed_field_can_be_the_left_time_and_a_group_key(tmp_path, budget, scanned):
+    col = dftu.col
+    side = _mixed(tmp_path, scanned).lazy()
+    side = side.select(col("args.t").alias("t"), col("args.r").alias("r"))
+    times = dftu.DataFrame({"t": [1, 9, 3], "w": ["a", "b", "c"]})
+    got = _budgeted(side, budget).asof(times.lazy(), on="t").collect()
+    assert dict(zip(got["r"].to_list(), got["w"].to_list(), strict=True)) == {
+        200: "a",
+        100: "b",
+        300: None,
+    }
+    assert got["r"].to_list() == [200, 100, 300]
+    keyed = dftu.DataFrame({"t": [2, 10, 5], "u": [7, 7, 7], "w": ["a", "b", "c"]})
+    left = side.with_column("u", dftu.lit(8))
+    got = _budgeted(left, budget).asof(keyed.lazy(), on="u", by="t").collect()
+    assert dict(zip(got["r"].to_list(), got["w"].to_list(), strict=True)) == {
+        200: "a",
+        100: "b",
+        300: None,
+    }
+
+
+@each_state
+@each_direction
+def test_an_asof_lookup_orders_a_mixed_field_by_number(tmp_path, direction, scanned):
+    rows = [*MIXED, (20, {"q": 1}), (30, {"q": 3}), (40, {"q": 12})]
+    tv = _mixed(tmp_path, scanned, rows)
+    ask = (
+        "let s = where args.r >= 0 | select k = pid, t = args.t, v = args.r; "
+        f"where args.q >= 0 | lookup s on pid == k asof args.q == t {direction} | select v"
+    )
+    assert tv.duql(ask).collect()["v"].to_list() == WANT[direction]
+    ask = (
+        "let s = where args.q >= 0 | select k = pid, t = args.q; where args.r >= 0"
+        f" | lookup s on pid == k asof args.t == t {direction} | select args.r"
+    )
+    assert tv.duql(ask).collect()["args.r"].to_list() == [100, 200, 300]
+
+
+@each_state
+def test_an_asof_lookup_takes_a_mixed_field_as_its_key(tmp_path, scanned):
+    rows = [*MIXED, (20, {"q": 10}), (30, {"q": 2}), (40, {"q": 3})]
+    ask = (
+        "let s = where args.r >= 0 | select k = args.t, t = ts, v = args.r; "
+        "where args.q >= 0 | lookup s on args.q == k asof ts == t | select v"
+    )
+    assert _mixed(tmp_path, scanned, rows).duql(ask).collect()["v"].to_list() == [100, 200, None]

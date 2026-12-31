@@ -321,7 +321,11 @@ dstd::Result<dataframe::DataType> Applier::asof_type(
         other.id == dataframe::TypeId::Unknown)
         return open;
     if (is_integer(rows.id) && is_integer(other.id)) return open;
-    if (is_number(rows.id) && is_number(other.id))
+    // A column of JSON has the numbers of a field that also holds other values.
+    const auto has_numbers = [](const dataframe::DataType& t) {
+        return is_number(t.id) || t.is_json();
+    };
+    if (has_numbers(rows) && has_numbers(other))
         return dataframe::scalar(dataframe::TypeId::Float64);
     return refuse<"'lookup {} ... asof': {} is {} in the rows and {} in '{}'">(
         side, what, dataframe::type_name(rows.id),

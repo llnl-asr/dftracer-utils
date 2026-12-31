@@ -1382,6 +1382,27 @@ class ErrorCursor final : public Cursor {
     bool done_ = false;
 };
 
+// One held morsel, then the rest of `in`, which is null when it has ended.
+class ReplayCursor : public Cursor {
+   public:
+    ReplayCursor(Morsel first, dstd::UniquePtr<Cursor> in)
+        : first_(std::move(first)), in_(std::move(in)) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (first_) {
+            dstd::Optional<Morsel> m = std::move(first_);
+            first_.reset();
+            co_return std::move(m);
+        }
+        if (!in_) co_return dstd::nullopt;
+        co_return co_await in_->next(max_rows);
+    }
+
+   private:
+    dstd::Optional<Morsel> first_;
+    dstd::UniquePtr<Cursor> in_;
+};
+
 // The columns of `in` picked by index, in that order.
 class ProjectCursor : public Cursor {
    public:

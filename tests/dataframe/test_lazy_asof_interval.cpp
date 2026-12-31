@@ -552,11 +552,11 @@ TEST_CASE("asof refuses what the eager op refuses") {
         left.asof(in.right.lazy(), "nope", {}, AsofDirection::Backward)
             .status(),
         dftracer::utils::common::ErrorCode::NotFound);
-    const Inputs fl = make_inputs(3, 10, 10, TimeKind::Float, false);
-    dftu_utils_test::expect_error(
-        left.asof(fl.right.lazy(), "ts", {}, AsofDirection::Backward).status(),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
     const Inputs text = make_inputs(3, 10, 10, TimeKind::Int, true);
+    dftu_utils_test::expect_error(
+        left.asof(text.right.lazy(), "ts", {"g"}, AsofDirection::Backward)
+            .status(),
+        dftracer::utils::common::ErrorCode::InvalidArgument);
     dftu_utils_test::expect_error(
         budgeted(text.left, SMALL_BUDGET)
             .asof(text.right.lazy(), "g", {}, AsofDirection::Backward)
@@ -1641,4 +1641,167 @@ TEST_CASE("asof compares two number types by value in any budget") {
             expect_same(run_asof(in, 1, {"g"}, dir, dstd::nullopt), eager);
         }
     }
+}
+
+namespace {
+
+enum class Kind { Int, Uint, Float, Json };
+
+// `v` as a column of `kind`. A JSON one has 7 and 7.0, and text among them.
+Series numbers(Kind kind, dstd::Span<const I> v) {
+    const auto n = static_cast<std::int64_t>(v.size());
+    dstd::Vector<double> doubles(v.size());
+    dstd::Vector<std::uint64_t> uints(v.size());
+    dstd::Vector<S> text(v.size());
+    dstd::Vector<bool> valid(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        valid[i] = v[i].has_value();
+        if (!v[i]) continue;
+        doubles[i] = static_cast<double>(*v[i]) + (i % 3 == 0 ? 0.5 : 0);
+        uints[i] = static_cast<std::uint64_t>(*v[i]);
+        text[i] = i % 11 == 0  ? dstd::String(R"("x")")
+                  : i % 3 == 1 ? dstd::fmt<"{}.0">(*v[i])
+                               : dstd::fmt<"{}">(*v[i]);
+    }
+    const auto bits = bits_of(valid);
+    switch (kind) {
+        case Kind::Int:
+            return i64s(dstd::Vector<I>(v.begin(), v.end()));
+        case Kind::Uint:
+            return Series::flat(TypeId::Uint64, uints.data(), n, bits.data());
+        case Kind::Float:
+            return Series::flat(TypeId::Float64, doubles.data(), n,
+                                bits.data());
+        default:
+            return strs(std::move(text)).as_json();
+    }
+}
+
+DataFrame keys_as_doubles(const DataFrame& d) {
+    DataFrame out = d.share();
+    for (std::size_t c = 0; c < 2; ++c)
+        out.columns[c] = out.columns[c].cast(TypeId::Float64);
+    return out;
+}
+
+// A plan of `d` in parts of `rows` rows. Without `is_typed` only the rows tell
+// the types.
+LazyFrame plan_of(const DataFrame& d, bool is_typed, std::int64_t rows) {
+    if (is_typed) return d.lazy();
+    dstd::Vector<DataFrame> parts;
+    for (std::int64_t at = 0; at < d.num_rows(); at += rows)
+        parts.push_back(d.slice(at, rows));
+    return LazyFrame::scan(dstd::make_shared<const test_types::UntypedSource>(
+        parts, d.names.size()));
+}
+
+// The rows of an asof join by their numbers in both inputs.
+dstd::Vector<dstd::String> row_numbers(dstd::Span<const DataFrame> parts) {
+    dstd::Vector<dstd::String> out;
+    for (const DataFrame& p : parts) {
+        const DataFrame numbered =
+            frame({"v", "id"}, p.column("v").share(), p.column("id").share());
+        for (dstd::String& k : row_keys(numbered)) out.push_back(std::move(k));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("asof orders keys and times by the numbers that it compares") {
+    std::mt19937 rng(77);
+    const auto pick = [&](int n) {
+        return static_cast<std::int64_t>(rng() % static_cast<unsigned>(n));
+    };
+    constexpr std::int64_t PAST = std::int64_t{1} << 53;
+    dstd::Vector<I> lg, lt, rg, rt, lv, rv;
+    for (std::int64_t i = 0; i < 400; ++i) {
+        const auto time = [&] {
+            if (pick(15) == 0) return I{};
+            // Integers past 2^53 that are one double tie.
+            return pick(8) == 0 ? I{PAST + 3 - pick(4)} : I{pick(300)};
+        };
+        lg.push_back(pick(12) == 0 ? I{} : I{pick(4) * 6});
+        rg.push_back(pick(12) == 0 ? I{} : I{pick(4) * 6});
+        lt.push_back(time());
+        rt.push_back(time());
+        lv.push_back(I{i});
+        rv.push_back(I{i});
+    }
+    constexpr Kind KINDS[] = {Kind::Int, Kind::Uint, Kind::Float, Kind::Json};
+    for (const Kind l : KINDS)
+        for (const Kind r : KINDS) {
+            if (l == r || (l <= Kind::Uint && r <= Kind::Uint)) continue;
+            // Plain keys, then keys that have two types as the times do.
+            for (const bool mixed_keys : {false, true}) {
+                Inputs in;
+                in.left = frame({"g", "ts", "v"},
+                                numbers(mixed_keys ? l : Kind::Int, lg),
+                                numbers(l, lt), i64s(lv));
+                in.right = frame({"g", "ts", "id"},
+                                 numbers(mixed_keys ? r : Kind::Int, rg),
+                                 numbers(r, rt), i64s(rv));
+                for (const AsofDirection dir :
+                     {AsofDirection::Backward, AsofDirection::Forward,
+                      AsofDirection::Nearest}) {
+                    CAPTURE(static_cast<int>(l));
+                    CAPTURE(static_cast<int>(r));
+                    CAPTURE(mixed_keys);
+                    CAPTURE(static_cast<int>(dir));
+                    const dstd::String by[] = {"g"};
+                    const DataFrame want[] = {
+                        dftu_utils_test::ok(dataframe::asof(
+                            keys_as_doubles(in.left), keys_as_doubles(in.right),
+                            "ts", by, dir, 40.5))};
+                    const DataFrame eager[] = {
+                        dftu_utils_test::ok(dataframe::asof(
+                            in.left, in.right, "ts", by, dir, 40.5))};
+                    CHECK(row_numbers(eager) == row_numbers(want));
+                    CHECK(eager[0].columns[1].data_type() ==
+                          in.left.columns[1].data_type());
+                    for (const std::uint64_t budget :
+                         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30,
+                          SMALL_BUDGET, std::uint64_t{1}})
+                        for (const int typed : {0, 1, 2, 3}) {
+                            CAPTURE(budget);
+                            CAPTURE(typed);
+                            const LazyFrame right =
+                                plan_of(in.right, (typed & 1) != 0, 90);
+                            const auto got = morsels(
+                                plan_of(in.left, (typed & 2) != 0, 70)
+                                    .memory_budget(budget)
+                                    .asof(right, "ts", {"g"}, dir, 40.5));
+                            CHECK(row_numbers(got) == row_numbers(want));
+                            for (const DataFrame& part : got)
+                                CHECK(part.columns[1].data_type() ==
+                                      in.left.columns[1].data_type());
+                        }
+                }
+            }
+        }
+}
+
+TEST_CASE("an ordered join of two number types with an empty side") {
+    const DataFrame ints = frame({"ts", "v"}, i64s({3, 1}), i64s({0, 1}));
+    const DataFrame floats = frame({"ts", "id"}, f64s({2, 4}), i64s({0, 1}));
+    for (const bool is_typed : {false, true})
+        for (const std::uint64_t budget : {SMALL_BUDGET, std::uint64_t{1}}) {
+            const auto rows_of = [&](const DataFrame& l, const DataFrame& r) {
+                std::int64_t rows = 0;
+                for (const DataFrame& part :
+                     morsels(plan_of(l, is_typed, 1)
+                                 .memory_budget(budget)
+                                 .asof(r.lazy(), "ts", {},
+                                       AsofDirection::Backward))) {
+                    rows += part.num_rows();
+                    CHECK(part.names.size() == 3);
+                }
+                return rows;
+            };
+            CHECK(rows_of(ints, floats.slice(0, 0)) == 2);
+            CHECK(rows_of(ints, floats) == 2);
+        }
+    CHECK(morsels(budgeted(ints.slice(0, 0), SMALL_BUDGET)
+                      .asof(floats.lazy(), "ts", {}, AsofDirection::Backward))
+              .size() <= 1);
 }

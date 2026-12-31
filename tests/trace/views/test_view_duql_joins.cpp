@@ -1898,6 +1898,43 @@ TEST_SUITE("View duql joins") {
         CHECK(lists.columns.at(0).type() == dataframe::TypeId::List);
     }
 
+    TEST_CASE("a list that a query reads is no column of a fresh trace") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "lists",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1,"l":[1,2],"z":[]}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2,"l":[3],"z":[]}})"});
+        std::size_t at = 0;
+        const auto fresh = [&](dstd::StringView text) {
+            const auto index = env.dir() / dstd::fmt<"no_index{}">(at++);
+            return flat_frame(View::from_file(gz, index).duql(text));
+        };
+        const auto names_of = [](const dataframe::DataFrame& f) {
+            auto names = dstd::to_strings(f.names);
+            std::ranges::sort(names);
+            return names;
+        };
+        for (const char* text :
+             {"derive c = args.l[-1]", "derive c = args.l[0]",
+              "derive c = first(args.l), d = last(args.l)",
+              "derive c = args.r + 1, d = args.l",
+              "derive c = 1 | where args.l[-1] == 3",
+              "derive c = args.l[-1] | distinct"}) {
+            CAPTURE(text);
+            const auto got = names_of(fresh(text));
+            CHECK(got == names_of(flat_frame(view_of(gz).duql(text))));
+            CHECK(std::ranges::find(got, "args.l") == got.end());
+            CHECK(std::ranges::find(got, "args.r") != got.end());
+        }
+        const auto named =
+            names_of(fresh("derive c = args.l[-1] | select c, args.l"));
+        CHECK(std::ranges::find(named, "args.l") != named.end());
+        const auto none =
+            fresh("where args.r > 9 | select z = args.z, r = args.r");
+        CHECK(none.columns.at(0).type() == dataframe::TypeId::List);
+        CHECK(none.columns.at(1).type() == dataframe::TypeId::Int64);
+    }
+
     TEST_CASE("a cast reads the sum of a window by its type") {
         TestEnvironment env(10);
         const dstd::Path gz = write_records(

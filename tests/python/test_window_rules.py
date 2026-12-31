@@ -311,3 +311,16 @@ def test_a_pandas_rolling_group_is_float64_eager_and_lazy(kind, name):
     for got in (eager, lazy):
         assert got.dtype == DType.FLOAT64
         assert got.to_list() == want
+
+
+def test_an_expanding_sum_past_its_type_is_null_and_its_mean_a_number():
+    window = Series.from_list([None, HUGE, None, HUGE, -HUGE, None, 5]).expanding()
+    assert window.sum().to_list() == [None, HUGE, HUGE, None, HUGE, HUGE, HUGE + 5]
+    first, *means = window.mean().to_list()
+    assert first is None
+    assert means == pytest.approx([HUGE, HUGE, HUGE, HUGE / 3, HUGE / 3, (HUGE + 5) / 4], rel=1e-12)
+    dense = Series.from_list([HUGE, HUGE, 1]).expanding().sum()
+    assert dense.to_list() == [HUGE, None, None]
+    half, one = (datetime.timedelta(microseconds=n) for n in (HUGE, 1))
+    spans = Series.from_list([half, None, half, one, -half]).expanding().sum()
+    assert spans.to_list() == [half, half, None, None, half + one]

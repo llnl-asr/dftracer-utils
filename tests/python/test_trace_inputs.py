@@ -533,7 +533,6 @@ print("ANSWERS " + json.dumps(answers))
 # Asks one question while no file can be opened, and again after that.
 _ASK_WITH_NO_FILES = """
 import json
-import os
 import resource
 import sys
 
@@ -562,16 +561,8 @@ def answer():
 
 
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-held = []
-resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 256), hard))
-try:
-    while True:
-        held.append(os.open(os.devnull, os.O_RDONLY))
-except OSError:
-    pass
+resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))
 refused = answer()
-for fd in held:
-    os.close(fd)
 resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 print("ANSWERS " + json.dumps([refused, answer()]))
 """

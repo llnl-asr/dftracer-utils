@@ -225,6 +225,14 @@ dstd::Result<dstd::Vector<dstd::String>> joined_names(
     return out;
 }
 
+// `name`, made longer until no column of `taken` has it.
+dstd::String free_name(dstd::String name,
+                       dstd::Span<const dstd::String> taken) {
+    while (std::find(taken.begin(), taken.end(), name) != taken.end())
+        name += '_';
+    return name;
+}
+
 // The rows of a plan as morsels of its columns `names`.
 class PlanCursor final : public Cursor {
    public:
@@ -495,7 +503,8 @@ class OrderedJoin : public EndingCursor {
                     right_types[right_keys[k]].id != TypeId::Unknown;
             if (!is_sorted_by_plan) {
                 right = dstd::make_unique<PlanCursor>(
-                    with_row_numbers(*right_, "[asof]row"), rsch_);
+                    with_row_numbers(*right_, free_name("[asof]row", rsch_)),
+                    rsch_);
                 auto peeking_right = peek_types(right, max_rows);
                 right_types = co_await std::move(peeking_right).or_fail();
                 for (std::size_t k = 0; k < doubles.size(); ++k)
@@ -545,7 +554,7 @@ class OrderedJoin : public EndingCursor {
             if (doubles[k] != 0) {
                 cast.push_back(keys[k]);
                 keys[k] = held.size();
-                held.push_back(dstd::fmt<"[asof]{}">(k));
+                held.push_back(free_name(dstd::fmt<"[asof]{}">(k), held));
             }
             by.push_back(held[keys[k]]);
         }

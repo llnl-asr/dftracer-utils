@@ -1417,9 +1417,7 @@ bool dense_cumsum(const T* in, T* out, std::int64_t n) {
         [&](std::int64_t b, std::int64_t e, T before) {
             const std::uint64_t seen =
                 sizes[static_cast<std::size_t>(b / GRAIN)];
-            // A backend may give more than one chunk in a call.
-            if (e - b <= GRAIN && has_room(before) &&
-                seen >> CHUNK_CELL_BITS == 0) {
+            if (has_room(before) && seen >> CHUNK_CELL_BITS == 0) {
                 for (std::int64_t i = b; i < e; ++i)
                     out[i] = wrap_add(before, out[i]);
                 return;

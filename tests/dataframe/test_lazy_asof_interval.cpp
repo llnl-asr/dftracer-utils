@@ -1781,6 +1781,27 @@ TEST_CASE("asof orders keys and times by the numbers that it compares") {
         }
 }
 
+TEST_CASE("asof keeps columns that have the names of its hidden ones") {
+    const double at[] = {2.0};
+    const DataFrame right =
+        frame({"ts", "[asof]row", "[asof]1"}, Series::flat_f64(at, 1),
+              i64s({I{99}}), i64s({I{98}}));
+    for (const bool is_typed : {false, true}) {
+        const DataFrame left =
+            frame({"ts", "[asof]0"}, i64s({I{3}, I{1}}), i64s({I{0}, I{1}}));
+        const LazyFrame plan = plan_of(left, is_typed, 2)
+                                   .asof(plan_of(right, is_typed, 1), "ts", {},
+                                         AsofDirection::Backward);
+        const DataFrame got = dftu_utils_test::ok(plan.collect().get());
+        REQUIRE(got.num_rows() == 2);
+        CHECK(got.column("[asof]0").data<std::int64_t>()[0] == 1);
+        CHECK(got.column("[asof]0").data<std::int64_t>()[1] == 0);
+        CHECK(got.column("[asof]row").is_null(0));
+        CHECK(got.column("[asof]row").data<std::int64_t>()[1] == 99);
+        CHECK(got.column("[asof]1").data<std::int64_t>()[1] == 98);
+    }
+}
+
 TEST_CASE("an ordered join of two number types with an empty side") {
     const DataFrame ints = frame({"ts", "v"}, i64s({3, 1}), i64s({0, 1}));
     const DataFrame floats = frame({"ts", "id"}, f64s({2, 4}), i64s({0, 1}));

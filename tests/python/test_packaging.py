@@ -84,6 +84,22 @@ def test_split_puts_each_payload_file_in_one_wheel_unchanged(wheels):
     )
 
 
+def test_split_wants_the_libraries_where_the_platform_has_them(tmp_path):
+    files = dict(FILES)
+    del files["dftracer_utils_native/lib/libdftracer_utils_json.so.0.0.0"]
+    linux = _full_wheel(tmp_path, files)
+    with pytest.raises(SystemExit, match="has no dftracer_utils_native/lib"):
+        packaging.split(linux, "1.2.3", tmp_path / "out")
+    windows = linux.rename(tmp_path / "dftracer_utils-1.2.4-cp312-cp312-win_amd64.whl")
+    with pytest.raises(SystemExit, match="has no dftracer_utils_native/bin"):
+        packaging.split(windows, "1.2.3", tmp_path / "out")
+    files["dftracer_utils_native/bin/dftracer_utils.dll"] = "library"
+    _full_wheel(tmp_path, files).replace(windows)
+    _, native = packaging.split(windows, "1.2.3", tmp_path / "out")
+    assert native.name == "dftracer_utils_native-1.2.3-py3-none-win_amd64.whl"
+    assert "dftracer_utils_native/bin/dftracer_utils.dll" in _contents(native)
+
+
 def test_split_pins_the_native_version_and_drops_the_python_tag(wheels):
     _, main, native = wheels
     assert native.name == "dftracer_utils_native-1.2.3-py3-none-manylinux_2_28_x86_64.whl"

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import re
@@ -121,8 +122,13 @@ def split(wheel: Path, native_version: str, out: Path) -> tuple[Path, Path]:
                 main_files.append((info, path, None))
                 if part == "RECORD" or part.startswith("licenses/"):
                     native_files.append((info, native_info + part, None))
-        if not any(name.startswith(f"{NATIVE_DIR}/lib/") for _, name, _ in native_files):
-            raise SystemExit(f"packaging.py: {wheel.name} has no {NATIVE_DIR}/lib")
+        libraries = (
+            f"{NATIVE_DIR}/bin/dftracer_utils.dll"
+            if platform.startswith("win")
+            else f"{NATIVE_DIR}/lib/*"
+        )
+        if not any(fnmatch.fnmatch(name, libraries) for _, name, _ in native_files):
+            raise SystemExit(f"packaging.py: {wheel.name} has no {libraries}")
         _write_wheel(source, main_path, main_files)
         _write_wheel(source, native_path, native_files)
     return main_path, native_path

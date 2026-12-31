@@ -85,6 +85,9 @@ wheel.exclude = [
   "*/lib/libdftracer_utils_*[a-z].dylib",
   "*/lib/libnanoarrow.so",
   "*/lib/libnanoarrow.dylib",
+  # A plugin links the import library of the main DLL, and nothing links these.
+  "*/lib/*_static.lib",
+  "*/lib/dftracer_utils_arrow.lib",
   "share/**",
 ]
 sdist.include = [

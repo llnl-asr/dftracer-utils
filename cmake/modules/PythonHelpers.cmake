@@ -3,6 +3,7 @@
 
 #[=[
 Creates a shell wrapper script in venv/bin that calls the actual binary in site-packages.
+On Windows it is a small program in venv/Scripts instead of a script.
 
 This is useful for wheel builds where binaries are installed to site-packages/package/bin/
 but need to be accessible from the virtualenv's bin directory.
@@ -43,6 +44,25 @@ function(create_python_wrapper target_name)
     message(
       FATAL_ERROR
         "create_python_wrapper requires CMAKE_INSTALL_VENV_BIN_DIR to be set")
+  endif()
+
+  if(WIN32)
+    if(NOT TARGET dftracer_utils_start_tool)
+      add_executable(dftracer_utils_start_tool
+                     ${PROJECT_SOURCE_DIR}/cmake/tools/start_tool.cpp)
+      target_compile_features(dftracer_utils_start_tool PRIVATE cxx_std_20)
+      # With the C runtime inside, it starts without a search for its DLLs.
+      set_target_properties(dftracer_utils_start_tool
+                            PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreaded)
+      target_compile_definitions(
+        dftracer_utils_start_tool
+        PRIVATE UNICODE _UNICODE NOMINMAX "TOOL_FOLDER=\"${DFTRACER_UTILS_NATIVE_DIR}/bin\"")
+    endif()
+    install(
+      PROGRAMS $<TARGET_FILE:dftracer_utils_start_tool>
+      DESTINATION ${CMAKE_INSTALL_VENV_BIN_DIR}
+      RENAME ${target_name}.exe)
+    return()
   endif()
 
   # Generate the shell wrapper script

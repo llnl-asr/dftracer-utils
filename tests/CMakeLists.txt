@@ -210,11 +210,13 @@ if(DFTRACER_UTILS_SINGLE_LIBRARY)
   if(DFTRACER_UTILS_BUILD_SHARED
      AND DFTRACER_UTILS_BUILD_PYTHON
      AND DFTRACER_UTILS_BUILD_BINARIES)
+    get_filename_component(_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     add_test(
       NAME single_library
       COMMAND
         ${CMAKE_COMMAND} -DEXTENSION=$<TARGET_FILE:dftracer_utils_ext>
-        -DTOOL=$<TARGET_FILE:dftracer_info> -P
+        -DTOOL=$<TARGET_FILE:dftracer_info>
+        -DTOOLS_DIR=${_compiler_dir} -P
         ${CMAKE_SOURCE_DIR}/cmake/scripts/check_single_library.cmake)
   endif()
 elseif(DFTRACER_UTILS_BUILD_SHARED)

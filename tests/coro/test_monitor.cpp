@@ -359,8 +359,6 @@ void run_and_leave(coro::CoroTask<void> (*task)(), int count) {
     while (g_waiting.load() < count) std::this_thread::yield();
 }
 
-std::atomic<bool> g_no_leak_check{false};
-
 // Forks a child that runs coroutines and ends as a program does. A child that
 // hangs is stopped and fails the case. Its stderr is `child_stderr`.
 void fork_a_child(int child_stderr = STDERR_FILENO) {
@@ -368,8 +366,10 @@ void fork_a_child(int child_stderr = STDERR_FILENO) {
     REQUIRE(pid >= 0);
     if (pid == 0) {
         ::dup2(child_stderr, STDERR_FILENO);
-        // The threads that the child lost own memory and hold allocator locks.
-        g_no_leak_check.store(true);
+#ifdef DFTRACER_UTILS_MEMORY_ASAN
+        // A thread that the child lost can hold a lock of ASan for ever.
+        ::_exit(0);
+#endif
         (void)branched().get();
         std::exit(0);
     }
@@ -417,11 +417,6 @@ void read_later(int from) {
 }
 
 }  // namespace
-
-#ifdef DFTRACER_UTILS_MEMORY_ASAN
-// LeakSanitizer asks this as it checks at exit.
-int __lsan_is_turned_off() { return g_no_leak_check.load() ? 1 : 0; }
-#endif
 
 TEST_CASE("run top" * doctest::skip()) { run_and_stop(top(), 1); }
 TEST_CASE("run top wide" * doctest::skip()) { run_and_stop(top(), 4); }

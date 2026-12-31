@@ -13,6 +13,8 @@ bool Mutex::try_lock() noexcept {
 }
 void Mutex::unlock() noexcept { ::pthread_mutex_unlock(&state_); }
 
+void end_process(int status) noexcept { ::_Exit(status); }
+
 void yield_thread() noexcept { ::sched_yield(); }
 
 void sleep_thread(std::uint64_t ns) noexcept {

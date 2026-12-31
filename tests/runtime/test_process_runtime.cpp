@@ -205,9 +205,13 @@ TEST_SUITE("ProcessRuntime") {
             // for one makes it.
             tiny().get().discard();
             if (peek_default_runtime()) ::_exit(2);
+            // Runs after the hook that the new runtime adds.
+            std::atexit([] {
+                if (peek_default_runtime()) ::_exit(3);
+            });
             const bool ran =
                 default_runtime().submit(tiny(), "child").wait().has_value();
-            ::_exit(ran ? 0 : 1);
+            std::exit(ran ? 0 : 1);
         }
         int status = 0;
         REQUIRE(::waitpid(child, &status, 0) == child);

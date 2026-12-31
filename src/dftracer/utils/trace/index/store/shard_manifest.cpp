@@ -5,13 +5,13 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/store/shard_manifest.h>
 #include <simdjson.h>
-#include <unistd.h>
 
 namespace dftracer::utils::trace::index::store {
 
@@ -88,7 +88,8 @@ dstd::Result<void> write_shard_manifest(dstd::PathView root,
 
     const dstd::Path final_path = shard_manifest_path(root);
     const dstd::Path tmp_path =
-        root / dstd::fmt<"{}.tmp.{}">(SHARD_MANIFEST, ::getpid());
+        root /
+        dstd::fmt<"{}.tmp.{}">(SHARD_MANIFEST, dstd::internal::process_id());
 
     const dstd::String body = to_json(manifest);
     if (!dstd::fs::write_file(tmp_path, body)) {

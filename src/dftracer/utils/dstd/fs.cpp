@@ -537,16 +537,8 @@ Expected<String, Error> read_file(PathView path) {
     ScopedFd fd(::open(name.c_str(), O_RDONLY | O_CLOEXEC));
     if (!fd.valid()) return Unexpected(errno_error(errno, path.str()));
     String out;
-    char chunk[COPY_BUFFER_SIZE];
-    for (;;) {
-        const ssize_t got = ::read(fd.get(), chunk, sizeof chunk);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            return Unexpected(errno_error(errno, path.str()));
-        }
-        if (got == 0) break;
-        out.append(chunk, static_cast<std::size_t>(got));
-    }
+    const int error = internal::read_to_end(fd.get(), out);
+    if (error != 0) return Unexpected(errno_error(error, path.str()));
     return out;
 }
 

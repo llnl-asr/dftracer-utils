@@ -9,7 +9,6 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <unistd.h>
 
 #include <cstdint>
 
@@ -66,7 +65,7 @@ class ScratchSession {
 
    private:
     dstd::Path dir_;
-    pid_t maker_;
+    std::uint64_t maker_;
     bool keep_ = false;
 };
 

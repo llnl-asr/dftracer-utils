@@ -38,6 +38,10 @@ Error unlink_failed(File file, StringView path, int error);
 Span<const ByteView> skip_written(Span<const ByteView> data,
                                   std::size_t& bytes) noexcept;
 
+/// Appends all that is left to read in @p fd to @p out. Returns 0, or the errno
+/// of the read that failed.
+int read_to_end(int fd, String& out);
+
 fs::FileStat make_file_stat(const struct stat& info) noexcept;
 
 /// A path as a syscall needs it, '\0'-terminated. A PathView promises no

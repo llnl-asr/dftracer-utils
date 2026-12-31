@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/hex.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/process.h>
@@ -476,9 +477,12 @@ bool is_leftover_id(dstd::StringView name, dstd::StringView prefix) {
     const std::size_t dash = id.find('-');
     if (dash == dstd::StringView::npos) return false;
     const dstd::StringView pid = id.substr(0, dash);
-    dstd::StringView counter = id.substr(dash + 1);
-    counter = counter.substr(0, counter.find('.'));
+    const dstd::StringView rest = id.substr(dash + 1);
+    const dstd::StringView counter = rest.substr(0, rest.find('.'));
     if (!all_digits(pid) || !all_digits(counter)) return false;
+    // The staging of an output whose own name ends like a staging name.
+    for (const dstd::StringView tag : {".tmp-", ".old-", ".new-"})
+        if (rest.find(tag) != dstd::StringView::npos) return false;
     std::uint64_t number = 0;
     for (const char c : pid)
         number = number * 10 + static_cast<std::uint64_t>(c - '0');
@@ -880,6 +884,7 @@ struct OutputWriter::Impl {
 dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
     const dstd::String tmp = dstd::fmt<".{}.tmp-">(leaf);
     const dstd::String old = dstd::fmt<".{}.old-">(leaf);
+    const dstd::String kept = dstd::fmt<".{}.new-">(leaf);
     auto exists = dstd::fs::exists(parent);
     if (!exists.has_value())
         return io_error("cannot stat", parent, exists.error());
@@ -894,6 +899,13 @@ dstd::Result<void> OutputWriter::Impl::sweep_leftovers() const {
     for (const dstd::DirEntry& e : *entries) {
         if (is_leftover_id(e.name, tmp) || is_leftover_id(e.name, old)) {
             stale.emplace_back(e.name);
+            continue;
+        }
+        if (is_leftover_id(e.name, kept)) {
+            DFTRACER_UTILS_LOG_WARN(
+                "{} holds the whole output of a write that stopped before its "
+                "last rename; rename or remove it",
+                parent / e.name);
             continue;
         }
         const auto removed_tree =
@@ -1473,11 +1485,37 @@ dstd::Result<void> OutputWriter::Impl::write_empty_part(
     return {};
 }
 
+namespace {
+
+dstd::Expected<void, dstd::Error> move_staging(dstd::PathView staging,
+                                               dstd::PathView target) {
+    return dstd::internal::move_closed_dir(
+        [&] { return dstd::fs::rename(staging, target); });
+}
+
+}  // namespace
+
 dstd::Result<void> replace_folder(dstd::PathView staging, dstd::PathView target,
-                                  dstd::PathView aside) {
+                                  dstd::PathView aside, dstd::PathView kept,
+                                  bool& is_only_copy) {
     auto moved = dstd::fs::rename(target, aside);
+    if (!moved && !dstd::internal::can_move_open_dirs()) {
+        // A file in the old folder is open, so the folder goes where it is.
+        // The first rename fails for the reasons that the last one would.
+        if (!move_staging(staging, kept))
+            return io_error("cannot move aside", target, moved.error());
+        auto removed =
+            dftracer::utils::store::internal::remove_tree(target, {});
+        auto renamed = removed ? move_staging(kept, target) : removed;
+        if (renamed) return {};
+        is_only_copy = true;
+        return common::make_error<
+            "cannot replace {}: {}; the old folder is removed or incomplete "
+            "and the new one is in {}">(ErrorCode::Io, target.str(),
+                                        renamed.error().message(), kept.str());
+    }
     if (!moved) return io_error("cannot move aside", target, moved.error());
-    auto renamed = dstd::fs::rename(staging, target);
+    auto renamed = move_staging(staging, target);
     if (renamed) return {};
     auto restored = dstd::fs::rename(aside, target);
     if (restored)
@@ -1490,8 +1528,10 @@ dstd::Result<void> replace_folder(dstd::PathView staging, dstd::PathView target,
 
 dstd::Result<void> OutputWriter::Impl::commit() {
     dstd::Path old_aside;
+    dstd::Path kept;
     if (opts.mode == OutputMode::Error) {
-        auto moved = dstd::fs::rename_no_replace(staging, target);
+        auto moved = dstd::internal::move_closed_dir(
+            [&] { return dstd::fs::rename_no_replace(staging, target); });
         if (!moved.has_value())
             return io_error("cannot rename into", target, moved.error());
         if (!*moved)
@@ -1510,16 +1550,19 @@ dstd::Result<void> OutputWriter::Impl::commit() {
                     ErrorCode::InvalidArgument, target.str(),
                     is_dir ? "a folder" : "not a folder",
                     is_file ? "a file" : "a folder");
-            if (!is_file)
+            if (!is_file) {
                 old_aside = parent /
                             dstd::fmt<".{}.old-{}">(leaf, dstd::StringView(id));
+                kept = parent /
+                       dstd::fmt<".{}.new-{}">(leaf, dstd::StringView(id));
+            }
         }
         if (!old_aside.empty()) {
-            if (auto replaced = replace_folder(staging, target, old_aside);
-                !replaced)
-                return replaced;
+            auto replaced =
+                replace_folder(staging, target, old_aside, kept, committed);
+            if (!replaced) return replaced;
         } else {
-            auto renamed = dstd::fs::rename(staging, target);
+            auto renamed = move_staging(staging, target);
             if (!renamed)
                 return io_error("cannot rename into", target, renamed.error());
         }
@@ -2031,7 +2074,7 @@ dstd::Result<OutputWriter> OutputWriter::open(OutputOptions options) {
     s.leaf = dstd::String(target_path.filename());
     const dstd::PathView parent_view = target_path.parent();
     s.parent = parent_view.empty() ? dstd::Path(".") : dstd::Path(parent_view);
-    if (s.leaf.empty())
+    if (s.leaf.empty() || s.leaf == "." || s.leaf == "..")
         return common::make_error<"{} names no file or folder">(
             ErrorCode::InvalidArgument, s.target.str());
     if (s.records() && !o.fields_from_first_batch) {

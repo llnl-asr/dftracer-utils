@@ -480,6 +480,10 @@ DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
     const NTSTATUS result = ::NtCreateFile(
         &out, how.access, &entry, &status, nullptr, how.attributes, SHARE_ALL,
         how.disposition, how.options, nullptr, 0);
+    // The entry, or the directory that `root` holds open, was removed. The code
+    // of the system for it is "access denied".
+    constexpr NTSTATUS DELETE_PENDING = static_cast<NTSTATUS>(0xC0000056);
+    if (result == DELETE_PENDING) return ERROR_FILE_NOT_FOUND;
     if (result < 0) return ::RtlNtStatusToDosError(result);
     if (is_new != nullptr) *is_new = status.Information == FILE_CREATED;
     return 0;

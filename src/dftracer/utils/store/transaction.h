@@ -162,6 +162,12 @@ dstd::Expected<bool, dstd::Error> install_dir(dstd::PathView src,
 /// `dir` does not exist. A handle of the old `dir` then refuses to write,
 /// and its close lets its writer go. The one way to remove a store root
 /// that may have writers.
+///
+/// Windows renames no directory in use. There the root gets a mark that makes
+/// it gone for every reader and writer, and is then removed at its path. The
+/// path is free only when this returns. A root that a crash or an error leaves
+/// with its mark stays gone, and the next open, install, adopt or removal of
+/// its path ends the removal first.
 dstd::Expected<bool, dstd::Error> remove_root(dstd::PathView dir);
 
 /// Removes the directory `tree` and each store root inside it. Under the
@@ -173,6 +179,10 @@ dstd::Expected<bool, dstd::Error> remove_root(dstd::PathView dir);
 /// descriptor and takes the locks of each root it meets, also of one opened
 /// after the walks; a failed delete leaves the container for
 /// sweep_removed(). An overlap with another live removal is TreeBusy.
+///
+/// On Windows the tree is removed at its path under the same locks. A delete
+/// that fails or a crash then leaves the part of the tree that it did not
+/// reach, and the next call goes on from there.
 dstd::Expected<void, dstd::Error> remove_tree(
     dstd::PathView tree, dstd::Span<const dstd::PathView> roots);
 
@@ -283,8 +293,8 @@ enum class FencePoint : std::uint8_t {
     BigWrite,
     /// A close sealed its data and has not synced it.
     CloseSyncing,
-    /// The retire path moved a root into its container and let its fence
-    /// go, and has not removed the container.
+    /// The retire path took a root from its path or marked it, and has not
+    /// deleted it.
     RetireMoved,
     /// A flush wrote its record inside the fence and let the fence go, and
     /// has not synced the record.
@@ -351,7 +361,10 @@ enum class FencePoint : std::uint8_t {
     DeleteListed,
     /// A delete of the retire path removed the entries it read of a
     /// directory and has not removed the directory.
-    DeleteCleared
+    DeleteCleared,
+    /// A delete of a root at its path unlinked the mark and has not removed
+    /// the empty directory.
+    DeleteUnmarked
 };
 
 #if DFTRACER_UTILS_TEST_PROBES

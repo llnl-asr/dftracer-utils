@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/engine_util.h>
+#include <dftracer/utils/store/removal_mark.h>
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/varint.h>
@@ -392,7 +393,9 @@ dstd::Expected<OpenedFiles, dstd::Error> open_listed(
         if (!opened) return open_error(dir, opened.error());
         by_path.emplace(std::move(*opened));
     }
-    auto names = data_file_names(dir, base ? *base : *by_path);
+    const dstd::Dir& handle = base ? *base : *by_path;
+    const store::detail::RemovalWatch watch(handle);
+    auto names = data_file_names(dir, handle);
     if (!names) return dstd::Unexpected<dstd::Error>(names.error());
     OpenedFiles out;
     out.names = std::move(*names);
@@ -445,6 +448,14 @@ dstd::Expected<OpenedFiles, dstd::Error> open_listed(
     auto ran = for_each_index(open_runtime(out.names.size()), out.names.size(),
                               1, open_one);
     if (!ran) return dstd::Unexpected<dstd::Error>(ran.error());
+    // A view that missed the files of a removal must not show the rest.
+    const auto removed = watch.is_removed();
+    if (!removed.has_value()) return open_error(dir, removed.error());
+    if (*removed) {
+        return dstd::Unexpected<dstd::Error>(
+            dstd::Error::from_format<"store: {} was removed">(
+                dstd::Condition::NotFound, dir.str()));
+    }
     for (const dstd::Optional<dstd::Error>& error : out.errors) {
         if (error && dstd::is_out_of_resources(*error))
             return dstd::Unexpected<dstd::Error>(*error);

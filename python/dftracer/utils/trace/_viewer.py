@@ -124,8 +124,8 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
     appears once, by device and inode (the first one wins, so a symlink or
     hard link names its file once); one path lists a file as often as it
     names it. One directory or glob gives its files sorted by path. Staging folders and
-    files of a table writer (``.<name>.tmp-<id>``, ``.<name>.old-<id>``) and
-    ``.dftindex`` folders are left out of a scan or a glob. A glob that
+    files of a table writer (``.<name>.tmp-<id>``, ``.<name>.old-<id>``,
+    ``.<name>.new-<id>``) and ``.dftindex`` folders are left out of a scan or a glob. A glob that
     matches nothing adds no file. Nothing is read
     when the view is built, so a missing path (one with no wildcard that does
     not exist) or a file that is not a trace raises a ``DFTUtilsError`` at

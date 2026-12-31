@@ -4,6 +4,7 @@
 // with the result, or "ERR" with the error.
 //
 // "open <dir>" makes the store in <dir> the one later commands use.
+// "inplace 0|1" makes each removal delete a root at its path, as on Windows.
 // "lockerrno <errno name> [times]", "noexclusive 0|1" and "failretire" set
 // the test probes of the flock, the rename of an install that does not
 // replace and the rename of a retire; "failmove <n>"
@@ -31,6 +32,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -187,6 +189,7 @@ int point_of(dstd::StringView name) {
         {"deleteopened", FencePoint::DeleteOpened},
         {"deletelisted", FencePoint::DeleteListed},
         {"deletecleared", FencePoint::DeleteCleared},
+        {"deleteunmarked", FencePoint::DeleteUnmarked},
     };
     for (const Named& named : NAMES) {
         if (named.name == name) return static_cast<int>(named.point);
@@ -435,6 +438,10 @@ class Session {
         }
         if (cmd == "noexclusive") {
             internal::set_no_exclusive_rename(w[1] == "1");
+            return "OK";
+        }
+        if (cmd == "inplace") {
+            dstd::detail::refuse_open_dir_moves(w[1] == "1");
             return "OK";
         }
         if (cmd == "failretire") {

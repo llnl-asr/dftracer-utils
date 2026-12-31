@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -139,27 +140,11 @@ dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
     return names;
 }
 
-#if DFTRACER_UTILS_TEST_PROBES
-/// A closed root at `live` and one at `staged`. The key k of the scope /x
-/// tells which is which.
-void make_two_roots(const dstd::Path& live, const dstd::Path& staged) {
-    using Root = dstd::Pair<const dstd::Path*, dstd::StringView>;
-    for (const auto& [path, value] :
-         {Root(&live, "live"), Root(&staged, "staged")}) {
-        Helper helper(*path);
-        helper.ok(dstd::fmt<"put raw /x k {}">(value));
-        helper.ok("close");
-    }
-}
-
-/// No staging container of a root next to `dir`/live is left.
-void check_no_container(dstd::PathView dir) {
-    for (const dstd::String& name : names_in(dir)) {
-        INFO(name);
-        CHECK((name == ".live.root.lock" || !name.starts_with(".live.")));
-    }
-}
-#endif
+/// For a case that stops a removal while its folder has another name. A system
+/// that moves no folder in use removes it where it is; test_remove_in_place
+/// covers that way.
+const auto NEEDS_DIR_MOVES =
+    doctest::skip(!dstd::internal::can_move_open_dirs());
 
 /// Waits until no store of an earlier test is open. A task of a store can hold
 /// it after the test dropped it, and its close would then pass the points that
@@ -1983,11 +1968,12 @@ TEST_SUITE("store publish fence") {
         Helper contender(root.file("contender"));
         remover.send(dstd::fmt<"pause retiremoved removeroot {}">(live.str()));
         REQUIRE(remover.reply() == "PAUSED");
-        // The live path names nothing now. The open waits on the lifecycle
-        // lock instead of making a root there.
+        // The root is out of its path or marked. The open waits on the
+        // lifecycle lock instead of making a root there.
         contender.send(dstd::fmt<"report contended open {}">(live.str()));
         REQUIRE(contender.reply() == at_line(internal::FencePoint::Contended));
-        CHECK_FALSE(dstd::fs::exists(live.view()).value_or(true));
+        CHECK(dstd::fs::exists(live.view()).value() !=
+              dstd::internal::can_move_open_dirs());
         remover.send("GO");
         CHECK(remover.reply() == "OK removed");
         CHECK(contender.reply() == "OK");
@@ -2328,7 +2314,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a removal through a symlink moves the target and an open of the "
-        "alias meanwhile makes nothing") {
+        "alias meanwhile makes nothing" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_remove_alias");
         const dstd::Path live = root.file("live");
         const dstd::Path alias = root.file("alias");
@@ -3084,7 +3071,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(target, "raw", "/c", "k") == "into");
     }
 
-    TEST_CASE("a tree removal leaves a store opened after its rename") {
+    TEST_CASE("a tree removal leaves a store opened after its rename" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_moved");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / "store";
@@ -3921,12 +3909,13 @@ TEST_SUITE("store publish fence") {
         // The walk after the move finds the root, and its retire waits for
         // the fence.
         CHECK_FALSE(remover.line_within(500).has_value());
-        // The change of the holder ends with its root out of the path: it
-        // shows nothing, and the removal goes on once the fence is free.
+        // The change of the holder ends with its root out of the path, or
+        // before the removal: the removal goes on once the fence is free.
         holder.send("GO");
         const dstd::String put = holder.reply();
         INFO(put);
-        CHECK(put.starts_with("ERR"));
+        CHECK(put.starts_with(dstd::internal::can_move_open_dirs() ? "ERR"
+                                                                   : "OK"));
         CHECK(remover.reply() == "OK");
         CHECK_FALSE(dstd::fs::exists(tree.view()).value_or(true));
         CHECK(holder.call("put shared /s b 2").starts_with("ERR"));
@@ -3952,7 +3941,8 @@ TEST_SUITE("store publish fence") {
         holder.send("GO");
         const dstd::String put = holder.reply();
         INFO(put);
-        CHECK(put.starts_with("ERR"));
+        CHECK(put.starts_with(dstd::internal::can_move_open_dirs() ? "ERR"
+                                                                   : "OK"));
         CHECK(remover.reply() == "OK");
         CHECK_FALSE(dstd::fs::exists(tree.view()).value_or(true));
     }
@@ -3976,9 +3966,14 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(opener.line_within(500).has_value());
         remover.send("GO");
         CHECK(remover.reply() == "OK");
-        // The open waited for the removal and made a store of its own.
+        // The open waited for the removal and made a store of its own. A tree
+        // that is removed at its path gives it the old one between two takes
+        // of the locks, and that one is removed under it.
         CHECK(opener.reply() == "OK");
-        CHECK(value_of(opener, "shared", "/s", "a") == "-");
+        const dstd::String got = opener.call("get shared /s a");
+        INFO(got);
+        CHECK((got == "OK -" || (!dstd::internal::can_move_open_dirs() &&
+                                 got.starts_with("ERR"))));
     }
 
     TEST_CASE("a tree removal whose walk fails deletes nothing") {
@@ -4007,7 +4002,8 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE(
-        "a tree removal that cannot finish leaves its container for a sweep") {
+        "a tree removal that cannot finish leaves its container for a sweep" *
+        NEEDS_DIR_MOVES) {
         if (::geteuid() == 0) return;
         dftu_utils_test::ScopedTestDir root("fence_tree_left_for_sweep");
         const dstd::Path tree = root.file("shard");
@@ -4050,7 +4046,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "shared", "/s", "a") == "-");
     }
 
-    TEST_CASE("a sweep finishes the removal of a process that ended") {
+    TEST_CASE("a sweep finishes the removal of a process that ended" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_crash_sweep");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -4073,7 +4070,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("a sweep leaves the container of a live removal") {
+    TEST_CASE("a sweep leaves the container of a live removal" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_sweep_live");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -4097,7 +4095,8 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE(
-        "an adopt whose source tree moved and was made again moves nothing") {
+        "an adopt whose source tree moved and was made again moves nothing" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_adopt_ancestor_moved");
         const dstd::Path tree = root.file("tree");
         const dstd::Path part = tree / dstd::StringView("part");
@@ -4169,7 +4168,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("a tree removal whose delete fails never puts the tree back") {
+    TEST_CASE("a tree removal whose delete fails never puts the tree back" *
+              NEEDS_DIR_MOVES) {
         if (::geteuid() == 0) return;  // root unlinks in a read-only folder
         dftu_utils_test::ScopedTestDir root("fence_tree_delete_fails");
         const dstd::Path tree = root.file("shard");
@@ -4222,7 +4222,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("a tree removal that overlaps a live removal inside is refused") {
+    TEST_CASE("a tree removal that overlaps a live removal inside is refused" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_overlap");
         const dstd::Path tree = root.file("shard");
         const dstd::Path inner = tree / dstd::StringView("inner");
@@ -4312,8 +4313,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/c", "k") == "3");
     }
 
-    TEST_CASE(
-        "a sweep takes an unclaimed stage and the removal makes another") {
+    TEST_CASE("a sweep takes an unclaimed stage and the removal makes another" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_box_birth");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -4433,8 +4434,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/from", "k") == "1");
     }
 
-    TEST_CASE(
-        "a tree removal walks a folder that replaced a file at its path") {
+    TEST_CASE("a tree removal walks a folder that replaced a file at its path" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_file_swap");
         const dstd::Path tree = root.file("shard");
         const dstd::Path late = tree / dstd::StringView("late");
@@ -4463,7 +4464,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a tree removal refuses a live removal in a folder that replaced a "
-        "file at its path") {
+        "file at its path" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_file_swap_busy");
         const dstd::Path tree = root.file("shard");
         const dstd::Path inner = tree / dstd::StringView("inner");
@@ -4540,8 +4542,10 @@ TEST_SUITE("store publish fence") {
             dstd::fmt<"pause treelocked removetree {} {}">(two.str(), q.str()));
         REQUIRE(b.reply() == "PAUSED");
         Helper a(root.file("a"));
+        const dstd::StringView point =
+            dstd::internal::can_move_open_dirs() ? "treemoved" : "treelocked";
         a.send(
-            dstd::fmt<"pause treemoved removetree {} {}">(one.str(), r.str()));
+            dstd::fmt<"pause {} removetree {} {}">(point, one.str(), r.str()));
         REQUIRE(a.reply() == "PAUSED");
         b.send("GO");
         a.send("GO");
@@ -4553,7 +4557,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "an adopt retire takes the fence of a store made in it after its "
-        "walk") {
+        "walk" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_adopt_late_child");
         const dstd::Path from = root.file("from");
         const dstd::Path into = root.file("into");
@@ -4602,7 +4607,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "from").has_value());
     }
 
-    TEST_CASE("a tree removal takes the fence of a store opened in its box") {
+    TEST_CASE("a tree removal takes the fence of a store opened in its box" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_box_late");
         const dstd::Path tree = root.file("shard");
         {
@@ -4642,7 +4648,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("a tree removal reads a directory again when its rmdir fails") {
+    TEST_CASE("a tree removal reads a directory again when its rmdir fails" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_rmdir_again");
         const dstd::Path tree = root.file("shard");
         root.create_file("shard/plain", "x");
@@ -4678,7 +4685,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("an old fence refuses a new store made at the path of its root") {
+    TEST_CASE("an old fence refuses a new store made at the path of its root" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_new_at_path");
         const dstd::Path tree = root.file("shard");
         const dstd::Path part = tree / dstd::StringView("part");
@@ -4952,7 +4960,8 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE(
-        "a sweep removes the stage of a removal that ended before its claim") {
+        "a sweep removes the stage of a removal that ended before its claim" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_stage_crash");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -5009,7 +5018,8 @@ TEST_SUITE("store publish fence") {
                         .value_or(true));
     }
 
-    TEST_CASE("a tree removal whose ancestor moved makes no directory there") {
+    TEST_CASE("a tree removal whose ancestor moved makes no directory there" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_no_mkdir");
         const dstd::Path outer = root.file("outer");
         const dstd::Path inner = outer / dstd::StringView("inner");
@@ -5038,7 +5048,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a tree removal holds the fence of each root it retired until its "
-        "delete ends") {
+        "delete ends" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_retired_held");
         const dstd::Path tree = root.file("shard");
         {
@@ -5081,7 +5092,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a sweep holds the fence of each root it retired until its delete "
-        "ends") {
+        "ends" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_sweep_retired_held");
         const dstd::Path tree = root.file("shard");
         {
@@ -5123,7 +5135,8 @@ TEST_SUITE("store publish fence") {
         CHECK_FALSE(container_in(root.path(), "shard").has_value());
     }
 
-    TEST_CASE("an adopt retire holds its fences until its delete ends") {
+    TEST_CASE("an adopt retire holds its fences until its delete ends" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_adopt_retired_held");
         const dstd::Path from = root.file("from");
         const dstd::Path into = root.file("into");
@@ -5169,7 +5182,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a tree removal locks a folder that became a root after its parent "
-        "was read") {
+        "was read" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_late_root_dir");
         const dstd::Path tree = root.file("shard");
         root.create_file("shard/a/x", "x");
@@ -5204,7 +5218,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a tree removal checks a folder for a root again after its rmdir "
-        "fails") {
+        "fails" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_late_root_round");
         const dstd::Path tree = root.file("shard");
         root.create_file("shard/sub/plain", "x");
@@ -5236,7 +5251,8 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE(
-        "two removals that each hold a root the other meets late both end") {
+        "two removals that each hold a root the other meets late both end" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_cross_late");
         const dstd::Path ta = root.file("ta");
         const dstd::Path tb = root.file("tb");
@@ -5344,25 +5360,30 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/e", "k") == "from-b");
     }
 
-    TEST_CASE("a tree removal reads a folder before it checks it for a root") {
+    TEST_CASE("a tree removal reads a folder before it checks it for a root" *
+              NEEDS_DIR_MOVES) {
         late_root_at("deleteopened", "fence_tree_read_then_check");
     }
 
-    TEST_CASE("a tree removal checks a folder for a root after its read") {
+    TEST_CASE("a tree removal checks a folder for a root after its read" *
+              NEEDS_DIR_MOVES) {
         late_root_at("deletelisted", "fence_tree_check_after_read");
     }
 
-    TEST_CASE("a tree removal reads a held root again and takes nothing new") {
+    TEST_CASE("a tree removal reads a held root again and takes nothing new" *
+              NEEDS_DIR_MOVES) {
         held_root_second_round(false, "fence_tree_held_root_again");
     }
 
-    TEST_CASE("a single writer tree removal reads a held root again and ends") {
+    TEST_CASE("a single writer tree removal reads a held root again and ends" *
+              NEEDS_DIR_MOVES) {
         held_root_second_round(true, "fence_tree_held_root_single");
     }
 
     TEST_CASE(
         "a root removal that stops at a busy store leaves a box for a "
-        "sweep") {
+        "sweep" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_remove_busy_box");
         two_roots(root);
         const dstd::Path dst = root.file("dst");
@@ -5401,15 +5422,18 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/b", "k") == "new");
     }
 
-    TEST_CASE("a sweep leaves the box of a live adopt retire") {
+    TEST_CASE("a sweep leaves the box of a live adopt retire" *
+              NEEDS_DIR_MOVES) {
         live_box_kept(Retirer::Adopt, "adoptmoved", "fence_adopt_live_box");
     }
 
-    TEST_CASE("a sweep leaves the box of a live root removal") {
+    TEST_CASE("a sweep leaves the box of a live root removal" *
+              NEEDS_DIR_MOVES) {
         live_box_kept(Retirer::Remove, "retiremoved", "fence_remove_live_box");
     }
 
-    TEST_CASE("a root removal keeps an opener of its box out until it ends") {
+    TEST_CASE("a root removal keeps an opener of its box out until it ends" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_remove_opener_out");
         two_roots(root);
         Helper retirer(root.file("retirer"));
@@ -5434,7 +5458,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(opener, "shared", "/s", "a") == "1");
     }
 
-    TEST_CASE("a root removal tries a publish lock made in its held root") {
+    TEST_CASE("a root removal tries a publish lock made in its held root" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_remove_new_fence");
         two_roots(root);
         Helper retirer(root.file("retirer"));
@@ -5494,7 +5519,8 @@ TEST_SUITE("store publish fence") {
         CHECK(run(store.close()).has_value());
     }
 
-    TEST_CASE("a handle in a removed box makes no folder when it writes") {
+    TEST_CASE("a handle in a removed box makes no folder when it writes" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_box_handle_no_folder");
         const dstd::Path tree = root.file("shard");
         {

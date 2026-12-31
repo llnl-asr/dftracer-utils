@@ -125,6 +125,7 @@ runtime/test_reserve_async: a fork beside a listed cap wait leaves the child its
 runtime/test_reserve_async: a forked child's cap wait is looked at by its own timers
 store/test_processes: processes: eight writers on one root read back once
 store/test_publish_fence: *
+store/test_remove_in_place: *
 store/test_store_api: a reader of an older store takes the id a writer made later
 store/test_store_api: a store has one marker, shared by every process that opens it
 store/test_store_fork: a child of a fork during a fence takes its own fence
@@ -153,6 +154,7 @@ trace/index/test_parser_cache: the shutdown frees the idle parsers and keeps non
 trace/reader/test_member_cache_integration: cached reads match uncached, and coalesce decodes
 trace/views/test_sharded_view: a merge that died between two data files hides no row
 trace/views/test_sharded_view: a new process finishes a merge that died after its copy
+trace/writer/test_output_writer: a write keeps the whole output that a stopped one left
 trace/writer/test_output_writer: the next write removes leftover staging siblings only
 trace/writer/test_output_writer: the next write removes the container of a stopped removal
 trace/writer/test_output_writer: the sweep keeps the staging of a live process, takes a dead one

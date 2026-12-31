@@ -85,7 +85,7 @@ File order and skips:
 
 - The files are those of the paths in order, each once by device and inode (a symlink or a hard link names its file once).
 - One directory or glob lists its files sorted by path.
-- Staging names (``.<name>.tmp-<id>``, ``.<name>.old-<id>``) and ``.dftindex`` folders are skipped.
+- Staging names (``.<name>.tmp-<id>``, ``.<name>.old-<id>``, ``.<name>.new-<id>``) and ``.dftindex`` folders are skipped.
 
 Pass ``index_dir`` to point at an index directory explicitly.
 Omit it to use the sidecar convention.

@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/path_parts.h>
@@ -283,6 +284,10 @@ dstd::Result<IndexShardManifest> catalog_shards(
             auto full = dstd::fs::absolute(dir);
             if (!full) return full.error();
             entry.path = dstd::String(full->str());
+        } else {
+            // The manifest reads the same on every system.
+            std::replace(entry.path.begin(), entry.path.end(),
+                         dstd::PATH_SEPARATOR, '/');
         }
         manifest.shards.push_back(std::move(entry));
     }
@@ -433,6 +438,11 @@ dstd::Result<void> remove_run(dstd::PathView run, dstd::PathView real_root,
         remove_empty(run);
         return {};
     }
+    // An empty folder is what a delete at its path leaves when it ends early.
+    if (!lock && lock.error().is(dstd::Condition::NotFound)) {
+        remove_empty(run);
+        if (!is_folder(run)) return {};
+    }
     if (!is_proven && !writers_ended)
         return stays("its file system may hide a lock from another node");
     const auto made_for = dstd::fs::read_file(lock_path);
@@ -444,6 +454,10 @@ dstd::Result<void> remove_run(dstd::PathView run, dstd::PathView real_root,
             : !writers_ended ||
                   !locked.error().is(dstd::Condition::Unsupported))
         return stays("a task may still write there");
+    if (!dstd::internal::can_move_open_dirs()) {
+        // The lock keeps each task out until the folder is gone.
+        return store::internal::remove_tree(run, {});
+    }
     const dstd::Path aside =
         run.parent() /
         dstd::fmt<"{}{}">(run_stage_prefix(real_root),
@@ -620,18 +634,21 @@ dstd::Result<ShardRun> start_shard_run(dstd::PathView root) {
     if (!lock) return lock.error();
     auto named = lock->write_all_at(0, dstd::ByteView(real_root.str()));
     if (!named) return named.error();
-    const auto locked = lock->try_lock_shared();
-    if (!locked.has_value() && !locked.error().is(dstd::Condition::Unsupported))
-        return locked.error();
-    // The folder takes the name of a run only with its lock held.
+    // Closed, since some systems rename no folder with an open file in it.
+    auto closed = lock->close();
+    if (!closed) return closed.error();
     dstd::Path run = stage->path().view().parent() /
                      dstd::fmt<"{}{}">(
                          trace::index::SHARD_RUN_PREFIX,
                          stage->path().view().filename().substr(prefix.size()));
-    if (auto renamed = dstd::fs::rename(stage->path(), run); !renamed)
-        return renamed.error();
+    auto renamed = dstd::internal::move_closed_dir(
+        [&] { return dstd::fs::rename(stage->path(), run); });
+    if (!renamed) return renamed.error();
     stage->release();
-    return ShardRun{std::move(run), std::move(*lock)};
+    // The lock of the set keeps each sweep out until this lock is held.
+    auto held = hold_shard_run(run);
+    if (!held) return held.error();
+    return ShardRun{std::move(run), std::move(*held)};
 }
 
 dstd::Result<dstd::File> hold_shard_run(dstd::PathView run_dir) {

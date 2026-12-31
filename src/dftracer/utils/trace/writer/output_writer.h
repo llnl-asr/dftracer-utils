@@ -225,9 +225,13 @@ class OutputWriter {
 /// aside to `aside`, then `staging` to `target`. When the second rename fails
 /// the first is undone and `target` is as it was; when that fails too the error
 /// names both paths and `aside` is left in place. On success the caller removes
-/// `aside`.
+/// `aside`. Windows renames no folder with an open file in it, so there
+/// `staging` is then renamed to `kept`, `target` is removed and `kept` renamed
+/// to `target`. An error after the first rename sets `is_only_copy`: all rows
+/// are only in `kept`, which no later write removes.
 dstd::Result<void> replace_folder(dstd::PathView staging, dstd::PathView target,
-                                  dstd::PathView aside);
+                                  dstd::PathView aside, dstd::PathView kept,
+                                  bool& is_only_copy);
 
 /// Builds the index of `summary.unindexed` (under `options.index_dir`, or the
 /// root of the files) with the engine's indexer. The index is a cache: a

@@ -341,10 +341,10 @@ inline constexpr const char* EXTENSION = ".dftindex";
 inline constexpr const char* INPUT_FILE_PATTERNS[] = {"*.gz"};
 /// Folders discovery does not enter: index data, the default output of
 /// dftracer_split and record schema specs, none of which hold input traces,
-/// and the staging folders of a table writer (`.<name>.tmp-<id>` and
-/// `.<name>.old-<id>`).
+/// and the staging folders of a table writer (`.<name>.tmp-<id>`,
+/// `.<name>.old-<id>` and `.<name>.new-<id>`).
 inline constexpr const char* SCAN_SKIP_DIRS[] = {
-    ".dftindex*", "split", "schemas", ".*.tmp-*", ".*.old-*"};
+    ".dftindex*", "split", "schemas", ".*.tmp-*", ".*.old-*", ".*.new-*"};
 }  // namespace indexer
 
 namespace reader {

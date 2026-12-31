@@ -62,7 +62,7 @@ that covers it:
      - ``DFTU_SVC_TASK``
      - :doc:`../guides/plugins/plugin-async-io`
    * - ``Host::io()`` (typed ``Io``: file, directory, link, socket, poll,
-       xattr, splice and pipe calls; the Linux-only ones answer
+       xattr, splice and pipe calls; the Unix-only and Linux-only ones answer
        ``DFTU_E_UNSUPPORTED`` elsewhere)
      - ``DFTU_SVC_IO``
      - :doc:`../guides/plugins/plugin-async-io`

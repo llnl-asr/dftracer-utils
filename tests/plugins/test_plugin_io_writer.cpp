@@ -95,35 +95,34 @@ dstd::Path write_scratch(dftu_utils_test::TestEnvironment& env,
     return path;
 }
 
-struct iovec make_iov(const void* base, std::size_t len) {
-    struct iovec v;
-    v.iov_base = const_cast<void*>(base);
-    v.iov_len = len;
-    return v;
-}
+// A new file to write and read back.
+constexpr dstd::OpenOptions NEW_FILE{dstd::Access::ReadWrite,
+                                     dstd::Creation::AlwaysNew};
 
 // Vectored write then vectored positional read back, with an lseek in between.
 dftracer::utils::plugins::Task vectored_roundtrip(
     dftracer::utils::plugins::Host h, dstd::String path, std::int64_t* wrote,
     std::int64_t* off, dstd::String* got) {
     dftracer::utils::plugins::Io io = h.io();
-    int fd = -1;
-    co_await io.open(path, O_RDWR | O_CREAT | O_TRUNC, 0644, &fd);
+    std::int64_t fd = -1;
+    co_await io.open(path, NEW_FILE, &fd);
     if (fd < 0) co_return;
 
     const char a[] = "hello ";
     const char b[] = "vectored world";
-    struct iovec wv[2] = {make_iov(a, 6), make_iov(b, 14)};  // a has no NUL
-    co_await io.writev(fd, dstd::Span<const struct iovec>(wv, 2), wrote);
+    const plugins::Buffer wv[2] = {dstd::ByteView(a, 6),
+                                   dstd::ByteView(b, 14)};  // a has no NUL
+    co_await io.writev(fd, wv, wrote);
 
     // Confirm the offset advanced to the total written via SEEK_CUR(0).
     co_await io.lseek(fd, 0, SEEK_CUR, off);
 
     char buf0[6] = {};
     char buf1[14] = {};
-    struct iovec rv[2] = {make_iov(buf0, 6), make_iov(buf1, 14)};
+    const plugins::MutableBuffer rv[2] = {dstd::MutableByteView(buf0, 6),
+                                          dstd::MutableByteView(buf1, 14)};
     std::int64_t rn = 0;
-    co_await io.preadv(fd, dstd::Span<const struct iovec>(rv, 2), 0, &rn);
+    co_await io.preadv(fd, rv, 0, &rn);
     got->assign(buf0, 6);
     got->append(buf1, 14);
 
@@ -137,8 +136,9 @@ dftracer::utils::plugins::Task sendfile_to_fd(dftracer::utils::plugins::Host h,
                                               std::uint64_t count,
                                               std::int64_t* sent) {
     dftracer::utils::plugins::Io io = h.io();
-    int in = -1;
-    co_await io.open(src, O_RDONLY, 0, &in);
+    std::int64_t in = -1;
+    const dstd::OpenOptions to_read;
+    co_await io.open(src, to_read, &in);
     if (in < 0) co_return;
     co_await io.sendfile(out_fd, in, 0, count, sent);
     co_await io.close(in);
@@ -148,16 +148,17 @@ dftracer::utils::plugins::Task sendfile_to_fd(dftracer::utils::plugins::Host h,
 dftracer::utils::plugins::Task positional_vectored(
     dftracer::utils::plugins::Host h, dstd::String path, dstd::String* got) {
     dftracer::utils::plugins::Io io = h.io();
-    int fd = -1;
-    co_await io.open(path, O_RDWR | O_CREAT | O_TRUNC, 0644, &fd);
+    std::int64_t fd = -1;
+    co_await io.open(path, NEW_FILE, &fd);
     if (fd < 0) co_return;
     const char head[] = "AAAA";
     std::int64_t n = 0;
     co_await io.pwrite(fd, dstd::ByteView(head, 4), 0, &n);
     const char t0[] = "BB";
     const char t1[] = "CC";
-    struct iovec wv[2] = {make_iov(t0, 2), make_iov(t1, 2)};
-    co_await io.pwritev(fd, dstd::Span<const struct iovec>(wv, 2), 4, &n);
+    const plugins::Buffer wv[2] = {dstd::ByteView(t0, 2),
+                                   dstd::ByteView(t1, 2)};
+    co_await io.pwritev(fd, wv, 4, &n);
     char buf[8] = {};
     co_await io.pread(fd, dstd::MutableByteView(buf, 8), 0, &n);
     got->assign(buf, 8);
@@ -312,8 +313,8 @@ Task buffer_roundtrip_sdk(Host h, dstd::CStringView path, dstd::ByteView in,
                           std::uint64_t* written, std::uint64_t* seen,
                           std::uint64_t* stat_size, dstd::String* got) {
     dftracer::utils::plugins::Io io = h.io();
-    int fd = -1;
-    co_await io.open(path, O_RDWR | O_CREAT | O_TRUNC, 0644, &fd);
+    std::int64_t fd = -1;
+    co_await io.open(path, NEW_FILE, &fd);
     if (fd < 0) co_return;
     std::int64_t n = 0;
     co_await io.write(fd, in, &n);
@@ -491,26 +492,64 @@ dftracer::utils::plugins::Task sdk_dir_ops(
     co_await io.rmdir(a);
 }
 
-// One loopback round trip with the socket calls of the SDK.
+// The address that the system gives a socket.
+plugins::SocketAddress name_of(std::int64_t sock) {
+    struct sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    ::getsockname(static_cast<int>(sock), reinterpret_cast<sockaddr*>(&addr),
+                  &len);
+    return plugins::SocketAddress(
+        dstd::ByteView(reinterpret_cast<const char*>(&addr), len));
+}
+
+struct LoopbackResult {
+    std::int64_t sent = 0;
+    std::int64_t peeked = 0;
+    std::int64_t received = 0;
+    std::int64_t in_message = 0;
+    dstd::String text;
+    bool has_peer = false;
+};
+
+// Loopback round trips with the socket calls of the SDK.
 dftracer::utils::plugins::Task sdk_loopback(dftracer::utils::plugins::Host h,
-                                            std::int64_t* got) {
+                                            LoopbackResult* out) {
+    using plugins::MessageFlags;
+    using plugins::SocketFamily;
+    using plugins::SocketKind;
     dftracer::utils::plugins::Io io = h.io();
-    int srv = -1, cli = -1, conn = -1;
-    co_await io.socket(AF_INET, SOCK_STREAM, 0, &srv);
-    co_await io.socket(AF_INET, SOCK_STREAM, 0, &cli);
+    std::int64_t srv = -1, cli = -1, conn = -1;
+    co_await io.socket(SocketFamily::Ipv4, SocketKind::Stream, &srv);
+    co_await io.socket(SocketFamily::Ipv4, SocketKind::Stream, &cli);
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    co_await io.bind(srv, reinterpret_cast<const sockaddr*>(&addr),
-                     sizeof(addr));
+    const plugins::SocketAddress any_port(
+        dstd::ByteView(reinterpret_cast<const char*>(&addr), sizeof(addr)));
+    co_await io.bind(srv, any_port);
     co_await io.listen(srv, 1);
-    socklen_t len = sizeof(addr);
-    ::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len);
-    co_await io.connect(cli, reinterpret_cast<const sockaddr*>(&addr),
-                        sizeof(addr));
-    co_await io.accept(srv, nullptr, nullptr, &conn);
-    char out[] = "sdk";
-    struct iovec oi = {out, 3};
+    const plugins::SocketAddress listener = name_of(srv);
+    co_await io.connect(cli, listener);
+    plugins::SocketAddress peer;
+    co_await io.accept(srv, &peer, &conn);
+    const plugins::SocketAddress client = name_of(cli);
+    out->has_peer = !peer.bytes().empty() &&
+                    peer.bytes().size() == client.bytes().size() &&
+                    std::memcmp(peer.bytes().data(), client.bytes().data(),
+                                peer.bytes().size()) == 0;
+
+    const plugins::Buffer pieces[2] = {dstd::ByteView("sdk", 3),
+                                       dstd::ByteView("-v", 2)};
+    co_await io.sendv(cli, pieces, MessageFlags::None, &out->sent);
+    char in[8] = {};
+    co_await io.recv(conn, dstd::MutableByteView(in, 5),
+                     MessageFlags::Peek | MessageFlags::WaitAll, &out->peeked);
+    co_await io.recv(conn, dstd::MutableByteView(in, 5), MessageFlags::WaitAll,
+                     &out->received);
+    out->text.assign(in, 5);
+
+    char text[] = "sdk";
+    struct iovec oi = {text, 3};
     struct msghdr om{};
     om.msg_iov = &oi;
     om.msg_iovlen = 1;
@@ -518,16 +557,15 @@ dftracer::utils::plugins::Task sdk_loopback(dftracer::utils::plugins::Host h,
     co_await io.sendmsg(cli, &om, 0, &sent);
     std::uint32_t events = 0;
     co_await io.poll_add(conn, POLLIN, &events);
-    char in[8] = {};
     struct iovec ii = {in, sizeof(in)};
     struct msghdr im{};
     im.msg_iov = &ii;
     im.msg_iovlen = 1;
-    co_await io.recvmsg(conn, &im, 0, got);
-    co_await io.shutdown(cli, SHUT_WR);
-    co_await io.close(conn);
-    co_await io.close(cli);
-    co_await io.close(srv);
+    co_await io.recvmsg(conn, &im, 0, &out->in_message);
+    co_await io.shutdown(cli, plugins::ShutdownSide::Send);
+    co_await io.close_socket(conn);
+    co_await io.close_socket(cli);
+    co_await io.close_socket(srv);
 }
 
 }  // namespace
@@ -559,11 +597,16 @@ TEST_CASE("plugin cxx: Io directory and link ops, a failed op, a platform op") {
 
 TEST_CASE("plugin cxx: Io socket ops carry a message over loopback") {
     HostFixture fx;
-    std::int64_t got = 0;
+    LoopbackResult got;
     drive_task(fx.host(), [&](dftracer::utils::plugins::Host h) {
         return sdk_loopback(h, &got);
     });
-    CHECK(got == 3);
+    CHECK(got.has_peer);
+    CHECK(got.sent == 5);
+    CHECK(got.peeked == 5);
+    CHECK(got.received == 5);
+    CHECK(got.text == "sdk-v");
+    CHECK(got.in_message == 3);
 }
 
 namespace {
@@ -822,7 +865,7 @@ Task list_kinds_sdk(Host h, dstd::CStringView root, FoundSdk* out) {
 
 Task openat2_sdk(Host h, dstd::CStringView path, std::uint64_t* size) {
     dftracer::utils::plugins::Io io = h.io();
-    int fd = -1;
+    std::int64_t fd = -1;
     OpenHow how;
     how.flags = O_RDONLY;
     co_await io.openat2(AT_FDCWD, path, how, &fd);

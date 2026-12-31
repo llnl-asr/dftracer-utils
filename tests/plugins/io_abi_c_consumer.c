@@ -14,43 +14,80 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static const dftu_io* io_of(const dftu_plugin_host* h) {
     return (const dftu_io*)h->get_service(h->h, DFTU_SVC_IO);
 }
 
+static dftu_open_options open_options(dftu_access access,
+                                      dftu_creation creation) {
+    dftu_open_options options;
+    memset(&options, 0, sizeof options);
+    options.struct_size = sizeof options;
+    options.access = access;
+    options.creation = creation;
+    options.mode = 0644;
+    return options;
+}
+
+static dftu_socket_address loopback(void) {
+    struct sockaddr_in addr;
+    dftu_socket_address out;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    memset(&out, 0, sizeof out);
+    memcpy(out.u.bytes, &addr, sizeof addr);
+    out.size = sizeof addr;
+    return out;
+}
+
+static dftu_socket_address name_of(int64_t sock) {
+    dftu_socket_address out;
+    socklen_t len = sizeof out.u.bytes;
+    memset(&out, 0, sizeof out);
+    if (getsockname((int)sock, (struct sockaddr*)&out.u, &len) == 0)
+        out.size = len;
+    return out;
+}
+
+static int is_open(int64_t fd) { return fcntl((int)fd, F_GETFD) != -1; }
+
 dftu_status dftu_test_io_open(dftu_ctx* ctx, const dftu_plugin_host* h,
-                              const char* path, int* fd, dftu_task** t) {
+                              const char* path, int64_t* fd, dftu_task** t) {
     const dftu_io* io = io_of(h);
     if (!io) {
         *fd = -1;
         return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no io service");
     }
-    return io->open(ctx, h->h, path, O_CREAT | O_RDWR | O_TRUNC, 0644, fd, t);
+    const dftu_open_options options =
+        open_options(DFTU_ACCESS_READ_WRITE, DFTU_CREATION_ALWAYS_NEW);
+    return io->open(ctx, h->h, path, &options, fd, t);
 }
 
 /* Opens read-only, so a missing path fails the task with DFTU_E_NOT_FOUND. */
 dftu_status dftu_test_io_open_existing(dftu_ctx* ctx, const dftu_plugin_host* h,
-                                       const char* path, int* fd,
+                                       const char* path, int64_t* fd,
                                        dftu_task** t) {
-    return io_of(h)->open(ctx, h->h, path, O_RDONLY, 0, fd, t);
+    return io_of(h)->open(ctx, h->h, path, NULL, fd, t);
 }
 
-dftu_status dftu_test_io_write(dftu_ctx* ctx, const dftu_plugin_host* h, int fd,
-                               const void* buf, uint64_t len, int64_t* n,
-                               dftu_task** t) {
+dftu_status dftu_test_io_write(dftu_ctx* ctx, const dftu_plugin_host* h,
+                               int64_t fd, const void* buf, uint64_t len,
+                               int64_t* n, dftu_task** t) {
     return io_of(h)->write(ctx, h->h, fd, buf, len, n, t);
 }
 
-dftu_status dftu_test_io_pread(dftu_ctx* ctx, const dftu_plugin_host* h, int fd,
-                               void* buf, uint64_t len, uint64_t off,
-                               int64_t* n, dftu_task** t) {
+dftu_status dftu_test_io_pread(dftu_ctx* ctx, const dftu_plugin_host* h,
+                               int64_t fd, void* buf, uint64_t len,
+                               uint64_t off, int64_t* n, dftu_task** t) {
     return io_of(h)->pread(ctx, h->h, fd, buf, len, off, n, t);
 }
 
-dftu_status dftu_test_io_close(dftu_ctx* ctx, const dftu_plugin_host* h, int fd,
-                               dftu_task** t) {
+dftu_status dftu_test_io_close(dftu_ctx* ctx, const dftu_plugin_host* h,
+                               int64_t fd, dftu_task** t) {
     return io_of(h)->close(ctx, h->h, fd, t);
 }
 
@@ -145,38 +182,29 @@ void dftu_test_io_socket_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     scn* s = &sc;
     const dftu_io* io = io_of(h);
     dftu_task* t = NULL;
-    int32_t srv = -1, cli = -1, conn = -1;
+    int64_t srv = -1, cli = -1, conn = -1;
 
-    expect_status(
-        s, "socket",
-        finish(s, io->socket(ctx, h->h, AF_INET, SOCK_STREAM, 0, &srv, &t), &t),
-        DFTU_OK, NULL);
-    expect_status(
-        s, "socket",
-        finish(s, io->socket(ctx, h->h, AF_INET, SOCK_STREAM, 0, &cli, &t), &t),
-        DFTU_OK, NULL);
-    expect_status(
-        s, "socket with a bad domain",
-        finish(s, io->socket(ctx, h->h, 9999, SOCK_STREAM, 0, &conn, &t), &t),
-        DFTU_E_IO, "socket");
+    expect_status(s, "socket",
+                  finish(s,
+                         io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                                    DFTU_SOCKET_KIND_STREAM, &srv, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    expect_status(s, "socket",
+                  finish(s,
+                         io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                                    DFTU_SOCKET_KIND_STREAM, &cli, &t),
+                         &t),
+                  DFTU_OK, NULL);
     if (srv < 0 || cli < 0) return;
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dftu_socket_address addr = loopback();
     if (!expect_status(s, "bind",
-                       finish(s,
-                              io->bind(ctx, h->h, srv, (struct sockaddr*)&addr,
-                                       sizeof addr, &t),
-                              &t),
+                       finish(s, io->bind(ctx, h->h, srv, &addr, &t), &t),
                        DFTU_OK, NULL))
         return;
     expect_status(s, "bind on a bad descriptor",
-                  finish(s,
-                         io->bind(ctx, h->h, -1, (struct sockaddr*)&addr,
-                                  sizeof addr, &t),
-                         &t),
+                  finish(s, io->bind(ctx, h->h, -1, &addr, &t), &t),
                   DFTU_E_INVALID, "bind");
     if (!expect_status(s, "listen",
                        finish(s, io->listen(ctx, h->h, srv, 4, &t), &t),
@@ -186,30 +214,20 @@ void dftu_test_io_socket_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                   finish(s, io->listen(ctx, h->h, -1, 4, &t), &t),
                   DFTU_E_INVALID, "listen");
 
-    socklen_t len = sizeof addr;
-    hn->expect("getsockname",
-               getsockname(srv, (struct sockaddr*)&addr, &len) == 0);
-    if (!expect_status(
-            s, "connect",
-            finish(s,
-                   io->connect(ctx, h->h, cli, (struct sockaddr*)&addr,
-                               sizeof addr, &t),
-                   &t),
-            DFTU_OK, NULL))
+    addr = name_of(srv);
+    hn->expect("getsockname", addr.size != 0);
+    if (!expect_status(s, "connect",
+                       finish(s, io->connect(ctx, h->h, cli, &addr, &t), &t),
+                       DFTU_OK, NULL))
         return;
     expect_status(s, "connect on a bad descriptor",
-                  finish(s,
-                         io->connect(ctx, h->h, -1, (struct sockaddr*)&addr,
-                                     sizeof addr, &t),
-                         &t),
+                  finish(s, io->connect(ctx, h->h, -1, &addr, &t), &t),
                   DFTU_E_INVALID, "connect");
     expect_status(s, "connect with a NULL address",
-                  io->connect(ctx, h->h, cli, NULL, 0, &t), DFTU_E_INVALID,
-                  NULL);
-    expect_status(
-        s, "accept",
-        finish(s, io->accept(ctx, h->h, srv, NULL, NULL, &conn, &t), &t),
-        DFTU_OK, NULL);
+                  io->connect(ctx, h->h, cli, NULL, &t), DFTU_E_INVALID, NULL);
+    expect_status(s, "accept",
+                  finish(s, io->accept(ctx, h->h, srv, NULL, &conn, &t), &t),
+                  DFTU_OK, NULL);
     if (conn < 0) return;
 
     char out_buf[] = "ping";
@@ -254,20 +272,409 @@ void dftu_test_io_socket_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
         finish(s, io->recvmsg(ctx, h->h, -1, &in_msg, 0, &got, &t), &t),
         DFTU_E_INVALID, "recvmsg");
 
-    expect_status(s, "shutdown",
-                  finish(s, io->shutdown(ctx, h->h, cli, SHUT_WR, &t), &t),
-                  DFTU_OK, NULL);
-    expect_status(s, "shutdown on a bad descriptor",
-                  finish(s, io->shutdown(ctx, h->h, -1, SHUT_WR, &t), &t),
-                  DFTU_E_INVALID, "shutdown");
+    expect_status(
+        s, "shutdown",
+        finish(s, io->shutdown(ctx, h->h, cli, DFTU_SHUTDOWN_SEND, &t), &t),
+        DFTU_OK, NULL);
+    expect_status(
+        s, "shutdown on a bad descriptor",
+        finish(s, io->shutdown(ctx, h->h, -1, DFTU_SHUTDOWN_SEND, &t), &t),
+        DFTU_E_INVALID, "shutdown");
     expect_status(
         s, "poll_add on a bad descriptor",
         finish(s, io->poll_add(ctx, h->h, -1, POLLIN, &happened, &t), &t),
         DFTU_E_INVALID, "poll_add");
 
-    close(conn);
-    close(cli);
-    close(srv);
+    close((int)conn);
+    close((int)cli);
+    close((int)srv);
+}
+
+/* Opens `path` and gives the file, or -1 after a failure that `want` names. */
+static int64_t open_as(scn* s, const char* what, const char* path,
+                       dftu_access access, dftu_creation creation,
+                       dftu_status want) {
+    const dftu_open_options options = open_options(access, creation);
+    dftu_task* t = NULL;
+    int64_t file = -7;
+    expect_status(s, what,
+                  finish(s,
+                         io_of(s->host)->open(s->ctx, s->host->h, path,
+                                              &options, &file, &t),
+                         &t),
+                  want, "open");
+    s->hn->expect(what, want == DFTU_OK ? file >= 0 : file == -7);
+    return file;
+}
+
+static void write_and_close(scn* s, int64_t file, const char* text) {
+    const dftu_io* io = io_of(s->host);
+    dftu_task* t = NULL;
+    int64_t n = 0;
+    expect_status(
+        s, "write",
+        finish(s,
+               io->write(s->ctx, s->host->h, file, text, strlen(text), &n, &t),
+               &t),
+        DFTU_OK, NULL);
+    s->hn->expect("write wrote it all", n == (int64_t)strlen(text));
+    expect_status(s, "close",
+                  finish(s, io->close(s->ctx, s->host->h, file, &t), &t),
+                  DFTU_OK, NULL);
+    s->hn->expect("close closed it", !is_open(file));
+}
+
+static int64_t size_of(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (int64_t)st.st_size : -1;
+}
+
+/* The calls on an open file that no other scenario runs. */
+static void check_file_calls(scn* s, const char* path) {
+    const dftu_io* io = io_of(s->host);
+    dftu_ctx* ctx = s->ctx;
+    void* h = s->host->h;
+    dftu_task* t = NULL;
+    char one[2] = {0}, two[4] = {0};
+    const dftu_buffer pieces[2] = {{one, 2}, {two, 4}};
+    int64_t n = 0;
+    int64_t file = open_as(s, "always new", path, DFTU_ACCESS_READ_WRITE,
+                           DFTU_CREATION_ALWAYS_NEW, DFTU_OK);
+    expect_status(
+        s, "pwrite",
+        finish(s, io->pwrite(ctx, h, file, "abcdefgh", 8, 0, &n, &t), &t),
+        DFTU_OK, NULL);
+    expect_status(s, "fsync", finish(s, io->fsync(ctx, h, file, &t), &t),
+                  DFTU_OK, NULL);
+    expect_status(s, "readv",
+                  finish(s, io->readv(ctx, h, file, pieces, 2, &n, &t), &t),
+                  DFTU_OK, NULL);
+    s->hn->expect("readv filled the pieces in order",
+                  n == 6 && !memcmp(one, "ab", 2) && !memcmp(two, "cdef", 4));
+    expect_status(s, "ftruncate",
+                  finish(s, io->ftruncate(ctx, h, file, 3, &t), &t), DFTU_OK,
+                  NULL);
+    s->hn->expect("ftruncate cut it", size_of(path) == 3);
+
+    write_and_close(s, file, "");
+}
+
+void dftu_test_io_open_modes(dftu_ctx* ctx, const dftu_plugin_host* h,
+                             const dftu_test_harness* hn, const char* dir) {
+    scn sc = {ctx, h, hn, {0}};
+    scn* s = &sc;
+    const dftu_io* io = io_of(h);
+    dftu_task* t = NULL;
+    char a[512], b[512];
+    snprintf(a, sizeof a, "%s/open_a", dir);
+    snprintf(b, sizeof b, "%s/open_b", dir);
+
+    open_as(s, "open existing, missing", a, DFTU_ACCESS_READ,
+            DFTU_CREATION_OPEN_EXISTING, DFTU_E_NOT_FOUND);
+    open_as(s, "truncate existing, missing", a, DFTU_ACCESS_WRITE,
+            DFTU_CREATION_TRUNCATE_EXISTING, DFTU_E_NOT_FOUND);
+    hn->expect("neither made the file", size_of(a) == -1);
+
+    int64_t file = open_as(s, "if needed, new", a, DFTU_ACCESS_READ_WRITE,
+                           DFTU_CREATION_IF_NEEDED, DFTU_OK);
+    hn->expect("no child process inherits it",
+               (fcntl((int)file, F_GETFD) & FD_CLOEXEC) != 0);
+    write_and_close(s, file, "four");
+    file = open_as(s, "if needed, existing", a, DFTU_ACCESS_WRITE,
+                   DFTU_CREATION_IF_NEEDED, DFTU_OK);
+    hn->expect("if needed keeps the bytes", size_of(a) == 4);
+    write_and_close(s, file, "FO");
+    file = open_as(s, "append", a, DFTU_ACCESS_APPEND,
+                   DFTU_CREATION_OPEN_EXISTING, DFTU_OK);
+    write_and_close(s, file, "++");
+    hn->expect("append wrote at the end", size_of(a) == 6);
+
+    open_as(s, "only if new, existing", a, DFTU_ACCESS_WRITE,
+            DFTU_CREATION_ONLY_IF_NEW, DFTU_E_IO);
+    file = open_as(s, "only if new, new", b, DFTU_ACCESS_WRITE,
+                   DFTU_CREATION_ONLY_IF_NEW, DFTU_OK);
+    write_and_close(s, file, "new");
+
+    file = open_as(s, "truncate existing, existing", a, DFTU_ACCESS_WRITE,
+                   DFTU_CREATION_TRUNCATE_EXISTING, DFTU_OK);
+    hn->expect("truncate existing cut it", size_of(a) == 0);
+    write_and_close(s, file, "again");
+    file = open_as(s, "always new, existing", a, DFTU_ACCESS_WRITE,
+                   DFTU_CREATION_ALWAYS_NEW, DFTU_OK);
+    hn->expect("always new cut it", size_of(a) == 0);
+    write_and_close(s, file, "last");
+    unlink(b);
+    file = open_as(s, "always new, new", b, DFTU_ACCESS_WRITE,
+                   DFTU_CREATION_ALWAYS_NEW, DFTU_OK);
+
+    /* A number past the range of a descriptor names no file, not this one. */
+    expect_status(
+        s, "close of a number out of range",
+        finish(s, io->close(ctx, h->h, file + ((int64_t)1 << 32), &t), &t),
+        DFTU_E_INVALID, "close");
+    hn->expect("the file is still open", is_open(file));
+    write_and_close(s, file, "b");
+
+    int64_t none = -1;
+    expect_status(s, "NULL options open to read",
+                  finish(s, io->open(ctx, h->h, a, NULL, &none, &t), &t),
+                  DFTU_OK, NULL);
+    hn->expect("read only",
+               (fcntl((int)none, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    close((int)none);
+
+    check_file_calls(s, b);
+
+    /* Options that are known but do not go together fail the task. */
+    open_as(s, "a creation that needs write access", b, DFTU_ACCESS_READ,
+            DFTU_CREATION_ALWAYS_NEW, DFTU_E_INVALID);
+    dftu_open_options options =
+        open_options(DFTU_ACCESS_READ, DFTU_CREATION_OPEN_EXISTING);
+    options.caching = DFTU_CACHING_BYPASS;
+    expect_status(s, "bypass",
+                  finish(s, io->open(ctx, h->h, a, &options, &none, &t), &t),
+                  DFTU_E_INVALID, "open");
+    unlink(a);
+    unlink(b);
+}
+
+void dftu_test_io_messages(dftu_ctx* ctx, const dftu_plugin_host* h,
+                           const dftu_test_harness* hn) {
+    scn sc = {ctx, h, hn, {0}};
+    scn* s = &sc;
+    const dftu_io* io = io_of(h);
+    dftu_task* t = NULL;
+    int64_t srv = -1, cli = -1, conn = -1, n = 0;
+    dftu_socket_address addr = loopback();
+    dftu_socket_address peer;
+    char buf[16] = {0};
+
+    expect_status(s, "socket",
+                  finish(s,
+                         io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                                    DFTU_SOCKET_KIND_STREAM, &srv, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    expect_status(s, "socket",
+                  finish(s,
+                         io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                                    DFTU_SOCKET_KIND_STREAM, &cli, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    expect_status(s, "bind", finish(s, io->bind(ctx, h->h, srv, &addr, &t), &t),
+                  DFTU_OK, NULL);
+    expect_status(s, "listen", finish(s, io->listen(ctx, h->h, srv, 1, &t), &t),
+                  DFTU_OK, NULL);
+    addr = name_of(srv);
+    if (!expect_status(s, "connect",
+                       finish(s, io->connect(ctx, h->h, cli, &addr, &t), &t),
+                       DFTU_OK, NULL))
+        return;
+    memset(&peer, 0xff, sizeof peer);
+    if (!expect_status(
+            s, "accept",
+            finish(s, io->accept(ctx, h->h, srv, &peer, &conn, &t), &t),
+            DFTU_OK, NULL))
+        return;
+    addr = name_of(cli);
+    hn->expect("the new socket blocks, so a receive waits",
+               (fcntl((int)conn, F_GETFL) & O_NONBLOCK) == 0);
+    hn->expect("accept gave the address of the peer",
+               peer.size == addr.size &&
+                   memcmp(peer.u.bytes, addr.u.bytes, addr.size) == 0);
+
+    char one[] = "one", two[] = "-two", three[] = "-three";
+    const dftu_buffer pieces[3] = {{one, 3}, {two, 4}, {three, 6}};
+    expect_status(
+        s, "sendv",
+        finish(s,
+               io->sendv(ctx, h->h, cli, pieces, 3, DFTU_MESSAGE_NONE, &n, &t),
+               &t),
+        DFTU_OK, NULL);
+    hn->expect("sendv sent every piece", n == 13);
+    if (n != 13) return;
+    expect_status(
+        s, "recv with peek",
+        finish(s, io->recv(ctx, h->h, conn, buf, 3, DFTU_MESSAGE_PEEK, &n, &t),
+               &t),
+        DFTU_OK, NULL);
+    hn->expect("peek read the first bytes", n == 3 && !memcmp(buf, "one", 3));
+    expect_status(s, "recv after peek",
+                  finish(s,
+                         io->recv(ctx, h->h, conn, buf, 13,
+                                  DFTU_MESSAGE_WAIT_ALL, &n, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    hn->expect("peek left them in the socket, and the pieces are in order",
+               n == 13 && !memcmp(buf, "one-two-three", 13));
+    expect_status(
+        s, "send",
+        finish(s,
+               io->send(ctx, h->h, conn, "back", 4, DFTU_MESSAGE_NONE, &n, &t),
+               &t),
+        DFTU_OK, NULL);
+    hn->expect("send sent it all", n == 4);
+    if (n != 4) return;
+    expect_status(s, "recv",
+                  finish(s,
+                         io->recv(ctx, h->h, cli, buf, sizeof buf,
+                                  DFTU_MESSAGE_NONE, &n, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    hn->expect("recv got it", n == 4 && !memcmp(buf, "back", 4));
+
+    expect_status(s, "close_socket",
+                  finish(s, io->close_socket(ctx, h->h, cli, &t), &t), DFTU_OK,
+                  NULL);
+    hn->expect("close_socket closed it", !is_open(cli));
+    expect_status(s, "recv from a closed peer",
+                  finish(s,
+                         io->recv(ctx, h->h, conn, buf, sizeof buf,
+                                  DFTU_MESSAGE_NONE, &n, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    hn->expect("a closed peer sends no more", n == 0);
+    expect_status(s, "close_socket on a bad descriptor",
+                  finish(s, io->close_socket(ctx, h->h, -1, &t), &t),
+                  DFTU_E_INVALID, "close_socket");
+    expect_status(s, "close_socket",
+                  finish(s, io->close_socket(ctx, h->h, conn, &t), &t), DFTU_OK,
+                  NULL);
+    expect_status(s, "close_socket",
+                  finish(s, io->close_socket(ctx, h->h, srv, &t), &t), DFTU_OK,
+                  NULL);
+}
+
+static int open_count(void) {
+    int count = 0;
+    for (int fd = 0; fd < 4096; ++fd) count += is_open(fd);
+    return count;
+}
+
+/* The call must fail at once and start nothing. */
+#define EXPECT_REFUSED(what, call)                            \
+    do {                                                      \
+        t = NULL;                                             \
+        expect_status(s, what, (call), DFTU_E_INVALID, NULL); \
+        hn->expect(what " starts no task", t == NULL);        \
+    } while (0)
+
+void dftu_test_io_refusals(dftu_ctx* ctx, const dftu_plugin_host* h,
+                           const dftu_test_harness* hn, const char* dir) {
+    scn sc = {ctx, h, hn, {0}};
+    scn* s = &sc;
+    const dftu_io* io = io_of(h);
+    dftu_task* t = NULL;
+    char path[512];
+    char text[] = "x";
+    int64_t out = -7;
+    int64_t n = -7;
+    snprintf(path, sizeof path, "%s/refused", dir);
+    dftu_buffer piece = {text, 1};
+    dftu_open_options options =
+        open_options(DFTU_ACCESS_WRITE, DFTU_CREATION_ALWAYS_NEW);
+    dftu_socket_address address = loopback();
+
+    hn->expect("the service has no old name",
+               h->get_service(h->h, "dftu.svc.io") == NULL);
+    const int before = open_count();
+
+    EXPECT_REFUSED("open with no slot",
+                   io->open(ctx, h->h, path, &options, NULL, &t));
+    EXPECT_REFUSED("open with no path",
+                   io->open(ctx, h->h, NULL, &options, &out, &t));
+    dftu_open_options bad = options;
+    bad.struct_size = 4;
+    EXPECT_REFUSED("open with a short options struct",
+                   io->open(ctx, h->h, path, &bad, &out, &t));
+    bad.struct_size = sizeof bad + 1;
+    EXPECT_REFUSED("open with a long options struct",
+                   io->open(ctx, h->h, path, &bad, &out, &t));
+    for (int i = 0; i < 2; ++i) {
+        bad = options;
+        bad.access = i == 0 ? -1 : DFTU_ACCESS_APPEND + 1;
+        EXPECT_REFUSED("open with an unknown access",
+                       io->open(ctx, h->h, path, &bad, &out, &t));
+        bad = options;
+        bad.creation = i == 0 ? -1 : DFTU_CREATION_ALWAYS_NEW + 1;
+        EXPECT_REFUSED("open with an unknown creation",
+                       io->open(ctx, h->h, path, &bad, &out, &t));
+        bad = options;
+        bad.caching = i == 0 ? -1 : DFTU_CACHING_BYPASS + 1;
+        EXPECT_REFUSED("open with an unknown caching",
+                       io->open(ctx, h->h, path, &bad, &out, &t));
+        EXPECT_REFUSED(
+            "socket with an unknown family",
+            io->socket(ctx, h->h, i == 0 ? -1 : DFTU_SOCKET_FAMILY_UNIX + 1,
+                       DFTU_SOCKET_KIND_STREAM, &out, &t));
+        EXPECT_REFUSED(
+            "socket with an unknown kind",
+            io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                       i == 0 ? -1 : DFTU_SOCKET_KIND_DATAGRAM + 1, &out, &t));
+        EXPECT_REFUSED("shutdown with an unknown side",
+                       io->shutdown(ctx, h->h, -1,
+                                    i == 0 ? -1 : DFTU_SHUTDOWN_BOTH + 1, &t));
+        const dftu_message_flags flags = i == 0 ? -1 : DFTU_MESSAGE_PEEK | 4;
+        EXPECT_REFUSED("recv with an unknown flag",
+                       io->recv(ctx, h->h, -1, text, 1, flags, &n, &t));
+        EXPECT_REFUSED("send with an unknown flag",
+                       io->send(ctx, h->h, -1, text, 1, flags, &n, &t));
+        EXPECT_REFUSED("sendv with an unknown flag",
+                       io->sendv(ctx, h->h, -1, &piece, 1, flags, &n, &t));
+    }
+    EXPECT_REFUSED("socket with no slot",
+                   io->socket(ctx, h->h, DFTU_SOCKET_FAMILY_IPV4,
+                              DFTU_SOCKET_KIND_STREAM, NULL, &t));
+    EXPECT_REFUSED("accept with no slot",
+                   io->accept(ctx, h->h, -1, NULL, NULL, &t));
+    EXPECT_REFUSED("bind with no address", io->bind(ctx, h->h, -1, NULL, &t));
+    address.size = sizeof address.u.bytes + 1;
+    EXPECT_REFUSED("connect with a long address",
+                   io->connect(ctx, h->h, -1, &address, &t));
+
+    dftu_gz_options gz_options;
+    dftu_gz_writer* writer = NULL;
+    memset(&gz_options, 0, sizeof gz_options);
+    gz_options.struct_size = sizeof gz_options + 1;
+    EXPECT_REFUSED(
+        "gz_open with a long options struct",
+        ((const dftu_svc_fileio*)h->get_service(h->h, DFTU_SVC_FILEIO))
+            ->gz_open(ctx, h->h, path, &gz_options, &writer, &t));
+    const uint64_t far = (uint64_t)INT64_MAX + 1;
+    EXPECT_REFUSED("pread far away",
+                   io->pread(ctx, h->h, -1, text, 1, far, &n, &t));
+    EXPECT_REFUSED("pwrite far away",
+                   io->pwrite(ctx, h->h, -1, text, 1, far, &n, &t));
+    EXPECT_REFUSED("preadv far away",
+                   io->preadv(ctx, h->h, -1, &piece, 1, far, &n, &t));
+    EXPECT_REFUSED("pwritev far away",
+                   io->pwritev(ctx, h->h, -1, &piece, 1, far, &n, &t));
+
+    for (int i = 0; i < 2; ++i) {
+        const dftu_buffer* buffers = i == 0 ? &piece : NULL;
+        const int32_t count = i == 0 ? -1 : 1;
+        EXPECT_REFUSED("readv with bad buffers",
+                       io->readv(ctx, h->h, -1, buffers, count, &n, &t));
+        EXPECT_REFUSED("writev with bad buffers",
+                       io->writev(ctx, h->h, -1, buffers, count, &n, &t));
+        EXPECT_REFUSED("preadv with bad buffers",
+                       io->preadv(ctx, h->h, -1, buffers, count, 0, &n, &t));
+        EXPECT_REFUSED("pwritev with bad buffers",
+                       io->pwritev(ctx, h->h, -1, buffers, count, 0, &n, &t));
+        EXPECT_REFUSED("sendv with bad buffers",
+                       io->sendv(ctx, h->h, -1, buffers, count,
+                                 DFTU_MESSAGE_NONE, &n, &t));
+    }
+#ifdef __linux__
+    const dftu_open_how how = {O_RDONLY, 0, 0};
+    EXPECT_REFUSED("openat2 with no slot",
+                   io->openat2(ctx, h->h, AT_FDCWD, dir, &how, NULL, &t));
+    EXPECT_REFUSED("pipe with no slot", io->pipe(ctx, h->h, NULL, 0, &t));
+#endif
+
+    hn->expect("no slot was written", out == -7 && n == -7);
+    hn->expect("no file was made", access(path, F_OK) != 0);
+    hn->expect("no descriptor was left open", open_count() == before);
 }
 
 /* Each Linux-only op: UNSUPPORTED with no task elsewhere, a real result on
@@ -281,12 +688,12 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     char path[512], missing[512];
     snprintf(path, sizeof path, "%s/linux_file", dir);
     snprintf(missing, sizeof missing, "%s/linux_missing", dir);
-    int32_t fds[2] = {-1, -1};
+    int64_t fds[2] = {-1, -1};
     int64_t n = 0;
     dftu_statx sx;
     memset(&sx, 0, sizeof sx);
     dftu_open_how how = {O_RDONLY, 0, 0};
-    int32_t fd = -1;
+    int64_t fd = -1;
     char value[8] = {0};
 
 #ifndef __linux__
@@ -357,7 +764,7 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     expect_status(s, "pipe with bad flags",
                   finish(s, io->pipe(ctx, h->h, fds, ~0, &t), &t),
                   DFTU_E_INVALID, "pipe");
-    int32_t fds2[2] = {-1, -1};
+    int64_t fds2[2] = {-1, -1};
     expect_status(s, "second pipe",
                   finish(s, io->pipe(ctx, h->h, fds2, 0, &t), &t), DFTU_OK,
                   NULL);
@@ -377,10 +784,11 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
             DFTU_OK, NULL);
         hn->expect("tee copied four bytes", n == 4);
         char buf[8] = {0};
-        hn->expect("tee left the bytes in the source",
-                   read(fds[0], buf, 4) == 4 && memcmp(buf, "2345", 4) == 0);
-        hn->expect("tee filled the target",
-                   read(fds2[0], buf, 4) == 4 && memcmp(buf, "2345", 4) == 0);
+        hn->expect(
+            "tee left the bytes in the source",
+            read((int)fds[0], buf, 4) == 4 && memcmp(buf, "2345", 4) == 0);
+        hn->expect("tee filled the target", read((int)fds2[0], buf, 4) == 4 &&
+                                                memcmp(buf, "2345", 4) == 0);
     }
     expect_status(
         s, "splice on a bad descriptor",
@@ -401,7 +809,7 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
         finish(s, io->openat2(ctx, h->h, AT_FDCWD, missing, &how, &fd, &t), &t),
         DFTU_E_NOT_FOUND, "openat2");
 #endif
-    if (fd >= 0) close(fd);
+    if (fd >= 0) close((int)fd);
 
     /* A file system without user xattrs gives ENOTSUP, which is UNSUPPORTED. */
     dftu_status set = finish(
@@ -451,8 +859,8 @@ void dftu_test_io_linux_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
 
     if (f >= 0) close(f);
     for (int i = 0; i < 2; ++i) {
-        if (fds[i] >= 0) close(fds[i]);
-        if (fds2[i] >= 0) close(fds2[i]);
+        if (fds[i] >= 0) close((int)fds[i]);
+        if (fds2[i] >= 0) close((int)fds2[i]);
     }
     unlink(path);
 #endif

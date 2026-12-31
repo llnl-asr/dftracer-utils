@@ -152,7 +152,6 @@ bool wait_ready(int fd, short events, int out_fd, const IoThreadPool& pool) {
     }
     return false;
 }
-}  // namespace
 
 void forget_fd_kind(int fd) noexcept {
     if (fd >= 0 && fd < FD_KIND_SLOTS) {
@@ -160,7 +159,6 @@ void forget_fd_kind(int fd) noexcept {
     }
 }
 
-namespace {
 // Forgets the descriptor that `op` closed or made.
 void forget_fd_of(const IoOp& op, std::int64_t result) noexcept {
     const bool is_made = result == 0;

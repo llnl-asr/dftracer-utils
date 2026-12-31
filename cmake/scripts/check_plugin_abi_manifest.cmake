@@ -64,7 +64,7 @@ else()
         "${diff_output}\n"
         "A change to the plugin ABI must record the new manifest in the same commit:\n"
         "  cmake --build <build dir> --target plugin_abi_manifest_update\n"
-        "and, if a line was removed or changed, raise the abi major in VERSION.\n"
+        "and, if a line was removed or changed, raise the abi major in VERSION unless it is 0.\n"
         "Actual output kept in ${actual_file}")
   endif()
 endif()

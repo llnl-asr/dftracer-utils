@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/plugin_error.h>
 #include <dftracer/utils/dataframe/plugin_frame.h>
 #include <dftracer/utils/dataframe/scalar.h>
+#include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
@@ -13,7 +14,10 @@
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/plugins/abi.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -253,6 +257,40 @@ static_assert(static_cast<dftu_file_kind>(FileKind::Symlink) ==
               DFTU_FILE_SYMLINK);
 static_assert(static_cast<dftu_file_kind>(FileKind::Other) == DFTU_FILE_OTHER);
 
+/// The address family of an @ref Io::socket.
+enum class SocketFamily : std::int32_t {
+    Ipv4 = DFTU_SOCKET_FAMILY_IPV4,
+    Ipv6 = DFTU_SOCKET_FAMILY_IPV6,
+    Unix = DFTU_SOCKET_FAMILY_UNIX
+};
+
+/// The kind of an @ref Io::socket.
+enum class SocketKind : std::int32_t {
+    Stream = DFTU_SOCKET_KIND_STREAM,
+    Datagram = DFTU_SOCKET_KIND_DATAGRAM
+};
+
+/// The direction that an @ref Io::shutdown ends.
+enum class ShutdownSide : std::int32_t {
+    Receive = DFTU_SHUTDOWN_RECEIVE,
+    Send = DFTU_SHUTDOWN_SEND,
+    Both = DFTU_SHUTDOWN_BOTH
+};
+
+/// A mask for @ref Io::recv, @ref Io::send and @ref Io::sendv.
+enum class MessageFlags : std::int32_t {
+    None = DFTU_MESSAGE_NONE,
+    /// Leaves the bytes in the socket.
+    Peek = DFTU_MESSAGE_PEEK,
+    /// Waits until the whole buffer is full.
+    WaitAll = DFTU_MESSAGE_WAIT_ALL
+};
+
+constexpr MessageFlags operator|(MessageFlags a, MessageFlags b) noexcept {
+    return static_cast<MessageFlags>(static_cast<std::int32_t>(a) |
+                                     static_cast<std::int32_t>(b));
+}
+
 /// The quantile summary a @ref Sketch returns; the SDK spelling of
 /// dftu_quantiles.
 struct Quantiles {
@@ -340,11 +378,13 @@ static_assert(static_cast<dftu_agg_op>(AggOp::CountValid) ==
 
 namespace detail {
 struct AggColAccess;
+struct BufferAccess;
 struct ConfigAccess;
 struct ConfigKeyAccess;
 struct ConfigValueAccess;
 struct FileStatAccess;
 struct OpSpecAccess;
+struct SocketAddressAccess;
 struct StatAccess;
 struct StatxAccess;
 }  // namespace detail
@@ -399,6 +439,70 @@ class Statx {
 };
 static_assert(sizeof(Statx) == sizeof(dftu_statx));
 
+/// One piece of a vectored write or send of @ref Io. It borrows its bytes,
+/// which must stay valid until the call's task ends.
+class Buffer {
+   public:
+    Buffer() = default;
+    Buffer(dstd::ByteView bytes) noexcept
+        : raw_{const_cast<std::byte*>(bytes.data()), bytes.size()} {}
+
+   private:
+    friend struct detail::BufferAccess;
+
+    dftu_buffer raw_{};
+};
+static_assert(std::is_standard_layout_v<Buffer> &&
+              sizeof(Buffer) == sizeof(dftu_buffer) &&
+              alignof(Buffer) == alignof(dftu_buffer));
+
+/// One piece of a vectored read of @ref Io, which fills it. It borrows its
+/// bytes as a @ref Buffer does.
+class MutableBuffer {
+   public:
+    MutableBuffer() = default;
+    MutableBuffer(dstd::MutableByteView bytes) noexcept
+        : raw_{bytes.data(), bytes.size()} {}
+
+   private:
+    friend struct detail::BufferAccess;
+
+    dftu_buffer raw_{};
+};
+static_assert(std::is_standard_layout_v<MutableBuffer> &&
+              sizeof(MutableBuffer) == sizeof(dftu_buffer) &&
+              alignof(MutableBuffer) == alignof(dftu_buffer));
+
+/// The address of a socket, as the system lays it out: the bytes of a
+/// `sockaddr_in` or another. An @ref Io::accept fills it, so it must then
+/// outlive the call's task.
+class SocketAddress {
+   public:
+    SocketAddress() = default;
+    /// Copies the address. The call that gets one longer than 128 bytes fails.
+    explicit SocketAddress(dstd::ByteView address) noexcept {
+        constexpr std::size_t ROOM = sizeof(raw_.u.bytes);
+        const bool is_too_long = address.size() > ROOM;
+        raw_.size =
+            static_cast<std::uint32_t>(is_too_long ? ROOM + 1 : address.size());
+        if (raw_.size != 0 && !is_too_long)
+            std::memcpy(raw_.u.bytes, address.data(), raw_.size);
+    }
+
+    /// Empty for no address.
+    dstd::ByteView bytes() const noexcept {
+        return raw_.size <= sizeof(raw_.u.bytes)
+                   ? dstd::ByteView(raw_.u.bytes, raw_.size)
+                   : dstd::ByteView();
+    }
+
+   private:
+    friend struct detail::SocketAddressAccess;
+
+    dftu_socket_address raw_{};
+};
+static_assert(sizeof(SocketAddress) == sizeof(dftu_socket_address));
+
 /// What an @ref Fs::stat_batch slot reports for one path, which it follows if
 /// it is a symlink. The call fills an array of them, so the array must outlive
 /// the call's task.
@@ -420,6 +524,33 @@ class FileStat {
 static_assert(sizeof(FileStat) == sizeof(dftu_fs_stat));
 
 namespace detail {
+
+struct BufferAccess {
+    /// The two classes hold nothing but their record, as @ref FileStat does.
+    template <class B>
+    static const dftu_buffer* raw(dstd::Span<const B> buffers) noexcept {
+        return reinterpret_cast<const dftu_buffer*>(buffers.data());
+    }
+    /// The count, or -1, which the host refuses, for one that the ABI cannot
+    /// hold.
+    template <class B>
+    static std::int32_t count(dstd::Span<const B> buffers) noexcept {
+        constexpr std::size_t MOST = std::numeric_limits<std::int32_t>::max();
+        return buffers.size() <= MOST
+                   ? static_cast<std::int32_t>(buffers.size())
+                   : -1;
+    }
+};
+
+struct SocketAddressAccess {
+    static const dftu_socket_address* raw(
+        const SocketAddress& address) noexcept {
+        return &address.raw_;
+    }
+    static dftu_socket_address* raw(SocketAddress* address) noexcept {
+        return address == nullptr ? nullptr : &address->raw_;
+    }
+};
 
 struct StatAccess {
     static dftu_stat* raw(Stat& stat) noexcept { return &stat.raw_; }

@@ -14,10 +14,6 @@ namespace dftracer::utils::runtime::io {
 /// @ref IoOp::result and stores a new handle in @p op.
 std::int64_t run_blocking(IoOp& op) noexcept;
 
-/// Drops what the thread pool remembers of the descriptor @p fd. Call it for a
-/// new one that no operation made.
-void forget_fd_kind(int fd) noexcept;
-
 /// Runs each operation as a blocking call on a thread pool. The thread pool
 /// backends add their reactor bits to it (start, stop, name, event loop).
 class ThreadPoolFileOps : public IoBackend {

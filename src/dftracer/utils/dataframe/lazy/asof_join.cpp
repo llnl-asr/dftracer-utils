@@ -310,7 +310,7 @@ class DoublesCursor final : public MapCursor<DoublesCursor> {
 };
 
 // Takes the next morsel of `in` that has rows, or the last one when none has,
-// and puts it back before the others. None when `in` gives no morsel.
+// and puts it back before the others. None when `in` gives no row.
 coro::CoroTask<dstd::Result<dstd::Vector<DataType>>> peek_types(
     dstd::UniquePtr<Cursor>& in, std::int64_t max_rows) {
     dstd::Optional<Morsel> first;
@@ -324,7 +324,9 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataType>>> peek_types(
     }
     dstd::Vector<DataType> types;
     if (first) {
-        for (const Series& c : first->columns) types.push_back(c.data_type());
+        if (first->rows > 0)
+            for (const Series& c : first->columns)
+                types.push_back(c.data_type());
         in = dstd::make_unique<ReplayCursor>(std::move(*first), std::move(in));
     }
     co_return types;
@@ -474,7 +476,8 @@ class OrderedJoin : public EndingCursor {
         sizeof(std::int64_t) + sizeof(Ref);
 
     // Sorts both sides. An asof join asks for the types of the rows first: the
-    // keys that it compares as doubles have to come in the order of those.
+    // keys that it compares as doubles have to come in the order of those. A
+    // right side of no row has the types that its plan declares.
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         dstd::Vector<std::size_t> left_keys = lay_.lby;
         left_keys.push_back(lay_.lt);
@@ -483,16 +486,16 @@ class OrderedJoin : public EndingCursor {
         dstd::Vector<std::uint8_t> doubles(left_keys.size(), 0);
         dstd::UniquePtr<Cursor> right;
         bool is_sorted_by_plan = true;
+        auto peeking = peek_types(left_, max_rows);
+        const auto left_types = co_await std::move(peeking).or_fail();
+        dstd::Vector<DataType> right_types;
+        for (const Field& f : lay_.rfields) right_types.push_back(f.type);
         if (lay_.has_hi) {
             // The interval join takes ties in lo in the order of hi.
             right_keys.push_back(lay_.rhi);
         } else {
-            auto peeking = peek_types(left_, max_rows);
-            const auto left_types = co_await std::move(peeking).or_fail();
-            dstd::Vector<DataType> right_types;
-            for (const Field& f : lay_.rfields) right_types.push_back(f.type);
             const auto meets = [&](std::size_t k) {
-                return !left_types.empty() && !right_types.empty() &&
+                return !left_types.empty() &&
                        ops::asof_as_doubles(left_types[left_keys[k]],
                                             right_types[right_keys[k]]);
             };
@@ -506,11 +509,15 @@ class OrderedJoin : public EndingCursor {
                     with_row_numbers(*right_, free_name("[asof]row", rsch_)),
                     rsch_);
                 auto peeking_right = peek_types(right, max_rows);
-                right_types = co_await std::move(peeking_right).or_fail();
+                auto told = co_await std::move(peeking_right).or_fail();
+                if (!told.empty()) right_types = std::move(told);
                 for (std::size_t k = 0; k < doubles.size(); ++k)
                     doubles[k] = meets(k) ? 1 : 0;
             }
         }
+        if (!left_types.empty())
+            if (auto met = check_key_types(left_types, right_types); !met)
+                co_return met.error();
         memory::detail::Scope scope{run_};
         if (left_) {
             auto sorted =
@@ -539,6 +546,27 @@ class OrderedJoin : public EndingCursor {
         lay_.rby = std::move(right_keys);
         feed_.open(std::move(right), lay_);
         co_return dstd::Result<void>{};
+    }
+
+    // The checks of the eager op on the types of both sides, also when the
+    // right one has no row.
+    dstd::Result<void> check_key_types(
+        dstd::Span<const DataType> left_types,
+        dstd::Span<const DataType> right_types) const {
+        const auto fields = [](dstd::Span<const dstd::String> names,
+                               dstd::Span<const DataType> types) {
+            dstd::Vector<Field> out;
+            for (std::size_t c = 0; c < names.size(); ++c)
+                out.push_back(Field{names[c], types[c], true});
+            return out;
+        };
+        dstd::Vector<dstd::String> by;
+        for (const std::size_t at : lay_.lby) by.push_back(lsch_[at]);
+        dstd::Vector<dstd::String> right_also;
+        if (lay_.has_hi) right_also.push_back(rsch_[lay_.rhi]);
+        return check_field_types(
+            fields(lsch_, left_types), fields(rsch_, right_types), who_,
+            lsch_[lay_.lt], rsch_[lay_.rt], by, right_also);
     }
 
     // `in`, which has the columns `names`, sorted by those at `keys`. Each key

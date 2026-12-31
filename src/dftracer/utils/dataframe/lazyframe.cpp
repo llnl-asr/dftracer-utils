@@ -5763,10 +5763,15 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     const bool opens_rest = added && (added_can_carry_rest(op, *added) ||
                                       added_named || names_right);
     const bool omits = rest_rule(op, {}) == RestRule::Omits;
+    const std::uint64_t listed = listed_after(op, flags);
+    flags.schema = schema_after(op, flags.schema, listed != 0);
+    flags.listed = listed;
+    // A step that can name no column yet, such as a waiting group by, leaves
+    // the names to the data as a pivot does.
     if (opens_named)
         flags.named = true;
     else if (omits)
-        flags.named = false;
+        flags.named = flags.schema == detail::SchemaState::Empty;
     if (opens_rest) {
         flags.rest = true;
         flags.rest_from_source = true;
@@ -5789,9 +5794,6 @@ detail::PlanFlags flags_after(detail::PlanFlags flags, const LazyOp& op) {
     if (const auto* f = std::get_if<FrameOp>(&op.node); f && f->args)
         for (const LazyFrame& frame : f->args->frames()) reads(frame);
     flags.has_mask_step = flags.has_mask_step || holds_mask_step(op);
-    const std::uint64_t listed = listed_after(op, flags);
-    flags.schema = schema_after(op, flags.schema, listed != 0);
-    flags.listed = listed;
     return flags;
 }
 
@@ -12913,10 +12915,9 @@ dstd::Optional<LazyFrame> rebase_wider(
             out.push_back(dstd::make_shared<LazyOp>(
                 LazyOp{make_concat(std::move(*other))}));
         } else if (const auto* o = std::get_if<FrameOp>(&node)) {
-            // Only an op that gives its one input back and appends columns,
-            // such as a window, has the new columns in its output too.
-            if (!o->args || !o->args->frames().empty() ||
-                !o->out_types.empty() || o->out_names.size() < was.size() ||
+            // A window gives its input back and appends columns, so the new
+            // ones are in its output too. The names tell that of no other op.
+            if (o->name != WINDOW_OP || o->out_names.size() < was.size() ||
                 !std::equal(was.begin(), was.end(), o->out_names.begin()))
                 return dstd::nullopt;
             FrameOp next = *o;

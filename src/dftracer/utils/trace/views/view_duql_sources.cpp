@@ -74,22 +74,33 @@ class InnerSource final : public dataframe::Source {
             return loaded.error();
         const dstd::Vector<dstd::String> has = field_names(schema_);
         dataframe::Schema schema = schema_;
+        dstd::Vector<dstd::String> added;
         for (const dataframe::Field& f : (*inner)->output_schema().fields) {
             if (std::find(asked.begin(), asked.end(), f.name) == asked.end())
                 continue;
             if (std::find(has.begin(), has.end(), f.name) != has.end())
                 return dstd::nullopt;
             schema.fields.push_back(f);
+            added.push_back(f.name);
         }
         dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> all;
         for (const auto& f : schema.fields) all.emplace_back(f.name, f.type.id);
         // The rows can lack a field that no record holds, and frame_ids()
-        // reads rows that lack a column by position.
-        const auto whole = [&all](const dstd::SharedPtr<FrameFn>& fn) {
-            return [fn, all](dataframe::DataFrame f)
+        // reads rows that lack a column by position. A field that `fn` takes
+        // away is no field of its rows, so it gets no nulls.
+        const auto whole = [&all, &added](const dstd::SharedPtr<FrameFn>& fn) {
+            return [fn, all, added](dataframe::DataFrame f)
                        -> dstd::Result<dataframe::DataFrame> {
+                dstd::Vector<dstd::String> held;
+                for (const dstd::String& name : added)
+                    if (f.column_index(name) >= 0) held.push_back(name);
                 auto made = (*fn)(std::move(f));
                 if (!made || made->names.empty()) return made;
+                for (const dstd::String& name : held)
+                    if (made->column_index(name) < 0)
+                        return common::make_error<
+                            "View::duql a step takes the column {} away">(
+                            common::ErrorCode::NotFound, name);
                 return aligned(std::move(*made), all);
             };
         };

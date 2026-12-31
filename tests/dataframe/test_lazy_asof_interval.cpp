@@ -1826,3 +1826,119 @@ TEST_CASE("an ordered join of two number types with an empty side") {
                       .asof(floats.lazy(), "ts", {}, AsofDirection::Backward))
               .size() <= 1);
 }
+
+TEST_CASE("asof settles one type for a key whose morsels have two") {
+    const auto json = [](dstd::Vector<S> v) {
+        return strs(std::move(v)).as_json();
+    };
+    const auto part = [](Series ts, dstd::Vector<I> id) {
+        return frame({"ts", "v"}, std::move(ts), i64s(std::move(id)));
+    };
+    const DataFrame ints_then_floats[] = {
+        part(i64s({I{10}, I{2}}), {I{0}, I{1}}), part(f64s({1.5}), {I{2}})};
+    const DataFrame ints_then_json[] = {
+        part(i64s({I{10}, I{2}}), {I{0}, I{1}}),
+        part(json({dstd::String("1.5"), dstd::String("9")}), {I{2}, I{3}})};
+    const dstd::Span<const DataFrame> mixed[] = {ints_then_floats,
+                                                 ints_then_json};
+    const DataFrame sides[] = {
+        frame({"ts", "id"}, i64s({I{9}, I{1}, I{2}, I{10}}),
+              i64s({I{0}, I{1}, I{2}, I{3}})),
+        frame({"ts", "id"}, f64s({9.5, 1.0, 1.5}), i64s({I{0}, I{1}, I{2}}))};
+    for (const auto& parts : mixed)
+        for (const DataFrame& side : sides)
+            for (const bool is_limited : {false, true})
+                for (const bool is_left : {false, true})
+                    for (const std::uint64_t budget :
+                         {std::uint64_t{1} << 30, SMALL_BUDGET,
+                          std::uint64_t{1}}) {
+                        CAPTURE(&parts - mixed);
+                        CAPTURE(&side - sides);
+                        CAPTURE(is_limited);
+                        CAPTURE(is_left);
+                        CAPTURE(budget);
+                        LazyFrame open = LazyFrame::scan(
+                            dstd::make_shared<const test_types::UntypedSource>(
+                                parts, 2));
+                        if (is_limited) open = open.slice(0, 100);
+                        const DataFrame whole =
+                            dftu_utils_test::ok(open.collect().get());
+                        const DataFrame eager[] = {dftu_utils_test::ok(
+                            is_left ? dataframe::asof(whole, side, "ts", {},
+                                                      AsofDirection::Backward,
+                                                      dstd::nullopt)
+                                    : dataframe::asof(side, whole, "ts", {},
+                                                      AsofDirection::Backward,
+                                                      dstd::nullopt))};
+                        const LazyFrame plan =
+                            is_left ? open.memory_budget(budget).asof(
+                                          side.lazy(), "ts", {},
+                                          AsofDirection::Backward)
+                                    : budgeted(side, budget)
+                                          .asof(open, "ts", {},
+                                                AsofDirection::Backward);
+                        CHECK(row_numbers(morsels(plan)) == row_numbers(eager));
+                    }
+}
+
+namespace {
+
+struct NoMorselSource : test_types::PartsSource {
+    using PartsSource::PartsSource;
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(
+            dstd::make_shared<const dstd::Vector<DataFrame>>(),
+            dstd::Vector<std::int64_t>{});
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("asof with a side of no morsel follows its declared types") {
+    const DataFrame none_ints[] = {frame({"ts", "id"}, i64s({}), i64s({}))};
+    const auto open = [](Series ts) {
+        const DataFrame parts[] = {
+            frame({"ts", "v"}, std::move(ts), i64s({I{0}, I{1}, I{2}}))};
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(parts, 2));
+    };
+    const auto text = [] {
+        return strs({dstd::String("10"), dstd::String("9"), dstd::String("2")});
+    };
+    for (const std::uint64_t budget :
+         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        for (const bool has_morsel : {false, true}) {
+            CAPTURE(has_morsel);
+            const LazyFrame right =
+                has_morsel
+                    ? none_ints[0].lazy()
+                    : LazyFrame::scan(dstd::make_shared<const NoMorselSource>(
+                          none_ints, 2));
+            const LazyFrame numbers =
+                open(text().as_json())
+                    .memory_budget(budget)
+                    .asof(right, "ts", {}, AsofDirection::Backward);
+            const DataFrame got = dftu_utils_test::ok(numbers.collect().get());
+            const Series ids = got.column("v").materialize();
+            const std::int64_t* v = ids.data<std::int64_t>();
+            REQUIRE(got.num_rows() == 3);
+            CHECK(v[0] == 2);
+            CHECK(v[1] == 1);
+            CHECK(v[2] == 0);
+            CHECK_FALSE(open(text())
+                            .memory_budget(budget)
+                            .asof(right, "ts", {}, AsofDirection::Backward)
+                            .collect()
+                            .get());
+            CHECK_FALSE(open(text())
+                            .memory_budget(budget)
+                            .interval(right, "ts", "ts", "id", {}, true)
+                            .collect()
+                            .get());
+        }
+    }
+}

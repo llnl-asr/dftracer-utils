@@ -10,7 +10,7 @@ import weakref
 import numpy as np
 import pytest
 
-from dftracer.utils import DataFrame
+from dftracer.utils import DataFrame, col
 from dftracer.utils._apply import Row
 
 BASE = {"k": [1, 2, 3], "g": ["a", "a", "b"], "v": [10, 20, 30]}
@@ -204,3 +204,24 @@ def test_a_waiting_step_with_a_plan_argument_reads_that_plan_as_it_was(step):
     before = joined.collect().to_dicts()
     other.loc[:, column] = 999
     assert joined.collect().to_dicts() == before
+
+
+# -- 6: a row number on a group by whose columns the plan cannot name yet -------------
+
+
+@pytest.mark.parametrize("keys", [[], ["k"]])
+@pytest.mark.parametrize(
+    "last",
+    [
+        lambda f: f.group_by(["i"]).agg(col("n").null_count().alias("h")),
+        lambda f: f.filter(col("n") > 0),
+        lambda f: f.select(["i", "n"]),
+    ],
+)
+def test_a_row_number_does_not_hide_the_columns_of_a_waiting_group_by(keys, last):
+    def query(source):
+        counted = _pivot(source).group_by(keys).agg(col("k").len().alias("n"))
+        return last(counted.with_row_index("i"))
+
+    frame = DataFrame(BASE)
+    assert query(frame.lazy()).collect().to_dicts() == query(frame).to_dicts()

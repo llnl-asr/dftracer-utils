@@ -467,6 +467,19 @@ TEST_SUITE("rest column") {
         check_same(run(*wider_pick), run(picked));
         // The window would make a second column of the name.
         CHECK_FALSE(move(windowed(rest_scan(), "x")).has_value());
+        // The names of another op do not tell whether it gives a new column.
+        const char* values[] = {"b"};
+        OpArgs args;
+        args.strlist(1, dstd::Span<const char* const>{})
+            .str(2, "a")
+            .i64(3, 1)
+            .strlist(4, values)
+            .i32(5, 0)
+            .i64list(6, dstd::Span<const std::int64_t>{});
+        const LazyFrame some =
+            rest_scan().frame_op("dftu.frame.gap_fill", args, {}, {"a", "b"});
+        REQUIRE(some.status());
+        CHECK_FALSE(move(some).has_value());
     }
 
     TEST_CASE(

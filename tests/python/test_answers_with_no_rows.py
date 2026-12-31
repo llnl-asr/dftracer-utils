@@ -864,3 +864,18 @@ def test_a_concat_of_a_tail_and_a_frame_keeps_both() -> None:
         "on": ["x", "x"],
         "v": [6, 5],
     }
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize("rows", ["none", "all"])
+def test_a_field_that_an_unpivot_folds_is_gone(rows: str, scanned: bool, tmp_path: Path) -> None:
+    path = _write(tmp_path / "t.pfw.gz", {"r": 1, "s": 3, "l": [1]}, {"r": 2, "s": 4, "l": [2]})
+    if scanned:
+        TraceViewer(path).collect()
+    low = 9 if rows == "none" else 0
+    query = f"where args.r > {low} | unpivot args.r, args.s as k, v"
+    plan = TraceViewer(path).duql(query).lazy()
+    assert plan.select("args.l").collect().num_rows == (0 if rows == "none" else 4)
+    for name in ("args.r", "args.s"):
+        with pytest.raises(LookupError, match=name):
+            plan.select("k", name).collect()

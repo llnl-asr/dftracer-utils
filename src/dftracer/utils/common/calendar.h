@@ -47,7 +47,7 @@ inline CalendarWide time_bucket_start(std::uint64_t time, std::int64_t width,
         static_cast<double>(time) * scale - static_cast<double>(origin);
     const double q = std::floor(relative / static_cast<double>(width));
     if (!(q >= -0x1p63 && q < 0x1p64)) return CalendarWide{1} << 64;
-    return static_cast<CalendarWide>(q) * width + origin;
+    return dstd::int128_cast<CalendarWide>(q) * width + origin;
 }
 
 struct CivilDate {

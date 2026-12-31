@@ -7,9 +7,9 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
-#include <sched.h>
 
 #include <algorithm>
+#include <thread>
 
 namespace dftracer::utils::dataframe {
 
@@ -52,7 +52,7 @@ void run_probe(RunProbe point) noexcept {
 struct RunsLock {
     RunsLock() noexcept {
         while (g_is_locked.exchange(true, std::memory_order_acquire))
-            ::sched_yield();
+            std::this_thread::yield();
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
         run_probe(RunProbe::Locked);
 #endif

@@ -37,7 +37,6 @@
 #include <dftracer/utils/plugins/host/plugin_task.h>
 #include <dftracer/utils/plugins/host/provider_source.h>
 #include <dftracer/utils/trace/index/format_index.h>
-#include <dlfcn.h>
 
 #include <atomic>
 #include <cstddef>
@@ -721,10 +720,10 @@ dstd::Result<void> register_file_format_vtable(
     // the caller.
     // The loader has already checked the record, so the symbol is there.
     dstd::StringView version;
-    if (library && library->handle()) {
+    if (library) {
         using InfoFn = const ::dftu_plugin_info* (*)();
-        const auto info_fn = reinterpret_cast<InfoFn>(
-            dlsym(library->handle(), DFTRACER_UTILS_PLUGIN_INFO_SYMBOL));
+        const auto info_fn = library->library().function<InfoFn>(
+            DFTRACER_UTILS_PLUGIN_INFO_SYMBOL);
         const ::dftu_plugin_info* info = info_fn ? info_fn() : nullptr;
         if (info &&
             info->struct_size >=

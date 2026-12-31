@@ -14,7 +14,7 @@
 namespace dftracer::utils::common {
 
 /// The first directory that new spill files go to, made when missing and always
-/// absolute. DFTRACER_UTILS_SPILL_DIR names one or more, with ':' between them,
+/// absolute. DFTRACER_UTILS_SPILL_DIR names one or more, separated as in PATH,
 /// used in order; one that cannot be used is passed over with one warning. When
 /// it is unset the directories are those that are writable and not RAM-backed
 /// of: FLUX_JOB_TMPDIR and TMPDIR (not /tmp or the one macOS sets itself),

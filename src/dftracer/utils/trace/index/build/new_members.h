@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_NEW_MEMBERS_H
 
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
@@ -20,14 +21,16 @@ namespace dftracer::utils::trace::index::build {
 /// the first one that is short or bad, so the end is proven, at the price of a
 /// second inflate. An Io error on a read failure.
 coro::CoroTask<dstd::Result<std::uint64_t>> find_new_members_end(
-    int fd, std::uint64_t from, std::uint64_t file_size, bool walk);
+    dstd::NativeHandle fd, std::uint64_t from, std::uint64_t file_size,
+    bool walk);
 
 /// When the bytes at `from` do not open a gzip member, the offset of the first
 /// whole member after them. Nullopt when `from` opens a member, which is then
 /// short or bad, or when no whole member follows. An Io error on a read
 /// failure.
 coro::CoroTask<dstd::Result<dstd::Optional<std::uint64_t>>>
-find_member_after_hole(int fd, std::uint64_t from, std::uint64_t file_size);
+find_member_after_hole(dstd::NativeHandle fd, std::uint64_t from,
+                       std::uint64_t file_size);
 
 /// The end of the whole members that `records`, the index of the file at
 /// `path`, cover with no gap from byte 0. A reader of those records can see

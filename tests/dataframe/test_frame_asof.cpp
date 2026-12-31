@@ -833,4 +833,17 @@ TEST_CASE("asof - times and keys of two number types compare by value") {
     CHECK(str_col(
               asof_g(frame({"ts"}, u64s({TOP})), least, AsofDirection::Nearest),
               "val") == dstd::Vector<S>{"m"});
+    // Tolerances past 2^64 keep the last unit of a distance.
+    const DataFrame low =
+        frame({"ts"}, i64s({std::numeric_limits<std::int64_t>::min()}));
+    const double under = std::nextafter(0x1.8p64, 0.0);
+    const auto reaches = [&](std::uint64_t to, double tol) {
+        const DataFrame right = frame({"ts", "val"}, u64s({to}), strs({"q"}));
+        return str_col(asof_g(low, right, AsofDirection::Forward, tol),
+                       "val") == dstd::Vector<S>{"q"};
+    };
+    CHECK(reaches(TOP, 0x1.8p64));
+    CHECK(reaches(TOP - 4095, under));
+    CHECK_FALSE(reaches(TOP - 4094, under));
+    CHECK(reaches(TOP, 0x1p66));
 }

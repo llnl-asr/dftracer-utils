@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/split_block.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -23,7 +24,7 @@ static_assert(BLOCK_WORDS * 4 == BLOCK_BYTES);
 
 inline std::size_t block_index(std::uint64_t h1, std::size_t block_count) {
     return static_cast<std::size_t>(
-        (static_cast<__uint128_t>(h1) * block_count) >> 64);
+        (static_cast<dstd::uint128_t>(h1) * block_count) >> 64);
 }
 
 inline void compute_block_mask(std::uint64_t h2,

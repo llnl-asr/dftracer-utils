@@ -4,10 +4,11 @@
 // Loads a plugin library and reads what it exports.
 
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/plugins/host/plugins.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 
 #include <cstdint>
@@ -60,18 +61,35 @@ inline dstd::Optional<plugins::host::Plugins> try_load(dstd::StringView path) {
 
 // True while the library at `path` is still mapped in this process.
 inline bool library_mapped(dstd::CStringView path) {
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
-    if (!handle) return false;
-    dlclose(handle);
-    return true;
+    return dstd::SharedLibrary::find_open(path).is_open();
 }
 
 // The exported function `name` of the already loaded library at `path`.
 inline void* require_symbol(dstd::CStringView path, dstd::CStringView name) {
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD);
-    REQUIRE(h != nullptr);
-    void* fn = dlsym(h, name.c_str());
-    dlclose(h);
+    const auto library = dstd::SharedLibrary::find_open(path);
+    REQUIRE(library.is_open());
+    void* const fn = library.symbol(name);
+    REQUIRE(fn != nullptr);
+    return fn;
+}
+
+// The library at `path`. The first call opens it and keeps it open to the end
+// of the program, so what it counted stays readable after the host closed it.
+inline const dstd::SharedLibrary& kept_library(dstd::CStringView path) {
+    static dstd::Map<dstd::String, dstd::SharedLibrary> libraries;
+    dstd::SharedLibrary& library = libraries[dstd::String(path.view())];
+    if (!library.is_open()) {
+        auto opened = dstd::SharedLibrary::open(path);
+        REQUIRE(opened.has_value());
+        library = std::move(*opened);
+    }
+    return library;
+}
+
+// The exported function `name` of the kept library at `path`.
+template <class Fn>
+Fn kept_symbol(dstd::CStringView path, dstd::CStringView name) {
+    const auto fn = kept_library(path).function<Fn>(name);
     REQUIRE(fn != nullptr);
     return fn;
 }

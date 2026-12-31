@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/file_mapping.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -191,16 +192,10 @@ class PartFile {
     /// Mapped bytes of a part of the file from `at` on. A mapping keeps the
     /// whole part on the disk, so it holds the charge of that part too.
     struct Segment {
-        Segment(void* map, std::size_t size, std::uint64_t from,
-                dstd::SharedPtr<const common::SpillCharge> held)
-            : addr(map), bytes(size), at(from), charge(std::move(held)) {}
-        Segment(const Segment&) = delete;
-        Segment& operator=(const Segment&) = delete;
-        ~Segment();
-        void* addr;
-        std::size_t bytes;
-        std::uint64_t at;
+        // Given back after the mapping is gone.
         dstd::SharedPtr<const common::SpillCharge> charge;
+        dstd::FileMapping map;
+        std::uint64_t at;
     };
 
    private:

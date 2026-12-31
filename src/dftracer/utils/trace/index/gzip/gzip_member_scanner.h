@@ -6,9 +6,9 @@
 #include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -61,7 +61,7 @@ inline std::atomic<void (*)()> g_member_scan_probe{nullptr};
 /// Scans the ranges [start + r * MEMBER_SCAN_RANGE, ...) of `fd` taken from
 /// `next` into `hits[r]`; 0 on a read error, else 1.
 inline coro::CoroTask<std::uint8_t> scan_member_ranges(
-    int fd, std::uint64_t start, std::uint64_t file_size,
+    dstd::NativeHandle fd, std::uint64_t start, std::uint64_t file_size,
     std::atomic<std::size_t>* next,
     dstd::Vector<dstd::Vector<GzipHeaderHit>>* hits) {
     // Four bytes behind the window for the ISIZE, nine past it so a header
@@ -85,8 +85,9 @@ inline coro::CoroTask<std::uint8_t> scan_member_ranges(
             const std::size_t want = static_cast<std::size_t>(to - from);
             std::size_t got = 0;
             while (got < want) {
-                const ssize_t n = co_await dftracer::utils::runtime::io::pread(
-                    fd, buf.data() + got, want - got, from + got);
+                const std::int64_t n =
+                    co_await dftracer::utils::runtime::io::pread(
+                        fd, buf.data() + got, want - got, from + got);
 #if DFTRACER_UTILS_TEST_PROBES
                 if (auto* probe = g_member_scan_probe.load()) probe();
 #endif
@@ -126,8 +127,8 @@ inline coro::CoroTask<std::uint8_t> scan_member_ranges(
 /// list as "candidate" and validate at inflate time. With `start`, only the
 /// bytes from there on are scanned.
 inline coro::CoroTask<bool> enumerate_gzip_member_candidates(
-    int fd, std::uint64_t file_size, dstd::Vector<GzipMember>& out,
-    std::uint64_t start = 0) {
+    dstd::NativeHandle fd, std::uint64_t file_size,
+    dstd::Vector<GzipMember>& out, std::uint64_t start = 0) {
     out.clear();
     if (file_size < start + 18)
         co_return false;  // min gzip: 10 header + 2 deflate + 8 trailer
@@ -155,7 +156,7 @@ inline coro::CoroTask<bool> enumerate_gzip_member_candidates(
     unsigned char tail[4];
     // Named, not awaited in the condition (the GCC 12 trap in the coroutine
     // caveats).
-    const ssize_t got = co_await dftracer::utils::runtime::io::pread(
+    const std::int64_t got = co_await dftracer::utils::runtime::io::pread(
         fd, tail, sizeof tail, file_size - 4);
     if (got == 4) out.back().isize = dstd::read_u32_le(tail);
 

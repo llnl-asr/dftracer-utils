@@ -255,7 +255,7 @@ Load plugins for the whole process
 ----------------------------------
 
 ``DFTRACER_UTILS_PLUGINS`` is a list of
-plugin paths separated by ``:``. The tools, the Python extension and the server
+plugin paths separated by ``:``, on Windows by ``;``. The tools, the Python extension and the server
 load them once, at the first call that reads a trace, and keep them until the
 process ends. A path that does not load is an error that names the path, an
 empty item is skipped and a path named twice loads once.

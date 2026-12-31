@@ -9,9 +9,9 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cstddef>
@@ -137,7 +137,9 @@ class SpillFile {
     };
     struct Failure;
 
-    bool is_maker() const noexcept { return maker_ == ::getpid(); }
+    bool is_maker() const noexcept {
+        return maker_ == dstd::internal::process_id();
+    }
     // Needs mu_.
     const dstd::SharedPtr<SpillPart>& part_of(std::uint64_t offset) const;
     dstd::Result<void> pin(Pin& held, std::uint64_t offset) const;
@@ -156,7 +158,7 @@ class SpillFile {
     dstd::Result<void> close_part(SpillPart& part);
 
     const Name name_;
-    const pid_t maker_ = ::getpid();
+    const std::uint64_t maker_ = dstd::internal::process_id();
     const dstd::SharedPtr<const detail::SpillDirs> dirs_;
     // One append, rewind or close at a time, until its bytes are on the disk.
     std::mutex write_mu_;

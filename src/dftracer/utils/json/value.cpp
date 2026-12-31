@@ -282,7 +282,7 @@ dstd::Optional<dstd::StringView> read_key(
 }
 
 dstd::Optional<double> refused_number(dstd::StringView token) {
-    constexpr long EXPONENT_CAP = 100000000;
+    constexpr std::int64_t EXPONENT_CAP = 100000000;
     const char* p = token.data();
     const char* const end = p + token.size();
     const bool negative = p < end && *p == '-';
@@ -303,7 +303,7 @@ dstd::Optional<double> refused_number(dstd::StringView token) {
         frac_end = p;
         if (frac_end == frac_begin) return dstd::nullopt;
     }
-    long exponent = 0;
+    std::int64_t exponent = 0;
     if (p < end && (*p == 'e' || *p == 'E')) {
         ++p;
         bool exponent_negative = false;
@@ -316,7 +316,7 @@ dstd::Optional<double> refused_number(dstd::StringView token) {
         if (exponent_negative) exponent = -exponent;
     }
     if (p != end) return dstd::nullopt;
-    long leading_zeros = 0;
+    std::int64_t leading_zeros = 0;
     bool nonzero = false;
     for (const char* d = int_begin; d < int_end && !nonzero; ++d) {
         if (*d == '0')
@@ -333,8 +333,8 @@ dstd::Optional<double> refused_number(dstd::StringView token) {
     const double sign = negative ? -1.0 : 1.0;
     if (!nonzero) return sign * 0.0;
     // The decimal exponent of the first nonzero digit.
-    const long magnitude =
-        static_cast<long>(int_end - int_begin) - 1 - leading_zeros + exponent;
+    const std::int64_t magnitude =
+        (int_end - int_begin) - 1 - leading_zeros + exponent;
     if (magnitude >= 308) return sign * std::numeric_limits<double>::infinity();
     if (magnitude < -330) return sign * 0.0;
     return dstd::nullopt;

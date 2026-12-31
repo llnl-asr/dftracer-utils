@@ -353,6 +353,9 @@ struct IoOp {
     };
     IoOpKind kind = IoOpKind::Read;
 #ifdef _WIN32
+    /// For the backend: this receive waits on a socket whose end the system can
+    /// lose.
+    bool can_miss_end = false;
     /// The kernel's request block (OVERLAPPED), for the backend only.
     alignas(8) std::byte request[32] = {};
 #endif

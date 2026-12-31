@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -27,7 +28,7 @@ memory::Pool& queue_pool() {
 void* ConcurrentQueueTraits::malloc(std::size_t size) noexcept {
     return memory::detail::try_allocate_at(size, alignof(std::max_align_t),
                                            queue_pool(),
-                                           __builtin_return_address(0));
+                                           DFTRACER_UTILS_RETURN_ADDRESS());
 }
 
 void ConcurrentQueueTraits::free(void* p) noexcept {

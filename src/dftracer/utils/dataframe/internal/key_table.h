@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_KEY_TABLE_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_KEY_TABLE_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/hasher.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/raw_buffer.h>

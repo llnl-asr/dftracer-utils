@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
@@ -12,7 +13,6 @@
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/frame/op_runner.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dlfcn.h>
 
 #include <cstddef>
 
@@ -57,18 +57,16 @@ PyObject* jit_run_op(PyObject*, PyObject* args) {
     }
 
     dftracer::utils::plugins::host::expose_dataframe_abi();
-    void* handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
+    const auto library = dstd::SharedLibrary::open(so_path);
+    if (!library) {
         PyErr_Format(PyExc_RuntimeError, "cannot load op '%s': %s", so_path,
-                     dlerror());
+                     library.error().c_str());
         return nullptr;
     }
-    auto build =
-        reinterpret_cast<build_op_fn>(dlsym(handle, "dftracer_build_op"));
+    const auto build = library->function<build_op_fn>("dftracer_build_op");
     if (!build) {
         PyErr_Format(PyExc_RuntimeError,
                      "op '%s' exports no 'dftracer_build_op' symbol", so_path);
-        dlclose(handle);
         return nullptr;
     }
 
@@ -116,7 +114,6 @@ PyObject* jit_run_op(PyObject*, PyObject* args) {
             ran = true;
         }
     }
-    dlclose(handle);
 
     if (!ran) {
         PyErr_Format(PyExc_RuntimeError, "op '%s' built no runnable graph",

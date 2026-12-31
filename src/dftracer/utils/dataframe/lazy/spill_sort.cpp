@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
@@ -21,7 +22,6 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
-#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -664,10 +664,12 @@ class JoinedKeys : public MapCursor<JoinedKeys> {
 std::atomic<std::size_t> g_files_to_open{0};
 
 // The merges of the parent do not go on in a forked child.
-[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
-    ::pthread_atfork(nullptr, nullptr, [] {
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    dstd::internal::on_fork("sort", nullptr, nullptr, [] {
         g_files_to_open.store(0, std::memory_order_relaxed);
-    }) == 0;
+    });
+    return true;
+}();
 
 // The part of `want` files that a merge can open now. It says how many it wants
 // before it counts the free ones, so a merge that starts later sees them here

@@ -43,7 +43,6 @@ TEST_CASE("a signal ends an idle connection before the scope is joined") {
         dstd::Optional<TcpListener> listener;
         listener.emplace("127.0.0.1", std::uint16_t{0});
         REQUIRE(listener->start().has_value());
-        g_listen_fd.store(listener->fd());
 
         dstd::ScopedFd client = connect_to(listener->fd());
         dstd::Thread stopper([&] {

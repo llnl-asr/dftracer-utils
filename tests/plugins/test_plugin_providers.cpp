@@ -10,14 +10,15 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/abi_context.h>
 #include <dftracer/utils/plugins/host/fold_adapter/ext.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/plugins/task_abi.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <task_result.h>
 
 #include <cstdint>
 
@@ -37,20 +38,15 @@ dstd::Optional<plugins::host::Plugins> load_fixture() {
     return std::move(result).value();
 }
 
-// dlopen on an already-resident path returns a handle to the SAME loaded
-// image (its statics are not duplicated), so this is a legitimate way for the
-// test to read the fixture's counters without Plugins exposing its internal
-// dlopen handle.
+// To open a library that is open gives the same image, so this reads the
+// counters that the run changed.
 struct FixtureAccessors {
-    void* handle = dlopen(PROVIDER_FIXTURE_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
+    dstd::SharedLibrary library = dftu_utils_test::ok(
+        dstd::SharedLibrary::open(PROVIDER_FIXTURE_PLUGIN_PATH));
 
     template <class Fn>
     Fn sym(dstd::CStringView name) const {
-        return reinterpret_cast<Fn>(dlsym(handle, name.c_str()));
-    }
-
-    ~FixtureAccessors() {
-        if (handle) dlclose(handle);
+        return library.function<Fn>(name);
     }
 };
 
@@ -183,7 +179,6 @@ TEST_CASE("an op chained on the provider's LazyFrame composes correctly") {
 TEST_CASE("register_provider refuses a dftu.-prefixed and a duplicate name") {
     dstd::Optional<plugins::host::Plugins> plugins = load_fixture();
     FixtureAccessors fx;
-    REQUIRE(fx.handle);
     auto gate_ok = fx.sym<int (*)()>("provider_fixture_gate_ok");
     REQUIRE(gate_ok);
     CHECK(gate_ok() == 1);
@@ -192,7 +187,6 @@ TEST_CASE("register_provider refuses a dftu.-prefixed and a duplicate name") {
 TEST_CASE("a cursor failing mid-stream surfaces as a collect failure") {
     dstd::Optional<plugins::host::Plugins> plugins = load_fixture();
     FixtureAccessors fx;
-    REQUIRE(fx.handle);
     auto next_calls = fx.sym<int (*)()>("provider_fixture_failing_next_calls");
     REQUIRE(next_calls);
     CHECK(next_calls() == 0);
@@ -211,7 +205,6 @@ TEST_CASE("a cursor failing mid-stream surfaces as a collect failure") {
 TEST_CASE("source and cursor destroy are each called exactly once per scan") {
     dstd::Optional<plugins::host::Plugins> plugins = load_fixture();
     FixtureAccessors fx;
-    REQUIRE(fx.handle);
     auto cursor_destroys =
         fx.sym<int (*)()>("provider_fixture_cursor_destroy_count");
     REQUIRE(cursor_destroys);
@@ -229,7 +222,6 @@ TEST_CASE("source and cursor destroy are each called exactly once per scan") {
 
 TEST_CASE("a provider is gone once the loading plugin set is destroyed") {
     FixtureAccessors fx;
-    REQUIRE(fx.handle);
     auto source_destroys =
         fx.sym<int (*)()>("provider_fixture_source_destroy_count");
     REQUIRE(source_destroys);
@@ -249,7 +241,6 @@ TEST_CASE("a provider is gone once the loading plugin set is destroyed") {
 
 TEST_CASE("a C++ SDK source absorbs a filter and is freed with the plugin") {
     FixtureAccessors fx;
-    REQUIRE(fx.handle);
     auto alive = fx.sym<int (*)()>("provider_fixture_sdk_alive");
     auto filters = fx.sym<int (*)()>("provider_fixture_sdk_filters");
     REQUIRE(alive);

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/key_table.h>
@@ -12,6 +11,7 @@
 #include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
@@ -559,7 +559,7 @@ class GroupTransformCore {
                         ? steps::delta_exact(static_cast<std::int64_t>(b),
                                              static_cast<std::int64_t>(prev))
                         : steps::delta_exact(b, prev);
-                out = dstd::double_bits(static_cast<double>(d));
+                out = dstd::double_bits(dstd::int128_cast<double>(d));
                 return NumClass::Float;
             }
             case GroupwiseOp::FFill: {

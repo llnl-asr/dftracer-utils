@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
@@ -54,7 +55,7 @@ Ref two_pass(dstd::Vector<double> v) {
 
 // Exact for integers: deviations from an integer near the mean, summed in
 // 128-bit integers, so no rounding enters before the final division.
-__extension__ typedef __int128 Wide;
+using Wide = dstd::int128_t;
 
 double exact_std(dstd::Vector<std::int64_t> v) {
     Wide s = 0;
@@ -68,9 +69,9 @@ double exact_std(dstd::Vector<std::int64_t> v) {
         d2 += d * d;
     }
     const long double n = static_cast<long double>(v.size());
-    const long double m2 =
-        static_cast<long double>(d2) -
-        static_cast<long double>(d1) * static_cast<long double>(d1) / n;
+    const long double m2 = dstd::int128_cast<long double>(d2) -
+                           dstd::int128_cast<long double>(d1) *
+                               dstd::int128_cast<long double>(d1) / n;
     return static_cast<double>(std::sqrt(m2 / (n - 1.0L)));
 }
 

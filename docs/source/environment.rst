@@ -33,8 +33,8 @@ Runtime and scheduler
        ignored.
    * - ``DFTRACER_UTILS_IO_THREADS``
      - one per compute worker
-     - Fixes the I/O backend (io_uring/kqueue) thread-pool size independently
-       of the compute pool. Same parsing rule as ``DFTRACER_UTILS_THREADS``.
+     - Fixes the I/O backend thread-pool size independently of the compute
+       pool. Same parsing rule as ``DFTRACER_UTILS_THREADS``.
        While files are read or written in order, the io_uring backend can add as
        many threads for that.
    * - ``DFTRACER_UTILS_IO_URING_SQPOLL_IDLE_MS``
@@ -46,7 +46,8 @@ Runtime and scheduler
    * - ``DFTRACER_UTILS_IO_BACKEND``
      - ``auto``
      - Forces the I/O backend of every runtime that would pick one itself:
-       ``auto``, ``io_uring``, ``epoll``, ``kqueue`` or ``threadpool``. A
+       ``auto``, ``io_uring``, ``epoll``, ``kqueue`` or ``threadpool``. Windows
+       has only ``auto``, ``io_ring`` (Windows 11) and ``iocp``. A
        backend this platform or build lacks, or any other value, stops the
        runtime from starting with an error; it never falls back. Use
        ``threadpool`` to trace the tools with DFTracer's preload, which sees
@@ -159,11 +160,11 @@ Memory and kernels
    * - ``DFTRACER_UTILS_SPILL_DIR``
      - the temp folder of the job, else a node-local disk
      - Directories for every spill file of a collect, sort, group-by, join,
-       window or plugin state, with ``:`` between them, such as
+       window or plugin state, with ``:`` between them (``;`` on Windows), such as
        ``/l/ssd/me:/p/lustre1/me/tmp``.
        They are used in order: when one is full, new data goes to the next one.
        One that cannot be created or written is passed over with a warning.
-       An empty part is skipped, and a directory with a ``:`` in its name cannot be used.
+       An empty part is skipped, and a directory with that character in its name cannot be used.
        When it is unset, or names no directory at all, those of these that are writable and not RAM-backed are used in the same way:
 
        #. ``FLUX_JOB_TMPDIR``, then ``TMPDIR``.
@@ -536,7 +537,7 @@ console-script.
      - unset
      - Plugin shared libraries that every dftracer tool, the Python extension and the server load once.
        They load at the first call that reads a trace.
-       Separate the paths by ``:``.
+       Separate the paths by ``:``, on Windows by ``;``.
 
        - An empty item is skipped.
        - A path named twice loads once.

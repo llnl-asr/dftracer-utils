@@ -9,11 +9,11 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 
-#include <climits>
 #include <iterator>
 #include <mutex>
 
@@ -39,22 +39,9 @@ struct State {
 
 using Cache = CachedState<State>;
 
-// The separator of a directory list, as PATH: ';' where a path may hold a
-// ':' after a drive letter.
-#if defined(_WIN32)
-constexpr char LIST_SEPARATOR = ';';
-#else
-constexpr char LIST_SEPARATOR = ':';
-#endif
-
 void split_dirs(dstd::StringView list, dstd::Vector<dstd::String>& out) {
-    while (!list.empty()) {
-        const std::size_t cut = list.find(LIST_SEPARATOR);
-        const dstd::StringView one = list.substr(0, cut);
-        if (!one.empty()) out.emplace_back(one);
-        if (cut == dstd::StringView::npos) break;
-        list.remove_prefix(cut + 1);
-    }
+    for (const dstd::StringView dir : dstd::split_path_list(list))
+        out.emplace_back(dir);
 }
 
 dstd::Vector<dstd::String> dirs_of(const State& s) {
@@ -119,7 +106,7 @@ dstd::String fixed_abbreviation(std::int32_t offset) {
 dstd::String joined(dstd::Span<const dstd::String> dirs) {
     dstd::String out;
     for (const dstd::String& dir : dirs) {
-        if (!out.empty()) out.push_back(LIST_SEPARATOR);
+        if (!out.empty()) out.push_back(dstd::PATH_LIST_SEPARATOR);
         out.append(dir);
     }
     return out;
@@ -262,17 +249,16 @@ dstd::Result<Zone> load_zone(dstd::StringView name,
 }
 
 dstd::Result<const Zone*> zone(dstd::StringView name) {
-    // No path is PATH_MAX bytes long, so no zone file has a name that long. A
-    // name of any size is refused at a cost that does not grow with it, as any
-    // other name that the database does not hold: unknown, or invalid where its
-    // first PATH_MAX bytes or its last byte hold a fault. A fault after the
-    // first PATH_MAX bytes shows as unknown.
-    if (name.size() >= PATH_MAX) {
-        if (name.back() == '/' || has_fault(name.substr(0, PATH_MAX)))
+    // Refused at a cost that does not grow with the name, as any other name
+    // that the database does not hold: unknown, or invalid where its first
+    // NAME_LIMIT bytes or its last byte hold a fault. A fault after the first
+    // NAME_LIMIT bytes shows as unknown.
+    if (name.size() >= NAME_LIMIT) {
+        if (name.back() == '/' || has_fault(name.substr(0, NAME_LIMIT)))
             return common::make_error<"invalid time zone name of {} bytes">(
                 common::ErrorCode::InvalidArgument, name.size());
         return common::make_error<
-            "unknown time zone of {} bytes, longer than any path">(
+            "unknown time zone of {} bytes, longer than any name">(
             common::ErrorCode::NotFound, name.size());
     }
     Cache& c = Cache::get();

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -159,7 +160,7 @@ std::size_t inflate_mismatches(
     const dstd::Vector<std::uint64_t>* heads = nullptr) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     std::size_t at = 0, bad = 0;
     bool ok = false;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -183,7 +184,7 @@ std::size_t inflate_mismatches(
 std::size_t members_lines(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     const auto size = static_cast<std::uint64_t>(::lseek(fd, 0, SEEK_END));
     std::size_t lines = 0;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -335,10 +336,10 @@ TEST_SUITE("BigMemberReads") {
             }
             auto file = dstd::File::open(path, {});
             REQUIRE(file);
-            const int fd = file->native_handle();
+            const dstd::NativeHandle fd = file->native_handle();
             trace::reader::internal::ReaderInflater inf;
             inf.set_member_bound(CKPT);
-            off_t offset = 0;
+            std::uint64_t offset = 0;
             dftu_utils_test::ok(
                 inf.seek_to_member(fd, offset, member, "").get());
             dstd::Vector<unsigned char> out(text.size());

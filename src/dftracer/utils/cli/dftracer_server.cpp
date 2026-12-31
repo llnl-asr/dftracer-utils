@@ -194,8 +194,6 @@ static coro::CoroTask<int> run_server(const ServerArgParse* cli) {
     std::fprintf(stderr, "Serving %zu trace files from %s\n",
                  trace_index.file_count(), dir.c_str());
 
-    g_listen_fd.store(listener.fd(), std::memory_order_release);
-
     // Raise SIGTERM at the deadline so shutdown runs the same graceful path as
     // a real signal, letting a launcher start the server without guaranteeing
     // it kills the process on exit.

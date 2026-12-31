@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DOMAINS_SERVER_SIGNAL_HANDLER_H
 
 #include <dftracer/utils/dstd/native_handle.h>
+#include <dftracer/utils/dstd/scoped_socket.h>
 
 #include <atomic>
 
@@ -12,12 +13,19 @@ namespace dftracer::utils::domains::server {
 /// Check this in accept loops and long-running operations.
 extern std::atomic<bool> g_shutdown_requested;
 
-/// Global listen fd for the signal handler to close on shutdown.
-/// Set this before entering the accept loop.
+/// The listener whose accept ends on shutdown. The accept loop sets this at its
+/// start and calls @ref take_listener_back at its end.
 extern std::atomic<dstd::NativeSocket> g_listen_fd;
 
-/// Install SIGINT/SIGTERM handlers that set g_shutdown_requested
-/// and shutdown the listen socket to unblock accept().
+/// Sets g_shutdown_requested and ends the accept of the socket in g_listen_fd.
+/// Safe in a signal handler.
+void request_shutdown() noexcept;
+
+/// Clears g_listen_fd. After it no handler uses @p listener, which lets go of
+/// its socket when a handler had to close it.
+void take_listener_back(dstd::ScopedSocket& listener) noexcept;
+
+/// Has Ctrl-C, SIGTERM and on Windows Ctrl-Break call @ref request_shutdown.
 void install_signal_handlers();
 
 }  // namespace dftracer::utils::domains::server

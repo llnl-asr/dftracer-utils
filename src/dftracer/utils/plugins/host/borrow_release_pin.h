@@ -12,7 +12,7 @@ namespace dftracer::utils::plugins::host {
 /// its buffers keeps it mapped until the column is freed, however long after
 /// the plugin set unloaded. Holds a weak reference only: the plugin set owns
 /// the library.
-void track_plugin_library(void* image_base,
+void track_plugin_library(const void* image_base,
                           const dstd::SharedPtr<PluginLibrary>& library);
 
 }  // namespace dftracer::utils::plugins::host

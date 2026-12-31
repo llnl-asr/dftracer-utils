@@ -5,6 +5,7 @@
 #include <dftracer/utils/artifact/lock_file.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/json/writer.h>
 #include <unistd.h>
@@ -185,8 +186,8 @@ TEST_CASE("a held lock gives Busy and says who holds it") {
         CHECK(*dstd::fs::exists(lock_path));
     }
     SUBCASE("by a process that this one cannot judge") {
-        const dstd::String host = common::detail::host_name();
-        const dstd::String boot = common::detail::boot_id();
+        const dstd::String host = dstd::internal::host_name();
+        const dstd::String boot = dstd::internal::boot_id();
         const dstd::String space =
             common::detail::pid_space().value_or("unknown");
         const auto hold = [&](dstd::StringView h, dstd::StringView b,

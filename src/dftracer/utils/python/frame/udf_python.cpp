@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -37,7 +38,6 @@
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/frame/udf_python.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
-#include <dlfcn.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -522,18 +522,15 @@ PyObject* udf_register_library(PyObject* /*self*/, PyObject* arg) {
     const char* path = as_utf8(arg);
     if (path == nullptr) return nullptr;
     dftracer::utils::plugins::host::expose_dataframe_abi();
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
-        const char* why = dlerror();
+    auto opened = dstd::SharedLibrary::open(path);
+    if (!opened)
         return raise_error(PyExc_OSError,
                            dstd::fmt<"cannot load the udf library {}: {}">(
-                               path, why != nullptr ? why : "unknown"));
-    }
-    dstd::SharedPtr<const void> keep = dstd::adopt_shared_ptr(
-        static_cast<const void*>(handle),
-        [](const void* h) { dlclose(const_cast<void*>(h)); });
+                               path, opened.error().message()));
+    const auto library =
+        dstd::make_shared<dstd::SharedLibrary>(std::move(*opened));
     using Entry = const dftu_udf_desc* (*)();
-    auto entry = reinterpret_cast<Entry>(dlsym(handle, JIT_ENTRY));
+    const auto entry = library->function<Entry>(JIT_ENTRY);
     if (entry == nullptr)
         return raise_error(PyExc_OSError,
                            dstd::fmt<"{} does not export {}">(path, JIT_ENTRY));
@@ -541,7 +538,7 @@ PyObject* udf_register_library(PyObject* /*self*/, PyObject* arg) {
     if (desc == nullptr)
         return raise_error(PyExc_OSError,
                            dstd::fmt<"{} gave no udf descriptor">(path));
-    auto added = dataframe::add_udf(*desc, nullptr, keep);
+    auto added = dataframe::add_udf(*desc, nullptr, library);
     if (!added)
         return raise_error(PyExc_ValueError,
                            dstd::String(added.error().message()));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/simd.h>
 
 #include <cstddef>
@@ -9,12 +10,6 @@
 #include <arm_neon.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
-#endif
-
-#if defined(_MSC_VER)
-#define DFTRACER_UTILS_DSTD_SIMD_NOINLINE __declspec(noinline)
-#else
-#define DFTRACER_UTILS_DSTD_SIMD_NOINLINE __attribute__((noinline))
 #endif
 
 namespace dftracer::utils::dstd::simd {
@@ -228,10 +223,8 @@ std::size_t find_scalar(StringView text, std::size_t from, const Test& test) {
 // Not inlined and building its own test, so each search keeps a small frame
 // and the dispatch is a tail call.
 template <template <std::size_t> class Of, std::size_t NP, class Arg>
-DFTRACER_UTILS_DSTD_SIMD_NOINLINE std::size_t find(StringView text,
-                                                   std::size_t from,
-                                                   Span<const BytePair> pairs,
-                                                   Arg arg) {
+DFTRACER_UTILS_NOINLINE std::size_t find(StringView text, std::size_t from,
+                                         Span<const BytePair> pairs, Arg arg) {
     const Of<NP> test(pairs, arg);
 #if DFTRACER_UTILS_DSTD_SIMD_VECTOR
     constexpr std::size_t STEP = 16;

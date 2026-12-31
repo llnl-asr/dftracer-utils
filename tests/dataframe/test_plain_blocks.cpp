@@ -10,11 +10,11 @@
 #include <dataframe/plain_blocks_list.h>
 #include <dataframe/plan_inputs.h>
 #include <dftracer/utils/common/env.h>
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>

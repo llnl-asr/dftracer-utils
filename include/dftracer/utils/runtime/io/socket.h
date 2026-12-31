@@ -17,7 +17,13 @@ namespace dftracer::utils::runtime::io {
 
 // The calls that take a socket borrow it: it must be a blocking socket and stay
 // open until the task ends. A close to end the wait of `accept_connection` is
-// the one exception.
+// the one exception, and only outside Windows.
+
+// On Windows a socket that the caller made must take overlapped calls, belong
+// to no other completion port and have no notification mode set, such as
+// FILE_SKIP_COMPLETION_PORT_ON_SUCCESS. After its first use here the caller
+// makes no overlapped call on it. SO_SNDTIMEO and SO_RCVTIMEO belong to the
+// library.
 
 /// Opens a TCP socket that listens on @p port of the IPv4 address @p address,
 /// such as `127.0.0.1`. An empty address or `0.0.0.0` listens on every one.
@@ -31,6 +37,8 @@ dstd::Result<dstd::ScopedSocket> listen_tcp(dstd::StringView address,
 /// @ref receive then reads what it sent and 0. To end the wait with an error
 /// from another thread, call @ref interrupt and then close
 /// the listener, because Linux wakes for the first and macOS for the second.
+/// On Windows @ref interrupt alone ends it. Close the listener only after the
+/// task ended there, because a new socket can get its number at once.
 coro::CoroTask<dstd::Result<dstd::ScopedSocket>> accept_connection(
     dstd::NativeSocket listener);
 
@@ -47,8 +55,9 @@ coro::CoroTask<dstd::Result<void>> send_all(
     dstd::NativeSocket socket, dstd::Span<const dstd::StringView> pieces);
 
 /// Ends the connection of @p socket and wakes each task that waits on it. A
-/// receive gives the bytes that came before and then 0, and a send is an error.
-/// For a listener see @ref accept_connection. Call it from any thread or from a
+/// receive gives the bytes that are there, on some systems also new ones of the
+/// peer, and 0 when there are none. A send is an error. For a listener see
+/// @ref accept_connection. Call it from any thread, and on Unix also from a
 /// signal handler. The socket stays open and its owner still closes it.
 void interrupt(dstd::NativeSocket socket) noexcept;
 

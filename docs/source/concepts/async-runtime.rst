@@ -93,6 +93,11 @@ concrete implementation (``IoBackendType`` in ``runtime/io/backend_type.h``):
 - **kqueue + thread pool** on macOS/BSD.
 - **epoll + thread pool** as a portable fallback where neither of the above
   is usable.
+- **io_ring** on Windows 11, where each worker has a ring for reads and writes
+  at an offset. One completion port runs the sockets of the whole process, and
+  the thread pool runs every other call.
+- **iocp** on an older Windows. It has the same port, and the thread pool also
+  runs the reads and writes.
 
 ``AUTO`` picks the best available backend at runtime. Domain code never talks
 to a backend directly; it goes through the ``runtime::io::read``/``write``/``open``/
@@ -122,7 +127,7 @@ Two levels of "run this coroutine" exist, for different callers:
    graph TB
        Runtime["Runtime<br/>(Executor)"]
        Executor["Executor<br/>(thread pool, run queue)"]
-       IoBackend["IoBackend<br/>(io_uring / kqueue / epoll)"]
+       IoBackend["IoBackend<br/>(io_uring / kqueue / epoll / io_ring / iocp)"]
        Runtime --> Executor
        Executor --> IoBackend
 

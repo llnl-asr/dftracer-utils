@@ -20,6 +20,10 @@ if(DFTRACER_UTILS_ENABLE_VECTORSCAN)
 endif()
 install_private_static_deps()
 
+# CMake turns exceptions on for MSVC in every target. Only the Python extension
+# takes them back.
+string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+
 # Packages a static library finds beside its own, because its archive links
 # them privately. Highway and utf8proc come from dftracer_utils_deps.
 set(DFTU_ARROW_PACKAGES)
@@ -132,12 +136,14 @@ set(DFTRACER_UTILS_DSTD_SOURCES
 # The files that hold the calls of one system.
 if(WIN32)
   list(APPEND DFTRACER_UTILS_DSTD_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shared_library_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file_windows.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_windows.cpp)
 else()
@@ -145,12 +151,14 @@ else()
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/dir.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_lock.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/file_mapping_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/fs.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/os_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/process_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/random_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/rename.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/scoped_socket_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/shared_library_posix.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/temp_file.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/dstd/thread_posix.cpp)
 endif()
@@ -252,8 +260,6 @@ set(DFTRACER_UTILS_RUNTIME_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_awaitable.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_thread_pool.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/system_types.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket_transfer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/thread_pool_file_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/thread_pool_backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_backend_factory.cpp
@@ -262,10 +268,21 @@ set(DFTRACER_UTILS_RUNTIME_SOURCES
 
 if(WIN32)
   list(APPEND DFTRACER_UTILS_RUNTIME_SOURCES
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_ring_windows.cpp)
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/completion_port_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_backend_factory_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_ring_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket_calls_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/thread_pool_file_ops_windows.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/windows_backend.cpp)
 else()
   list(APPEND DFTRACER_UTILS_RUNTIME_SOURCES
-       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/ops_posix.cpp)
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/io_backend_factory_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/ops_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket_posix.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/socket_transfer.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/system_types.cpp
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/runtime/io/thread_pool_file_ops_posix.cpp)
 endif()
 
 # Conditionally add io_uring backend sources
@@ -467,6 +484,14 @@ list(APPEND DFTRACER_UTILS_DOMAINS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/summary_build.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/http_parser.cpp
 )
+
+if(WIN32)
+  list(APPEND DFTRACER_UTILS_DOMAINS_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/signal_handler_windows.cpp)
+else()
+  list(APPEND DFTRACER_UTILS_DOMAINS_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/signal_handler_posix.cpp)
+endif()
 
 # Plugins (C ABI fold adapter + dlopen host + config tree builder)
 set(DFTRACER_UTILS_PLUGINS_SOURCES
@@ -696,10 +721,12 @@ foreach(variant objects shared static)
     if(EMSCRIPTEN)
       target_compile_definitions(${VARIANT_TARGET} INTERFACE __trivial_abi__=)
     endif()
+    # The macros in our headers need the preprocessor of the C++ standard.
+    target_compile_options(${VARIANT_TARGET}
+                           PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>)
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_memory_objects)
-      target_compile_options(dftracer_utils_memory_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_memory_objects)
       if(DFTRACER_UTILS_MEMORY_BACKEND STREQUAL "system")
         target_compile_definitions(dftracer_utils_memory_objects
                                    PRIVATE DFTRACER_UTILS_MEMORY_BACKEND_SYSTEM)
@@ -726,8 +753,7 @@ if(NOT DFTRACER_UTILS_ENABLE_ASAN AND NOT DFTRACER_UTILS_ENABLE_TSAN)
     dftracer_utils_global_new PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
                                       ${CMAKE_CURRENT_SOURCE_DIR})
   target_set_warnings(dftracer_utils_global_new)
-  target_compile_options(dftracer_utils_global_new
-                         PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+  target_disable_exceptions(dftracer_utils_global_new)
 endif()
 
 create_library(
@@ -766,12 +792,14 @@ foreach(variant objects shared static)
   dftu_variant_target(VARIANT_TARGET dftracer_utils_dstd ${variant})
   if(TARGET ${VARIANT_TARGET})
     if(WIN32)
-      target_link_libraries(${VARIANT_TARGET} PRIVATE bcrypt ntdll ws2_32)
+      target_link_libraries(${VARIANT_TARGET} PRIVATE advapi32 bcrypt ntdll
+                                                      ws2_32)
     endif()
+    # shared_library_posix.cpp calls dlopen(), which older glibc has in libdl.
+    target_link_libraries(${VARIANT_TARGET} PUBLIC ${CMAKE_DL_LIBS})
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_dstd_objects)
-      target_compile_options(dftracer_utils_dstd_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_dstd_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -834,8 +862,7 @@ foreach(variant objects shared static)
 
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_common_objects)
-      target_compile_options(dftracer_utils_common_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_common_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -896,8 +923,7 @@ foreach(variant objects shared static)
 
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_coro_objects)
-      target_compile_options(dftracer_utils_coro_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_coro_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -956,13 +982,15 @@ foreach(variant objects shared static)
   dftu_variant_target(VARIANT_TARGET dftracer_utils_runtime ${variant})
   set(VARIANT_UPPER ${DFTU_LINK_TYPE_${variant}})
   if(TARGET ${VARIANT_TARGET})
+    if(WIN32)
+      target_link_libraries(${VARIANT_TARGET} PRIVATE ntdll ws2_32)
+    endif()
     target_link_libraries(${VARIANT_TARGET}
                           PUBLIC ${CMAKE_DL_LIBS})
 
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_runtime_objects)
-      target_compile_options(dftracer_utils_runtime_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_runtime_objects)
 
       # io_uring compile definition
       if(DFTRACER_UTILS_HAVE_IO_URING)
@@ -1043,8 +1071,7 @@ foreach(variant objects shared static)
       PRIVATE DFTRACER_UTILS_COMM_BUILD_STAMP="${DFTU_COMM_BUILD_STAMP}")
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_comm_objects)
-      target_compile_options(dftracer_utils_comm_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_comm_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1101,9 +1128,7 @@ if(DFTRACER_UTILS_ENABLE_MPI)
         PRIVATE DFTRACER_UTILS_COMM_BUILD_STAMP="${DFTU_COMM_BUILD_STAMP}")
       if(variant STREQUAL "objects")
         target_set_warnings(dftracer_utils_comm_mpi_objects)
-        target_compile_options(
-          dftracer_utils_comm_mpi_objects
-          PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+        target_disable_exceptions(dftracer_utils_comm_mpi_objects)
       elseif(COVERAGE_LINK_OPTIONS)
         target_link_libraries(${VARIANT_TARGET}
                               PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1190,8 +1215,7 @@ foreach(variant objects shared static)
     link_zstd(${VARIANT_TARGET})
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_store_objects)
-      target_compile_options(dftracer_utils_store_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_store_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1380,8 +1404,7 @@ foreach(variant objects shared static)
     link_simdjson(${VARIANT_TARGET} ${VARIANT_UPPER})
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_json_objects)
-      target_compile_options(dftracer_utils_json_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_json_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1460,8 +1483,7 @@ foreach(variant objects shared static)
     endif()
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_yaml_objects)
-      target_compile_options(dftracer_utils_yaml_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_yaml_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1550,8 +1572,7 @@ foreach(variant objects shared static)
     endif()
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_fileio_objects)
-      target_compile_options(dftracer_utils_fileio_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_fileio_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1658,8 +1679,7 @@ foreach(variant objects shared static)
       target_set_warnings(dftracer_utils_duql_objects)
       target_compile_definitions(dftracer_utils_duql_objects
                                  PRIVATE PCRE2_CODE_UNIT_WIDTH=8 PCRE2_STATIC)
-      target_compile_options(dftracer_utils_duql_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_duql_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -1772,8 +1792,7 @@ foreach(variant objects shared static)
       # exported.
       set_target_properties(dftracer_utils_dataframe_objects
                             PROPERTIES VISIBILITY_INLINES_HIDDEN ON)
-      target_compile_options(dftracer_utils_dataframe_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_dataframe_objects)
     endif()
     if(NOT variant STREQUAL "objects")
       # A C++ plugin links this library. GCC binds the statics of inline
@@ -1874,9 +1893,7 @@ foreach(variant objects shared static)
   if(TARGET ${VARIANT_TARGET})
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_arrow_objects)
-      target_compile_options(
-        dftracer_utils_arrow_objects
-        PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_arrow_objects)
     endif()
     link_nanoarrow(${VARIANT_TARGET} ${VARIANT_UPPER})
     # The IPC writer compresses record batches with zstd (ipc_writer.cpp).
@@ -2082,8 +2099,7 @@ foreach(variant objects shared static)
     endif()
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_trace_objects)
-      target_compile_options(dftracer_utils_trace_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_trace_objects)
       # Calls to header-inline code (simdjson, dstd) stay inside trace and do
       # not bind through the PLT to another library's copy, which is built
       # with other flags.
@@ -2168,8 +2184,7 @@ foreach(variant objects shared static)
 
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_plugins_objects)
-      target_compile_options(dftracer_utils_plugins_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_plugins_objects)
     elseif(COVERAGE_LINK_OPTIONS)
       target_link_libraries(${VARIANT_TARGET}
                             PRIVATE ${COVERAGE_LINK_OPTIONS})
@@ -2302,8 +2317,7 @@ foreach(variant objects shared static)
 
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_domains_objects)
-      target_compile_options(dftracer_utils_domains_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_domains_objects)
 
       # Boost.Math (standalone, header-only) for DLIO distribution fitting.
       link_boost_math(dftracer_utils_domains_objects)
@@ -3116,8 +3130,7 @@ if(DFTRACER_UTILS_BUILD_BINARIES)
     dftracer_utils_cli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include
                               ${CMAKE_CURRENT_SOURCE_DIR})
   target_set_warnings(dftracer_utils_cli)
-  target_compile_options(dftracer_utils_cli
-                         PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+  target_disable_exceptions(dftracer_utils_cli)
   set_target_properties(dftracer_utils_cli PROPERTIES POSITION_INDEPENDENT_CODE
                                                       ON)
 
@@ -3149,8 +3162,7 @@ if(DFTRACER_UTILS_BUILD_BINARIES)
 
 
     target_set_warnings(${bin_exec})
-    target_compile_options(${bin_exec}
-                           PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+    target_disable_exceptions(${bin_exec})
 
     # Apply coverage flags if enabled
     if(DFTRACER_UTILS_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -3578,10 +3590,14 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
   # Link to unified library to test if this fixes the bus error
   target_link_libraries(dftracer_utils_ext PRIVATE dftracer_utils::shared)
   target_set_warnings(dftracer_utils_ext)
-  # A CPython type table names only the slots it fills. CPython's own build turns
-  # this warning off too.
-  target_compile_options(dftracer_utils_ext
-                         PRIVATE -Wno-missing-field-initializers)
+  if(MSVC)
+    target_compile_options(dftracer_utils_ext PRIVATE /EHsc)
+  else()
+    # A CPython type table names only the slots it fills. CPython's own build
+    # turns this warning off too.
+    target_compile_options(dftracer_utils_ext
+                           PRIVATE -Wno-missing-field-initializers)
+  endif()
 
   target_link_libraries(dftracer_utils_ext PRIVATE dftracer_utils_arrow::shared)
 

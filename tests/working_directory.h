@@ -5,7 +5,12 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <doctest/doctest.h>
+#if defined(_WIN32)
+#include <dftracer/utils/dstd/os_windows.h>
+#include <direct.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace dftu_utils_test {
 
@@ -14,13 +19,22 @@ class WorkingDirectory {
    public:
     explicit WorkingDirectory(const dftracer::utils::dstd::Path& path)
         : before_(dftracer::utils::dstd::fs::current_path().value()) {
-        REQUIRE(::chdir(path.c_str()) == 0);
+        REQUIRE(change_to(path) == 0);
     }
     WorkingDirectory(const WorkingDirectory&) = delete;
     WorkingDirectory& operator=(const WorkingDirectory&) = delete;
-    ~WorkingDirectory() { CHECK(::chdir(before_.c_str()) == 0); }
+    ~WorkingDirectory() { CHECK(change_to(before_) == 0); }
 
    private:
+    static int change_to(const dftracer::utils::dstd::Path& path) {
+#if defined(_WIN32)
+        return ::_wchdir(
+            dftracer::utils::dstd::internal::WidePath(path.str()).c_str());
+#else
+        return ::chdir(path.c_str());
+#endif
+    }
+
     dftracer::utils::dstd::Path before_;
 };
 

@@ -37,7 +37,6 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/schema.h>
-#include <fcntl.h>
 #include <simdjson.h>
 
 #include <algorithm>
@@ -1398,7 +1397,8 @@ coro::CoroTask<ReaderSize> reader_size(dstd::Path file) {
     const auto trailer_read =
         co_await runtime::io::pread(guard.native_handle(), trailer,
                                     sizeof trailer, st.size - sizeof trailer);
-    if (trailer_read != static_cast<ssize_t>(sizeof trailer)) co_return out;
+    if (trailer_read != static_cast<std::int64_t>(sizeof trailer))
+        co_return out;
     const std::uint64_t isize = static_cast<std::uint64_t>(trailer[0]) |
                                 static_cast<std::uint64_t>(trailer[1]) << 8 |
                                 static_cast<std::uint64_t>(trailer[2]) << 16 |

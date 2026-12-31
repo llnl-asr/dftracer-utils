@@ -93,7 +93,8 @@ the data readable for as long as any column of the frame is alive.
 
 ``DFTRACER_UTILS_SPILL_DIR`` names the directories for every spill file: this
 collect file, the run files of a spilling sort, group-by, join or window, and the
-state of a plugin. Put ``:`` between two directories, as in ``PATH``:
+state of a plugin. Put ``:`` between two directories, on Windows
+``;``, as in ``PATH``:
 
 .. code-block:: bash
 

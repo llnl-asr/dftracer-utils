@@ -2,7 +2,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/dstd/fatal.h>
-#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/memory/detail/heap.h>

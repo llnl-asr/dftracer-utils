@@ -20,6 +20,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -1664,7 +1665,7 @@ TEST_CASE("window - sliding integer sums equal a 128-bit reference") {
         }());
         const DataFrame out =
             win_po(in, {frame_spec(WindowFunc::FrameSum, "v", "fs", 2, 1)});
-        __extension__ typedef __int128 Wide;
+        using Wide = dstd::int128_t;
         for (int i = 0; i < 400; ++i) {
             Wide sum = 0;
             for (int k = std::max(i - 2, (i / 100) * 100);

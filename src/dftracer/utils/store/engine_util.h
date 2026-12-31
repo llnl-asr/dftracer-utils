@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_STORE_ENGINE_UTIL_H
 #define DFTRACER_UTILS_STORE_ENGINE_UTIL_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/little_endian.h>

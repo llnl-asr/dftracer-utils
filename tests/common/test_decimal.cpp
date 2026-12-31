@@ -36,7 +36,7 @@ TEST_SUITE("parse_decimal") {
             REQUIRE(got.has_value());
             REQUIRE(got->whole().has_value());
             CHECK((*got->whole() == want));
-            CHECK(got->nearest() == static_cast<double>(want));
+            CHECK(got->nearest() == dstd::int128_cast<double>(want));
         }
     }
 

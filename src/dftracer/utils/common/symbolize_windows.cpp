@@ -3,7 +3,8 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/no_destructor.h>
 #include <dftracer/utils/dstd/os_windows.h>
-#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/shared_library.h>
 // After windows.h.
 #include <dbghelp.h>
 
@@ -16,45 +17,22 @@ namespace dftracer::utils::common::detail {
 
 namespace {
 
-dstd::Vector<wchar_t> file_of(HMODULE module) {
-    dstd::Vector<wchar_t> path(MAX_PATH);
-    for (;;) {
-        const DWORD size = ::GetModuleFileNameW(
-            module, path.data(), static_cast<DWORD>(path.size()));
-        if (size < path.size()) {
-            path.resize(size);
-            return path;
-        }
-        path.resize(path.size() * 2);
-    }
-}
-
-// The folder of the library that holds this code, or of the program.
-dstd::Vector<wchar_t> own_folder() {
-    static const char inside = 0;
-    HMODULE own = nullptr;
-    (void)::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<const wchar_t*>(&inside), &own);
-    dstd::Vector<wchar_t> path = file_of(own);
-    while (!path.empty() && path.back() != L'\\') path.pop_back();
-    path.push_back(L'\0');
-    return path;
-}
-
 // The part of dbghelp.dll that reads names from the .pdb files. Loaded at the
 // first use, so a tool that asks for no name does not pay for it.
 class SymbolReader {
    public:
     SymbolReader() noexcept {
-        const HMODULE library = ::LoadLibraryExW(L"dbghelp.dll", nullptr,
-                                                 LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (library == nullptr) return;
-        const auto load = [library](auto& function, dstd::CStringView name) {
-            function =
-                reinterpret_cast<std::remove_reference_t<decltype(function)>>(
-                    reinterpret_cast<void*>(
-                        ::GetProcAddress(library, name.c_str())));
+        // From the system and never from the folder of the program.
+        wchar_t folder[MAX_PATH];
+        const UINT size = ::GetSystemDirectoryW(folder, MAX_PATH);
+        if (size == 0 || size >= MAX_PATH) return;
+        auto library = dstd::SharedLibrary::open(
+            (dstd::Path(dstd::internal::narrow(folder, size)) / "dbghelp.dll")
+                .c_str());
+        if (!library) return;
+        const auto load = [&library](auto& function, dstd::CStringView name) {
+            using Fn = std::remove_reference_t<decltype(function)>;
+            function = library->function<Fn>(name);
             return function != nullptr;
         };
         decltype(&::SymSetOptions) set_options = nullptr;
@@ -66,6 +44,7 @@ class SymbolReader {
             !load(refresh_, "SymRefreshModuleList") ||
             !load(from_address_, "SymFromAddrW"))
             return;
+        library->release();
         // Its own handle, as a session of another library in this process would
         // refuse the one from GetCurrentProcess.
         const HANDLE self = ::GetCurrentProcess();
@@ -77,7 +56,10 @@ class SymbolReader {
                           SYMOPT_NO_PROMPTS);
         // It also looks where the linker put a .pdb file. Without a folder here
         // it would ask the servers in _NT_SYMBOL_PATH, which can be slow.
-        is_ready_ = initialize(session_, own_folder().data(), TRUE) != 0;
+        static const char inside = 0;
+        const dstd::Path own = dstd::module_path(&inside);
+        const dstd::internal::WidePath symbols(own.view().parent().str());
+        is_ready_ = initialize(session_, symbols.c_str(), TRUE) != 0;
     }
 
     dstd::String name_of(const void* address) {
@@ -136,16 +118,13 @@ FoundSymbol find_symbol(const void* address) {
                              &module) == 0)
         return found;
     found.name = name_of(address);
-    if (!found.name.empty()) {
-        (void)::FreeLibrary(module);
-        return found;
+    if (found.name.empty()) {
+        found.has_module = true;
+        found.module = dstd::internal::module_file(module);
+        found.offset =
+            static_cast<std::uint64_t>(static_cast<const char*>(address) -
+                                       reinterpret_cast<const char*>(module));
     }
-    found.has_module = true;
-    const dstd::Vector<wchar_t> path = file_of(module);
-    found.module = dstd::internal::narrow(path.data(), path.size());
-    found.offset =
-        static_cast<std::uint64_t>(static_cast<const char*>(address) -
-                                   reinterpret_cast<const char*>(module));
     (void)::FreeLibrary(module);
     return found;
 }

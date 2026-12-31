@@ -1871,11 +1871,11 @@ class Lowering {
     static TimeValue time_of(double v) {
         if (std::trunc(v) != v || !(std::abs(v) < 0x1p127))
             return {v, dstd::nullopt};
-        return {v, static_cast<dstd::int128_t>(v)};
+        return {v, dstd::int128_cast<dstd::int128_t>(v)};
     }
 
     static TimeValue time_of_whole(dstd::int128_t v) {
-        return {static_cast<double>(v), v};
+        return {dstd::int128_cast<double>(v), v};
     }
 
     // `d` in units of `unit` nanoseconds.

@@ -399,17 +399,16 @@ add_test(NAME one_hash_constant_self
          COMMAND
            sh -c
            "printf '%s\\n' 'h *= 0x9E3779B97F4A7C15ull;' | grep -qiE '9e3779b97f4a7c15|bf58476d1ce4e5b9|94d049bb133111eb|c2b2ae3d27d4eb4f|165667b19e3779f9|ff51afd7ed558ccd|c4ceb9fe1a85ec53|cbf29ce484222325|0*100000001b3|1469598103934665603|14695981039346656037|1099511628211'")
-# Compiler built-ins go through the wrappers in dstd/bits.h and
+# Compiler built-ins go through the wrappers in dstd/bits.h, dstd/compiler.h and
 # common/platform_compat.h, so MSVC needs one port. The allow list holds the
 # plugin SDK header (self-contained by design), the plugin examples, and only
-# the __builtin_return_address and __builtin_frame_address reads that name the
-# caller of an allocation or check a stack frame. wasm_malloc.cpp is only for
-# Emscripten.
+# the __builtin_return_address reads that name the caller of an allocation.
+# wasm_malloc.cpp is only for Emscripten.
 add_test(
   NAME no_builtin
   COMMAND
     sh -c
-    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|src/dftracer/utils/dstd/concurrent_queue\\.cpp|tests/memory/test_exit_hook_order\\.cpp|tests/coro/test_async_mutex\\.cpp):[0-9]+:.*__builtin_(return|frame)_address\\(|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128|compiler)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|tests/memory/test_exit_hook_order\\.cpp):[0-9]+:.*__builtin_return_address\\(|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(NAME no_builtin_self
          COMMAND
@@ -652,6 +651,7 @@ set(TEST_CPP_SOURCES
     dstd/test_fmt.cpp
     dstd/test_ascii.cpp
     dstd/test_bits.cpp
+    dstd/test_int128.cpp
     dstd/test_simd.cpp
     dstd/test_big_endian.cpp
     dstd/test_little_endian.cpp
@@ -669,6 +669,8 @@ set(TEST_CPP_SOURCES
     dstd/test_fs.cpp
     dstd/test_fs_allocations.cpp
     dstd/test_process.cpp
+    dstd/test_process_info.cpp
+    dstd/test_file_mapping.cpp
     dstd/test_fatal.cpp
     dstd/test_run_program.cpp
     dstd/test_random.cpp
@@ -839,7 +841,21 @@ set(TEST_CPP_SOURCES
 if(WIN32)
   list(APPEND TEST_CPP_SOURCES
     common/test_system_info_windows.cpp
-    runtime/io/test_io_ring_windows.cpp)
+    runtime/io/test_completion_port_windows.cpp
+    runtime/io/test_io_ring_windows.cpp
+    runtime/io/test_socket_windows.cpp
+    runtime/io/test_windows_backend.cpp)
+endif()
+
+# A WebAssembly program opens no other library.
+if(NOT EMSCRIPTEN)
+  list(APPEND TEST_CPP_SOURCES dstd/test_shared_library.cpp)
+  # A test that shares the symbols of a library keeps it open, so it has its
+  # own.
+  foreach(fixture shared_library_fixture shared_library_kept_fixture)
+    add_library(${fixture} MODULE dstd/shared_library_fixture.c)
+    target_include_directories(${fixture} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  endforeach()
 endif()
 
 # Test-only syscall counter injected into the CLI tools by
@@ -1024,12 +1040,13 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  # Measure how fast a parked worker wakes or count the threads, which other
-  # tests disturb. The last one has 96 workers give back pages while a request
-  # waits for them.
+  # Measure how fast a parked worker wakes, count the threads or read the peak
+  # memory of the process, which other tests disturb. The last one has 96
+  # workers give back pages while a request waits for them.
   if(bin_exec STREQUAL "runtime/test_executor_wakeups"
      OR bin_exec STREQUAL "runtime/test_io_op"
      OR bin_exec STREQUAL "runtime/test_io_thread_pool"
+     OR bin_exec STREQUAL "dstd/test_process_info"
      OR bin_exec STREQUAL "runtime/io/test_io_ring_windows"
      OR bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
@@ -1157,6 +1174,14 @@ if(DFTRACER_UTILS_HAVE_IO_URING)
   if(TARGET runtime_test_lent_heap)
     target_compile_definitions(runtime_test_lent_heap PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   endif()
+endif()
+
+if(TARGET dstd_test_shared_library)
+  target_compile_definitions(dstd_test_shared_library PRIVATE
+    SHARED_LIBRARY_FIXTURE_PATH="$<TARGET_FILE:shared_library_fixture>"
+    SHARED_LIBRARY_KEPT_FIXTURE_PATH="$<TARGET_FILE:shared_library_kept_fixture>")
+  add_dependencies(dstd_test_shared_library shared_library_fixture
+                   shared_library_kept_fixture)
 endif()
 
 # +++++++++++++++++++++++++++++++++++++++++
@@ -1323,7 +1348,7 @@ if(DFTRACER_UTILS_BUILD_SHARED)
   target_include_directories(dftu_fake_comm_backend PRIVATE ${CMAKE_SOURCE_DIR}/tests)
   set_target_properties(
     dftu_fake_comm_backend
-    PROPERTIES PREFIX "lib"
+    PROPERTIES PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
                OUTPUT_NAME dftracer_utils_comm_mpi
                SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/fake_backend")
@@ -1337,7 +1362,7 @@ if(DFTRACER_UTILS_BUILD_SHARED)
     PRIVATE DFTU_FAKE_STAMP="${DFTU_COMM_BUILD_STAMP}")
   set_target_properties(
     dftu_fake_comm_api_backend
-    PROPERTIES PREFIX "lib"
+    PROPERTIES PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
                OUTPUT_NAME dftracer_utils_comm_mpi
                SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
                LIBRARY_OUTPUT_DIRECTORY
@@ -1347,7 +1372,7 @@ if(DFTRACER_UTILS_BUILD_SHARED)
   set_tests_properties(
     comm/test_loader
     PROPERTIES ENVIRONMENT
-               "DFTU_TEST_FAKE_BACKEND_DIR=${CMAKE_BINARY_DIR}/tests/fake_backend;DFTU_TEST_FAKE_API_BACKEND_DIR=${CMAKE_BINARY_DIR}/tests/fake_api_backend")
+               "DFTU_TEST_FAKE_BACKEND_DIR=$<TARGET_FILE_DIR:dftu_fake_comm_backend>;DFTU_TEST_FAKE_API_BACKEND_DIR=$<TARGET_FILE_DIR:dftu_fake_comm_api_backend>")
 endif()
 
 # The MPI backend tests: one process per rank under the launcher, with the

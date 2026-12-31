@@ -412,7 +412,8 @@ TEST_CASE("group_by keeps every value through the lane merge and the reorder") {
             ok = ok && out.column("lo").data<std::int64_t>()[g] == e.lo &&
                  out.column("hi").data<std::int64_t>()[g] == e.hi &&
                  close(out.column("mi").data<double>()[g],
-                       static_cast<double>(e.si) / static_cast<double>(e.rows));
+                       dstd::int128_cast<double>(e.si) /
+                           static_cast<double>(e.rows));
             if (e.n > 0) {
                 const double mean = e.sf / static_cast<double>(e.n);
                 ok = ok && close(out.column("sf").data<double>()[g], e.sf) &&

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -27,7 +28,6 @@
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/varint.h>
-#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -97,8 +97,10 @@ void mark_forked_child() noexcept {
 }
 
 // Registered at load, before main, so any later fork child is marked.
-[[maybe_unused]] const bool FORK_HANDLER_REGISTERED =
-    ::pthread_atfork(nullptr, nullptr, mark_forked_child) == 0;
+[[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
+    dstd::internal::on_fork("snapshot", nullptr, nullptr, mark_forked_child);
+    return true;
+}();
 
 /// The process-wide default runtime, when a fork-join on it can finish here:
 /// not on its own worker, not in its parallel regions and not in a fork child.

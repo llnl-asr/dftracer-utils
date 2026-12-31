@@ -643,7 +643,7 @@ def test_a_query_in_a_callback_waits_at_a_full_limit_without_the_gil(tmp_path):
     pytest.importorskip("pyarrow")
     env = dict(
         os.environ,
-        DFTRACER_UTILS_MEM_HARD_LIMIT=str(128 << 20),
+        DFTRACER_UTILS_MEM_HARD_LIMIT=str(_cap_like_12(128 << 20, 4)),
         DFTRACER_UTILS_THREADS="4",
         DFTRACER_UTILS_SPILL_DIR=str(tmp_path),
     )

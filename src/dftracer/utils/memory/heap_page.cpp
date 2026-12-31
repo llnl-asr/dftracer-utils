@@ -217,15 +217,21 @@ std::atomic<std::ptrdiff_t> g_heap_reserved{0};
 std::atomic<std::size_t> g_budget_purged{0};
 
 // The threads that hold backed pages no list shows and may give them back, in
-// the low half. The high half rises each time one is done, so a scan that
-// overlaps one sees it even when both its ends are past. A line of its own: the
+// the low half: 16 bits for each of two sides. The high half rises each time
+// one is done, so a scan that overlaps one sees it even when both its ends are
+// past. The turn names the side a new one counts on, so a wait can turn it and
+// see the other side run out while new ones begin. A line of its own: the
 // counters around it change on every large block.
 struct alignas(128) GivingState {
     std::atomic<std::uint64_t> word{0};
+    std::atomic<std::uint32_t> turn{0};
 };
 GivingState g_giving;
 constexpr std::uint64_t GIVING_DONE = std::uint64_t{1} << 32;
+constexpr std::uint64_t GIVING_SIDES[] = {1, std::uint64_t{1} << 16};
 thread_local std::uint32_t t_giving = 0;
+// Where this thread counts itself.
+thread_local std::uint64_t t_giving_side = GIVING_SIDES[0];
 // How often this thread was done with one.
 thread_local std::uint64_t t_given = 0;
 
@@ -233,13 +239,16 @@ thread_local std::uint64_t t_given = 0;
 // listed again.
 struct GivingBack {
     GivingBack() noexcept {
-        if (t_giving++ == 0)
-            g_giving.word.fetch_add(1, std::memory_order_acq_rel);
+        if (t_giving++ != 0) return;
+        t_giving_side =
+            GIVING_SIDES[g_giving.turn.load(std::memory_order_relaxed) % 2];
+        g_giving.word.fetch_add(t_giving_side, std::memory_order_acq_rel);
     }
     ~GivingBack() {
         if (--t_giving != 0) return;
         ++t_given;
-        g_giving.word.fetch_add(GIVING_DONE - 1, std::memory_order_acq_rel);
+        g_giving.word.fetch_add(GIVING_DONE - t_giving_side,
+                                std::memory_order_acq_rel);
     }
     GivingBack(const GivingBack&) = delete;
     GivingBack& operator=(const GivingBack&) = delete;
@@ -782,7 +791,8 @@ void thread_exit(void* arg) {
 void after_fork_child() noexcept {
     Heap* own = t_heap;
     g_free_heaps.store(0, std::memory_order_relaxed);
-    g_giving.word.store(t_giving != 0 ? 1 : 0, std::memory_order_relaxed);
+    g_giving.word.store(t_giving != 0 ? t_giving_side : 0,
+                        std::memory_order_relaxed);
     g_room_asks.store(0, std::memory_order_relaxed);
     g_owned_heaps.store(own != nullptr ? 1 : 0, std::memory_order_relaxed);
     for (std::size_t i = 0; i < CACHE_COUNT; ++i) {
@@ -1400,19 +1410,26 @@ void trim_dormant_heaps(std::uint64_t now) noexcept {
     }
 }
 
-void trim_all(std::uint64_t now) noexcept {
+// False when a cache has entries again or another thread holds some of it: they
+// can come back to a list behind this trim.
+bool trim_all(std::uint64_t now) noexcept {
     if (t_heap != nullptr) {
         flush_remote(*t_heap);
         drain_inbox(*t_heap);
         purge_heap(*t_heap, now, 0, UNLIMITED);
     }
     trim_dormant_heaps(now);
+    bool has_all = true;
     for (std::size_t i = 0; i < CACHE_COUNT; ++i) {
         Cache& c = g_caches[i];
         while (SpanHeader* e = cache_pop_warm(c)) {
             if (!purge_taken(i, e).cold) break;
         }
+        // In this order: who is busy lists its entries before it is done.
+        has_all &= !c.busy.load(std::memory_order_acquire) &&
+                   stack_empty(c.young) && stack_empty(c.old);
     }
+    return has_all;
 }
 
 void trim_own_heap(std::uint64_t now) noexcept {
@@ -1455,15 +1472,18 @@ std::size_t purge_cached(std::size_t want) noexcept {
     return freed;
 }
 
-// The wait of an infallible backing for the pages other threads give back. The
-// process ends when it is refused, so the limit is far above the time one
-// purge takes.
+// The waits for the pages that other threads give back. The process ends when
+// an infallible backing is refused, so its limit is far above one purge.
 constexpr std::uint64_t ROOM_WAIT_NS = 500'000'000;
+constexpr std::uint64_t PROMISE_WAIT_NS = 20'000'000;
+// One thread ages pages and one then purges them.
+constexpr int PROMISE_WAITS = 2;
 constexpr int ROOM_WAIT_YIELDS = 4;
 constexpr long ROOM_WAIT_MIN_NS = 50'000;
 constexpr long ROOM_WAIT_MAX_NS = 1'000'000;
 
 struct RoomWait {
+    std::uint64_t limit_ns;
     std::uint64_t end = 0;
     long sleep_ns = ROOM_WAIT_MIN_NS;
     int yields = 0;
@@ -1472,7 +1492,7 @@ struct RoomWait {
     bool next() noexcept {
         const std::uint64_t now = dstd::steady_now_ns();
         if (end == 0) {
-            end = now + ROOM_WAIT_NS;
+            end = now + limit_ns;
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
             cap_probe(CapProbe::RoomWait);
 #endif
@@ -1489,6 +1509,56 @@ struct RoomWait {
         return true;
     }
 };
+
+// Whether each give-back that was on when this was made has ended. One that
+// began later counts only when it read the turn before and counted itself late.
+class GivingEnds {
+   public:
+    bool are_all() noexcept {
+        std::uint32_t turn = g_giving.turn.load(std::memory_order_acquire);
+        const std::uint64_t word =
+            g_giving.word.load(std::memory_order_acquire);
+        const bool is_empty[] = {word % GIVING_SIDES[1] == 0,
+                                 word % GIVING_DONE < GIVING_SIDES[1]};
+        for (int side : {0, 1}) has_ended_[side] |= is_empty[side];
+        // Other waits can turn a side that ran out between two looks here. The
+        // third turn comes after both did.
+        if ((has_ended_[0] && has_ended_[1]) || turn - first_turn_ >= 3)
+            return true;
+        if (is_empty[(turn + 1) % 2])
+            g_giving.turn.compare_exchange_strong(turn, turn + 1,
+                                                  std::memory_order_acq_rel);
+        return false;
+    }
+
+   private:
+    std::uint32_t first_turn_ = g_giving.turn.load(std::memory_order_acquire);
+    bool has_ended_[2] = {};
+};
+
+// Repeats @p trim and @p is_over until that is true or @p can_retry, called
+// with whether another thread gave pages back in the try or does now, is false.
+template <class Trim, class Try, class CanRetry>
+void retry_beside_givers(Trim trim, Try is_over, CanRetry can_retry) {
+    while (true) {
+        trim();
+        const std::uint64_t given = t_given;
+        const std::uint64_t before =
+            g_giving.word.load(std::memory_order_acquire);
+        if (is_over()) return;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::RoomMissed);
+#endif
+        const std::uint64_t after =
+            g_giving.word.load(std::memory_order_acquire);
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+        cap_probe(CapProbe::RoomRefused);
+#endif
+        const std::uint64_t by_own = (t_given - given) * GIVING_DONE;
+        if (!can_retry(after - before != by_own || after % GIVING_DONE != 0))
+            return;
+    }
+}
 
 // Cached runs no one uses still count as backed: gives them back and charges
 // @p bytes.
@@ -1538,39 +1608,25 @@ template <class Attempt>
         return got;
     const CapSnapshot snapshot(last_refused_cap());
     g_room_asks.fetch_add(1, std::memory_order_relaxed);
-    // The caches stay: an attempt purges what it needs of them.
-    const auto trim_heaps = [] {
-        const GivingBack giving;
-        trim_own_heap(now_ms());
-        trim_dormant_heaps(now_ms());
-    };
-    trim_heaps();
-    RoomWait wait;
-    while (true) {
-        const std::uint64_t given = t_given;
-        // Read first: a thread that ends after this can still give room.
-        const std::uint32_t owned =
-            g_owned_heaps.load(std::memory_order_acquire);
-        const std::uint64_t before =
-            g_giving.word.load(std::memory_order_acquire);
-        got = attempt();
-        if (got != nullptr || last_refused() != Refused::Cap) break;
-#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
-        cap_probe(CapProbe::RoomMissed);
-#endif
-        const std::uint64_t after =
-            g_giving.word.load(std::memory_order_acquire);
-#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
-        cap_probe(CapProbe::RoomRefused);
-#endif
-        const std::uint32_t own = t_heap != nullptr ? 1 : 0;
-        const std::uint64_t by_own = (t_given - given) * GIVING_DONE;
-        if (after - before == by_own && after % GIVING_DONE == 0 &&
-            owned <= own)
-            break;
-        if (!wait.next()) break;
-        trim_heaps();
-    }
+    RoomWait wait{ROOM_WAIT_NS};
+    std::uint32_t owned = 0;
+    retry_beside_givers(
+        [&] {
+            // The caches stay: an attempt purges what it needs of them.
+            const GivingBack giving;
+            trim_own_heap(now_ms());
+            trim_dormant_heaps(now_ms());
+            // Read first: a thread that ends after this can still give room.
+            owned = g_owned_heaps.load(std::memory_order_acquire);
+        },
+        [&] {
+            got = attempt();
+            return got != nullptr || last_refused() != Refused::Cap;
+        },
+        [&](bool has_others) {
+            const std::uint32_t own = t_heap != nullptr ? 1 : 0;
+            return (has_others || owned > own) && wait.next();
+        });
     g_room_asks.fetch_sub(1, std::memory_order_relaxed);
     return got;
 }
@@ -2217,6 +2273,36 @@ void page_trim(Mode mode) noexcept {
     } else {
         trim_decayed(now);
     }
+}
+
+bool page_trim_for_room(bool can_wait, CapTry is_refused,
+                        void* context) noexcept {
+    check_not_lent(t_heap);
+    // Not for a thread that gives back pages itself, as retry_with_idle_room().
+    int waits = can_wait && t_giving == 0 ? PROMISE_WAITS : 0;
+    RoomWait wait{PROMISE_WAIT_NS};
+    bool has_room = false;
+    bool has_all = true;
+    retry_beside_givers(
+        [&] {
+            const GivingBack giving;
+            has_all = trim_all(now_ms());
+        },
+        [&] {
+            has_room = !is_refused(context);
+            return has_room;
+        },
+        [&](bool has_others) {
+            if ((!has_others && has_all) || waits-- == 0) return false;
+            GivingEnds ends;
+            while (!ends.are_all()) {
+                if (wait.next()) continue;
+                waits = 0;
+                break;
+            }
+            return true;
+        });
+    return has_room;
 }
 
 void* page_grow_huge(void* p, std::size_t size, std::size_t align) {

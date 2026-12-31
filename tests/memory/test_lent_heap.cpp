@@ -26,6 +26,7 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::exit_code;
 
 namespace {
 
@@ -260,10 +261,6 @@ bool aborted(int status) {
     return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-bool exited_well(int status) {
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
 TEST_CASE("an allocation or a free on a lent heap ends the process") {
     if (!on_page_heap()) return;
     CHECK(aborted(memory_test::run_in_child([] {
@@ -376,7 +373,7 @@ TEST_CASE("a refused request takes the room that another trim gives back") {
             ::_exit(got != nullptr && g_room_waits.load() == 0 ? 0 : 4);
         },
         60);
-    CHECK(exited_well(status));
+    CHECK(exit_code(status) == 0);
 }
 
 TEST_CASE("a request that waits finds a heap that is lent meanwhile") {
@@ -408,7 +405,7 @@ TEST_CASE("a request that waits finds a heap that is lent meanwhile") {
             ::_exit(got != nullptr && g_room_waits.load() == 1 ? 0 : 4);
         },
         60);
-    CHECK(exited_well(status));
+    CHECK(exit_code(status) == 0);
 }
 
 TEST_CASE("a trim takes the block that a trim before it came too early for") {
@@ -463,7 +460,7 @@ TEST_CASE("a child of a fork uses the lent heaps of its parent") {
             ::_exit(page_heap_count() == heaps ? 0 : 4);
         },
         60);
-    CHECK(exited_well(status));
+    CHECK(exit_code(status) == 0);
 }
 
 // In a child of a fork that met one lent heap in the middle of its trim: that
@@ -491,6 +488,13 @@ void use_heaps_in_child() {
     for (std::thread& holder : holders) holder.join();
 }
 
+// Ends a child whose own child ended with @p status: 0 for 0, else 20 more than
+// the code of that one, which is then none of this child's.
+[[noreturn]] void exit_as(int status) {
+    const int code = exit_code(status);
+    ::_exit(code == 0 ? 0 : 20 + code);
+}
+
 TEST_CASE("a fork in the middle of a trim leaves the child nothing to await") {
     if (!on_page_heap()) return;
     trim(Mode::All);
@@ -499,14 +503,13 @@ TEST_CASE("a fork in the middle of a trim leaves the child nothing to await") {
     StoppedTrim trimmer;
     const auto child = [] {
         use_heaps_in_child();
-        if (!exited_well(memory_test::run_in_child(use_heaps_in_child, 30)))
-            ::_exit(6);
+        exit_as(memory_test::run_in_child(use_heaps_in_child, 30));
     };
-    CHECK(exited_well(memory_test::run_in_child(child, 60)));
+    CHECK(exit_code(memory_test::run_in_child(child, 60)) == 0);
     // The owner wants the heap back now.
     sleeper.wake();
     CHECK(wait_for(g_is_wanted));
-    CHECK(exited_well(memory_test::run_in_child(child, 60)));
+    CHECK(exit_code(memory_test::run_in_child(child, 60)) == 0);
 }
 
 TEST_CASE("the thread that trims a lent heap can fork") {
@@ -524,10 +527,10 @@ TEST_CASE("the thread that trims a lent heap can fork") {
             }
             int child = -1;
             if (::waitpid(g_forked, &child, 0) != g_forked) ::_exit(3);
-            ::_exit(exited_well(child) ? 0 : 4);
+            exit_as(child);
         },
         60);
-    CHECK(exited_well(status));
+    CHECK(exit_code(status) == 0);
 }
 
 #endif

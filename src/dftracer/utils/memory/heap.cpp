@@ -662,6 +662,13 @@ void trim(Mode mode) noexcept {
     }
 }
 
+bool trim_for_room(bool can_wait, CapTry is_refused, void* context) noexcept {
+    if (backend() == Backend::PageHeap)
+        return page_trim_for_room(can_wait, is_refused, context);
+    trim(Mode::All);
+    return !is_refused(context);
+}
+
 void* c_malloc(std::size_t size) noexcept {
     return try_allocate(size, alignof(std::max_align_t));
 }

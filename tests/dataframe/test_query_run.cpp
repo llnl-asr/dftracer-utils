@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -67,19 +68,30 @@ struct Full {
     cap_wait::CapRoom cap;
 };
 
-bool is_parked() { return until(memory::detail::cap_wait_parked); }
+bool is_parked() { return until(memory::detail::cap_wait_parked, MOST_WAIT); }
 
-// Stops a step of a plan until `latch` is open, and leaves the runtime a worker
-// for the other plans.
-void block_at(std::latch& latch) {
-    const coro::BlockingRegion region;
-    latch.wait();
-}
+// Stops a step of a plan until it is open, and leaves the runtime a worker for
+// the other plans. A case opens it at its end too, or a check that fails leaves
+// that step to the next case.
+class Gate {
+   public:
+    void wait() {
+        const coro::BlockingRegion region;
+        latch_.wait();
+    }
+    void open() {
+        if (!std::exchange(is_open_, true)) latch_.count_down();
+    }
+
+   private:
+    std::latch latch_{1};
+    bool is_open_ = false;
+};
 
 // Counts the tries of all waits: each one that is refused asks the caches.
 struct Tries {
     bool reach(int least) {
-        return until([&] { return count.load() >= least; });
+        return until([&] { return count.load() >= least; }, MOST_WAIT);
     }
 
     std::atomic<int> count{0};
@@ -460,7 +472,10 @@ class Grabber {
     Grabber(const Grabber&) = delete;
     Grabber& operator=(const Grabber&) = delete;
 
+    // Does nothing once it gave all back.
     void start() {
+        const std::lock_guard locked(mutex_);
+        if (has_ended_) return;
         most_ = take_all_but(*pool_, 0);
         for (ReserveWait* node : nodes_) node->push();
     }
@@ -469,6 +484,8 @@ class Grabber {
         for (ReserveWait* node : nodes_) node->cancel();
     }
     void give_back() {
+        const std::lock_guard locked(mutex_);
+        has_ended_ = true;
         stop();
         for (ReserveWait* node : nodes_) node->take().release();
         most_.release();
@@ -479,6 +496,8 @@ class Grabber {
     memory::Pool* pool_;
     memory::Reservation most_;
     ReserveWait* nodes_[1024]{};
+    std::mutex mutex_;
+    bool has_ended_ = false;
 };
 
 // A source that calls `at_end` once all its rows are read.
@@ -582,19 +601,28 @@ class Giver {
                       held_ =
                           take_all_but(memory::detail::current_pool(), room);
                       has_all_.count_down();
-                      block_at(may_go_on_);
+                      may_go_on_.wait();
                   } else {
-                      until([&] { return is_over_ || asker_count() != 0; });
+                      const coro::BlockingRegion region;
+                      until([&] { return is_over_ || asker_count() != 0; },
+                            MOST_WAIT);
                   }
               })))) {
         has_all_.wait();
     }
+    ~Giver() {
+        is_over_ = true;
+        may_go_on_.open();
+        task_.wait().discard();
+    }
+    Giver(const Giver&) = delete;
+    Giver& operator=(const Giver&) = delete;
 
     void give(std::size_t bytes) {
         memory::Reservation some;
         PoolAccess::take_from(some, held_, bytes);
         some.release();
-        may_go_on_.count_down();
+        may_go_on_.open();
     }
     // Whether it has all its rows.
     bool end() {
@@ -605,7 +633,8 @@ class Giver {
     }
 
    private:
-    std::latch has_all_{1}, may_go_on_{1};
+    std::latch has_all_{1};
+    Gate may_go_on_;
     std::atomic<bool> is_over_{false};
     memory::Reservation held_;
     TypedTaskHandle<dstd::Result<DataFrame>> task_;
@@ -630,15 +659,24 @@ TEST_CASE("a sort whose wait was for too much goes on with less") {
 
 TEST_CASE("two sorts that need the last memory") {
     const CapGuard cap(cap_with(256 * MIB));
-    std::latch has_most(1), may_go(1);
+    std::latch has_most(1);
+    Gate may_go;
     // Bytes of no query, so there is nobody to stop for them.
     Grabber grabber(memory::detail::Manager::get().root());
     memory::Reservation kept;
     auto large = run(sort_rows([&](std::int64_t i) {
         if (i != MORSELS - 2) return;
         has_most.count_down();
-        block_at(may_go);
+        may_go.wait();
     }));
+    TypedTaskHandle<dstd::Result<DataFrame>> small;
+    // Both plans use what is above.
+    const auto end = dstd::defer([&] {
+        may_go.open();
+        grabber.give_back();
+        large.wait().discard();
+        if (small.future.valid()) small.wait().discard();
+    });
     has_most.wait();
     const LazyFrame plan = sort_rows([&](std::int64_t i) {
         if (i != 2) return;
@@ -650,10 +688,10 @@ TEST_CASE("two sorts that need the last memory") {
     const std::size_t before = wait_count();
     SUBCASE("the one that waits gets it, and both are whole") {
         const Times times(LONG);
-        auto small = run(plan);
+        small = run(plan);
         REQUIRE(has_begun(before));
         grabber.give_back();
-        may_go.count_down();
+        may_go.open();
         const auto first = result_of(large);
         const auto second = result_of(small);
         REQUIRE_MESSAGE(first.has_value(), first.error().c_str());
@@ -663,10 +701,10 @@ TEST_CASE("two sorts that need the last memory") {
     }
     SUBCASE("the larger one ends with an error, and the other is whole") {
         const Times times(times_of(500));
-        auto small = run(plan);
+        small = run(plan);
         REQUIRE(are_asking(1));
         grabber.stop();
-        may_go.count_down();
+        may_go.open();
         CHECK(was_stopped(result_of(large)));
         const auto second = result_of(small);
         REQUIRE_MESSAGE(second.has_value(), second.error().c_str());
@@ -716,10 +754,16 @@ class AskedPause {
         kept_ = PoolAccess::reserve_past_budget(memory::detail::current_pool(),
                                                 40 * MIB);
         has_some_.count_down();
-        block_at(may_go_);
+        may_go_.wait();
     }
     // Whether `large` ends as stopped once it goes on.
     bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large) {
+        const auto let_go = [&] {
+            may_go_.open();
+            large.wait().discard();
+            kept_.release();
+        };
+        const auto end = dstd::defer(let_go);
         has_some_.wait();
         REQUIRE(kept_);
         Runtime rt(2);
@@ -727,8 +771,12 @@ class AskedPause {
         const memory::Reservation rest =
             take_all_but(memory::detail::Manager::get().root(), 8 * MIB);
         auto task = rt.submit(wait_in(&b, 32 * MIB, times_of(3000)));
+        const auto end_task = dstd::defer([&] {
+            let_go();
+            task.wait().discard();
+        });
         REQUIRE(are_asking(1));
-        may_go_.count_down();
+        may_go_.open();
         const bool is_stopped = was_stopped(result_of(large));
         kept_.release();
         finish(task);
@@ -737,7 +785,8 @@ class AskedPause {
     }
 
    private:
-    std::latch has_some_{1}, may_go_{1};
+    std::latch has_some_{1};
+    Gate may_go_;
     memory::Reservation kept_;
 };
 
@@ -857,7 +906,8 @@ TEST_CASE("a merge that another sort left no room waits for it") {
     REQUIRE(read());
     const std::int64_t full_rows = row_count;
 
-    std::latch has_room(1), may_end(1);
+    std::latch has_room(1);
+    Gate may_end;
     memory::Pool& root = memory::detail::Manager::get().root();
     memory::Reservation rest, state;
     // It has all that its sort needs and then holds more than the budget of the
@@ -869,11 +919,17 @@ TEST_CASE("a merge that another sort left no room waits for it") {
                                 state = PoolAccess::reserve_past_budget(
                                     memory::detail::current_pool(), 24 * MIB);
                                 has_room.count_down();
-                                block_at(may_end);
+                                may_end.wait();
                             }))
             .memory_budget(64 * MIB)
             .sort_by("k");
     auto other = run(plan);
+    const auto let_go = [&] {
+        may_end.open();
+        other.wait().discard();
+        state.release();
+    };
+    const auto end = dstd::defer(let_go);
     has_room.wait();
     REQUIRE(state);
     CHECK(row_count < ROWS);
@@ -888,9 +944,13 @@ TEST_CASE("a merge that another sort left no room waits for it") {
         while (read()) ++late_count;
         has_ended = true;
     });
-    CHECK(until([&] { return wait_count() > before || has_ended; }));
+    const auto end_reader = dstd::defer([&] {
+        let_go();
+        if (reader.joinable()) reader.join();
+    });
+    CHECK(until([&] { return wait_count() > before || has_ended; }, MOST_WAIT));
     CHECK_FALSE(has_ended);
-    may_end.count_down();
+    may_end.open();
     CHECK(dftu_utils_test::ok(result_of(other)).num_rows() == 1);
     state.release();
     reader.join();
@@ -1021,7 +1081,8 @@ class PausedRows final : public test_types::HookedSource {
 }  // namespace
 
 TEST_CASE("a merge that grows again asks its sibling for nothing") {
-    constexpr std::size_t LIMIT = 16 * MIB;
+    constexpr std::size_t LIMIT = 64 * MIB;
+    constexpr std::int64_t PARTS = 48;
     // No cap of the user, so the source and the filter run in the limited pool.
     const DefaultCapGuard cap(cap_with(256 * MIB));
     coro::AsyncEvent may_go;
@@ -1040,7 +1101,9 @@ TEST_CASE("a merge that grows again asks its sibling for nothing") {
             full_rows = rows;
             // So the next block gets smaller.
             rest = take_all_but(memory::detail::Manager::get().root(), 0);
-            kept.resize(MIB / sizeof(std::int64_t));
+            // More than idle threads give back meanwhile, and less than a
+            // block.
+            kept.resize(8 * MIB / sizeof(std::int64_t));
         } else if (block_count == 2) {
             small_rows = rows;
             limit = pool.limit();
@@ -1069,13 +1132,17 @@ TEST_CASE("a merge that grows again asks its sibling for nothing") {
         plans.push_back(LazyFrame::scan(dstd::make_shared<PausedRows>(may_go))
                             .memory_budget(256 * MIB)
                             .sort_by("k"));
-        plans.push_back(
-            looked_at(scan_rows({}).memory_budget(LIMIT).sort_by("k"), look));
-        got = default_runtime().submit(collect_all(std::move(plans))).get();
+        plans.push_back(looked_at(
+            scan_rows({}, PARTS).memory_budget(LIMIT).sort_by("k"), look));
+        auto task = default_runtime().submit(collect_all(std::move(plans)));
+        // The first plan goes on too when the merge ends early.
+        until([&] { return task.done(); }, MOST_WAIT);
+        may_go.set();
+        got = task.get();
     });
     REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
     CHECK(is_sorted(got->front()));
-    CHECK(row_count == ROWS);
+    CHECK(row_count == PARTS * MORSEL);
     CHECK(limit == LIMIT);
     CHECK(small_rows < full_rows);
     CHECK(most <= LIMIT);
@@ -1490,7 +1557,7 @@ TEST_CASE("fresh process: a fork meets the first look for a query" *
         while (!g_may_go.load()) std::this_thread::yield();
     });
     dstd::Thread first([] { CHECK(QueryRun::join_or_open()); });
-    REQUIRE(until([] { return g_is_in.load(); }));
+    REQUIRE(until([] { return g_is_in.load(); }, MOST_WAIT));
     int status = memory_test::run_in_child(
         [] { ::_exit(QueryRun::join_or_open() ? 0 : 1); }, 10);
     g_may_go.store(true);

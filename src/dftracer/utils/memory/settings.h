@@ -156,6 +156,11 @@ void refund_backing(const BackCharge& charge) noexcept;
 /// Remove purged, unmapped or freed bytes from backed_total().
 void uncharge_backed(std::size_t bytes) noexcept;
 
+/// Trims all that trim(Mode::All) does and tries again a request that the hard
+/// cap refused. With @p can_wait it repeats both for a short time while other
+/// threads give back pages that no trim finds. True once it is not refused.
+bool trim_for_room(bool can_wait, CapTry is_refused, void* context) noexcept;
+
 /// True while the reservation at the head of the queue waits for cap room. The
 /// memory layer wakes no one when backing goes back to the cap, so the owner of
 /// a wait calls retry_cap_wait() from time to time until the wait ends.

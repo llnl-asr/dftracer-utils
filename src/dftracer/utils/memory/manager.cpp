@@ -580,7 +580,8 @@ struct PoolInternals {
     static Admit attempt(Manager& m, Pool& p, std::size_t bytes,
                          std::size_t cap, const ManagerAccess::Settings& s,
                          std::size_t slack, bool can_trim = true) noexcept;
-    static Admit attempt(Manager& m, Pool& p, std::size_t bytes) noexcept;
+    static Admit attempt(Manager& m, Pool& p, std::size_t bytes,
+                         bool can_trim = true) noexcept;
     static Admit reserve(Manager& m, Pool& p, std::size_t bytes,
                          const ReclaimEntry* own) noexcept;
     static void uncharge(Manager& m, Pool& p, std::size_t bytes) noexcept;
@@ -1936,10 +1937,11 @@ Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes,
 
 // The cap, then the settings: a settings change between the two reads is in
 // the verdict.
-Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes) noexcept {
+Admit PoolInternals::attempt(Manager& m, Pool& p, std::size_t bytes,
+                             bool can_trim) noexcept {
     const std::size_t cap = reservation_cap();
     const ManagerAccess::Settings s = ManagerAccess::settings(m);
-    return attempt(m, p, bytes, cap, s, slack_of(p, s));
+    return attempt(m, p, bytes, cap, s, slack_of(p, s), can_trim);
 }
 
 // The bytes that must go before @p bytes more fit @p cap.
@@ -1955,11 +1957,14 @@ bool retry_with_caches(std::size_t bytes, CapTry is_refused,
                        void* context) noexcept {
     // Read before the try: a cache that is gone by then gave its room before.
     const bool has_caches = g_cache_count.load(std::memory_order_acquire) != 0;
-    trim(Mode::All);
-    if (!is_refused(context)) return true;
+    // No room that comes back helps a request past the whole cap.
+    if (trim_for_room(bytes <= reservation_cap(), is_refused, context))
+        return true;
     if (!has_caches) return false;
     const CacheTable table;
-    // The thread that had the table before can have made the room.
+    // The wait for the table can be long, and other threads freed memory
+    // meanwhile.
+    trim(Mode::All);
     if (!is_refused(context)) return true;
     // The wait for the table can be long, so a read before it can be old.
     const std::size_t cap = reservation_cap();
@@ -2010,7 +2015,8 @@ Admit PoolInternals::reserve(Manager& m, Pool& p, std::size_t bytes,
         bytes,
         [](void* context) noexcept {
             const Retry& r = *static_cast<Retry*>(context);
-            r.admit = attempt(r.m, r.p, r.bytes);
+            // retry_with_caches() trims.
+            r.admit = attempt(r.m, r.p, r.bytes, false);
             return r.admit.transient;
         },
         &retry);
